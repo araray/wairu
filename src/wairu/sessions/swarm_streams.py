@@ -434,6 +434,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 or not body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds"))
             ):
                 raise ValueError("A focused anchor read requires an admitted Lite read allowance")
+            if "focused_batch_anchor_read_retry" in body and (
+                body["focused_batch_anchor_read_retry"] is not True or body.get("focused_anchor_read_retry") is not True
+            ):
+                raise ValueError("A focused batch anchor read requires admitted anchor recovery")
             if "focused_revision_read_retry" in body and (
                 body["focused_revision_read_retry"] is not True
                 or not body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds"))
@@ -715,10 +719,10 @@ class RecordedWorkerTurn(CodingReceipts):
             )
         )
 
-    def focused_revision_read_candidate(self, step: int, call: dict, path: str | None) -> bool:
+    def focused_edit_read_candidate(self, step: int, call: dict, path: str | None, *, reason: str) -> bool:
         if not isinstance(path, str) or not path:
             return False
-        if not self.may_offer_focused_edit_read(step, reason=FOCUSED_REVISION_READ):
+        if not self.may_offer_focused_edit_read(step, reason=reason):
             return False
         if len(self.steps.get(step, {}).get("calls", ())) != 1:
             return False
@@ -729,6 +733,8 @@ class RecordedWorkerTurn(CodingReceipts):
         if call["name"] in {"patch_file", "edit_file"}:
             return arguments.get("path") == path
         if call["name"] != PATCH_FILES or not isinstance(arguments.get("files"), list):
+            return False
+        if reason == FOCUSED_ANCHOR_READ and not self.opened.get("focused_batch_anchor_read_retry"):
             return False
         return any(isinstance(row, dict) and row.get("path") == path for row in arguments["files"])
 
@@ -741,19 +747,13 @@ class RecordedWorkerTurn(CodingReceipts):
         call = calls[0]
         key = self.call_key(step - 1, call["id"])
         result = self.results.get(key, {}).get("result", {})
-        if result.get("success") is not False or key in self.effects:
-            return None
         code = result.get("error_code")
-        if code == FOCUSED_REVISION_READ:
-            path = result.get("focused_read_path")
-            return path if self.focused_revision_read_candidate(step - 1, call, path) else None
-        path = call["arguments"].get("path")
-        if (
-            code == FOCUSED_ANCHOR_READ and call["name"] in {"patch_file", "edit_file"}
-            and self.may_offer_focused_edit_read(step - 1, reason=code) and isinstance(path, str) and path
-        ):
-            return path
-        return None
+        if result.get("success") is not False or code not in {FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ}:
+            return None
+        path = result.get("focused_read_path")
+        if code == FOCUSED_ANCHOR_READ and call["name"] in {"patch_file", "edit_file"}:
+            path = call["arguments"].get("path")
+        return path if self.focused_edit_read_candidate(step - 1, call, path, reason=code) else None
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
@@ -761,6 +761,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    native_argument_nested_repair_hint=True,
                    native_argument_repair_scope="selected", retry_buffered_once=False,
                    retry_argument_at_boundary=False, focused_anchor_read_retry=True, focused_revision_read_retry=True,
+                   focused_batch_anchor_read_retry=True,
                    required_edit_opening_read_rounds=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         if type(retry_checked_summary) is not bool:
@@ -777,6 +778,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.worker_retry_argument_at_boundary must be a boolean")
         if type(focused_anchor_read_retry) is not bool:
             raise ValueError("wairu.protocol.focused_anchor_read_retry must be a boolean")
+        if type(focused_batch_anchor_read_retry) is not bool:
+            raise ValueError("wairu.protocol.focused_batch_anchor_read_retry must be a boolean")
         if type(focused_revision_read_retry) is not bool:
             raise ValueError("wairu.protocol.focused_revision_read_retry must be a boolean")
         context = {}
@@ -836,6 +839,10 @@ class RecordedWorkerTurn(CodingReceipts):
                if required_edit_opening_read_rounds is not None else {}),
             **({"focused_anchor_read_retry": True} if (
                 focused_anchor_read_retry and (edit_focus_read_rounds or required_edit_opening_read_rounds)
+            ) else {}),
+            **({"focused_batch_anchor_read_retry": True} if (
+                focused_anchor_read_retry and focused_batch_anchor_read_retry
+                and (edit_focus_read_rounds or required_edit_opening_read_rounds)
             ) else {}),
             **({"focused_revision_read_retry": True} if (
                 focused_revision_read_retry and (edit_focus_read_rounds or required_edit_opening_read_rounds)

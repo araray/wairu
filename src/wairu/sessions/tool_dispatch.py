@@ -72,7 +72,7 @@ from wairu.sessions.private_council import council_effect, recorded_council_resu
 from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
-from wairu.plugins.patch_files import guard_directory_retry, observe_write_images
+from wairu.plugins.patch_files import PatchAnchorMismatch, guard_directory_retry, observe_write_images
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, StaleProposalRevision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
 from wairu.sessions import correlation
@@ -3890,6 +3890,8 @@ class ToolDispatcher:
                 runtime["native_argument_nested_repair_hint"] = True
             if worker_turn and worker_turn.opened.get("focused_revision_read_retry"):
                 runtime["focused_revision_read_retry"] = True
+            if worker_turn and worker_turn.opened.get("focused_batch_anchor_read_retry"):
+                runtime["focused_batch_anchor_read_retry"] = True
             if worker_turn and worker_turn.opened.get("worker_retry_buffered_once"):
                 from llmcore.providers.vllm_provider import VLLMProvider
 
@@ -6283,22 +6285,39 @@ class ToolDispatcher:
             and (self._tool_catalog_permission is None or self._tool_catalog_permission(reader))
         )
 
-    def _focused_revision_feedback(self, entries, receipts, step, call, error):
+    @staticmethod
+    def _focused_anchor_message(message, locations):
+        message += (
+            "\nOne read_file_lines call is available next for exactly this edit's path. "
+            "Read a small numbered window at the intended edit, then retry with the current anchor and revision."
+        )
+        if locations:
+            lines = ", ".join(str(line) for line in sorted({location.line for location in locations}))
+            message += f" Candidate lines at the rejected edit's revision include {lines}."
+        return message
+
+    def _focused_edit_feedback(self, entries, receipts, step, call, error):
+        if isinstance(error, StaleProposalRevision):
+            reason = FOCUSED_REVISION_READ
+        elif isinstance(error, PatchAnchorMismatch):
+            reason = FOCUSED_ANCHOR_READ
+        else:
+            return None
         if (
-            not isinstance(error, StaleProposalRevision) or not isinstance(receipts, RecordedWorkerTurn)
-            or not receipts.focused_revision_read_candidate(step, call, error.read_path)
+            not isinstance(receipts, RecordedWorkerTurn)
+            or not receipts.focused_edit_read_candidate(step, call, error.read_path, reason=reason)
             or not self._focused_edit_reader(entries, receipts)
         ):
             return None
-        return {
-            **tool_failure(
-                FOCUSED_REVISION_READ,
+        if reason == FOCUSED_ANCHOR_READ:
+            message = self._focused_anchor_message(f"No edits were applied. {error}", error.locations)
+        else:
+            message = (
                 "The file revision differs from the proposal. No edit was applied. "
                 "One read_file_lines call is available next for the stale file. "
-                "Read a small window at the intended edit, then use that file's current revision in a fresh proposal.",
-            ),
-            "focused_read_path": error.read_path,
-        }
+                "Read a small window at the intended edit, then use that file's current revision in a fresh proposal."
+            )
+        return {**tool_failure(reason, message), "focused_read_path": error.read_path}
 
     def _advise_native_reads(self, call, definition, source, entries, receipts, step, advertised, version):
         if (version is None or not self.coding_loop or receipts is None or not receipts.step_scoped
@@ -7486,7 +7505,7 @@ class ToolDispatcher:
                     except (OSError, ValueError, RuntimeError) as exc:
                         if recorder:
                             recorder.tool_event("call.blocked", ref)
-                        feedback = self._focused_revision_feedback(
+                        feedback = self._focused_edit_feedback(
                             tool_entries, receipts, step, call, exc,
                         ) if tool_source is None else None
                         round_results.append({
@@ -7523,7 +7542,7 @@ class ToolDispatcher:
                     except ValueError as exc:
                         if recorder:
                             recorder.tool_event("call.blocked", ref)
-                        feedback = self._focused_revision_feedback(tool_entries, receipts, step, call, exc) if (
+                        feedback = self._focused_edit_feedback(tool_entries, receipts, step, call, exc) if (
                             local_edit(tool_def) and isinstance(receipts, RecordedWorkerTurn)
                             and receipts.worker.checkout and receipts.worker.checkout.owns(Path(preview.path))
                         ) else None
@@ -7537,8 +7556,9 @@ class ToolDispatcher:
                                   and expected_post == preview.revision)
                 focused_anchor = (
                     preview is not None and preview.rejected_anchor and isinstance(receipts, RecordedWorkerTurn)
-                    and receipts.may_offer_focused_edit_read(step, reason=FOCUSED_ANCHOR_READ)
-                    and len(receipts.steps[step]["calls"]) == 1
+                    and receipts.focused_edit_read_candidate(
+                        step, call, call["arguments"].get("path"), reason=FOCUSED_ANCHOR_READ,
+                    )
                     and self._focused_edit_reader(tool_entries, receipts)
                 )
                 if (preview is not None and (preview.rejected_batch or unchanged_edit or focused_anchor)
@@ -7548,13 +7568,7 @@ class ToolDispatcher:
                         if unchanged_edit and not preview.rejected_batch:
                             message = "The proposed edit produces identical file bytes. No change was made."
                         elif focused_anchor:
-                            message = preview.error + (
-                                "\nOne read_file_lines call is available next for exactly this edit's path. "
-                                "Read a small numbered window at the intended edit, then retry with the current anchor and revision."
-                            )
-                            if preview.edit_locations:
-                                lines = ", ".join(str(line) for line in sorted({row.line for row in preview.edit_locations}))
-                                message += f" Candidate lines at the rejected edit's revision include {lines}."
+                            message = self._focused_anchor_message(preview.error, preview.edit_locations)
                         else:
                             message = self._edit_rejection(
                                 preview, tool_def, call["arguments"], tool_entries, advertised_names, receipts,

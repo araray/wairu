@@ -236,6 +236,12 @@ rejection feedback. Set
 to keep the top-level labels only. The worker's recorded policy
 controls recovery after restart.
 
+Focused managed writers can reopen the numbered reader after a
+literal replacement is rejected. Set
+`wairu.protocol.focused_anchor_read_retry = false` to disable all
+anchor recovery, or `wairu.protocol.focused_batch_anchor_read_retry = false`
+to limit it to single-file tools. Both switches default to `true`.
+
 Set `wairu.protocol.focused_revision_read_retry = false` to disable
 a focused managed writer's one-request recovery from a stale file
 revision. By default, a native edit or multi-file patch rejected before

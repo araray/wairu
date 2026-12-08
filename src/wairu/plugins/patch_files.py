@@ -18,11 +18,13 @@ from time import monotonic
 from uuid import uuid4
 
 from wairu.plugins.text_edits import (
+    EditReadLocation,
     StaleProposalRevision,
     apply_text_edits,
     byte_revision,
     canonical_file_revision,
     decode_editable,
+    rejected_edit_locations,
 )
 from wairu.plugins.workspace import open_canonical_directory
 
@@ -38,6 +40,15 @@ _PATCH_WRITER = Lock()
 _WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
 _DIRECTORY_RETRY_GUARD = ContextVar("wairu_directory_retry_guard", default=None)
 _FILE_STAGE_GATE = ContextVar("wairu_file_stage_gate", default=None)
+
+
+class PatchAnchorMismatch(ValueError):
+    """A prepared batch has a missing or ambiguous literal replacement."""
+
+    def __init__(self, message: str, read_path: str, locations: tuple[EditReadLocation, ...]):
+        super().__init__(message)
+        self.read_path = read_path
+        self.locations = locations
 
 
 class PatchDirectoryBusy(ValueError):
@@ -457,12 +468,17 @@ def _read_operand(raw, expected, resolve, seen, root, *, allow_missing_parent=Fa
     return path, data, mode
 
 
-def _edit_bytes(before, edits, path):
+def _edit_bytes(before, edits, path, read_path):
     if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_FILES:
         raise ValueError(f"Provide between 1 and {MAX_FILES} replacements per file")
-    content, _, errors = apply_text_edits(decode_editable(before), edits)
+    original = decode_editable(before)
+    rejected = []
+    content, _, errors = apply_text_edits(original, edits, rejected_anchors=rejected)
     if errors:
-        raise ValueError(f"{path}: {errors[0]}")
+        message = f"{path}: {errors[0]}"
+        if rejected:
+            raise PatchAnchorMismatch(message, read_path, rejected_edit_locations(original, rejected))
+        raise ValueError(message)
     return content.encode("utf-8")
 
 
@@ -493,7 +509,7 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
         if "move_to" in spec:
             move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen, root, reread_source=False)
             if "edits" in spec:
-                moved = _edit_bytes(before, spec["edits"], path)
+                moved = _edit_bytes(before, spec["edits"], path, spec["path"])
             else:
                 decode_editable(before)
                 moved = before
@@ -513,7 +529,7 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
                 raise ValueError("New file content must be text")
             after = content.encode("utf-8")
         else:
-            after = _edit_bytes(before, spec["edits"], path)
+            after = _edit_bytes(before, spec["edits"], path, spec["path"])
         if (after is not None and b"\0" in after) or before == after:
             raise ValueError(f"Patch must produce changed UTF-8 text: {path}")
         size += len(before or b"") + len(after or b"")

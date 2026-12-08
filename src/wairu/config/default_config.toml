@@ -286,6 +286,7 @@ tool_loop = "coding"
 # worker_retry_argument_at_boundary = true  # a settled argument rejection may use the next admitted Lite iteration
 # native_argument_repair_scope = "selected"  # use "full" to keep other tools in the catalog during a writer correction
 # focused_anchor_read_retry = true  # reopen one bounded read of the rejected edit's file in a focused Lite turn
+# focused_batch_anchor_read_retry = true  # include rejected literal replacements in native multi-file patches
 # focused_revision_read_retry = true  # also reopen a bounded read after a preflight revision mismatch
 # required_edit_opening_read_rounds = false  # set a nonnegative count to start fresh managed Lite writers with focused file tools
 
