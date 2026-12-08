@@ -717,7 +717,10 @@ def _freeze_search_receipts(specs, seats, files, stop, max_mib, *, include_line_
         _relative_source(source)
         fields = _file_entry(span_type(source, hit["file_revision"], start, end, text))
         if include_line_ranges:
-            first, last = (hit["locator"][key] for key in ("start_line", "end_line"))
+            locator = hit["locator"]
+            first = locator["start_line"]
+            # An end at the next row's first column includes none of that row.
+            last = locator["end_line"] - (locator["end_column"] == 0)
             if len(text.splitlines()) == last - first + 1:
                 fields.update(first_line=first, last_line=last)
         entry = fields["entry_id"]

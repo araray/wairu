@@ -54,9 +54,9 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
             or {key for ids in grants.values() for key in ids} != entries.keys()):
         raise ValueError("The private Council source packet has invalid seat grants")
     for entry in entries.values():
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or (require_source_citations and not isinstance(entry.get("text"), str)):
             raise ValueError("Invalid entry in the private Council source packet")
-        if (require_source_citations or {"first_line", "last_line"} & entry.keys()) and (
+        if {"first_line", "last_line"} & entry.keys() and (
             type(entry.get("first_line")) is not int or type(entry.get("last_line")) is not int
             or not 0 < entry["first_line"] <= entry["last_line"]
             or not isinstance(entry.get("text"), str)

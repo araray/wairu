@@ -11,6 +11,7 @@ from wairu.plugins.builtin import SemantiscanPlugin
 from wairu.plugins.registry import workspace_semantiscan_config
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.code_search_receipt import save_code_search_receipt, verify_code_search_receipt
+from wairu.sessions.council_sources import freeze_evidence
 from wairu.sessions.journal import contract_bytes
 
 
@@ -83,6 +84,26 @@ async def test_expected_digest_distinguishes_resealed_receipts_and_no_overwrite(
     receipt.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="portable source path"):
         verify_code_search_receipt(receipt, source_root=checkout)
+
+
+async def test_ranked_grant_ending_at_column_zero_keeps_the_actual_file_lines(checkout, tmp_path):
+    pytest.importorskip("semantiscan.indexing.passage_stream")
+    original = "countFiles = 'é'\r\n\r\n".encode()
+    (checkout / "module.py").write_bytes(original)
+    report = await _search("countFiles")
+    [hit] = report["results"]
+    # Simulate an indexed chunk that ends at the next row's first column.
+    report["generation"] = "a" * 32
+    hit.pop("column", None)
+    hit.update(end_line=2, content="countFiles = 'é'\n")
+    hit["excerpt_revision"] = byte_revision(hit["content"].encode())
+    receipt = tmp_path / "lookup.json"
+    save_code_search_receipt(receipt, checkout, report, elapsed_ms=9)
+    packet = freeze_evidence([], None, None, ["reader"], None, cite_receipt=[f"reader={receipt}#1"],
+                             include_line_ranges=True)
+    [entry] = packet["entries"].values()
+    assert (entry["first_line"], entry["last_line"]) == (1, 1)
+    assert original[entry["start"]:entry["end"]] == entry["text"].encode() == original[:-2]
 
 
 async def test_dependency_receipt_verifies_both_endpoint_revisions(checkout, tmp_path):
