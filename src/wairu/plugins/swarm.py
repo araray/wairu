@@ -1840,13 +1840,13 @@ class LocalSwarm:
                         "readers": reader_catalog(scoped),
                         **({"transport": OPERATOR_WORKER_STREAM} if native_stream else {}),
                     }
-                schedule = self._can_schedule()
-                compaction = None
-                compaction_policy = self.worker_compaction
                 resumed_engines = (_operator_submission.resume_engines or {}) if _operator_submission else {}
                 fresh_engines = _operator_submission.member_engines if _operator_submission else None
                 engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
                 engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
+                schedule = self._can_schedule()
+                compaction = None
+                compaction_policy = self.worker_compaction
                 worker_generation_budget = None
                 if _operator_submission and not tower_launch:
                     config = getattr(self.dispatcher._llmcore, "config", {}) or {}
@@ -1898,16 +1898,21 @@ class LocalSwarm:
                     )
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")
-                if nested_limit:
+                if nested_limit or "darwin" in engine_names:
                     def pin_destination(route):
-                        if isinstance(route, CodingPool) or route.destination_revision:
+                        if not isinstance(route, MemberRoute) or route.destination_revision:
                             return route
                         preview = self.dispatcher._llmcore.preview_chat_destination(route.target)
-                        if preview.status != "resolved" or not preview.revision:
-                            raise ValueError("The nested review route cannot pin its native destination")
+                        if (preview.status != "resolved" or not preview.revision
+                                or (preview.provider, preview.instance, preview.model) !=
+                                (route.provider, route.instance, route.model)):
+                            raise ValueError("The worker route cannot pin its native destination")
                         return replace(route, destination_revision=preview.revision)
 
-                    routes = await asyncio.to_thread(lambda: [pin_destination(route) for route in routes])
+                    routes = await asyncio.to_thread(lambda: [
+                        pin_destination(route) if nested_limit or engine_names[index] == "darwin" else route
+                        for index, route in enumerate(routes)
+                    ])
                 engines = None
                 if "darwin" in engine_names:
                     from wairu.sessions.swarm_darwin import (
@@ -1917,11 +1922,11 @@ class LocalSwarm:
                     )
                     from wairu.sessions.swarm_darwin_archive import darwin_follow_history
 
-                    if guarded or not worker_checkpoint:
+                    if not (guarded or worker_checkpoint):
                         raise ValueError("Darwin workers require separate recorded phase history and direct model routes")
                     client = self.dispatcher._llmcore
                     fresh_binding = (
-                        admit_darwin_binding(client, self._worker_darwin_config, self.runtime)
+                        admit_darwin_binding(client, self._worker_darwin_config, self.runtime, guarded=guarded)
                         if "darwin" in engine_names[len(sources):] else None
                     )
                     engines = [None] * len(items)

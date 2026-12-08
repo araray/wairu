@@ -10124,6 +10124,16 @@ worker transcript. Preview the exact checkout with `wairu swarm commit BATCH 2`.
 Add `--draft-check 2=CHECK` to require the assignment's named verifier before
 delivery. Use `--check-base` to include a check of the starting revision.
 
+A managed Darwin writer can share `--budget BUDGET_ID` with Lite workers on
+supported direct, token-priced routes. Wairu reserves and settles each hosted
+model phase before running its proposed tools. If the budget is exhausted,
+raise it with `wairu budget extend BUDGET_ID --usd NEW_TOTAL` and use
+`wairu swarm recovery BATCH` to see the saved resume command.
+`wairu swarm usage BATCH --attempts` links each charge to its Darwin phase and
+shows which retired requests were never sent or still have an unconfirmed hold.
+Set `[wairu.swarm_darwin] show_spend_availability = false` to omit the available
+balance from future workers' model prompts.
+
 Add `--require-edit 2` to `wairu swarm run` or `/swarm launch` when
 member 2 must edit its managed worktree. Repeat the flag for each required
 writer, or set `"member_required_edits": [2]` in a JSON manifest. Wairu

@@ -796,6 +796,7 @@ class SubagentRunner:
                         result.error = f"{status}: {e}"
                         if (
                             not self._recorded_worker.guarded
+                            or self._recorded_worker.engine is not None
                             or status in (WORKER_ACCOUNTING_PENDING, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING)
                             or (self._delegation and status == "swarm_pending")
                             or ((self._recorded_worker.nested_parent or self._recorded_worker.attached_retry)

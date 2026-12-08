@@ -247,8 +247,6 @@ def _submit_operator(
             budget, submission = bind_operator_follow(journal, workspace, args, request_id, budget=budget)
         else:
             submission = OperatorSubmission.bind(workspace, request_id, args, budget)
-    if (submission.member_engines or submission.resume_engines) and budget is not None:
-        raise ValueError("Darwin worktree workers do not yet support shared spending guards.")
     if expected_submission is not None and submission.sha256 != expected_submission:
         raise ValueError("The swarm manifest changed after launch. Submit the current manifest with a new request ID.")
     if operator_manifest(journal, workspace, submission.batch, submission=submission):

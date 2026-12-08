@@ -13,6 +13,7 @@ from uuid import UUID
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
+from wairu.sessions.spending import format_usd
 from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_control import member_stops_in
 from wairu.sessions.swarm_history_inputs import inspect_copied_inputs, inspect_handoff_inputs
@@ -395,6 +396,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entry["darwin_context"] = context
         if entry["kind"] == "attempt.started" and valid_darwin_budget(budget := body.get("darwin_budget")):
             entry["darwin_budget"] = budget
+        if entry["kind"] == "attempt.started" and type(available := body.get("darwin_spend_available")) is int and available >= 0:
+            entry["darwin_spend_available"] = available
         if entry["kind"] == "attempt.settled" and valid_model_usage(usage := body.get("model_usage")):
             entry["darwin_usage"] = {
                 "source": usage["source"],
@@ -975,6 +978,9 @@ def format_swarm_worker_entry(entry):
             f"  Allowance at dispatch · {budget['tool_positions']} tool positions · "
             f"{budget['later_model_requests']} later model requests"
         )
+    if "darwin_spend_available" in entry:
+        available = format_usd(entry["darwin_spend_available"])
+        details += ("\n" if details else "") + f"  Shared spending available at preparation · {available}"
     if redirected := entry.get("darwin_read_redirect"):
         details += ("\n" if details else "") + f"  Redirected unchanged read group · {len(redirected)} retained pages"
     if source := entry.get("darwin_edit_correction_source"):

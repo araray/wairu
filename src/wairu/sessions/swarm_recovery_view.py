@@ -83,9 +83,6 @@ def _worker_action(roster, member):
     elif (member.get("result") or {}).get("recovery_state") == WORKER_ACCOUNTING_PENDING:
         action = "resume"
         reason = "The OpenRouter reply is saved. Resume to verify the original charge and recover the reply."
-    elif pending:
-        action = "resume"
-        reason = "The guarded attempt has a spending record and no verified reply."
     elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
         action = "resume"
         reason = ("The worker's deadline expired while it waited for a route slot. Resume can queue the same input."
@@ -94,6 +91,9 @@ def _worker_action(roster, member):
     elif member.get("dispatch_state") == SAVED_PROVIDER_RETRY:
         action = "resume"
         reason = "The retry is authorized. Resume to continue from the saved request."
+    elif pending:
+        action = "resume"
+        reason = "The guarded attempt has a spending record and no verified reply."
     elif (member.get("result") or {}).get("recovery_state") == "provider_outcome_unknown":
         action = "resume"
         pending_buffered = bool(roster.get("worker_checkpoint"))

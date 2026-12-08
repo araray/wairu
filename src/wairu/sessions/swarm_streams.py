@@ -381,7 +381,7 @@ class RecordedWorkerTurn(CodingReceipts):
     def _apply(self, kind, body, sequence):
         route = self.worker.route
         pool = route if isinstance(route, CodingPool) else None
-        if kind in {"attempt.capacity_retry", "attempt.owner_retry"} and self.worker.engine is not None:
+        if kind in {"attempt.capacity_retry", "attempt.owner_retry", "attempt.undispatched_retry"} and self.worker.engine is not None:
             project_phase(self, kind, body, sequence)
             return
         if kind in {"attempt.started", "attempt.settled", "attempt.reconciled"}:
@@ -389,13 +389,15 @@ class RecordedWorkerTurn(CodingReceipts):
                 if kind == "attempt.reconciled":
                     raise ValueError("Darwin reconciles the original phase before settling it")
                 project_phase(self, kind, body, sequence)
+                if kind == "attempt.started" and self.worker.guarded:
+                    self._record_budget_attempt(body)
                 return
             if any(key in body for key in ("darwin_input", "darwin_reply", "darwin_edit_evidence",
                                            "darwin_read_group", "darwin_context", "darwin_repair_of", "darwin_proposal_issue",
                                            "darwin_revision_context", "darwin_tool_limit", "darwin_read_redirect",
                                            "darwin_redirect_context", "darwin_edit_correction_source",
                                            "darwin_reserved_edit_tools",
-                                           "darwin_steered_prompt_sha256")):
+                                           "darwin_steered_prompt_sha256", "darwin_spend_available")):
                 raise ValueError("Darwin phases require a recorded engine binding")
         if kind in {"approval.requested", "approval.decided", "effect.started", "tool.result"}:
             if self.worker.engine is not None:
@@ -579,9 +581,12 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind in {"attempt.settled", "attempt.reconciled"} and "checked_draft_summary" in body:
             self.checked_summary = (body["step"] + 1, body["checked_draft_summary"])
         if kind == "attempt.started" and self.worker.guarded:
-            logical = body["completion"]["key"]
-            self._attempt_generations[logical] = generation
-            self._spend_keys.update((charge, logical) for charge in self._candidate_charges(logical))
+            self._record_budget_attempt(body)
+
+    def _record_budget_attempt(self, body):
+        logical = body["completion"]["key"]
+        self._attempt_generations[logical] = body["worker_generation"]
+        self._spend_keys.update((charge, logical) for charge in self._candidate_charges(logical))
 
     def _identity(self) -> dict:
         checkout = self.worker.checkout
@@ -879,7 +884,8 @@ class RecordedWorkerTurn(CodingReceipts):
             if phase := self.synthesis_phase(body["step"]):
                 body["worker_synthesis"] = phase
         if self.worker.engine is not None:
-            if kind in {"attempt.started", "attempt.settled", "attempt.capacity_retry", "attempt.owner_retry"}:
+            if kind in {"attempt.started", "attempt.settled", "attempt.capacity_retry", "attempt.owner_retry",
+                        "attempt.undispatched_retry"}:
                 project_phase(self, kind, body)
             elif kind == "turn.closed":
                 validate_darwin_close(self, body)
@@ -1191,6 +1197,8 @@ class RecordedWorkerTurn(CodingReceipts):
             if self.provider_no_send_source(db) == "capacity_queue":
                 return "attempt.capacity_retry"
             worker = self.worker
+            if worker.guarded and not self._has_charge(db, attempt):
+                return "attempt.undispatched_retry"
             if attempt["worker_generation"] < worker.generation and self._may_retry_unknown(db, attempt):
                 admission = _scope(db, worker.workspace, worker.parent, worker.batch, require_steering=False)
                 if (admission["generation"] == worker.generation and admission.get("retry_unknown") is True

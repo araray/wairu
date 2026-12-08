@@ -593,7 +593,9 @@ def _saved_worker_boundary(db, worker):
         ):
             return SAVED_CAPACITY_REQUEST
         retry = turn.pending_provider_retry or {}
-        if retry.get("source") == "buffered_transport" or (worker.engine and retry.get("retry_generation")):
+        if retry.get("source") in {"buffered_transport", "spend_ledger"} or (
+            worker.engine and retry.get("retry_generation")
+        ):
             return SAVED_PROVIDER_RETRY
         if last["kind"] == "turn.opened" and turn.tail == 1:
             if pending == SAVED_ARGUMENT_REPAIR or worker.checkout:
@@ -631,7 +633,9 @@ def _saved_worker_boundary(db, worker):
         return None
 
 
-def _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, source_count, compaction, worktrees):
+def _mark_saved_worker_requests(
+    journal, workspace, batch, opened, members, routes, source_count, compaction, worktrees,
+):
     from wairu.sessions.tower_surveys import worker_context
 
     candidates = [member for member in members if not member.get("dispatch_state")
@@ -647,9 +651,12 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
             ordinal = member["ordinal"]
             binding = worktrees[ordinal - 1] if worktrees else None
             engine = member_engine(opened, ordinal)
+            if opened.get("worker_transport") and not engine:
+                continue
             worker = RecordedWorker(
                 journal, workspace, opened["session_id"], batch, ordinal,
-                member.get("generation", 1), member["stream_origin"], None, routes[ordinal - 1] if routes else None,
+                member.get("generation", 1), member["stream_origin"], opened.get("budget_id"),
+                routes[ordinal - 1] if routes else None,
                 forked=bool(opened.get("fork")) or ordinal <= source_count,
                 compaction=None if engine else compaction, steering=opened.get("steering") == 1,
                 required_reads=tuple(member.get("required_reads", ())),
@@ -1121,7 +1128,7 @@ def read_swarm(
                     attempt["file_reads"] = found
     if compaction:
         _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, len(sources))
-    if checkpoint:
+    if checkpoint or (transport and opened.get("member_engines")):
         _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, len(sources), compaction, worktrees)
         if operator:
             _mark_saved_draft_checks(journal, workspace, batch, opened, members, len(sources))
