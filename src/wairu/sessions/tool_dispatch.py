@@ -209,7 +209,13 @@ from wairu.sessions.source_read_advice import (
     source_read_calls,
 )
 from wairu.sessions.shell_grants import ShellGrantExpired, require_current_shell_grant
-from wairu.spec_scope import scoped_spec_turn, spec_call_error, spec_tool_allowed, spec_tool_definition
+from wairu.spec_scope import (
+    scoped_spec_turn,
+    spec_artifact_revision_error,
+    spec_call_error,
+    spec_tool_allowed,
+    spec_tool_definition,
+)
 from wairu.sessions.tool_artifacts import (
     MODEL_SPILL_MINIMUM,
     ShellOutputSpill,
@@ -7822,6 +7828,14 @@ class ToolDispatcher:
                         }
                     )
                     continue
+
+            if problem := spec_artifact_revision_error(name):
+                if recorder:
+                    recorder.tool_event("call.denied", ref)
+                await self._emit_tool_activity(name, call["arguments"], "denied")
+                round_results.append({"tool_name": name, "call_id": call["id"],
+                                      **tool_failure("stale_target", problem)})
+                continue
 
             handoff = receipts and receipts.opened.get("editor_edit_handoff") and (
                 call["name"] in MUTATING_FILE_TOOLS or (batch is not None and editor_mode == "handoff")

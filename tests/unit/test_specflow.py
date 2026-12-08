@@ -62,6 +62,9 @@ async def test_custom_openspec_continue_selects_dependencies_and_pins_only_the_r
     assert custom["schema_name"] == "contract-led"
     assert custom["artifact"]["id"] == "contract" and custom["artifact"]["requires"] == ["intent"]
     assert "# Contract template" in workflow_prompt(workflow, admission)
+    session = SimpleNamespace(_config={}, _chat=AsyncMock(), llmcore_session_id="owner")
+    await REPLCommandHandler(session).handle("/opsx:continue --item workflow-check Document the recovered exchange.")
+    assert session._chat.await_args.kwargs["spec_workflow_scope"] == admission["scope"]
     [snapshot] = inspect_item(tmp_path, settings, "openspec", None)["items"]
     assert [row["status"] for row in snapshot["artifact_graph"]["artifacts"]] == ["done", "ready", "blocked"]
     target = f"{item}/contracts/api/response.md"

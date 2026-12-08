@@ -196,6 +196,14 @@ def _artifact_basis_current(root, artifact):
     return True
 
 
+def spec_artifact_revision_error(name):
+    scope = _SCOPE.get()
+    artifact = scope.get("openspec_artifact") if scope and name in WRITE_TOOLS else None
+    if artifact and not _artifact_basis_current(Path(scope["root"]), artifact):
+        return "The OpenSpec schema, template or selector changed or could not be verified. Start a new workflow."
+    return None
+
+
 def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local: bool = True,
                     opening: dict | None = None) -> str | None:
     scope = _SCOPE.get()
@@ -244,8 +252,8 @@ def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local:
             relative.is_relative_to(Path(directory)) for directory in scope["directories"]
         ))):
             return "The requested edit is outside the admitted spec workflow artifacts."
-    if artifact and not _artifact_basis_current(root, artifact):
-        return "The OpenSpec schema, template or selector changed or could not be verified. Start a new workflow."
+    if artifact and (problem := spec_artifact_revision_error(name)):
+        return problem
     if name == "glob":
         pattern = arguments.get("pattern", "")
         if isinstance(pattern, str) and (Path(pattern).is_absolute() or ".." in Path(pattern).parts):

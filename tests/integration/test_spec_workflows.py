@@ -306,7 +306,7 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
             assert not scope["directories"] and not scope["files"]
             assert scope["openspec_artifact"]["output"] == "contracts/**/*.md"
             code, expired, output, error = fixture.invoke(
-                cli, [*flags[:2], "spec", "context", "openspec", "continue", "--json"], env, project, 25,
+                cli, [*flags[:2], "spec", "context", "openspec", "continue"], env, project, 25,
             )
             assert code == 0 and not expired, (output, error)
             assert json.loads(output)["custom_openspec"]["artifact"]["id"] == "readiness"
@@ -319,6 +319,56 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
         assert code == 0 and not expired and not model.failures, (output, error, model.failures)
         assert json.loads(output)["response"] == result["response"]
         assert len(model.requests) == total
+
+
+def test_custom_openspec_rechecks_template_after_terminal_approval(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_specflow import write_custom_openspec
+
+    monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
+    from replacement_interactive import Peer
+
+    project = tmp_path / "project"
+    item, schema = write_custom_openspec(project)
+    target = f"{item}/contracts/exchange.md"
+
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if feedback := fixture.native_feedback(messages, "draft"):
+                assert "schema, template or selector changed" in feedback[-1][1]
+                return "The template changed. Start a new workflow."
+            return "draft", "patch_file", {"path": target, "old_string": "", "new_string": "# Contract\n",
+                                           "expected_revision": "absent"}
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["TERM"] = "xterm-256color"
+        cli = [str(Path(sys.executable).with_name("wairu")), *flags[:2], "run", "--engine", "lite",
+               "--session", "owner", "--record-turns", "--tui-backend", "avui"]
+        with Peer(cli, env, project, 45, tmp_path / "stale-template.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/opsx:continue --item workflow-check Write the exchange contract.\r")
+            peer.terminal(b"/allow 1")
+            (project / schema / "templates/contract.md").write_text("# Updated contract template\n")
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"The template changed. Start a new workflow.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert not model.failures and len(model.requests) == 2
+        assert not (project / target).exists()
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [stream] = journal.streams(str(project), "coding")
+        events = journal.replay(str(project), "coding", stream["id"])
+        [decision] = [row for row in events if row["kind"] == "approval.decided"]
+        assert decision["body"]["approved"] is True
+        assert not any(row["kind"] == "effect.started" for row in events)
 
 
 @pytest.mark.parametrize("framework,action,exit_code,drift,task_case", [
