@@ -11,9 +11,11 @@ WIRE_PASSAGES = "council_wire_passages"
 WIRE_GRANT_SCOPE = "council_wire_grant_scope"
 WIRE_FINDINGS = "council_wire_blind_findings"
 WIRE_BALLOTS = "council_wire_ballots"
+WIRE_VOTER_BALLOTS = "council_wire_voter_ballots"
 PREPARED_PASSAGES = "council_prepared_passages"
 PREPARED_BALLOTS = "council_prepared_ballots"
-WIRE_FIELDS = frozenset({WIRE_PASSAGES, WIRE_GRANT_SCOPE, WIRE_FINDINGS, WIRE_BALLOTS})
+PREPARED_VOTER_BALLOTS = "council_prepared_voter_ballots"
+WIRE_FIELDS = frozenset({WIRE_PASSAGES, WIRE_GRANT_SCOPE, WIRE_FINDINGS, WIRE_BALLOTS, WIRE_VOTER_BALLOTS})
 MAX_WIRE_REQUEST = 1024 * 1024
 _UNAVAILABLE = ("unsupported_request", "unrecognized_brief", "incomplete_body")
 _POSITIONED = ("matched", "changed")
@@ -215,7 +217,7 @@ def validate_prepared_ballots(value):
     if not isinstance(value, dict) or value.keys() != {
         "state", "prepared_count", "ballots", "unadmitted_count", "positions",
     }:
-        raise ValueError("Invalid prepared facilitator ballot observation")
+        raise ValueError("Invalid prepared Council ballot observation")
     validate_wire_ballots({
         "wire_count": value["prepared_count"],
         **{key: item for key, item in value.items() if key != "prepared_count"},

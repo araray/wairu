@@ -21,7 +21,7 @@ from tests.integration.test_openai_responses_recovery import (
 from tests.integration.test_openai_responses_recovery import responses_completion
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import inspect_trace
-from wairu.sessions.trace_council_inputs import inspect_local_council_inputs
+from wairu.sessions.trace_council_inputs import VOTER_PRIOR_BALLOTS, inspect_local_council_inputs
 
 # Simulate a provider adapter rewriting the serialized payload after llmcore
 # reports its prepared messages. The real transport still sends the mutation.
@@ -49,6 +49,10 @@ async def change_facilitator(self, body, model, **options):
             included,
             {"seat": "outside-ballot-seat", "status": "voted", "ballot": {"choice": "B"}},
         ]
+        block["text"] = json.dumps(brief)
+    elif "previous_round" in brief:
+        withheld = next(row for row in brief["previous_round"] if row["status"] == "withheld")
+        withheld["ballot"] = {"rationale": "inserted-into-withheld-ballot"}
         block["text"] = json.dumps(brief)
     return await original(self, body, model, **options)
 
@@ -221,6 +225,7 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
     for attempt in report["provider_attempts"]:
         inputs = inspect("inputs", str(trace_path), attempt["provider_attempt"])
         facilitator = attempt["participant"] == "facilitator"
+        followup = not facilitator and attempt["round"] == 2
         count = len(common) + int(not facilitator and attempt["seat"] == 2)
         assert "local_sources" not in inputs
         assert inputs["basis"]["passage_count"] == count
@@ -233,7 +238,20 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
                     "state": "observed", "prepared_count": 2, "unadmitted_count": 0, "positions": [],
                     "ballots": [{**admission, **row} for admission, row in zip(prior, rows, strict=True)],
                 }
+        elif followup:
+            expected_prior = prior if attempt["seat"] == 1 else [prior[0], {**prior[1], "state": "included"}]
+            admission = inputs[VOTER_PRIOR_BALLOTS]
+            assert admission["source_round"] == 1 and admission["ballot_count"] == 2
+            assert admission["source_seal_sequence"] < inputs["basis"]["seat_started_sequence"]
+            assert admission["ballots"] == expected_prior
+            if prepared_supported:
+                assert inputs["adapter_ballots"]["ballots"] == [
+                    {**row, "status": "matched", "position": pos} for pos, row in enumerate(expected_prior, 1)
+                ]
+            local = inspect_local_council_inputs(report, attempt["provider_attempt"], journal=journal, workspace=workspace)
+            assert local[VOTER_PRIOR_BALLOTS] == admission
         else:
+            assert VOTER_PRIOR_BALLOTS not in inputs
             assert "adapter_ballots" not in inputs and "wire_ballots" not in inputs
         if prepared_only and facilitator:
             assert inputs["adapter_slots"]["query"]["status"] == "changed"
@@ -284,6 +302,13 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
             assert inputs["basis"]["passage_count"] == wire["wire_count"] == count
             assert wire["passages"] == [{"status": "matched", "position": pos} for pos in range(1, count + 1)]
             assert wire["grant_scope"] == {"wire_count": count, "unadmitted_count": 0, "positions": []}
+            if followup:
+                [ballot_delivery] = inputs["wire_ballots"]
+                assert ballot_delivery["unadmitted_count"] == 0
+                assert ballot_delivery["ballots"] == [
+                    {**row, "status": "changed" if row["state"] == "withheld" else "matched", "position": pos}
+                    for pos, row in enumerate(expected_prior, 1)
+                ]
             local = inspect_local_council_inputs(report, attempt["provider_attempt"], journal=journal, workspace=workspace)
             expected = (*common, private) if attempt["seat"] == 2 else common
             assert [grant["source"] for grant in local["local_sources"]["grants"]] == list(expected)
@@ -304,8 +329,18 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
     with pytest.raises(ValueError, match="coverage differs from the recorded facilitator admission"):
         inspect_local_council_inputs(altered, altered_facilitator["provider_attempt"], journal=journal, workspace=workspace)
 
+    altered = deepcopy(report)
+    altered_voter = next(row for row in altered["provider_attempts"] if row["round"] == 2 and row.get("seat") == 1)
+    altered_voter[VOTER_PRIOR_BALLOTS]["ballots"][1]["state"] = "included"
+    with pytest.raises(ValueError, match="coverage differs from the recorded voter admission"):
+        inspect_local_council_inputs(altered, altered_voter["provider_attempt"], journal=journal, workspace=workspace)
+
     ordinary = json.dumps(inspect_trace(trace_path))
-    assert "council_prepared_ballots" not in ordinary and "council_wire_ballots" not in ordinary
+    private_ballots = (
+        "council_prepared_ballots", "council_wire_ballots", VOTER_PRIOR_BALLOTS,
+        "council_prepared_voter_ballots", "council_wire_voter_ballots",
+    )
+    assert all(field not in ordinary for field in private_ballots)
 
     if admit_common and not prepared_only:
         pytest.importorskip("avui")
@@ -340,7 +375,7 @@ asyncio.run(WairuAvui(Session()).run())
         assert value not in trace_text and value not in shareable_text
     assert all(field not in shareable_text for field in (
         "council_prepared_passages", "council_wire_passages", "council_wire_grant_scope",
-        "council_prepared_ballots", "council_wire_ballots", '"endpoint"',
+        *private_ballots, '"endpoint"',
     ))
     assert "http_bodies" not in report
     assert len(script.requests) == 5

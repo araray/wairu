@@ -22,6 +22,8 @@ MAX_RANKS_PER_PASSAGE = 4
 MAX_BALLOTS = 24
 MAX_FINDINGS = 24
 CODE_SEARCH_RANKS = "code_search_ranks"
+VOTER_PRIOR_BALLOTS = "council_prior_ballots"
+_BALLOT_STATES = ("included", "withheld", "no_ballot")
 _SLOTS = ("system", "query")
 _ORIGINS = ("git", "worker_read", "workspace", "workspace_worker_read", "exact_index", "ranked_index")
 _STATUSES = ("matched", "changed", "absent", "unavailable")
@@ -151,6 +153,37 @@ def _ballot_basis(prior, ordinals):
     return ballots
 
 
+def voter_prior_ballot_basis(start, source_seal, number, prior, ordinals):
+    return validate_voter_prior_ballots({
+        "source_seal_sequence": source_seal, "source_round": number - 1,
+        "ballot_count": len(prior), "ballots": _ballot_basis(prior, ordinals),
+    }, start, number)
+
+
+def validate_voter_prior_ballots(value, start, number):
+    if not isinstance(value, dict) or value.keys() != {
+        "source_seal_sequence", "source_round", "ballot_count", "ballots",
+    }:
+        raise ValueError("Invalid voter prior ballot admission")
+    seal, source_round, count, rows = (
+        value[key] for key in ("source_seal_sequence", "source_round", "ballot_count", "ballots")
+    )
+    if (
+        not _count(seal, 1) or seal >= start or not _count(source_round, 1) or source_round + 1 != number
+        or not _count(count, 1) or not isinstance(rows, list) or len(rows) != min(count, MAX_BALLOTS)
+    ):
+        raise ValueError("Invalid voter prior ballot coverage")
+    seats = set()
+    for row in rows:
+        if (
+            not isinstance(row, dict) or row.keys() != {"seat", "state"} or not _count(row["seat"], 1)
+            or row["seat"] in seats or row["state"] not in _BALLOT_STATES
+        ):
+            raise ValueError("Invalid voter prior ballot state")
+        seats.add(row["seat"])
+    return value
+
+
 def facilitator_input_basis(sequence, source_seal, source_round, material, ordinals, *, blind_swarm=None):
     prior = material["previous_round"]
     passages = material.get("source_passages", ())
@@ -190,7 +223,7 @@ def validate_facilitator_input_basis(basis):
         if (
             not isinstance(row, dict) or row.keys() != {"seat", "state"}
             or not _count(row["seat"], 1) or row["seat"] != seat
-            or row["state"] not in ("included", "withheld", "no_ballot")
+            or row["state"] not in _BALLOT_STATES
         ):
             raise ValueError("Invalid facilitator ballot state")
     if ballot_count == len(ballots) and not any(row["state"] == "included" for row in ballots):
@@ -236,7 +269,7 @@ def _ballot_observation(observation, basis, *, adapter_matches=None):
         return {"state": "admission_unavailable"}
     rows, admitted = observation["ballots"], basis["ballots"]
     if len(rows) != len(admitted):
-        raise ValueError("Ballot observations differ from the recorded facilitator admission")
+        raise ValueError("Ballot observations differ from the recorded Council admission")
     count = observation["prepared_count"] if adapter_matches is not None else observation["wire_count"]
     outside = observation["unadmitted_count"]
     if (len(rows) == basis["ballot_count"] and all(row["status"] != "ambiguous" for row in rows)
@@ -256,10 +289,12 @@ def inspect_council_inputs(trace, selector: str) -> dict:
     from wairu.sessions.trace_council_wire import (
         PREPARED_BALLOTS,
         PREPARED_PASSAGES,
+        PREPARED_VOTER_BALLOTS,
         WIRE_BALLOTS,
         WIRE_FINDINGS,
         WIRE_GRANT_SCOPE,
         WIRE_PASSAGES,
+        WIRE_VOTER_BALLOTS,
     )
 
     number, attempt = _select_attempt(trace.get("provider_attempts", ()), selector)
@@ -295,17 +330,20 @@ def inspect_council_inputs(trace, selector: str) -> dict:
                 or any(row != {"status": "matched", "position": pos} for pos, row in enumerate(rows, 1))
             ):
                 raise ValueError("Prepared passages conflict with the verified brief")
-    adapter_ballots = attempt.get(PREPARED_BALLOTS)
+    prior = attempt.get(VOTER_PRIOR_BALLOTS)
+    ballot_basis = basis if participant == "facilitator" else prior
+    ballot_key = WIRE_BALLOTS if participant == "facilitator" else WIRE_VOTER_BALLOTS
+    adapter_ballots = attempt.get(PREPARED_BALLOTS if participant == "facilitator" else PREPARED_VOTER_BALLOTS)
     if adapter_ballots is not None:
-        adapter_ballots = _ballot_observation(adapter_ballots, basis, adapter_matches=matches)
+        adapter_ballots = _ballot_observation(adapter_ballots, ballot_basis, adapter_matches=matches)
     wire = []
     wire_ballots = []
     wire_findings = []
     admitted_findings = basis.get("blind_findings") if basis else None
     for exchange in attempt.get("http", {}).get("exchanges", ()):
         request = exchange["request"]
-        if ballots := request.get(WIRE_BALLOTS):
-            wire_ballots.append({"exchange": exchange["exchange"], **_ballot_observation(ballots, basis)})
+        if ballots := request.get(ballot_key):
+            wire_ballots.append({"exchange": exchange["exchange"], **_ballot_observation(ballots, ballot_basis)})
         if findings := request.get(WIRE_FINDINGS):
             if findings["state"] == "observed":
                 if admitted_findings is None:
@@ -350,6 +388,7 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         **({"participant": "facilitator"} if participant == "facilitator" else {"seat": attempt["seat"]}),
         "status": status, "basis": basis, "adapter_slots": matches,
         **({CODE_SEARCH_RANKS: attempt[CODE_SEARCH_RANKS]} if CODE_SEARCH_RANKS in attempt else {}),
+        **({VOTER_PRIOR_BALLOTS: prior} if prior is not None else {}),
         **({"adapter_passages": prepared} if prepared is not None else {}),
         **({"adapter_ballots": adapter_ballots} if adapter_ballots is not None else {}),
         **({"wire_exchanges": wire} if wire else {}),
@@ -358,11 +397,13 @@ def inspect_council_inputs(trace, selector: str) -> dict:
     }
 
 
-def _recorded_facilitator_ballots(events, basis, packet, grants, ordinals):
+def _recorded_projected_ballots(events, basis, packet, grants, ordinals):
     from wairu.sessions.council import ballot_projection
 
     source_seal = basis["source_seal_sequence"]
-    [seal] = [event["body"] for event in events if event["seq"] == source_seal]
+    [seal] = [event["body"] for event in events if event["seq"] == source_seal and event["kind"] == "round.sealed"]
+    if seal["round"] != basis["source_round"]:
+        raise ValueError("The recorded source seal belongs to a different round")
     if "decision" in seal:
         records = seal["decision"]["seats"]
     else:
@@ -434,6 +475,16 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
         code_ranks = council_code_search_ranks(packet, name, grants, basis["passages"])
         if CODE_SEARCH_RANKS in report and report[CODE_SEARCH_RANKS] != code_ranks:
             raise ValueError("The trace code search ranks differ from the recorded seat grants")
+        if prior := report.get(VOTER_PRIOR_BALLOTS):
+            if opening.get("source_protocol") in LINKED_BLIND_SWARM_PROTOCOLS:
+                raise ValueError("This voter admission uses a different ballot protocol")
+            try:
+                recorded = _recorded_projected_ballots(events, prior, packet, grants, timeline.roster)
+                expected = _ballot_basis(recorded, timeline.roster)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("The voter's recorded source seal is unavailable") from exc
+            if len(recorded) != prior["ballot_count"] or expected != prior["ballots"]:
+                raise ValueError("The trace ballot coverage differs from the recorded voter admission")
     else:
         name = "Facilitator"
         if (start.get("source_seal_sequence") != basis["source_seal_sequence"]
@@ -449,7 +500,7 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
         if len(grants) != basis["passage_count"] or expected != basis["passages"]:
             raise ValueError("The trace passage coverage differs from the recorded common grants")
         try:
-            prior = _recorded_facilitator_ballots(events, basis, packet, grants, timeline.roster)
+            prior = _recorded_projected_ballots(events, basis, packet, grants, timeline.roster)
             expected_ballots = _ballot_basis(prior, timeline.roster)
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("The facilitator's recorded ballot coverage is unavailable") from exc
@@ -503,6 +554,11 @@ def format_council_inputs(report: dict) -> str:
         else:
             label = "bound Grimoire role" if basis["system_origin"] == "bound_role" else "base role"
             lines.append(f"Seat start #{basis['seat_started_sequence']} · {label} · {basis['passage_count']} passages")
+            if prior := report.get(VOTER_PRIOR_BALLOTS):
+                lines.append(
+                    f"Source round {prior['source_round']} seal #{prior['source_seal_sequence']} · "
+                    f"{prior['ballot_count']} prior ballot records"
+                )
     if slots := report["adapter_slots"]:
         for slot in _SLOTS:
             row = slots[slot]
@@ -525,9 +581,10 @@ def format_council_inputs(report: dict) -> str:
                              f"generation {row['generation']}{receipt}")
         if facilitator:
             lines.append(f"Previous round · {basis['ballot_count']} ballot records · {basis['passage_count']} common passages")
-            for row in basis["ballots"]:
+        if ballot_basis := basis if facilitator else report.get(VOTER_PRIOR_BALLOTS):
+            for row in ballot_basis["ballots"]:
                 lines.append(f"  Seat {row['seat']} · {row['state'].replace('_', ' ')}")
-            if omitted := basis["ballot_count"] - len(basis["ballots"]):
+            if omitted := ballot_basis["ballot_count"] - len(ballot_basis["ballots"]):
                 lines.append(f"  {omitted} more ballot records")
         description = "Common passage" if facilitator else "Grant"
         for ordinal, row in enumerate(basis["passages"], 1):

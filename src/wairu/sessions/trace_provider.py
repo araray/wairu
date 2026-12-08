@@ -13,14 +13,17 @@ from wairu.sessions.trace_context import (
 )
 from wairu.sessions.trace_council_inputs import (
     CODE_SEARCH_RANKS,
+    VOTER_PRIOR_BALLOTS,
     validate_code_search_ranks,
     validate_council_input_basis,
     validate_council_input_matches,
     validate_facilitator_input_basis,
+    validate_voter_prior_ballots,
 )
 from wairu.sessions.trace_council_wire import (
     PREPARED_BALLOTS,
     PREPARED_PASSAGES,
+    PREPARED_VOTER_BALLOTS,
     validate_prepared_ballots,
     validate_prepared_passages,
 )
@@ -269,8 +272,14 @@ class ProviderProjection:
             participant != "seat" or phase != "resolved" or "council_input_basis" not in row
         ):
             raise ValueError("Code search ranks require a recorded Council seat grant")
+        if VOTER_PRIOR_BALLOTS in row and (
+            participant != "seat" or phase != "resolved" or "council_input_basis" not in row
+        ):
+            raise ValueError("Prior ballots require a recorded Council seat admission")
         if PREPARED_BALLOTS in row and participant != "facilitator":
             raise ValueError("Prepared ballots require a facilitator attempt")
+        if PREPARED_VOTER_BALLOTS in row and participant != "seat":
+            raise ValueError("Prepared voter ballots require a seat attempt")
         for role, prefix, validate_basis in (
             ("seat", "council_input", validate_council_input_basis),
             ("facilitator", "facilitator_input", validate_facilitator_input_basis),
@@ -288,6 +297,12 @@ class ProviderProjection:
                     ranks = validate_code_search_ranks(row[CODE_SEARCH_RANKS], basis["passages"])
                     if self.include_context:
                         item[CODE_SEARCH_RANKS] = ranks
+                if role == "seat" and VOTER_PRIOR_BALLOTS in row:
+                    prior = validate_voter_prior_ballots(
+                        row[VOTER_PRIOR_BALLOTS], basis["seat_started_sequence"], scope["round"],
+                    )
+                    if self.include_context:
+                        item[VOTER_PRIOR_BALLOTS] = prior
                 item["council_inputs_available"] = True
             if matches_key in row:
                 if scope.get("participant") != role or phase != "adapter_entered":
@@ -296,7 +311,8 @@ class ProviderProjection:
                 if self.include_context:
                     item[matches_key] = matches
             for key, validate in (
-                (PREPARED_PASSAGES, validate_prepared_passages), (PREPARED_BALLOTS, validate_prepared_ballots),
+                (PREPARED_PASSAGES, validate_prepared_passages),
+                (PREPARED_BALLOTS if role == "facilitator" else PREPARED_VOTER_BALLOTS, validate_prepared_ballots),
             ):
                 if key not in row or participant != role:
                     continue

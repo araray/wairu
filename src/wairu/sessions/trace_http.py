@@ -12,6 +12,7 @@ from wairu.sessions.trace_council_wire import (
     WIRE_FINDINGS,
     WIRE_GRANT_SCOPE,
     WIRE_PASSAGES,
+    WIRE_VOTER_BALLOTS,
     validate_wire_ballots,
     validate_wire_findings,
     validate_wire_grant_scope,
@@ -131,6 +132,8 @@ class HttpProjection:
             raise ValueError("Invalid council HTTP evidence boundary")
         if WIRE_BALLOTS in row and scope.get("participant") != "facilitator":
             raise ValueError("HTTP ballots require a facilitator attempt")
+        if WIRE_VOTER_BALLOTS in row and scope.get("participant") != "seat":
+            raise ValueError("HTTP voter ballots require a seat attempt")
         if attempt["exchange_limit"] or (attempt["exchanges"] and number < max(attempt["exchanges"])):
             raise ValueError("Inconsistent HTTP exchange ordering")
         if phase == "exchange_limit":
@@ -162,7 +165,10 @@ class HttpProjection:
             grant_scope = validate_wire_grant_scope(row[WIRE_GRANT_SCOPE], evidence)
             if self.include_context:
                 fields[WIRE_GRANT_SCOPE] = grant_scope
-        for key, validate in ((WIRE_FINDINGS, validate_wire_findings), (WIRE_BALLOTS, validate_wire_ballots)):
+        for key, validate in (
+            (WIRE_FINDINGS, validate_wire_findings), (WIRE_BALLOTS, validate_wire_ballots),
+            (WIRE_VOTER_BALLOTS, validate_wire_ballots),
+        ):
             if key not in row:
                 continue
             sample = validate(row[key])

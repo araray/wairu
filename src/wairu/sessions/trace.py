@@ -44,13 +44,15 @@ from wairu.sessions.trace_context import (
     format_preparation_changes,
     manifest_fields,
 )
-from wairu.sessions.trace_council_inputs import CODE_SEARCH_RANKS
+from wairu.sessions.trace_council_inputs import CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS
 from wairu.sessions.trace_council_wire import (
     MAX_WIRE_REQUEST,
     PREPARED_BALLOTS,
     PREPARED_PASSAGES,
+    PREPARED_VOTER_BALLOTS,
     WIRE_BALLOTS,
     WIRE_FIELDS,
+    WIRE_VOTER_BALLOTS,
     make_brief_probe,
     make_wire_probe,
     prepared_ballots,
@@ -562,6 +564,8 @@ class TraceRecorder:
         catalog_probe = None
         finding_count = None
         ballot_count = None
+        basis = council_inputs[0] if council_inputs is not None else None
+        voter_prior = basis.get(VOTER_PRIOR_BALLOTS) if basis is not None else None
         wire_requests = {}
         prepared = {}
 
@@ -569,7 +573,8 @@ class TraceRecorder:
             evidence = brief_probe(text)
             fields = {PREPARED_PASSAGES: prepared_passages(evidence)}
             if WIRE_BALLOTS in evidence:
-                fields[PREPARED_BALLOTS] = prepared_ballots(evidence[WIRE_BALLOTS])
+                key = PREPARED_VOTER_BALLOTS if voter_prior is not None else PREPARED_BALLOTS
+                fields[key] = prepared_ballots(evidence[WIRE_BALLOTS])
             prepared[attempt_id] = fields
 
         def observe_body(observation):
@@ -605,6 +610,8 @@ class TraceRecorder:
                         ))
                     if catalog_probe is not None:
                         fields[WIRE_TOOL_CATALOG] = {"state": unavailable}
+                if voter_prior is not None and WIRE_BALLOTS in fields:
+                    fields[WIRE_VOTER_BALLOTS] = fields.pop(WIRE_BALLOTS)
             return self._event(HTTP_KIND, **context, **fields)
 
         policy = probe = None
@@ -626,10 +633,10 @@ class TraceRecorder:
                 inspect_wire = self._http_key is not None and "http_body_observer" in supported
                 if (council_inputs is not None and self._context_key is not None
                         and (inspect_wire or "prepared_query_observer" in supported)):
-                    basis, _, brief = council_inputs
+                    _, _, brief = council_inputs
                     try:
                         finding_count = basis.get("blind_findings", {}).get("count")
-                        ballot_count = basis.get("ballot_count")
+                        ballot_count = (voter_prior or basis).get("ballot_count")
                         brief_probe = make_brief_probe(
                             self._context_key, brief, basis["passage_count"],
                             finding_count=finding_count, ballot_count=ballot_count,
@@ -696,10 +703,9 @@ class TraceRecorder:
                     policy = AttemptContextPolicy(key, PUBLIC_TOOLS, **options)
 
         # The callback retains only the bounded basis and keyed expectations.
-        basis = council_inputs[0] if council_inputs is not None else None
         code_ranks = basis.get(CODE_SEARCH_RANKS) if basis is not None else None
-        if code_ranks is not None:
-            basis = {key: value for key, value in basis.items() if key != CODE_SEARCH_RANKS}
+        if basis is not None:
+            basis = {key: value for key, value in basis.items() if key not in {CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS}}
         input_prefix = "facilitator_input" if context.get("participant") == "facilitator" else "council_input"
         draft = self._draft_context if self._context_bindings.get("step") == 0 else None
 
@@ -712,6 +718,8 @@ class TraceRecorder:
                 fields[f"{input_prefix}_basis"] = basis
                 if code_ranks is not None:
                     fields[CODE_SEARCH_RANKS] = code_ranks
+                if voter_prior is not None:
+                    fields[VOTER_PRIOR_BALLOTS] = voter_prior
             if self._context_key is not None and (manifest := getattr(observation, "context_manifest", None)) is not None:
                 try:
                     fields["context_manifest"] = manifest_fields(manifest)
@@ -1091,7 +1099,7 @@ class TraceProjection:
                 raise ValueError("HTTP observation requires an opted-in provider trace")
             input_fields = {"council_input_basis", "council_input_matches",
                             "facilitator_input_basis", "facilitator_input_matches", PREPARED_PASSAGES, PREPARED_BALLOTS,
-                            CODE_SEARCH_RANKS}
+                            CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS, PREPARED_VOTER_BALLOTS}
             if (input_fields & row.keys()) and (
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):
