@@ -317,8 +317,13 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             command(*retry, cut=True, cut_boundary="recovery")
             assert model.phases == stopped_at
             if sent:
-                _, writer_action = command("swarm", "recovery", batch["id"])["workers"]
-                assert not writer_action["retry_unknown"] and "saved approval" in writer_action["reason"]
+                recovery = command("swarm", "recovery", batch["id"])
+                _, writer_action = recovery["workers"]
+                assert writer_action["action"] == "resume" and writer_action["retry_unknown"] is False
+                assert any(
+                    choice["action"] == "resume" and choice["members"] == [2] and choice["retry_unknown"] is False
+                    for choice in recovery["choices"]
+                )
             roster = command("swarm", "resume", batch["id"], "--generation", "2", "--member", "2")
             generation = 3
         else:
