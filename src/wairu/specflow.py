@@ -206,9 +206,19 @@ class SpecProject:
                 "schema_name": schema if isinstance(schema, str) else None, "unsupported": unsupported}
 
     def inventory(self, path: Path) -> dict:
+        metadata = self.compatibility(path)
+        graph = None
+        if self.framework == "openspec" and "schema" in metadata["unsupported"]:
+            from wairu.spec_openspec_schema import artifact_graph
+
+            graph = artifact_graph(self, path, metadata["schema_name"])
+            if graph:
+                metadata["unsupported"].remove("schema")
         names = OPEN_SPEC_ARTIFACTS if self.framework == "openspec" else SPEC_KIT_ARTIFACTS
         paths = [path / name for name in names]
-        if self.framework == "openspec":
+        if graph:
+            paths = sorted({Path(row["path"]) for artifact in graph["artifacts"] for row in artifact["files"]})
+        elif self.framework == "openspec":
             paths.extend(path / "specs" / name / "spec.md" for name in self.directories(path / "specs"))
         else:
             for directory in ("contracts", "checklists"):
@@ -229,10 +239,12 @@ class SpecProject:
                 tasks = task_counts(data.decode("utf-8"))
             if re.search(rb"^(?:<{7}|>{7})(?:[ \t]|$)", data, re.MULTILINE):
                 issues.append({"code": "conflict_markers", "path": source.as_posix()})
-        metadata = self.compatibility(path)
         result = {"id": path.name, "path": path.as_posix(), "artifacts": artifacts,
                   "tasks": tasks, "issues": issues, **metadata}
-        if self.framework == "openspec":
+        if graph:
+            result["artifact_graph"] = graph
+            result["planning_complete"] = all(row["status"] == "done" for row in graph["artifacts"])
+        elif self.framework == "openspec":
             observed = {Path(artifact["path"]).name for artifact in artifacts}
             result["planning_complete"] = set(OPEN_SPEC_ARTIFACTS).issubset(observed) and (
                 "spec.md" in observed or self.metadata(path / ".openspec.yaml").get("skip_specs") is True
@@ -306,6 +318,10 @@ def status(cwd: Path, settings: SpecSettings, framework: str | None = None, *,
                         row["items"].append(project.inventory(path))
                     except SpecError as exc:
                         row["issues"].append({"path": path.as_posix(), "code": exc.code, "message": str(exc)})
+                if "schema" in row["unsupported"] and any(
+                    item.get("artifact_graph") and item["schema_name"] == row["schema_name"] for item in row["items"]
+                ):
+                    row["unsupported"].remove("schema")
                 if not archived:
                     try:
                         row["active_item"] = project.select_item(None).as_posix()
@@ -372,6 +388,9 @@ def display_status(snapshot: dict) -> str:
             tasks = item["tasks"]
             detail = f" · {tasks['completed']}/{tasks['total']} tasks" if tasks else ""
             lines.append(f"  {item['id']}{detail}")
+            if graph := item.get("artifact_graph"):
+                states = " · ".join(f"{row['id']} {row['status']}" for row in graph["artifacts"])
+                lines.append(f"    Schema {graph['name']}@{graph['version']} · {states}")
             if check := item.get("verification"):
                 lines.append(f"    Last verifier · {required_check_summary(check)} · turn {check['turn_id']}")
                 task_completion = check.get("task_completion")

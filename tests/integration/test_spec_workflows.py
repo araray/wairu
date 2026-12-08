@@ -240,12 +240,19 @@ def test_spec_swarm_records_exact_task_sources_and_reuses_submission(tmp_path, f
 
 @pytest.mark.parametrize("framework,action,target", [
     ("openspec", "propose", "openspec/changes/workflow-check/proposal.md"),
+    ("openspec", "continue", "openspec/changes/workflow-check/contracts/v1/exchange.md"),
     ("speckit", "plan", "specs/001-workflow-check/plan.md"),
 ])
 def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework, action, target):
     project = tmp_path / "project"
     project.mkdir()
-    if framework == "openspec":
+    custom = action == "continue"
+    rejected = "openspec/changes/workflow-check/readiness.md" if custom else "unrelated.txt"
+    if custom:
+        from tests.unit.test_specflow import write_custom_openspec
+
+        write_custom_openspec(project)
+    elif framework == "openspec":
         (project / "openspec").mkdir()
         (project / "openspec/config.yaml").write_text("schema: spec-driven\n")
     else:
@@ -267,14 +274,17 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
                 assert json.loads(pair[-1][1])["created"] is True, pair
                 return "The specification artifact is written."
             assert "patch_file" in schemas and "run_command" not in schemas
+            if custom:
+                assert any("Contract template" in message.get("content", "") for message in messages)
             assert "expected_revision" in schemas["patch_file"]["required"]
             revision_schema = schemas["patch_file"]["properties"]["expected_revision"]
             assert "read_file_lines" in revision_schema["description"] and "default" not in revision_schema
             if pair := fixture.native_feedback(messages, "out-of-scope"):
-                assert "outside the admitted spec workflow artifacts" in pair[-1][1], pair
+                detail = "outside the selected OpenSpec artifact output" if custom else "outside the admitted spec workflow artifacts"
+                assert detail in pair[-1][1], pair
                 return "in-scope", "patch_file", {"path": target, "old_string": "",
                                                   "new_string": "# Workflow check\n", "expected_revision": "absent"}
-            return "out-of-scope", "patch_file", {"path": "unrelated.txt", "old_string": "",
+            return "out-of-scope", "patch_file", {"path": rejected, "old_string": "",
                                                  "new_string": "Forbidden\n", "expected_revision": "absent"}
 
     model = Model()
@@ -288,11 +298,20 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
         result = json.loads(output)
         assert result["response"] == "The specification artifact is written."
         assert (project / target).read_text() == "# Workflow check\n"
-        assert not (project / "unrelated.txt").exists()
+        assert not (project / rejected).exists()
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [opening] = journal.events(str(project), "coding", result["turn_id"], limit=1)
         scope = opening["body"]["spec_workflow_scope"]
-        assert scope["directories"] == [Path(target).parent.as_posix()]
+        if custom:
+            assert not scope["directories"] and not scope["files"]
+            assert scope["openspec_artifact"]["output"] == "contracts/**/*.md"
+            code, expired, output, error = fixture.invoke(
+                cli, [*flags[:2], "spec", "context", "openspec", "continue", "--json"], env, project, 25,
+            )
+            assert code == 0 and not expired, (output, error)
+            assert json.loads(output)["custom_openspec"]["artifact"]["id"] == "readiness"
+        else:
+            assert scope["directories"] == [Path(target).parent.as_posix()]
         total = len(model.requests)
         resumed = [*flags[:2], "--resume-turn", result["turn_id"], "--engine", "lite", "--provider", "deepseek",
                    "--model", fixture.MODEL, "--allowed-tools", "patch_file,run_command", "--output-format", "json"]

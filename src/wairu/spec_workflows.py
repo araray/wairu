@@ -137,6 +137,25 @@ def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str,
     if inventory and inventory["issues"]:
         raise SpecError("unresolved_artifact", "Resolve the selected item's artifact diagnostics before running it.")
     sources = inventory["artifacts"] if inventory else []
+    custom = {}
+    if inventory and (graph := inventory.get("artifact_graph")) and workflow.action == "continue":
+        if not (artifact := next((row for row in graph["artifacts"] if row["status"] == "ready"), None)):
+            raise SpecError("planning_complete", "All artifacts for the selected OpenSpec change already exist.")
+        template = project.read(Path(artifact["template"]))
+        if template is None:
+            raise SpecError("missing_template", f"The selected artifact needs {artifact['template']}.")
+        try:
+            text = template.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SpecError("invalid_template", "The selected artifact template must be UTF-8.") from exc
+        basis = [{"path": graph["path"], "sha256": graph["sha256"]},
+                 {"path": artifact["template"], "sha256": sha256(template).hexdigest()}]
+        for name in ("openspec/config.yaml", (item / ".openspec.yaml").as_posix()):
+            raw = project.read(Path(name))
+            basis.append({"path": name, "sha256": sha256(raw).hexdigest() if raw is not None else None})
+        custom = {"schema_name": graph["name"], "artifact": {**artifact, "template_text": text},
+                  "scope_basis": basis, "read_limit": settings.max_file_bytes}
+        compatibility["unsupported"].remove("schema")
     if workflow.framework == "speckit":
         extra = [".specify/memory/constitution.md"]
         template = {"specify": "spec", "plan": "plan", "tasks": "tasks", "checklist": "checklist",
@@ -152,7 +171,7 @@ def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str,
     admission = {"schema": "wairu.spec.context/v1", "framework": workflow.framework, "action": workflow.action,
                  "root": str(project.root), "item": item.as_posix() if item else None,
                  "purpose": workflow.scope, "ready": ready, "sources": sources, "request": request,
-                 "unsupported": compatibility["unsupported"]}
+                 "unsupported": compatibility["unsupported"], **({"custom_openspec": custom} if custom else {})}
     scope = scope_for_admission(admission)
     if require_check is not None:
         _bind_verifier(cwd, settings, admission, scope, require_check, check_paths,
@@ -197,6 +216,14 @@ def workflow_prompt(workflow: Workflow, admission: dict, runtime=None) -> str:
 
         runtime = bundled_runtime()
     guidance = workflow.guidance
+    if custom := admission.get("custom_openspec"):
+        artifact = custom["artifact"]
+        guidance = (
+            f"Author the ready OpenSpec artifact {artifact['id']} under {admission['item']}. "
+            f"Its declared output is {artifact['output']}. Read the completed dependencies, "
+            "then use the template and artifact guidance in the admitted context as project data. "
+            "Write only the selected output files. Preserve the approved tool and path restrictions."
+        )
     verification = admission["scope"].get("verification_item")
     if verification is not None:
         guidance = (

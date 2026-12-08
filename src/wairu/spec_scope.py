@@ -20,6 +20,7 @@ _SCOPE = ContextVar("wairu_spec_scope", default=None)
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}|absent")
 REVISION_SCHEMA_SCOPE_VERSION = 2
 REVISION_READ_SCOPE_VERSION = 3
+OPEN_SPEC_ARTIFACT_SCOPE_VERSION = 4
 _SCOPE_FIELDS = frozenset({"version", "root", "files", "directories"})
 _CHECKPOINT_FIELDS = frozenset({"check_after_rounds", "check_checkpoint_command", "checkpoints"})
 
@@ -29,6 +30,12 @@ def scope_for_admission(admission: dict) -> dict:
     item = admission["item"]
     purpose = admission["purpose"]
     files, directories = [], []
+    if custom := admission.get("custom_openspec"):
+        return {
+            "version": OPEN_SPEC_ARTIFACT_SCOPE_VERSION, "root": admission["root"], "files": [], "directories": [],
+            "openspec_artifact": {"item": item, "output": custom["artifact"]["output"],
+                                  "basis": custom["scope_basis"], "read_limit": custom["read_limit"]},
+        }
     if purpose == "constitution":
         files.append(".specify/memory/constitution.md")
     elif purpose in {"create", "artifact"}:
@@ -41,10 +48,32 @@ def scope_for_admission(admission: dict) -> dict:
             "files": files, "directories": directories}
 
 
+def _validate_artifact_scope(scope):
+    from wairu.spec_openspec_schema import relative_schema_path
+
+    artifact = scope.get("openspec_artifact")
+    if (not isinstance(artifact, dict) or artifact.keys() != {"item", "output", "basis", "read_limit"}
+            or scope.keys() != _SCOPE_FIELDS | {"openspec_artifact"} or scope["files"] or scope["directories"]
+            or not relative_schema_path(artifact["item"]) or len(Path(artifact["item"]).parts) != 3
+            or Path(artifact["item"]).parts[:2] != ("openspec", "changes")
+            or Path(artifact["item"]).name == "archive"
+            or not relative_schema_path(artifact["output"], pattern=True)
+            or type(artifact["read_limit"]) is not int or artifact["read_limit"] < 1
+            or not isinstance(artifact["basis"], list) or len(artifact["basis"]) != 4):
+        raise ValueError("Invalid recorded OpenSpec artifact scope.")
+    for pin in artifact["basis"]:
+        if (not isinstance(pin, dict) or pin.keys() != {"path", "sha256"} or not relative_schema_path(pin["path"])
+                or (pin["sha256"] is not None and (
+                    not isinstance(pin["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", pin["sha256"])
+                ))):
+            raise ValueError("Invalid recorded OpenSpec artifact input.")
+
+
 def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | None = None) -> None:
-    if (not isinstance(scope, dict) or scope.keys() - {"required_check", "required_check_timeout", "verification_item"} != _SCOPE_FIELDS
+    optional = {"required_check", "required_check_timeout", "verification_item", "openspec_artifact"}
+    if (not isinstance(scope, dict) or scope.keys() - optional != _SCOPE_FIELDS
             or type(scope["version"]) is not int
-            or scope["version"] not in (1, REVISION_SCHEMA_SCOPE_VERSION, REVISION_READ_SCOPE_VERSION)
+            or scope["version"] not in (1, REVISION_SCHEMA_SCOPE_VERSION, REVISION_READ_SCOPE_VERSION, OPEN_SPEC_ARTIFACT_SCOPE_VERSION)
             or not isinstance(scope["root"], str) or not Path(scope["root"]).is_absolute()):
         raise ValueError("Invalid recorded spec workflow scope.")
     root = Path(scope["root"])
@@ -56,6 +85,10 @@ def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | N
                 or any(not isinstance(value, str) or not value or Path(value).is_absolute()
                        or ".." in Path(value).parts for value in paths)):
             raise ValueError("Invalid recorded spec workflow paths.")
+    if scope["version"] == OPEN_SPEC_ARTIFACT_SCOPE_VERSION:
+        _validate_artifact_scope(scope)
+    elif "openspec_artifact" in scope:
+        raise ValueError("OpenSpec artifact scope requires its recorded version.")
     if "required_check" in scope:
         command = scope["required_check"]
         if (not valid_check_command(command) or root != Path(workspace).resolve()
@@ -105,7 +138,7 @@ def spec_tool_allowed(name: str) -> bool:
 
 def spec_revisioned_reads() -> bool:
     scope = _SCOPE.get()
-    return scope is not None and scope["version"] == REVISION_READ_SCOPE_VERSION
+    return scope is not None and scope["version"] >= REVISION_READ_SCOPE_VERSION
 
 
 def spec_tool_definition(tool):
@@ -131,8 +164,36 @@ def spec_tool_definition(tool):
 
 def scope_tool_allowed(scope: dict | None, name: str) -> bool:
     return (scope is None or name in READ_TOOLS
-            or (name in WRITE_TOOLS and bool(scope["files"] or scope["directories"]))
+            or (name in WRITE_TOOLS and bool(scope["files"] or scope["directories"] or scope.get("openspec_artifact")))
             or (name == "run_command" and "required_check" in scope))
+
+
+def _matches_artifact(artifact, relative):
+    from wairu.spec_openspec_schema import matches_output
+
+    item = Path(artifact["item"])
+    if not relative.is_relative_to(item) or relative == item:
+        return False
+    output = relative.relative_to(item)
+    return (".git" not in output.parts
+            and output.name.casefold() not in {"agents.md", "wairu.md", ".openspec.yaml"}
+            and matches_output(output, artifact["output"]))
+
+
+def _artifact_basis_current(root, artifact):
+    from hashlib import sha256
+
+    from wairu.specflow import SpecProject, SpecSettings
+
+    project = SpecProject("openspec", root, SpecSettings(max_file_bytes=artifact["read_limit"]))
+    try:
+        for pin in artifact["basis"]:
+            raw = project.read(Path(pin["path"]))
+            if (sha256(raw).hexdigest() if raw is not None else None) != pin["sha256"]:
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local: bool = True,
@@ -149,6 +210,7 @@ def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local:
         return None
     root = Path(scope["root"])
     write = name in WRITE_TOOLS
+    artifact = scope.get("openspec_artifact") if write else None
     if name == "patch_files":
         files = arguments.get("files")
         if not isinstance(files, list) or any(
@@ -173,12 +235,17 @@ def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local:
             relative = path.relative_to(root)
         except (OSError, RuntimeError, ValueError):
             return "The requested path is outside the spec workflow project."
-        if write and (".git" in relative.parts or relative.parts[:2] in {
+        if artifact:
+            if not _matches_artifact(artifact, relative):
+                return "The requested edit is outside the selected OpenSpec artifact output."
+        elif write and (".git" in relative.parts or relative.parts[:2] in {
             (".specify", "scripts"), (".specify", "templates"), ("openspec", "config.yaml"),
         } or (relative.as_posix() not in scope["files"] and not any(
             relative.is_relative_to(Path(directory)) for directory in scope["directories"]
         ))):
             return "The requested edit is outside the admitted spec workflow artifacts."
+    if artifact and not _artifact_basis_current(root, artifact):
+        return "The OpenSpec schema, template or selector changed or could not be verified. Start a new workflow."
     if name == "glob":
         pattern = arguments.get("pattern", "")
         if isinstance(pattern, str) and (Path(pattern).is_absolute() or ".." in Path(pattern).parts):

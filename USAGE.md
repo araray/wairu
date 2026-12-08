@@ -14025,6 +14025,14 @@ sending any request. Workflow turns use the Lite file tools with the
 existing approval policy. The recorded scope follows the turn across
 recovery. Planning writes stay within the selected artifacts.
 
+For an existing change with a repository-local OpenSpec schema under
+`openspec/schemas/NAME/`, use `/opsx:continue --item CHANGE` to author
+the next ready artifact. Preview the dependency decision, template and
+permitted output with `wairu spec context openspec continue --item CHANGE`.
+Wairu checks the schema, template and selector revisions before admitting
+a write to that output. After the artifact exists, the next invocation
+can select its dependent work.
+
 From the project root, `spec run openspec apply` and `spec run speckit implement`
 accept `--require-check COMMAND` to pin a single local verifier and reserve a
 tool round for it. Specify `--check-timeout SECONDS` to pin the timeout, or use

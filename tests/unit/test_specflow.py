@@ -22,6 +22,81 @@ def write(root: Path, path: str, text: str) -> None:
     file.write_text(text, encoding="utf-8")
 
 
+def write_custom_openspec(root):
+    item = "openspec/changes/workflow-check"
+    schema = "openspec/schemas/contract-led"
+    write(root, "openspec/config.yaml", "schema: spec-driven\n")
+    write(root, f"{item}/.openspec.yaml", "schema: contract-led\n")
+    write(root, f"{item}/intent.md", "# Verify a recovered exchange\n")
+    write(root, f"{schema}/schema.yaml", """name: contract-led
+version: 1
+artifacts:
+  - id: intent
+    generates: intent.md
+    description: Describe the change
+    template: intent.md
+  - id: contract
+    generates: "contracts/**/*.md"
+    description: Draft the transport contract
+    template: contract.md
+    requires: [intent]
+  - id: readiness
+    generates: readiness.md
+    description: Review readiness
+    template: readiness.md
+    requires: [contract]
+""")
+    for name in ("intent", "contract", "readiness"):
+        write(root, f"{schema}/templates/{name}.md", f"# {name.title()} template\n")
+    return item, schema
+
+
+@pytest.mark.asyncio
+async def test_custom_openspec_continue_selects_dependencies_and_pins_only_the_ready_output(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    item, schema = write_custom_openspec(tmp_path)
+    settings = SpecSettings()
+    workflow = workflow_for("openspec", "continue")
+    admission = prepare(tmp_path, settings, workflow, "Document the recovered exchange.")
+    custom = admission["custom_openspec"]
+    assert custom["schema_name"] == "contract-led"
+    assert custom["artifact"]["id"] == "contract" and custom["artifact"]["requires"] == ["intent"]
+    assert "# Contract template" in workflow_prompt(workflow, admission)
+    [snapshot] = inspect_item(tmp_path, settings, "openspec", None)["items"]
+    assert [row["status"] for row in snapshot["artifact_graph"]["artifacts"]] == ["done", "ready", "blocked"]
+    target = f"{item}/contracts/api/response.md"
+
+    class Dispatch:
+        @scoped_spec_turn
+        async def check(self, path, **kwargs):
+            return spec_call_error("patch_file", {"path": path, "expected_revision": "absent"}, workspace=tmp_path)
+
+    scope = {"spec_workflow_scope": admission["scope"]}
+    dispatch = Dispatch()
+    assert await dispatch.check(target, **scope) is None
+    assert await dispatch.check(f"{item}/contracts/response.md", **scope) is None
+    assert "outside" in await dispatch.check(f"{item}/readiness.md", **scope)
+    assert "outside" in await dispatch.check(f"{item}/contracts/AGENTS.md", **scope)
+    write(tmp_path, f"{schema}/templates/contract.md", "# Replacement template\n")
+    assert "changed" in await dispatch.check(target, **scope)
+    write(tmp_path, target, "# Saved contract\n")
+    fresh = prepare(tmp_path, settings, workflow, "Review readiness.")
+    assert fresh["custom_openspec"]["artifact"]["id"] == "readiness"
+
+
+@pytest.mark.parametrize(("old", "new", "message"), [
+    ("requires: [intent]", "requires: [missing]", "unknown artifact"),
+    ("requires: [intent]", "requires: [readiness]", "cycle"),
+    ('"contracts/**/*.md"', '"../outside.md"', "invalid ID, output"),
+])
+def test_custom_openspec_reports_invalid_graph_without_admitting_it(tmp_path, old, new, message):
+    _, schema = write_custom_openspec(tmp_path)
+    file = tmp_path / schema / "schema.yaml"
+    file.write_text(file.read_text().replace(old, new))
+    with pytest.raises(SpecError, match=message):
+        prepare(tmp_path, SpecSettings(), workflow_for("openspec", "continue"), "Check graph.")
+
+
 def test_spec_board_publishes_the_new_board_and_graph_atomically(tmp_path, monkeypatch):
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_tasks import read_board
