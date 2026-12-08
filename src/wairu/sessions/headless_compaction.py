@@ -6,6 +6,7 @@ import json
 import re
 from itertools import product
 
+from wairu.sessions.research_handoff import build_research_footer, strip_research_footer, valid_research_footer
 from wairu.sessions.saved_commands import (
     SAVED_COMMAND_TOOL,
     saved_command_roster,
@@ -115,6 +116,7 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"coalesce_worktree_history": True} if coalesce else {}),
             **({"worktree_archive_overflow": True} if preserve and policy.get("worktree_archive_overflow") else {}),
             **({"reopen_worker_reads": True} if not reactive and policy.get("rolling_reopen_text_reads") else {}),
+            **({"research_reference_bytes": policy["research_reference_bytes"]} if "research_reference_bytes" in policy else {}),
             **({"required_read_excerpt_bytes": policy["required_read_excerpt_bytes"]}
                if not reactive and "required_read_excerpt_bytes" in policy else {}),
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
@@ -165,6 +167,8 @@ def describe_rolling_compaction(decision):
         parts.append(f"{len(saved)} saved shell commands")
     if rows := decision.get("required_read_rows"):
         parts.append(f"{rows:,} retained required rows")
+    if references := decision.get("research_references"):
+        parts.append(f"{references:,} saved research references")
     if retired := decision.get("retired_read_sources"):
         parts.append(f"{len(retired)} retired source quotes")
     if reported := decision.get("prior_provider_prompt_tokens"):
@@ -241,6 +245,12 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
     if policy.get("preserve_worktree_reads"):
         fields.add("exact_read_pages")
         if type(count := body.get("exact_read_pages")) is not int or not 0 <= count < 2**53:
+            return False
+    if worker and "research_reference_bytes" in policy:
+        fields.add("research_references")
+        if not valid_research_footer(
+            body.get("text"), body.get("source_ids"), policy["research_reference_bytes"], body.get("research_references"),
+        ):
             return False
     refresh = "retired_read_sources" in body
     if refresh:
@@ -610,7 +620,16 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     after_guidance = _assignment_guidance(guidance, task) if retain_assignment else guidance
     if retain_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
         return None
-    prefix = base.text + "\n\n" if base else ""
+    prefix = base.text if base else ""
+    reference_bytes = policy.get("research_reference_bytes", 0) if worker else 0
+    research_footer, reference_count = "", 0
+    if reference_bytes:
+        prefix = strip_research_footer(prefix)
+        research_footer, reference_count = await asyncio.to_thread(
+            build_research_footer, covered, options.get("tools") or (), reference_bytes,
+        )
+    if prefix:
+        prefix += "\n\n"
     sources = covered[len(base.source_message_ids):] if base else covered
     coalesce = policy.get("coalesce_worktree_history", False)
     prior_sources = covered[:len(base.source_message_ids)] if base else ()
@@ -656,6 +675,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
     alias_repeats = not worker and byte_policy
     candidate_measurements = {}
+    footer_bytes = len(research_footer.encode())
 
     def fits_prompt(decision):
         return prompt_limit is None or decision["after_tokens"] <= prompt_limit
@@ -689,7 +709,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             try:
                 text, excerpts = await asyncio.to_thread(
                     _archive_extract if archive else _literal_extract, selected,
-                    budget if budget is not None else MAX_HANDOFF_BYTES - len(earlier_text.encode()),
+                    (MAX_HANDOFF_BYTES if budget is None else budget) - len(earlier_text.encode()) - footer_bytes,
                     head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
                     worktree_read_pages=pages,
                     required_read_excerpts=protected_reads,
@@ -704,7 +724,9 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     required_check=check_annotation,
                     **({"archive_notice": WORKTREE_ARCHIVE_NOTICE} if archive and worker else {}),
                 )
-                cut = {"source_ids": ids, "source_digest": digest, "text": earlier_text + text}
+                cut = {"source_ids": ids, "source_digest": digest, "text": earlier_text + text + research_footer}
+                if reference_bytes:
+                    cut["research_references"] = reference_count
                 if worker:
                     cut["retain_assignment"] = retain_assignment
                 if pages is not None:
