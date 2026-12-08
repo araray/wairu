@@ -50,12 +50,12 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             if session._tool_dispatcher is not None:
                 session._tool_dispatcher.remove_source(prior)
         return "Private Council tool disabled."
-    from wairu.sessions.council_research import RESEARCH_SELECTOR, research_receipt
+    from wairu.sessions.council_research import CONVERSATION_RESEARCH_SELECTOR, RESEARCH_SELECTOR, research_receipt
 
     usage = (
         "Use /council tool on PRESET --budget ID [--automatic] [--consultation] "
         "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] "
-        f"[--cite-receipt SEAT=RECEIPT#RANK or {RESEARCH_SELECTOR}] "
+        f"[--cite-receipt SEAT=RECEIPT#RANK, {RESEARCH_SELECTOR} or {CONVERSATION_RESEARCH_SELECTOR}] "
         "[--require-source-citations] [--parent-evidence-bytes N], or /council tool off."
     )
     if len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget":
@@ -135,7 +135,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     seat_seconds = limits["council_tool_seat_seconds"]
     members = [*preset.seats, *([preset.facilitator] if preset.facilitator else [])]
     selector = f"{preset.name}@{snapshot['sha256']}"
-    packet = await freeze_private_council_sources(limits, preset.seats, session.config_path)
+    packet = await freeze_private_council_sources(limits, preset.seats, session.config_path, conversation=source_session)
 
     def run_options(question, options, consultation=None):
         return {**_consultation_options(session, question, options, budget, selector, seat_seconds, members,

@@ -15,6 +15,7 @@ RESEARCH_SCHEMA = "wairu.council.research-passages.v1"
 RESEARCH_PROTOCOL = 17
 MIXED_RESEARCH_PROTOCOL = 18
 RESEARCH_SELECTOR = "SEAT=research:BATCH/TURN/RESULT"
+CONVERSATION_RESEARCH_SELECTOR = "SEAT=research:session/TURN/RESULT"
 _HASH = re.compile(r"[0-9a-f]{64}")
 _LIMIT = 65_536
 
@@ -50,6 +51,7 @@ def research_passage_reference(entry):
         "coordinate_basis": proof["coordinate_basis"],
         "extraction_text_start": proof["text_start"],
         "extraction_text_end": proof["text_end"],
+        **({"receipt_scope": "conversation"} if "conversation_sha256" in proof else {}),
     }
 
 
@@ -57,7 +59,12 @@ def _coordinate(address):
     batch, turn, sequence = address.removeprefix("research:").split("/")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", sequence) or int(sequence) >= 2**63:
         raise ValueError("Invalid result sequence")
-    return UUID(batch).hex, UUID(turn).hex, int(sequence)
+    authority = "session" if batch == "session" else UUID(batch).hex
+    return authority, UUID(turn).hex, int(sequence)
+
+
+def conversation_research_digest(conversation):
+    return contract_digest({"conversation": conversation})
 
 
 def _recorded_page(workspace, batch, turn_id, sequence):
@@ -78,6 +85,33 @@ def _recorded_page(workspace, batch, turn_id, sequence):
                 raise ValueError("Select a research result from an operator Swarm in this workspace.")
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded Swarm journal in this workspace.") from None
+    return _research_result(metadata, call, result)
+
+
+def _recorded_conversation_page(workspace, conversation, turn_id, sequence):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.conversation_index import INTERACTIVE_TURN
+    from wairu.sessions.journal import UninitializedJournal
+    from wairu.sessions.tool_inventory_receipts import verified_tool_result_in
+
+    try:
+        journal = default_journal()
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            row = db.execute(f"""
+                SELECT s.id FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                WHERE s.id=? AND s.workspace=? AND s.category='coding' AND s.parent=? AND {INTERACTIVE_TURN}
+            """, (turn_id, workspace, conversation)).fetchone()
+            if row is None:
+                raise ValueError("No matching recorded research turn in this conversation and workspace.")
+            turn = CodingReceipts(journal, workspace, turn_id, parent=conversation)
+            metadata, _, call, result = verified_tool_result_in(db, turn, sequence)
+    except (FileNotFoundError, UninitializedJournal):
+        raise ValueError("No recorded journal for this conversation.") from None
+    return _research_result(metadata, call, result)
+
+
+def _research_result(metadata, call, result):
     page = result.get("result")
     if (call["name"] != "research_read" or metadata["state"] != "succeeded" or not isinstance(page, dict)
             or page.get("status") != "success" or page.get("feedback_format") != RESEARCH_EVIDENCE_FEEDBACK):
@@ -123,7 +157,7 @@ async def _verify_archive(directory, page):
     }
 
 
-def research_entries(specs, seats, config_path, *, stop=None):
+def research_entries(specs, seats, config_path, *, stop=None, conversation=None):
     from wairu.config.resolver import resolve_config
     from wairu.sessions.council_sources import passage_type
     from wairu.sessions.swarm_submissions import operator_parent
@@ -131,11 +165,7 @@ def research_entries(specs, seats, config_path, *, stop=None):
     workspace = str(Path.cwd().resolve())
     _, store_dir = resolve_config(config_path).lookup(("wairu", "research", "host_store_dir"))
     if not isinstance(store_dir, str) or not store_dir:
-        raise ValueError("Configure wairu.research.host_store_dir for the original Swarm archive.")
-    namespace = hashlib.sha256(operator_parent(workspace).encode()).hexdigest()
-    directory = Path(store_dir).expanduser() / namespace
-    if not (directory / "snapshots.sqlite3").is_file():
-        raise ValueError("The operator Swarm research archive is unavailable.")
+        raise ValueError("Configure wairu.research.host_store_dir for the original research archive.")
     span_type = passage_type()
     entries, receipts = {}, {}
     grants = {seat: [] for seat in seats}
@@ -148,13 +178,28 @@ def research_entries(specs, seats, config_path, *, stop=None):
         try:
             coordinate = _coordinate(address)
         except ValueError:
-            raise ValueError(f"Use --cite-receipt {RESEARCH_SELECTOR}.") from None
+            allowed = f"{RESEARCH_SELECTOR} or {CONVERSATION_RESEARCH_SELECTOR}" if conversation else RESEARCH_SELECTOR
+            raise ValueError(f"Use --cite-receipt {allowed}.") from None
         if coordinate not in receipts:
-            page = _recorded_page(workspace, *coordinate)
+            batch, turn, result = coordinate
+            if batch == "session":
+                if not conversation:
+                    raise ValueError("Conversation research requires an owner grant in the same recorded Lite session.")
+                owner = conversation
+                proof_scope = {"conversation_sha256": conversation_research_digest(conversation)}
+                page = _recorded_conversation_page(workspace, conversation, turn, result)
+            else:
+                owner = operator_parent(workspace)
+                proof_scope = {"batch": batch}
+                page = _recorded_page(workspace, batch, turn, result)
+            namespace = hashlib.sha256(owner.encode()).hexdigest()
+            directory = Path(store_dir).expanduser() / namespace
+            if not (directory / "snapshots.sqlite3").is_file():
+                raise ValueError("The original research archive is unavailable.")
             anchor = asyncio.run(_verify_archive(directory, page))
             text = page["content"]
             span = span_type("research:" + anchor["snapshot_id"], anchor["extraction_id"], 0, len(text.encode()), text)
-            proof = {**anchor, **dict(zip(("batch", "turn", "result"), coordinate, strict=True)),
+            proof = {**anchor, **proof_scope, "turn": turn, "result": result,
                      "coordinate_basis": "passage-utf8"}
             entry_id = contract_digest({"passage": span.entry_id, "research": proof})
             entries[entry_id] = {
@@ -172,17 +217,26 @@ def research_entries(specs, seats, config_path, *, stop=None):
 
 def verify_research_entry(entry, span):
     proof = entry.get("research", {})
-    if (not isinstance(proof, dict) or proof.keys() != {
+    fields = {
         "snapshot_id", "extraction_id", "text_start", "text_end", "byte_spans", "body_sha256", "text_sha256",
-        "source_truncated", "batch", "turn", "result", "coordinate_basis",
-    }):
+        "source_truncated", "turn", "result", "coordinate_basis",
+    }
+    if not isinstance(proof, dict) or proof.keys() not in (fields | {"batch"}, fields | {"conversation_sha256"}):
         raise ValueError("Invalid recorded research provenance.")
+    if "conversation_sha256" in proof:
+        if not _digest(proof["conversation_sha256"]):
+            raise ValueError("Invalid recorded research conversation scope.")
+        batch = "session"
+    else:
+        batch = proof["batch"]
+        if batch == "session":
+            raise ValueError("Invalid recorded research receipt.")
     start, end, spans = proof["text_start"], proof["text_end"], proof["byte_spans"]
     try:
-        coordinate = _coordinate(f"research:{proof['batch']}/{proof['turn']}/{proof['result']}")
+        coordinate = _coordinate(f"research:{batch}/{proof['turn']}/{proof['result']}")
     except ValueError:
         raise ValueError("Invalid recorded research receipt.") from None
-    if (type(proof["result"]) is not int or coordinate != (proof["batch"], proof["turn"], proof["result"])
+    if (type(proof["result"]) is not int or coordinate != (batch, proof["turn"], proof["result"])
             or not all(_digest(proof[key]) for key in ("snapshot_id", "extraction_id", "body_sha256", "text_sha256"))
             or not _range(start, end) or end - start != len(span.text)
             or not isinstance(spans, list) or any(

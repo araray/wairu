@@ -640,6 +640,7 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
 def freeze_evidence(
     cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
     cite_json=None, cite_receipt=None, required_reads=(), checked_findings=(), include_line_ranges=False,
+    research_conversation=None,
 ):
     """Resolve all explicitly granted sources before model admission."""
     file_specs = cite or cite_read or cite_json or required_reads or checked_findings
@@ -677,7 +678,7 @@ def freeze_evidence(
 
     from wairu.sessions.council_research import research_entries
 
-    entries, grants = research_entries(research_specs, seats, config_path, stop=stop)
+    entries, grants = research_entries(research_specs, seats, config_path, stop=stop, conversation=research_conversation)
     if repository is None:
         return _packet(None, list(entries), entries, grants, schema=RESEARCH_SCHEMA)
     if repository["entries"].keys() & entries.keys():

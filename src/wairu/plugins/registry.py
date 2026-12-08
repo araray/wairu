@@ -414,7 +414,7 @@ def workspace_semantiscan_config(plugins: dict[str, dict[str, Any]]) -> dict[str
 
 
 def inject_llmcore_into_plugins(
-    registry: "PluginRegistry", llmcore: Any, *, session_id: str | None = None,
+    registry: "PluginRegistry", llmcore: Any, *, session_id: str | None = None, research_store_dir: str | None = None,
 ) -> int:
     """Hand the shared LLMCore instance to every plugin that accepts it.
 
@@ -429,6 +429,7 @@ def inject_llmcore_into_plugins(
     Args:
         registry: The plugin registry whose enabled plugins get the instance.
         llmcore: The shared ``LLMCore`` instance (may be ``None`` → no-op).
+        research_store_dir: Archive directory from the effective Wairu profile.
 
     Returns:
         The number of plugins that accepted the instance.
@@ -452,17 +453,20 @@ def inject_llmcore_into_plugins(
     if injected:
         logger.debug("Injected LLMCore into %d plugin(s)", injected)
     if session_id is not None:
-        configure_host_research(registry.get("web"), getattr(llmcore, "config", None), session_id)
+        configure_host_research(
+            registry.get("web"), getattr(llmcore, "config", None), session_id, store_dir=research_store_dir,
+        )
     return injected
 
 
-def configure_host_research(web: Any, config: Any, session_id: str) -> bool:
+def configure_host_research(web: Any, config: Any, session_id: str, *, store_dir: str | None = None) -> bool:
     """Bind a built-in web plugin to a private llmcore research namespace."""
     if config is None or not callable(getattr(config, "get", None)):
         return False
-    store_dir = config.get("wairu.research.host_store_dir", "")
-    if not store_dir:
-        store_dir = (config.get("wairu", {}).get("research", {}) or {}).get("host_store_dir", "")
+    if store_dir is None:
+        store_dir = config.get("wairu.research.host_store_dir", "")
+        if not store_dir:
+            store_dir = (config.get("wairu", {}).get("research", {}) or {}).get("host_store_dir", "")
     if not store_dir:
         return False
     setter = getattr(web, "set_host_research", None)

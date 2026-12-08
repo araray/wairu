@@ -295,7 +295,8 @@ class CouncilEvidence:
             details.append(f"Code receipt {hit['sha256']} · hit #{hit['rank']}")
         if original := row.get("original"):
             if proof := original.get("research"):
-                details.append(f"Archived research · {proof['batch']}/{proof['turn']}/#{proof['result']}")
+                scope = proof.get("batch", "conversation")
+                details.append(f"Archived research · {scope}/{proof['turn']}/#{proof['result']}")
                 details.append(f"Snapshot {proof['snapshot_id']} · extraction [{proof['text_start']}, {proof['text_end']})")
             elif original.get("chunk_id") is not None:
                 details.append(f"Index chunk {original['chunk_id']}")

@@ -1681,6 +1681,7 @@ async def deliberate(
             require_consultation_packet(
                 source_packet, consultation["source_sha256"], (seat.name for seat in seats),
                 require_source_citations=consultation.get("require_source_citations", False),
+                conversation=private_call.effect["parent"],
             )
         elif source_packet is not None:
             raise ValueError("Sources require a recorded consultation grant.")

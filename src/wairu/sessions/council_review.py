@@ -536,6 +536,7 @@ class CouncilReview:
             require_consultation_packet(
                 packet, contract["source_sha256"], (row["seat"] for row in opened["roster"]),
                 require_source_citations=contract.get("require_source_citations", False),
+                conversation=opened["private_council"]["parent"],
             )
         elif "source_packet" in opened:
             raise ValueError("A source packet needs a recorded consultation grant")

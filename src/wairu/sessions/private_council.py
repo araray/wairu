@@ -90,7 +90,7 @@ def private_council_limits(config, preset):
     return limits
 
 
-async def freeze_private_council_sources(limits, seats, config):
+async def freeze_private_council_sources(limits, seats, config, *, conversation=None):
     from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
     from wairu.sessions.session_redaction import redact_known_secrets
 
@@ -101,11 +101,11 @@ async def freeze_private_council_sources(limits, seats, config):
     packet = await scan_evidence_in_thread(
         freeze_evidence, citations, None, None, [seat.name for seat in seats],
         limits["council_tool_source_ref"] if citations else None, config_path=config,
-        cite_receipt=receipts, include_line_ranges=True,
+        cite_receipt=receipts, include_line_ranges=True, research_conversation=conversation,
     )
     require_consultation_packet(
         packet, packet["sha256"], (seat.name for seat in seats),
-        require_source_citations=limits["council_tool_require_source_citations"],
+        require_source_citations=limits["council_tool_require_source_citations"], conversation=conversation,
     )
     serialized = json.dumps(packet, ensure_ascii=False)
     if len(serialized.encode()) > limits["council_tool_source_bytes"]:
@@ -234,6 +234,7 @@ def admission_from_scope(scope):
         if admission.source_sha256:
             require_consultation_packet(
                 packet, admission.source_sha256, require_source_citations=admission.require_source_citations,
+                conversation=admission.session_id,
             )
     elif admission.source_sha256:
         raise ValueError("The private Council source grant is missing its recorded packet")

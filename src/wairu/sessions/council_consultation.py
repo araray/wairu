@@ -3,7 +3,9 @@
 import re
 from itertools import chain, islice, zip_longest
 
-from wairu.sessions.council_research import RESEARCH_SCHEMA, research_passage_reference, research_protocol
+from wairu.sessions.council_research import (
+    RESEARCH_SCHEMA, conversation_research_digest, research_passage_reference, research_protocol,
+)
 from wairu.sessions.session_redaction import redact_known_secrets
 
 CONSULTATION_SPELL = "wairu/council/explore"
@@ -30,7 +32,7 @@ class FindingCitationRequired(ValueError):
     """A consultation reply omitted a required source line."""
 
 
-def require_consultation_packet(packet, digest, seats=None, *, require_source_citations=False):
+def require_consultation_packet(packet, digest, seats=None, *, require_source_citations=False, conversation=None):
     from wairu.sessions.council_sources import GIT_SCHEMA, WORKSPACE_SCHEMA, verify_research_packet
     from wairu.sessions.journal import contract_digest
 
@@ -62,8 +64,12 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
     for entry in entries.values():
         if not isinstance(entry, dict) or (require_source_citations and not isinstance(entry.get("text"), str)):
             raise ValueError("Invalid entry in the private Council source packet")
-        if protocol is None and entry.get("origin") == "research":
-            raise ValueError("Archive passages need a recorded research grant")
+        if entry.get("origin") == "research":
+            if protocol is None:
+                raise ValueError("Archive passages need a recorded research grant")
+            if scope := entry["research"].get("conversation_sha256"):
+                if not conversation or scope != conversation_research_digest(conversation):
+                    raise ValueError("A research receipt belongs to a different private Council conversation.")
         if {"first_line", "last_line"} & entry.keys() and (
             type(entry.get("first_line")) is not int or type(entry.get("last_line")) is not int
             or not 0 < entry["first_line"] <= entry["last_line"]

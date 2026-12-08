@@ -125,6 +125,9 @@ def prepare_poll(
         previous = packet_at(events, seal["seq"])
         if previous is None:
             raise ValueError("The parent round has no seat-scoped source packet to reuse")
+        if any(row.get("origin") == "research" and "conversation_sha256" in row["research"]
+               for row in previous["entries"].values()):
+            raise ValueError("Conversation research stays in its private Council. Use new evidence for an operator poll.")
         packet = select_packet_voters(previous, [seat.name for seat in seats])
     response = None
     if request:

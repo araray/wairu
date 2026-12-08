@@ -5962,6 +5962,19 @@ findings using the granted sources. The owner chooses the actual receipts.
 Web citations refer to a numbered line and UTF-8 bytes within the admitted
 passage. The memo identifies the original snapshot and extraction.
 
+For a `research_read` that the assistant ran directly in the recorded
+Lite conversation, use `/tools receipt RESULT --turn TURN` to copy the
+conversation selector. Grant it within that conversation.
+
+```text
+/council tool on release --budget ID --consultation --cite-receipt 'analyst=research:session/TURN/RESULT'
+```
+
+Wairu checks that the tool result came from this workspace and conversation,
+then verifies it in the conversation's archive. Approval and recovery use
+the packet pinned when you enabled the tool. To use archive evidence in a
+separate operator poll, select a new grant from an operator Swarm receipt.
+
 Add `--require-source-citations` to `/council tool on` to require one
 verified line citation per finding. In a headless or interactive profile, set
 `[wairu.coordination] council_tool_require_source_citations = true`.
