@@ -120,6 +120,10 @@ def record_patch_veto(host, member, review, request_id, *, check_persona):
         decision, reason = review_decision(reply)
         if decision != "veto":
             raise ValueError("Only a recorded veto can decline the patch.")
+        if "shared_memory" in member:
+            from wairu.sessions.participant_memory import current_shared_lesson_pins
+
+            current_shared_lesson_pins(db, host.workspace, member)
         turn = CodingReceipts(host.journal, host.workspace, review["turn"], parent=host.conversation)
         turn.load_in(db)
         request = _find_offer(turn, review["approval_id"])

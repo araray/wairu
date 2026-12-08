@@ -53,14 +53,20 @@ def _configured_review_personas(root, config_path, aliases):
     return personas
 
 
-@pytest.mark.parametrize("mixed_engines, interrupted", [(False, False), (True, False), (False, True)])
-def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant(tmp_path, monkeypatch, mixed_engines, interrupted):
+@pytest.mark.parametrize(("mixed_engines", "interrupted", "share"),
+                         [(False, False, False), (True, False, False), (False, True, False),
+                          (False, True, True), (True, False, True)],
+                         ids=["lite", "mixed", "restart", "shared-restart", "shared-mixed"])
+def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant(
+    tmp_path, monkeypatch, mixed_engines, interrupted, share,
+):
     from grimoire.models import MessageBlock, MessageRole, Spell
     from grimoire.personas import PersonaDraft
     from grimoire.store.repo import GrimoireRepo
 
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.coordination_roles import persona_catalog
+    from wairu.sessions.participant_memory import create_participant_memory, owner_participant_memory
     from wairu.sessions.participants import ADVICE
 
     workspace = tmp_path / "workspace"
@@ -78,6 +84,9 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
     replies = {"maintainer": "Keep older readers compatible.", "verifier": "Replay a persisted exchange receipt."}
     entered, release = threading.Event(), threading.Event()
     parallel = 1 if interrupted else len(replies)
+    shared_alias = "verifier" if mixed_engines else "maintainer"
+    shared_text = "Require the green archive marker before comparing an old exchange."
+    private_text = "The training roster calls this the amber-only notebook."
 
     class Model:
         def __init__(self):
@@ -99,6 +108,7 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
                 assert query.count(pinned_text.strip()) == 1
                 assert '"discussion_sources"' in query and revision in query
                 assert "outside the grant" not in query and "Moved HEAD" not in query
+                assert shared_text not in query and private_text not in query
                 assert {tool["function"]["name"] for tool in body["tools"]} == {"list_dir", "glob", "grep", "read_file_lines"}
                 return "Keep the old reader and verify one recovered exchange."
             darwin = mixed_engines and not query.startswith("{")
@@ -107,12 +117,18 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
                 start = query.index('{"owner_question"')
                 data, _ = json.JSONDecoder().raw_decode(query[start:])
                 assert data["speaker"] == "verifier"
-                if "This hosted run has no tools" not in body["messages"][0]["content"]:
-                    self.plans.append(data)
-                    return "Plan:\n1. Compare the granted receipt evidence."
             else:
                 data = json.loads(query)
             alias, number = data["speaker"], data["round"]
+            assert private_text not in query and "private_owner_taught_lessons" not in data
+            if share and alias == shared_alias:
+                [lesson] = data["shared_owner_taught_lessons"]
+                assert lesson["text"] == shared_text
+            else:
+                assert "shared_owner_taught_lessons" not in data and shared_text not in query
+            if darwin and "This hosted run has no tools" not in body["messages"][0]["content"]:
+                self.plans.append(data)
+                return "Plan:\n1. Compare the granted receipt evidence."
             assert not body.get("tools") and data["owner_question"] == question
             assert data["source_evidence"]["commit"] == revision
             [passage] = data["source_evidence"]["passages"]
@@ -170,7 +186,17 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
                 "display_name": alias.title(), "modes": [{"purpose": "conversation", "role_id": f"reviews/{alias}", "output": ADVICE}],
             }), operation_id=alias)
             engine = " --engine darwin" if mixed_engines and alias == "verifier" else ""
-            invites.append(f"/participants invite {alias} persona:{persona.persona_id} --route vllm:qwen4 --budget {budget}{engine}\r".encode())
+            memory = ""
+            if share and alias == shared_alias:
+                with journal.transaction(write=True) as db:
+                    space = create_participant_memory(db, str(workspace), {"id": persona.persona_id, "origin": catalog.origin})
+                    lessons = owner_participant_memory(db, str(workspace), space)
+                    selected_lesson = lessons.change("teach", operation="selected", text=shared_text)
+                    lessons.change("teach", operation="private", text=private_text)
+                memory = f" --memory {space} --share-lesson {selected_lesson.id}@{selected_lesson.revision}"
+            invites.append(
+                f"/participants invite {alias} persona:{persona.persona_id} --route vllm:qwen4 --budget {budget}{engine}{memory}\r".encode(),
+            )
         config = Path(flags[1])
         profile = config.read_text().replace('default_provider="deepseek"', 'default_provider="vllm"').replace(
             "[providers.deepseek]", '[providers.vllm]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=32768',
@@ -226,6 +252,11 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
         assert model.discussion[2]["previous_round"] == model.discussion[3]["previous_round"]
         state = host.snapshot()
         assert len(state.discussions) == 1 and len(state.outcomes) == 4
+        if share:
+            requests = [row for row in state.requests.values() if row["alias"] == shared_alias]
+            assert len(requests) == 2 and len(state.memory_admissions) == 2
+            assert all(state.memory_admissions[row["request_id"]] == [selected_lesson.receipt()] for row in requests)
+            assert state.members[shared_alias]["shared_memory"] == {"space": space, "pins": [selected_lesson.receipt()]}
         if interrupted:
             assert state.outcomes[pending]["status"] == "skipped_by_owner"
             assert state.outcomes[pending]["actor"] == "owner"

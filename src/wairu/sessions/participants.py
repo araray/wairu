@@ -108,11 +108,10 @@ class ConversationParticipants:
         for event in self.journal.replay_in(db, self.workspace, _CATEGORY, self.stream):
             state.tail = event["seq"]
             body = event["body"]
-            if event["kind"] in {"participant.invited", "participant.resumed"}:
+            if event["kind"] in {"participant.invited", "participant.resumed", "participant.shared_invitation"}:
                 state.members[body["alias"]] = body
                 state.invitations[body["membership_id"]] = body
-                if event["kind"] == "participant.resumed":
-                    previous = body["resumed_from"]
+                if previous := body.get("resumed_from"):
                     state.suspended.discard(previous)
                     state.calls[body["membership_id"]] = state.calls[previous]
             elif event["kind"] == "participant.left":
@@ -149,10 +148,13 @@ class ConversationParticipants:
             expected_tail=state.tail, command=command, kind=kind, body=body,
         )
 
-    def invite(self, alias, persona, seat, budget, system, limits, *, memory_space=None, engine="lite", engine_descriptor=None):
+    def invite(self, alias, persona, seat, budget, system, limits, *, memory_space=None, shared_lessons=(),
+               engine="lite", engine_descriptor=None):
         alias = participant_alias(alias)
         if engine not in ("lite", "darwin") or (engine == "darwin") != (engine_descriptor is not None):
             raise ValueError("A Darwin participant needs its hosted engine descriptor.")
+        if shared_lessons and memory_space is None:
+            raise ValueError("Choose a persona memory space for the lessons you share.")
         with self.journal.transaction(write=True) as db:
             state = self._read(db)
             now = self.clock()
@@ -167,12 +169,19 @@ class ConversationParticipants:
                 "expires_at": now + limits["ttl_seconds"], "limits": limits,
                 **({"engine_descriptor": engine_descriptor} if engine_descriptor is not None else {}),
             }
-            if memory_space is not None:
+            if shared_lessons:
+                from wairu.sessions.participant_memory import release_participant_lessons
+
+                membership["shared_memory"] = release_participant_lessons(
+                    db, self.workspace, persona, memory_space, shared_lessons, limits,
+                )
+            elif memory_space is not None:
                 from wairu.sessions.participant_memory import bound_participant_memory
 
                 bound_participant_memory(db, self.workspace, persona, memory_space)
                 membership.update(memory_space=memory_space, audience="owner")
-            self._append(db, state, membership["membership_id"], "participant.invited", membership)
+            kind = "participant.shared_invitation" if shared_lessons else "participant.invited"
+            self._append(db, state, membership["membership_id"], kind, membership)
             return membership
 
     def leave(self, alias):
@@ -203,7 +212,8 @@ class ConversationParticipants:
                 raise ValueError(f"@{alias} has no suspended invitation to resume.")
             identity = member["membership_id"]
             resumed = {**member, "membership_id": uuid4().hex, "resumed_from": identity}
-            self._append(db, state, f"resume/{identity}", "participant.resumed", resumed)
+            kind = "participant.shared_invitation" if "shared_memory" in resumed else "participant.resumed"
+            self._append(db, state, f"resume/{identity}", kind, resumed)
             return resumed
 
     def start(self, member, question, *, reply_to=None, delivery_turn=None, discussion=None, assistant_call=None,
@@ -225,7 +235,7 @@ class ConversationParticipants:
             if patch_review is not None:
                 from wairu.sessions.participant_review import require_patch_review
 
-                if reply_to or delivery_turn or discussion or assistant_call or "memory_space" in member:
+                if reply_to or delivery_turn or discussion or assistant_call or member["audience"] != "conversation":
                     raise ValueError("Patch review uses a conversation-visible invitation and a single pending offer.")
                 key = require_patch_review(db, self, member, question, patch_review)
                 if key in state.requests:
@@ -234,7 +244,7 @@ class ConversationParticipants:
             if assistant_call is not None:
                 from wairu.sessions.participant_consult import require_assistant_call
 
-                if reply_to or delivery_turn or discussion or "memory_space" in member:
+                if reply_to or delivery_turn or discussion or member["audience"] != "conversation":
                     raise ValueError("Assistant consultations require a conversation-visible invitation.")
                 key = require_assistant_call(db, self, member, question, assistant_call)
                 if key in state.requests:
@@ -252,7 +262,11 @@ class ConversationParticipants:
                     call.update(actor="assistant", assistant_call=origin)
                 if call["request_id"] in state.requests:
                     raise ValueError("This discussion slot already has a recorded request.")
-            if "memory_space" in member:
+            if "shared_memory" in member:
+                from wairu.sessions.participant_memory import current_shared_lesson_pins
+
+                call["memory_selection"] = current_shared_lesson_pins(db, self.workspace, member)
+            elif "memory_space" in member:
                 from wairu.sessions.participant_memory import recalled_lessons
 
                 if delivery_turn is not None:
@@ -275,6 +289,7 @@ class ConversationParticipants:
             return call
 
     def _brief(self, call, member=None):
+        pins = call.get("memory_selection")
         if "discussion_id" in call:
             material = {
                 "owner_question": call["question"], "speaker": call["alias"], "round": call["discussion_round"],
@@ -290,10 +305,12 @@ class ConversationParticipants:
                 if not evidence or contract_digest(evidence) != digest:
                     raise ValueError("The recorded participant source evidence changed.")
                 material["source_evidence"] = evidence
+        else:
+            if "reply_to" not in call and not pins:
+                return call["question"]
+            material = {"owner_question": call["question"]}
+        if "reply_to" not in call and not pins:
             return json.dumps(material, ensure_ascii=False)
-        if "reply_to" not in call and not call.get("memory_selection"):
-            return call["question"]
-        material = {"owner_question": call["question"]}
         with self.journal.transaction() as db:
             db.execute("BEGIN")
             if "reply_to" in call:
@@ -304,11 +321,12 @@ class ConversationParticipants:
                     "actor": earlier["actor"], "alias": earlier["alias"],
                     "request_id": earlier["request_id"], "text": earlier["text"],
                 }
-            if pins := call.get("memory_selection"):
+            if pins:
                 from wairu.sessions.participant_memory import lesson_prompt_rows, member_memory
 
                 lessons = member_memory(db, self.workspace, member).resolve_current(pins)
-                material["private_owner_taught_lessons"] = lesson_prompt_rows(lessons)
+                key = "shared_owner_taught_lessons" if "shared_memory" in member else "private_owner_taught_lessons"
+                material[key] = lesson_prompt_rows(lessons)
         return json.dumps(material, ensure_ascii=False)
 
     def _current(self, state, member):
@@ -372,7 +390,14 @@ class ConversationParticipants:
                 state.memory_admissions.get(key) != call["memory_selection"]
             ):
                 status = "memory_unconfirmed"
-            elif status == "returned":
+            if status == "returned" and "shared_memory" in member:
+                from wairu.sessions.participant_memory import current_shared_lesson_pins
+
+                try:
+                    current_shared_lesson_pins(db, self.workspace, member)
+                except ValueError:
+                    status = "memory_changed"
+            if status == "returned":
                 text = record.get("response")
                 if not isinstance(text, str) or not text.strip():
                     status = "empty_response"

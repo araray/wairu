@@ -534,6 +534,54 @@ def test_taught_persona_memory_is_private_and_withdrawal_fences_spending(tmp_pat
         prepare_participant_guidance(second, [private["request_id"]], max_replies=2, max_bytes=1000)
 
 
+@pytest.mark.parametrize("admitted", [False, True], ids=["before-spend", "before-publication"])
+def test_shared_lesson_fences_both_dispatch_and_late_publication(tmp_path, admitted):
+    pytest.importorskip("semantiscan.memory.persona")
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    persona = {"id": "reviewer", "origin": "catalog", "revision": 1}
+    seat = Seat.from_spec("reviewer=fixture:model")
+    limits = {"max_members": 2, "ttl_seconds": 60, "calls": 3, "question_chars": 100, "response_chars": 160,
+              "memory_top_k": 1, "memory_max_bytes": 80}
+    host = ConversationParticipants(journal, workspace, "new-session")
+    with journal.transaction(write=True) as db:
+        space = create_participant_memory(db, workspace, persona)
+        memory = owner_participant_memory(db, workspace, space)
+        shared = memory.change("teach", operation="teach", text="Review one archived exchange.")
+        secret = memory.change("teach", operation="private", text="An unrelated private manual entry.")
+    references = [(shared.id, shared.revision)]
+    with pytest.raises(ValueError, match="Choose.*memory space"):
+        host.invite("reviewer", persona, seat, "budget", "Advice.", limits, shared_lessons=references)
+    with pytest.raises(ValueError, match="at most 1 distinct"):
+        host.invite("reviewer", persona, seat, "budget", "Advice.", limits, memory_space=space,
+                    shared_lessons=[*references, (secret.id, secret.revision)])
+    with pytest.raises(ValueError, match="byte allowance"):
+        host.invite("reviewer", persona, seat, "budget", "Advice.", {**limits, "memory_max_bytes": 10},
+                    memory_space=space, shared_lessons=references)
+    member = host.invite("reviewer", persona, seat, "budget", "Advice.", limits,
+                         memory_space=space, shared_lessons=references)
+    assert member["audience"] == "conversation" and "memory_space" not in member
+    first = host.start(member, "What should we verify?")
+    assert first["memory_selection"] == [shared.receipt()]
+    brief = host._brief(first, member)
+    assert secret.text not in brief
+    assert json.loads(brief)["shared_owner_taught_lessons"] == [{"id": shared.id, "revision": 1, "text": shared.text}]
+    with journal.transaction(write=True) as db:
+        if admitted:
+            host.permit(db, member, first)
+        owner_participant_memory(db, workspace, space).change("withdraw", operation="withdraw", lesson=shared.id,
+                                                              expected_revision=1)
+        if not admitted:
+            with pytest.raises(ValueError, match="changed before dispatch"):
+                host.permit(db, member, first)
+    result = host.finish(member, first, {"status": "returned", "response": "Use the withdrawn shared lesson."})
+    assert result["status"] == ("memory_changed" if admitted else "memory_unconfirmed") and result["text"] is None
+    assert result["memory_admitted"] == ([shared.receipt()] if admitted else [])
+    with pytest.raises(ValueError, match="changed before dispatch"):
+        host.start(member, "What is the current procedure?")
+    assert len(host.snapshot().requests) == 1
+
+
 def test_persona_proposal_uses_only_the_selected_visible_reply_and_owner_space(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
@@ -567,7 +615,8 @@ def test_persona_proposal_uses_only_the_selected_visible_reply_and_owner_space(t
         assert owner_participant_memory(db, workspace, space).rank("acceptance receipts", limit=2, max_bytes=160) == []
 
 
-def test_private_proposal_uses_the_original_invitation_and_admitted_lessons(tmp_path):
+@pytest.mark.parametrize("audience", ["owner", "conversation"])
+def test_memory_proposal_uses_the_original_invitation_and_admitted_lessons(tmp_path, audience):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
     host = ConversationParticipants(journal, workspace, "trial")
@@ -580,7 +629,9 @@ def test_private_proposal_uses_the_original_invitation_and_admitted_lessons(tmp_
         other = create_participant_memory(db, workspace, identity)
         memory = owner_participant_memory(db, workspace, space)
         original = memory.change("teach", operation="teach", text="Keep the dry-run receipt.")
-    first = host.invite("reviewer", identity, seat, "budget", "Advice.", limits, memory_space=space)
+    shared = [(original.id, original.revision)] if audience == "conversation" else []
+    first = host.invite("reviewer", identity, seat, "budget", "Advice.", limits,
+                        memory_space=space, shared_lessons=shared)
     call = host.start(first, "Which dry-run receipt is required?")
     with journal.transaction(write=True) as db:
         host.permit(db, first, call)
@@ -589,7 +640,7 @@ def test_private_proposal_uses_the_original_invitation_and_admitted_lessons(tmp_
     host.invite("reviewer", identity, seat, "budget", "Advice.", limits, memory_space=other)
     with journal.transaction(write=True) as db:
         pending = propose_participant_lesson(db, host, space, reply["request_id"], operation="proposal", max_bytes=180)
-        assert pending.source.audience == "owner"
+        assert pending.source.audience == audience
         assert [pin.record() for pin in pending.source.lesson_pins] == [original.receipt()]
         memory = owner_participant_memory(db, workspace, space)
         memory.change("withdraw", operation="withdraw", lesson=original.id, expected_revision=1)

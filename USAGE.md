@@ -7041,10 +7041,29 @@ record. The proposal and each decision accept a final `--op ID`
 for retry. An owner can decide a pending proposal in a later session
 within the same workspace.
 
-Lessons derived from private replies retain the exact source revisions
+Lessons derived from replies informed by persona memory retain the exact source revisions
 admitted to the reply, including inherited sources. Correcting, expiring,
 or withdrawing any source prevents future recall of the derived lesson.
 The owner can still inspect the original proposal and its decision.
+
+#### Share specific lessons with a conversation
+
+Review the exact lesson text using `/participants memory list SPACE_ID`.
+When you invite the persona, name each revision you want to release to
+the conversation. Other lessons in the space stay private.
+
+```text
+/participants invite auditor persona:ID --route INSTANCE:MODEL --budget ID --memory SPACE_ID --share-lesson LESSON_ID@REV
+/participants memory preview @auditor What should the compatibility test verify?
+```
+
+Repeat `--share-lesson LESSON_ID@REV` to add another approved revision.
+The invitation uses `memory_top_k` and `memory_max_bytes` to bound the
+selection. Use the invitation directly, in a discussion or in a consultation
+you grant to the main assistant. An already published reply can be quoted in
+this conversation. Correcting or withdrawing a shared revision closes its
+use in new requests and withholds a pending reply. Review the new revision
+and make a new invitation to share it.
 
 #### Recall lessons in a private Council
 

@@ -38,6 +38,7 @@ from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 _HELP = (
     "/participants list | personas | history [@NAME]\n"
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]\n"
+    "Add --share-lesson LESSON_ID@REV for each reviewed lesson to share with this conversation.\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION\n"
     "/participants suspend @NAME | resume @NAME | leave @NAME\n"
     "/participants review @NAME [--veto]\n"
@@ -97,17 +98,26 @@ def _client(session):
 
 
 async def _invite(session, participants, arguments):
-    usage = "Use /participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]"
+    usage = ("Use /participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID "
+             "[--engine lite|darwin] [--memory SPACE_ID [--share-lesson LESSON_ID@REV ...]]")
     try:
         alias, selector, route_flag, route, budget_flag, budget, *options = shlex.split(arguments)
     except ValueError:
         raise ValueError(usage) from None
     flags = options[::2]
-    if (len(options) % 2 or len(flags) != len(set(flags)) or set(flags) - {"--memory", "--engine"}
+    if (len(options) % 2 or flags.count("--memory") > 1 or flags.count("--engine") > 1
+            or set(flags) - {"--memory", "--engine", "--share-lesson"}
             or (route_flag, budget_flag) != ("--route", "--budget")
             or not selector.startswith("persona:") or not ROLE_REFERENCE.fullmatch(selector)):
         raise ValueError(usage)
-    selections = dict(zip(flags, options[1::2], strict=True))
+    selections, shared_lessons = {}, []
+    for flag, value in zip(flags, options[1::2], strict=True):
+        if flag == "--share-lesson":
+            if not (match := _LESSON.fullmatch(value)) or "--memory" not in flags:
+                raise ValueError("Use --memory SPACE_ID and --share-lesson LESSON_ID@REV for each lesson you reviewed.")
+            shared_lessons.append((match[1], int(match[2])))
+        else:
+            selections[flag] = value
     alias = participant_alias(alias)
     client = _client(session)
     limits = _limits(session)
@@ -131,9 +141,12 @@ async def _invite(session, participants, arguments):
     space = selections.get("--memory")
     member = await asyncio.to_thread(
         participants.invite, alias, persona, seat, budget, system, limits,
-        memory_space=space, engine=engine, engine_descriptor=descriptor,
+        memory_space=space, shared_lessons=shared_lessons, engine=engine, engine_descriptor=descriptor,
     )
-    allowance = (f"Private owner advice · memory space {space}" if space else "Read-only conversation advice")
+    if shared_lessons:
+        allowance = f"Read-only conversation advice · {len(shared_lessons)} shared lessons"
+    else:
+        allowance = f"Private owner advice · memory space {space}" if space else "Read-only conversation advice"
     return (f"Invited @{alias} · {persona['name']} · persona revision {persona['revision']}\n"
             f"Model {seat.target} · {engine.capitalize()} · budget {budget} · up to {limits['output_tokens']} tokens per model request\n"
             f"{allowance}. Ask @{member['alias']} QUESTION.")
@@ -153,7 +166,8 @@ def _reply_text(result):
     elif result.get("delivery_state") == "saved":
         suffix += "\nAdvice saved. " + result["delivery_detail"]
     if lessons := result.get("memory_admitted"):
-        suffix += "\nRecalled lessons · " + ", ".join(f"{item['id']}@{item['revision']}" for item in lessons)
+        label = "Shared lessons" if result["audience"] == "conversation" else "Recalled lessons"
+        suffix += f"\n{label} · " + ", ".join(f"{item['id']}@{item['revision']}" for item in lessons)
     relation = f" · reply to {result['reply_to']}" if "reply_to" in result else ""
     if "assistant_call" in result:
         relation += " · asked by assistant"
@@ -312,6 +326,8 @@ def _memory_lesson_line(row):
         line += f" · persona reply {source.reply_id} lines {source.first_line}–{source.last_line}"
         if getattr(source, "audience", "conversation") == "owner":
             line += f" · private · {len(source.lesson_pins)} source lessons"
+        elif getattr(source, "lesson_pins", ()):
+            line += f" · shared · {len(source.lesson_pins)} source lessons"
     return line + (f" · {row.text}" if row.text else "")
 
 
@@ -519,6 +535,7 @@ async def participants_command(session, arguments):
             f"@{alias} · {member['persona']['name']} · revision {member['persona']['revision']} "
             f"· {member.get('engine', 'lite').capitalize()} · {member['limits']['calls'] - state.calls[member['membership_id']]} calls left"
             + (f" · private memory {member['memory_space']}" if "memory_space" in member else "")
+            + (f" · {len(member['shared_memory']['pins'])} shared lessons" if "shared_memory" in member else "")
             + (" · suspended" if member["membership_id"] in state.suspended else "")
             for alias in sorted(state.members) if (member := state.admitted(alias, now))
         ) or "No invited participants. Use /participants personas to list available personas."

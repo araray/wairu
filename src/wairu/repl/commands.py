@@ -2500,7 +2500,7 @@ class REPLCommandHandler:
                  "suspend", "use"),
         help=("Invite and address read-only personas in this conversation.\n"
               "/participants personas    List conversation personas\n"
-              "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]\n"
+              "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--memory SPACE_ID [--share-lesson LESSON_ID@REV ...]]\n"
               "@NAME [--deliver] [--reply-to REPLY_ID] QUESTION    Ask an invited persona for advice\n"
               "/participants history [@NAME]    Reopen attributed replies\n"
               "/participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION    Use advice in a read-only assistant turn\n"

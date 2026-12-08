@@ -1,4 +1,4 @@
-"""Bind private Semantiscan lessons to an authenticated persona invitation."""
+"""Bind Semantiscan lessons to a persona invitation and its audience."""
 
 from wairu.long_term_memory import local_memory_principal
 from wairu.sessions.journal import contract_digest
@@ -32,7 +32,34 @@ def bound_participant_memory(db, workspace: str, persona: dict, space: str):
 
 
 def member_memory(db, workspace: str, member: dict):
-    return bound_participant_memory(db, workspace, member["persona"], member["memory_space"])
+    release = member.get("shared_memory")
+    space = release["space"] if release is not None else member["memory_space"]
+    return bound_participant_memory(db, workspace, member["persona"], space)
+
+
+def release_participant_lessons(db, workspace, persona, space, revisions, limits):
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    if len(revisions) > limits["memory_top_k"] or len({identity for identity, _ in revisions}) != len(revisions):
+        raise ValueError(f"Choose at most {limits['memory_top_k']} distinct lessons to share.")
+    memory = bound_participant_memory(db, workspace, persona, space)
+    if not hasattr(memory, "resolve_revisions"):
+        raise ValueError("Install a Semantiscan build with exact persona revision selection.")
+    lessons = memory.resolve_revisions(revisions)
+    if sum(len(lesson.text.encode()) for lesson in lessons) > limits["memory_max_bytes"]:
+        raise ValueError("The selected lessons exceed this invitation's memory byte allowance.")
+    if any(redact_known_secrets(lesson.text) != lesson.text for lesson in lessons):
+        raise ValueError("Choose shared lessons without credentials.")
+    return {"space": space, "pins": [lesson.receipt() for lesson in lessons]}
+
+
+def current_shared_lesson_pins(db, workspace, member):
+    pins = member["shared_memory"]["pins"]
+    try:
+        member_memory(db, workspace, member).resolve_current(pins)
+    except ValueError as exc:
+        raise ValueError("A shared lesson changed before dispatch. Review the current revision before inviting again.") from exc
+    return pins
 
 
 def recalled_lessons(db, workspace: str, member: dict, question: str):
@@ -68,12 +95,17 @@ def preview_participant_memory(db, participants, alias, question, *, detail_limi
     member = participants._read(db).active(name, participants.clock())
     if member is None:
         raise ValueError(f"@{name} has no active invitation.")
-    if "memory_space" not in member:
-        raise ValueError(f"@{name} has no private memory space.")
+    if not ({"memory_space", "shared_memory"} & member.keys()):
+        raise ValueError(f"@{name} has no persona memory in this invitation.")
     question = question.strip()
     validate_participant_question(member, question)
     memory = member_memory(db, participants.workspace, member)
     limits = member["limits"]
+    if release := member.get("shared_memory"):
+        from semantiscan.memory.persona import PersonaRecallPreview
+
+        rows = tuple(memory.resolve_current(release["pins"]))
+        return member, PersonaRecallPreview(rows, sum(len(row.text.encode()) for row in rows), {}, ())
     return member, persona_recall_preview(
         memory, question, limit=limits["memory_top_k"], max_bytes=limits["memory_max_bytes"], detail_limit=detail_limit,
     )
@@ -99,20 +131,23 @@ def propose_participant_lesson(db, participants, space, reply_id, *, operation, 
     if (not reply or reply["status"] != "returned" or reply["audience"] not in {"conversation", "owner"}
             or reply["persona"]["id"] != memory.scope.persona or reply["persona"]["origin"] != memory.scope.catalog):
         raise ValueError("Choose a saved reply from this persona and conversation.")
-    private = {}
-    if reply["audience"] == "owner":
-        invitation = state.invitations.get(reply["membership_id"], {})
+    source = {}
+    invitation = state.invitations.get(reply["membership_id"], {})
+    release = invitation.get("shared_memory")
+    if reply["audience"] == "owner" or release:
         request = state.requests.get(reply_id, {})
         admitted = state.memory_admissions.get(reply_id, [])
-        if (invitation.get("memory_space") != space or request.get("audience") != "owner"
+        if ((release["space"] if release else invitation.get("memory_space")) != space
+                or request.get("audience") != reply["audience"]
                 or request.get("membership_id") != reply["membership_id"]
-                or request.get("memory_selection") != admitted or reply.get("memory_admitted") != admitted):
-            raise ValueError("Choose a private reply admitted from the same persona memory space.")
+                or request.get("memory_selection") != admitted or reply.get("memory_admitted") != admitted
+                or (release and admitted != release["pins"])):
+            raise ValueError("Choose a reply with verified lessons from the same persona memory space.")
         from semantiscan.memory import persona as producer
 
         if not hasattr(producer, "PersonaLessonPin"):
-            raise ValueError("Install a Semantiscan build with private reply lesson provenance.")
-        private = {"audience": "owner", "lesson_pins": admitted}
+            raise ValueError("Install a Semantiscan build with admitted lesson provenance.")
+        source = {"audience": reply["audience"], "lesson_pins": admitted}
     rows = reply["text"].splitlines(keepends=True)
     first, last = lines or (1, len(rows))
     if not 1 <= first <= last <= len(rows):
@@ -121,4 +156,4 @@ def propose_participant_lesson(db, participants, space, reply_id, *, operation, 
     if len(text.encode()) > max_bytes or redact_known_secrets(text) != text:
         raise ValueError(f"Choose at most {max_bytes} UTF-8 bytes of reply text without credentials.")
     return memory.propose(operation=operation, text=text, conversation=participants.conversation,
-                          reply_id=reply_id, reply_sha256=contract_digest(reply), first_line=first, last_line=last, **private)
+                          reply_id=reply_id, reply_sha256=contract_digest(reply), first_line=first, last_line=last, **source)
