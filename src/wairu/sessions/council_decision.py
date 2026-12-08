@@ -6,6 +6,7 @@ from collections import Counter
 
 from wairu.config import load_default_config
 from wairu.sessions.council_catalog import VLLM_IDENTITY, VLLM_IDENTITY_POLICY
+from wairu.sessions.provider_failure import valid_provider_failure
 
 MAX_COUNCIL_ROUNDS = load_default_config()["wairu"]["council"]["max_rounds"]
 # Saved quorums without these fields use the original voting rule.
@@ -298,5 +299,30 @@ def record_method_outcome(decision: dict, method: str, number: int, agenda: dict
     decision["decision_stage"] = stage
 
 
+TRANSPORT_FAILURE_STOP = "all_seat_connections_failed"
+TRANSPORT_FAILURE_STOP_TEXT = "The round ended with a connection failure for every seat. Automatic rounds stopped."
+
+
+def all_seat_connections_failed(records) -> bool:
+    if not records:
+        return False
+    for record in records:
+        if record.get("status") != "failed":
+            return False
+        failure = (record.get("provider_diagnostics") or {}).get("failure")
+        if not valid_provider_failure(failure) or (
+            failure["kind"] != "transport_connection"
+            and failure != {"kind": "transport_timeout", "timeout_scope": "connect"}
+        ):
+            return False
+    return True
+
+
 def terminal_seal(body: dict, rounds: int) -> bool:
-    return body["round"] == rounds or body["decision"].get("decision_stage", {}).get("state") == "incomplete"
+    decision = body.get("decision", {})
+    if decision.get("stop_reason") == TRANSPORT_FAILURE_STOP:
+        if (body["round"] >= rounds or decision.get("status") != "unresolved"
+                or not all_seat_connections_failed(decision.get("seats"))):
+            raise ValueError("The council stop reason differs from its sealed seat outcomes")
+        return True
+    return body["round"] == rounds or decision.get("decision_stage", {}).get("state") == "incomplete"

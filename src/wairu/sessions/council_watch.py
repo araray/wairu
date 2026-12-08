@@ -7,7 +7,9 @@ from collections import defaultdict
 from time import sleep
 
 from wairu.host.job_access import plain_output
-from wairu.sessions.council_decision import active_seats, quorum_diversity, terminal_seal, voting_support
+from wairu.sessions.council_decision import (
+    TRANSPORT_FAILURE_STOP, TRANSPORT_FAILURE_STOP_TEXT, active_seats, quorum_diversity, terminal_seal, voting_support,
+)
 from wairu.sessions.council_memo import COMPLETION_ISSUES, context_rejection_lines
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
@@ -223,6 +225,10 @@ def read_council_watch(journal, workspace, stream):
     seats = [{"ordinal": ordinal, **activity.get(("seat", ordinal), pending)} for ordinal in ordinals]
     snapshot = {"council_id": stream, "state": state, "coordinator_active": active, "round": number,
                 "brief_revision": revision, "through_seq": rows[-1]["seq"], "seats": seats}
+    if state in {"sealed", "closed"}:
+        tail = rows[-1]["body"]
+        if (tail.get("decision") or tail).get("stop_reason") == TRANSPORT_FAILURE_STOP:
+            snapshot["stop_reason"] = TRANSPORT_FAILURE_STOP
     if quorum := _watch_quorum(opened, rows, timeline, review, state, number, revision):
         snapshot["quorum_reached"] = quorum
     if state == "paused":
@@ -274,6 +280,8 @@ def format_council_watch(snapshot):
     coordinator = "coordinator active" if snapshot["coordinator_active"] else "coordinator idle"
     lines = [f"Council {snapshot['council_id']} · round {snapshot['round']} · brief {snapshot['brief_revision']}"
              f" · {snapshot['state'].replace('_', ' ')} · {coordinator} · through #{snapshot['through_seq']}"]
+    if snapshot.get("stop_reason") == TRANSPORT_FAILURE_STOP:
+        lines.append(TRANSPORT_FAILURE_STOP_TEXT)
     if quorum := snapshot.get("quorum_reached"):
         phase = "round open" if snapshot["state"] in {"running", "idle"} else "round sealed"
         lines.append(f"Option {quorum['option']} reached quorum at #{quorum['at_sequence']}"

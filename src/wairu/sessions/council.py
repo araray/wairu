@@ -36,7 +36,9 @@ from wairu.sessions.council_findings import checked_links, has_checked_grants, v
 from wairu.sessions.council_memo import format_citation_rejection
 from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS,
+    TRANSPORT_FAILURE_STOP,
     active_seats,
+    all_seat_connections_failed,
     council_quorum,
     decision_stage,
     method_calls,
@@ -350,11 +352,16 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
                               include_prior_citation_feedback=None, include_prior_output_feedback=None,
                               ballot_field_chars=None, ballot_max_citations=None,
-                              constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None):
+                              constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None,
+                              stop_on_transport_failure=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
     configured = {**defaults, **(settings or {})}
+    if stop_on_transport_failure is None:
+        stop_on_transport_failure = settings is not None and configured["stop_on_transport_failure"]
+    if type(stop_on_transport_failure) is not bool:
+        raise ValueError("Council stop_on_transport_failure must be boolean")
     output = configured["max_output_tokens"] if max_output_tokens is None else max_output_tokens
     reasoning = configured["reasoning_tokens"] if reasoning_tokens is None else reasoning_tokens
     count = configured["count_reasoning_tokens"] if count_reasoning_tokens is None else count_reasoning_tokens
@@ -434,6 +441,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"constrain_finding_lines": True} if structured and constrain_finding_lines else {}),
             **({"constrain_question_quotes": True} if structured and constrain_question_quotes else {}),
             **({"verified_reply_max_bytes": verified_reply_max_bytes} if verified_reply_max_bytes else {}),
+            **({"stop_on_transport_failure": True} if stop_on_transport_failure else {}),
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
             **({"correct_citation_entries": True} if not lines and correct_entries else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
@@ -1641,6 +1649,7 @@ async def deliberate(
     fit_model_output: bool | None = None,
     require_quote_citation_array: bool | None = None,
     correct_citation_entries: bool | None = None,
+    stop_on_transport_failure: bool | None = None,
     max_parallel: int | None = None,
     private_call=None,
     consultation: dict | None = None,
@@ -1780,6 +1789,7 @@ async def deliberate(
         prior_ballot_field_bytes, include_prior_ballot_tally,
         include_prior_citation_feedback, include_prior_output_feedback, ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
+        stop_on_transport_failure,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
@@ -1801,6 +1811,7 @@ async def deliberate(
                                                    require_citations=require_citations,
                                                    require_quote_citation_array=require_quote_citation_array,
                                                    correct_citation_entries=correct_citation_entries,
+                                                   stop_on_transport_failure=stop_on_transport_failure,
                                                    fit_model_output=fit_model_output if fit_model_output is not None
                                                    else expected_roster is None)
                          if generation_requested or not expected_roster else None)
@@ -2995,6 +3006,10 @@ async def deliberate(
             decision["facilitation"] = agenda
         if decision_method:
             record_method_outcome(decision, decision_method, number, agenda)
+        elif (number < rounds and not pause_between_rounds
+              and (generation_policy or {}).get("stop_on_transport_failure")
+              and all_seat_connections_failed(records)):
+            decision["stop_reason"] = TRANSPORT_FAILURE_STOP
         if agenda or source_packet or latest or blind_swarm is not None or focused_views:
             decision["seat_brief_sha256"] = {
                 name: hashlib.sha256(value.encode()).hexdigest()
@@ -3057,6 +3072,8 @@ async def deliberate(
             prior_facilitator_start = None
             prior_agenda_sequence = None
         history.append(decision)
+        if decision.get("stop_reason") == TRANSPORT_FAILURE_STOP:
+            break
         previous_records = records
         share_prior(previous_records, number)
     report = dict(history[-1])

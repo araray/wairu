@@ -22,6 +22,7 @@ from wairu.sessions.council_consultation import (
     scoped_prior_findings, valid_consultation, validate_findings,
 )
 from wairu.sessions.council_decision import (
+    TRANSPORT_FAILURE_STOP,
     active_seats,
     council_quorum,
     method_calls,
@@ -216,6 +217,7 @@ class CouncilReview:
                     "correct_citation_entries", "include_prior_citation_feedback", "include_prior_output_feedback",
                     "ballot_field_chars",
                     "ballot_max_citations", "constrain_finding_lines", "constrain_question_quotes", "verified_reply_max_bytes",
+                    "stop_on_transport_failure",
                 } or generation != council_generation_policy(**generation)
                 or generation.get("structured_ballots") == "auto"
                 or (isinstance(native_seats := generation.get("structured_ballots"), list)
@@ -224,6 +226,13 @@ class CouncilReview:
                 or (roster is not None and (roster.get("generation_policy") != generation
                                             or roster.get("output_token_limit") != cap))):
                 raise ValueError("Recorded council generation limits differ from the admitted request")
+        for seal in self.seals:
+            body = seal["body"]
+            if body.get("decision", {}).get("stop_reason") == TRANSPORT_FAILURE_STOP and (
+                not (generation or {}).get("stop_on_transport_failure")
+                or not terminal_seal(body, self.opened["round_limit"])
+            ):
+                raise ValueError("Recorded council stop differs from its admitted policy")
         if "council_output_token_limit" in self.opened:
             limit = self.opened["council_output_token_limit"]
             output = self.opened.get("generation_output_limit", (self.opened.get("roster_preview") or {}).get("output_token_limit"))

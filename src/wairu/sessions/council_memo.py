@@ -11,6 +11,8 @@ from wairu.sessions.council_catalog import VLLM_IDENTITY
 from wairu.sessions.council_consultation import CONSULTATION_SCHEMA, EXPLANATIONS, bounded_findings
 from wairu.sessions.council_decision import (
     METHODS,
+    TRANSPORT_FAILURE_STOP,
+    TRANSPORT_FAILURE_STOP_TEXT,
     quorum_explanation,
     sealed_quorum_evidence,
     sealed_recommendation_sensitivity,
@@ -224,6 +226,8 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         contract = memo["consultation"]
         packet = saved.opened.get("source_packet")
         report = {key: memo[key] for key in ("schema", "question", "status", "consultation")}
+        if memo.get("stop_reason") == TRANSPORT_FAILURE_STOP:
+            report["stop_reason"] = TRANSPORT_FAILURE_STOP
         report["rounds"] = [{"round": number, "seal_seq": sequence, "status": seal["decision"]["status"],
                               "role_findings": bounded_findings(seal["decision"]["seats"], contract, source_packet=packet)}
                              for number, (sequence, seal) in enumerate(seals, 1)]
@@ -349,6 +353,8 @@ def format_council_ballots(report):
     ]
     recommendation = options.get(report["recommendation"])
     lines.append(f"Outcome · {report['status']}" + (f" · Recommendation {recommendation}" if recommendation else ""))
+    if report.get("stop_reason") == TRANSPORT_FAILURE_STOP:
+        lines.append(TRANSPORT_FAILURE_STOP_TEXT)
     names = {vote["seat"]: vote["label"] for vote in report["seats"]}
 
     def seat_label(number):
@@ -523,6 +529,8 @@ def _project_ballot_rounds(rounds, seals, options, *, shareable):
             "votes": votes,
             "seats": roster,
         }
+        if decision.get("stop_reason") == TRANSPORT_FAILURE_STOP:
+            summary["stop_reason"] = TRANSPORT_FAILURE_STOP
         if quorum := sealed_quorum_evidence(decision, option_ids=options, seat_ids=seats):
             summary["quorum"] = quorum
         if not shareable:
@@ -551,6 +559,8 @@ def _project(memo, rounds, seals, *, shareable):
     }
     if memo.get("decision_method") in METHODS:
         report["method"] = memo["decision_method"]
+    if memo.get("stop_reason") == TRANSPORT_FAILURE_STOP:
+        report["stop_reason"] = TRANSPORT_FAILURE_STOP
     if memo.get("citation_policy") == RATIONALE_CITATION_POLICY:
         report["citation_policy"] = RATIONALE_CITATION_POLICY
     if interrupted := memo.get("interrupted_round"):
@@ -685,6 +695,8 @@ def format_council_memo(report: dict) -> str:
         source = report["source"]
         lines = ["# Private Council consultation", "", f"**Outcome** {report['status']}",
                  f"**Council** `{source['id']}` · memo #{source['memo_seq']}", "", _md(report["question"])]
+        if report.get("stop_reason") == TRANSPORT_FAILURE_STOP:
+            lines.append(TRANSPORT_FAILURE_STOP_TEXT)
         for row in report["rounds"]:
             lines.extend(("", f"## Round {row['round']} · {row['status']}"))
             for finding in row["role_findings"]:
@@ -699,6 +711,8 @@ def format_council_memo(report: dict) -> str:
         return "\n".join(lines) + "\n"
     options = {row["number"]: _md(row.get("label", f"Option {row['number']}")) for row in report["options"]}
     lines = ["# Council decision memo", "", f"**Outcome** {report['status']}"]
+    if report.get("stop_reason") == TRANSPORT_FAILURE_STOP:
+        lines.append(TRANSPORT_FAILURE_STOP_TEXT)
     if recommendation := report["recommendation"]:
         lines.append(f"**Recommendation** {options[recommendation]}")
     if method := report.get("method"):

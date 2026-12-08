@@ -1910,6 +1910,87 @@ def test_empty_round_skips_nonvoting_call(tmp_path, monkeypatch):
     assert report["facilitation"]["challenges"] == []
 
 
+@pytest.mark.parametrize(
+    ("second_outcome", "flags", "rounds", "status"),
+    [
+        ("connect", [], 1, "unresolved"),
+        ("connect", ["--continue-on-transport-failure"], 3, "unresolved"),
+        ("connect", ["--review-between-rounds"], 1, "awaiting_owner"),
+        ("read", [], 3, "unresolved"),
+        ("ballot", [], 3, "unresolved"),
+    ],
+)
+def test_council_stops_automatic_rounds_only_after_all_connections_fail(
+    tmp_path, monkeypatch, second_outcome, flags, rounds, status,
+):
+    from httpx import ConnectError, ConnectTimeout, ReadTimeout
+    from llmcore.exceptions import ProviderError
+
+    from wairu.sessions.council_decision import TRANSPORT_FAILURE_STOP, TRANSPORT_FAILURE_STOP_TEXT
+
+    monkeypatch.chdir(tmp_path)
+    error = ProviderError("p", "offline route", original_exception=ConnectError("offline"))
+    outcome = {
+        "connect": ProviderError("q", "offline route", original_exception=ConnectTimeout("offline")),
+        "read": ProviderError("q", "slow generation", original_exception=ReadTimeout("waiting")),
+        "ballot": ("A", "b"),
+    }[second_outcome]
+    run, provider = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a#p": error, "q:b#q": outcome},
+        "--max-rounds", "3", "--min-votes", "2", "--record", *flags,
+    )
+    assert run.exit_code == (0 if second_outcome == "ballot" or status == "awaiting_owner" else 1), run.output
+    report = json.loads(run.stdout)
+    assert len(report["rounds"]) == rounds
+    assert len(provider.calls) == 2 * rounds
+    assert report["status"] == status
+    if rounds == 1 and status == "unresolved":
+        assert report["stop_reason"] == TRANSPORT_FAILURE_STOP
+        assert report["generation_policy"]["stop_on_transport_failure"] is True
+        for args in (["resume"], ["ballots"], ["memo", "--format", "markdown"], ["watch", "--once"]):
+            command, *options = args
+            replay = CliRunner().invoke(app, ["council", command, report["council_id"], *options])
+            assert replay.exit_code in (0, 1), replay.output
+            assert (TRANSPORT_FAILURE_STOP in replay.output or TRANSPORT_FAILURE_STOP_TEXT in replay.output)
+        assert len(provider.calls) == 2
+    else:
+        assert "stop_reason" not in report
+
+
+def test_council_resume_closes_saved_outage_seal_without_model_client(tmp_path, monkeypatch):
+    from wairu.sessions.council_decision import TRANSPORT_FAILURE_STOP
+    from wairu.sessions.journal import JournalWriter
+
+    monkeypatch.chdir(tmp_path)
+    record = JournalWriter.record
+
+    async def disconnect_before_close(self, command, kind, body, **kwargs):
+        if kind == "council.closed":
+            raise OSError("fixture interruption after seal")
+        return await record(self, command, kind, body, **kwargs)
+
+    with monkeypatch.context() as cut:
+        cut.setattr(JournalWriter, "record", disconnect_before_close)
+        run, provider = run_council(
+            tmp_path, cut, SEATS, {"p:a#p": ConnectionError(), "q:b#q": ConnectionError()},
+            "--max-rounds", "3", "--min-votes", "2", "--record",
+        )
+        assert run.exit_code != 0 and "fixture interruption after seal" in run.output
+    assert len(provider.calls) == 2
+
+    async def no_client(*args):
+        raise AssertionError("A terminal seal must close without initializing a provider")
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", no_client)
+    cli = CliRunner()
+    [saved] = json.loads(cli.invoke(app, ["council", "list"]).stdout)
+    replay = cli.invoke(app, ["council", "resume", saved["id"]])
+    assert replay.exit_code == 1, replay.output
+    report = json.loads(replay.stdout)
+    assert report["status"] == "unresolved" and report["stop_reason"] == TRANSPORT_FAILURE_STOP
+    assert len(report["rounds"]) == 1
+
+
 @pytest.mark.parametrize("fenced", [False, True])
 @pytest.mark.parametrize("route,status", [("actual", "published"), ("unexpected", "route_mismatch")])
 def test_configured_moderator_instance_and_prior_round_cutoff(tmp_path, monkeypatch, route, status, fenced):
