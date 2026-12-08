@@ -1278,6 +1278,20 @@ app()
     assert result["outcome"] == "ready_for_review" and len(requests) == 4
     assert (checkout / "answer.py").read_text() == "value = 2\n"
     assert (workspace / "answer.py").read_text() == "value = 99\n"
+    batch = result["goal"]["execution"]["round"]["batch"]
+    timeline = await asyncio.to_thread(cli, "swarm", "timeline", batch)
+    [original_search, _] = [row for row in timeline["worker_events"]
+                            if row["kind"] == "tool.result" and row.get("tool") == "search_review_index"]
+    path = workspace.parent / "mounted-worker-search.json"
+    await asyncio.to_thread(
+        cli, "swarm", "receipt", batch, original_search["turn_id"], original_search["sequence"],
+        "--export-search", path,
+    )
+    receipt = json.loads(path.read_text())
+    assert receipt["scope"]["generation"] == generation
+    [hit] = [row for row in receipt["hits"] if row["path"] == "answer.py"]
+    assert hit["excerpt"] == "value = 1"
+    assert len(requests) == 4
 
 
 async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connection(plan_host, candidate):

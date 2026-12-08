@@ -6101,7 +6101,7 @@ class ToolDispatcher:
 
     async def _verify_worker_read_feedback(self, turn, step, entries, calls, results, *, guarded, checkout=None):
         from wairu.plugins.builtin.files import FilesPlugin
-        from wairu.sessions.swarm_index import INDEX_READER, is_review_index_reader
+        from wairu.sessions.swarm_index import INDEX_READER, is_mounted_index_reader
         from wairu.sessions.swarm_worktrees import WORKTREE_SEARCHES
 
         numbered_reads = []
@@ -6132,8 +6132,7 @@ class ToolDispatcher:
                 raise UnsettledTurn("worker_read_unverifiable", f"Restart the worker to refresh {name} evidence")
             definition, source = self._resolve_tool(name, entries)
             if checkout is not None and name == INDEX_READER:
-                reader = definition.handler.__self__ if definition and is_review_index_reader(definition) else None
-                trusted = reader is not None and getattr(reader.source_view, "checkout", None) is checkout
+                trusted = definition is not None and is_mounted_index_reader(definition, checkout)
             elif checkout is not None:
                 handler = getattr(definition, "handler", None)
                 owner = getattr(handler, "__self__", None)
@@ -7751,6 +7750,11 @@ class ToolDispatcher:
                     proof = {"mcp_contract": tool_def.handler.mcp_contract}
                 if repeatable_file_read:
                     proof = {"local_read": True}
+                elif call["name"] == "search_review_index" and isinstance(receipts, RecordedWorkerTurn) and not has_tool_hooks:
+                    from wairu.sessions.swarm_index import MOUNTED_SEARCH_PROOF, is_mounted_index_reader
+
+                    if is_mounted_index_reader(tool_def, receipts.worker.checkout):
+                        proof = {MOUNTED_SEARCH_PROOF: True}
                 if call["name"] in JOB_WAIT_TOOLS and self._job_wait_eligible(tool_def, tool_source, receipts):
                     wait_seconds = execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS)
                     if valid_job_wait_seconds(wait_seconds):

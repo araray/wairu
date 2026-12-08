@@ -153,7 +153,7 @@ from wairu.sessions.session_plans import (
     valid_pin,
 )
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
-from wairu.sessions.swarm_index import INDEX_READER
+from wairu.sessions.swarm_index import INDEX_READER, MOUNTED_SEARCH_PROOF
 from wairu.sessions.swarm_source import REVIEW_FILE_READER
 from wairu.sessions.swarm_job_notices import notice_tip, valid_notice_selection
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
@@ -2295,6 +2295,15 @@ class CodingReceipts(JournalWriter):
                                for call in self.steps.get(step, {}).get("calls", ()))
                 ):
                     raise ValueError("Invalid recorded local read binding")
+            if isinstance(proof, dict) and MOUNTED_SEARCH_PROOF in proof:
+                if (
+                    self.stream_category != "swarm-turn" or not self.step_scoped or key in self.effects
+                    or "worktree" not in self.opened.get("worker", {})
+                    or set(proof) != {MOUNTED_SEARCH_PROOF} or proof[MOUNTED_SEARCH_PROOF] is not True
+                    or not any(call["id"] == body["call_id"] and call["name"] == INDEX_READER
+                               for call in self.steps.get(body.get("step"), {}).get("calls", ()))
+                ):
+                    raise ValueError("Invalid recorded mounted index search")
             if isinstance(proof, dict) and "mcp_contract" in proof and (
                 self.opened.get("mcp_output") != MCP_OUTPUT_VERSION or set(proof) != {"mcp_contract"}
                 or not _valid_digest(proof["mcp_contract"])

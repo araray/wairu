@@ -15,6 +15,7 @@ from wairu.workspace_instructions import instruction_scope
 
 INDEX_READER = "search_review_index"
 INDEX_READER_RUNE = "wairu/swarm/search_review_index"
+MOUNTED_SEARCH_PROOF = "mounted_index_search"
 _GENERATION = re.compile(r"[a-f0-9]{32}")
 
 
@@ -158,6 +159,11 @@ def is_review_index_reader(definition):
             and getattr(definition.handler, "__func__", None) is ReviewIndexReader.search)
 
 
+def is_mounted_index_reader(definition, checkout):
+    return (checkout is not None and is_review_index_reader(definition)
+            and getattr(definition.handler.__self__.source_view, "checkout", None) is checkout)
+
+
 def recorded_search_receipt(journal, directory: Path, batch, turn_id, sequence):
     """Reopen one settled, native keyword search without running the index again."""
     from wairu.sessions.code_search_receipt import code_search_receipt
@@ -174,8 +180,9 @@ def recorded_search_receipt(journal, directory: Path, batch, turn_id, sequence):
             require_worker_result_admission(db, turn, starts, sequence)
             key = turn.call_key(step, call["id"])
             report = result.get("result")
+            proof = {MOUNTED_SEARCH_PROOF: True} if turn.worker.checkout else {"local_read": True}
             if (call["name"] != INDEX_READER or metadata["state"] != "succeeded"
-                    or turn.effects.get(key, {}).get("proof") != {"local_read": True}
+                    or turn.effects.get(key, {}).get("proof") != proof
                     or not isinstance(report, dict) or report.get("status") != "success"):
                 raise ValueError("Choose a successful native search_review_index result receipt.")
             opening = db.execute(
