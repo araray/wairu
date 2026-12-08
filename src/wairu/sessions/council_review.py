@@ -200,6 +200,8 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
+        if "pause_between_rounds" in self.opened and type(self.opened["pause_between_rounds"]) is not bool:
+            raise ValueError("Invalid recorded council round policy")
         if "max_parallel" in self.opened:
             from wairu.sessions.council import council_parallelism
 
@@ -693,13 +695,8 @@ class CouncilReview:
 
     @property
     def automatic(self) -> bool:
-        hosted = any(seat.get("engine") == "darwin" for seat in self.opened.get("pinned_seats", ()))
-        return self.workflow_owned or self.profiled_worktree or self.finding_owned or (
-            (self.pooled or self.managed_openrouter or self.ordered or self.require_citations
-             or "evidence_requests" in self.opened or "blind_swarm" in self.opened
-             or "quorum" in self.opened or "private_council" in self.opened or hosted)
-            and not self.opened["pause_between_rounds"]
-        )
+        return (self.workflow_owned or self.profiled_worktree or self.finding_owned
+                or self.opened.get("pause_between_rounds") is False)
 
     @property
     def pause(self) -> dict | None:

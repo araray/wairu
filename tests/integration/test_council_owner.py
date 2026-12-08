@@ -380,6 +380,69 @@ def test_fixed_council_kill_keeps_settled_voter_and_queues_later_seats(workspace
         assert "Good." not in json.dumps(timeline)
 
 
+@pytest.mark.parametrize("boundary", ["round.sealed", "two", "last-seal"])
+def test_automatic_recorded_council_recovers_without_owner_round_pauses(workspace, monkeypatch, boundary):
+    from wairu.sessions.journal import default_journal
+
+    command = [
+        "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
+        "--seat", "lead=alpha/one", "--seat", "reviewer=beta/two", "--max-rounds", "3", "--record",
+    ]
+    journal = default_journal()
+    identifier = None
+
+    def events():
+        return list(journal.replay(str(workspace), "council", identifier))
+
+    def second_round_voter_returned():
+        nonlocal identifier
+        if not (workspace / "paused").exists():
+            return False
+        [stream] = journal.streams(str(workspace), "council")
+        identifier = stream["id"]
+        return any(e["kind"] == "seat.returned" and e["body"]["round"] == 2
+                   and e["body"]["record"]["seat"] == "lead" for e in events())
+
+    with stopped_command(workspace, command, boundary,
+                         ready=second_round_voter_returned if boundary == "two" else None):
+        pass
+    [row] = invoke(["council", "list"])
+    identifier = row["id"]
+    before = events()
+    expected_sealed = 3 if boundary == "last-seal" else 1
+    assert [e["body"]["round"] for e in before if e["kind"] == "round.sealed"] == list(range(1, expected_sealed + 1))
+    resume = ["council", "resume", identifier]
+    if boundary == "two":
+        invoke(resume, error="unconfirmed")
+        assert events() == before
+        partial = invoke(["council", "show", identifier])
+        [pending] = partial["unconfirmed"]
+        assert pending["seat"] == "reviewer"
+        retried = invoke([
+            *resume, "--retry-unknown-at", str(partial["through_seq"]), "--retry-request", str(pending["started_seq"]),
+        ], exit_code=1)
+        assert retried["unconfirmed"] == [] and events()[-1]["body"]["round"] == 2
+        assert len(sent(workspace)) == 5
+    elif boundary == "last-seal":
+        monkeypatch.setattr(print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0])
+
+    memo = invoke(resume)
+    after = events()
+    assert after[:len(before)] == before
+    assert after[0]["body"]["pause_between_rounds"] is False
+    assert [e["body"]["round"] for e in after if e["kind"] == "round.sealed"] == [1, 2, 3]
+    assert memo["status"] == "advisory" and after[-1]["kind"] == "council.closed"
+    answers = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]
+    assert [len([row for row in answers if row[0] == name]) for name in ("one", "two")] == [
+        3, 4 if boundary == "two" else 3,
+    ]
+    reviewer = [row[-1] for row in answers if row[0] == "two"]
+    if boundary == "two":
+        assert reviewer[1] == reviewer[2]
+    assert invoke(["council", "resume", identifier]) == memo
+    assert events() == after
+
+
 def wait_for_trace(path, kind):
     from wairu.sessions.trace import inspect_trace
 
@@ -1039,7 +1102,8 @@ if __name__ == "__main__":
         sequence = await original(self, key, kind, body, **kwargs)
         if kind == "seat.returned":
             count += 1
-        if kind == boundary or (boundary == "votes-complete" and count == 2):
+        if (kind == boundary or (boundary == "votes-complete" and count == 2)
+                or (boundary == "last-seal" and kind == "round.sealed" and body["round"] == 3)):
             await pause()
         return sequence
 

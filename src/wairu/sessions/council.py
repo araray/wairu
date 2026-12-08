@@ -1826,20 +1826,17 @@ async def deliberate(
         from wairu.sessions.council_sources import require_display_windows
 
         require_display_windows()
+    recorded_rounds = writer is not None and rounds > 1
     owner_review = (
-        evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
+        previous is not None or recorded_rounds
+        or evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
         or (quorum is not None and writer is not None)
         or ((git_revisions or research_sources) and writer is not None) or private_call is not None or uses_darwin
     )
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
-        else previous.opened["pause_between_rounds"] if previous and (
-            previous.pooled or previous.managed_openrouter or previous.ordered
-            or evidence_requests or require_citations or blind_swarm is not None or quorum is not None or git_revisions
-            or research_sources
-            or private_call is not None or uses_darwin
-        )
+        else previous.opened.get("pause_between_rounds", review_between_rounds) if previous
         else review_between_rounds
     )
     transport = previous.stream_transport if previous else (
@@ -2028,15 +2025,21 @@ async def deliberate(
             live_efforts = await council_effort_catalogs(
                 llm, [seat for seat in seats if seat.name in review_seats], facilitator if not source_refresh else None,
             )
+            optional_destination = (
+                None if previous is None and recorded_rounds and not pause_between_rounds
+                and callable(getattr(llm, "preview_chat_destination", None)) else False
+            )
             pinned = [
                 seat.pin(llm, output_limit if budget_id else None, guarded_stream=guarded_stream, live_efforts=live_efforts,
-                         bind_destinations=bind_decision_destinations or bool(seat.destination_bindings()))
+                         bind_destinations=bind_decision_destinations or bool(seat.destination_bindings())
+                         or optional_destination)
                 if seat.name in review_seats else seat
                 for seat in seats
             ]
             moderator = (
                 facilitator.pin(llm, output_limit if budget_id else None, guarded_stream=guarded_stream, live_efforts=live_efforts,
-                                bind_destinations=bool(decision_method or facilitator.destination_bindings()))
+                                bind_destinations=bool(decision_method or facilitator.destination_bindings())
+                                or optional_destination)
                 if facilitator and not source_refresh
                 else facilitator
             )
@@ -2438,10 +2441,7 @@ async def deliberate(
                         "facilitator_system": facilitator_system,
                         "pinned_seats": [s.record() for s in seats],
                         "pinned_facilitator": facilitator.record() if facilitator else None,
-                        **({"pause_between_rounds": pause_between_rounds}
-                           if managed or pooled or ordered or evidence_requests or require_citations
-                           or blind_swarm is not None or quorum or git_revisions or research_sources
-                           or private_call or uses_darwin else {}),
+                        "pause_between_rounds": pause_between_rounds,
                     }
                     if owner_review
                     else {}

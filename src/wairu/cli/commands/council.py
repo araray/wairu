@@ -1497,7 +1497,8 @@ async def consult_options(
             raise
     parent = (
         review_owner(session)
-        if evidence_requests or require_citations or review_between_rounds or pooled or order != "concurrent" or blind_swarm or quorum
+        if rounds > 1 or evidence_requests or require_citations or review_between_rounds or pooled
+        or order != "concurrent" or blind_swarm or quorum
         or research_grants or any(item.engine == "darwin" for item in seats)
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
