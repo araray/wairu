@@ -1857,7 +1857,7 @@ def test_vllm_ballots_count_catalog_models_instead_of_wire_aliases(tmp_path, mon
 
 
 def moderator_reply(material, target, challenges, *, provider="p", instance="p"):
-    model = target.partition(":")[2]
+    model = target.partition(":")[2].split("#", 1)[0].split("?", 1)[0]
     usage = SimpleNamespace(provider=provider, model=model, configured_instance=instance,
                             prompt_tokens=2, completion_tokens=3, total_tokens=5)
     return json.dumps({"challenges": challenges}), usage
