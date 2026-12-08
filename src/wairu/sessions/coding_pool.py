@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -51,11 +51,18 @@ class CodingPool:
             raise ValueError(str(exc)) from exc
         offers = [
             {"provider": target.provider, "instance": target.instance, "model": target.model,
-             "quote": asdict(quote),
-             **({"destination_revision": checked_destination(client, target.spec())} if bind_destinations else {})}
+             "quote": asdict(quote)}
             for target, quote in targets
         ]
-        return cls(name, offers, contract_digest({"routing": client.config.get("routing", {})}))
+        pool = cls(name, offers, contract_digest({"routing": client.config.get("routing", {})}))
+        return pool.bind_destinations(client) if bind_destinations else pool
+
+    def bind_destinations(self, client):
+        offers = []
+        for offer in self.offers:
+            target = f"{offer['provider']}:{offer['model']}#{offer['instance']}"
+            offers.append({**offer, "destination_revision": checked_destination(client, target)})
+        return replace(self, offers=offers)
 
     def offer(self, spending):
         identity = (spending.get("provider"), spending.get("instance"), spending.get("model"))

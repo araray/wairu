@@ -1176,13 +1176,13 @@ class SubagentRunner:
                 if recorder and prefix:
                     recorder.select_worker_history(prefix)
                 with dispatcher.capture(recorder) if recorder else nullcontext():
+                    await receipts.admit_pool()
                     if self._recorded_worker.engine is not None:
                         from wairu.sessions.swarm_darwin import run_darwin_worker
 
                         dispatcher.usage_tally.begin_turn()
                         result = await run_darwin_worker(dispatcher, receipts)
                     else:
-                        await receipts.admit_pool()
                         if receipts.pending_provider_retry:
                             await receipts.attach_pending_retry_timeout()
                         elif receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:

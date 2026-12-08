@@ -10126,6 +10126,11 @@ delivery. Use `--check-base` to include a check of the starting revision.
 
 A managed Darwin writer can share `--budget BUDGET_ID` with Lite workers on
 supported direct routes, including configured managed OpenRouter endpoints.
+To give that writer a guarded provider pool, set its model to
+`pool:NAME` in the roster. Wairu pins each member's configured destination
+and tariff. The usage report shows which route served a phase and any
+separate holds left by earlier attempts.
+
 Wairu reserves and settles each hosted model phase before running its proposed
 tools. For a saved OpenRouter reply awaiting accounting,
 `wairu swarm recovery BATCH` shows the resume command for checking the original

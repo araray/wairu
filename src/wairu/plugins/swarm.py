@@ -1153,8 +1153,10 @@ class LocalSwarm:
             output_cap=output_cap,
         )
         if isinstance(route, CodingPool):
+            if isinstance(resolved, CodingPool) and route.destination_bindings():
+                resolved = resolved.bind_destinations(self.dispatcher._llmcore)
             if route != resolved:
-                raise ValueError("The guarded worker pool membership, tariffs or routing policy changed")
+                raise ValueError("The guarded worker pool membership, destinations, tariffs or routing policy changed")
         elif not isinstance(resolved, MemberRoute) or resolved.provider != route.provider or (
             route.instance and resolved.instance != route.instance
         ):
@@ -1705,7 +1707,20 @@ class LocalSwarm:
                 native_stream = bool(_operator_submission and _operator_submission.stream)
                 if native_stream:
                     await asyncio.to_thread(self._require_streaming_workers, routes)
-                if _operator_submission and (expected := _operator_submission.expected_destinations):
+                resumed_engines = (_operator_submission.resume_engines or {}) if _operator_submission else {}
+                fresh_engines = _operator_submission.member_engines if _operator_submission else None
+                engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
+                engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
+                expected = (_operator_submission.expected_destinations or {}) if _operator_submission else {}
+                if any(isinstance(route, CodingPool) for route in routes):
+                    client = self.dispatcher._llmcore
+                    routes = await asyncio.to_thread(lambda: [
+                        route.bind_destinations(client)
+                        if isinstance(route, CodingPool) and not route.destination_bindings()
+                        and (engine_names[index] == "darwin" or route.grant in expected)
+                        else route for index, route in enumerate(routes)
+                    ])
+                if expected:
                     observed = {route.grant: route.destination_bindings() for route in routes if route is not None}
                     if any(observed.get(grant) != bindings for grant, bindings in expected.items()):
                         raise ValueError("A saved worker destination changed. Choose the worker's route again.")
@@ -1840,10 +1855,6 @@ class LocalSwarm:
                         "readers": reader_catalog(scoped),
                         **({"transport": OPERATOR_WORKER_STREAM} if native_stream else {}),
                     }
-                resumed_engines = (_operator_submission.resume_engines or {}) if _operator_submission else {}
-                fresh_engines = _operator_submission.member_engines if _operator_submission else None
-                engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
-                engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
                 schedule = self._can_schedule()
                 compaction = None
                 compaction_policy = self.worker_compaction
@@ -1923,7 +1934,7 @@ class LocalSwarm:
                     from wairu.sessions.swarm_darwin_archive import darwin_follow_history
 
                     if not (guarded or worker_checkpoint):
-                        raise ValueError("Darwin workers require separate recorded phase history and direct model routes")
+                        raise ValueError("Darwin workers require recorded model phases")
                     client = self.dispatcher._llmcore
                     fresh_binding = (
                         admit_darwin_binding(client, self._worker_darwin_config, self.runtime, guarded=guarded)

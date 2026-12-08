@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.batch_patch import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
@@ -360,13 +361,13 @@ def validate_member_engines(opened, worktrees, routes):
     for ordinal in range(1, len(opened["items"]) + 1):
         if (engine := member_engine(opened, ordinal)) is None:
             continue
-        if (
-            not worktrees or not worktrees[ordinal - 1] or not routes
-            or not isinstance(route := routes[ordinal - 1], MemberRoute)
-            or not pinned_route(route) or not route.destination_revision
-            or not (opened.get("worker_checkpoint") or opened.get("worker_transport"))
-        ):
-            raise ValueError("Darwin needs its own recorded phase history and a direct worktree route")
+        route = routes[ordinal - 1] if routes else None
+        if (not worktrees or not worktrees[ordinal - 1]
+                or not pinned_route(route) or not route.destination_bindings()
+                or not (opened.get("worker_checkpoint") or opened.get("worker_transport"))):
+            raise ValueError("Darwin requires a worktree, a pinned route and recorded model phases")
+        if isinstance(route, CodingPool) and not (opened.get("budget_id") and opened.get("worker_transport")):
+            raise ValueError("Darwin pools require an admitted guarded budget")
         if engine.get("show_spend_availability") and not opened.get("budget_id"):
             raise ValueError("Darwin spending context requires an admitted workspace budget")
         history = engine.get("follow_history")
@@ -612,6 +613,10 @@ def project_phase(receipts, kind, body, sequence=None):
 
     step = body["step"]
     prior = receipts.provider_attempt
+    route = receipts.worker.route
+    pool = route if isinstance(route, CodingPool) else None
+    if pool and receipts.pool != pool:
+        raise ValueError("Darwin phase requires its admitted pool")
     if kind in {"attempt.capacity_retry", "attempt.owner_retry", "attempt.undispatched_retry"}:
         owner_retry = kind == "attempt.owner_retry"
         no_send = kind == "attempt.undispatched_retry"
@@ -805,9 +810,9 @@ def project_phase(receipts, kind, body, sequence=None):
         or not isinstance(usage := body.get("worker_usage"), dict) or set(usage) != set(receipts._USAGE_FIELDS)
         or any(value is not None and type(value) not in (str, int) for value in usage.values())
         or (usage["prompt_tokens"] or 0, usage["completion_tokens"] or 0) != (phase.prompt_tokens, phase.completion_tokens)
-        or (usage["adapter_provider"], usage["configured_instance"], usage["model"]) != (
-            receipts.worker.route.provider, receipts.worker.route.instance, receipts.worker.route.model,
-        )
+        or (not pool and (usage["adapter_provider"], usage["configured_instance"], usage["model"]) != (
+            route.provider, route.instance, route.model,
+        ))
         or not valid_model_usage(body.get("model_usage"))
         or (body["worker_estimated_cost_usd"] is not None and nonnegative_usd(body["worker_estimated_cost_usd"]) is None)
         or ("darwin_provider_recovered" in body and body["darwin_provider_recovered"] is not True)
@@ -819,6 +824,11 @@ def project_phase(receipts, kind, body, sequence=None):
             "attempt": prior["completion"]["key"], "model": usage["model"],
             "prompt_tokens": usage["prompt_tokens"], "completion_tokens": usage["completion_tokens"],
         }
+        if pool:
+            if not isinstance(spend, dict) or not isinstance(spend.get("attempt"), str):
+                raise ValueError("Darwin reply lacks its pool spending receipt")
+            pool.require_spend(spend, prior["completion"]["key"])
+            expected.update(attempt=spend["attempt"], provider=usage["adapter_provider"], instance=usage["configured_instance"])
         if receipts.managed_budget_route:
             if not isinstance(spend, dict) or not valid_managed_charge_fields(spend):
                 raise ValueError("Darwin reply lacks its managed OpenRouter settlement")
@@ -898,14 +908,24 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     completion = attempt["completion"]
     session = completion["session"]["session_id"]
     managed = receipts.managed_budget_route is not None
-    dispatcher._require_worker_destination(route)
+    pool = receipts.pool
+    if pool:
+        try:
+            pool.require_current(client, dispatcher._spend_guard.output_limit)
+        except ValueError as exc:
+            raise UnsettledTurn("contract_changed", str(exc)) from exc
+        route_options = {"pool": pool.name}
+    else:
+        dispatcher._require_worker_destination(route)
+        route_options = route.request_options()
     if phase_input is not None:
         prompt, system, inputs = phase_input
         if await dispatcher._moderate_input(prompt):
             raise AdviceModelRefused("policy_blocked")
         schedule = dispatcher._request_schedule
         options = dispatcher.recorded_output_options(
-            receipts.opened.get("max_output_tokens"), route.instance or route.provider, route.model,
+            receipts.opened.get("max_output_tokens"), None if pool else route.instance or route.provider,
+            None if pool else route.model,
             receipts.opened.get("response_token_reserve"),
         )
         spend_guard = dispatcher._spend_guard
@@ -942,7 +962,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                             prompt, system_message=system, extra_messages=inputs, session_id=session,
                             session_input_pin=SessionInputPin(**completion["session"]), completion_key=completion["key"],
                             tools=list(request.tools) or None, retain_tool_requests=managed or bool(request.tools),
-                            enable_rag=False, stream=completion["stream"], **route.request_options(), **options, **observation,
+                            enable_rag=False, stream=completion["stream"], **route_options, **options, **observation,
                         )
                         if completion["stream"]:
                             async with aclosing(request_result):
@@ -974,7 +994,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
         if (len(history) < 2 or history[-1].id != reply.assistant.id or history[-2].role != "user"
                 or contract_digest({"prompt": history[-2].content}) != attempt["darwin_steered_prompt_sha256"]):
             raise AdviceModelRefused("worker_input_changed")
-    dispatcher._verify_worker_reply(route, reply.usage)
+    if not pool:
+        dispatcher._verify_worker_reply(route, reply.usage)
     if reply.stream_finish_reason == "length" or getattr(reply.usage, "finish_reason", None) == "length":
         raise AdviceModelRefused("output_limit")
     descriptor = receipts.worker.engine["descriptor"]
@@ -1096,15 +1117,15 @@ async def run_darwin_worker(dispatcher, receipts):
     binding = read_darwin_binding(worker.engine)
     route = worker.route
     if (
-        not isinstance(route, MemberRoute) or not pinned_route(route) or not route.destination_revision
-        or not worker.checkout or worker.compaction
+        not pinned_route(route) or not route.destination_bindings() or not worker.checkout or worker.compaction
+        or (isinstance(route, CodingPool) and (not worker.guarded or receipts.pool != route))
     ):
-        raise UnsettledTurn("contract_changed", "Darwin requires a direct recorded worktree route with its own phase history")
+        raise UnsettledTurn("contract_changed", "Darwin requires a pinned worktree route and recorded model phases")
     if worker.guarded:
         guard = dispatcher._spend_guard
         if (guard is None or guard.budget != worker.budget
                 or guard.owner != worker.owner(worker.generation) or dispatcher._request_schedule is None):
-            raise UnsettledTurn("contract_changed", "Darwin requires its admitted shared budget and direct guarded stream")
+            raise UnsettledTurn("contract_changed", "Darwin requires its admitted shared budget and guarded stream")
     descriptor = binding["descriptor"]
     if binding.get("read_redirect") and read_redirect_rejection(_redirect_detail(binding)) is None:
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen redirected Darwin reads")
@@ -1389,9 +1410,10 @@ async def run_darwin_worker(dispatcher, receipts):
             context += "\n\nHistorical evidence from the previous assignment:\n" + history["text"]
         else:
             question += "\n\nVerified public history from the previous assignment:\n" + history["text"]
+    provider, model = ("pool", route.name) if isinstance(route, CodingPool) else (route.instance or route.provider, route.model)
     result = await dispatcher._llmcore.run_hosted_tool_engine(
         "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=question,
-        context=context, provider=route.instance or route.provider, model=route.model,
+        context=context, provider=provider, model=model,
         tools=tools, request_model=dispatch, request_tool=effect, replay=replay,
         **({"select_tool_names": select_tool_names} if scope_edits else {}),
         **({"request_handoff": request_handoff} if descriptor.get("allow_host_handoff") else {}), **policy,

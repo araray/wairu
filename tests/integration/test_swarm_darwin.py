@@ -58,21 +58,27 @@ main()
 
 
 @pytest.mark.parametrize(
-    ("boundary", "reflection", "guarded"),
-    [("effect", "on_action", False), ("model", "on_action", False), ("effect", "on_failure", False),
-     ("final", "on_failure", False), ("steered-model", "on_failure", False), ("queued", "on_failure", False),
-     ("sent", "on_failure", False),
-     pytest.param("model", "on_action", True, id="budget-saved-reply"),
-     pytest.param("queued", "on_failure", True, id="budget-queued-retry"),
-     pytest.param("sent", "on_failure", True, id="budget-unconfirmed-resend"),
-     pytest.param("contention", "on_failure", True, id="budget-contention")],
+    ("boundary", "reflection", "budget_route"),
+    [("effect", "on_action", None), ("model", "on_action", None), ("effect", "on_failure", None),
+     ("final", "on_failure", None), ("steered-model", "on_failure", None), ("queued", "on_failure", None),
+     ("sent", "on_failure", None),
+     pytest.param("model", "on_action", "direct", id="budget-saved-reply"),
+     pytest.param("queued", "on_failure", "direct", id="budget-queued-retry"),
+     pytest.param("sent", "on_failure", "direct", id="budget-unconfirmed-resend"),
+     pytest.param("contention", "on_failure", "direct", id="budget-contention"),
+     pytest.param("model", "on_failure", "pool", id="pool-saved-fallback"),
+     pytest.param("queued", "on_failure", "pool", id="pool-queued-fallback"),
+     pytest.param("sent", "on_failure", "pool", id="pool-uncertain-fallback")],
 )
-def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path, boundary, reflection, guarded):
+def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path, boundary, reflection, budget_route):
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelRequest
     from llmcore.api import LLMCore
 
     if not hasattr(LLMCore, "run_hosted_tool_engine"):
         pytest.skip("requires llmcore hosted Darwin")
+    guarded, pooled = budget_route is not None, budget_route == "pool"
+    if pooled and not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("requires llmcore guarded pools")
     entry = Path(sys.executable).with_name("wairu")
     wrapper = tmp_path / "cut-worker"
     wrapper.write_text(f"#!{sys.executable}\n" + _CUT_WORKER)
@@ -89,12 +95,15 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     steer = boundary == "steered-model"
     sent = boundary == "sent"
     interrupted_verification = boundary in {"queued", "sent"}
+    fallback_queued = pooled and boundary == "queued"
+    needs_resend_authority = sent or fallback_queued
     scoped = boundary == "final" and _supports_reserved_edit_scope()
     show_budget = steer and hasattr(HostedToolModelRequest, "budget")
     instruction = "Owner adjustment for the next phase. Verify the assigned file after the edit."
     patch_phase = 3 if skip_successful_reflection else 4
     verify_phase = 4 if skip_successful_reflection else 6
     final_phase = 5 if skip_successful_reflection else 8
+    fallback_phase = verify_phase if interrupted_verification else patch_phase
 
     class Model:
         def __init__(self):
@@ -107,6 +116,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             self.waiting = threading.Event()
             self.proceed = threading.Event()
             self.interrupted_request = None
+            self.throttled = False
 
         def answer(self, wire):
             messages = wire["messages"]
@@ -119,7 +129,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 assert text.index("Update and verify assigned.txt") > history
                 assert any("The current assignment and newer operator instructions govern this run" in row["content"]
                            for row in messages if row["role"] == "system")
-                assert "Update and verify assigned.txt" in text and instruction in text and "state=done" in text
+                assert "Update and verify assigned.txt" in text and "state=done" in text
+                if steer:
+                    assert instruction in text
                 self.follow_phases += 1
                 if show_budget and tools:
                     assert f"Native tool positions remaining: {8 - self.follow_phases}." in text
@@ -140,7 +152,13 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 assert "patch_file" not in tools
                 return "Lite review settled. GOAL_COMPLETE"
             assert "Update and verify assigned.txt" in text
+            if pooled and self.phases == fallback_phase - 1 and not self.throttled:
+                assert not self.requests[-1]["path"].startswith("/fallback/")
+                self.throttled = True
+                return fixture.HttpFailure(429, {"message": "requests per minute exceeded"}, headers={"Retry-After": "4"})
             self.phases += 1
+            if pooled and not fallback_queued and self.phases == fallback_phase:
+                assert self.requests[-1]["path"].startswith("/fallback/")
             phase = self.phases - (sent and self.phases > verify_phase)
             if steer:
                 assert text.count(instruction) == (1 if self.phases == patch_phase else 0)
@@ -222,6 +240,14 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             )
         with config.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
+            if pooled:
+                stream.write(
+                    '\n[providers.fallback]\ntype="deepseek"\n'
+                    f'api_key="{fixture.KEY}"\nbase_url="{endpoint}/fallback/v1"\n'
+                    f'default_model="{fixture.MODEL}"\nthinking="disabled"\n'
+                    '\n[routing.pools.writer]\nstrategy="priority"\n'
+                    f'targets=["deepseek:{fixture.MODEL}", "fallback:{fixture.MODEL}"]\n'
+                )
             stream.write(evidence_context if skip_successful_reflection else full_context)
             if custom_guidance:
                 stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
@@ -239,6 +265,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         launch = ("swarm", "run", "--task", "Inspect only the origin", "--task", "Update and verify assigned.txt",
                   "--worktree", f"2={assignment}", "--member-engine", "2=darwin", "--model", f"deepseek:{fixture.MODEL}",
                   "--require-edit", "2")
+        if pooled:
+            launch += ("--model", "pool:writer")
         budget = None
         if guarded:
             from wairu.sessions.spending import BudgetLedger
@@ -277,7 +305,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             from wairu.sessions.swarm_scheduling import RouteScheduler
 
             scheduler = RouteScheduler(journal, str(workspace))
-            scheduler.set_route_limit("deepseek", fixture.MODEL, 1)
+            held_route = "fallback" if fallback_queued else "deepseek"
+            scheduler.set_route_limit(held_route, fixture.MODEL, 1)
             holder = JournalWriter(journal, str(workspace), "occupier", "swarm")
             with holder.claim():
                 child = subprocess.Popen(
@@ -291,13 +320,13 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                         time.sleep(.025)
                     scheduler.start_generation(holder.id, 1)
                     occupant = scheduler.bind(holder.id, 1, 1, time.time() + 60)
-                    while scheduler.poll("held-slot", occupant, "deepseek", fixture.MODEL) != 0:
+                    while scheduler.poll("held-slot", occupant, held_route, fixture.MODEL) != 0:
                         assert child.poll() is None and time.monotonic() < deadline
                         time.sleep(.025)
                     (workspace / "allow-next-phase").touch()
                     with journal.transaction() as db:
                         while not db.execute("""SELECT 1 FROM swarm_slots WHERE state='queued'
-                            AND member=2 AND request_stream IS NOT NULL""").fetchone():
+                            AND member=2 AND provider=? AND request_stream IS NOT NULL""", (held_route,)).fetchone():
                             assert child.poll() is None and time.monotonic() < deadline
                             time.sleep(.025)
                 finally:
@@ -348,9 +377,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         generation = 2
         if interrupted_verification:
             _, writer_action = command("swarm", "recovery", batch["id"])["workers"]
-            assert writer_action["retry_unknown"] is sent
+            assert writer_action["retry_unknown"] is needs_resend_authority
             retry = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "2")
-            if sent:
+            if needs_resend_authority:
                 if not guarded:
                     assert "Ineligible swarm members" in command(*retry, expected=2)
                 retry += ("--retry-unknown",)
@@ -358,7 +387,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 assert "never got a route slot" in writer_action["reason"]
             command(*retry, cut=True, cut_boundary="recovery")
             assert model.phases == stopped_at
-            if sent:
+            if needs_resend_authority:
                 recovery = command("swarm", "recovery", batch["id"])
                 _, writer_action = recovery["workers"]
                 assert writer_action["action"] == "resume" and writer_action["retry_unknown"] is False
@@ -369,6 +398,19 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             roster = command("swarm", "resume", batch["id"], "--generation", "2", "--member", "2")
             generation = 3
         else:
+            if pooled:
+                original_config = config.read_text()
+                recorded_attempts = ledger.status(budget, attempts=True)["attempts"]
+                requests_before = len(model.requests)
+                try:
+                    config.write_text(original_config.replace("/fallback/v1", "/changed/v1"))
+                    refused = command("swarm", "resume", batch["id"], "--generation", "1",
+                                      "--retry-unknown", "--member", "2", expected=2)
+                    assert "pool membership" in refused
+                    assert len(model.requests) == requests_before
+                    assert ledger.status(budget, attempts=True)["attempts"] == recorded_attempts
+                finally:
+                    config.write_text(original_config)
             roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "2")
         reader, writer = roster["members"]
         assert reader["state"] == writer["state"] == "completed", writer
@@ -380,7 +422,20 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert {row["owner"].split("/")[-1] for row in charges} == {"1", "2"}
             assert all(row["owner"].startswith(prefix) for row in charges)
             assert sum(row["state"] == "settled" for row in charges) == final_phase + 1
-            assert sum(row["state"] in {"started", "unknown"} for row in charges) == int(sent)
+            assert sum(row["state"] in {"started", "unknown"} for row in charges) == int(sent) + int(pooled)
+        if pooled:
+            pool = writer["requested_route"]["pool"]
+            assert pool["name"] == "writer" and all(offer.get("destination_revision") for offer in pool["offers"])
+            usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
+            [rejected] = [row for row in usage["attempts"] if row["state"] == "unknown"]
+            assert rejected["configured_instance"] == "deepseek" and rejected["phase_state"] == "unconfirmed"
+            attempt = [row for row in usage["attempts"] if row["start_sequence"] == rejected["start_sequence"]]
+            if fallback_queued:
+                assert attempt == [rejected]
+            else:
+                assert {row["configured_instance"] for row in attempt} == {"deepseek", "fallback"}
+                assert {row["state"] for row in attempt} == {"unknown", "started" if sent else "settled"}
+                assert len({row["id"] for row in attempt}) == 2
         assert reader["engine"] == "lite" and writer["engine"] == "darwin"
         assert writer["engine_policy"]["compact_context"] is skip_successful_reflection
         assert writer["engine_policy"]["post_edit_evidence_paths"] == (8 if skip_successful_reflection else 0)
@@ -424,7 +479,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert len([event for event in phases if event["darwin_phase"] == "cognitive.reflect"]) == (
             0 if skip_successful_reflection else 3
         )
-        recovered_phase = {"model": [phases[3]["sequence"]], "final": [phases[-1]["sequence"]]}
+        recovered_phase = {"model": [phases[patch_phase - 1]["sequence"]], "final": [phases[-1]["sequence"]]}
         expected_recovered = [phases[patch_phase - 1]["sequence"]] if steer else recovered_phase.get(boundary, [])
         assert [event["original_attempt_sequence"] for event in resumed] == expected_recovered
         if scoped:
@@ -444,7 +499,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         evidence_reads = [0, 0, 1] if interrupted_verification else ([0, 1] if skip_successful_reflection else [])
         assert [event["darwin_edit_evidence"]["read_backs"] for event in phases if "darwin_edit_evidence" in event] == evidence_reads
         if interrupted_verification:
-            kind = "attempt.owner_retry" if sent else "attempt.capacity_retry"
+            kind = "attempt.owner_retry" if needs_resend_authority else "attempt.capacity_retry"
             [retry] = [event for event in timeline["worker_events"] if event["kind"] == kind]
             original, replacement = phases[verify_phase - 1:verify_phase + 1]
             assert original["sequence"] == retry["original_attempt_sequence"]
@@ -452,20 +507,21 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert replacement["darwin_context"] == original["darwin_context"]
             if guarded:
                 assert replacement["darwin_spend_available"] == original["darwin_spend_available"]
-            if sent:
+            if needs_resend_authority:
                 assert retry["retry_generation"] == 2
             usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
-            [retired] = [row for row in usage["attempts"] if row.get("start_sequence") == original["sequence"]]
-            assert retired.get("phase_state", retired["state"]) == ("unconfirmed" if sent else "not_sent")
+            [retired] = [row for row in usage["attempts"] if row.get("start_sequence") == original["sequence"]
+                         and (not sent or not pooled or row.get("configured_instance") == "fallback")]
+            assert retired.get("phase_state", retired["state"]) == ("unconfirmed" if needs_resend_authority else "not_sent")
             assert retired["usage"] is None
-            if sent and guarded:
+            if needs_resend_authority and guarded:
                 assert retired["source"] == "ledger" and retired["unconfirmed_hold"] > 0
                 [retried] = [row for row in usage["attempts"] if row.get("start_sequence") == replacement["sequence"]]
                 assert retried["state"] == "settled" and retried["id"] != retired["id"]
         preview = command("swarm", "commit", batch["id"], "2", "--json")
         assert preview["state"] == "ready" and preview["sha256"]
         assert not model.failures
-        if steer:
+        if steer or (pooled and boundary == "model"):
             fixture.git(workspace, "config", "user.name", "Fixture")
             fixture.git(workspace, "config", "user.email", "fixture@invalid")
             committed = command("swarm", "commit", batch["id"], "2", "--apply", preview["sha256"], "--json")
@@ -480,6 +536,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert member["result"]["worktree_checkpoint"]["head"] == committed["head"]
             assert (checkout / "assigned.txt").read_text() == "state=done\nmarker=verified\n"
             assert model.follow_phases == 4 and not model.failures
+            if pooled:
+                assert followed["budget_id"] == budget and member["requested_route"] == writer["requested_route"]
 
 
 @pytest.mark.parametrize("mode", [

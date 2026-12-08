@@ -9062,8 +9062,8 @@ class ToolDispatcher:
             kwargs.pop("provider_name", None)
             kwargs.pop("model_name", None)
             kwargs["pool"] = self._coding_pool.name
-            if reactive:
-                kwargs["expected_destinations"] = self._coding_pool.destination_bindings()
+            if destinations := self._coding_pool.destination_bindings():
+                kwargs["expected_destinations"] = destinations
         if route or self._request_schedule is not None or self._spend_guard is not None:
             if route:
                 kwargs.update(route.request_options())

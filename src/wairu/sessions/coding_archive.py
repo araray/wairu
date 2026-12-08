@@ -86,9 +86,10 @@ def saved_completion_spend(reply, key, turn, *, pool, route):
             pool.require_spend(spend, key)
             if turn.reactive_context:
                 turn.require_context_retry_member(spend, turn.provider_attempt["step"])
-                revision = pool.offer(spend)["destination_revision"]
-                if getattr(usage, "destination_revision", None) != revision:
-                    raise ValueError("The saved reply belongs to a different pool destination")
+            if (revision := pool.offer(spend).get("destination_revision")) is not None and (
+                getattr(usage, "destination_revision", None) != revision
+            ):
+                raise ValueError("The saved reply belongs to a different pool destination")
         except ValueError as exc:
             raise UnsettledTurn("budget_unconfirmed", str(exc)) from exc
     elif (
