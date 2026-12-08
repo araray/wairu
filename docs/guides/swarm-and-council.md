@@ -47,6 +47,11 @@ required lines in the worker's context under an explicit byte budget. The
 host pins those lines to the source revision and read receipt, so a later
 file edit leaves the saved evidence intact.
 
+Use `--trace-dir DIR` to retain private worker context and HTTP metadata.
+Give Wairu a new directory name under an existing parent and it creates
+the directory with owner-only access. An existing directory must belong
+to you and have mode `0700` on POSIX.
+
 ### Use different engines in one swarm
 
 Create or choose a managed worktree, then assign it to a writer. Other
@@ -134,6 +139,12 @@ wairu-next swarm stop BATCH_ID --member 2     # or --all
 
 Add `--retry-unknown` only when you accept that an earlier request may
 already have run (and been billed).
+
+Run extra tests in a separate snapshot or with `worktree verify` after
+committing the worker's draft. Test plugins can create files or empty
+directories that change the managed checkout's seal. If the checkout
+has changed, use `swarm recover-draft BATCH_ID MEMBER --worktree DIR` to
+continue from the retained checked draft in a fresh assignment.
 
 ## 2. Consult a council
 
