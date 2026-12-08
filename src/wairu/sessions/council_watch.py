@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
+from dataclasses import dataclass, field
 from time import sleep
 
 from wairu.host.job_access import plain_output
@@ -185,37 +186,73 @@ def _watch_quorum(opened, rows, timeline, review, state, number, revision):
     return None
 
 
-def read_council_watch(journal, workspace, stream):
+@dataclass
+class _CouncilWatchHistory:
+    rows: list[dict] = field(default_factory=list)
+    timeline: CouncilTimeline = field(default_factory=CouncilTimeline)
+    times: dict[int, str] = field(default_factory=dict)
+    review: CouncilReview | None = None
+
+    @property
+    def cursor(self) -> int:
+        return self.rows[-1]["seq"] if self.rows else 0
+
+    def update(self, stream, updates, after):
+        if not after and self.rows:
+            self.rows.clear()
+            self.timeline = CouncilTimeline()
+            self.times.clear()
+            self.review = None
+        if not updates:
+            return
+        self.rows.extend(updates)
+        if self.rows[0]["kind"] != "council.opened":
+            raise ValueError("Council opening receipt is unavailable")
+        for row in updates:
+            if row["kind"] in COUNCIL_LABELS:
+                self.timeline.accept(row["seq"], row["kind"], row["body"])
+                self.times[row["seq"]] = row["at"]
+        if self.rows[0]["body"].get("version") in OWNER_VERSIONS:
+            self.review = CouncilReview(stream, self.rows)
+            for sequence, links in self.review.prior_finding_links.items():
+                self.timeline.entries[sequence]["prior_findings"] = links
+
+
+def read_council_watch(journal, workspace, stream, *, history=None):
     """Read one snapshot together with the receipt projection used to link its traces."""
+    if history is None:
+        history = _CouncilWatchHistory()
     with journal.transaction() as db:
         db.execute("BEGIN")
-        header = db.execute("SELECT parent FROM streams WHERE workspace=? AND category='council' AND id=?",
+        header = db.execute("SELECT parent, tail FROM streams WHERE workspace=? AND category='council' AND id=?",
                             (workspace, stream)).fetchone()
         if header is None:
             raise ValueError("Unknown council in this workspace")
         writer = JournalWriter(journal, workspace, header["parent"], "council", stream)
         active = writer.claimed()
-        rows = list(journal.replay_in(db, workspace, "council", stream))
-        providers = provider_outcomes_for_turn_in(db, stream, council=True)
+        after = history.cursor if header["tail"] >= history.cursor else 0
+        updates = (
+            list(journal.replay_in(db, workspace, "council", stream, after=after))
+            if header["tail"] > after else []
+        )
+        # A snapshot can still display the last sealed round, so retain its
+        # attempts together with any attempts from the open round.
+        prior_seal = db.execute("""SELECT seq FROM events WHERE stream=? AND kind='round.sealed'
+                                ORDER BY seq DESC LIMIT 1 OFFSET 1""", (stream,)).fetchone()
+        providers = provider_outcomes_for_turn_in(
+            db, stream, council=True, after_attempt=prior_seal["seq"] if prior_seal else 0,
+        )
         slots = live_route_slots_in(db, workspace, stream) if active else {}
-    if not rows or rows[0]["kind"] != "council.opened":
+    history.update(stream, updates, after)
+    rows, timeline, review = history.rows, history.timeline, history.review
+    if not rows:
         raise ValueError("Council opening receipt is unavailable")
-    timeline = CouncilTimeline()
-    times = {}
-    for row in rows:
-        if row["kind"] in COUNCIL_LABELS:
-            timeline.accept(row["seq"], row["kind"], row["body"])
-            times[row["seq"]] = row["at"]
     opened = rows[0]["body"]
-    review = CouncilReview(stream, rows) if opened.get("version") in OWNER_VERSIONS else None
-    if review:
-        for sequence, links in review.prior_finding_links.items():
-            timeline.entries[sequence]["prior_findings"] = links
     state, number, revision = _boundary(rows, opened, timeline.entries, review, active)
     active = active and state != "closed" and writer.claimed()
     if state == "running" and not active:
         state = "idle"
-    activity = _participant_activity(timeline.entries, providers, times, number, revision, active)
+    activity = _participant_activity(timeline.entries, providers, history.times, number, revision, active)
     for (role, ordinal), participant in activity.items():
         member = len(timeline.roster) + 1 if role == "facilitator" else ordinal
         if participant["state"] == "in_progress" and (slot := slots.get(member)):
@@ -245,13 +282,14 @@ def read_council_watch(journal, workspace, stream):
 def watch_council(journal, workspace, council_id, emit, *, once=False, recorded_captures=False, until_quorum=False):
     stream = uuid.UUID(council_id).hex
     traces = CouncilTraceWatch(journal, workspace, stream) if recorded_captures else None
+    history = _CouncilWatchHistory()
     previous = None
     while True:
         if traces:
             traces.read(fixed=once)
         # Producer records the dispatch receipt before its trace frame. Read
         # the journal after the files so even a new live frame can be linked.
-        snapshot, entries = read_council_watch(journal, workspace, stream)
+        snapshot, entries = read_council_watch(journal, workspace, stream, history=history)
         if snapshot != previous and (previous is None or not once):
             emit(snapshot)
         if traces:

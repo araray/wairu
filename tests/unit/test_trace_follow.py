@@ -207,6 +207,84 @@ async def test_council_watch_drains_one_extent_and_rejects_a_wrong_receipt_and_r
     assert replaced["type"] == "watch.trace_state" and replaced["state"] == "unavailable"
 
 
+def test_council_watch_reads_only_new_receipts_and_tracks_changes_between_writes(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    from wairu.sessions import council_watch
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, workspace, "operator", "council")
+    scope = dict(stream=writer.id, workspace=workspace, parent=writer.parent, category="council")
+    journal.append(**scope, expected_tail=0, command="open", kind="council.opened",
+                   body={"roster": [{"seat": "lead"}], "round_limit": 3})
+    tail = 1
+    for number in (1, 2, 3):
+        tail = journal.append(**scope, expected_tail=tail, command=f"start-{number}", kind="seat.started",
+                              body={"seat": "lead", "round": number})
+        if number < 3:
+            tail = journal.append(**scope, expected_tail=tail, command=f"return-{number}", kind="seat.returned",
+                                  body={"round": number, "record": {"seat": "lead", "status": "voted"}})
+            tail = journal.append(**scope, expected_tail=tail, command=f"seal-{number}", kind="round.sealed",
+                                  body={"round": number})
+
+    reads = []
+    provider_cursors = []
+    replay = journal.replay_in
+    provider_outcomes = council_watch.provider_outcomes_for_turn_in
+
+    def record_reads(*args, **kwargs):
+        rows = list(replay(*args, **kwargs))
+        reads.append([row["seq"] for row in rows])
+        return iter(rows)
+
+    monkeypatch.setattr(journal, "replay_in", record_reads)
+
+    def record_provider_reads(*args, **kwargs):
+        provider_cursors.append(kwargs.get("after_attempt", 0))
+        return provider_outcomes(*args, **kwargs)
+
+    monkeypatch.setattr(council_watch, "provider_outcomes_for_turn_in", record_provider_reads)
+    slots = {1: {"state": "queued"}}
+    monkeypatch.setattr(council_watch, "live_route_slots_in", lambda *_: slots)
+    frames = []
+    polls = 0
+
+    with ExitStack() as lease:
+        lease.enter_context(writer.claim())
+
+        def advance(_):
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                slots[1] = {"state": "active"}
+            elif polls == 2:
+                lease.close()
+            elif polls == 3:
+                journal.append(**scope, expected_tail=tail, command="return-3", kind="seat.returned",
+                               body={"round": 3, "record": {"seat": "lead", "status": "voted"}})
+                journal.append(**scope, expected_tail=tail + 1, command="seal-3", kind="round.sealed",
+                               body={"round": 3})
+                journal.append(**scope, expected_tail=tail + 2, command="close", kind="council.closed",
+                               body={"status": "advisory", "recommendation": "A"})
+            else:
+                pytest.fail("The watcher hid a state change")
+
+        monkeypatch.setattr(council_watch, "sleep", advance)
+        council_watch.watch_council(journal, workspace, writer.id, frames.append)
+
+    assert reads == [list(range(1, 9)), [9, 10, 11]]
+    assert provider_cursors == [4, 4, 4, 7]
+    assert [(row["through_seq"], row["state"]) for row in frames] == [
+        (8, "running"), (8, "running"), (8, "idle"), (11, "closed"),
+    ]
+    assert [row["seats"][0]["route_slot"]["state"] for row in frames[:2]] == ["queued", "active"]
+    assert frames[2]["seats"][0]["state"] == "unconfirmed"
+    assert frames[3]["seats"][0]["start_sequence"] == 8
+    assert frames[3] == council_watch.council_watch_snapshot(journal, workspace, writer.id)
+
+
 def test_model_trace_binding_refuses_changed_step_on_the_same_file(tmp_path):
     path = tmp_path / "model.jsonl"
     scope = {"workflow": "f" * 32, "call_id": "c" * 32, "step": "evaluate:1",

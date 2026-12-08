@@ -916,7 +916,7 @@ def prepared_request_change(summary, previous):
     return change
 
 
-def provider_outcomes_for_turn_in(db, turn_id, *, council=False):
+def provider_outcomes_for_turn_in(db, turn_id, *, council=False, after_attempt=0):
     if not _has_outcomes(db):
         return {}
     kinds = ("seat.started", "seat.phase_started", "facilitator.started") if council else ("attempt.started", None, None)
@@ -929,8 +929,8 @@ def provider_outcomes_for_turn_in(db, turn_id, *, council=False):
                                WHEN 'facilitator.started' THEN json_extract(a.body,'$.for_round') - 1
                                ELSE json_extract(a.body,'$.step') END AS step
             FROM coding_provider_outcomes o JOIN events a ON a.stream=o.turn_id AND a.seq=o.attempt_seq
-            WHERE o.turn_id=? AND a.kind IN (?,?,?)
-        """, (turn_id, *kinds))
+            WHERE o.turn_id=? AND o.attempt_seq>? AND a.kind IN (?,?,?)
+        """, (turn_id, after_attempt, *kinds))
         if (result := _read_outcome(row, row["attempt_seq"], row["step"])) is not None
     }
 
