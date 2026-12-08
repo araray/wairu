@@ -3751,6 +3751,12 @@ verifier result. Omit `--output` to leave out the saved diagnostic text.
 Inspection uses the retained Git object and journal, so later changes in the
 worker's checkout do not affect the preview.
 
+After a Darwin context stop, run `wairu swarm recovery BATCH_ID --text`.
+When Wairu can verify a retained check for the latest edit, the report
+includes its verdict and the exact `recover-draft` command. Supply a new
+worktree path to recover the checked revision. This reuses the recorded
+check and leaves the original checkout available.
+
 Add `--worktree NEW_DIRECTORY` to provision a clean assignment at that exact
 draft. The original batch must be idle and the selected writer must have no
 unresolved native effect. The latest-draft shortcut also requires every
