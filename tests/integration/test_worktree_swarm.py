@@ -660,9 +660,17 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
                 if opening_reads:
                     _, reply = fixture.native_feedback(messages, "numbered")
                     assert json.loads(reply[1])["lines"] == ["1|Existing evidence."]
+                return "wrong-editor", "edit_file", {"path": "output.txt", "edits": [
+                    {"old": "", "new": "Done.\n"},
+                ]}
+            if step == opening_reads + 1:
+                _, reply = fixture.native_feedback(messages, "wrong-editor")
+                assert 'old_string=""' in reply[1] and 'expected_revision="absent"' in reply[1]
+                assert "Re-read" not in reply[1]
+                assert not (checkout / "output.txt").exists()
                 return "create", "patch_file", {"path": "output.txt", "old_string": "", "new_string": "Done.\n",
                                                 "expected_revision": "absent"}
-            assert step == opening_reads + 1 and fixture.native_feedback(messages, "create")
+            assert step == opening_reads + 2 and fixture.native_feedback(messages, "create")
             return "Created output.txt. GOAL_COMPLETE"
 
     host = tmp_path / "host"
@@ -697,7 +705,7 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
         assert code == 0, error
         [member] = report["members"]
         assert member["state"] == "completed" and member["result"]["iterations"] == 1
-        assert len(script.requests) == opening_reads + 2
+        assert len(script.requests) == opening_reads + 3
         assert (checkout / "output.txt").read_text() == "Done.\n"
         assert not (origin / "output.txt").exists()
         _, timeline, _ = cli("swarm", "timeline", report["batch_id"])

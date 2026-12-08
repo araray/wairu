@@ -7613,7 +7613,7 @@ class ToolDispatcher:
                         checkout = receipts.worker.checkout
                         error = "Worktree edit denied by the assigned path or revision policy"
                         if preview and preview.revision and checkout.owns(Path(preview.path)):
-                            if call["name"] == "patch_file" and preview.revision == "absent":
+                            if call["name"] in {"patch_file", "edit_file"} and preview.revision == "absent":
                                 error = (
                                     'To create this assigned file, use patch_file with old_string="", '
                                     'the file contents in new_string, and expected_revision="absent".'
