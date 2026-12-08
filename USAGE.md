@@ -5901,6 +5901,15 @@ opening context preview shows the eligible tool without sending a model request.
 If the child has sealed its memo, `--resume-turn TURN_ID` with the original
 approval settings feeds that memo into the waiting headless turn.
 
+Add `--trace-file review.jsonl --trace-council` to capture each private
+Council started by the turn. Wairu writes one private file per child in
+`review.jsonl.councils/`. The child capture follows the parent flags for
+context comparison and HTTP metadata. HTTP body retention applies only to
+the parent when set on this launch. Inspect the indexed child capture with
+`wairu council timeline COUNCIL_ID --recorded-captures`. Use
+`--swarm --trace-workers` on the same launch to capture any Swarm work
+separately.
+
 For an unfinished headless child, use the Council ID and parent turn ID from
 the recovery message. Run both commands from the original workspace with
 the original configuration profile.

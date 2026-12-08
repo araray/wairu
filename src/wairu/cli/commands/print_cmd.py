@@ -230,6 +230,7 @@ def print_command(
     trace_http_bodies: int | None = None,
     trace_workers: bool = False,
     trace_worker_http_bodies: int | None = None,
+    trace_council: bool = False,
     stream: HeadlessJsonl | None = None,
     response_schema_path: Path | None = None,
     effort: str | None = None,
@@ -641,6 +642,9 @@ def print_command(
     if capture_workers and (trace_file is None or (not swarm and resume_turn is None)):
         print("Error: headless worker tracing requires --trace-file and a recorded swarm.", file=sys.stderr)
         return EXIT_FATAL
+    if trace_council and (trace_file is None or council_preset is None):
+        print("Error: --trace-council requires --trace-file and --council-preset.", file=sys.stderr)
+        return EXIT_FATAL
     try:
         response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
         stall_synthesis = "local"
@@ -1000,6 +1004,16 @@ def print_command(
                 worker_capture = WorkerCapture(
                     directory, context=trace_context, http=trace_http, http_bodies=trace_worker_http_bodies,
                 )
+            council_capture = None
+            if trace_council:
+                from wairu.sessions.tool_artifacts import _private_directory
+                from wairu.sessions.trace_capture import CouncilCapture
+
+                directory = trace_file.absolute().with_name(trace_file.name + ".councils")
+                _private_directory(directory, create=True)
+                council_capture = CouncilCapture(
+                    directory, context=trace_context, http=trace_http or trace_http_bodies is not None,
+                )
             # Keep plugin_config for binding; default only applies to the lite run.
             headless_plugin_config = plugin_config
             if batch_reads_default and run_engine == "lite":
@@ -1026,6 +1040,7 @@ def print_command(
                    if not receipts and workspace_instructions and workspace_instructions["text"] else {}),
                 recorder=recorder,
                 **({"worker_capture": worker_capture} if worker_capture else {}),
+                **({"council_capture": council_capture} if council_capture else {}),
                 plugin_config=headless_plugin_config,
                 hooks=hook_runner,
                 moderation=moderation_guard,
@@ -1254,6 +1269,7 @@ async def _run_headless(
     tool_catalog_permission: Callable[[Any], bool] | None = None,
     stream_idle_seconds: float | None = None,
     council_preset: str | None = None,
+    council_capture=None,
     council_budget: str | None = None,
     council_opening: dict | None = None,
     council_settings: dict | None = None,
@@ -1389,6 +1405,7 @@ async def _run_headless(
             council_source = await prepare_print_council(
                 llmcore, runtime, receipts, session_id, config, council_preset, council_budget,
                 council_settings or {}, coordination_settings or {},
+                capture=council_capture,
             )
             if opening_to_record is not None:
                 opening_to_record["private_council_scope"] = council_source.recorded_scope()

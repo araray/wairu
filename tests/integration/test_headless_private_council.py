@@ -2,6 +2,7 @@
 
 import json
 import signal
+import stat
 import sys
 import threading
 from copy import deepcopy
@@ -57,6 +58,7 @@ main()
 
 
 @pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
+                                               (None, "sourced"),
                                                ("seat.returned", "decision"), ("seat.returned", "consultation"),
                                                ("seat.returned", "owner-memory"), ("memory.withdraw", "owner-memory"),
                                                ("effect.started", "sourced"), ("seat.returned", "sourced"),
@@ -279,6 +281,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         common = [*flags[:2], "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL,
                   "--allowed-tools", "agent_council", "--output-format", "json"]
         cli = Path(sys.executable).with_name("wairu")
+        opening = [*common, "--print", "Consult the release Council.",
+                   "--council-preset", "release", "--council-budget", budget]
 
         def invoke(program, args, *, expected=0, cut_env=None):
             code, expired, output, error = fixture.invoke(program, args, cut_env or env, project, 120)
@@ -298,8 +302,33 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             assert model.requests == [] and ledger.status(budget, attempts=True) == balance
             assert journal.streams(str(project), "council") == []
 
-        invoke(sys.executable, ["-B", "-c", CUT, *common, "--print", "Consult the release Council.",
-                                "--council-preset", "release", "--council-budget", budget],
+        if boundary is None:
+            parent_trace = tmp_path / "parent.jsonl"
+            result = invoke(cli, [*opening, "--trace-file", str(parent_trace),
+                                  "--trace-council", "--trace-context", "--trace-http-bodies", "1"])
+            assert result["response"] == answer
+            parent = CodingReceipts(journal, str(project), result["turn_id"])
+            parent.load()
+            [call] = parent.steps[0]["calls"]
+            child = council_effect(parent, 0, call)["child"]
+            [capture] = list((tmp_path / "parent.jsonl.councils").glob("*.jsonl"))
+            assert stat.S_IMODE(capture.stat().st_mode) == 0o600
+            rows = [json.loads(line) for line in capture.read_text().splitlines()]
+            assert rows[0]["council"] == child and rows[0]["context_comparison"]
+            assert "http_bodies" not in rows[0]
+            assert "http_bodies" in json.loads(parent_trace.read_text().splitlines()[0])
+            assert sum(row["kind"] == "seat.returned" for row in rows) == model.ballots == 2 * rounds
+            assert sum(row["kind"] == "provider.observation" and row["phase"] == "finished"
+                       for row in rows) == model.ballots
+            assert any(row["kind"] == "provider.transport" for row in rows)
+            assert rows[-1]["kind"] == "run.closed" and rows[-1]["exit_code"] == 0
+            timeline = invoke(cli, [*flags[:2], "council", "timeline", child, "--recorded-captures"])
+            [indexed] = timeline["captures"]
+            assert indexed["path"] == str(capture) and timeline["catalog"]["unavailable"] == []
+            assert not indexed["unlinked_routes"] and not indexed["unavailable_links"]
+            return
+
+        invoke(sys.executable, ["-B", "-c", CUT, *opening],
                expected=-signal.SIGKILL, cut_env={**env, "WAIRU_FIXTURE_COUNCIL_CUT": boundary,
                                                  **({"WAIRU_FIXTURE_MEMORY_SPACE": space} if memory_withdrawn else {})})
         [stream] = journal.streams(str(project), "coding")

@@ -363,6 +363,9 @@ def main_callback(
         None, "--trace-worker-http-bodies", min=1, max=1440, metavar="MINUTES",
         help="Retain private swarm worker HTTP bodies for this many minutes.",
     ),
+    trace_council: bool = typer.Option(
+        False, "--trace-council", help="Capture each private headless Council alongside --trace-file.",
+    ),
     output_format: str = typer.Option(
         "text",
         "--output-format",
@@ -569,6 +572,8 @@ def main_callback(
             raise typer.BadParameter("Headless worker tracing requires --trace-file.")
         if not swarm and resume_turn is None:
             raise typer.BadParameter("Headless worker tracing requires --swarm or --resume-turn.")
+    if trace_council and (trace_file is None or council_preset is None):
+        raise typer.BadParameter("--trace-council requires --trace-file and --council-preset.")
     if print_prompt is not None or resume_turn is not None:
         if ctx.invoked_subcommand is not None:
             if output_format == "jsonl":
@@ -627,6 +632,7 @@ def main_callback(
                 **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
                 **({"trace_workers": True} if trace_workers else {}),
                 **({"trace_worker_http_bodies": trace_worker_http_bodies} if trace_worker_http_bodies is not None else {}),
+                **({"trace_council": True} if trace_council else {}),
             )
             if stream:
                 code = stream.run(print_command, resume=resume_turn is not None, **options)
