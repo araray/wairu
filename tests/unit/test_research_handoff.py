@@ -8,6 +8,7 @@ import pytest
 from llmcore.context import HistoryHandoff, history_handoff_digest
 from llmcore.models import ChatSession, Message, Role
 
+from wairu.sessions.coding_handoff import HandoffSizeExceeded, _literal_proposal
 from wairu.sessions.headless_compaction import _prepare_cut, valid_rolling_cut, worker_rolling_policy
 from wairu.sessions.research_handoff import build_research_footer, strip_research_footer, valid_research_footer
 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy, worker_compaction_policy
@@ -74,6 +75,36 @@ def test_research_footer_matches_native_exchanges_and_respects_grants_and_bytes(
     assert build_research_footer(messages, grants, 100) == ("", 0)
     altered = exchange("research_read", "corrupt", {**source_feedback(), "content": SOURCE_TEXT.lower()})
     assert build_research_footer(altered, grants, 1500) == ("", 0)
+
+
+@pytest.mark.asyncio
+async def test_opening_compaction_preserves_exact_research_references_within_its_bound():
+    historical = Message(role=Role.USER, content="Use the archived contract.")
+    page = exchange("research_read", "opening-read", source_feedback())
+    covered = [historical, *page]
+    session = ChatSession(name="Research follow-up", messages=[
+        *covered, Message(role=Role.ASSISTANT, content="Read the original contract."),
+    ])
+    ids = [message.id for message in covered]
+    review = {"source_ids": ids, "source_digest": history_handoff_digest(covered)}
+    footer, count = build_research_footer(covered, tools("research_read"), 1200)
+    baseline, _ = await _literal_proposal(session, covered, review, compact_worker_reads=True)
+    assert "a" * 64 not in baseline["text"]
+    body, _ = await _literal_proposal(
+        session, covered, review, compact_worker_reads=True,
+        research_footer=footer, handoff_byte_limit=1800,
+    )
+    assert body["text"].endswith(footer) and len(body["text"].encode()) <= 1800
+    assert historical.content in body["text"] and body["source_digest"] == review["source_digest"]
+    assert valid_research_footer(body["text"], ids, 1200, count)
+    with pytest.raises(HandoffSizeExceeded):
+        await _literal_proposal(
+            session, covered, review, compact_worker_reads=True,
+            research_footer=footer, handoff_byte_limit=len(footer.encode()),
+        )
+    profile = {"auto": "literal", "opening_threshold_bytes": 1600, "research_reference_bytes": 1200}
+    assert validate_worker_compaction_policy(worker_compaction_policy(profile))["research_reference_bytes"] == 1200
+    assert worker_rolling_policy({"compaction": worker_compaction_policy(profile)}) is None
 
 
 @pytest.mark.asyncio

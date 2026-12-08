@@ -47,8 +47,8 @@ def _base_policy(settings):
         if type(allowance) is not int or not 0 <= allowance <= MAX_HANDOFF_BYTES:
             raise ValueError("research_reference_bytes must be a nonnegative handoff byte allowance")
         if allowance:
-            if policy is None or not (_ROLLING_WATERMARKS & policy.keys() or policy.get("reactive")):
-                raise ValueError("research_reference_bytes requires a rolling watermark or reactive compaction")
+            if policy is None:
+                raise ValueError("research_reference_bytes requires automatic Swarm compaction")
             policy["research_reference_bytes"] = allowance
     for setting, minimum in (("required_read_excerpt_bytes", 1), ("worktree_continuation_page_bytes", 0)):
         if setting not in settings:

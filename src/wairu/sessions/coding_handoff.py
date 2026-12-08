@@ -726,7 +726,7 @@ def _check_review(db, turn, review, *, admission=None):
 
 async def _model_proposal(
     client, turn, session, covered, baseline, excerpts, route, budget, *, admission=None, binding=None,
-    worker_evidence=False, summary_focus=None,
+    worker_evidence=False, summary_focus=None, research_footer="",
 ):
     from llmcore.context import history_handoff_digest
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
@@ -744,7 +744,7 @@ async def _model_proposal(
         destinations = {target.spec(): binding["destination"]}
     footer = baseline.get("recovery_footer")
     rendered_footer = render_footer(footer) + render_images(baseline.get("offloaded_images"))
-    evidence = baseline["text"]
+    evidence = baseline["text"].removesuffix(research_footer) if research_footer else baseline["text"]
     scope_cut = baseline
     worktree_pages = [row for row in excerpts if "numbered_read" in row]
     if rendered_footer:
@@ -767,7 +767,10 @@ async def _model_proposal(
         request["automatic"] = True
     if destinations is not None:
         request["destinations"] = destinations
-    key = contract_digest({"cut": contract_digest(scope_cut), "request": request})
+    key = contract_digest({
+        "cut": contract_digest(scope_cut), "request": request,
+        **({"research_footer": research_footer} if research_footer else {}),
+    })
     scope = uuid5(NAMESPACE_URL, json_line([REVIEW_CATEGORY, turn.workspace, turn.parent, key])).hex
     writer = JournalWriter(turn.journal, turn.workspace, turn.parent, REVIEW_CATEGORY, scope)
 
@@ -822,7 +825,7 @@ async def _model_proposal(
             text = render_summary(
                 result["entries"], excerpts, automatic=admission is not None, worker_evidence=worker_evidence,
                 worktree_pages=worktree_pages,
-            ) + rendered_footer
+            ) + rendered_footer + research_footer
             if len(text.encode()) > MAX_HANDOFF_BYTES:
                 result["outcome"] = "projection_limit_exceeded"
             else:
@@ -865,7 +868,8 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
                             compact_worker_reads=False, worktree_read_pages=None, coalesce_worktree_history=False,
                             worktree_read_excerpts=None, worktree_read_ranges=None, coalesce_batch_cursors=False,
                             bounded_worktree_evidence=False,
-                            required_read_excerpts=None, archive_worker_history=False, handoff_byte_limit=None):
+                            required_read_excerpts=None, archive_worker_history=False, handoff_byte_limit=None,
+                            research_footer=""):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
     footer = await asyncio.to_thread(capture_footer, coding_turn) if coding_turn is not None else None
@@ -876,6 +880,9 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     excerpt_limits = {"head_chars": 160, "tail_chars": 256} if suffix else {}
     if compact_worker_reads:
         excerpt_limits = {"head_chars": 96, "tail_chars": 192, "native_calls": True, "line_evidence": True}
+    if research_footer:
+        excerpt_limits["native_calls"] = True
+        suffix += research_footer
     budget = (MAX_HANDOFF_BYTES if handoff_byte_limit is None else handoff_byte_limit) - len(suffix.encode())
     try:
         literal, excerpts = await asyncio.to_thread(

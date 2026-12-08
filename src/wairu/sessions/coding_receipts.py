@@ -1794,6 +1794,11 @@ class CodingReceipts(JournalWriter):
                 or self.steps or self.inflight is not None or self.rejections
                 or not isinstance(body.get("outcome"), str)
                 or not valid_opening_pressure_bytes(self.opened["compaction"], body)
+                or ("research_references" in body and (
+                    self.stream_category != "swarm-turn" or pin is None
+                    or type(refs := body["research_references"]) is not int
+                    or not 0 <= refs <= self.opened["compaction"].get("research_reference_bytes", -1)
+                ))
                 or ("opening_fit_probes" in body and (
                     self.stream_category != "swarm-turn" or type(fit_probes) is not int
                     or not 1 <= fit_probes <= self.opened["compaction"].get("opening_fit_attempts", 0)

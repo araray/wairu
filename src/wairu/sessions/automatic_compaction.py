@@ -37,6 +37,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.research_handoff import build_research_footer
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
     COALESCED_WORKTREE_HISTORY,
@@ -422,7 +423,7 @@ async def _fit_literal_opening(body, excerpts, result, *, build, measure, attemp
     return body, excerpts, {**result, "opening_fit_probes": probes} if probes else result
 
 
-async def _automatic_candidate(client, receipts, policy, measure, source, state, *, session, replacement=None):
+async def _automatic_candidate(client, receipts, policy, measure, source, state, *, session, tools=(), replacement=None):
     from llmcore.context import history_handoff_digest
     from llmcore.exceptions import LLMCoreError
 
@@ -476,6 +477,12 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
 
             protected_reads = await asyncio.to_thread(required_read_excerpts, worker, covered, excerpt_limit)
         archive = exact_pages is not None and policy.get("worktree_archive_overflow", False)
+        reference_limit = policy.get("research_reference_bytes", 0) if worker is not None else 0
+        research_footer, reference_count = "", 0
+        if reference_limit:
+            research_footer, reference_count = await asyncio.to_thread(
+                build_research_footer, covered, tools or (), reference_limit,
+            )
         build_literal = partial(
             _literal_proposal, session, covered, review,
             coding_turn=closed if worker is None else None, worker_evidence=worker_evidence,
@@ -486,6 +493,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             worktree_read_excerpts=focused_pages, worktree_read_ranges=batch_pages,
             coalesce_batch_cursors=batch_pages is not None and worktree_evidence == SHARED_BATCH_CURSOR_HISTORY,
             bounded_worktree_evidence=bool(page_limit),
+            research_footer=research_footer,
         )
         body, excerpts = await build_literal()
     except JournalConflict:
@@ -501,7 +509,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
                 client, closed, session, covered, body, excerpts,
                 policy["summary_route"], policy.get("summary_budget"), admission=receipts,
                 binding=worker.compaction.get("summary") if worker else None,
-                worker_evidence=worker_evidence,
+                worker_evidence=worker_evidence, research_footer=research_footer,
             )
         except JournalConflict:
             raise
@@ -526,6 +534,8 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
     outcome = _replacement_outcome(result)
     if outcome != "compacted":
         return {"outcome": outcome, **result}
+    if reference_limit:
+        result["research_references"] = reference_count
     if exact_pages is not None:
         result["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
     if page_limit:
@@ -647,7 +657,7 @@ async def record_context_pressure(
             decision = {"outcome": "budget_unavailable"}
         elif above:
             decision = await _automatic_candidate(
-                client, receipts, policy, measure, source, state, session=session, replacement=replacement,
+                client, receipts, policy, measure, source, state, session=session, tools=tools, replacement=replacement,
             )
         else:
             decision = {"outcome": "below_watermark", **measure}
