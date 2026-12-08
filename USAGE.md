@@ -7342,6 +7342,22 @@ reviewed evidence. With other file citations, add `--source-workspace` to use
 the same working-copy scope. The sealed sources view retains the receipt digest
 and rank after the input receipt file is removed.
 
+To cite the exact search a Swarm worker ran, open `wairu swarm timeline BATCH`
+and copy the worker turn ID and sequence from its successful
+`search_review_index` result. Use the one-based rank in that result.
+
+```sh
+wairu council run --question 'Which recovery path needs a regression test?' \
+  --option 'Writer' --option 'Recovery' \
+  --seat reader=INSTANCE:MODEL --seat maintainer=INSTANCE:MODEL \
+  --cite-receipt 'reader=swarm:BATCH/TURN/RESULT#1' --preview-roster
+```
+
+From the original workspace, use
+`wairu swarm receipt BATCH TURN RESULT --export-search search.json` to create
+the equivalent private portable receipt. The direct grant uses the saved
+ranking and verifies the current source bytes.
+
 To reopen the historical rows, run `wairu swarm reads BATCH --member 1`,
 then `wairu swarm read BATCH READ_ID --member 1`. In `wairu swarm attach BATCH`,
 select a worker and press `l` to open its reads. In council evidence, select
