@@ -46,7 +46,10 @@ record has no serving identity.
 
 A completed request uses provider-reported counts from llmcore's terminal
 observation when it matches the reply's serving route. The report shows
-any matching provider cache-read count separately. Older replies and
+matching provider cache-read and reasoning counts separately. Known
+reasoning tokens are part of `output_tokens`. `reasoning_samples` counts
+the provider replies that measured them, including an explicit zero.
+Older replies and
 replies without matching evidence appear as stored counts with unverified
 source. Metered totals identify their spending receipts as the source.
 
@@ -65,4 +68,5 @@ Archive destinations count as history bindings. The view uses a budgeted
 council's ledger attempts, or its recorded voter and facilitator requests
 when it has no budget. The unresolved count includes starts without a return.
 The council subtotal appears separately from the shared workspace budget.
-The conversation view shows the same token source and cache-read coverage.
+The conversation view shows the same token source, cache-read and reasoning
+coverage.

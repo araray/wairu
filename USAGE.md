@@ -5424,6 +5424,12 @@ Add `--sources` in the original workspace to verify the ranks against the
 saved Council admission. The journal can reopen that evidence after the
 original portable search receipt is gone.
 
+On a later voting round, the report links prior ballots to the preceding
+recorded seal. It shows which roster entries carried a ballot, which were
+withheld by source scope, and which returned no usable ballot. The adapter
+and HTTP sections check those entries independently. With `--sources`,
+the reader checks the recorded scope against the seal and voter grant.
+
 The **Adapter passages** section checks each sampled grant within the prepared
 query. It shows matched, changed, absent and ambiguous entries, with positions
 for matches and changes. It also counts entries outside the complete admitted
@@ -6369,11 +6375,15 @@ council's settled charges, holds and known tokens by route, with the same
 breakdown for each voting seat or facilitator. A held quote identifies the
 reserved route. Add `--attempts` to see the states of individual requests.
 Council memos show the serving route for replies with a recorded identity.
+For recorded unmetered replies, provider reasoning counts appear as a
+subset of output tokens with their own sample count. Missing counts
+reduce coverage. An explicitly reported zero is a measured sample.
 [Spending contract](docs/COUNCIL_USAGE.md)
 
 `/usage session` totals the councils recorded by the open conversation. It
-shows tokens and their sources by serving route, known provider cache reads,
-and settled and held ledger amounts for budgeted seats and facilitators.
+shows tokens and their sources by serving route, known provider cache reads
+and reasoning counts, and settled and held ledger amounts for budgeted seats
+and facilitators.
 A recorded request without a matching
 return appears as unresolved, even after a retry returns. Recorded Lite
 profiles save the council automatically. Use `--record` on an individual run
