@@ -1,13 +1,15 @@
 from types import SimpleNamespace
 
 import pytest
+from jsonschema import Draft202012Validator
 
-from wairu.sessions.council import Seat, _seat_generation
+from wairu.sessions.council import Seat, _seat_generation, council_generation_policy
 from wairu.sessions.council_consultation import (
     SOURCE_COVERAGE_V1,
     bounded_findings,
     consultation_contract,
     consultation_source_coverage,
+    findings_response_format,
     parse_findings,
     retain_verified_findings,
     scoped_prior_findings,
@@ -56,6 +58,30 @@ def test_consultation_rejects_ungranted_lines_and_changed_citations():
     forged = {**row, "source_citation": {**row["source_citation"], "start": 0}}
     with pytest.raises(ValueError, match="differs from the admitted source line"):
         validate_findings([forged], contract, question, {entry: source})
+
+
+def test_structured_findings_can_limit_citations_to_admitted_passage_rows():
+    contract = consultation_contract(["Check"], 128, 2, "a" * 64)
+    entries = {"first": {"text": "first\n   \nthird"}, "second": {"text": "\nsecond"}, "blank": {"text": " "}}
+    finding_fields = {key: text for key, text in finding("Check").items() if key != "deliverable"}
+    schema = findings_response_format(contract, entries, constrain_lines=True)["json_schema"]["schema"]
+    check = Draft202012Validator(schema)
+
+    def matches(citation):
+        return check.is_valid({"findings": {"Check": {**finding_fields, "source_citation": citation}}})
+
+    assert matches(None)
+    for entry, line, valid in (
+        ("first", 3, True), ("second", 2, True), ("first", 2, False), ("second", 3, False),
+        ("blank", 1, False), ("first", 195, False), ("foreign", 1, False), ("first", True, False),
+    ):
+        assert matches({"entry_id": entry, "line": line}) is valid
+
+    legacy = council_generation_policy(structured_ballots=True)
+    assert "constrain_finding_lines" not in legacy
+    enabled = council_generation_policy(structured_ballots=True, settings={"constrain_finding_lines": True})
+    assert enabled["constrain_finding_lines"] and council_generation_policy(**enabled) == enabled
+    assert "constrain_finding_lines" not in council_generation_policy(constrain_finding_lines=True)
 
 
 def test_consultation_preserves_earlier_citations_without_overstating_final_delivery():

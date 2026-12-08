@@ -78,7 +78,7 @@ from wairu.sessions.council_sources import (
     CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, GIT_REVISIONS_SCHEMA, MIXED_SCHEMA, RATIONALE_CITATION_POLICY,
     MAX_BALLOT_CITATIONS, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, CitationRejection, bind_citations,
     granted_references, mixed_sources,
-    passage_commits, passage_type,
+    citation_line_fields, passage_commits, passage_type,
     rationale_citations, require_citation_sources, scoped_ballots, scoped_material,
     source_origin, verify_rationale_citations,
 )
@@ -348,7 +348,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None,
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
-                              include_prior_citation_feedback=None, ballot_field_chars=None, ballot_max_citations=None):
+                              include_prior_citation_feedback=None, ballot_field_chars=None, ballot_max_citations=None,
+                              constrain_finding_lines=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -368,6 +369,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         # Journal replay also calls this function. An older admission without
         # the explicit setting must keep its original decoder schema.
         constrain = settings is not None and configured["constrain_line_citations"]
+    if constrain_finding_lines is None:
+        constrain_finding_lines = settings is not None and configured["constrain_finding_lines"]
     reserve = reserve_output_context
     if reserve is None:
         reserve = settings is not None and configured["reserve_output_context"]
@@ -394,7 +397,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         raise ValueError("Council token limits must be positive integers")
     if any(type(value) is not bool for value in (
         count, preflight, structured, lines, constrain, reserve, tally, deduplicate, fit_model, quote_array, correct_entries,
-        feedback,
+        feedback, constrain_finding_lines,
     )):
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
@@ -408,6 +411,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"fit_model_output": True} if fit_model else {}),
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
+            **({"constrain_finding_lines": True} if structured and constrain_finding_lines else {}),
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
             **({"correct_citation_entries": True} if not lines and correct_entries else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
@@ -934,16 +938,10 @@ def _ballot_response_format(options, source_ids, *, with_requests, can_assess, l
         citation = object_schema(citation_fields, ("field", "entry_id", "line" if line_citations else "quote"))
         properties["citations"] = {"type": "array", "items": citation, "maxItems": ballot_max_citations or MAX_BALLOT_CITATIONS}
         if line_citations and line_entries is not None:
-            choices = []
-            for entry_id in source_ids:
-                lines = [line for line, text in enumerate(line_entries[entry_id]["text"].splitlines(), 1)
-                         if text.strip()]
-                if lines:
-                    choices.append(object_schema({
-                        **citation_fields,
-                        "entry_id": {"type": "string", "enum": [entry_id]},
-                        "line": {"type": "integer", "enum": lines},
-                    }, citation["required"]))
+            choices = [
+                object_schema({**citation_fields, **fields}, citation["required"])
+                for fields in citation_line_fields({key: line_entries[key] for key in source_ids})
+            ]
             if choices:
                 properties["citations"]["items"] = choices[0] if len(choices) == 1 else {"anyOf": choices}
             else:
@@ -1543,6 +1541,7 @@ async def deliberate(
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
     constrain_line_citations: bool | None = None,
+    constrain_finding_lines: bool | None = None,
     reserve_output_context: bool | None = None,
     prior_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
@@ -1683,7 +1682,7 @@ async def deliberate(
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
-        constrain_line_citations, reserve_output_context, prior_ballot_field_bytes, include_prior_ballot_tally,
+        constrain_line_citations, constrain_finding_lines, reserve_output_context, prior_ballot_field_bytes, include_prior_ballot_tally,
         include_prior_citation_feedback, ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
     ))
@@ -1693,6 +1692,7 @@ async def deliberate(
                          council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                    context_preflight, structured_ballots, line_citations,
                                                    constrain_line_citations=constrain_line_citations,
+                                                   constrain_finding_lines=constrain_finding_lines,
                                                    reserve_output_context=reserve_output_context,
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
@@ -2488,7 +2488,9 @@ async def deliberate(
                 response_format = None
                 if (generation_policy or {}).get("structured_ballots"):
                     if consultation:
-                        response_format = findings_response_format(consultation, admitted)
+                        response_format = findings_response_format(
+                            consultation, admitted, constrain_lines=generation_policy.get("constrain_finding_lines", False),
+                        )
                     else:
                         line_entries = admitted if generation_policy.get("constrain_line_citations") else None
                         response_format = _ballot_response_format(

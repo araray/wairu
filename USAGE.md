@@ -5910,6 +5910,20 @@ the parent when set on this launch. Inspect the indexed child capture with
 `--swarm --trace-workers` on the same launch to capture any Swarm work
 separately.
 
+For consultations with committed source passages, use the following profile
+options on a route that supports native JSON Schema:
+
+```toml
+[wairu.council]
+structured_ballots = true
+constrain_finding_lines = true
+```
+
+Each finding may cite one exact nonblank row from the passage supplied to
+its seat. The model uses the passage-local row number Wairu displays. Wairu
+verifies the citation and resolves it to the original file line. A seat may
+also return an uncited finding when its sources do not support a citation.
+
 For an unfinished headless child, use the Council ID and parent turn ID from
 the recovery message. Run both commands from the original workspace with
 the original configuration profile.

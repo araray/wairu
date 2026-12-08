@@ -81,7 +81,7 @@ def valid_consultation(contract: object) -> bool:
             and len(labels) == len(set(labels)))
 
 
-def findings_response_format(contract: dict, entries=None) -> dict:
+def findings_response_format(contract: dict, entries=None, *, constrain_lines=False) -> dict:
     text = {"type": "string", "minLength": 1, "maxLength": contract["field_chars"]}
     properties = {
         **dict.fromkeys(EXPLANATIONS, text),
@@ -90,11 +90,19 @@ def findings_response_format(contract: dict, entries=None) -> dict:
     if "source_sha256" in contract:
         citation = {"type": "null"}
         if entries:
-            citation = {"anyOf": [citation, {"type": "object", "additionalProperties": False,
-                        "required": ["entry_id", "line"], "properties": {
-                            "entry_id": {"type": "string", "enum": list(entries)},
-                            "line": {"type": "integer", "minimum": 1},
-                        }}]}
+            if constrain_lines:
+                from wairu.sessions.council_sources import citation_line_fields
+
+                alternatives = citation_line_fields(entries)
+            else:
+                alternatives = ({
+                    "entry_id": {"type": "string", "enum": list(entries)},
+                    "line": {"type": "integer", "minimum": 1},
+                },)
+            choices = [{"type": "object", "additionalProperties": False, "required": list(fields),
+                        "properties": fields} for fields in alternatives]
+            if choices:
+                citation = {"anyOf": [citation, *choices]}
         properties["source_citation"] = citation
     finding = {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
     labels = contract["deliverables"]

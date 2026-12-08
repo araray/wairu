@@ -866,6 +866,15 @@ def _resolve_line(passage, line):
     )
 
 
+def citation_line_fields(entries):
+    """Generate one schema choice per passage with its nonblank local lines."""
+    for entry_id, entry in entries.items():
+        lines = [line for line, text in enumerate(entry["text"].splitlines(), 1) if text.strip()]
+        if lines:
+            yield {"entry_id": {"type": "string", "enum": [entry_id]},
+                   "line": {"type": "integer", "enum": lines}}
+
+
 def _alternate_quote_entry(item, entries):
     quote, supplied = item["quote"], item["entry_id"]
     original = entries[supplied]
