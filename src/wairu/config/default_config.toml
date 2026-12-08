@@ -468,6 +468,7 @@ post_edit_evidence_paths = 0  # Set a positive path limit to include recorded po
 # excerpt_chars = 3000
 # finalize_iterations = 5
 # finalize_excerpt_chars = 4000
+# retry_excerpt_chars = 512  # Clips tool results and observations only on a shorter-history retry.
 
 # [wairu.worktree_review]
 # pin_wait_seconds = 10.0  # Wait to pin Council evidence after another repository operation. Zero fails immediately.

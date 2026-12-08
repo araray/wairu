@@ -69,8 +69,17 @@ def _worker_action(roster, member):
         return {**row, "action": None,
                 "reason": "The saved opening exceeds the pinned model window. A fresh assignment can use a larger window."}
     if member.get("engine") == "darwin" and result.get("recovery_state") == "context_recovery_stopped":
-        return {**row, "action": None,
-                "reason": "The saved phase reached its context limit. A fresh assignment can use a larger window."}
+        policy = member.get("engine_policy") or {}
+        if policy.get("max_phase_input_tokens"):
+            reason = "Review the pinned input cap and retry excerpts before starting a fresh assignment."
+        else:
+            reason = "A fresh assignment can use shorter retry excerpts or a model with a larger window."
+        return {
+            **row, "action": None,
+            "reason": "The saved phase reached its context limit. " + reason,
+            "inspect_context": f"wairu swarm timeline {shlex.quote(roster['batch_id'])} --member {row['ordinal']} --tree",
+            **({"worktree_writes": result["worktree_writes"]} if result.get("worktree_writes") else {}),
+        }
     if not retry_candidate(member):
         if member.get("continued_as"):
             reason = "The reviewer continued in another batch."
@@ -276,6 +285,10 @@ def format_swarm_recovery(report: dict) -> str:
         unknown = " · another provider charge is possible" if worker.get("retry_unknown") else ""
         lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{pending}{unknown}")
         lines.append(f"  {worker['reason']}")
+        if command := worker.get("inspect_context"):
+            if writes := worker.get("worktree_writes"):
+                lines.append(f"  Worktree edits recorded before the stop · {writes}")
+            lines.append(f"  {command}")
     pending_members = {worker["ordinal"] for worker in report["workers"] if _can_check_saved_reply(worker)}
     for choice in report["choices"]:
         if choice["action"] == "resume_admission":

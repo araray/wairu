@@ -34,7 +34,7 @@ async def cut(self, kind, key, **options):
     patch_effect = kind == "tool.result" and options["result"]["tool_name"] == "patch_file"
     patch_reply = kind == "attempt.settled" and any(call["name"] == "patch_file" for call in options["calls"])
     final_reply = kind == "attempt.settled" and options["text"].startswith("Final Answer:")
-    if boundary in {"queued", "recovery", "context-cut", "context-local-cut"}:
+    if boundary in {"queued", "recovery", "context-cut", "context-local-cut", "context-excerpt-cut"}:
         result = await original(self, kind, key, **options)
         if self.worker.engine and boundary.startswith("context-") and kind == "attempt.context_rejected":
             assert options["retry_history"]
@@ -76,6 +76,8 @@ main()
      pytest.param("context-local", "on_failure", "direct", id="context-local"),
      pytest.param("context-local-cut", "on_failure", "direct", id="context-local-cut"),
      pytest.param("context-local", "on_failure", "pool", id="context-local-pool"),
+     pytest.param("context-excerpt", "on_failure", "direct", id="context-excerpt"),
+     pytest.param("context-excerpt-cut", "on_failure", "direct", id="context-excerpt-cut"),
      pytest.param("model", "on_failure", "pool", id="pool-saved-fallback"),
      pytest.param("queued", "on_failure", "pool", id="pool-queued-fallback"),
      pytest.param("sent", "on_failure", "pool", id="pool-uncertain-fallback")],
@@ -89,7 +91,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     guarded, pooled = budget_route is not None, budget_route == "pool"
     context_retry = boundary.startswith("context-")
     context_limit = boundary.startswith("context-local")
-    context_live = boundary in {"context-live", "context-local", "context-exhausted"}
+    context_excerpt = boundary.startswith("context-excerpt")
+    context_live = boundary in {"context-live", "context-local", "context-exhausted", "context-excerpt"}
     if pooled and not getattr(LLMCore, "supports_guarded_chat_pools", False):
         pytest.skip("requires llmcore guarded pools")
     if context_retry and not hasattr(HostedToolModelRequest, "reduced_history_prompt"):
@@ -174,6 +177,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                     self.context_rejected = text
                     return fixture.HttpFailure(400, {"code": "context_length_exceeded", "message": "fixture limit"})
                 assert "older_iterations_omitted" in text and "state=done" in text
+                if context_excerpt:
+                    assert '"older_iterations_omitted":0' in text
+                    assert '"truncated":true' in text
                 if not context_limit:
                     assert len(text.encode()) < len(self.context_rejected.encode())
                 if boundary == "context-exhausted":
@@ -255,6 +261,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             evidence_context += "retry_history_iterations=1\n"
         if context_limit:
             evidence_context += "max_phase_input_tokens=3000\n"
+        if context_excerpt:
+            evidence_context += "[wairu.swarm_darwin.history_limits]\niterations=1\nretry_excerpt_chars=96\n"
         if scoped:
             evidence_context += (
                 "scope_reserved_edit_decisions=true\nreserve_edit_tool_positions=5\nedit_correction_excerpt_chars=200\n"
@@ -400,7 +408,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             "state=pending\n" if boundary in ("model", "steered-model") else "state=done\n"
         )
         stopped_at = (
-            final_phase if boundary in {"final", "context-live", "context-local"}
+            final_phase if boundary == "final" or (context_live and boundary != "context-exhausted")
             else final_phase - 1 if context_retry else patch_phase + sent
         )
         assert model.phases == stopped_at
@@ -412,7 +420,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         generation = 2
         if context_live:
             roster, generation = live_roster, 1
-        elif boundary in {"context-cut", "context-local-cut"}:
+        elif boundary in {"context-cut", "context-local-cut", "context-excerpt-cut"}:
             _, writer_action = command("swarm", "recovery", batch["id"])["workers"]
             assert writer_action["action"] == "resume" and writer_action["retry_unknown"] is False
             roster = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "2")
@@ -460,6 +468,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert writer["result"]["worktree_writes"] == 1 and (checkout / "assigned.txt").read_text() == "state=done\n"
             _, action = command("swarm", "recovery", batch["id"])["workers"]
             assert action["action"] is None
+            assert action["worktree_writes"] == 1
+            assert action["inspect_context"] == f"wairu swarm timeline {batch['id']} --member 2 --tree"
+            assert "retry excerpts" in action["reason"]
             usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
             assert sum(row.get("phase_state") == "context_rejected" for row in usage["attempts"]) == 2
             assert len(model.requests) == final_phase + 2 and not model.failures

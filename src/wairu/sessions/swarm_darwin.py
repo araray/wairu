@@ -46,7 +46,9 @@ _PHASES = frozenset({"cognitive.plan", "cognitive.think", "cognitive.reflect", "
 _CONTEXT_COUNTS = frozenset({
     "system_bytes", "user_bytes", "prior_message_bytes", "prior_messages", "tool_schema_bytes", "tool_count",
 })
-_HISTORY_LIMITS = frozenset({"iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars"})
+_HISTORY_LIMITS = frozenset({
+    "iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars", "retry_excerpt_chars",
+})
 _DESCRIPTOR_OPTIONS = (
     "reflection_mode", "require_final_answer", "compact_context", "history_limits", "max_proposal_repairs",
     "compact_observation_actions", "finalize_on_tool_limit", "allow_host_handoff",
@@ -139,6 +141,7 @@ def read_darwin_binding(binding):
         ))
         or ("history_limits" in descriptor and (
             not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
+            or ("retry_excerpt_chars" in descriptor["history_limits"] and not descriptor.get("retry_history_iterations"))
         ))
         or ("retry_history_iterations" in descriptor and (
             type(descriptor["retry_history_iterations"]) is not int or descriptor["retry_history_iterations"] < 1
@@ -294,6 +297,8 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
     retry_history = config.get("retry_history_iterations", 0)
     if type(retry_history) is not int or retry_history < 0:
         raise ValueError("Set wairu.swarm_darwin.retry_history_iterations to a nonnegative integer")
+    if "retry_excerpt_chars" in history_limits and not retry_history:
+        raise ValueError("Set retry_history_iterations to enable Darwin retry excerpts")
     if retry_history:
         if "retry_history_iterations" not in inspect.signature(client.describe_hosted_tool_engine).parameters:
             raise ValueError("Darwin context retries require llmcore's hosted history projection")
