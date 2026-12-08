@@ -205,6 +205,7 @@ instructions and each model attempt keeps the receipt digest.
 | `[wairu.protocol]` | Lite tool loop: rounds, output limits, streaming, checks and checkpoints, questions, feedback offload. |
 | `[wairu.compaction]` | Headless history compaction watermarks (`headless_threshold_tokens`, `headless_threshold_bytes`, `keep_recent`). |
 | `[wairu.swarm_compaction]` | Swarm history watermarks and the opening numbered source allowance for managed worktree continuations. |
+| `[wairu.subagents]` | Worker limits and maximum size of opening Git excerpts for fresh managed writers. |
 | `[wairu.context]` | Prompt bounding for the Lite loop. |
 | `[wairu.autonomous]`, `[wairu.darwin]`, `[wairu.solver]` | Fly and engine behavior, Darwin headless limits. |
 | `[wairu.council]`, `[wairu.coordination]` | Council generation policy; limits for the in-chat Council tool. |
@@ -216,6 +217,13 @@ instructions and each model attempt keeps the receipt digest.
 | `[wairu.mcp.servers.NAME]`, `[wairu.mcp.serve]` | MCP client servers and server exposure. |
 | `[wairu.daemon]`, `[wairu.transcript]` | Daemon paths, transcript export. |
 | `[llmcore.*]` | Passed to llmcore: providers, storage, embeddings, agents. |
+
+For `swarm run --opening-source`, `wairu.subagents.opening_source_max_bytes`
+defaults to 8,192 rendered bytes per writer.
+`opening_source_batch_max_bytes` defaults to 131,072 bytes across the
+batch. `opening_source_max_blob_bytes` defaults to 2,097,152 bytes per
+committed file. These limits apply when admitting a new batch. Resuming
+a worker uses the excerpts already recorded.
 
 For the built-in direct managed worktree follow-up policy, Wairu allows
 8,192 UTF-8 bytes of numbered source in the opening history handoff. When

@@ -110,6 +110,10 @@ Flags that imply recording: `--require-check`, `--swarm`,
 | `budget` | Workspace USD budgets shared by turns, swarms and councils. | `create --usd N`, `extend`, `show ID [--attempts] [--by-workload] [--by-route]`, `list`, `quote`, `reconcile` |
 
 Launch a checked writer with `swarm run --worktree 1=ASSIGNMENT --draft-check 1=CHECK`.
+Repeat `--opening-source POSITION=PATH:FIRST-LAST` to quote committed
+lines from the selected fresh writer's original Git base. Use the same
+selector strings in the manifest field `member_opening_sources`.
+Inspect the resulting prompt with `swarm assignment BATCH POSITION`.
 Use `council preview-memory PRESET 'QUESTION'` or `swarm preview-memory PRESET 'ASSIGNMENT' --worker NAME`
 to inspect private lesson selection locally. Both accept `--details N` for omitted revisions.
 Use `swarm follow AGENT_ID "instruction"` to keep the original worktree and

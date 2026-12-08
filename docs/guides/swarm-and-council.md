@@ -71,6 +71,28 @@ writer after an interruption, select its ordinal and the inspected
 generation in `swarm resume`. The existing phase and edit receipts decide
 which operations can continue. Shared workspace budgets currently use Lite.
 
+### Give a writer source at admission
+
+Use `--opening-source` to supply the numbered lines a managed writer
+needs for its first edit.
+
+```sh
+wairu swarm run --model INSTANCE:MODEL \
+  --task "Fix the parser and run the regression check." \
+  --worktree 1=ASSIGNMENT --require-edit 1 --draft-check 1=@all \
+  --opening-source '1=src/parser.py:34-62' \
+  --opening-source '1=tests/test_parser.py:8-20'
+```
+
+Use one-based inclusive lines and repository-relative paths. Wairu
+reads the original Git base of the assigned worktree and sends those
+excerpts to the specified writer. Use `swarm assignment BATCH 1` to
+inspect its saved evidence. A resumed worker receives the same excerpts.
+Select only source that may go to the writer's provider.
+
+The same flag works with `/swarm launch`. Manifests use the
+`member_opening_sources` array, with one selector string per range.
+
 ### Require an evidence-backed answer
 
 Use `--findings FILE` with exact required read ranges. For example, save
