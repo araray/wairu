@@ -1680,6 +1680,7 @@ class LocalSwarm:
                 focus_read_rounds = self.plugin.required_edit_focus_read_rounds if edit_retries else None
                 if read_limit_turns >= policy["iterations"]:
                     read_limit_turns = 0
+                count_uncapped_turns = bool(read_limit_turns and self.plugin.required_edit_count_uncapped_turns)
                 if operator_marker.get("require_edit") is True:
                     prompts[0] += ("\n\nThe owner requires a real change to an owned file in this follow-up. "
                                    "Check the current file and use a native edit tool before reporting delivery.")
@@ -2108,6 +2109,7 @@ class LocalSwarm:
                            if worker_generation_budget is not None else {}),
                         **({"required_edit_retry_turns": edit_retries} if edit_retries else {}),
                         **({"required_edit_read_limit_turns": read_limit_turns} if read_limit_turns else {}),
+                        **({"required_edit_count_uncapped_turns": True} if count_uncapped_turns else {}),
                         **({"required_edit_focus_read_rounds": focus_read_rounds} if focus_read_rounds is not None else {}),
                         **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
                            if compaction else {}),
@@ -2183,6 +2185,7 @@ class LocalSwarm:
                     required_edits=required_edits,
                     required_edit_retry_turns=edit_retries,
                     required_edit_read_limit_turns=read_limit_turns,
+                    required_edit_count_uncapped_turns=count_uncapped_turns,
                     required_edit_focus_read_rounds=focus_read_rounds,
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
@@ -2636,6 +2639,7 @@ class LocalSwarm:
                     required_edits=required_edit_members(manifest),
                     required_edit_retry_turns=manifest.get("required_edit_retry_turns", 0),
                     required_edit_read_limit_turns=manifest.get("required_edit_read_limit_turns", 0),
+                    required_edit_count_uncapped_turns=manifest.get("required_edit_count_uncapped_turns", False),
                     required_edit_focus_read_rounds=manifest.get("required_edit_focus_read_rounds"),
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
@@ -2976,6 +2980,7 @@ class LocalSwarm:
         required_edits: tuple[int, ...] = (),
         required_edit_retry_turns: int = 0,
         required_edit_read_limit_turns: int = 0,
+        required_edit_count_uncapped_turns: bool = False,
         required_edit_focus_read_rounds: int | None = None,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
@@ -3250,6 +3255,7 @@ class LocalSwarm:
                     generation_budget=worker_generation_budget,
                     required_edit_retry_turns=required_edit_retry_turns if ordinal in required_edits else 0,
                     required_edit_read_limit_turns=required_edit_read_limit_turns if ordinal in required_edits else 0,
+                    required_edit_count_uncapped_turns=required_edit_count_uncapped_turns and ordinal in required_edits,
                     required_edit_focus_read_rounds=required_edit_focus_read_rounds if ordinal in required_edits else None,
                 )
                 for index, (ordinal, route, prefix) in enumerate(zip(

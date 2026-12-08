@@ -374,6 +374,7 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
 
 
 @pytest.mark.parametrize("case", ["repair", "false-completion", "restart", "stop", "select-check", "read-ceiling",
+                                  "early-read", "early-read-restart", "early-read-disabled",
                                   "focus-reads", "unfocused", "disabled", "escalate",
                                   "cutoff-restart", "cutoff-exhausted", "cutoff-disabled", "generation-restart",
                                   "settle-before-commit", "settle-after-commit"])
@@ -382,8 +383,9 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
 
     stops = case in ("stop", "select-check")
     focused_read = case == "focus-reads"
+    early_read = case.startswith("early-read")
     generation = case == "generation-restart"
-    restart = case in ("restart", "cutoff-restart") or generation
+    restart = case in ("restart", "cutoff-restart", "early-read-restart") or generation
     cutoff = case.startswith("cutoff-") or generation
     settle_contention = case.startswith("settle-")
     check_invocations = tmp_path / "check-invocations.txt"
@@ -417,6 +419,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
         def __init__(self):
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
+            self.pending_early_read = None
 
         def answer(self, body):
             if generation:
@@ -440,6 +443,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                     "expected_revision": "absent",
                 }
             if "Wairu has recorded no successful edit" in messages[-1]["content"]:
+                assert case != "early-read-disabled"
                 assert "assigned.txt" in messages[-1]["content"]
                 assert ("previous reply reached the model's output limit" in messages[-1]["content"]) is cutoff
                 if case == "unfocused":
@@ -451,7 +455,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                     assert not names.intersection({"read_file_ranges", "glob", "grep"})
                 if focused_read:
                     return "focus-read", "read_file_lines", {"path": "base.txt", "offset": 1, "limit": 1}
-                if restart or settle_contention or case in ("repair", "false-completion", "read-ceiling", "unfocused"):
+                if restart or settle_contention or early_read or case in ("repair", "false-completion", "read-ceiling", "unfocused"):
                     return "edit", "patch_file", {
                         "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
                         "expected_revision": "absent",
@@ -464,6 +468,20 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                 if body.get("tools"):
                     return f"read-{len(self.requests)}", "read_file_lines", {"path": "base.txt"}
                 return "I inspected the source. I'll make the edit in the next turn."
+            if early_read:
+                # The tool catalog still has editors. The writer voluntarily ends each iteration after a read.
+                assert "patch_file" in names
+                if self.pending_early_read:
+                    assert fixture.native_feedback(messages, self.pending_early_read)
+                    self.pending_early_read = None
+                    return "I inspected the source. I'll make the edit in the next turn."
+                if case == "early-read-disabled" and len(self.requests) == 5:
+                    return "edit", "patch_file", {
+                        "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
+                        "expected_revision": "absent",
+                    }
+                self.pending_early_read = f"read-{len(self.requests)}"
+                return self.pending_early_read, "read_file_lines", {"path": "base.txt", "offset": 1, "limit": 1}
             if case == "escalate":
                 return "NEEDS_ESCALATION: The owner must resolve conflicting requirements."
             if cutoff:
@@ -489,6 +507,8 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
             stream.write(f'\n[wairu.subagents]\nrequired_edit_retry_turns={retries}\n')
             if case == "read-ceiling":
                 stream.write("max_tool_rounds_per_iteration=1\n")
+            if case == "early-read-disabled":
+                stream.write("required_edit_count_uncapped_turns=false\n")
             if restart or case == "unfocused":
                 stream.write(f'required_edit_focus_read_rounds={"false" if case == "unfocused" else "1"}\n')
 
@@ -524,11 +544,14 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                 host, ["--config", str(config), *launch], {**env, "CUT_REQUIRED_EDIT_RETRY": "1"}, origin, 90,
             )
             assert not expired and code == -signal.SIGKILL, (out + err).decode(errors="replace")
-            assert len(script.requests) == 1 and not (checkout / "assigned.txt").exists()
+            assert len(script.requests) == (4 if early_read else 1) and not (checkout / "assigned.txt").exists()
             config.write_text(config.read_text().replace("required_edit_retry_turns=1", "required_edit_retry_turns=0")
                               .replace("required_edit_focus_read_rounds=1", "required_edit_focus_read_rounds=false")
                               .replace("worker_reasoning_tokens=200", "worker_reasoning_tokens=300")
                               .replace("max_output_tokens=700", "max_output_tokens=800"))
+            if early_read:
+                with config.open("a") as stream:
+                    stream.write("required_edit_count_uncapped_turns=false\n")
             [batch] = command("swarm", "list")
             [recovery] = command("swarm", "recovery", batch["id"])["workers"]
             assert recovery["retry_unknown"] is False and "before starting its model request" in recovery["reason"]
@@ -536,8 +559,12 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
         else:
             roster = command(*launch)
         result = roster["members"][0]["result"]
-        repaired = restart or settle_contention or case in ("repair", "false-completion", "read-ceiling", "focus-reads", "unfocused")
-        expected_requests = {"read-ceiling": 6, "repair": 3, "false-completion": 3, "restart": 3,
+        repaired = restart or settle_contention or case in (
+            "repair", "false-completion", "read-ceiling", "early-read", "early-read-disabled", "focus-reads", "unfocused",
+        )
+        expected_requests = {"read-ceiling": 6, "early-read": 6, "early-read-restart": 6,
+                             "early-read-disabled": 6,
+                             "repair": 3, "false-completion": 3, "restart": 3,
                              "stop": 2, "select-check": 2, "disabled": 1, "escalate": 1,
                              "focus-reads": 4, "unfocused": 3,
                              "cutoff-restart": 3, "cutoff-exhausted": 2, "cutoff-disabled": 1,
@@ -579,6 +606,20 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                 timeline = command("swarm", "timeline", roster["batch_id"])
                 [focus] = [row for row in timeline["worker_events"] if "edit_focus_read_rounds" in row]
                 assert focus["iteration"] == 1 and focus["edit_focus_read_rounds"] == 1
+            if early_read:
+                root = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal"
+                with sqlite3.connect(root / "sessions.sqlite3") as db:
+                    closes = [json.loads(body) for (body,) in db.execute("""
+                        SELECT e.body FROM events e JOIN streams s ON s.id=e.stream
+                        WHERE s.category='swarm-turn' AND e.kind='turn.closed'
+                    """)]
+                    [opened] = db.execute("SELECT body FROM events WHERE stream=? AND seq=1",
+                                          (roster["batch_id"],)).fetchone()
+                assert len(closes) == 3 and all("tool_round_limit_reached" not in body for body in closes)
+                assert json.loads(opened).get("required_edit_count_uncapped_turns", False) == (case != "early-read-disabled")
+                timeline = command("swarm", "timeline", roster["batch_id"])
+                focus = [row["iteration"] for row in timeline["worker_events"] if "edit_focus_read_rounds" in row]
+                assert focus == ([] if case == "early-read-disabled" else [2])
         else:
             assert not result["ok"] and not (checkout / "assigned.txt").exists()
             if case == "escalate":

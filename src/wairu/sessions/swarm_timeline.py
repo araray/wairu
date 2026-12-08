@@ -272,6 +272,8 @@ def replay_worker_turn(worker, iteration, manifest, generation):
         draft_check=admitted_draft_check(manifest, worker.member),
         continued_draft_check=str(worker.member) in manifest.get("continued_draft_checks", {}),
         required_edit_retry_turns=manifest.get("required_edit_retry_turns", 0) if edit_required else 0,
+        required_edit_read_limit_turns=manifest.get("required_edit_read_limit_turns", 0) if edit_required else 0,
+        required_edit_count_uncapped_turns=manifest.get("required_edit_count_uncapped_turns", False) and edit_required,
         required_edit_focus_read_rounds=manifest.get("required_edit_focus_read_rounds") if edit_required else None,
         steering=manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS or bool(
             manifest.get("worker_checkpoint") and manifest.get("steering") == 1

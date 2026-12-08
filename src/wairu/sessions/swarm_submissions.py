@@ -630,6 +630,7 @@ def operator_admission(body, workspace):
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
+                          "required_edit_count_uncapped_turns",
                           "worker_generation_budget", "opening_sources"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "fresh_draft_checks" in body:
@@ -644,6 +645,7 @@ def operator_admission(body, workspace):
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
+                          "required_edit_count_uncapped_turns",
                           "worker_generation_budget", "opening_sources"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
@@ -712,6 +714,10 @@ def operator_admission(body, workspace):
         if (type(limit) is not int or not 0 < limit < body["policy"]["iterations"]
                 or "required_edit_retry_turns" not in body):
             raise ValueError("Invalid saved required-edit read ceiling")
+    if "required_edit_count_uncapped_turns" in body and (
+        body["required_edit_count_uncapped_turns"] is not True or "required_edit_read_limit_turns" not in body
+    ):
+        raise ValueError("Invalid saved policy for turns under the required-edit read ceiling")
     if "required_edit_focus_read_rounds" in body:
         focus_reads = body["required_edit_focus_read_rounds"]
         if type(focus_reads) is not int or focus_reads < 0 or "required_edit_retry_turns" not in body:

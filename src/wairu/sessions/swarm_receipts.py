@@ -691,6 +691,12 @@ def _mark_saved_worker_requests(
                 required_edit_retry_turns=(
                     opened.get("required_edit_retry_turns", 0) if member.get("required_edit") else 0
                 ),
+                required_edit_read_limit_turns=(
+                    opened.get("required_edit_read_limit_turns", 0) if member.get("required_edit") else 0
+                ),
+                required_edit_count_uncapped_turns=(
+                    opened.get("required_edit_count_uncapped_turns", False) and member.get("required_edit") is True
+                ),
                 required_edit_focus_read_rounds=(
                     opened.get("required_edit_focus_read_rounds") if member.get("required_edit") else None
                 ),

@@ -10387,6 +10387,13 @@ the original contents becomes an incomplete delivery, with the saved
 checkout available for `swarm follow`. Pair the flag with
 `--draft-check 2=CHECK` when delivery also depends on a passing verifier.
 
+By default, a Lite writer that finishes two tool-using iterations
+without a required edit receives a focused retry. Set
+`required_edit_read_limit_turns` in `[wairu.subagents]` to change that
+threshold or use `0` to disable it. Set
+`required_edit_count_uncapped_turns = false` to count only iterations
+that exhaust their tool rounds. The roster saves this policy for resume.
+
 On an edit-focused Lite retry, Wairu offers native editors and the exact
 file reader for the configured opening read rounds. The rest of the turn
 offers only editors. In `[wairu.subagents]`, set

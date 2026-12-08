@@ -126,6 +126,7 @@ class RecordedWorker:
     engine: dict | None = None
     required_edit_retry_turns: int = 0
     required_edit_read_limit_turns: int = 0
+    required_edit_count_uncapped_turns: bool = False
     required_edit_focus_read_rounds: int | None = None
     generation_budget: dict | None = None
 
@@ -221,12 +222,13 @@ class RecordedWorker:
         if self.member in required_edit_members(manifest):
             edit_policy = (
                 manifest.get("required_edit_retry_turns", 0), manifest.get("required_edit_read_limit_turns", 0),
+                manifest.get("required_edit_count_uncapped_turns", False),
                 manifest.get("required_edit_focus_read_rounds"),
             )
         else:
-            edit_policy = (0, 0, None)
+            edit_policy = (0, 0, False, None)
         if (self.required_edit_retry_turns, self.required_edit_read_limit_turns,
-                self.required_edit_focus_read_rounds) != edit_policy:
+                self.required_edit_count_uncapped_turns, self.required_edit_focus_read_rounds) != edit_policy:
             raise ValueError("The worker's required edit continuation policy differs from admission")
         if self.owner_memory is not None or "member_memory" in manifest:
             from wairu.sessions.swarm_memory import member_memory
