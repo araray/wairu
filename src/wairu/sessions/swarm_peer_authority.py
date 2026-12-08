@@ -185,9 +185,39 @@ def preview_peer_authority(journal, workspace, batch, request):
         return _plan(db, journal, workspace, batch, _anchor(db, workspace, batch), request)
 
 
+def _command_binding(batch, request, expected):
+    return contract_digest({"batch": batch, "request": request, "expected": expected})
+
+
+def _saved_peer_command(db, key, binding):
+    prior = db.execute(
+        "SELECT binding,receipt FROM swarm_peer_commands WHERE workspace=? AND parent=? AND id=?", key,
+    ).fetchone()
+    if prior is None:
+        return None
+    if prior["binding"] != binding:
+        raise JournalConflict("Command ID already binds a different peer permission")
+    return json.loads(prior["receipt"])
+
+
+def read_peer_authority_receipt(journal, workspace, batch, request, expected, command_id):
+    """Find an exact prior acknowledgment without applying a permission."""
+    validate_peer_request(request)
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        anchor = _anchor(db, workspace, batch)
+        if db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='swarm_peer_commands'"
+        ).fetchone() is None:
+            return None
+        return _saved_peer_command(
+            db, (workspace, anchor["parent"], command_id), _command_binding(batch, request, expected),
+        )
+
+
 def apply_peer_authority(journal, workspace, batch, request, expected, command_id):
     validate_peer_request(request)
-    binding = contract_digest({"batch": batch, "request": request, "expected": expected})
+    binding = _command_binding(batch, request, expected)
     with journal.transaction(write=True) as db:
         anchor = _anchor(db, workspace, batch)
         parent = anchor["parent"]
@@ -195,13 +225,8 @@ def apply_peer_authority(journal, workspace, batch, request, expected, command_i
             workspace TEXT NOT NULL, parent TEXT NOT NULL, id TEXT NOT NULL,
             binding TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(workspace,parent,id))""")
         key = (workspace, parent, command_id)
-        prior = db.execute(
-            "SELECT binding,receipt FROM swarm_peer_commands WHERE workspace=? AND parent=? AND id=?", key,
-        ).fetchone()
-        if prior is not None:
-            if prior["binding"] != binding:
-                raise JournalConflict("Command ID already binds a different peer permission")
-            return json.loads(prior["receipt"])
+        if (prior := _saved_peer_command(db, key, binding)) is not None:
+            return prior
 
         try:
             plan = _plan(db, journal, workspace, batch, anchor, request)

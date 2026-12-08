@@ -562,7 +562,8 @@ async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_
     assert read_swarm_usage(journal, str(workspace), batch.id)["held"] == 0
 
 
-async def test_socket_peer_permission_review_recovers_a_lost_grant_reply(tmp_path):
+@pytest.mark.parametrize("receipt_lookup", [True, False], ids=["read-only-lookup", "legacy-host"])
+async def test_socket_peer_permission_review_recovers_a_lost_grant_reply(tmp_path, receipt_lookup):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
     from tests.unit.test_swarm_peer_wakes import activate, branches, native
@@ -594,6 +595,30 @@ def lose(self, method, params):
 HostService.call = lose
 main()
 """
+    reconnect_actions = tmp_path / "reconnect-actions"
+    audit_reconnect = f"""
+from pathlib import Path
+
+from wairu.cli.main import main
+from wairu.host.service import HostService
+
+initialize = HostService.__init__
+def setup(self, *args, **kwargs):
+    initialize(self, *args, **kwargs)
+    if not {receipt_lookup!r}:
+        self.capabilities = tuple(method for method in self.capabilities if method != "swarm.peer_authority.receipt")
+
+original = HostService.call
+def audit(self, method, params):
+    if method in ("swarm.peer_authority.apply", "swarm.peer_authority.receipt"):
+        with Path({str(reconnect_actions)!r}).open("a") as log:
+            print(method, file=log)
+    return original(self, method, params)
+
+HostService.__init__ = setup
+HostService.call = audit
+main()
+"""
     with TemporaryDirectory(prefix="wairu-sock-") as directory, ExitStack() as hosts:
         endpoint = Path(directory) / "host.sock"
         first = hosts.enter_context(
@@ -604,15 +629,25 @@ main()
             assert read_peer_group(*scope, group)["links"] == []
             return b"\r"
 
+        def grant_after_link():
+            assert read_peer_group(*scope, group)["links"] == [{"sender": sender, "recipient": recipient}]
+            return f"{grant}\r".encode()
+
         def reconnect():
             assert first.wait(timeout=5) < 0
             [saved] = read_peer_group(*scope, group)["wake_grants"]
             assert saved["budget_id"] == budget and saved["activation_limit"] == 2
-            hosts.enter_context(local_host(workspace, home, endpoint))
+            flags = ("--read-only",) if receipt_lookup else ()
+            hosts.enter_context(local_host(workspace, home, endpoint, *flags,
+                                           command=(sys.executable, "-c", audit_reconnect, "host")))
             return b""
 
         command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
                    "swarm", "attach", source.id, "--socket", str(endpoint)]
+        manual_retry = [] if receipt_lookup else [
+            (b"roster verified", b"\r"),
+            (b"Recover confirmed peer permission", b"\t\r"),
+        ]
         await asyncio.to_thread(
             run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
             [
@@ -620,15 +655,17 @@ main()
                 (b"Review peer permission", review_without_write),
                 (b"Peer permission review closed", b"\r"),
                 (b"Review peer permission", b"\t\r"),
-                (b"Peer direction linked", f"{grant}\r".encode()),
+                # The terminal's differential redraw can retain the existing "Peer " cells.
+                (b"direction linked", grant_after_link),
                 (b"Review peer permission", b"\t\r"),
                 (b"action outcome unconfirmed", reconnect),
-                (b"roster verified", b"\r"),
-                (b"Recover confirmed peer permission", b"\t\r"),
+                *manual_retry,
                 (b"recorded", b"\x11"),
             ],
             cwd=workspace, dimensions=(26, 90), line_input=False,
         )
+    method = "swarm.peer_authority.receipt" if receipt_lookup else "swarm.peer_authority.apply"
+    assert reconnect_actions.read_text().splitlines() == [method]
     record = read_peer_group(*scope, group)
     assert record["links"] == [{"sender": sender, "recipient": recipient}]
     [saved] = record["wake_grants"]

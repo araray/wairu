@@ -93,6 +93,7 @@ _STATES = {
 _PEER_PREVIEW = "swarm.peer_authority.preview"
 _PEER_APPLY = "swarm.peer_authority.apply"
 _PEER_CANDIDATES = "swarm.peer_authority.candidates"
+_PEER_RECEIPT = "swarm.peer_authority.receipt"
 _WAKE_HISTORY = "swarm.wake.history"
 _WORKER_MESSAGES = ("swarm.address", "swarm.steer", "swarm.wake")
 _TREE = "swarm.tree"
@@ -229,7 +230,7 @@ class SwarmInspector(AgentTaskActionService):
         self.read_error = self.connection is not None
         self.optional_actions = set()
         self._unconfirmed: dict[str, str] = {}
-        self._unconfirmed_peer_plans: dict[str, dict] = {}
+        self._unconfirmed_peer_plans: dict[str, tuple[dict, str | None]] = {}
         self.peer_review = None
         self.peer_picker = PeerPicker()
         self.graph = AgentGraph(WidgetConfig("roster", tab_index=1))
@@ -639,18 +640,18 @@ class SwarmInspector(AgentTaskActionService):
             return await asyncio.to_thread(self._service.call, method, params)
         try:
             receipt = await self.connection.call(method, params)
-            if method == _PEER_APPLY and (
-                not isinstance(receipt, dict) or receipt.get("digest") != params["expected"]
-                or receipt.get("action") != params["request"]["action"]
-                or not isinstance(receipt.get("group_id"), str)
-                or (receipt["action"] == "wake" and not isinstance(receipt.get("id"), str))
+            if method == _PEER_RECEIPT and (
+                not isinstance(receipt, dict) or receipt.keys() != {"receipt"}
+                or (receipt["receipt"] is not None and not self._matches_peer_receipt(receipt["receipt"], params))
             ):
+                raise HostConnectionError("The saved peer permission differs from the review")
+            if method == _PEER_APPLY and not self._matches_peer_receipt(receipt, params):
                 raise HostConnectionError("The peer permission acknowledgment differs from the review")
         except OSError as exc:
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method in (_TREE, _TIMELINE, _LINEAGE, _TIMELINE_INBOX, _TOOL_RECEIPT, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
+            message = "Shared host disconnected" if method in (_TREE, _TIMELINE, _LINEAGE, _TIMELINE_INBOX, _TOOL_RECEIPT, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES, _PEER_RECEIPT,
                                                                _READ_PAGE, _READ_EVIDENCE, SWARM_LIVE, SWARM_RESULT_READ, SWARM_DIFF_READ) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
@@ -1264,11 +1265,11 @@ class SwarmInspector(AgentTaskActionService):
             self._reject(done, "This attachment cannot grant peer permissions")
             return
         if (self.peer_review or self.peer_picker.callback is not None
-                or any(method in self.pending for method in (_PEER_PREVIEW, _PEER_APPLY, _PEER_CANDIDATES))):
+                or any(method in self.pending for method in (_PEER_PREVIEW, _PEER_APPLY, _PEER_CANDIDATES, _PEER_RECEIPT))):
             self._reject(done, "A peer permission is already being reviewed")
             return
         if picker:
-            saved = next((plan for plan in self._unconfirmed_peer_plans.values() if "heads" in plan["request"]), None)
+            saved = next((plan for plan, _ in self._unconfirmed_peer_plans.values() if "heads" in plan["request"]), None)
             if saved is not None:
                 self._review_peer_request(saved["request"], done)
             elif not self.last_roster.get("peer_group"):
@@ -1337,9 +1338,8 @@ class SwarmInspector(AgentTaskActionService):
 
     async def _open_peer_review(self, key, request, done):
         try:
-            plan = self._unconfirmed_peer_plans.get(key)
-            if plan is None:
-                plan = await self._action(_PEER_PREVIEW, {"batch_id": self.batch, "request": request})
+            saved = self._unconfirmed_peer_plans.get(key)
+            plan = saved[0] if saved else await self._action(_PEER_PREVIEW, {"batch_id": self.batch, "request": request})
             if (plan.get("schema"), plan.get("batch_id"), plan.get("request")) != (
                 PEER_AUTHORITY_PLAN, self.batch, request,
             ):
@@ -1371,31 +1371,72 @@ class SwarmInspector(AgentTaskActionService):
             self._reject(done, "Peer permission review closed")
 
     async def _commit_peer_review(self, key, plan, done):
+        draft = self.composer.value if self.composer is not None and self.composer.submission_pending else None
         try:
             if not self._permits(_PEER_APPLY):
                 self._reject(done, "A writable shared host is unavailable")
                 return
-            receipt = await self._action(
-                _PEER_APPLY, {"batch_id": self.batch, "request": plan["request"], "expected": plan["digest"]},
-            )
+            receipt = await self._action(_PEER_APPLY, self._peer_confirmation_args(plan))
         except OSError as exc:
-            self._unconfirmed_peer_plans[key] = plan
+            self._unconfirmed_peer_plans[key] = (plan, draft)
             self._reject(done, str(exc))
         except (ValueError, sqlite3.Error) as exc:
             self._unconfirmed_peer_plans.pop(key, None)
             self._reject(done, str(exc))
         else:
             self._unconfirmed_peer_plans.pop(key, None)
-            if receipt["action"] == "wake":
-                message = f"Wake grant {receipt['id']} recorded"
-            elif receipt["action"] == "link":
-                message = f"Peer direction linked · {receipt['group_id']}"
-            else:
-                message = f"Peer group {receipt['group_id']} created"
-            self.status.set_text(message)
+            self._show_peer_receipt(receipt)
             done(True, "")
         finally:
             self.pending.pop(_PEER_APPLY, None)
+
+    def _peer_confirmation_args(self, plan):
+        return {"batch_id": self.batch, "request": plan["request"], "expected": plan["digest"]}
+
+    @staticmethod
+    def _matches_peer_receipt(receipt, params):
+        return (
+            isinstance(receipt, dict) and receipt.get("digest") == params["expected"]
+            and receipt.get("action") == params["request"]["action"]
+            and isinstance(receipt.get("group_id"), str)
+            and (receipt["action"] != "wake" or isinstance(receipt.get("id"), str))
+        )
+
+    def _show_peer_receipt(self, receipt):
+        if receipt["action"] == "wake":
+            message = f"Wake grant {receipt['id']} recorded"
+        elif receipt["action"] == "link":
+            message = f"Peer direction linked · {receipt['group_id']}"
+        else:
+            message = f"Peer group {receipt['group_id']} created"
+        self.status.set_text(message)
+
+    async def _recover_peer_confirmations(self):
+        try:
+            for key, (plan, draft) in tuple(self._unconfirmed_peer_plans.items()):
+                params = self._peer_confirmation_args(plan)
+                command_key = json.dumps([_PEER_APPLY, params], sort_keys=True)
+                command_id = self._unconfirmed.get(command_key)
+                if command_id is None:
+                    continue
+                try:
+                    response = await self._action(_PEER_RECEIPT, {**params, "command_id": command_id})
+                except OSError:
+                    self.status.set_text("Shared host unavailable · action outcome unconfirmed")
+                    return
+                except ValueError as exc:
+                    self.status.set_text(str(exc))
+                    continue
+                if response["receipt"] is None:
+                    self.status.set_text("Peer confirmation pending · reopen the review to retry")
+                    continue
+                self._unconfirmed_peer_plans.pop(key)
+                self._unconfirmed.pop(command_key, None)
+                if self.composer is not None and not self.composer.submission_pending and self.composer.value == draft:
+                    self.composer.set_text("")
+                self._show_peer_receipt(response["receipt"])
+        finally:
+            self.pending.pop(_PEER_RECEIPT, None)
 
     def _stop_selection(self, node):
         selected = self.graph.selected_task_ids
@@ -1794,6 +1835,13 @@ class SwarmInspector(AgentTaskActionService):
                     self.diff_view.hint.set_text(f"Shared host reconnected · ←/→ pages · Esc {target}")
                 elif self.result_view is not None:
                     self.result_view.show_hint("Shared host reconnected")
+                if (
+                    self.connection and self._unconfirmed_peer_plans and self._permits(_PEER_RECEIPT)
+                    and not self.peer_review and self.peer_picker.callback is None
+                    and not any(method in self.pending
+                                for method in (_PEER_PREVIEW, _PEER_APPLY, _PEER_CANDIDATES, _PEER_RECEIPT))
+                ):
+                    self.pending[_PEER_RECEIPT] = asyncio.create_task(self._recover_peer_confirmations())
         if self.retry_job is not None:
             await self._update_retry_job()
 

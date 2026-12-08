@@ -77,7 +77,9 @@ from wairu.sessions.swarm_control import request_member_stop, request_members_st
 from wairu.sessions.swarm_diff import SWARM_DIFF_PAGE, SWARM_DIFF_READ, read_swarm_diff
 from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text, withdraw_message
 from wairu.sessions.swarm_live import SWARM_LIVE, read_swarm_live
-from wairu.sessions.swarm_peer_authority import apply_peer_authority, peer_candidates, preview_peer_authority
+from wairu.sessions.swarm_peer_authority import (
+    apply_peer_authority, peer_candidates, preview_peer_authority, read_peer_authority_receipt,
+)
 from wairu.sessions.swarm_reads import inspect_read_evidence, inspect_read_page
 from wairu.sessions.swarm_peer_groups import revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
@@ -136,7 +138,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.retry.status", "swarm.usage", "swarm.usage.page",
          "swarm.address", "swarm.steer.status", WORKER_MESSAGE_HISTORY,
          "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
-         "swarm.peer_authority.candidates",
+         "swarm.peer_authority.candidates", "swarm.peer_authority.receipt",
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interaction.decide", INTERACTION_DENIAL_REASON,
@@ -991,11 +993,15 @@ class HostService:
                 batch = _stream_id(params["batch_id"], "batch_id")
                 return peer_candidates(self.journal, self.workspace, batch,
                                        after=params.get("after"), exclude=params.get("exclude"))
-            case "swarm.peer_authority.apply":
+            case "swarm.peer_authority.apply" | "swarm.peer_authority.receipt":
                 require_fields(params, ("batch_id", "request", "expected", "command_id"))
                 batch = _stream_id(params["batch_id"], "batch_id")
                 expected = _digest(params["expected"], "expected")
                 command_id = _stream_id(params["command_id"], "command_id")
+                if method == "swarm.peer_authority.receipt":
+                    return {"receipt": read_peer_authority_receipt(
+                        self.journal, self.workspace, batch, params["request"], expected, command_id,
+                    )}
                 return apply_peer_authority(self.journal, self.workspace, batch, params["request"], expected, command_id)
             case "artifact.catalogs":
                 from wairu.sessions.produced_artifacts import PRODUCED_KINDS, produced_catalog_page

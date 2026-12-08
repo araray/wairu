@@ -188,6 +188,8 @@ async def test_shared_peer_permissions_bind_review_to_heads_and_replay_one_grant
     host = HostService(journal, workspace)
     read_only = HostService(journal, workspace, read_only=True)
     preview, apply = "swarm.peer_authority.preview", "swarm.peer_authority.apply"
+    lookup = "swarm.peer_authority.receipt"
+    assert lookup in read_only.capabilities
     sender, recipient = f"{source.id}/1", f"{parked.id}/1"
     link = {"batch_id": source.id, "request": {"action": "link", "sender": sender, "recipient": recipient}}
     plan = read_only.call(preview, link)
@@ -198,19 +200,26 @@ async def test_shared_peer_permissions_bind_review_to_heads_and_replay_one_grant
         read_only.call(apply, command)
     assert denied.value.error["code"] == "forbidden" and read_peer_group(*scope, group)["links"] == []
 
-    assert host.call(apply, command)["sender"] == sender
+    assert read_only.call(lookup, command) == {"receipt": None}
+    linked = host.call(apply, command)
+    assert linked["sender"] == sender
+    assert read_only.call(lookup, command) == {"receipt": linked}
     assert read_peer_group(*scope, group)["links"] == [{"sender": sender, "recipient": recipient}]
     grant = {**link, "request": {**link["request"], "action": "wake", "activation_limit": 2, "ttl_seconds": 90}}
     wake = host.call(preview, grant)
     assert wake["budget_id"] == budget and read_peer_group(*scope, group)["wake_grants"] == []
     args = {**grant, "expected": wake["digest"], "command_id": uuid4().hex}
+    assert read_only.call(lookup, args) == {"receipt": None}
     first, second = await asyncio.gather(*(asyncio.to_thread(host.call, apply, args) for _ in range(2)))
     assert first == second and first["activation_limit"] == 2
     [saved] = read_peer_group(*scope, group)["wake_grants"]
     assert saved["id"] == first["id"] and saved["budget_id"] == budget
     with pytest.raises(HostError, match="different peer permission"):
         host.call(apply, {**args, "expected": "0" * 64})
+    with pytest.raises(HostError, match="different peer permission"):
+        read_only.call(lookup, {**args, "expected": "0" * 64})
     revoke_peer_wake(*scope, group, first["id"])
+    assert read_only.call(lookup, args) == {"receipt": first}
     assert host.call(apply, args) == first and read_peer_group(*scope, group)["wake_grants"][0]["revoked"]
 
     other_link = {**link, "request": {**link["request"], "sender": f"{source.id}/2"}}
@@ -225,6 +234,8 @@ async def test_shared_peer_permissions_bind_review_to_heads_and_replay_one_grant
     assert host.call(preview, other_link)["recipient"]["target"] == f"{successor.id}/1"
     with pytest.raises(HostError):
         HostService(journal, "different-workspace").call(preview, link)
+    with pytest.raises(HostError):
+        HostService(journal, "different-workspace", read_only=True).call(lookup, args)
 
 
 async def test_shared_peer_group_creation_recovers_the_same_id(tmp_path):
