@@ -9,7 +9,7 @@ import shlex
 import sqlite3
 import uuid
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1495,9 +1495,15 @@ async def consult_options(
             if expected_evidence is not None:
                 raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
             raise
+    recording = (
+        decision_method or evidence_requests or record or review_between_rounds or source_packet or blind_swarm
+        or guarded_stream or worktree is not None
+        or (quorum is not None and any(key in quorum for key in DIVERSITY_MINIMA))
+        or getattr(session, "_record_coding_turns", False) is True
+    )
     parent = (
         review_owner(session)
-        if rounds > 1 or evidence_requests or require_citations or review_between_rounds or pooled
+        if (recording and rounds > 1) or evidence_requests or require_citations or review_between_rounds or pooled
         or order != "concurrent" or blind_swarm or quorum
         or research_grants or any(item.engine == "darwin" for item in seats)
         else (getattr(session, "llmcore_session_id", None) or "operator")
@@ -1512,15 +1518,10 @@ async def consult_options(
                                "council", effect["child"])
     elif policy:
         writer = JournalWriter(default_journal(), policy["workspace"], "local-cli", "council", pinned_council_id(evidence))
+    elif recording:
+        writer = JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
     else:
-        writer = (
-            JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
-            if decision_method or evidence_requests or record or review_between_rounds or source_packet or blind_swarm
-            or guarded_stream or worktree is not None
-            or (quorum is not None and any(key in quorum for key in DIVERSITY_MINIMA))
-            or getattr(session, "_record_coding_turns", False) is True
-            else None
-        )
+        writer = None
     options_for_run = dict(
         question=brief, options=options, seat_seconds=seat_seconds, rounds=rounds, evidence=evidence,
         source_packet=source_packet, budget_id=budget, facilitator=moderator,
@@ -1621,9 +1622,12 @@ async def _drive(
                 trace_file, council_id=owner.id if owner else uuid.uuid4().hex, provider_attempts=True,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             )
-        with capacity_owner.claim() if capacity_owner else nullcontext():
+        async with AsyncExitStack() as resources:
+            if capacity_owner:
+                resources.enter_context(capacity_owner.claim())
             report = await deliberate(
-                llm, runtime, seats, writer=writer, trace=trace, capacity_owner=capacity_owner, **round_options,
+                llm, runtime, seats, writer=writer, trace=trace, capacity_owner=capacity_owner,
+                journal_lifetime=resources, **round_options,
             )
         exit_code = council_exit_code(report)
         return report

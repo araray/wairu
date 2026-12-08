@@ -664,7 +664,7 @@ def test_twenty_seat_council_seals_and_reopens_five_rounds(tmp_path, monkeypatch
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     seats = [f"reviewer{i}=p/m{i}" for i in range(20)]
-    outcomes = {f"p:m{i}": ("A" if i < 12 else "B", f"m{i}") for i in range(20)}
+    outcomes = {f"p:m{i}#p": ("A" if i < 12 else "B", f"m{i}") for i in range(20)}
 
     result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, "--max-rounds", "5", "--record")
 
@@ -1689,7 +1689,7 @@ def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path
         journal.append(**scope, expected_tail=i, command=str(i), kind=kind, body=body)
 
     seats = ["one=p/a", "two=q/b"]
-    outcomes = {"p:a": ("A", "a"), "q:b": ("B", "b")}
+    outcomes = {"p:a#p": ("A", "a"), "q:b#q": ("B", "b")}
     args = ["--swarm-evidence", batch, "--member", "1", "--max-rounds", "2", "--record"]
     result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *args, "--preview-roster")
     assert result.exit_code == 0 and not provider.calls, result.output
@@ -2486,9 +2486,12 @@ def test_council_trace_discloses_only_host_metadata_and_optional_journal_cursors
     path = tmp_path / "council.jsonl"
     attendees = ["private-analyst=p/private-model", "private-skeptic=q/other-model"]
     challenge = {**CHALLENGE, "source": "private-analyst", "target": "private-skeptic"}
+    instance_p = "#p" if record else ""
+    instance_q = "#q" if record else ""
     outcomes = {
-        "p:private-model": ("A", "private-model"), "q:other-model": ("B", "other-model"),
-        "p:mod": lambda material, target: moderator_reply(material, target, [challenge]),
+        f"p:private-model{instance_p}": ("A", "private-model"),
+        f"q:other-model{instance_q}": ("B", "other-model"),
+        f"p:mod{instance_p}": lambda material, target: moderator_reply(material, target, [challenge]),
     }
     flags = ["--max-rounds", "2", "--facilitator", "p/mod", "--trace-file", str(path)]
     run, provider = run_council(tmp_path, monkeypatch, attendees, outcomes,

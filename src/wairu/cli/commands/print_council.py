@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 from wairu.sessions.council import council_generation_policy, deliberate
@@ -57,7 +57,8 @@ async def prepare_print_council(
             if await asyncio.to_thread(_has_council, writer):
                 raise ValueError("The recorded private Council child already exists")
             consultation = grant.consultation(options)
-            async with capture(writer.id, workspace=workspace) if capture else nullcontext() as trace:
+            async with AsyncExitStack() as resources:
+                trace = await resources.enter_async_context(capture(writer.id, workspace=workspace)) if capture else None
                 return await deliberate(
                     llmcore, runtime, list(preset.seats), question, [] if consultation else list(options),
                     limits["council_tool_seat_seconds"], preset.rounds, None, writer, trace=trace,
@@ -65,6 +66,7 @@ async def prepare_print_council(
                     preset=snapshot, expected_roster=grant.roster_sha256, role_selectors=preset.roles,
                     guarded_stream=guarded, order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum,
                     private_call=PrivateCouncilCall(effect, authorize), consultation=consultation, source_packet=packet,
+                    journal_lifetime=resources,
                     **generation,
                 )
 

@@ -10,7 +10,7 @@ import re
 import sqlite3
 import uuid
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -1655,6 +1655,7 @@ async def deliberate(
     private_call=None,
     consultation: dict | None = None,
     capacity_owner: JournalWriter | None = None,
+    journal_lifetime: AsyncExitStack | None = None,
 ) -> dict:
     from wairu.sessions.council_consultation import (
         bounded_findings, consultation_round, findings_response_format,
@@ -2475,6 +2476,8 @@ async def deliberate(
                 "system_sha256": hashlib.sha256(system.encode()).hexdigest(),
             },
         )
+    if writer and journal_lifetime is not None:
+        await journal_lifetime.enter_async_context(writer.journal.retain_wal())
     if trace and writer and not workflow_effect:
         await asyncio.to_thread(index_council_capture, writer, trace)
     history = []
