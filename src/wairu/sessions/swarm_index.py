@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
+from uuid import UUID
 
 from wairu.plugins.base import ToolDefinition
 from wairu.plugins.code_index import WorkspaceCodeIndex, _keyword_path
@@ -154,3 +156,45 @@ class ReviewIndexReader:
 def is_review_index_reader(definition):
     return (definition.name == INDEX_READER and type(getattr(definition.handler, "__self__", None)) is ReviewIndexReader
             and getattr(definition.handler, "__func__", None) is ReviewIndexReader.search)
+
+
+def recorded_search_receipt(journal, directory: Path, batch, turn_id, sequence):
+    """Reopen one settled, native keyword search without running the index again."""
+    from wairu.sessions.code_search_receipt import code_search_receipt
+    from wairu.sessions.journal import UninitializedJournal
+    from wairu.sessions.swarm_timeline import require_worker_result_admission, resolve_worker_tool_turn_in
+    from wairu.sessions.tool_inventory_receipts import _event_body, verified_tool_result_in
+
+    workspace, batch, turn_id = str(directory), UUID(batch).hex, UUID(turn_id).hex
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            turn, starts = resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id)
+            metadata, step, call, result = verified_tool_result_in(db, turn, sequence)
+            require_worker_result_admission(db, turn, starts, sequence)
+            key = turn.call_key(step, call["id"])
+            report = result.get("result")
+            if (call["name"] != INDEX_READER or metadata["state"] != "succeeded"
+                    or turn.effects.get(key, {}).get("proof") != {"local_read": True}
+                    or not isinstance(report, dict) or report.get("status") != "success"):
+                raise ValueError("Choose a successful native search_review_index result receipt.")
+            opening = db.execute(
+                "SELECT kind, body, digest FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'",
+                (batch,),
+            ).fetchone()
+            grant = reviewed_index(_event_body(opening, label="swarm admission"))
+            if grant is None or any(report.get(field) != value for field, value in grant.items()):
+                raise ValueError("The search report differs from the swarm's admitted index.")
+            assignment = turn.worker.checkout.binding["assignment"] if turn.worker.checkout else None
+            if report.get("worktree") != assignment or report.get("query") != call["arguments"].get("query"):
+                raise ValueError("The search report differs from its recorded tool call.")
+            row = db.execute("SELECT at FROM events WHERE stream=? AND seq=?", (turn_id, sequence)).fetchone()
+            observed_at = datetime.fromisoformat(row["at"])
+            elapsed_ms = metadata.get("effect_to_result_us", 0) // 1000
+    except (FileNotFoundError, UninitializedJournal):
+        raise ValueError("No recorded swarm journal in this workspace.") from None
+    checkout, _ = instruction_scope(directory)
+    try:
+        return code_search_receipt(checkout, report, elapsed_ms=elapsed_ms, observed_at=observed_at)
+    except (KeyError, TypeError, UnicodeError) as exc:
+        raise ValueError("The saved search result is incomplete.") from exc

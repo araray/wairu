@@ -238,10 +238,10 @@ def _has_relative_resolution(hits):
     return any("resolution" in edge for hit in hits for edge in hit.get("relationships", ()))
 
 
-def save_code_search_receipt(
-    path: Path, workspace: Path, report: dict, *, elapsed_ms: int, observed_at: datetime | None = None,
+def code_search_receipt(
+    workspace: Path, report: dict, *, elapsed_ms: int, observed_at: datetime | None = None,
 ) -> dict:
-    """Write verified evidence, retaining the observation time when exported later."""
+    """Build the portable receipt independently of its destination."""
     _check(report["status"] == "success" and len(report["results"]) == report["count"],
            "A receipt requires a successful workspace search")
     scope = {
@@ -267,10 +267,23 @@ def save_code_search_receipt(
     }
     payload["sha256"] = byte_revision(contract_bytes(payload))
     _validate(payload)
+    return payload
+
+
+def write_code_search_receipt(path: Path, payload: dict) -> dict:
     data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode() + b"\n"
     _check(len(data) <= _MAX_BYTES, "Code search receipt exceeds 128 KiB")
     write_new_private_file(path, data)
-    return {"schema": schema, "sha256": payload["sha256"], "count": len(payload["hits"])}
+    return {"schema": payload["schema"], "sha256": payload["sha256"], "count": len(payload["hits"])}
+
+
+def save_code_search_receipt(
+    path: Path, workspace: Path, report: dict, *, elapsed_ms: int, observed_at: datetime | None = None,
+) -> dict:
+    """Write verified evidence, retaining the observation time when exported later."""
+    return write_code_search_receipt(
+        path, code_search_receipt(workspace, report, elapsed_ms=elapsed_ms, observed_at=observed_at),
+    )
 
 
 def _unique_fields(pairs) -> dict:

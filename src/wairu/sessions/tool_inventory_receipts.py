@@ -609,12 +609,31 @@ def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None
 
 def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TOOL_OUTPUT_PAGE):
     """Verify and project a result inside the snapshot that resolved its turn."""
+    if type(offset) is not int or type(limit) is not int or not 0 <= offset < 2**63 or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX:
+        raise ValueError(f"Use a nonnegative output offset and a limit between 1 and {TOOL_OUTPUT_PAGE_MAX:,}.")
+    report, step, call, result = verified_tool_result_in(db, turn, sequence)
+    if report["executed"]:
+        report.update(observed_test_output(call["name"], result))
+    draft_output = None
+    source = getattr(getattr(turn, "worker", None), "draft_check", None)
+    if source and report["state"] == "succeeded":
+        from wairu.sessions.swarm_draft_checks import draft_check_at
+
+        if check := draft_check_at(db, turn.workspace, turn.id, step, call["id"], source, output=output):
+            diagnostics = check.pop("diagnostics", {})
+            report["draft_check"] = check
+            draft_output = {"check": check["check"], "state": check["state"], **diagnostics}
+    if output:
+        report["output"] = _tool_output_page(result, offset, limit, draft_check=draft_output)
+    return report
+
+
+def verified_tool_result_in(db, turn, sequence):
+    """Resolve a result and its exact call for a native consumer inside the journal snapshot."""
     from wairu.sessions.session_redaction import redact_known_secrets
 
     if type(sequence) is not int or not 1 <= sequence < 2**63:
         raise ValueError("Enter a positive tool result receipt number.")
-    if type(offset) is not int or type(limit) is not int or not 0 <= offset < 2**63 or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX:
-        raise ValueError(f"Use a nonnegative output offset and a limit between 1 and {TOOL_OUTPUT_PAGE_MAX:,}.")
     selected = db.execute(
         "SELECT kind, body, digest FROM events WHERE stream=? AND seq=? AND kind='tool.result'", (turn.id, sequence),
     ).fetchone()
@@ -641,20 +660,7 @@ def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TO
     report = {"schema": "wairu.tool.result.v1", "turn_id": turn.id, "receipt": sequence,
               "proposal_sequence": turn.step_sequences[step], "tool_call": ordinal, **record}
     result = turn.results[turn.call_key(step, call["id"])]["result"]
-    if record["executed"]:
-        report.update(observed_test_output(call["name"], result))
-    draft_output = None
-    source = getattr(getattr(turn, "worker", None), "draft_check", None)
-    if source and record["state"] == "succeeded":
-        from wairu.sessions.swarm_draft_checks import draft_check_at
-
-        if check := draft_check_at(db, turn.workspace, turn.id, step, call["id"], source, output=output):
-            diagnostics = check.pop("diagnostics", {})
-            report["draft_check"] = check
-            draft_output = {"check": check["check"], "state": check["state"], **diagnostics}
-    if output:
-        report["output"] = _tool_output_page(result, offset, limit, draft_check=draft_output)
-    return report
+    return report, step, call, result
 
 
 def _tool_result_call(turn, sequence):

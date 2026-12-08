@@ -1081,6 +1081,7 @@ def tool_receipt(
     output: bool = typer.Option(False, "--output", help="Include redacted saved output."),
     offset: int | None = typer.Option(None, "--offset", min=0, help="Start at this output character offset."),
     limit: int | None = typer.Option(None, "--limit", min=1, help="Maximum characters of redacted output."),
+    export_search: Path | None = typer.Option(None, "--export-search", help="Save a native keyword search as a private receipt."),
     json_output: bool = typer.Option(False, "--json"),
     socket_path: Path | None = typer.Option(None, "--socket", help="Read from a shared local host."),
 ) -> None:
@@ -1093,6 +1094,15 @@ def tool_receipt(
     command = "wairu swarm receipt"
     workspace = Path.cwd().resolve()
     try:
+        if export_search is not None:
+            from wairu.sessions.code_search_receipt import write_code_search_receipt
+            from wairu.sessions.swarm_index import recorded_search_receipt
+
+            if output or socket_path is not None:
+                raise ValueError("Export a search from the local journal without --output or --socket.")
+            payload = recorded_search_receipt(default_journal(), workspace, batch_id, turn_id, sequence)
+            typer.echo(json.dumps(write_code_search_receipt(export_search, payload), ensure_ascii=False))
+            return
         if socket_path is None:
             report = read_swarm_tool_receipt(default_journal(), str(workspace), batch_id, turn_id, sequence, output=output,
                                              offset=offset or 0, limit=limit if limit is not None else TOOL_OUTPUT_PAGE)

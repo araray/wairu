@@ -3275,6 +3275,40 @@ def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_pa
         assert [row["state"] for row in mixed["members"]] == ["completed", "completed"]
         assert mixed["members"][0]["agent_id"] == worker
         assert mixed["members"][0]["role"] == initial["members"][0]["role"]
+
+        batch = initial["batch_id"]
+        timeline = cli("swarm", "timeline", batch, "--member", "1")
+        [search] = [row for row in timeline["worker_events"]
+                    if row["kind"] == "tool.result" and row.get("tool") == "search_review_index"]
+        [native_read] = [row for row in timeline["worker_events"]
+                        if row["kind"] == "tool.result" and row.get("tool") == "read_file_lines"]
+        turn, sequence = search["turn_id"], str(search["sequence"])
+        path = tmp_path / "worker-search.json"
+        exported = cli("swarm", "receipt", batch, turn, sequence, "--export-search", str(path))
+        evidence = json.loads(path.read_text())
+        assert exported["count"] == 1 and exported["sha256"] == evidence["sha256"]
+        assert evidence["scope"]["generation"] == script.generation
+        assert evidence["hits"][0]["excerpt"] == "def journal_checkpoint(): return 'original'"
+        alternate = tmp_path / "reopened-search.json"
+        assert cli("swarm", "receipt", batch, turn, sequence, "--export-search", str(alternate)) == exported
+        assert alternate.read_bytes() == path.read_bytes()
+        refusal = cli("swarm", "receipt", batch, turn, str(native_read["sequence"]),
+                      "--export-search", str(tmp_path / "wrong-tool.json"), expected_status=2)
+        assert "successful native search_review_index" in " ".join(refusal.split())
+
+        preview = ("council", "run", "--question", "Review the retained result", "--option", "A", "--option", "B",
+                   "--seat", f"reviewer=deepseek:{replacement.MODEL}", "--seat", f"operator=deepseek:{replacement.MODEL}",
+                   "--preview-roster")
+        selector = f"reviewer=swarm:{batch}/{turn}/{sequence}#1"
+        direct = cli(*preview, "--cite-receipt", selector)["evidence_preview"]
+        on_disk = cli(*preview, "--cite-receipt", f"reviewer={path}#1")["evidence_preview"]
+        assert direct == on_disk
+        refusal = cli(*preview, "--cite-receipt", f"reviewer=swarm:{mixed['batch_id']}/{turn}/{sequence}#1",
+                      expected_status=2)
+        assert "No matching recorded worker turn" in " ".join(refusal.split())
+        (workspace / "checkpoint.py").write_text("def journal_checkpoint(): return 'changed'\n")
+        refusal = cli(*preview, "--cite-receipt", selector, expected_status=2)
+        assert "no longer matches the checkout" in " ".join(refusal.split())
     assert script.followed and not script.failures
     assert len(script.requests) == 12
 

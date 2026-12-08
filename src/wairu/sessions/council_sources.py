@@ -666,11 +666,25 @@ def freeze_evidence(
                    search_hits=indexed.get("search_hits"), code_receipts=files.get("code_receipts"))
 
 
+def _load_search_receipt(address, directory):
+    from wairu.sessions.code_search_receipt import verify_code_search_receipt
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_index import recorded_search_receipt
+
+    if address.startswith("swarm:"):
+        parts = address.removeprefix("swarm:").split("/")
+        if len(parts) != 3 or not re.fullmatch(r"[1-9][0-9]{0,18}", parts[2]):
+            raise ValueError("Use --cite-receipt SEAT=swarm:BATCH/TURN/RESULT#RANK.")
+        batch, turn, sequence = parts
+        return recorded_search_receipt(default_journal(), directory, batch, turn, int(sequence))
+    try:
+        return verify_code_search_receipt(Path(address))
+    except RuntimeError as exc:
+        raise ValueError("Could not resolve the code search receipt path.") from exc
+
+
 def _freeze_search_receipts(specs, seats, files, stop, max_mib):
-    from wairu.sessions.code_search_receipt import (
-        read_receipt_source_span,
-        verify_code_search_receipt,
-    )
+    from wairu.sessions.code_search_receipt import read_receipt_source_span
     from wairu.workspace_instructions import instruction_scope
 
     base = files or {}
@@ -685,14 +699,11 @@ def _freeze_search_receipts(specs, seats, files, stop, max_mib):
         seat, sep, address = spec.partition("=")
         path, marker, number = address.rpartition("#")
         if not sep or not marker or not path or not path.isprintable() or not re.fullmatch(r"[1-9][0-9]?", number):
-            raise ValueError("Use --cite-receipt SEAT=PATH#RANK")
+            raise ValueError("Use --cite-receipt SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK.")
         if seat not in grants:
             raise ValueError(f"Unknown citation recipient {seat}")
         if path not in receipts:
-            try:
-                receipts[path] = verify_code_search_receipt(Path(path))
-            except RuntimeError as exc:
-                raise ValueError("Could not resolve the code search receipt path.") from exc
+            receipts[path] = _load_search_receipt(path, directory)
         receipt = receipts[path]
         rank, digest = int(number), receipt["sha256"]
         key = seat, digest, rank

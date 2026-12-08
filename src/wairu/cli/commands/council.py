@@ -909,7 +909,8 @@ def poll(
     cite_read: list[str] = typer.Option([], "--cite-read", help="Grant SEAT=BATCH/READ_ID from a verified worker read."),
     cite_index: list[str] = typer.Option([], "--cite-index", help="Grant SEAT=INDEX_ID/CHUNK_ID from a registered index."),
     cite_search: list[str] = typer.Option([], "--cite-search", help="Grant SEAT=SEARCH_ID/RANK from a ranked search."),
-    cite_receipt: list[str] = typer.Option([], "--cite-receipt", help="Grant SEAT=PATH#RANK from a verified code search receipt."),
+    cite_receipt: list[str] = typer.Option([], "--cite-receipt",
+        help="Grant SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK from a verified code search."),
     source_ref: str | None = typer.Option(None, "--source-ref", help="Require one Git revision. Otherwise use recorded commits or HEAD."),
     source_workspace: bool = typer.Option(False, "--source-workspace", help="Cite exact bytes from the working copy."),
     budget: str | None = typer.Option(None, "--budget", help="Use this budget. Defaults to the parent's shared budget."),
@@ -2324,7 +2325,8 @@ def run(
     cite_search: list[str] = typer.Option(
         [], "--cite-search", help="Send SEAT=SEARCH_ID/RANK from an active ranked search receipt."
     ),
-    cite_receipt: list[str] = typer.Option([], "--cite-receipt", help="Send SEAT=PATH#RANK from a verified code search receipt."),
+    cite_receipt: list[str] = typer.Option([], "--cite-receipt",
+        help="Grant SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK from a verified code search."),
     source_ref: str | None = typer.Option(
         None, "--source-ref", help="Require one Git revision. Otherwise use recorded commits or HEAD."
     ),

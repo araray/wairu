@@ -298,7 +298,7 @@ def _project_saved_text_ranges(db, journal, workspace, stream, entries):
             entry["saved_text_page_unavailable"] = True
 
 
-def project_coding_timeline(rows, needed=()):
+def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
     """Project safe receipt metadata, retaining full bodies only for selected links."""
     entries, receipts, proposals, effect_starts, requests, decisions = {}, {}, {}, {}, {}, {}
     started_at, model_starts = {}, {}
@@ -338,7 +338,8 @@ def project_coding_timeline(rows, needed=()):
                 identifiers = defaultdict(list)
                 for ordinal, call in enumerate(calls, 1):
                     if isinstance(call, dict) and isinstance(wire := call.get("id"), str):
-                        identifiers[wire].append((ordinal, _tool_label(call.get("name"))))
+                        name = call.get("name")
+                        identifiers[wire].append((ordinal, name if name in extra_tool_labels else _tool_label(name)))
                 proposals[step] = (tail, identifiers)
                 entry["proposed_tools"] = len(calls)
             rejected = body.get("tool_rejection")

@@ -293,6 +293,12 @@ def resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id, *, membe
     return replay_worker_turn(worker, iteration, manifest, generation), starts
 
 
+def require_worker_result_admission(db, turn, starts, sequence):
+    for row in db.execute("SELECT body FROM events WHERE stream=? AND kind='attempt.started' AND seq<=?",
+                          (turn.id, sequence)):
+        _request_admission(starts, turn.worker, json.loads(row["body"]))
+
+
 def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, output=False, offset=0, limit=TOOL_OUTPUT_PAGE):
     """Read a worker's exact native tool result in its original batch."""
     batch, turn_id = UUID(batch).hex, UUID(turn_id).hex
@@ -302,9 +308,7 @@ def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, out
             turn, starts = resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id)
             worker = turn.worker
             result = read_tool_receipt_in(db, turn, sequence, output=output, offset=offset, limit=limit)
-            for row in db.execute("SELECT body FROM events WHERE stream=? AND kind='attempt.started' AND seq<=?",
-                                  (turn_id, sequence)):
-                _request_admission(starts, worker, json.loads(row["body"]))
+            require_worker_result_admission(db, turn, starts, sequence)
             return {**result, "worker": {
                 "batch": batch, "member": worker.member, "origin": worker.origin, "iteration": turn.iteration,
             }}
@@ -379,7 +383,9 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 archived[row["seq"]] = evidence
             yield row
 
-    entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
+    from wairu.sessions.swarm_index import INDEX_READER
+
+    entries, receipts, tail = project_coding_timeline(bound_rows(), needed, extra_tool_labels=(INDEX_READER,))
     for sequence, body in phases.items():
         entry = entries[sequence]
         operation = body["darwin_input"]["operation"]
