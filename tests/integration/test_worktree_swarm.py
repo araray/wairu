@@ -3110,7 +3110,9 @@ main()
         assert anchor not in output.decode()
 
 
-@pytest.mark.parametrize("mode", ["literal", "model", "provider", "provider-fit", "provider-refuse"])
+@pytest.mark.parametrize("mode", [
+    "literal", "literal-tuned", "literal-relative", "model", "provider", "provider-fit", "provider-refuse",
+])
 def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode):
     from benchmarks import replacement as fixture
 
@@ -3155,6 +3157,10 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
             self.worker_calls += 1
             if self.following:
                 assert step == 10
+                if mode == "literal-relative":
+                    pair = fixture.native_feedback(messages, "verify-patch")
+                    assert "17|updated" in json.loads(pair[-1][1])["lines"]
+                    return "Verified the current page from the saved read. GOAL_COMPLETE"
                 [handoff] = [row["content"] for row in messages if (row.get("content") or "").startswith(
                     "Handoff from settled conversation history",
                 )]
@@ -3234,6 +3240,7 @@ main()
     script = Writer()
     with fixture.serve(script, tokenize=tokenize if rendered else None) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = Path(flags[1])
         cli = Path(sys.executable).with_name("wairu")
         auto = "literal" if literal else "model"
@@ -3322,10 +3329,16 @@ main()
         assert next(row["body"]["pressure_sequence"] for row in rows if row["kind"] == "attempt.started") == cut["seq"]
         assert (checkout / "owned.txt").read_text() == source.replace(anchor, "updated")
         assert (origin / "owned.txt").read_text() == source
-        if mode == "literal":
+        if mode.startswith("literal"):
             from wairu.sessions.swarm_compaction import DEFAULT_CONTINUATION_TOKENS
 
-            config.write_text(config.read_text().split("\n[wairu.swarm_compaction]", 1)[0] + "\n")
+            base_profile = config.read_text().split("\n[wairu.swarm_compaction]", 1)[0] + "\n"
+            if mode != "literal":
+                base_profile += ('[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\n'
+                                 "rolling_threshold_tokens=24000\nworktree_continuation_page_bytes=8192\n")
+                if mode == "literal-relative":
+                    base_profile += "continuation_threshold_tokens=false\n"
+            config.write_text(base_profile)
             script.following = True
             agent = recovered["members"][0]["agent_id"]
             code, expired, output, error = fixture.invoke(
@@ -3341,8 +3354,12 @@ main()
             )
             assert code == 0 and not expired, error
             [pressure] = [row for row in json.loads(output)["worker_events"] if row["kind"] == "context.pressure"]
-            assert pressure["outcome"] == "compacted" and pressure["exact_read_pages"] == 1
-            assert pressure["watermark_tokens"] == DEFAULT_CONTINUATION_TOKENS
+            if mode == "literal-relative":
+                assert pressure["outcome"] == "below_watermark"
+                assert pressure["watermark_tokens"] > DEFAULT_CONTINUATION_TOKENS
+            else:
+                assert pressure["outcome"] == "compacted" and pressure["exact_read_pages"] == 1
+                assert pressure["watermark_tokens"] == DEFAULT_CONTINUATION_TOKENS
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])

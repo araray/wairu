@@ -250,6 +250,14 @@ This shares the focused anchor recovery allowance and requires both a
 positive opening read allowance and room for a fresh edit afterward.
 Resumed workers use the recorded policy.
 
+For managed Lite Swarm writers, literal compaction uses a 6,000-token
+continuation threshold by default. An explicit literal
+`[wairu.swarm_compaction]` section keeps that threshold unless it
+sets `continuation_threshold_tokens` to a positive integer or to
+`false`. Set it to `false` to use the route's relative opening
+threshold. Rolling thresholds still govern compaction within a turn.
+A resumed worker uses the policy already saved with its assignment.
+
 For the built-in direct managed worktree follow-up policy, Wairu allows
 8,192 UTF-8 bytes of numbered source in the opening history handoff. When
 a saved check identifies a failing line, Wairu prioritizes exact saved

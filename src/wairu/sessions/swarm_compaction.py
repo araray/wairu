@@ -30,6 +30,8 @@ def _base_policy(settings):
                           ("continuation_threshold_tokens", "token")):
         if setting in settings:
             threshold = settings[setting]
+            if setting == "continuation_threshold_tokens" and threshold is False:
+                continue
             if policy is None or type(threshold) is not int or not 0 < threshold < 2**53:
                 raise ValueError(f"{setting} needs a swarm automatic compaction mode and a positive {unit} threshold")
             policy[setting] = threshold

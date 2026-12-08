@@ -1873,6 +1873,11 @@ class LocalSwarm:
                         self.dispatcher._llmcore, worktree=operator_worktree,
                         routes=tuple(route for route, engine in zip(routes, engine_names) if engine != "darwin"),
                     )
+                elif (operator_worktree and compaction_policy and compaction_policy["auto"] == "literal"
+                        and "continuation_threshold_tokens" not in self._worker_compaction_config):
+                    from wairu.sessions.swarm_compaction import DEFAULT_CONTINUATION_TOKENS
+
+                    compaction_policy = {**compaction_policy, "continuation_threshold_tokens": DEFAULT_CONTINUATION_TOKENS}
                 if nested_parent:
                     compaction = _delegating_worker.compaction if _delegating_worker.nested_compaction else None
                 elif _wake_request:

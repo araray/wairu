@@ -419,6 +419,7 @@ warn_usd = 0.0
 # keep_recent = 8
 # rolling_threshold_tokens = 12000  # also compact settled exchanges within a recorded worker turn
 # rolling_threshold_bytes = 48000   # optional estimated serialized history threshold
+# continuation_threshold_tokens = 6000  # default for managed Lite writers with literal compaction; false uses the route watermark only
 # rolling_reopen_text_reads = true  # reopen exact numbered results from the active worker turn
 # required_read_excerpt_bytes = 8192  # keep verified lines from operator-required ranges in literal cuts
 # worktree_continuation_page_bytes = 8192  # bound saved source pages on the opening request of a worktree follow-up
