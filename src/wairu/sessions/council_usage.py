@@ -13,7 +13,7 @@ from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.provider_latency import coordination_latency_lines, coordination_provider_latency
 from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
 from wairu.sessions.spending import BudgetLedger, format_usd
-from wairu.sessions.usage import UsageRoute, format_token_sources
+from wairu.sessions.usage import TokenDetails, UsageRoute, format_token_sources
 
 _OWNER = re.compile(
     r"(?:revision/(?P<revision>[1-9][0-9]*)/)?round/(?P<round>[1-9][0-9]*)/"
@@ -70,6 +70,8 @@ class CouncilUsageObservation:
                   "total_tokens": prompt + completion, "token_source": "provider"}
         if (cached := fields.get("cached_prompt_tokens")) is not None and cached <= prompt:
             counts["cached_tokens"] = cached
+        if "reasoning_tokens" in fields:
+            counts["reasoning_tokens"] = fields["reasoning_tokens"]
         return counts
 
 
@@ -141,7 +143,7 @@ def _observations(db, council_id, *, through=None):
 
 def _total(rows: list[dict], metered: bool) -> dict:
     input_tokens = output_tokens = samples = 0
-    cached_tokens = cached_samples = 0
+    details = TokenDetails()
     sources = Counter()
     for row in rows:
         if usage := row["usage"]:
@@ -152,10 +154,8 @@ def _total(rows: list[dict], metered: bool) -> dict:
                 samples += 1
                 source = "ledger" if "id" in row else "provider" if usage.get("token_source") == "provider" else "recorded"
                 sources[source] += 1
-                cached = usage.get("cached_tokens")
-                if source == "provider" and type(cached) is int and 0 <= cached <= prompt:
-                    cached_tokens += cached
-                    cached_samples += 1
+                if source == "provider":
+                    details.merge(TokenDetails.observed(usage))
     return {
         "states": dict(Counter(row["state"] for row in rows)),
         "settled": sum(row["settled"] or 0 for row in rows) if metered else None,
@@ -163,7 +163,10 @@ def _total(rows: list[dict], metered: bool) -> dict:
         "unconfirmed_hold": sum(row["unconfirmed_hold"] for row in rows) if metered else None,
         "usage_samples": samples, "input_tokens": input_tokens, "output_tokens": output_tokens,
         "token_sources": dict(sources),
-        **({"cached_input_tokens": cached_tokens, "cached_input_samples": cached_samples} if cached_samples else {}),
+        **({"cached_input_tokens": details.tokens["cached_tokens"], "cached_input_samples": details.samples["cached_tokens"]}
+           if details.samples["cached_tokens"] else {}),
+        **({"reasoning_tokens": details.tokens["reasoning_tokens"], "reasoning_samples": details.samples["reasoning_tokens"]}
+           if details.samples["reasoning_tokens"] else {}),
     }
 
 
@@ -347,6 +350,8 @@ def format_council_usage(report: dict) -> str:
         lines.append(f"Token sources · {sources}")
     if samples := report.get("cached_input_samples"):
         lines.append(f"Provider cache read · {report['cached_input_tokens']:,} tokens · {samples:,} records")
+    if samples := report.get("reasoning_samples"):
+        lines.append(f"Provider reasoning · {report['reasoning_tokens']:,} output tokens · {samples:,} records")
     if report["states"]:
         lines.append(" · ".join(f"{count} {state.replace('_', ' ')}" for state, count in report["states"].items()))
     if timing := report.get("provider_latency"):

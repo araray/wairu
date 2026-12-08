@@ -43,7 +43,7 @@ _OUTCOMES = frozenset({
 })
 _ROUTE = ("provider", "configured_instance", "model", "requested_pool")
 _LABELS = (*_ROUTE, "reported_model")
-_COUNTS = ("messages", "tools", "prompt_tokens", "completion_tokens", "cached_prompt_tokens", "chunks")
+_COUNTS = ("messages", "tools", "prompt_tokens", "completion_tokens", "cached_prompt_tokens", "reasoning_tokens", "chunks")
 _PREFLIGHT = ("required_input_tokens", "available_input_tokens")
 _PREFLIGHT_SOURCE = "required_context_source"
 _PREFLIGHT_SOURCE_V2 = "required_context_source_v2"
@@ -147,6 +147,10 @@ def _validate_provider_fields(row):
     for name in _COUNTS:
         if row.get(name) is not None and not _integer(row[name]):
             raise ValueError("Invalid provider observation count")
+    if "reasoning_tokens" in row and (
+        row["phase"] not in {"sdk_returned", "finished"} or row["reasoning_tokens"] > row.get("completion_tokens", -1)
+    ):
+        raise ValueError("Provider reasoning tokens require a measured completion")
     if row["phase"] == NATIVE_INPUT_PHASE:
         if not valid_native_input(row.get("native_input")):
             raise ValueError("Invalid native input estimate")
