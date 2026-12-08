@@ -808,7 +808,8 @@ main()
 
 
 @pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check",
-                                     "recover-failed", "recover-passed", "tool-limit-auto-repair", "tool-limit-host-handoff"])
+                                     "recover-failed", "recover-passed", "tool-limit-auto-repair", "tool-limit-host-handoff",
+                                     "context-failed", "context-passed"])
 def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
     host_handoff = boundary == "tool-limit-host-handoff"
     if host_handoff:
@@ -841,6 +842,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     limited = boundary.startswith("tool-limit")
     auto_repair = host_handoff or boundary == "tool-limit-auto-repair"
     failed_check = auto_repair or boundary == "tool-limit-failed-check"
+    context_stop = boundary.startswith("context-")
+    stop_phase = 4 if boundary == "context-failed" else 5
 
     class Writer:
         def __init__(self):
@@ -850,6 +853,11 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         def answer(self, wire):
             text = "\n".join(message["content"] or "" for message in wire["messages"])
             phase = len(self.requests)
+            if context_stop and phase >= stop_phase:
+                assert phase <= stop_phase + 1
+                assert "Deliver the verified source" in text
+                assert ("older_iterations_omitted" in text) == (phase > stop_phase)
+                return fixture.HttpFailure(400, {"code": "context_length_exceeded", "message": "fixture limit"})
             if host_handoff and phase >= 5:
                 phase += 1  # The host used the failed check instead of requesting phase five's synthesis.
             if auto_repair and phase >= 6:
@@ -943,6 +951,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     writer = Writer()
     with fixture.serve(writer) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env.update(DARWIN_DRAFT_CUT="transcript" if limited and not auto_repair else boundary,
                    DARWIN_DRAFT_COUNT=str(counter))
         env.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@invalid",
@@ -956,6 +966,9 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                              f"max_draft_repair_turns={int(auto_repair)}\n"
                              f"skip_failed_draft_synthesis={json.dumps(host_handoff)}\n"
                              "redirect_read_probe_bytes=0\n")
+            if context_stop:
+                stream.write("\n[wairu.swarm_darwin]\nretry_history_iterations=1\n"
+                             "[wairu.swarm_darwin.history_limits]\nretry_excerpt_chars=96\n")
 
         def command(*args, cut=False, expected_exit=0):
             code, expired, stdout, stderr = fixture.invoke(
@@ -969,14 +982,56 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
                              "--verifier-profile", str(profile))["assignment"]
-        command("swarm", "run", "--task", "Deliver the verified source", "--model", f"deepseek:{fixture.MODEL}",
-                "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--draft-check", "1=candidate",
-                "--check-base", cut=True)
+        budget_args = ()
+        if context_stop:
+            from wairu.sessions.spending import BudgetLedger
+
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            budget_args = ("--budget", BudgetLedger(journal, str(origin)).create(50_000_000_000, 1024))
+        launch = command("swarm", "run", "--task", "Deliver the verified source", "--model", f"deepseek:{fixture.MODEL}",
+                         "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--draft-check", "1=candidate",
+                         "--check-base", *budget_args, cut=not context_stop)
         assert counter.read_text().splitlines() == (
-            ["original", "incomplete"] if boundary in ("check", "recover-failed") or failed_check
+            ["original", "incomplete"] if boundary in ("check", "recover-failed", "context-failed") or failed_check
             else ["original", "incomplete", "verified"]
         )
         [batch] = command("swarm", "list")
+        if context_stop:
+            [member] = launch["members"]
+            assert member["state"] == "failed" and member["result"]["recovery_state"] == "context_recovery_stopped"
+            expected_state = boundary.removeprefix("context-")
+            expected_content = "verified\n" if expected_state == "passed" else "incomplete\n"
+            requests_before, checks_before = len(writer.requests), counter.read_text()
+            charges_before = command("budget", "show", budget_args[-1], "--attempts")
+            commands = command("swarm", "recovery", batch["id"])
+            [worker] = commands["workers"]
+            [choice] = commands["choices"]
+            assert worker["action"] == choice["action"] == "recover_draft" and not choice["retry_unknown"]
+            assert worker["checked_draft"]["state"] == expected_state
+            assert choice["members"] == [1]
+            args = ("swarm", "recover-draft", batch["id"], "1", "--run", worker["checked_draft"]["run"])
+            report = command(*args)
+            assert report["member_result"] == "failed" and report["edit_receipt"] == worker["checked_draft"]["edit_receipt"]
+            assert "diagnostics" not in report
+            assert choice["command"] == " ".join(("wairu", *args, "--worktree", "<path>"))
+            assert fixture.git(origin, "show", f"{report['check']['draft_commit']}:source.txt") == expected_content
+
+            ref, head = report["draft_ref"], report["check"]["draft_commit"]
+            fixture.git(origin, "update-ref", ref, fixture.git(origin, "rev-parse", "HEAD").strip(), head)
+            try:
+                invalid = command("swarm", "recovery", batch["id"])
+                assert not invalid["choices"] and invalid["workers"][0]["action"] is None
+            finally:
+                fixture.git(origin, "update-ref", ref, head)
+
+            (checkout / "source.txt").write_text("later local change\n")
+            destination = tmp_path / "recovered"
+            recovered = command(*args, "--worktree", str(destination))["worktree"]
+            assert recovered["base"] == head and (destination / "source.txt").read_text() == expected_content
+            assert (checkout / "source.txt").read_text() == "later local change\n"
+            assert len(writer.requests) == requests_before == stop_phase + 1 and counter.read_text() == checks_before
+            assert command("budget", "show", budget_args[-1], "--attempts") == charges_before
+            return
         if boundary.startswith("recover-"):
             state = boundary.removeprefix("recover-")
             candidate = "verified" if state == "passed" else "incomplete"

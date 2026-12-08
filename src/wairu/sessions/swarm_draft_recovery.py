@@ -17,7 +17,7 @@ from wairu.sessions.worktrees import Worktrees, _git
 
 def recover_checked_draft(
     journal, workspace: Path, batch: str, member: int, *,
-    run: str | None = None, output=False, worktree: Path | None = None,
+    run: str | None = None, output=False, worktree: Path | None = None, require_recoverable=False,
 ):
     batch = UUID(batch).hex
     if run is not None:
@@ -30,7 +30,10 @@ def recover_checked_draft(
             receipt = swarm_reader(journal, db, str(workspace), batch)
         with receipt.claim() if worktree is not None else nullcontext():
             manager = Worktrees(journal, workspace)
-            report, draft = _checked_draft(receipt, manager, member, run=run, output=output, provision=worktree is not None)
+            report, draft = _checked_draft(
+                receipt, manager, member, run=run, output=output,
+                require_recoverable=require_recoverable or worktree is not None,
+            )
             if worktree is not None:
                 original = manager._events(report["assignment"])[0]["body"]
                 provenance = {key: report[key] for key in (
@@ -48,7 +51,7 @@ def recover_checked_draft(
         raise ValueError("No recorded swarm journal in this workspace") from None
 
 
-def _checked_draft(receipt, manager, member, *, run, output, provision):
+def _checked_draft(receipt, manager, member, *, run, output, require_recoverable):
     journal, batch = receipt.journal, receipt.id
     with journal.transaction() as db:
         db.execute("BEGIN")
@@ -61,10 +64,10 @@ def _checked_draft(receipt, manager, member, *, run, output, provision):
                 continue
             turn = replay_worker_turn(worker, iteration, manifest, generation)
             turn.load_in(db)
-            if provision and turn.effects.keys() - turn.results.keys():
+            if require_recoverable and turn.effects.keys() - turn.results.keys():
                 raise ValueError("The original worker has an unresolved native effect")
             saved = latest_draft_for_turn_in(db, turn, run=run)
-            if provision and run is None:
+            if require_recoverable and run is None:
                 after = saved[0]["edit_receipt"] if saved else 0
                 if any(r["executed"] and r["result"]["tool_name"] in _EDITS and turn.result_sequences[k] > after
                        for k, r in turn.results.items()):
@@ -92,7 +95,7 @@ def _checked_draft(receipt, manager, member, *, run, output, provision):
             raise ValueError("The draft check has no matching worker generation")
         binding, pin = turn.worker.checkout.binding, turn.worker.draft_check
         require_draft_verifier(db, journal, binding, pin)
-        if provision and worktree_owner(db, binding["assignment"]) != (batch, member):
+        if require_recoverable and worktree_owner(db, binding["assignment"]) != (batch, member):
             raise ValueError("The selected member no longer owns its original worktree assignment")
 
     checkpoint = draft["checkpoint"]

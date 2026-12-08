@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import shlex
+import sqlite3
+from pathlib import Path
 from uuid import UUID
 
 from wairu.sessions.journal import JournalWriter
@@ -171,6 +173,31 @@ def _can_check_saved_reply(worker):
     return bool(worker.get("pending_guarded_reply") or worker.get("pending_buffered_reply"))
 
 
+def _checked_context_recovery(journal, workspace, batch, member, worker):
+    from wairu.sessions.swarm_draft_recovery import recover_checked_draft
+
+    try:
+        draft = recover_checked_draft(
+            journal, Path(workspace), batch, member["ordinal"], require_recoverable=True,
+        )
+    except (ValueError, OSError, sqlite3.Error):
+        return None
+    if draft["member_result"] != "failed" or draft["stream_origin"] != member.get("stream_origin"):
+        return None
+    check = draft["check"]
+    command = f"wairu swarm recover-draft {shlex.quote(batch)} {member['ordinal']} --run {shlex.quote(check['run'])}"
+    worker.update(
+        action="recover_draft",
+        reason="The saved phase reached its context limit. Recover the checked draft without rerunning the writer.",
+        checked_draft={
+            "run": check["run"], "state": check["state"], "generation": draft["generation"],
+            "edit_receipt": draft["edit_receipt"], "inspect": command + " --output",
+        },
+    )
+    return {"action": "recover_draft", "members": [member["ordinal"]], "retry_unknown": False,
+            "command": command + " --worktree <path>"}
+
+
 def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict:
     try:
         batch = UUID(batch).hex
@@ -225,6 +252,12 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
     if operation is None and not any(code in blockers for code in {"tower", "delegated", "workflow", "goal"}):
         blockers.append("owner_unavailable")
     choices = []
+    if "coordinator_active" not in blockers:
+        for worker in workers:
+            member = roster["members"][worker["ordinal"] - 1]
+            if (worker.get("inspect_context") and member.get("draft_check")
+                    and (choice := _checked_context_recovery(journal, workspace, batch, member, worker))):
+                choices.append(choice)
     if operation and not blockers:
         def command_for(ordinals, fresh, unknown):
             if headless_parent:
@@ -289,12 +322,17 @@ def format_swarm_recovery(report: dict) -> str:
             if writes := worker.get("worktree_writes"):
                 lines.append(f"  Worktree edits recorded before the stop · {writes}")
             lines.append(f"  {command}")
+        if draft := worker.get("checked_draft"):
+            lines.append(f"  Saved check {draft['state']} · edit receipt #{draft['edit_receipt']}")
+            lines.append(f"  {draft['inspect']}")
     pending_members = {worker["ordinal"] for worker in report["workers"] if _can_check_saved_reply(worker)}
     for choice in report["choices"]:
         if choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
         elif choice["action"] == "follow":
             lines.append("Replace <instruction> with a quoted instruction for the saved worker.")
+        elif choice["action"] == "recover_draft":
+            lines.append("Replace <path> with a new managed worktree path for the checked revision.")
         elif pending_members.intersection(choice["members"]):
             lines.append("Authorize another provider request and possible charge." if choice["retry_unknown"]
                          else "Resume to check for the saved reply without authorizing another send.")
