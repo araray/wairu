@@ -24,6 +24,7 @@ from wairu.sessions.council_consultation import (
 from wairu.sessions.council_decision import (
     TRANSPORT_FAILURE_STOP,
     active_seats,
+    all_seat_connections_failed,
     council_quorum,
     method_calls,
     method_failure,
@@ -1130,10 +1131,11 @@ class CouncilReview:
             return True
         if self.recovered:
             return False
+        records = [e["body"]["record"] for e in self.eligible_events() if e["kind"] == "seat.returned"]
         if self.decision_method:
-            records = [e["body"]["record"] for e in self.eligible_events() if e["kind"] == "seat.returned"]
             return method_failure(self.decision_method, number, records, None) is not None
-        return False
+        return (bool((self.opened.get("generation_policy") or {}).get("stop_on_transport_failure"))
+                and all_seat_connections_failed(records))
 
     def unconfirmed(self) -> list[dict]:
         pending = {}

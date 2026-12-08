@@ -1957,7 +1957,8 @@ def test_council_stops_automatic_rounds_only_after_all_connections_fail(
         assert "stop_reason" not in report
 
 
-def test_council_resume_closes_saved_outage_seal_without_model_client(tmp_path, monkeypatch):
+@pytest.mark.parametrize("boundary", ["round.sealed", "council.closed"])
+def test_council_resume_closes_outage_without_model_client(tmp_path, monkeypatch, boundary):
     from wairu.sessions.council_decision import TRANSPORT_FAILURE_STOP
     from wairu.sessions.journal import JournalWriter
 
@@ -1965,21 +1966,21 @@ def test_council_resume_closes_saved_outage_seal_without_model_client(tmp_path, 
     record = JournalWriter.record
 
     async def disconnect_before_close(self, command, kind, body, **kwargs):
-        if kind == "council.closed":
-            raise OSError("fixture interruption after seal")
+        if kind == boundary:
+            raise OSError("fixture interruption after returned outcomes")
         return await record(self, command, kind, body, **kwargs)
 
     with monkeypatch.context() as cut:
         cut.setattr(JournalWriter, "record", disconnect_before_close)
         run, provider = run_council(
             tmp_path, cut, SEATS, {"p:a#p": ConnectionError(), "q:b#q": ConnectionError()},
-            "--max-rounds", "3", "--min-votes", "2", "--record",
+            "--max-rounds", "3", "--record",
         )
-        assert run.exit_code != 0 and "fixture interruption after seal" in run.output
+        assert run.exit_code != 0 and "fixture interruption after returned outcomes" in run.output
     assert len(provider.calls) == 2
 
     async def no_client(*args):
-        raise AssertionError("A terminal seal must close without initializing a provider")
+        raise AssertionError("Durable terminal outcomes must close without initializing a provider")
 
     monkeypatch.setattr(print_cmd, "_create_llmcore", no_client)
     cli = CliRunner()

@@ -7149,6 +7149,24 @@ journal and worker session store outside it. The run disables peer
 messaging, delegation, and steering. Launch a fresh review when a change to a pinned lesson
 blocks recovery.
 
+### Resume a recorded council
+
+Start an automatic multi-round Council with `--record --max-rounds N`.
+After an interruption, run `wairu council list` in the same workspace,
+then `wairu council resume ID`. Wairu keeps sealed rounds and settled
+ballots, finishes the interrupted round, and continues to the admitted
+round limit. Ballots still use the originally admitted routes.
+
+If `wairu council show ID` lists an unconfirmed request, use its
+`started_seq` and the report's `through_seq` to retry that one request.
+
+```sh
+wairu council resume ID --retry-unknown-at THROUGH_SEQ --retry-request STARTED_SEQ
+```
+
+Use `wairu council resume ID` again to continue automatic rounds after a
+selected retry. Opening a Council's completed result uses its saved memo.
+
 ### Review a council between rounds
 
 Add `--review-between-rounds` to a council with at least two rounds. Wairu records
