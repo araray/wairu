@@ -128,6 +128,7 @@ from wairu.sessions.mcp_output import (
 )
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
+from wairu.sessions.research_recovery import RESEARCH_JOB_RECOVERED, RESEARCH_JOB_TOOLS, bind_research_job
 from wairu.sessions.live_response import (
     live_response_supported,
     publish_live_response,
@@ -6755,6 +6756,31 @@ class ToolDispatcher:
                 pending_approvals=pending, receipts=receipts, step=step, trace_ref=ref, repeat_read=read_proof,
                 post_tool=post_tool,
             )
+        elif key in receipts.effects and "research_job" in (receipts.effects[key].get("proof") or {}):
+            bound = bind_research_job(definition, source, call)
+            if (bound is None or bound[1] != receipts.effects[key]["proof"] or moderation_reason is not None
+                    or not self._is_tool_allowed(call["name"]) or call["name"] not in (advertised_names or ())
+                    or (self._tool_catalog_permission is not None and not self._tool_catalog_permission(definition))
+                    or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                raise UnsettledTurn("outcome_unknown", "The saved research job's store or tool grant changed")
+            web, _ = bound
+            from wairu.sessions.turn_cancellation import require_no_cancel
+
+            def check_research_cancel():
+                with receipts.journal.transaction() as db:
+                    if isinstance(receipts, RecordedWorkerTurn):
+                        receipts.worker.require_current(db)
+                    elif receipts.interactive:
+                        require_no_cancel(db, receipts.workspace, receipts.id, "effect.started")
+
+            try:
+                await asyncio.to_thread(check_research_cancel)
+            except StopBeforeDispatch:
+                raise asyncio.CancelledError(MEMBER_STOP) from None
+            progress = await web.recover_recorded_job(call["name"], call["arguments"])
+            result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": progress,
+                      "recovery": RESEARCH_JOB_RECOVERED}
+            executed.append(result)
         elif key in receipts.effects:
             from wairu.plugins.swarm import LocalSwarm
 
@@ -6990,7 +7016,7 @@ class ToolDispatcher:
             await self._emit_tool_activity(call["name"], details, status)
         reconciled = saved_result["result"].get("recovery") in (
             "post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, TERMINAL_CONTROL_ADOPTED,
-            MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED,
+            MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED, RESEARCH_JOB_RECOVERED,
         )
         hook = await self._run_tool_hook(
             receipts, step, call_id, "post_tool", observe_post_tool_hook, *post_tool[0],
@@ -7911,6 +7937,10 @@ class ToolDispatcher:
                     from wairu.sessions.swarm_job_control import steering_operation
 
                     proof = {"swarm_message": steering_operation(receipts.id, step, call["id"])}
+                if (call["name"] in RESEARCH_JOB_TOOLS and receipts.step_scoped and not has_tool_hooks
+                        and execution_arguments == call["arguments"]
+                        and (bound_research := bind_research_job(tool_def, tool_source, call)) is not None):
+                    proof = bound_research[1]
                 if managed_review is not None and not has_tool_hooks:
                     proof = {"managed_job": contract_digest(managed_review)}
                 if foreground:

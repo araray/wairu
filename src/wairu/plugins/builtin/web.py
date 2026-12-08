@@ -578,6 +578,31 @@ class WebPlugin(WairuPlugin):
     async def research_cancel(self, job_id: str) -> dict[str, Any]:
         return await self._research_job_progress(job_id, "cancel")
 
+    def recorded_job_scope(self) -> dict[str, Any] | None:
+        """Identify the bound private store and effective policy for recovery."""
+        from llmcore.research import ResearchClient
+
+        client = self._host_research
+        if not self._owns_research_store or type(client) is not ResearchClient:
+            return None
+        return {
+            "store": str(client.ledger.path.resolve()),
+            "policy": client.admission_fingerprint(),
+            "input_limits": (
+                self._research_max_queries, self._research_max_seeds,
+                self._research_max_query_chars, self._research_max_url_chars,
+            ),
+        }
+
+    async def recover_recorded_job(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "research_start":
+            return await self.research_start(**arguments)
+        progress = await self._research_job_progress(arguments.get("job_id"))
+        if progress["status"] == "success" and name != "research_job_status":
+            progress["interrupted_call"] = name
+            progress["message"] = "Recovered the saved job's progress. Use research_resume to continue eligible tasks."
+        return progress
+
     async def _research_job_progress(self, job_id: str, action: str | None = None) -> dict[str, Any]:
         client = self._host_research
         inspect = getattr(client, "job_progress", None)

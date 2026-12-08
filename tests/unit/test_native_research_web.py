@@ -198,6 +198,39 @@ async def test_saved_research_job_start_and_control_require_a_compatible_owned_s
         await web.shutdown()
 
 
+async def test_interrupted_research_control_can_only_recover_the_original_private_store(tmp_path):
+    from llmcore.research import ResearchClient
+
+    from wairu.sessions.research_recovery import bind_research_job
+    from wairu.subagents import ScopedToolSource
+
+    web = WebPlugin({})
+    await web.initialize()
+    original = ResearchClient.from_config(tmp_path / "original", {})
+    replacement = ResearchClient.from_config(tmp_path / "replacement", {})
+    web.set_host_research(original, owns_store=True)
+    try:
+        created = await web.research_start("durable-guide", seeds=["https://example.org/guide"])
+        job_id = created["job_id"]
+        definition = next(tool for tool in web.get_tools() if tool.name == "research_resume")
+        direct = ScopedToolSource([(definition, None)])
+        call = {"name": "research_resume", "arguments": {"job_id": job_id}}
+        _, proof = bind_research_job(definition, direct, call)
+        assert bind_research_job(definition, ScopedToolSource([(definition, object())]), call) is None
+
+        recovered = await web.recover_recorded_job(call["name"], call["arguments"])
+        assert recovered["job_id"] == job_id and recovered["interrupted_call"] == "research_resume"
+        assert recovered["task_counts"]["pending"] == 1
+        assert [event.kind for event in original.ledger.events(job_id)] == ["job.created", "policy.bound"]
+
+        web.set_host_research(replacement, owns_store=True)
+        assert bind_research_job(definition, direct, call)[1] != proof
+        assert (await web.recover_recorded_job(call["name"], call["arguments"]))["status"] == "error"
+    finally:
+        await original.aclose()
+        await web.shutdown()
+
+
 async def test_report_page_retains_whole_rows_and_uses_actual_feedback_byte_cap():
     web = WebPlugin({"research_max_report_items": 2, "research_report_page_bytes": 650})
     await web.initialize()
