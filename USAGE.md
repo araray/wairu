@@ -5418,8 +5418,11 @@ the voting seat’s start receipt to the base or selected Grimoire role and its
 ordered evidence grants. A matched system slot carries the full rendered system
 text. A matched query slot carries the entire scoped brief, including its granted
 passages. The report shows the one-based prepared message positions, each
-sampled passage’s source byte range, and any recorded Semantiscan ranks. Each
-fallback route has its own result.
+sampled passage's source byte range, and any Semantiscan index ranks or
+workspace code search receipt ranks. Each fallback route has its own result.
+Add `--sources` in the original workspace to verify the ranks against the
+saved Council admission. The journal can reopen that evidence after the
+original portable search receipt is gone.
 
 The **Adapter passages** section checks each sampled grant within the prepared
 query. It shows matched, changed, absent and ambiguous entries, with positions
