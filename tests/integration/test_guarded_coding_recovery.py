@@ -18,8 +18,8 @@ import pytest
 
 
 @contextmanager
-def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None, structured=False, respond=None,
-                   settings=""):
+def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None, structured=False,
+                   structured_cutoff=False, respond=None, settings=""):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_guarded_streams", False):
@@ -67,9 +67,11 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
 
             feedback = [message for message in wire["messages"] if message["role"] == "tool"]
             query = next(message["content"] for message in reversed(wire["messages"]) if message["role"] == "user")
+            first_answer = '{"ok":false}' if structured_cutoff else '{"ok":"yes"}'
             if structured and query.startswith("The previous final answer did not satisfy"):
                 assert not wire.get("tools")
-                assert any(message.get("content") == '{"ok":"yes"}' for message in wire["messages"])
+                assert any(message.get("content") == first_answer for message in wire["messages"])
+                assert ("output limit" in query) is structured_cutoff
                 frames = [chunk({"content": '{"ok":true}'}, "stop")]
             elif "Check the budget again." in query:
                 assert "Keep other files untouched." in query
@@ -77,8 +79,8 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
             elif feedback:
                 assert feedback[-1]["tool_call_id"] == "edit"
                 assert source.read_text() == updated
-                result = '{"ok":"yes"}' if structured else "Updated the fixture."
-                frames = [chunk({"content": result}, "stop")]
+                result = first_answer if structured else "Updated the fixture."
+                frames = [chunk({"content": result}, "length" if structured_cutoff else "stop")]
             else:
                 args = json.dumps({"path": "fixture.py", "edits": [{"old": original, "new": updated}]})
                 middle = len(args) // 2
@@ -171,9 +173,11 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
 
 
 @pytest.mark.parametrize("use_pool", [False, True])
-def test_structured_repair_is_charged_to_the_same_guarded_turn(tmp_path, use_pool):
+@pytest.mark.parametrize("structured_cutoff", [False, True])
+def test_structured_repair_is_charged_to_the_same_guarded_turn(tmp_path, use_pool, structured_cutoff):
     provider, model = ("kimi", "moonshot-v1-8k") if use_pool else ("deepseek", "deepseek-chat")
-    with guarded_coding(tmp_path, provider, model, pool=use_pool, structured=True) as harness:
+    with guarded_coding(tmp_path, provider, model, pool=use_pool, structured=True,
+                        structured_cutoff=structured_cutoff) as harness:
         budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
         if use_pool:
             harness.cli("swarm", "capacity", "set", "kimi-team", "--limit", "1", "kimi")
@@ -196,6 +200,16 @@ def test_structured_repair_is_charged_to_the_same_guarded_turn(tmp_path, use_poo
         assert all(entry["quote"]["configured_instance"] == "deepseek-primary" for entry in unknown)
         assert spending["held"] == sum(entry["ceiling"] for entry in unknown)
         assert {entry["owner"] for entry in spending["attempts"]} == {f"coding/{result['turn_id']}"}
+        if structured_cutoff:
+            from wairu.sessions.coding_receipts import CodingReceipts
+            from wairu.sessions.journal import SessionJournal
+
+            journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+            turn = CodingReceipts(journal, str(tmp_path), result["turn_id"])
+            turn.load()
+            assert turn.steps[1]["stream_finish_reason"] == "length"
+            assert turn.response_repair == {"step": 2, "reason": "output_limit"}
+            assert len(turn.results) == 1
         if use_pool:
             from wairu.sessions.journal import SessionJournal
 
