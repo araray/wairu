@@ -3537,6 +3537,14 @@ required rows already delivered to the worker through rolling and
 continuation cuts. Each excerpt carries its read receipt and revision.
 A cut that would exceed the excerpt budget keeps the current projection.
 
+Pair required source ranges with `swarm run --findings FILE` to check
+each answer's source line and exact quote. A findings contract can set
+`"allow_surrounding_prose": true` to accept a short preface before a
+separate final JSON paragraph, or a one-line `GOAL_COMPLETE: …` note.
+Wairu still verifies the reported source against the worker's confirmed
+reads. The result contains the checked findings. The full reply remains
+in its turn receipt.
+
 Writable worktrees keep the full numbered pages for their owned files inside
 rolling handoffs. The page includes its saved revision. A recorded write or
 a read of a newer revision retires the older pages from that selection.
