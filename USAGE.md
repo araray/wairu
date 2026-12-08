@@ -2396,7 +2396,10 @@ AVUI and ACP editors that support notices show each completed reviewer as its
 result is saved. In AVUI, `/notices` shows the full result command, including
 the member and generation. The batch can still be running when that notice
 appears. Use `/tasks reviews` to browse saved completions, including ones
-that arrived while the terminal was closed. AVUI opens the selected worker's
+that arrived while the terminal was closed. The same notices and history
+include managed worktree writers launched from this conversation and any
+read-only reviewers in their batch. Conversation `/usage` includes the
+recorded usage of both kinds of worker. AVUI opens the selected worker's
 exact result with Enter. Use `[` for older results, `]` to return to a newer
 page, and `r` to refresh. The classic REPL prints a command for each result.
 `wairu jobs reviews --session CONVERSATION_ID` returns the same result
