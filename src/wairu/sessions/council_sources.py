@@ -668,7 +668,6 @@ def freeze_evidence(
 
 def _load_search_receipt(address, directory):
     from wairu.sessions.code_search_receipt import verify_code_search_receipt
-    from wairu.sessions.journal import default_journal
     from wairu.sessions.swarm_index import recorded_search_receipt
 
     if address.startswith("swarm:"):

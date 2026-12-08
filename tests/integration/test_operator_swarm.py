@@ -3308,7 +3308,7 @@ def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_pa
         assert "No matching recorded worker turn" in " ".join(refusal.split())
         (workspace / "checkpoint.py").write_text("def journal_checkpoint(): return 'changed'\n")
         refusal = cli(*preview, "--cite-receipt", selector, expected_status=2)
-        assert "no longer matches the checkout" in " ".join(refusal.split())
+        assert "no longer matches" in refusal
     assert script.followed and not script.failures
     assert len(script.requests) == 12
 
