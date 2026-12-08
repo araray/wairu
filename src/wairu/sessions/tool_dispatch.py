@@ -211,10 +211,10 @@ from wairu.sessions.source_read_advice import (
 from wairu.sessions.shell_grants import ShellGrantExpired, require_current_shell_grant
 from wairu.spec_scope import (
     scoped_spec_turn,
-    spec_artifact_revision_error,
     spec_call_error,
     spec_tool_allowed,
     spec_tool_definition,
+    spec_workflow_revision_error,
 )
 from wairu.sessions.tool_artifacts import (
     MODEL_SPILL_MINIMUM,
@@ -7829,7 +7829,7 @@ class ToolDispatcher:
                     )
                     continue
 
-            if problem := spec_artifact_revision_error(name):
+            if problem := spec_workflow_revision_error(name):
                 if recorder:
                     recorder.tool_event("call.denied", ref)
                 await self._emit_tool_activity(name, call["arguments"], "denied")
@@ -8574,7 +8574,7 @@ class ToolDispatcher:
 
                 root = Path(receipts.workspace)
                 if inputs:
-                    after_inputs = await asyncio.to_thread(observe_check_inputs, root, inputs, task_path)
+                    after_inputs = await asyncio.to_thread(observe_check_inputs, root, inputs, observed_paths)
                     observed_inputs = {"before": before_inputs, "after": after_inputs}
                 task_digest = await asyncio.to_thread(observe_verified_tasks, root, item)
             await receipts.add_call(
@@ -8596,8 +8596,9 @@ class ToolDispatcher:
         inputs = item.get("inputs") if item else None
         if inputs:
             from wairu.spec_check_inputs import observe_check_inputs
+            from wairu.spec_verification import verification_inputs
 
-            task_path = f"{item['path']}/tasks.md"
+            observed_paths = verification_inputs(item)
         policy = receipts.opened.get("host_tool_validation")
         captured = CapturedTestTails() if eligible and policy in CAPTURED_TEST_COUNTS_POLICIES else None
         cwd = None
@@ -8620,7 +8621,7 @@ class ToolDispatcher:
             sample_token = shell_process_sample.set(getattr(preview, "observe_process_sample", None))
             try:
                 if inputs:
-                    before_inputs = await asyncio.to_thread(observe_check_inputs, Path(receipts.workspace), inputs, task_path)
+                    before_inputs = await asyncio.to_thread(observe_check_inputs, Path(receipts.workspace), inputs, observed_paths)
                 result = await execute_tool(tool, arguments, retry_policy=retry_policy if not eligible else None)
             finally:
                 shell_process_sample.reset(sample_token)

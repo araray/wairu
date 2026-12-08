@@ -371,6 +371,99 @@ def test_custom_openspec_rechecks_template_after_terminal_approval(tmp_path, mon
         assert not any(row["kind"] == "effect.started" for row in events)
 
 
+@pytest.mark.parametrize("track", [True, False], ids=["glob-trackers", "no-tracker"])
+def test_custom_openspec_apply_uses_its_declared_trackers_and_verifier(tmp_path, track):
+    from tests.unit.test_specflow import write, write_custom_openspec
+
+    project = tmp_path / "project"
+    item, schema = write_custom_openspec(project)
+    schema_path = project / schema / "schema.yaml"
+    requirements = "[contract, readiness]" if track else "[contract]"
+    pattern = '"delivery/**/tasks.md"' if track else "null"
+    schema_path.write_text(schema_path.read_text().replace("generates: readiness.md", f"generates: {pattern}" if track else "generates: readiness.md")
+                           + f"apply:\n  requires: {requirements}\n  tracks: {pattern}\n  instruction: Verify the archive reader.\n")
+    contract = f"{item}/contracts/archive.md"
+    write(project, contract, "# Keep the archive readable\n")
+    paths = [f"{item}/delivery/a/tasks.md", f"{item}/delivery/b/tasks.md"] if track else []
+    unchecked, checked = "- [ ] Verify archived exchange\n", "- [x] Verify archived exchange\n"
+    for path in paths:
+        write(project, path, unchecked)
+    write(project, "reader.py", "ROUND_TRIP = False\n")
+    write(project, "verify.py", "from pathlib import Path\nfrom reader import ROUND_TRIP\nassert ROUND_TRIP\n"
+          f"assert all(Path(path).read_text().startswith('- [x]') for path in {paths!r})\n"
+          "with Path('verified').open('a') as stream:\n    stream.write('checked\\n')\n")
+    command = f"{shlex.quote(sys.executable)} -B verify.py"
+
+    def patch(call, path, old, new):
+        return call, "patch_file", {"path": path, "old_string": old, "new_string": new,
+                                    "expected_revision": "sha256:" + hashlib.sha256((project / path).read_bytes()).hexdigest()}
+
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if feedback := fixture.native_feedback(messages, "verified"):
+                assert "Exit code: 0" in feedback[-1][1]
+                return "The archive reader passed its verifier."
+            if fixture.native_feedback(messages, "reader"):
+                return "verified", "run_command", {"command": command, "timeout": 5}
+            if feedback := fixture.native_feedback(messages, "rewrite-contract"):
+                assert "Planning inputs are protected" in feedback[-1][1]
+                return [patch("reader", "reader.py", "False", "True"),
+                        *(patch(f"task-{index}", path, unchecked, checked) for index, path in enumerate(paths))]
+            prompt = "\n".join(msg["content"] for msg in messages if isinstance(msg.get("content"), str))
+            assert "Verify the archive reader" in prompt and all(path in prompt for path in paths)
+            return patch("rewrite-contract", contract, "Keep", "Remove")
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        cli = Path(sys.executable).with_name("wairu")
+        launch = [*flags[:2], "spec", "run", "openspec", "apply", "Apply the archive change", "--item", "workflow-check",
+                  "--provider", "deepseek", "--model", fixture.MODEL, "--allow-tool", "run_command",
+                  "--allow-tool", "patch_file", "--require-check", command, "--check-timeout", "5",
+                  "--check-path", "reader.py", "--check-path", "verify.py", "--json"]
+        if track:
+            launch.append("--require-complete-tasks")
+        code, expired, output, error = fixture.invoke(cli, launch, env, project, 65)
+        assert code == 0 and not expired and not model.failures, (output, error, model.failures)
+        result = json.loads(output)
+        evidence = result["spec_verification"]
+        assert evidence["status"] == "verified" and evidence["inputs_revision"] == "matched"
+        assert evidence["task_paths"] == paths and evidence["tasks_revision"] == ("matched" if track else "not_tracked")
+        if track:
+            assert evidence["task_completion"]["status"] == "complete"
+            assert evidence["task_completion"]["observed"]["completed"] == 2
+        else:
+            assert evidence["tasks_sha256"] is None and "task_completion" not in evidence
+        assert (project / contract).read_text() == "# Keep the archive readable\n"
+        assert (project / "verified").read_text() == "checked\n"
+        attempts = len(model.requests)
+        reopen = [*flags[:2], "--resume-turn", result["turn_id"], "--engine", "lite", "--provider", "deepseek",
+                  "--model", fixture.MODEL, "--allowed-tools", "run_command,patch_file", "--output-format", "json"]
+        code, expired, output, error = fixture.invoke(cli, reopen, env, project, 35)
+        assert code == 0 and not expired and json.loads(output)["spec_verification"] == evidence, (output, error)
+        assert len(model.requests) == attempts and (project / "verified").read_text() == "checked\n"
+
+        def current_verification():
+            status = [*flags[:2], "spec", "show", "openspec", "workflow-check", "--json"]
+            code, expired, output, error = fixture.invoke(cli, status, env, project, 30)
+            assert code == 0 and not expired, (output, error)
+            return json.loads(output)["items"][0]["verification"]
+
+        assert current_verification()["inputs_revision"] == "matched"
+        if track:
+            write(project, f"{item}/delivery/c/tasks.md", checked)
+            stale = current_verification()
+            assert stale["tasks_revision"] == "changed" and stale["checked_tasks_unverified"]
+        write(project, contract, "# A changed archive contract\n")
+        assert current_verification()["inputs_revision"] == "changed"
+
+
 @pytest.mark.parametrize("framework,action,exit_code,drift,task_case", [
     ("openspec", "apply", 0, None, "complete"),
     ("speckit", "implement", 0, None, "partial"),

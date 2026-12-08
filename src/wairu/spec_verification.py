@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
-from wairu.spec_check_inputs import observe_check_inputs, valid_input_scope
+from wairu.spec_check_inputs import observe_check_inputs, valid_check_path, valid_input_scope
 from wairu.specflow import FRAMEWORKS, SpecProject, SpecSettings, task_entries
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -15,7 +15,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 def valid_verification_item(item: object) -> bool:
     if (not isinstance(item, dict)
-            or item.keys() - {"inputs", "completion_freshness", "task_completion"} != {"framework", "path", "max_task_bytes"}
+            or item.keys() - {"inputs", "completion_freshness", "task_completion", "tracking", "planning_paths"}
+            != {"framework", "path", "max_task_bytes"}
             or ("inputs" in item and not valid_input_scope(item["inputs"]))
             or ("completion_freshness" in item and (item["completion_freshness"] is not True or "inputs" not in item))
             or ("task_completion" in item and (item.get("completion_freshness") is not True
@@ -26,6 +27,17 @@ def valid_verification_item(item: object) -> bool:
     path = Path(item["path"])
     if not path.parts or path.is_absolute() or {"..", ".git"}.intersection(path.parts) or path.as_posix() != item["path"]:
         return False
+    if "tracking" in item:
+        from wairu.spec_openspec_schema import valid_tracking
+
+        planning = item.get("planning_paths")
+        if (item["framework"] != "openspec" or not valid_tracking(item["tracking"], item["path"])
+                or not isinstance(planning, list) or not all(valid_check_path(name) for name in planning)
+                or len(planning) != len(set(planning))
+                or (item["tracking"]["pattern"] is None and "task_completion" in item)):
+            return False
+    elif "planning_paths" in item:
+        return False
     return item["framework"] != "openspec" or (
         len(path.parts) == 3 and path.parts[:2] == ("openspec", "changes") and path.name != "archive"
     )
@@ -35,33 +47,66 @@ def valid_task_digest(value: object) -> bool:
     return isinstance(value, str) and _SHA256.fullmatch(value) is not None
 
 
-def _task_bytes(root: Path, item: dict) -> bytes | None:
-    settings = SpecSettings(max_file_bytes=item["max_task_bytes"])
+def task_file_paths(item: dict) -> tuple[str, ...]:
+    if "tracking" in item:
+        return tuple(item["tracking"]["paths"])
+    return (f"{item['path']}/tasks.md",)
+
+
+def verification_inputs(item: dict) -> tuple[str, ...]:
+    return (*task_file_paths(item), *item.get("planning_paths", ()))
+
+
+def _task_documents(root: Path, item: dict) -> dict[str, bytes] | None:
+    tracking = item.get("tracking")
+    settings = SpecSettings(max_file_bytes=item["max_task_bytes"],
+                            max_items=tracking["entry_limit"] if tracking else SpecSettings.max_items)
     project = SpecProject(item["framework"], root, settings)
     try:
-        return project.read(Path(item["path"]) / "tasks.md")
+        paths = task_file_paths(item)
+        if tracking and tracking["pattern"] is not None:
+            from wairu.spec_openspec_schema import output_paths
+
+            candidates = output_paths(project, Path(item["path"]), tracking["pattern"])
+            if tuple(sorted(path.as_posix() for path in candidates)) != paths:
+                return None
+        documents = {}
+        for path in paths:
+            if (data := project.read(Path(path))) is None:
+                return None
+            documents[path] = data
+        return documents
     except (OSError, ValueError, OverflowError):
         return None
 
 
+def task_revision(item: dict, files: dict[str, str]) -> str | None:
+    paths = task_file_paths(item)
+    if not paths or any(not valid_task_digest(files.get(path)) for path in paths):
+        return None
+    return (contract_digest({"trackers": {path: files[path] for path in paths}}) if "tracking" in item else files[paths[0]])
+
+
 def observe_verified_tasks(root: Path, item: dict) -> str | None:
     """Read the exact task bytes visible at native shell completion."""
-    data = _task_bytes(root, item)
-    return hashlib.sha256(data).hexdigest() if data is not None else None
+    documents = _task_documents(root, item) or {}
+    return task_revision(item, {path: hashlib.sha256(data).hexdigest() for path, data in documents.items()})
 
 
 def observe_task_checklist(root: Path, item: dict) -> dict | None:
     """Observe membership and marks from a single bounded task file read."""
-    if (data := _task_bytes(root, item)) is None:
+    if not (documents := _task_documents(root, item)):
         return None
     try:
-        text = data.decode("utf-8")
+        entries = [(path, checked, label) for path, data in documents.items()
+                   for _, checked, label in task_entries(data.decode("utf-8"))]
     except UnicodeDecodeError:
         return None
-    entries = list(task_entries(text))
+    labels = (sorted((path, label) for path, _, label in entries) if "tracking" in item
+              else sorted(label for _, _, label in entries))
     return {
-        "tasks_sha256": hashlib.sha256(data).hexdigest(),
-        "checklist_sha256": contract_digest({"labels": sorted(label for _, _, label in entries)}),
+        "tasks_sha256": task_revision(item, {path: hashlib.sha256(data).hexdigest() for path, data in documents.items()}),
+        "checklist_sha256": contract_digest({"labels": labels}),
         "total": len(entries),
         "completed": sum(checked for _, checked, _ in entries),
     }
@@ -104,14 +149,16 @@ def _check_receipt(turn, check: dict) -> dict:
     return next((turn.results[key] for key, seq in turn.result_sequences.items() if sequence == seq), {})
 
 
-def _completion_fields(check: dict, receipt: dict, inputs: str | None, tasks: str | None) -> dict:
+def _completion_fields(item: dict, check: dict, receipt: dict, inputs: str | None, tasks: str | None) -> dict:
     inputs_revision = _inputs_revision(receipt.get("spec_check_inputs", {}), inputs)
-    tasks_revision = _revision(receipt.get("spec_tasks_sha256"), tasks)
-    verified = check["status"] == "passed" and inputs_revision == tasks_revision == "matched"
+    paths = task_file_paths(item)
+    tasks_revision = _revision(receipt.get("spec_tasks_sha256"), tasks) if paths else "not_tracked"
+    verified = check["status"] == "passed" and inputs_revision == "matched" and tasks_revision in {"matched", "not_tracked"}
     return {
         "status": "verified" if verified else "unverified",
         "inputs_revision": inputs_revision, "tasks_revision": tasks_revision,
         "inputs_sha256": inputs, "tasks_sha256": tasks,
+        **({"task_paths": list(paths)} if "tracking" in item else {}),
     }
 
 
@@ -136,8 +183,8 @@ def observe_spec_completion(turn, check: dict) -> dict | None:
         tasks = (checklist and checklist["tasks_sha256"]) if progress else observe_verified_tasks(root, item)
         observed = receipt.get("spec_check_inputs", {})
         if observed.get("before") and observed.get("before") == observed.get("after"):
-            inputs = observe_check_inputs(root, item["inputs"], f"{item['path']}/tasks.md")
-    return {**_completion_fields(check, receipt, inputs, tasks), **progress}
+            inputs = observe_check_inputs(root, item["inputs"], verification_inputs(item))
+    return {**_completion_fields(item, check, receipt, inputs, tasks), **progress}
 
 
 def spec_completion_failed(report: dict | None) -> bool:
@@ -154,11 +201,16 @@ def spec_completion_summary(report: dict | None) -> dict | None:
     status = report.get("status")
     inputs, tasks = report.get("inputs_revision"), report.get("tasks_revision")
     revisions = ("matched", "changed", "unavailable")
-    if (status not in ("verified", "unverified") or inputs not in (*revisions, "changed_during_check")
-            or tasks not in revisions or (status == "verified" and inputs != "matched")
-            or (status == "verified" and tasks != "matched")):
+    paths = report.get("task_paths")
+    if ("task_paths" in report and (not isinstance(paths, list) or not all(valid_check_path(path) for path in paths)
+                                    or (tasks == "not_tracked") != (not paths))):
         return None
-    summary = {"status": status, "inputs_revision": inputs, "tasks_revision": tasks}
+    if (status not in ("verified", "unverified") or inputs not in (*revisions, "changed_during_check")
+            or (tasks not in revisions and not (tasks == "not_tracked" and paths == []))
+            or (status == "verified" and (inputs != "matched" or tasks not in {"matched", "not_tracked"}))):
+        return None
+    summary = {"status": status, "inputs_revision": inputs, "tasks_revision": tasks,
+               **({"task_paths": paths} if paths is not None else {})}
     if (checklist := report.get("task_completion")) is not None:
         if (not isinstance(checklist, dict) or type(checklist.get("required")) is not bool
                 or checklist.get("status") not in ("complete", "incomplete", "checklist_changed", "unavailable")):
@@ -179,7 +231,8 @@ def spec_completion_notices(report: dict, *, show_tasks: bool = True, show_verdi
     if show_verdict and report["status"] != "verified":
         inputs = report["inputs_revision"].replace("_", " ")
         tasks_revision = report["tasks_revision"].replace("_", " ")
-        yield f"Spec completion unverified · inputs {inputs} · tasks.md {tasks_revision}."
+        tracker = "tracking files" if "task_paths" in report else "tasks.md"
+        yield f"Spec completion unverified · inputs {inputs} · {tracker} {tasks_revision}."
     if (tasks := report.get("task_completion")) and (show_tasks or (tasks["required"] and tasks["status"] != "complete")):
         counts = tasks["observed"]
         progress = f"{counts['completed']}/{counts['total']} checked" if counts else "counts unavailable"
@@ -195,7 +248,9 @@ def valid_spec_completion(turn, check: dict | None, saved: dict | None) -> bool:
     inputs, tasks = saved.get("inputs_sha256"), saved.get("tasks_sha256")
     if check["status"] != "passed" and (inputs is not None or tasks is not None):
         return False
-    expected = _completion_fields(check, _check_receipt(turn, check), inputs, tasks)
+    if not task_file_paths(item) and tasks is not None:
+        return False
+    expected = _completion_fields(item, check, _check_receipt(turn, check), inputs, tasks)
     if "task_completion" in item:
         completion = saved.get("task_completion")
         if (not isinstance(completion, dict) or type(completion.get("required")) is not bool
@@ -243,9 +298,9 @@ def attach_verifications(project: dict) -> None:
                     turn.load_in(db, through=row["seq"])
                     check, receipt = _verified_tasks(turn, item)
                     item["verification"] = check
-                    scope = turn.opened["spec_workflow_scope"]["verification_item"].get("inputs")
-                    if scope is not None:
-                        pending.append((item, scope, receipt.get("spec_check_inputs", {})))
+                    spec = turn.opened["spec_workflow_scope"]["verification_item"]
+                    if "inputs" in spec:
+                        pending.append((item, spec, receipt.get("spec_check_inputs", {})))
                 except (ValueError, KeyError, TypeError, OSError):
                     item["verification"] = {"turn_id": turn.id, "status": "unavailable",
                                             "checked_tasks_unverified": bool((item["tasks"] or {}).get("completed"))}
@@ -255,17 +310,18 @@ def attach_verifications(project: dict) -> None:
         project.setdefault("issues", []).append({"code": "verification_unavailable",
                                                  "message": "Could not read the local verifier journal."})
     current = {}
-    for item, scope, observed in pending:
+    for item, spec, observed in pending:
+        scope = spec["inputs"]
         check = item["verification"]
         check["inputs_basis"] = "selected_files" if scope["paths"] else "git_working_files"
         observed_now = None
         before, after = observed.get("before"), observed.get("after")
         if before is not None and after is not None:
             if before == after:
-                task_path = f"{item['path']}/tasks.md"
-                cache_key = contract_digest({"scope": scope, "task_path": task_path})
+                paths = verification_inputs(spec)
+                cache_key = contract_digest({"scope": scope, "required_paths": paths})
                 if cache_key not in current:
-                    current[cache_key] = observe_check_inputs(Path(workspace), scope, task_path)
+                    current[cache_key] = observe_check_inputs(Path(workspace), scope, paths)
                 observed_now = current[cache_key]
             check["inputs_sha256"] = after
         revision = _inputs_revision(observed, observed_now)
@@ -275,14 +331,26 @@ def attach_verifications(project: dict) -> None:
 
 def _verified_tasks(turn, item: dict) -> tuple[dict, dict]:
     check = turn.closed["required_check"]
+    spec = turn.opened["spec_workflow_scope"]["verification_item"]
     task_completion = (turn.closed.get("spec_verification") or {}).get("task_completion")
     observed = _check_receipt(turn, check)
     digest = observed.get("spec_tasks_sha256")
-    task_path = f"{item['path']}/tasks.md"
-    current = next((row["sha256"] for row in item["artifacts"] if row["path"] == task_path), None)
-    revision = _revision(digest, current)
+    paths = task_file_paths(spec)
+    current = task_revision(spec, {row["path"]: row["sha256"] for row in item["artifacts"]})
+    tracking = spec.get("tracking")
+    if tracking is None:
+        revision = "changed" if item.get("artifact_graph") else _revision(digest, current)
+    else:
+        live = (item.get("artifact_graph") or {}).get("apply", {})
+        if "tracks" not in live or live["tracks"] != tracking["pattern"] or sorted(
+            row["path"] for row in live["tracking_files"]
+        ) != list(paths):
+            revision = "changed"
+        else:
+            revision = _revision(digest, current) if paths else "not_tracked"
     return {
         **check, "turn_id": turn.id, "tasks_revision": revision,
+        **({"task_paths": list(paths)} if tracking is not None else {}),
         **({"tasks_sha256": digest} if digest is not None else {}),
         **({"task_completion": task_completion} if task_completion is not None else {}),
         "checked_tasks_unverified": bool((item["tasks"] or {}).get("completed"))

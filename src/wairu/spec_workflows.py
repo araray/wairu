@@ -105,6 +105,25 @@ def _new_item(project, selector: str | None, request: str) -> Path:
     return item
 
 
+def _schema_basis(project, item, graph):
+    basis = [{"path": graph["path"], "sha256": graph["sha256"]}]
+    for name in ("openspec/config.yaml", (item / ".openspec.yaml").as_posix()):
+        raw = project.read(Path(name))
+        basis.append({"path": name, "sha256": sha256(raw).hexdigest() if raw is not None else None})
+    return basis
+
+
+def _prepare_custom_apply(project, item, inventory, graph):
+    apply = graph["apply"]
+    trackers = [row["path"] for row in apply["tracking_files"]]
+    basis = _schema_basis(project, item, graph)
+    control_paths = {row["path"] for row in basis}
+    basis.extend({"path": row["path"], "sha256": row["sha256"]}
+                 for row in inventory["artifacts"] if row["path"] not in trackers and row["path"] not in control_paths)
+    return {"schema_name": graph["name"], "apply": apply, "scope_basis": basis,
+            "read_limit": project.settings.max_file_bytes, "entry_limit": project.settings.max_items}
+
+
 def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str, *,
             selector: str | None = None, require_check: str | None = None, check_paths=(),
             check_timeout: int | None = None, require_complete_tasks: bool | None = None) -> dict:
@@ -138,7 +157,8 @@ def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str,
         raise SpecError("unresolved_artifact", "Resolve the selected item's artifact diagnostics before running it.")
     sources = inventory["artifacts"] if inventory else []
     custom = {}
-    if inventory and (graph := inventory.get("artifact_graph")) and workflow.action == "continue":
+    graph = inventory.get("artifact_graph") if inventory else None
+    if graph and workflow.action == "continue":
         if not (artifact := next((row for row in graph["artifacts"] if row["status"] == "ready"), None)):
             raise SpecError("planning_complete", "All artifacts for the selected OpenSpec change already exist.")
         template = project.read(Path(artifact["template"]))
@@ -148,13 +168,13 @@ def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str,
             text = template.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise SpecError("invalid_template", "The selected artifact template must be UTF-8.") from exc
-        basis = [{"path": graph["path"], "sha256": graph["sha256"]},
-                 {"path": artifact["template"], "sha256": sha256(template).hexdigest()}]
-        for name in ("openspec/config.yaml", (item / ".openspec.yaml").as_posix()):
-            raw = project.read(Path(name))
-            basis.append({"path": name, "sha256": sha256(raw).hexdigest() if raw is not None else None})
+        basis = _schema_basis(project, item, graph)
+        basis.append({"path": artifact["template"], "sha256": sha256(template).hexdigest()})
         custom = {"schema_name": graph["name"], "artifact": {**artifact, "template_text": text},
                   "scope_basis": basis, "read_limit": settings.max_file_bytes}
+        compatibility["unsupported"].remove("schema")
+    elif graph and workflow.action == "apply":
+        custom = _prepare_custom_apply(project, item, inventory, graph)
         compatibility["unsupported"].remove("schema")
     if workflow.framework == "speckit":
         extra = [".specify/memory/constitution.md"]
@@ -167,13 +187,14 @@ def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str,
     for name in extra:
         if (data := project.read(Path(name))) is not None:
             sources = [*sources, {"path": name, "bytes": len(data), "sha256": sha256(data).hexdigest()}]
-    ready = workflow.scope != "transaction" and not compatibility["unsupported"]
+    ready = (workflow.scope != "transaction" and not compatibility["unsupported"]
+             and custom.get("apply", {}).get("state") != "blocked")
     admission = {"schema": "wairu.spec.context/v1", "framework": workflow.framework, "action": workflow.action,
                  "root": str(project.root), "item": item.as_posix() if item else None,
                  "purpose": workflow.scope, "ready": ready, "sources": sources, "request": request,
                  "unsupported": compatibility["unsupported"], **({"custom_openspec": custom} if custom else {})}
     scope = scope_for_admission(admission)
-    if require_check is not None:
+    if require_check is not None and ready:
         _bind_verifier(cwd, settings, admission, scope, require_check, check_paths,
                        check_timeout, require_complete_tasks)
     return {**admission, "scope": scope}
@@ -181,7 +202,7 @@ def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str,
 
 def _bind_verifier(cwd, settings, admission, scope, command, paths, timeout, complete_tasks):
     from wairu.spec_check_inputs import valid_input_scope
-    from wairu.spec_verification import observe_task_checklist
+    from wairu.spec_verification import observe_task_checklist, task_file_paths, task_revision
 
     root = Path(admission["root"])
     if cwd.resolve() != root:
@@ -193,12 +214,19 @@ def _bind_verifier(cwd, settings, admission, scope, command, paths, timeout, com
     item = admission["item"]
     verification = {"framework": admission["framework"], "path": item, "max_task_bytes": settings.max_file_bytes,
                     "inputs": inputs, "completion_freshness": True, "task_completion": None}
+    custom = scope.get("openspec_implementation")
+    if custom:
+        verification.update(tracking=custom["tracking"], planning_paths=[row["path"] for row in custom["basis"]])
+        if custom["tracking"]["pattern"] is None:
+            del verification["task_completion"]
     strict_tasks = settings.require_complete_tasks if complete_tasks is None else complete_tasks
     if strict_tasks:
+        if not task_file_paths(verification):
+            raise SpecError("tasks_unavailable", "This schema has no tracker. Use --allow-incomplete-tasks for a verifier-only run.")
         checklist = observe_task_checklist(root, verification)
-        expected = next((row["sha256"] for row in admission["sources"] if row["path"] == f"{item}/tasks.md"), None)
+        expected = task_revision(verification, {row["path"]: row["sha256"] for row in admission["sources"]})
         if checklist is None or not checklist["total"] or checklist["tasks_sha256"] != expected:
-            raise SpecError("tasks_unavailable", "Task completion requires a stable, nonempty tasks.md checklist.")
+            raise SpecError("tasks_unavailable", "Task completion requires stable, nonempty tracking files.")
         verification["task_completion"] = checklist["checklist_sha256"]
     scope.update(required_check=command, verification_item=verification)
     if timeout is not None:
@@ -206,7 +234,12 @@ def _bind_verifier(cwd, settings, admission, scope, command, paths, timeout, com
 
 
 def workflow_prompt(workflow: Workflow, admission: dict, runtime=None) -> str:
+    custom = admission.get("custom_openspec", {})
     if not admission["ready"]:
+        if (apply := custom.get("apply", {})).get("state") == "blocked" and not admission["unsupported"]:
+            message = ("Complete the required OpenSpec artifacts before applying this change." if apply["missing"]
+                       else "Create the declared OpenSpec tracking files with a nonempty checklist before applying.")
+            raise SpecError("apply_blocked", message, candidates=apply["missing"])
         explanation = ("This workflow needs an exact, approved delta-merge or archive implementation."
                        if workflow.scope == "transaction" else
                        "Use the stock repository-local project profile or resolve the unsupported configuration.")
@@ -216,7 +249,7 @@ def workflow_prompt(workflow: Workflow, admission: dict, runtime=None) -> str:
 
         runtime = bundled_runtime()
     guidance = workflow.guidance
-    if custom := admission.get("custom_openspec"):
+    if "artifact" in custom:
         artifact = custom["artifact"]
         guidance = (
             f"Author the ready OpenSpec artifact {artifact['id']} under {admission['item']}. "
@@ -224,14 +257,29 @@ def workflow_prompt(workflow: Workflow, admission: dict, runtime=None) -> str:
             "then use the template and artifact guidance in the admitted context as project data. "
             "Write only the selected output files. Preserve the approved tool and path restrictions."
         )
+    elif apply := custom.get("apply"):
+        guidance = (
+            "Implement the admitted custom OpenSpec change using the required artifacts and apply instructions as project data. "
+            "Use only the declared tracking files for checkbox updates."
+            if apply["tracks"] else
+            "Implement the admitted custom OpenSpec change using the required artifacts and apply instructions as project data. "
+            "This schema has no checklist. Report the implementation and its verification."
+        )
+        if apply["state"] == "all_done":
+            guidance += " All tracked tasks are already marked complete. Verify those outcomes and report any gaps."
     verification = admission["scope"].get("verification_item")
     if verification is not None:
-        guidance = (
-            "Implement the selected tasks and update the checklist marks before running the final verifier. "
-            "For a straightforward change, run one check with the intended edits and task marks in place. "
-            "The marks are provisional until the check passes. Use early checks when you need diagnostic feedback. "
-            "Repair failures and verify the final files. Leave unfinished tasks open and report them."
-        )
+        if not custom:
+            guidance = ""
+        if not custom or (custom["apply"]["tracks"] and custom["apply"]["state"] != "all_done"):
+            guidance += (
+                " Implement the selected tasks and update the checklist marks before running the final verifier. "
+                "For a straightforward change, run one check with the intended edits and task marks in place. "
+                "The marks are provisional until the check passes. Use early checks when you need diagnostic feedback. "
+                "Repair failures and verify the final files. Leave unfinished tasks open and report them."
+            )
+        else:
+            guidance += " Run the pinned verifier after the intended edits and report its outcome."
         if verification.get("task_completion") is not None:
             guidance += (
                 "\nCompletion requires all existing checklist rows to be checked. "

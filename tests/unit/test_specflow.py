@@ -100,6 +100,25 @@ def test_custom_openspec_reports_invalid_graph_without_admitting_it(tmp_path, ol
         prepare(tmp_path, SpecSettings(), workflow_for("openspec", "continue"), "Check graph.")
 
 
+def test_custom_apply_distinguishes_required_artifacts_and_verifier_only_schemas(tmp_path):
+    item, schema = write_custom_openspec(tmp_path)
+    file = tmp_path / schema / "schema.yaml"
+    file.write_text(file.read_text() + "apply:\n  requires: [contract]\n  tracks: null\n")
+    workflow = workflow_for("openspec", "apply")
+    settings = SpecSettings()
+    blocked = prepare(tmp_path, settings, workflow, "Apply the change")
+    assert not blocked["ready"] and blocked["custom_openspec"]["apply"]["missing"] == ["contract"]
+    with pytest.raises(SpecError, match="Complete the required OpenSpec artifacts"):
+        workflow_prompt(workflow, blocked)
+    write(tmp_path, f"{item}/contracts/exchange.md", "# Archive contract\n")
+    with pytest.raises(SpecError, match="schema has no tracker"):
+        prepare(tmp_path, settings, workflow, "Apply the change", require_check="verify", require_complete_tasks=True)
+    ready = prepare(tmp_path, settings, workflow, "Apply the change", require_check="verify")
+    assert ready["ready"] and ready["custom_openspec"]["apply"]["state"] == "ready"
+    assert ready["scope"]["verification_item"]["tracking"]["paths"] == []
+    assert "task_completion" not in ready["scope"]["verification_item"]
+
+
 def test_spec_board_publishes_the_new_board_and_graph_atomically(tmp_path, monkeypatch):
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_tasks import read_board

@@ -21,6 +21,7 @@ _REVISION = re.compile(r"sha256:[a-f0-9]{64}|absent")
 REVISION_SCHEMA_SCOPE_VERSION = 2
 REVISION_READ_SCOPE_VERSION = 3
 OPEN_SPEC_ARTIFACT_SCOPE_VERSION = 4
+OPEN_SPEC_IMPLEMENTATION_SCOPE_VERSION = 5
 _SCOPE_FIELDS = frozenset({"version", "root", "files", "directories"})
 _CHECKPOINT_FIELDS = frozenset({"check_after_rounds", "check_checkpoint_command", "checkpoints"})
 
@@ -31,6 +32,16 @@ def scope_for_admission(admission: dict) -> dict:
     purpose = admission["purpose"]
     files, directories = [], []
     if custom := admission.get("custom_openspec"):
+        if apply := custom.get("apply"):
+            return {
+                "version": OPEN_SPEC_IMPLEMENTATION_SCOPE_VERSION,
+                "root": admission["root"], "files": [], "directories": ["."],
+                "openspec_implementation": {
+                    "item": item, "basis": custom["scope_basis"], "read_limit": custom["read_limit"],
+                    "tracking": {"pattern": apply["tracks"], "paths": sorted(row["path"] for row in apply["tracking_files"]),
+                                 "entry_limit": custom["entry_limit"]},
+                },
+            }
         return {
             "version": OPEN_SPEC_ARTIFACT_SCOPE_VERSION, "root": admission["root"], "files": [], "directories": [],
             "openspec_artifact": {"item": item, "output": custom["artifact"]["output"],
@@ -48,32 +59,57 @@ def scope_for_admission(admission: dict) -> dict:
             "files": files, "directories": directories}
 
 
+def _valid_openspec_item(item):
+    from wairu.spec_openspec_schema import relative_schema_path
+
+    return (relative_schema_path(item) and len(Path(item).parts) == 3
+            and Path(item).parts[:2] == ("openspec", "changes") and Path(item).name != "archive")
+
+
+def _valid_basis(basis):
+    from wairu.spec_openspec_schema import relative_schema_path
+
+    return isinstance(basis, list) and all(
+        isinstance(pin, dict) and pin.keys() == {"path", "sha256"} and relative_schema_path(pin["path"])
+        and (pin["sha256"] is None or (isinstance(pin["sha256"], str) and re.fullmatch(r"[a-f0-9]{64}", pin["sha256"])))
+        for pin in basis
+    )
+
+
 def _validate_artifact_scope(scope):
     from wairu.spec_openspec_schema import relative_schema_path
 
     artifact = scope.get("openspec_artifact")
     if (not isinstance(artifact, dict) or artifact.keys() != {"item", "output", "basis", "read_limit"}
             or scope.keys() != _SCOPE_FIELDS | {"openspec_artifact"} or scope["files"] or scope["directories"]
-            or not relative_schema_path(artifact["item"]) or len(Path(artifact["item"]).parts) != 3
-            or Path(artifact["item"]).parts[:2] != ("openspec", "changes")
-            or Path(artifact["item"]).name == "archive"
+            or not _valid_openspec_item(artifact["item"])
             or not relative_schema_path(artifact["output"], pattern=True)
             or type(artifact["read_limit"]) is not int or artifact["read_limit"] < 1
-            or not isinstance(artifact["basis"], list) or len(artifact["basis"]) != 4):
+            or not _valid_basis(artifact["basis"]) or len(artifact["basis"]) != 4):
         raise ValueError("Invalid recorded OpenSpec artifact scope.")
-    for pin in artifact["basis"]:
-        if (not isinstance(pin, dict) or pin.keys() != {"path", "sha256"} or not relative_schema_path(pin["path"])
-                or (pin["sha256"] is not None and (
-                    not isinstance(pin["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", pin["sha256"])
-                ))):
-            raise ValueError("Invalid recorded OpenSpec artifact input.")
+
+
+def _validate_implementation_scope(scope):
+    from wairu.spec_openspec_schema import valid_tracking
+
+    implementation = scope.get("openspec_implementation")
+    if (not isinstance(implementation, dict) or implementation.keys() != {"item", "basis", "read_limit", "tracking"}
+            or "openspec_artifact" in scope or scope["files"] or scope["directories"] != ["."]
+            or not _valid_openspec_item(implementation["item"])
+            or type(implementation["read_limit"]) is not int or implementation["read_limit"] < 1
+            or not valid_tracking(implementation["tracking"], implementation["item"])
+            or not _valid_basis(implementation["basis"])
+            or not 3 <= len(implementation["basis"]) <= implementation["tracking"]["entry_limit"] + 3
+            or len({pin["path"] for pin in implementation["basis"]}) != len(implementation["basis"])):
+        raise ValueError("Invalid recorded OpenSpec implementation scope.")
 
 
 def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | None = None) -> None:
-    optional = {"required_check", "required_check_timeout", "verification_item", "openspec_artifact"}
+    optional = {"required_check", "required_check_timeout", "verification_item", "openspec_artifact", "openspec_implementation"}
     if (not isinstance(scope, dict) or scope.keys() - optional != _SCOPE_FIELDS
             or type(scope["version"]) is not int
-            or scope["version"] not in (1, REVISION_SCHEMA_SCOPE_VERSION, REVISION_READ_SCOPE_VERSION, OPEN_SPEC_ARTIFACT_SCOPE_VERSION)
+            or scope["version"] not in (1, REVISION_SCHEMA_SCOPE_VERSION, REVISION_READ_SCOPE_VERSION,
+                                        OPEN_SPEC_ARTIFACT_SCOPE_VERSION, OPEN_SPEC_IMPLEMENTATION_SCOPE_VERSION)
             or not isinstance(scope["root"], str) or not Path(scope["root"]).is_absolute()):
         raise ValueError("Invalid recorded spec workflow scope.")
     root = Path(scope["root"])
@@ -89,6 +125,10 @@ def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | N
         _validate_artifact_scope(scope)
     elif "openspec_artifact" in scope:
         raise ValueError("OpenSpec artifact scope requires its recorded version.")
+    if scope["version"] == OPEN_SPEC_IMPLEMENTATION_SCOPE_VERSION:
+        _validate_implementation_scope(scope)
+    elif "openspec_implementation" in scope:
+        raise ValueError("OpenSpec implementation requires its recorded version.")
     if "required_check" in scope:
         command = scope["required_check"]
         if (not valid_check_command(command) or root != Path(workspace).resolve()
@@ -106,8 +146,18 @@ def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | N
     if "verification_item" in scope:
         from wairu.spec_verification import valid_verification_item
 
-        if "required_check" not in scope or not valid_verification_item(scope["verification_item"]):
+        item = scope["verification_item"]
+        if "required_check" not in scope or not valid_verification_item(item):
             raise ValueError("The recorded verifier needs a valid spec workflow item.")
+        implementation = scope.get("openspec_implementation")
+        if implementation:
+            if (item["framework"] != "openspec" or item["path"] != implementation["item"]
+                    or item.get("tracking") != implementation["tracking"] or item.get("planning_paths") != [
+                        pin["path"] for pin in implementation["basis"]
+                    ]):
+                raise ValueError("The verifier must match the recorded OpenSpec implementation inputs.")
+        elif "tracking" in item:
+            raise ValueError("Custom tracking requires its recorded OpenSpec implementation.")
 
 
 def scoped_spec_turn(function):
@@ -196,11 +246,32 @@ def _artifact_basis_current(root, artifact):
     return True
 
 
-def spec_artifact_revision_error(name):
+def _implementation_inputs_current(root, implementation):
+    from wairu.spec_openspec_schema import resolve_outputs
+    from wairu.specflow import SpecProject, SpecSettings
+
+    if not _artifact_basis_current(root, implementation):
+        return False
+    tracking = implementation["tracking"]
+    if tracking["pattern"] is None:
+        return True
+    project = SpecProject("openspec", root, SpecSettings(max_file_bytes=implementation["read_limit"],
+                                                        max_items=tracking["entry_limit"]))
+    try:
+        rows = resolve_outputs(project, Path(implementation["item"]), tracking["pattern"])
+        return sorted(row["path"] for row in rows) == tracking["paths"]
+    except (OSError, ValueError):
+        return False
+
+
+def spec_workflow_revision_error(name):
     scope = _SCOPE.get()
     artifact = scope.get("openspec_artifact") if scope and name in WRITE_TOOLS else None
     if artifact and not _artifact_basis_current(Path(scope["root"]), artifact):
         return "The OpenSpec schema, template or selector changed or could not be verified. Start a new workflow."
+    implementation = scope.get("openspec_implementation") if scope and (name in WRITE_TOOLS or name == "run_command") else None
+    if implementation and not _implementation_inputs_current(Path(scope["root"]), implementation):
+        return "The OpenSpec apply inputs or tracking file selection changed. Start a new workflow."
     return None
 
 
@@ -215,10 +286,12 @@ def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local:
         if ("required_check" not in scope or opening is None
                 or not matches_scoped_verifier_call(opening, {"name": name, "arguments": arguments})):
             return "Use the exact verifier and arguments pinned for this spec workflow."
-        return None
+        return spec_workflow_revision_error(name)
     root = Path(scope["root"])
     write = name in WRITE_TOOLS
     artifact = scope.get("openspec_artifact") if write else None
+    implementation = scope.get("openspec_implementation") if write else None
+    planning = {pin["path"] for pin in implementation["basis"]} if implementation else set()
     if name == "patch_files":
         files = arguments.get("files")
         if not isinstance(files, list) or any(
@@ -243,6 +316,12 @@ def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local:
             relative = path.relative_to(root)
         except (OSError, RuntimeError, ValueError):
             return "The requested path is outside the spec workflow project."
+        if implementation and (
+            relative.as_posix() in planning or relative.parts[:2] == ("openspec", "schemas")
+            or (relative.parts[:2] == ("openspec", "changes")
+                and relative.as_posix() not in implementation["tracking"]["paths"])
+        ):
+            return "This OpenSpec implementation can edit project files and its admitted trackers. Planning inputs are protected."
         if artifact:
             if not _matches_artifact(artifact, relative):
                 return "The requested edit is outside the selected OpenSpec artifact output."
@@ -252,7 +331,7 @@ def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local:
             relative.is_relative_to(Path(directory)) for directory in scope["directories"]
         ))):
             return "The requested edit is outside the admitted spec workflow artifacts."
-    if artifact and (problem := spec_artifact_revision_error(name)):
+    if (artifact or implementation) and (problem := spec_workflow_revision_error(name)):
         return problem
     if name == "glob":
         pattern = arguments.get("pattern", "")

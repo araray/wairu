@@ -85,6 +85,54 @@ def _change_files(project, item):
     return sorted(files)
 
 
+def output_paths(project, item, pattern, *, candidates=None):
+    if _GLOB & set(pattern):
+        if candidates is None:
+            candidates = _change_files(project, item)
+        return [candidate for candidate in candidates if matches_output(candidate.relative_to(item), pattern)]
+    return [item / pattern]
+
+
+def resolve_outputs(project, item, pattern, *, candidates=None):
+    outputs = []
+    for path in output_paths(project, item, pattern, candidates=candidates):
+        if (data := project.read(path)) is not None:
+            outputs.append({"path": path.as_posix(), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    return outputs
+
+
+def valid_tracking(tracking, item):
+    if (not isinstance(tracking, dict) or tracking.keys() != {"pattern", "paths", "entry_limit"}
+            or type(tracking["entry_limit"]) is not int or tracking["entry_limit"] < 1
+            or not isinstance(tracking["paths"], list) or len(tracking["paths"]) > tracking["entry_limit"]):
+        return False
+    pattern, paths = tracking["pattern"], tracking["paths"]
+    if pattern is None:
+        return not paths
+    root = Path(item)
+    return (bool(paths) and relative_schema_path(pattern, pattern=True)
+            and all(relative_schema_path(path) and Path(path).is_relative_to(root) and Path(path) != root
+                    and ".git" not in Path(path).parts
+                    and Path(path).name.casefold() not in {"agents.md", "wairu.md", ".openspec.yaml"}
+                    and matches_output(Path(path).relative_to(root), pattern) for path in paths)
+            and paths == sorted(set(paths)))
+
+
+def _apply_plan(schema, rows):
+    config = schema.get("apply", {})
+    if not isinstance(config, dict) or ("apply" in schema and "requires" not in config):
+        raise SpecError("invalid_schema", "An explicit OpenSpec apply configuration needs a mapping with requires.")
+    required = config.get("requires", list(rows))
+    tracks = config.get("tracks")
+    instruction = config.get("instruction")
+    if (not isinstance(required, list) or not required or not all(isinstance(key, str) and key in rows for key in required)
+            or len(set(required)) != len(required)
+            or (tracks is not None and not relative_schema_path(tracks, pattern=True))
+            or (instruction is not None and not isinstance(instruction, str))):
+        raise SpecError("invalid_schema", "OpenSpec apply needs declared artifact IDs and a valid tracking path or null.")
+    return {"requires": required, "tracks": tracks, "instruction": instruction}
+
+
 def artifact_graph(project, item, name):
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise SpecError("invalid_schema", "Use a repository-local OpenSpec schema name.")
@@ -99,22 +147,27 @@ def artifact_graph(project, item, name):
     if not isinstance(schema, dict) or schema.get("name") != name:
         raise SpecError("invalid_schema", "The OpenSpec schema name must match its local directory.")
     rows = _artifact_rows(project, schema, path)
-    files = _change_files(project, item) if any(_GLOB & set(row["output"]) for row in rows.values()) else []
+    apply = _apply_plan(schema, rows)
+    patterns = [row["output"] for row in rows.values()]
+    if apply["tracks"]:
+        patterns.append(apply["tracks"])
+    files = _change_files(project, item) if any(_GLOB & set(pattern) for pattern in patterns) else []
+    skip_specs = project.metadata(item / ".openspec.yaml").get("skip_specs") is True
     done = set()
+    skipped = set()
     for row in rows.values():
-        if _GLOB & set(row["output"]):
-            candidates = [candidate for candidate in files if matches_output(candidate.relative_to(item), row["output"])]
-        else:
-            candidates = [item / row["output"]]
-        outputs = []
-        for candidate in candidates:
-            if (data := project.read(candidate)) is not None:
-                outputs.append({"path": candidate.as_posix(), "bytes": len(data),
-                                "sha256": hashlib.sha256(data).hexdigest()})
+        outputs = resolve_outputs(project, item, row["output"], candidates=files)
         row["files"] = outputs
         if outputs:
             done.add(row["id"])
+        elif skip_specs and row["output"].startswith("specs/"):
+            skipped.add(row["id"])
+    satisfied = done | skipped
     for row in rows.values():
-        row["status"] = ("done" if row["id"] in done else "ready" if done.issuperset(row["requires"]) else "blocked")
+        identity = row["id"]
+        row["status"] = ("done" if identity in done else "skipped" if identity in skipped else
+                         "ready" if satisfied.issuperset(row["requires"]) else "blocked")
+    apply["missing"] = [identity for identity in apply["requires"] if identity not in satisfied]
+    apply["tracking_files"] = resolve_outputs(project, item, apply["tracks"], candidates=files) if apply["tracks"] else []
     return {"name": name, "version": schema["version"], "path": path.as_posix(),
-            "sha256": hashlib.sha256(raw).hexdigest(), "artifacts": list(rows.values())}
+            "sha256": hashlib.sha256(raw).hexdigest(), "artifacts": list(rows.values()), "apply": apply}

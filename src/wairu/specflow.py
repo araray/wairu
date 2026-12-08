@@ -216,8 +216,10 @@ class SpecProject:
                 metadata["unsupported"].remove("schema")
         names = OPEN_SPEC_ARTIFACTS if self.framework == "openspec" else SPEC_KIT_ARTIFACTS
         paths = [path / name for name in names]
+        trackers = set()
         if graph:
-            paths = sorted({Path(row["path"]) for artifact in graph["artifacts"] for row in artifact["files"]})
+            trackers = {Path(row["path"]) for row in graph["apply"]["tracking_files"]}
+            paths = sorted(trackers | {Path(row["path"]) for artifact in graph["artifacts"] for row in artifact["files"]})
         elif self.framework == "openspec":
             paths.extend(path / "specs" / name / "spec.md" for name in self.directories(path / "specs"))
         else:
@@ -235,15 +237,26 @@ class SpecProject:
                 continue
             artifacts.append({"path": source.as_posix(), "bytes": len(data),
                               "sha256": hashlib.sha256(data).hexdigest()})
-            if source.name == "tasks.md":
-                tasks = task_counts(data.decode("utf-8"))
+            if (source in trackers if graph else source.name == "tasks.md"):
+                try:
+                    counts = task_counts(data.decode("utf-8"))
+                except UnicodeDecodeError:
+                    issues.append({"code": "invalid_tracker", "path": source.as_posix()})
+                else:
+                    if tasks is None:
+                        tasks = counts
+                    else:
+                        tasks = {key: tasks[key] + counts[key] for key in tasks}
             if re.search(rb"^(?:<{7}|>{7})(?:[ \t]|$)", data, re.MULTILINE):
                 issues.append({"code": "conflict_markers", "path": source.as_posix()})
         result = {"id": path.name, "path": path.as_posix(), "artifacts": artifacts,
                   "tasks": tasks, "issues": issues, **metadata}
         if graph:
             result["artifact_graph"] = graph
-            result["planning_complete"] = all(row["status"] == "done" for row in graph["artifacts"])
+            result["planning_complete"] = all(row["status"] in {"done", "skipped"} for row in graph["artifacts"])
+            apply = graph["apply"]
+            apply["state"] = ("blocked" if apply["missing"] or (apply["tracks"] and not (tasks or {}).get("total"))
+                              else "all_done" if tasks and tasks["completed"] == tasks["total"] else "ready")
         elif self.framework == "openspec":
             observed = {Path(artifact["path"]).name for artifact in artifacts}
             result["planning_complete"] = set(OPEN_SPEC_ARTIFACTS).issubset(observed) and (
@@ -391,6 +404,9 @@ def display_status(snapshot: dict) -> str:
             if graph := item.get("artifact_graph"):
                 states = " · ".join(f"{row['id']} {row['status']}" for row in graph["artifacts"])
                 lines.append(f"    Schema {graph['name']}@{graph['version']} · {states}")
+                missing = ", ".join(graph["apply"]["missing"])
+                tail = f" · missing {missing}" if missing else ""
+                lines.append(f"    Apply · {graph['apply']['state'].replace('_', ' ')}{tail}")
             if check := item.get("verification"):
                 lines.append(f"    Last verifier · {required_check_summary(check)} · turn {check['turn_id']}")
                 task_completion = check.get("task_completion")
@@ -398,7 +414,8 @@ def display_status(snapshot: dict) -> str:
                     state = task_completion["status"].replace("_", " ")
                     lines.append(f"    Required checklist at turn close · {state}.")
                 if check.get("tasks_revision") == "changed":
-                    lines.append("    tasks.md changed after the recorded check.")
+                    tracked = "Tracking files" if "task_paths" in check else "tasks.md"
+                    lines.append(f"    {tracked} changed after the recorded check.")
                 message = {
                     "changed": "Verifier inputs changed after the recorded check.",
                     "changed_during_check": "Verifier inputs changed during the recorded check.",

@@ -82,12 +82,13 @@ def _file_input(path: Path, remaining: int, deadline: float) -> tuple[int | None
         return None, None, 0
 
 
-def observe_check_inputs(root: Path, scope: dict, task_path: str) -> str | None:
+def observe_check_inputs(root: Path, scope: dict, required_paths: str | tuple[str, ...]) -> str | None:
     """Return only a complete fingerprint. A failed scan supplies no evidence."""
     deadline = monotonic() + scope["seconds"]
     try:
         paths = set(scope["paths"]) if scope["paths"] else _git_paths(root, scope, deadline)
-        paths.add(task_path)
+        required = {required_paths} if isinstance(required_paths, str) else set(required_paths)
+        paths.update(required)
         if len(paths) > scope["max_paths"] or any(not valid_check_path(path) for path in paths):
             return None
         remaining = scope["max_bytes"]
@@ -100,7 +101,7 @@ def observe_check_inputs(root: Path, scope: dict, task_path: str) -> str | None:
                 return None
             remaining -= read
             rows.append((path, mode, digest))
-        if not scope["paths"] and _git_paths(root, scope, deadline) | {task_path} != paths:
+        if not scope["paths"] and _git_paths(root, scope, deadline) | required != paths:
             return None
         return contract_digest(rows) if monotonic() < deadline else None
     except (OSError, RuntimeError, ValueError, OverflowError):

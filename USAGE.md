@@ -14033,6 +14033,14 @@ Wairu checks the schema, template and selector revisions before admitting
 a write to that output. After the artifact exists, the next invocation
 can select its dependent work.
 
+Use `/opsx:apply --item CHANGE` to implement a change that uses a local
+custom schema. The schema's `apply.requires` determines when implementation
+can start. If `apply.tracks` is a glob, Wairu records every matching
+checklist and follows those exact files through approval, verification and
+resume. A schema with `tracks: null` can still use a verifier for the
+implementation. Use `--allow-incomplete-tasks` if a project-wide setting
+would otherwise require a checklist for that run.
+
 From the project root, `spec run openspec apply` and `spec run speckit implement`
 accept `--require-check COMMAND` to pin a single local verifier and reserve a
 tool round for it. Specify `--check-timeout SECONDS` to pin the timeout, or use

@@ -2640,10 +2640,11 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded shell resource usage")
             if "spec_tasks_sha256" in body:
-                from wairu.spec_verification import valid_task_digest
+                from wairu.spec_verification import task_file_paths, valid_task_digest
 
+                item = self.opened.get("spec_workflow_scope", {}).get("verification_item")
                 if ("shell_completion" not in body or foreground_job
-                        or not self.opened.get("spec_workflow_scope", {}).get("verification_item")
+                        or not item or not task_file_paths(item)
                         or not valid_task_digest(body["spec_tasks_sha256"])):
                     raise ValueError("Spec task evidence needs a settled local verifier receipt")
             if "spec_check_inputs" in body:
