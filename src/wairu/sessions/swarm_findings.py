@@ -85,6 +85,8 @@ def finding_prompt(policy, ranges, review=None):
         statement = f'- {check["id"]}: {check["question"]} Allowed citation ranges are {ranges_text}.'
         if "literal" in check:
             statement += ' Include "value".'
+            if check["literal"] == check["literal"].strip():
+                statement += ' Omit leading and trailing whitespace in "value".'
         lines.append(statement)
     if review is not None:
         # Successful findings are valid answer examples. Keep ledger fields and

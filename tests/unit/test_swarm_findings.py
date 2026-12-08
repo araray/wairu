@@ -58,6 +58,13 @@ def test_repairs_project_checked_answers_and_remove_rejected_model_text():
     assert "private receipt" not in prompt and "private digest" not in prompt and _INJECTED not in prompt
 
 
+def test_finding_prompt_preserves_the_admitted_value_whitespace():
+    assert 'Omit leading and trailing whitespace in "value".' in finding_prompt(_POLICY, _RANGES)
+    indented = {**_POLICY, "checks": [{**_POLICY["checks"][0], "literal": "    100"}]}
+    assert 'Omit leading and trailing whitespace in "value".' not in finding_prompt(indented, _RANGES)
+    assert "    100" not in finding_prompt(indented, _RANGES)
+
+
 @pytest.mark.parametrize("fenced", [False, True])
 @pytest.mark.parametrize("note", [False, True])
 def test_finding_envelope_with_preface_and_completion_note_requires_admission(fenced, note):
