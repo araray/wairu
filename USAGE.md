@@ -3562,6 +3562,14 @@ window, or `match` to find a case-insensitive literal in those lines. The
 result identifies the historical revision. It requires the current
 reader grant, and the timeline links it to the source receipt and cut.
 
+Set `research_reference_bytes = 1200` to retain reopening arguments for
+archived passages, report pages, and job status when research feedback
+is covered by a handoff. The allowance applies at a follow-up's opening,
+during rolling compaction, and on a reactive retry. The worker uses its
+current research tool grants and can check reopened passage text against
+the original quote digest. The timeline reports the number of references
+retained. Zero disables the research footer.
+
 Use `swarm run --task ... --require-workspace-read PATH:FIRST-LAST` to
 require native evidence from a live workspace range. Repeat the option
 for additional ranges. Wairu pins their revisions at admission and
