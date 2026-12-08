@@ -129,6 +129,7 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                 config.write(
                     '\n[wairu.subagents]\nallow_tools=["read_file_lines"]\n'
                     'max_parallel=4\nmax_iterations_per_child=1\nmax_cost_per_child=0.004\n'
+                    '[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\nrolling_threshold_bytes=6000\n'
                 )
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         budget = None
@@ -303,6 +304,14 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             policy = opened["body"]["policy"]
             assert set(policy["readers"]) == {"read_file_lines"}
             assert (policy["parallel"], policy["iterations"], policy["cost_limit"]) == (4, 1, 0.004)
+            parent = next(journal.replay(str(workspace), "coding", turn))
+            compaction = parent["body"]["swarm_scope"]["worker_compaction"]
+            assert compaction["auto"] == "literal" and compaction["rolling_threshold_bytes"] == 6000
+            assert opened["body"]["worker_compaction"]["policy"] == compaction
+            config = Path(flags[1])
+            config.write_text(config.read_text().replace("rolling_threshold_bytes=6000", "rolling_threshold_bytes=9000"))
+            replay = run(entry, [*options, "--resume-turn", turn])
+            assert replay[-1]["replayed"] and replay[-1]["result"] == frames[-1]["result"]
         if profile == "buffered":
             [delivery] = roster["members"][0]["messages"]
             assert delivery["message_id"] == "first-buffered-correction"
@@ -338,7 +347,7 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                 if profile == "buffered" and ordinal == 1:
                     waiting = [row for row in member if row["type"] == "swarm.model.progress"
                                and row["attempt_at"] == starts[0]["at"]]
-                    assert any(row["state"] == "waiting" and row["http_state"] == "observed" for row in waiting)
+                    assert any(row["state"] == "waiting" and row.get("http_state") == "observed" for row in waiting)
                     assert all(row["worker_turn_id"] == starts[0]["worker_turn_id"]
                                and starts[0]["seq"] < row["seq"] < settles[0]["seq"] for row in waiting)
                 [proposed] = [row for row in member if row["type"] == "swarm.tool.proposed"]

@@ -432,6 +432,8 @@ def print_command(
         swarm_recovery = _headless_swarm_retry(swarm_retry, resume_turn) if swarm_retry is not None else None
         swarm_scope = None
         if swarm:
+            from wairu.sessions.swarm_compaction import worker_compaction_policy
+
             worker_route = f"pool:{pool}" if pool else None
             if budget and not pool:
                 if effective_provider and not effective_model:
@@ -439,7 +441,8 @@ def print_command(
                 if not effective_provider or not effective_model:
                     raise ValueError("Choose --model INSTANCE:MODEL or --pool for a budgeted swarm.")
                 worker_route = worker_grant(effective_provider, effective_model, None)
-            swarm_scope = headless_swarm_scope(budget, worker_route)
+            compaction = worker_compaction_policy(wairu_config.get("swarm_compaction", {}))
+            swarm_scope = headless_swarm_scope(budget, worker_route, compaction=compaction)
             validate_headless_swarm_scope(swarm_scope, budget, pool)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)

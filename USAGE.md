@@ -11918,6 +11918,12 @@ keeps worker receipt coordinates and does no model or tool work. Use
 A budgeted swarm uses the same budget as the parent and the selected route or
 pool. Use a profile without pre-tool or post-tool hooks for a headless swarm.
 
+Use `[wairu.swarm_compaction]` to compact settled history in the recorded
+reviewers. For example, set `auto = "literal"` and
+`rolling_threshold_tokens = 8000` to use local extractive handoffs. Wairu
+records the selected policy with the parent before the model starts its
+Swarm. A resumed parent and its saved Swarm retain that policy.
+
 Add `--trace-file review.jsonl --trace-workers --trace-context --trace-http`
 to capture each worker's prepared inputs, tool interactions, and provider
 exchanges. Worker captures are private files in `review.jsonl.workers/`. Use

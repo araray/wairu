@@ -26,10 +26,11 @@ from wairu.sessions.workflow_parent import (
 )
 
 
-def headless_swarm_scope(budget, route=None):
+def headless_swarm_scope(budget, route=None, *, compaction=None):
     return {
         "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
         "routes": [route] if route else [], "roles": [], "guarded_streams": budget is not None, "history": None,
+        **({"worker_compaction": compaction} if compaction else {}),
     }
 
 
@@ -38,7 +39,8 @@ def validate_headless_swarm_scope(scope, budget, pool):
     routes = scope["routes"]
     route = routes[0] if len(routes) == 1 else None
     if ((budget is not None) != (route is not None) or (pool and route != f"pool:{pool}")
-            or (not pool and route and route.startswith("pool:")) or scope != headless_swarm_scope(budget, route)):
+            or (not pool and route and route.startswith("pool:"))
+            or scope != headless_swarm_scope(budget, route, compaction=scope.get("worker_compaction"))):
         raise ValueError("Invalid headless swarm reader or spending scope")
 
 
@@ -264,7 +266,12 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             generation is not None and (index and index["generation"]) != generation
         ):
             raise ValueError("Worker code index differs from the recorded parent grant")
-        if (opened.get("worker_compaction") or {}).get("policy") != scope.get("worker_compaction"):
+        admitted_compaction = (opened.get("worker_compaction") or {}).get("policy")
+        granted_compaction = scope.get("worker_compaction")
+        if admitted_compaction and granted_compaction and "context_reserves" not in granted_compaction:
+            # Route defaults may supply reserves when the batch pins provider measurement.
+            admitted_compaction = {key: value for key, value in admitted_compaction.items() if key != "context_reserves"}
+        if admitted_compaction != granted_compaction:
             raise ValueError("Worker compaction differs from the recorded parent grant")
         if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth")):
             raise ValueError("Nested capacity or depth differs from the recorded parent grant")
