@@ -77,7 +77,8 @@ from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.swarm_worktrees import FRESH_EDIT_MISSING, REQUIRED_EDIT_MISSING, WORKTREE_EDITS
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
 from wairu.sessions.tool_outcomes import (
-    CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, TOOL_REJECTED, max_output_tokens_from_config, tool_outcome_ok,
+    CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, TOOL_REJECTED, format_tool_proposal_issue,
+    max_output_tokens_from_config, tool_outcome_ok,
 )
 
 logger = logging.getLogger(__name__)
@@ -720,6 +721,7 @@ class SubagentRunner:
         worker_output = None
         repair_input = None
         repair_focus = False
+        retrying_boundary_argument = False
         edit_retry_limit = (
             self._recorded_worker.required_edit_retry_turns
             if has_worktree_editor and self._recorded_worker and self._recorded_worker.engine is None
@@ -761,12 +763,14 @@ class SubagentRunner:
                     turn, worker_output, turn_admission = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
                         protocol=protocol, iteration_limit=iteration_limit,
+                        retrying_boundary_argument=retrying_boundary_argument,
                         edit_focus_read_rounds=(
                             focus_reads if focused_repair_turn or (edit_retries and not edit_recorded) else None
                         ),
                     )
                     repair_input = None
                     repair_focus = False
+                    retrying_boundary_argument = False
                 else:
                     turn = await dispatcher.run_turn(
                         message, instruction,
@@ -843,6 +847,19 @@ class SubagentRunner:
                 break
             if turn.tool_stop and not turn.draft_repair:
                 result.summary = text
+                if turn.boundary_argument_issue and turns < iteration_limit:
+                    from wairu.integrations.grimoire_runtime import bundled_runtime
+
+                    message = bundled_runtime().render(
+                        "wairu/subagents/continue_after_argument_rejection",
+                        continuation=self._continuation,
+                        assignment=self._initial_message(description),
+                        diagnosis=format_tool_proposal_issue(turn.boundary_argument_issue),
+                    )
+                    if finding_instruction:
+                        message = f"{message}\n\n{finding_instruction}"
+                    retrying_boundary_argument = True
+                    continue
                 if (
                     self._recorded_worker and self._checkout and turn.tool_stop == TOOL_REJECTED
                     and turn.tool_rejection_code == "output_limit" and turns < iteration_limit
@@ -1040,7 +1057,8 @@ class SubagentRunner:
         return session_id, instruction, prefix
 
     async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix,
-                                        iteration_limit, repair_input=None, protocol=None, edit_focus_read_rounds=None):
+                                        iteration_limit, repair_input=None, protocol=None, edit_focus_read_rounds=None,
+                                        retrying_boundary_argument=False):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -1089,6 +1107,7 @@ class SubagentRunner:
                         tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
                         tool_stop=receipts.closed.get("tool_stop"),
                         tool_rejection_code=issue.get("code"),
+                        boundary_argument_issue=receipts.boundary_argument_issue(),
                         tool_round_limit_reached=receipts.closed.get("tool_round_limit_reached"),
                         output_truncated=receipts.closed.get("output_truncated", False),
                         read_evidence=receipts.closed.get("read_evidence"),
@@ -1128,7 +1147,9 @@ class SubagentRunner:
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),
                     native_argument_repair_scope=(protocol or {}).get("native_argument_repair_scope", "selected"),
-                    retry_buffered_once=retry_buffered)
+                    retry_buffered_once=retry_buffered,
+                    retry_argument_at_boundary=(False if retrying_boundary_argument else
+                                                (protocol or {}).get("worker_retry_argument_at_boundary", True)))
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
                 if recorder and prefix:
@@ -1185,6 +1206,7 @@ class SubagentRunner:
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))
+                result.boundary_argument_issue = receipts.boundary_argument_issue()
             return result, output, receipts.opened
 
     async def _ensure_session(self, child_session_id: str) -> None:

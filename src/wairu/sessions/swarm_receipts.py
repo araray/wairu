@@ -41,6 +41,7 @@ from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_darwin import member_engine, validate_member_engines
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import (
+    SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
@@ -547,7 +548,8 @@ def _saved_worker_boundary(db, worker):
         turn = worker.turn(iteration)
         last = db.execute(
             """SELECT e.kind,json_extract(e.body,'$.read_evidence.verified') AS read_evidence_verified,
-                      json_extract(e.body,'$.finding_evidence') AS finding_evidence
+                      json_extract(e.body,'$.finding_evidence') AS finding_evidence,
+                      json_extract(e.body,'$.tool_stop') AS tool_stop
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
             (turn.id, worker.workspace, worker.parent),
@@ -560,6 +562,13 @@ def _saved_worker_boundary(db, worker):
                 report = json.loads(last["finding_evidence"])
                 if valid_finding_report(report, worker.finding_policy) and not findings_pass(report):
                     pending = SAVED_FINDING_CHECK
+            if last["tool_stop"] == TOOL_REJECTED:
+                try:
+                    turn.load_in(db)
+                except (KeyError, TypeError, ValueError):
+                    return None
+                if turn.boundary_argument_issue():
+                    pending = SAVED_ARGUMENT_REPAIR
             continue
         try:
             turn.load_in(db)
@@ -574,9 +583,10 @@ def _saved_worker_boundary(db, worker):
         retry = turn.pending_provider_retry or {}
         if retry.get("source") == "buffered_transport" or (worker.engine and retry.get("retry_generation")):
             return SAVED_PROVIDER_RETRY
-        if worker.checkout:
-            if last["kind"] == "turn.opened" and turn.tail == 1:
+        if last["kind"] == "turn.opened" and turn.tail == 1:
+            if pending == SAVED_ARGUMENT_REPAIR or worker.checkout:
                 return SAVED_WORKER_OPENING
+        if worker.checkout:
             if (turn.checked_summary and turn.checked_summary[0] == max(turn.steps, default=-1) + 1
                     and turn.inflight is None and not (turn.cancelled or turn.pending_provider_retry
                                                        or turn.archive_request or turn.context_retry_stop)):

@@ -20,6 +20,7 @@ SAVED_TOOL_REQUEST = "saved_tool_request"
 SAVED_CAPACITY_REQUEST = "saved_capacity_request"
 SAVED_PROVIDER_RETRY = "saved_provider_retry"
 SAVED_SYNTHESIS = "saved_synthesis"
+SAVED_ARGUMENT_REPAIR = "saved_argument_repair"
 SAVED_READ_CHECK = "saved_read_check"
 SAVED_FINDING_CHECK = "saved_finding_check"
 SAVED_DRAFT_CHECK = "saved_draft_check"
@@ -132,7 +133,7 @@ def needs_replay_authority(member):
     if (member["state"] == "started"
             and boundary not in {
                 "before_first_request", SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_TOOL_REQUEST, SAVED_SYNTHESIS,
-                SAVED_READ_CHECK, SAVED_FINDING_CHECK, SAVED_WORKER_COMPACTION, SAVED_WORKER_OPENING,
+                SAVED_ARGUMENT_REPAIR, SAVED_READ_CHECK, SAVED_FINDING_CHECK, SAVED_WORKER_COMPACTION, SAVED_WORKER_OPENING,
             }
             or member.get("sent_messages")):
         return True

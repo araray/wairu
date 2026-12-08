@@ -8,6 +8,7 @@ from uuid import UUID
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
@@ -121,6 +122,9 @@ def _worker_action(roster, member):
     elif member.get("dispatch_state") == SAVED_SYNTHESIS:
         action = "resume"
         reason = "The final reply is saved. Recover its pending tools-disabled summary retry."
+    elif member.get("dispatch_state") == SAVED_ARGUMENT_REPAIR:
+        action = "resume"
+        reason = "The previous proposal was rejected without effects. Resume for its saved argument correction."
     elif member.get("worktree"):
         action = "resume"
         reason = "Recover the worktree worker with its original effect receipts."

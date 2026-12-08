@@ -48,7 +48,7 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
-    output_limited_answer,
+    TOOL_REJECTED, output_limited_answer, valid_tool_proposal_issue,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.usage import nonnegative_usd
@@ -436,6 +436,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["native_argument_repair_hint"] is not True or self.worker.engine is not None
             ):
                 raise ValueError("A native argument repair hint requires a Lite worker")
+            if "retry_argument_at_boundary" in body and (
+                body["retry_argument_at_boundary"] is not True or self.worker.engine is not None
+                or body.get("tool_limit_synthesis") != CONTINUABLE_WORKER_SYNTHESIS_POLICY
+            ):
+                raise ValueError("Boundary argument repair requires a Lite worker with another iteration")
             if "native_argument_repair_scope" in body and (
                 body["native_argument_repair_scope"] != "selected"
                 or body.get("native_argument_repair_hint") is not True or self.worker.checkout is None
@@ -649,10 +654,26 @@ class RecordedWorkerTurn(CodingReceipts):
             self.load()
         return bool(exists)
 
+    def boundary_argument_issue(self) -> dict | None:
+        """Return a settled diagnostic eligible for a correction in the next iteration."""
+        if not self.opened.get("retry_argument_at_boundary") or (self.closed or {}).get("tool_stop") != TOOL_REJECTED:
+            return None
+        step = max(self.steps, default=-1)
+        if step < 0 or step != self.ordinary_tool_round_limit - 1:
+            return None
+        result = self.steps[step]
+        rejection = result.get("tool_rejection") or {}
+        issue = rejection.get("issue")
+        if (not result.get("calls") and rejection.get("repair") is False
+                and valid_tool_proposal_issue(issue) and issue["code"] == "argument_schema"):
+            return issue
+        return None
+
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
                    reasoning_tokens=0, retry_checked_summary=True, native_argument_repair_hint=True,
-                   native_argument_repair_scope="selected", retry_buffered_once=False) -> None:
+                   native_argument_repair_scope="selected", retry_buffered_once=False,
+                   retry_argument_at_boundary=False) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         if type(retry_checked_summary) is not bool:
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
@@ -662,6 +683,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.native_argument_repair_scope must be selected or full")
         if type(retry_buffered_once) is not bool:
             raise ValueError("wairu.protocol.worker_retry_buffered_once must be a boolean")
+        if type(retry_argument_at_boundary) is not bool:
+            raise ValueError("wairu.protocol.worker_retry_argument_at_boundary must be a boolean")
         context = {}
         if self.worker.compaction:
             from wairu.sessions.coding_handoff import handoff_pin
@@ -702,6 +725,9 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"reasoning_tokens": reasoning_tokens} if reasoning_tokens else {}),
             **({"checked_draft_summary_retry": True} if retry_checked_summary and self.can_retry_checked_summary() else {}),
             **({"native_argument_repair_hint": True} if native_argument_repair_hint and self.worker.engine is None else {}),
+            **({"retry_argument_at_boundary": True} if (
+                retry_argument_at_boundary and can_continue and self.worker.engine is None
+            ) else {}),
             **({"native_argument_repair_scope": "selected"} if (
                 native_argument_repair_scope == "selected" and native_argument_repair_hint
                 and self.worker.engine is None and self.worker.checkout is not None and not self.worker.peer_effects

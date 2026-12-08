@@ -2808,6 +2808,107 @@ main()
         ]
 
 
+@pytest.mark.parametrize("policy", ["restart-closed", "restart-opened", "disabled", "repeated"])
+def test_worker_repairs_settled_argument_rejection_at_iteration_boundary(tmp_path, policy):
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Saved source.\nNew source.\n")
+    (workspace / "guard.txt").write_text("Rejected group must never read this.\n")
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            messages = body["messages"]
+            step = len(self.requests) - 1
+            invalid_group = [
+                (f"discard-{step}", "read_file_lines", {"path": "guard.txt"}),
+                (f"invalid-{step}", "read_file_lines", {"path": "evidence.txt", "offset": "private-bad-value"}),
+            ]
+            if step == 0:
+                return "before", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+            saved = replacement.native_feedback(messages, "before")
+            assert json.loads(saved[-1][1])["lines"] == ["1|Saved source."]
+            if step == 1:
+                return invalid_group
+            assert not replacement.native_feedback(messages, "discard-1")
+            prompt = next(row["content"] for row in messages if row["role"] == "user"
+                          and "rejected before any of its calls ran" in row["content"])
+            assert "Call 2" in prompt and "Review the two source lines." in prompt
+            assert "private-bad-value" not in json.dumps(messages)
+            if step == 2:
+                return "corrected", "read_file_lines", {"path": "evidence.txt", "offset": 2, "limit": 1}
+            assert step == 3
+            corrected = replacement.native_feedback(messages, "corrected")
+            assert json.loads(corrected[-1][1])["lines"] == ["2|New source."]
+            if policy == "repeated":
+                return invalid_group
+            return "Verified both sources. GOAL_COMPLETE"
+
+    cutoff = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_at_closed_rejection(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if (os.environ["BOUNDARY_CUT"] == "restart-closed" and kind == "turn.closed"
+        and kwargs.get("tool_stop") == "invalid_tool_proposal"):
+        os._exit(74)
+    if (os.environ["BOUNDARY_CUT"] == "restart-opened" and kind == "turn.opened" and self.iteration == 1):
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_at_closed_rejection
+main()
+"""
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        env["BOUNDARY_CUT"] = policy
+        profile = Path(flags[1])
+        original = profile.read_text()
+        profile.write_text(
+            original + f"worker_retry_argument_at_boundary={'false' if policy == 'disabled' else 'true'}\n"
+            "[wairu.subagents]\nmax_iterations_per_child=3\nmax_tool_rounds_per_iteration=2\n"
+        )
+        common = [*flags[:2], "swarm"]
+        launch = ["run", "--task", "Review the two source lines.", "--model", f"deepseek:{replacement.MODEL}"]
+        restart = policy.startswith("restart")
+        code, expired, output, error = replacement.invoke(
+            sys.executable if restart else entry, [*(["-B", "-c", cutoff] if restart else []), *common, *launch],
+            env, workspace, 40,
+        )
+        assert code == (74 if restart else 0) and not expired, (error, script.failures, output)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        if restart:
+            assert len(script.requests) == 2
+            [batch] = journal.streams(str(workspace), "swarm")
+            [unfinished] = read_swarm(journal, str(workspace), batch["id"])["members"]
+            expected_boundary = "saved_argument_repair" if policy == "restart-closed" else "saved_worker_opening"
+            assert unfinished["dispatch_state"] == expected_boundary
+            profile.write_text(profile.read_text().replace("retry_argument_at_boundary=true",
+                                                           "retry_argument_at_boundary=false"))
+            code, expired, output, error = replacement.invoke(
+                entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 40,
+            )
+            assert code == 0 and not expired, (error.decode(), script.failures, output.decode())
+
+        assert len(script.requests) == (2 if policy == "disabled" else 4) and not script.failures
+        [member] = json.loads(output)["members"]
+        assert member["state"] == ("completed" if restart else "failed")
+        assert member["result"]["iterations"] == (1 if policy == "disabled" else 2)
+        events = [row for stream in journal.streams(str(workspace), "swarm-turn")
+                  for row in journal.replay(str(workspace), "swarm-turn", stream["id"])]
+        assert sum(row["kind"] == "tool.result" for row in events) == (1 if policy == "disabled" else 2)
+        openings = [row["body"] for row in events if row["kind"] == "turn.opened"]
+        assert sum(row.get("retry_argument_at_boundary") is True for row in openings) == int(policy != "disabled")
+        if policy != "disabled":
+            [correction] = [row for row in openings if "rejected before any of its calls ran" in row["prompt"]]
+            assert "retry_argument_at_boundary" not in correction
+
+
 @pytest.mark.parametrize(("native", "interrupted", "with_reads"), [
     (False, False, False), (False, True, False), (True, False, False), (False, False, True), (False, True, True),
 ], ids=["buffered-settled", "buffered-owner-killed", "native-settled", "coverage-settled", "coverage-owner-killed"])

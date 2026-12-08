@@ -2209,6 +2209,7 @@ class ToolTurnResult:
     checked_summary_finish: str | None = None
     darwin_host_handoff: bool = False
     tool_rejection_code: str | None = None
+    boundary_argument_issue: dict[str, Any] | None = None
 
 
 def direct_output_token_options(llmcore, instance, model, output_limit, *, reasoning_tokens=0) -> dict[str, Any]:
