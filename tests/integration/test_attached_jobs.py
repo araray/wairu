@@ -30,7 +30,8 @@ def _anchor(journal, workspace, owner):
     return turn
 
 
-def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path):
+@pytest.mark.parametrize("managed_writer", [False, True], ids=["reader", "writer"])
+def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path, managed_writer):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
@@ -57,8 +58,14 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                             swarm_review={"batch": batch, "sha256": digest})["job_id"]
     review_stream = {"stream": batch, "workspace": str(workspace), "category": "swarm",
                      "parent": operator_parent(str(workspace))}
+    marker = {"version": 1, "sha256": digest}
+    roster = {"items": ["one", "two"], "operator_submission": marker}
+    if managed_writer:
+        assignment = uuid4().hex
+        marker.update(version=4, worktrees=[assignment])
+        roster["member_worktrees"] = [{"assignment": assignment}, None]
     journal.append(**review_stream, expected_tail=0, command="open", kind="batch.opened",
-                   body={"operator_submission": {"version": 1, "sha256": digest}, "items": ["one", "two"]})
+                   body=roster)
     try:
         with TemporaryDirectory(prefix="wairu-job-socket-") as directory, ExitStack() as stack:
             endpoint = Path(directory) / "host.sock"

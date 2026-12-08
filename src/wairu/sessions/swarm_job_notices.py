@@ -1,4 +1,4 @@
-"""Read committed reviewer completions through the owning conversation's job grants."""
+"""Read committed Swarm completions through the owning conversation's job grants."""
 
 from __future__ import annotations
 
@@ -23,8 +23,7 @@ _REVIEW_JOIN = """
 _REVIEW_SCOPE = """
     WHERE job.workspace=:workspace AND job.owner=:owner AND job.swarm_review IS NOT NULL
       AND batch.workspace=:workspace AND batch.category='swarm' AND batch.parent=:parent
-      AND (json_extract(opening.body,'$.operator_submission.version') IN (1,3)
-           OR (:with_saved_transcript AND json_extract(opening.body,'$.operator_submission.version')=4))
+      AND json_extract(opening.body,'$.operator_submission.version') IN (1,3,4)
       AND json_extract(opening.body,'$.operator_submission.sha256')=json_extract(job.swarm_review,'$.sha256')
 """
 _MEMBERS = _REVIEW_JOIN + """
@@ -64,9 +63,8 @@ def attach_review_job_store(db, jobs):
     return any(row["name"] == "swarm_review" for row in db.execute("PRAGMA local_job_store.table_info(local_jobs)"))
 
 
-def _review_scope(jobs, *, with_saved_transcript=False):
-    return {"workspace": jobs.workspace, "owner": jobs.owner, "parent": operator_parent(jobs.workspace),
-            "with_saved_transcript": with_saved_transcript}
+def _review_scope(jobs):
+    return {"workspace": jobs.workspace, "owner": jobs.owner, "parent": operator_parent(jobs.workspace)}
 
 
 def owned_background_batches(db, jobs, *, job_id=None):
@@ -128,7 +126,7 @@ def review_history(journal, jobs, before=None, limit=20, *, with_saved_transcrip
                             batch.id || '/' || json_extract(receipt.body,'$.ordinal')
                         ), :worker_prefix)=1)
                         GROUP BY receipt.rowid ORDER BY receipt.rowid DESC LIMIT :limit
-                    """, {**_review_scope(jobs, with_saved_transcript=with_saved_transcript),
+                    """, {**_review_scope(jobs), "with_saved_transcript": with_saved_transcript,
                           "before": before, "limit": limit + 1, "worker_prefix": worker_prefix}).fetchall()
         except (FileNotFoundError, UninitializedJournal):
             pass

@@ -577,6 +577,8 @@ def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="dee
 def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_path, monkeypatch, create_in_picker):
     from tempfile import TemporaryDirectory
 
+    from wairu.sessions.swarm_job_notices import review_notice_guidance, select_review_notices
+    from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
     from wairu.sessions.worktrees import Worktrees
 
     pytest.importorskip("avui")
@@ -703,6 +705,45 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             assert writer["role"]["id"] == coder
             assert "worktree" not in reviewer and reviewer["state"] == "completed"
             assert (checkout / "source.txt").read_text() == "after\n"
+
+            first = jobs.review_completions(0, limit=1)
+            assert first["has_more"]
+            second = jobs.review_completions(first["next_after"], limit=1)
+            rows = [*first["records"], *second["records"]]
+            assert not second["has_more"]
+            assert [(row["job_id"], row["batch_id"], row["member"], row["generation"], row["state"])
+                    for row in sorted(rows, key=lambda row: row["member"])] == [
+                (job["id"], job["swarm_batch"], 1, 1, "completed"),
+                (job["id"], job["swarm_batch"], 2, 1, "completed"),
+            ]
+            history = jobs.review_history(limit=1)
+            [latest] = history["records"]
+            assert latest["sequence"] == second["next_after"]
+            [earlier] = jobs.review_history(history["next_before"], limit=1)["records"]
+            assert earlier["sequence"] == first["next_after"]
+            assert earlier["receipt"] < latest["receipt"]
+            for row in (earlier, latest):
+                result = read_job_swarm_result(
+                    journal, jobs, job["id"], row["member"], row["generation"], receipt=row["receipt"],
+                )
+                assert result["receipt"] == row["receipt"]
+            notices = select_review_notices(
+                SimpleNamespace(journal=journal, workspace=jobs.workspace, review_notice_cursor=0), jobs,
+            )
+            assert notices == {"after": 0, "records": rows}
+            guidance = review_notice_guidance(rows, result_reader=True)
+            assert "member 1, generation 1: completed" in guidance
+            assert "Edited my checkout" not in guidance
+            usage = read_conversation_swarm_usage(journal, jobs.workspace, "owner")
+            batch_usage = read_swarm_usage(journal, jobs.workspace, job["swarm_batch"])
+            assert usage["background_batches"] == usage["batches"] == 1
+            for key in ("states", "usage_entries", "usage_samples", "input_tokens", "output_tokens"):
+                assert usage[key] == batch_usage[key]
+            assert usage["usage_entries"] == 4
+            other = ProcessJobs(journal, origin, "other-conversation")
+            assert other.review_completions(0)["records"] == [] and other.review_history()["records"] == []
+            assert read_conversation_swarm_usage(journal, jobs.workspace, other.owner) is None
+
             (checkout / "source.txt").write_text("later owner edit\n")
             peer.send(b"/tasks\r")
             peer.terminal(b"Esc chat")
