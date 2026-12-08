@@ -22,7 +22,7 @@ from wairu.sessions.swarm_index import parse_review_index
 from wairu.sessions.swarm_evidence import validate_required_reads
 from wairu.sessions.swarm_findings import validate_member_findings
 from wairu.sessions.swarm_member_limits import check_member_timeout
-from wairu.sessions.swarm_opening_sources import opening_source_specs, validate_opening_sources
+from wairu.sessions.swarm_opening_sources import opening_query_specs, opening_source_specs, validate_opening_sources
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     MemberRoute,
@@ -44,7 +44,7 @@ _FIELDS = {
     "member_engines", "resume_engines",
     "member_timeout_seconds", "require_edit", "member_required_edits",
     "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
-    "worker_generation_budget", "member_opening_sources",
+    "worker_generation_budget", "member_opening_sources", "member_opening_queries",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -308,6 +308,8 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             raise ValueError("Use explicit model and role fields for a writable swarm")
     if "member_opening_sources" in args:
         opening_source_specs(args["member_opening_sources"], args.get("member_worktrees"))
+    if "member_opening_queries" in args:
+        opening_query_specs(args["member_opening_queries"], args.get("member_worktrees"), args.get("code_index"))
     if "member_engines" in args:
         engines = args["member_engines"]
         if (
@@ -443,6 +445,7 @@ class OperatorSubmission:
     resume_engines: dict[str, str] | None = None
     worker_generation_budget: dict | None = None
     opening_sources: dict | None = None
+    opening_queries: dict | None = None
 
     @property
     def verification_run(self):
@@ -507,7 +510,10 @@ class OperatorSubmission:
                    member_required_edits=tuple(args.get("member_required_edits", ())),
                    worker_generation_budget=args.get("worker_generation_budget"),
                    opening_sources=opening_source_specs(args["member_opening_sources"], args.get("member_worktrees"))
-                   if "member_opening_sources" in args else None)
+                   if "member_opening_sources" in args else None,
+                   opening_queries=opening_query_specs(
+                       args["member_opening_queries"], args.get("member_worktrees"), args.get("code_index"),
+                   ) if "member_opening_queries" in args else None)
 
     def record(self):
         if self.tower_plan is not None:
@@ -657,7 +663,10 @@ def operator_admission(body, workspace):
             or ("member_worktrees" in body) != (marker["version"] == 4)):
         raise ValueError("Invalid operator swarm admission")
     if "opening_sources" in body:
-        validate_opening_sources(body["opening_sources"], member_worktrees(body), len(body.get("continuations", ())))
+        from wairu.sessions.swarm_index import reviewed_index
+
+        validate_opening_sources(body["opening_sources"], member_worktrees(body), len(body.get("continuations", ())),
+                                 reviewed_index(body))
     if "worker_generation_budget" in body:
         validate_worker_generation_budget(body["worker_generation_budget"], complete=True)
         if (body.get("budget_id") is not None or not body.get("worker_checkpoint")

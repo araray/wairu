@@ -1726,11 +1726,21 @@ class LocalSwarm:
                         required_edits=operator_marker.get("member_required_edits", ()),
                     )
                 opening_sources = {}
-                if _operator_submission and _operator_submission.opening_sources:
-                    from wairu.sessions.swarm_opening_sources import capture_opening_sources, opening_source_prompt
+                if _operator_submission and (_operator_submission.opening_sources or _operator_submission.opening_queries):
+                    from wairu.sessions.swarm_opening_sources import (
+                        capture_opening_sources,
+                        find_opening_sources,
+                        opening_source_prompt,
+                    )
 
+                    selections = _operator_submission.opening_sources or {}
+                    if _operator_submission.opening_queries:
+                        selections = await find_opening_sources(
+                            selections, _operator_submission.opening_queries, checkout_mounts, len(sources),
+                            self.plugin.config, index_reader, worktree_manifest["worktree_catalog"],
+                        )
                     opening_sources = await capture_opening_sources(
-                        _operator_submission.opening_sources, checkout_mounts, len(sources), self.plugin.config,
+                        selections, checkout_mounts, len(sources), self.plugin.config,
                     )
                     for position, excerpts in opening_sources.items():
                         prompts[int(position) - 1] += opening_source_prompt(excerpts)

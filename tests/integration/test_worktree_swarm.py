@@ -637,6 +637,7 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
     origin = tmp_path / "origin"
     origin.mkdir()
     (origin / "note.txt").write_text("Existing evidence.\nAdjacent private text.\n")
+    (origin / "badge.py").write_text("def statusBadge():\n    return 'INDEXED_PRIVATE_ADJACENT'\n")
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
@@ -658,6 +659,10 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
                 assert "> 1|Existing evidence." in messages[-1]["content"]
                 assert "Adjacent private text." not in messages[-1]["content"]
                 assert "Uncommitted replacement." not in messages[-1]["content"]
+                if opening_reads:
+                    assert "keyword generation " in messages[-1]["content"]
+                    assert "> 1|def statusBadge():" in messages[-1]["content"]
+                    assert "INDEXED_PRIVATE_ADJACENT" not in messages[-1]["content"]
             assert ("read_file_lines" in names) == (step < opening_reads)
             if step < opening_reads:
                 return "numbered", "read_file_lines", {"path": "note.txt", "limit": 1}
@@ -686,6 +691,8 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         profile = Path(flags[1])
         profile.write_text(profile.read_text() + f"required_edit_opening_read_rounds={opening_reads}\n")
+        if opening_reads:
+            profile.write_text(profile.read_text() + "\n[wairu.subagents]\nopening_query_lines=1\n")
 
         def cli(*args, cut=False):
             code, expired, output, error = fixture.invoke(
@@ -696,15 +703,22 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
 
         code, assignment, error = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "output.txt")
         assert code == 0, error
+        query = []
+        if opening_reads:
+            code, index, error = cli("index", "build", ".", "--keyword-only", "--foreground", "--collection", "opening")
+            assert code == 0 and index["status"] == "success", (error, index)
+            query = ["--code-index", f"opening@{index['generation']}", "--opening-query", "1=statusBadge"]
+            (origin / "badge.py").write_text("def originDirty():\n    return 'DIRTY'\n")
         (origin / "note.txt").write_text("Uncommitted replacement.\n")
         code, report, error = cli("swarm", "run", "--task", "Create output.txt containing Done.",
                                   "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
-                                  "--require-edit", "1", "--opening-source", "1=note.txt:1-1", cut=bool(opening_reads))
+                                  "--require-edit", "1", "--opening-source", "1=note.txt:1-1", *query,
+                                  cut=bool(opening_reads))
         if opening_reads:
-            assert code == -signal.SIGKILL and not script.requests
+            assert code == -signal.SIGKILL and not script.requests, error
             profile.write_text(profile.read_text().replace("required_edit_opening_read_rounds=1",
                                                            "required_edit_opening_read_rounds=false")
-                               + "\n[wairu.subagents]\nopening_source_max_bytes=1\n")
+                               + "opening_source_max_bytes=1\n")
             _, [batch], _ = cli("swarm", "list")
             _, recovery, _ = cli("swarm", "recovery", batch["id"])
             assert recovery["workers"][0]["retry_unknown"] is False
