@@ -17,13 +17,15 @@ from wairu.sessions.coding_receipts import (
     decide_interactive_approval,
 )
 from wairu.sessions.followups import ConversationFollowups
-from wairu.sessions.journal import JournalConflict, SessionJournal
+from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal
+from wairu.sessions.swarm_scheduling import RouteScheduler, bind_turn_schedule, observe_schedule_wait
 from wairu.sessions import turn_cancellation
 from wairu.sessions.turn_cancellation import (
     CancellationQueued,
     cancel_headless_turn,
     cancel_status,
     queue_cancel,
+    record_cancellation,
     run_cancellable,
 )
 
@@ -233,3 +235,73 @@ async def test_headless_cancellation_is_scoped_and_fences_future_work(tmp_path):
     assert await cancel_headless_turn(journal, workspace, turn.id, command, 2) == stopped
     turn.load()
     assert turn.status()["cancelled"]["sequence"] == 3 and not turn.closed
+
+
+async def test_headless_cancellation_and_route_retirement_share_a_commit(tmp_path, monkeypatch):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace)
+    await turn.add(
+        "turn.opened", "", version=2, prompt="Queued.", binding="profile", headless_cancellation=True,
+    )
+    await turn.add("attempt.started", "0", step=0)
+    scheduler = RouteScheduler(journal, workspace)
+    waiting_route, used_route = ("fixture", "busy"), ("fixture", "used")
+    scheduler.set_route_limit(*waiting_route, 1)
+    scheduler.set_route_limit(*used_route, 1)
+    peer_id = uuid4().hex
+    scheduler.start_generation(peer_id, 1)
+    peer = scheduler.bind(peer_id, 1, 1, scheduler.clock() + 60)
+    assert scheduler.poll("other-turn", peer, *waiting_route) == 0
+    waiting = asyncio.Event()
+    release_calls = []
+
+    def observe(provider, model, state):
+        if state == "queued":
+            waiting.set()
+
+    def separate_release(*args, **kwargs):
+        release_calls.append(args)
+        pytest.fail("A confirmed cancellation must retire the route in its own receipt")
+
+    def states():
+        with journal.transaction() as db:
+            return {row[0]: (row[1], row[2] is not None) for row in
+                    db.execute("SELECT model,state,started_at FROM swarm_slots WHERE batch=?", (turn.id,))}
+
+    with JournalWriter(journal, workspace, "", "coding", peer_id).claim(), turn.claim():
+        schedule = await bind_turn_schedule(scheduler, turn, scheduled=True)
+        assert scheduler.poll("started", schedule, *used_route) == 0
+
+        async def work():
+            with observe_schedule_wait(observe):
+                async with schedule.slot(*waiting_route):
+                    pytest.fail("The queued provider request ran after cancellation")
+
+        runner = asyncio.create_task(run_cancellable(turn, work))
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            monkeypatch.setattr(scheduler, "finish", separate_release)
+            request_id = uuid4().hex
+            queued = await cancel_headless_turn(journal, workspace, turn.id, request_id, turn.tail)
+            assert queued["state"] == "queued"
+            request, _ = await asyncio.wait_for(runner, 5)
+        finally:
+            if not runner.done():
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+
+        assert not release_calls
+        assert states() == {"used": ("active", True), "busy": ("queued", False)}
+        with journal.transaction(write=True) as db:
+            db.execute("""CREATE TRIGGER fail_cancel BEFORE INSERT ON events
+                WHEN NEW.kind='turn.cancelled' BEGIN SELECT RAISE(ABORT,'test receipt failure'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match="test receipt failure"):
+            await record_cancellation(turn, request)
+        assert states() == {"used": ("active", True), "busy": ("queued", False)}
+
+        with journal.transaction(write=True) as db:
+            db.execute("DROP TRIGGER fail_cancel")
+        await record_cancellation(turn, request)
+        assert states() == {"used": ("cancelled", True), "busy": ("cancelled", False)}
+        assert scheduler.snapshot(peer_id, 1)[0]["active"] == 1
+        assert turn.cancelled["command_id"] == request_id

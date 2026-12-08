@@ -158,6 +158,16 @@ def live_route_slots_in(db: Connection, workspace: str, batch: str) -> dict[int,
     } for row in rows}
 
 
+def retire_cancelled_turn_slots(db: Connection, workspace: str, turn: str) -> None:
+    """Retire the stopped turn's capacity tickets in its cancellation transaction."""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
+        db.execute(
+            """UPDATE swarm_slots SET state='cancelled', ended_at=?
+            WHERE workspace=? AND batch=? AND state IN ('queued','held','active')""",
+            (time.time(), workspace, turn),
+        )
+
+
 @dataclass(frozen=True)
 class _Admission:
     token: str
@@ -421,11 +431,12 @@ class RouteScheduler:
         self, batch: str, generation: int, member: int, deadline: float, *,
         check_admission: Callable[[Connection], None] | None = None,
         check_waiting: Callable[[Connection], None] | None = None,
+        cancel_retires_ticket: Callable[[], bool] | None = None,
         shared_only: bool = False,
     ) -> MemberSchedule:
         return MemberSchedule(
             self, batch, generation, member, deadline, check_admission=check_admission,
-            check_waiting=check_waiting, shared_only=shared_only,
+            check_waiting=check_waiting, cancel_retires_ticket=cancel_retires_ticket, shared_only=shared_only,
         )
 
     def _reap_dead(self, db, batches, now):
@@ -803,8 +814,18 @@ async def bind_turn_schedule(scheduler: RouteScheduler, receipts, *, scheduled: 
         if cancellation_requested_in(db, receipts.workspace, receipts.id):
             raise SchedulePaused("Cancellation is queued for this turn")
 
+    def cancelled_turn_retires_slot():
+        try:
+            with scheduler.journal.transaction(timeout=POLL_SECONDS) as db:
+                return cancellation_requested_in(db, receipts.workspace, receipts.id)
+        except OperationalError as exc:
+            if not _is_contention(exc):
+                raise
+            return False
+
     return scheduler.bind(
         receipts.id, generation, 1, float("inf"), check_admission=check_admission, check_waiting=check_admission,
+        cancel_retires_ticket=cancelled_turn_retires_slot if receipts.opened.get("headless_cancellation") else None,
         shared_only=True,
     )
 
@@ -829,6 +850,7 @@ class MemberSchedule:
     deadline: float
     check_admission: Callable[[Connection], None] | None = None
     check_waiting: Callable[[Connection], None] | None = None
+    cancel_retires_ticket: Callable[[], bool] | None = None
     shared_only: bool = False
     track_dispatch: bool = False
     request_start_seq: int | None = None
@@ -899,10 +921,15 @@ class MemberSchedule:
             if waiting:
                 observer(provider, model, "ended")
             try:
-                self.ended_before_admission = await _write(
-                    self.scheduler.journal, self.scheduler.finish, token, state, hint,
-                    share_cooldown=share_cooldown,
+                cancelled_with_turn = (
+                    state == "cancelled" and self.cancel_retires_ticket is not None
+                    and await asyncio.to_thread(self.cancel_retires_ticket)
                 )
+                if not cancelled_with_turn:
+                    self.ended_before_admission = await _write(
+                        self.scheduler.journal, self.scheduler.finish, token, state, hint,
+                        share_cooldown=share_cooldown,
+                    )
             except OperationalError as exc:
                 if not _is_contention(exc):
                     raise

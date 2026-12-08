@@ -182,6 +182,10 @@ async def record_cancellation(receipts, request):
     if not (receipts.closed or receipts.archived or receipts.cancelled):
         def bind(db):
             confirm_cancel(db, receipts.workspace, receipts.id, request)
+            if receipts.opened.get("headless_cancellation"):
+                from wairu.sessions.swarm_scheduling import retire_cancelled_turn_slots
+
+                retire_cancelled_turn_slots(db, receipts.workspace, receipts.id)
 
         await receipts.add("turn.cancelled", "", before_insert=bind, **request)
 
