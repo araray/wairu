@@ -7825,7 +7825,11 @@ class ToolDispatcher:
                             and not receipts.opened.get("editor_buffer_guard")
                             and (batch is not None or (expected_post and local_edit(tool_def)))
                             and proof and ("patch_files" in proof or "path" in proof)):
-                        authorize = receipts.worker.require_current if isinstance(receipts, RecordedWorkerTurn) else None
+                        authorize = None
+                        if isinstance(receipts, RecordedWorkerTurn):
+                            if receipts.cutoff is not None:
+                                receipts.cutoff.admit()
+                            authorize = receipts.worker.require_current
                         file_effect = FileEffectAdmission(receipts, step, call["id"], proof, authorize=authorize)
                     else:
                         await receipts.add_call(

@@ -6,6 +6,7 @@ from contextlib import contextmanager
 
 from wairu.plugins.patch_files import admit_file_stage
 from wairu.sessions.coding_receipts import UnsettledTurn
+from wairu.sessions.journal import JournalConflict, _is_contention
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.turn_cancellation import CancellationQueued, require_no_cancel
 from wairu.sessions.turn_pausing import HeadlessPauseQueued, require_no_pause
@@ -37,12 +38,26 @@ class FileEffectAdmission:
         turn = self.turn
         if self.sequence is not None:
             raise ValueError("This edit has already entered the filesystem writer")
+        record = {
+            "stream": turn.id, "workspace": turn.workspace, "parent": turn.parent, "category": turn.category,
+            "expected_tail": self.expected_tail, "command": f"effect.started/{self.key}", "kind": "effect.started",
+            "body": self.body,
+        }
         try:
-            self.sequence = turn.journal.append(
-                stream=turn.id, workspace=turn.workspace, parent=turn.parent, category=turn.category,
-                expected_tail=self.expected_tail, command=f"effect.started/{self.key}", kind="effect.started",
-                body=self.body, before_insert=self._check,
-            )
+            try:
+                self.sequence = turn.journal.append(**record, before_insert=self._check)
+            except sqlite3.OperationalError as exc:
+                if not _is_contention(exc):
+                    raise
+                # An already committed receipt bypasses append's before_insert
+                # callback. Recheck authority even on that recovery path.
+                with turn.journal.transaction(write=True) as db:
+                    self._check(db)
+                    sequence = turn.journal.append_in_transaction(db, **record)
+                    tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn.id,)).fetchone()[0]
+                    if tail != sequence:
+                        raise JournalConflict("The file write start is outside the current turn boundary")
+                self.sequence = sequence
         except (OSError, sqlite3.Error, ValueError, StopBeforeDispatch) as exc:
             self.failure = exc
             raise InterruptedError("File write admission failed") from exc
@@ -66,4 +81,10 @@ class FileEffectAdmission:
         if isinstance(self.failure, (CancellationQueued, HeadlessPauseQueued)):
             raise self.failure
         if self.failure is not None:
-            raise UnsettledTurn("file_admission_unavailable", "Could not record the approved file write") from self.failure
+            if _is_contention(self.failure):
+                detail = "The journal stayed busy recording the approved file write"
+            elif isinstance(self.failure, JournalConflict):
+                detail = "The recorded turn changed before the approved file write"
+            else:
+                detail = "Could not record the approved file write"
+            raise UnsettledTurn("file_admission_unavailable", detail) from self.failure

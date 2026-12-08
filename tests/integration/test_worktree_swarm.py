@@ -68,6 +68,38 @@ if busy_settlement := os.getenv("BUSY_DRAFT_SETTLEMENT"):
 
     SessionJournal.append = transient_settlement_lock
 
+if busy_file_admission := os.getenv("BUSY_FILE_ADMISSION"):
+    import sqlite3
+    from pathlib import Path
+    from wairu.sessions.file_effect import FileEffectAdmission
+    from wairu.sessions.journal import JournalConflict, SessionJournal
+
+    append = SessionJournal.append
+    check_admission = FileEffectAdmission._check
+    file_busy_injected = False
+
+    def fail_file_admission(self, **kwargs):
+        global file_busy_injected
+        proof = kwargs["body"].get("proof") or {}
+        native_file = kwargs["kind"] == "effect.started" and ("path" in proof or "patch_files" in proof)
+        if native_file and not file_busy_injected:
+            if busy_file_admission != "before":
+                append(self, **kwargs)
+            file_busy_injected = True
+            Path(os.environ["WAIRU_FILE_BUSY_MARKER"]).touch()
+            error = sqlite3.OperationalError("fixture SQLite lock at file admission")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        return append(self, **kwargs)
+
+    def check_after_busy(self, db):
+        check_admission(self, db)
+        if busy_file_admission == "authority-changed" and file_busy_injected:
+            raise JournalConflict("fixture changed the turn at file admission")
+
+    SessionJournal.append = fail_file_admission
+    FileEffectAdmission._check = check_after_busy
+
 if os.getenv("CUT_WORKTREE_MOVE_LINK"):
     from wairu.plugins import patch_files
 
@@ -1028,6 +1060,87 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
                 assert result["incomplete_draft"]["verification"]["state"] == "passed"
             if case != "tool-offer":
                 assert result["output_truncated"] is True
+
+
+@pytest.mark.parametrize("mode", ["before", "after", "batch", "authority-changed"])
+def test_worktree_file_admission_recovers_only_its_original_approved_write(tmp_path, mode):
+    from benchmarks import replacement as fixture
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "source")
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    marker, checked = tmp_path / "injected", tmp_path / "checked"
+    check = (
+        "from pathlib import Path\n"
+        "assert Path('assigned.txt').read_text() == 'verified\\n'\n"
+        + ("assert Path('other.txt').read_text() == 'second\\n'\n" if mode == "batch" else "")
+        + f"with Path({str(checked)!r}).open('a') as log: log.write('checked\\n')"
+    )
+    profile = tmp_path / "checks.toml"
+    profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=25\n'
+                       f'argv={json.dumps([sys.executable, "-B", "-c", check])}\n')
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                if mode == "batch":
+                    return "write", "patch_files", {"files": [
+                        {"path": "assigned.txt", "expected_revision": "absent", "content": "verified\n"},
+                        {"path": "other.txt", "expected_revision": "absent", "content": "second\n"},
+                    ]}
+                return "write", "patch_file", {
+                    "path": "assigned.txt", "old_string": "", "new_string": "verified\n", "expected_revision": "absent",
+                }
+            assert len(self.requests) == 2 and mode != "authority-changed"
+            [_, result] = fixture.native_feedback(body["messages"], "write")
+            assert json.loads(result[1])["draft_check"]["state"] == "passed"
+            return "The verified edit is ready. GOAL_COMPLETE"
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(BUSY_FILE_ADMISSION=mode, WAIRU_FILE_BUSY_MARKER=str(marker))
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
+
+        def command(*args):
+            code, expired, stdout, stderr = fixture.invoke(host, [*flags[:2], *args], env, origin, 90)
+            assert code == 0 and not expired and not script.failures, (stdout + stderr).decode(errors="replace")
+            return json.loads(stdout)
+
+        owns = ["--owns", "assigned.txt"] + (["--owns", "other.txt"] if mode == "batch" else [])
+        assignment = command("worktree", "create", str(checkout), "--target", "main", *owns,
+                             "--require-verification", "--verifier-profile", str(profile))["assignment"]
+        report = command("swarm", "run", "--task", "Write the assigned files.", "--model", f"deepseek:{fixture.MODEL}",
+                         "--worktree", f"1={assignment}", "--draft-check", "1=candidate", "--require-edit", "1")
+        [member] = report["members"]
+        result = member["result"]
+        assert marker.is_file()
+        assert not (origin / "assigned.txt").exists()
+        journal = Path(env["XDG_DATA_HOME"]) / "wairu/journal/sessions.sqlite3"
+        with sqlite3.connect(journal) as db:
+            assert db.execute("SELECT count(*) FROM events WHERE kind='effect.started'").fetchone()[0] == 1
+        if mode == "authority-changed":
+            assert member["state"] == "failed" and result["recovery_state"] == "file_admission_unavailable"
+            assert result.get("worktree_writes", 0) == 0
+            assert not (checkout / "assigned.txt").exists() and not checked.exists()
+            assert len(script.requests) == 1
+        else:
+            assert member["state"] == "completed" and result["verified_draft"]["state"] == "passed"
+            assert result["worktree_writes"] == 1 and checked.read_text() == "checked\n"
+            assert (checkout / "assigned.txt").read_text() == "verified\n"
+            assert len(script.requests) == 2
 
 
 @pytest.mark.parametrize(("finish", "cutoffs"), [("length", 1), ("length", 2), ("content_filter", 1)])
