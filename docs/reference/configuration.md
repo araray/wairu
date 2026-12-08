@@ -236,6 +236,14 @@ rejection feedback. Set
 to keep the top-level labels only. The worker's recorded policy
 controls recovery after restart.
 
+Set `wairu.protocol.focused_revision_read_retry = false` to disable
+a focused managed writer's one-request recovery from a stale file
+revision. By default, a native edit or multi-file patch rejected before
+approval can reopen the numbered reader for the stale source path.
+This shares the focused anchor recovery allowance and requires both a
+positive opening read allowance and room for a fresh edit afterward.
+Resumed workers use the recorded policy.
+
 For the built-in direct managed worktree follow-up policy, Wairu allows
 8,192 UTF-8 bytes of numbered source in the opening history handoff. When
 a saved check identifies a failing line, Wairu prioritizes exact saved

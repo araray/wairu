@@ -30,6 +30,7 @@ from typing import Any, Optional
 from wairu.plugins.patch_files import PreparedFile
 from wairu.plugins.text_edits import (
     EditReadLocation,
+    StaleProposalRevision,
     apply_text_edits,
     byte_revision,
     canonical_file_revision,
@@ -207,7 +208,10 @@ def bind_mutation_revision(arguments: dict[str, Any], preview: MutationPreview) 
         raise ValueError("The file preview has no revision")
     requested = arguments.get("expected_revision")
     if requested and (not isinstance(requested, str) or canonical_file_revision(requested) != preview.revision):
-        raise ValueError("Stale file revision: re-read the file before editing")
+        raise StaleProposalRevision(
+            "Stale file revision: re-read the file before editing",
+            arguments.get("path") if preview.revision != "absent" else None,
+        )
     return {**arguments, "path": preview.path, "expected_revision": preview.revision}
 
 

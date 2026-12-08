@@ -27,6 +27,14 @@ class EditReadLocation:
 REVISIONED_TEXT_FEEDBACK = "revisioned_text_v1"
 
 
+class StaleProposalRevision(ValueError):
+    """An edit proposal failed a revision check before any approval or write."""
+
+    def __init__(self, message: str, read_path: str | None = None):
+        super().__init__(message)
+        self.read_path = read_path
+
+
 def byte_revision(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 

@@ -45,8 +45,8 @@ async def add(self, kind, key, **body):
         os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_TOOL_CORRECTION") and (body.get("tool_rejection") or {}).get("repair"):
         os.killpg(os.getpid(), signal.SIGKILL)
-    if (os.getenv("CUT_ANCHOR_READ") and kind == "tool.result"
-        and body["result"].get("error_code") == "focused_anchor_read"):
+    if (os.getenv("CUT_FOCUSED_READ") and kind == "tool.result"
+        and body["result"].get("error_code") == os.getenv("CUT_FOCUSED_READ")):
         os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_FOCUSED_OPENING") and kind == "turn.opened" and "required_edit_opening_read_rounds" in body:
         os.killpg(os.getpid(), signal.SIGKILL)
@@ -737,14 +737,37 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
         assert "Adjacent private text." not in saved["text"]
 
 
-@pytest.mark.parametrize("case", ["restart", "patch", "different-path", "disabled"])
+@pytest.mark.parametrize("case", [
+    "restart", "patch", "different-path", "disabled",
+    "stale-single", "stale-batch", "stale-restart", "stale-disabled",
+])
 def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
 
     origin = tmp_path / "origin"
     origin.mkdir()
     (origin / "assigned.txt").write_text("Unrelated first line.\nExact existing anchor.\n")
-    (origin / "other.txt").write_text("Another file in the ordinary workspace.\n")
+    other_text = "Another file in the ordinary workspace.\n"
+    (origin / "other.txt").write_text(other_text)
+    stale = case.startswith("stale-")
+    batch_edit = case in {"stale-batch", "stale-restart", "stale-disabled"}
+    other_edit = {
+        "path": "other.txt", "expected_revision": byte_revision(other_text.encode()),
+        "edits": [{"old": "Another file", "new": "Updated file"}],
+    }
+
+    def assigned_edit(revision):
+        return {
+            "path": "assigned.txt", "expected_revision": revision,
+            "edits": [{"old": "Exact existing anchor.", "new": "Updated anchor."}],
+        }
+
+    def revision_edit(call_id, revision):
+        if batch_edit:
+            return call_id, "patch_files", {"files": [other_edit, assigned_edit(revision)]}
+        return call_id, "edit_file", assigned_edit(revision)
+
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
@@ -764,6 +787,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 return "opening", "read_file_lines", {"path": "assigned.txt", "offset": 1, "limit": 1}
             if step == 3:
                 assert "read_file_lines" not in catalog
+                if stale:
+                    return revision_edit("stale", "sha256:" + "f" * 64)
                 if case == "patch":
                     return "stale", "patch_file", {"path": "assigned.txt", "old_string": "Retired anchor.",
                                                    "new_string": "Updated anchor."}
@@ -771,8 +796,13 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                                               "edits": [{"old": "Retired anchor.", "new": "Updated anchor."}]}
             if step == 4:
                 pair = fixture.native_feedback(messages, "stale")
-                assert "Retired anchor" not in pair[-1][1]
-                if case == "disabled":
+                assert (checkout / "other.txt").read_text() == other_text
+                assert (checkout / "assigned.txt").read_text().splitlines()[1] == "Exact existing anchor."
+                if stale:
+                    assert "revision" in pair[-1][1]
+                else:
+                    assert "Retired anchor" not in pair[-1][1]
+                if case in {"disabled", "stale-disabled"}:
                     assert "read_file_lines" not in catalog and "One read_file_lines call" not in pair[-1][1]
                     return "NEEDS_ESCALATION: The exact anchor is missing."
                 assert "One read_file_lines call" in pair[-1][1]
@@ -787,6 +817,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 pair = fixture.native_feedback(messages, "reopened")
                 read = json.loads(pair[-1][1])
                 assert read["lines"] == ["2|Exact existing anchor."]
+                if stale:
+                    return revision_edit("fixed", read["revision"])
                 return "fixed", "patch_file", {"path": "assigned.txt", "old_string": "Exact existing anchor.",
                                                "new_string": "Updated anchor.", "expected_revision": read["revision"]}
             assert step == 6
@@ -800,39 +832,45 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         profile = Path(flags[1])
         profile.write_text(profile.read_text() + f"focused_anchor_read_retry={str(case != 'disabled').lower()}\n"
+                           f"focused_revision_read_retry={str(case != 'stale-disabled').lower()}\n"
                            "[wairu.subagents]\nrequired_edit_retry_turns=1\nmax_tool_rounds_per_iteration=5\n")
         checkout = tmp_path / "writer"
 
         def cli(*args, cut=False):
             code, expired, output, error = fixture.invoke(
-                host, [*flags[:2], *args], {**env, **({"CUT_ANCHOR_READ": "1"} if cut else {})}, origin, 60,
+                host, [*flags[:2], *args], {**env, **({"CUT_FOCUSED_READ": cut} if cut else {})}, origin, 60,
             )
             assert not expired and not script.failures, (error.decode(), script.failures, output.decode())
             return code, json.loads(output) if output else None, error.decode()
 
         code, assignment, error = cli("worktree", "create", str(checkout), "--target", "main",
-                                      "--owns", "assigned.txt")
+                                      "--owns", "assigned.txt", "--owns", "other.txt")
         assert code == 0, error
+        repair = "focused_revision_read" if stale else "focused_anchor_read"
+        restart = case in {"restart", "stale-restart"}
         code, result, error = cli("swarm", "run", "--task", "Update the second line of assigned.txt.",
                                   "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
-                                  "--require-edit", "1", cut=case == "restart")
-        if case == "restart":
+                                  "--require-edit", "1", cut=repair if restart else False)
+        if restart:
             assert code == -signal.SIGKILL and len(script.requests) == 3
-            profile.write_text(profile.read_text().replace("focused_anchor_read_retry=true",
-                                                           "focused_anchor_read_retry=false"))
+            profile.write_text(profile.read_text().replace(f"{repair}_retry=true", f"{repair}_retry=false"))
             _, [batch], _ = cli("swarm", "list")
             _, recovery, _ = cli("swarm", "recovery", batch["id"])
             assert recovery["workers"][0]["retry_unknown"] is False
             code, result, error = cli("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         assert code == 0, error
         [member] = result["members"]
-        complete = case in {"restart", "patch"}
+        complete = case in {"restart", "patch", "stale-single", "stale-batch", "stale-restart"}
         assert member["state"] == ("completed" if complete else "failed")
         assert len(script.requests) == (6 if complete else 5 if case == "different-path" else 4)
         assert (checkout / "assigned.txt").read_text().splitlines()[1] == (
             "Updated anchor." if complete else "Exact existing anchor."
         )
         assert (origin / "assigned.txt").read_text().splitlines()[1] == "Exact existing anchor."
+        assert (checkout / "other.txt").read_text() == (
+            other_text.replace("Another file", "Updated file") if complete and batch_edit else other_text
+        )
+        assert (origin / "other.txt").read_text() == other_text
 
 
 @pytest.mark.parametrize(("reason", "retry", "recover"), [

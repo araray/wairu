@@ -17,7 +17,13 @@ from threading import Event, Lock
 from time import monotonic
 from uuid import uuid4
 
-from wairu.plugins.text_edits import apply_text_edits, byte_revision, canonical_file_revision, decode_editable
+from wairu.plugins.text_edits import (
+    StaleProposalRevision,
+    apply_text_edits,
+    byte_revision,
+    canonical_file_revision,
+    decode_editable,
+)
 from wairu.plugins.workspace import open_canonical_directory
 
 PATCH_FILES = "patch_files"
@@ -435,7 +441,7 @@ def _open_target(path: Path, *, allow_missing_parent: bool = False):
             yield _Target(path, parent)
 
 
-def _read_operand(raw, expected, resolve, seen, root, *, allow_missing_parent=False):
+def _read_operand(raw, expected, resolve, seen, root, *, allow_missing_parent=False, reread_source=True):
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("A patch file requires a path")
     path = _path(resolve, str(root / Path(raw).expanduser()) if root is not None else raw)
@@ -447,7 +453,7 @@ def _read_operand(raw, expected, resolve, seen, root, *, allow_missing_parent=Fa
     with _open_target(path, allow_missing_parent=allow_missing_parent) as target:
         data, mode = (None, None) if target is None else target.read()
     if expected != ("absent" if data is None else byte_revision(data)):
-        raise ValueError(f"Stale file revision: {path}")
+        raise StaleProposalRevision(f"Stale file revision: {path}", raw if data is not None and reread_source else None)
     return path, data, mode
 
 
@@ -485,7 +491,7 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
                                            allow_missing_parent=create_parents)
         move_to = None
         if "move_to" in spec:
-            move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen, root)
+            move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen, root, reread_source=False)
             if "edits" in spec:
                 moved = _edit_bytes(before, spec["edits"], path)
             else:

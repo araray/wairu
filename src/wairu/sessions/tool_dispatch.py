@@ -73,7 +73,7 @@ from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import guard_directory_retry, observe_write_images
-from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK
+from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, StaleProposalRevision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
@@ -227,6 +227,7 @@ from wairu.sessions.tool_outcomes import (
     FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     FOCUSED_ANCHOR_READ,
+    FOCUSED_REVISION_READ,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
     NAMED_EDIT_FIELDS_POLICIES,
@@ -3733,7 +3734,9 @@ class ToolDispatcher:
         llmcore_tools = active_catalog(advertised)
         focused_reader = next(
             (tool for tool in llmcore_tools or () if tool.name == "read_file_lines"), None,
-        ) if worker_turn and worker_turn.opened.get("focused_anchor_read_retry") else None
+        ) if worker_turn and (
+            worker_turn.opened.get("focused_anchor_read_retry") or worker_turn.opened.get("focused_revision_read_retry")
+        ) else None
         tool_inventory = (
             self._tool_inventory_rows(tool_entries, deferred.definitions if deferred else ())
             if receipts and receipts.stream_category == "coding" else None
@@ -3885,6 +3888,8 @@ class ToolDispatcher:
                 runtime["native_argument_repair_scope"] = worker_turn.opened["native_argument_repair_scope"]
             if worker_turn and worker_turn.opened.get("native_argument_nested_repair_hint"):
                 runtime["native_argument_nested_repair_hint"] = True
+            if worker_turn and worker_turn.opened.get("focused_revision_read_retry"):
+                runtime["focused_revision_read_retry"] = True
             if worker_turn and worker_turn.opened.get("worker_retry_buffered_once"):
                 from llmcore.providers.vllm_provider import VLLMProvider
 
@@ -4135,15 +4140,15 @@ class ToolDispatcher:
                             )
                         except (OSError, ValueError) as exc:
                             raise UnsettledTurn("draft_check_changed", str(exc)) from exc
-            anchor_read_path = None
+            focused_read_path = None
             if (
                 focused_reader is not None and llmcore_tools and not verifier_round and not tool_stall
-                and self._focused_anchor_reader(tool_entries, worker_turn)
+                and self._focused_edit_reader(tool_entries, worker_turn)
             ):
-                anchor_read_path = worker_turn.focused_anchor_read_path(_round)
-                if anchor_read_path:
+                focused_read_path = worker_turn.focused_edit_read_path(_round)
+                if focused_read_path:
                     schema = focused_reader.parameters
-                    path = {**schema["properties"]["path"], "enum": [anchor_read_path]}
+                    path = {**schema["properties"]["path"], "enum": [focused_read_path]}
                     scoped = focused_reader.model_copy(update={"parameters": {
                         **schema, "properties": {**schema["properties"], "path": path},
                     }})
@@ -4442,10 +4447,10 @@ class ToolDispatcher:
                     elif observe_reads and not cached and any(c["name"] in observe_reads for c in tool_calls):
                         # A native reader in the single-round profile can also prove its request.
                         request_id = await self._native_request_id(tool_calls, raw_response)
-                    _validate_exclusive_group(tool_calls, {*exclusive, "read_file_lines"} if anchor_read_path else exclusive)
-                    if anchor_read_path:
+                    _validate_exclusive_group(tool_calls, {*exclusive, "read_file_lines"} if focused_read_path else exclusive)
+                    if focused_read_path:
                         for position, call in enumerate(tool_calls, 1):
-                            if call["name"] == "read_file_lines" and call["arguments"].get("path") != anchor_read_path:
+                            if call["name"] == "read_file_lines" and call["arguments"].get("path") != focused_read_path:
                                 raise _ToolProposalError(
                                     "the focused read requires the rejected edit's file", "argument_schema", position,
                                 )
@@ -6269,7 +6274,7 @@ class ToolDispatcher:
             return preview.error
         return edit_rejection_feedback(preview, arguments["path"])
 
-    def _focused_anchor_reader(self, entries, receipts):
+    def _focused_edit_reader(self, entries, receipts):
         reader, source = self._resolve_tool("read_file_lines", entries)
         return (
             self._is_tool_allowed("read_file_lines")
@@ -6277,6 +6282,23 @@ class ToolDispatcher:
             and getattr(reader.handler.__self__, "worker_checkout", None) is receipts.worker.checkout
             and (self._tool_catalog_permission is None or self._tool_catalog_permission(reader))
         )
+
+    def _focused_revision_feedback(self, entries, receipts, step, call, error):
+        if (
+            not isinstance(error, StaleProposalRevision) or not isinstance(receipts, RecordedWorkerTurn)
+            or not receipts.focused_revision_read_candidate(step, call, error.read_path)
+            or not self._focused_edit_reader(entries, receipts)
+        ):
+            return None
+        return {
+            **tool_failure(
+                FOCUSED_REVISION_READ,
+                "The file revision differs from the proposal. No edit was applied. "
+                "One read_file_lines call is available next for the stale file. "
+                "Read a small window at the intended edit, then use that file's current revision in a fresh proposal.",
+            ),
+            "focused_read_path": error.read_path,
+        }
 
     def _advise_native_reads(self, call, definition, source, entries, receipts, step, advertised, version):
         if (version is None or not self.coding_loop or receipts is None or not receipts.step_scoped
@@ -7464,8 +7486,13 @@ class ToolDispatcher:
                     except (OSError, ValueError, RuntimeError) as exc:
                         if recorder:
                             recorder.tool_event("call.blocked", ref)
-                        round_results.append({"tool_name": PATCH_FILES, "call_id": call["id"], "success": False,
-                                              "result": None, "error": str(exc)})
+                        feedback = self._focused_revision_feedback(
+                            tool_entries, receipts, step, call, exc,
+                        ) if tool_source is None else None
+                        round_results.append({
+                            "tool_name": PATCH_FILES, "call_id": call["id"],
+                            **(feedback or {"success": False, "result": None, "error": str(exc)}),
+                        })
                         continue
                     context = ApprovalContext(PATCH_FILES, "medium", review)
                 else:
@@ -7496,9 +7523,13 @@ class ToolDispatcher:
                     except ValueError as exc:
                         if recorder:
                             recorder.tool_event("call.blocked", ref)
+                        feedback = self._focused_revision_feedback(tool_entries, receipts, step, call, exc) if (
+                            local_edit(tool_def) and isinstance(receipts, RecordedWorkerTurn)
+                            and receipts.worker.checkout and receipts.worker.checkout.owns(Path(preview.path))
+                        ) else None
                         round_results.append({
                             "tool_name": call["name"], "call_id": call["id"],
-                            **tool_failure("stale_target", str(exc)),
+                            **(feedback or tool_failure("stale_target", str(exc))),
                         })
                         continue
                     expected_post = preview.proposed_revision
@@ -7506,9 +7537,9 @@ class ToolDispatcher:
                                   and expected_post == preview.revision)
                 focused_anchor = (
                     preview is not None and preview.rejected_anchor and isinstance(receipts, RecordedWorkerTurn)
-                    and receipts.may_offer_focused_anchor_read(step)
+                    and receipts.may_offer_focused_edit_read(step, reason=FOCUSED_ANCHOR_READ)
                     and len(receipts.steps[step]["calls"]) == 1
-                    and self._focused_anchor_reader(tool_entries, receipts)
+                    and self._focused_edit_reader(tool_entries, receipts)
                 )
                 if (preview is not None and (preview.rejected_batch or unchanged_edit or focused_anchor)
                         and tool_source is None and local_edit(tool_def)):

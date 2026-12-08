@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
+from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
@@ -46,6 +47,7 @@ from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import WorkerCheckout, required_edit_members
 from wairu.sessions.tool_outcomes import (
     FOCUSED_ANCHOR_READ,
+    FOCUSED_REVISION_READ,
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
@@ -432,6 +434,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 or not body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds"))
             ):
                 raise ValueError("A focused anchor read requires an admitted Lite read allowance")
+            if "focused_revision_read_retry" in body and (
+                body["focused_revision_read_retry"] is not True
+                or not body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds"))
+            ):
+                raise ValueError("A focused revision read requires an admitted Lite read allowance")
             if "focus_failed_draft" in body and (
                 body["focus_failed_draft"] is not True or self.worker.engine is not None
                 or self.worker.checkout is None or self.worker.draft_check is None
@@ -692,31 +699,58 @@ class RecordedWorkerTurn(CodingReceipts):
     def focused_edit_read_rounds(self) -> int | None:
         return self.opened.get("edit_focus_read_rounds", self.opened.get("required_edit_opening_read_rounds"))
 
-    def may_offer_focused_anchor_read(self, step: int) -> bool:
+    def may_offer_focused_edit_read(self, step: int, *, reason: str) -> bool:
         """Reserve the next ordinary slot for a reread, leaving one for the edit."""
         focus_reads = self.focused_edit_read_rounds
+        policy = {
+            FOCUSED_ANCHOR_READ: "focused_anchor_read_retry",
+            FOCUSED_REVISION_READ: "focused_revision_read_retry",
+        }[reason]
         return bool(
-            self.opened.get("focused_anchor_read_retry") and focus_reads is not None
+            self.opened.get(policy) and focus_reads is not None
             and focus_reads <= step + 1 < self.ordinary_tool_round_limit - 1
-            and not any(saved["step"] < step and saved["result"].get("error_code") == FOCUSED_ANCHOR_READ
-                        for saved in self.results.values())
+            and not any(
+                saved["step"] < step and saved["result"].get("error_code") in {FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ}
+                for saved in self.results.values()
+            )
         )
 
-    def focused_anchor_read_path(self, step: int) -> str | None:
-        if not self.may_offer_focused_anchor_read(step - 1):
+    def focused_revision_read_candidate(self, step: int, call: dict, path: str | None) -> bool:
+        if not isinstance(path, str) or not path:
+            return False
+        if not self.may_offer_focused_edit_read(step, reason=FOCUSED_REVISION_READ):
+            return False
+        if len(self.steps.get(step, {}).get("calls", ())) != 1:
+            return False
+        key = self.call_key(step, call["id"])
+        if key in self.requests or key in self.approvals or key in self.effects:
+            return False
+        arguments = call["arguments"]
+        if call["name"] in {"patch_file", "edit_file"}:
+            return arguments.get("path") == path
+        if call["name"] != PATCH_FILES or not isinstance(arguments.get("files"), list):
+            return False
+        return any(isinstance(row, dict) and row.get("path") == path for row in arguments["files"])
+
+    def focused_edit_read_path(self, step: int) -> str | None:
+        if not step:
             return None
         calls = self.steps.get(step - 1, {}).get("calls", [])
         if len(calls) != 1:
             return None
         call = calls[0]
-        if call["name"] not in {"patch_file", "edit_file"}:
-            return None
         key = self.call_key(step - 1, call["id"])
         result = self.results.get(key, {}).get("result", {})
+        if result.get("success") is not False or key in self.effects:
+            return None
+        code = result.get("error_code")
+        if code == FOCUSED_REVISION_READ:
+            path = result.get("focused_read_path")
+            return path if self.focused_revision_read_candidate(step - 1, call, path) else None
         path = call["arguments"].get("path")
         if (
-            key not in self.effects and result.get("success") is False
-            and result.get("error_code") == FOCUSED_ANCHOR_READ and isinstance(path, str) and path
+            code == FOCUSED_ANCHOR_READ and call["name"] in {"patch_file", "edit_file"}
+            and self.may_offer_focused_edit_read(step - 1, reason=code) and isinstance(path, str) and path
         ):
             return path
         return None
@@ -726,7 +760,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    reasoning_tokens=0, retry_checked_summary=True, native_argument_repair_hint=True,
                    native_argument_nested_repair_hint=True,
                    native_argument_repair_scope="selected", retry_buffered_once=False,
-                   retry_argument_at_boundary=False, focused_anchor_read_retry=True,
+                   retry_argument_at_boundary=False, focused_anchor_read_retry=True, focused_revision_read_retry=True,
                    required_edit_opening_read_rounds=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         if type(retry_checked_summary) is not bool:
@@ -743,6 +777,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.worker_retry_argument_at_boundary must be a boolean")
         if type(focused_anchor_read_retry) is not bool:
             raise ValueError("wairu.protocol.focused_anchor_read_retry must be a boolean")
+        if type(focused_revision_read_retry) is not bool:
+            raise ValueError("wairu.protocol.focused_revision_read_retry must be a boolean")
         context = {}
         if self.worker.compaction:
             from wairu.sessions.coding_handoff import handoff_pin
@@ -800,6 +836,9 @@ class RecordedWorkerTurn(CodingReceipts):
                if required_edit_opening_read_rounds is not None else {}),
             **({"focused_anchor_read_retry": True} if (
                 focused_anchor_read_retry and (edit_focus_read_rounds or required_edit_opening_read_rounds)
+            ) else {}),
+            **({"focused_revision_read_retry": True} if (
+                focused_revision_read_retry and (edit_focus_read_rounds or required_edit_opening_read_rounds)
             ) else {}),
             **({"focus_failed_draft": True} if (
                 self.worker.engine is None and self.worker.checkout is not None and self.worker.draft_check is not None
