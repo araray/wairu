@@ -2904,6 +2904,10 @@ journal transaction. Set `route_admission_batch_size` under
 transaction per check. Control simultaneous provider requests with
 `swarm capacity`.
 
+Set `route_wait_batch_size` under `[wairu.subagents]` to let queued
+tickets share a read-only capacity snapshot. The default of `1` opens a
+snapshot per check. Grants still use the scheduler's write transaction.
+
 #### Share a concurrency limit across models and provider instances
 
 If several models or configured provider instances draw on one account quota,

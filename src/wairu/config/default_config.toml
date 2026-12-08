@@ -393,6 +393,7 @@ warn_usd = 0.0
 # member_settle_grace_s = 5.0  # persist an already received reply after the member deadline
 # keep_journal_open = true  # retain one idle journal connection during a recorded Swarm batch
 # route_admission_batch_size = 8  # maximum queued admission checks per SQLite transaction, 1 to disable batching
+# route_wait_batch_size = 1  # maximum waiting tickets per read snapshot
 #
 # [wairu.swarm_compaction]
 # auto = "model"         # or "literal" for a local, extractive handoff

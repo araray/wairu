@@ -306,9 +306,11 @@ def test_route_limit_does_not_clear_throttle_and_controls_probes(tmp_path):
         assert scheduler.route_limits()[0]["capacity"] == expected
 
 
-def test_read_snapshot_preserves_fifo_and_keeps_foreign_lease_recovery(tmp_path):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_batch_size", [1, 4])
+async def test_read_snapshot_preserves_fifo_and_keeps_foreign_lease_recovery(tmp_path, wait_batch_size):
     journal = SessionJournal(tmp_path)
-    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, wait_batch_size=wait_batch_size)
     route = ("primary", "model")
     scheduler.set_route_limit(*route, 1)
     with ExitStack() as stack:
@@ -323,14 +325,75 @@ def test_read_snapshot_preserves_fifo_and_keeps_foreign_lease_recovery(tmp_path)
         assert scheduler.poll("older", owner, *route) > 0
         assert scheduler.poll("younger", owner, *route) > 0
         assert scheduler.poll("foreign", foreign, *route) > 0
-        assert scheduler.waits_on_capacity("older", owner, *route)
-        assert scheduler.waits_on_capacity("younger", owner, *route)
-        assert scheduler.waits_on_capacity("foreign", foreign, *route)
+        assert await asyncio.gather(
+            scheduler.check_capacity_wait("older", owner, *route),
+            scheduler.check_capacity_wait("younger", owner, *route),
+            scheduler.check_capacity_wait("foreign", foreign, *route),
+        ) == [True, True, True]
         scheduler.finish("active", "completed")
-        assert not scheduler.waits_on_capacity("older", owner, *route)
-        assert scheduler.waits_on_capacity("younger", owner, *route)
+        assert await asyncio.gather(
+            scheduler.check_capacity_wait("older", owner, *route),
+            scheduler.check_capacity_wait("younger", owner, *route),
+        ) == [False, True]
         assert scheduler.poll("older", owner, *route) == 0
-    assert not scheduler.waits_on_capacity("foreign", foreign, *route)
+    assert not await scheduler.check_capacity_wait("foreign", foreign, *route)
+
+
+@pytest.mark.asyncio
+async def test_grouped_wait_checks_share_one_snapshot_with_individual_authority(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, wait_batch_size=8)
+    writer = JournalWriter(journal, "repo", "parent", "swarm")
+    await writer.record("open", "batch.opened", {"generation": 1, "member_control": 1, "items": ["check"] * 5})
+    batch = writer.id
+    saturated = ("main", "text")
+    available = ("other", "text")
+    scheduler.start_generation(batch, 1)
+    for route in (saturated, available):
+        scheduler.set_route_limit(*route, 1)
+        assert scheduler.poll(route[0], scheduler.bind(batch, 1, 1, 2000), *route) == 0
+
+    acting_member = ContextVar("acting_member")
+
+    def refuse_unsubmitted_authority(db):
+        assert acting_member.get() == 4
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            db.execute("UPDATE swarm_slots SET state='completed' WHERE id='blocked'")
+        raise StopBeforeDispatch
+
+    checks = (
+        ("blocked", scheduler.bind(batch, 1, 1, 2000), saturated),
+        ("stopped", scheduler.bind(batch, 1, 2, 2000), saturated),
+        ("expired", scheduler.bind(batch, 1, 3, 2000), saturated),
+        ("revoked", scheduler.bind(batch, 1, 4, 2000, check_waiting=refuse_unsubmitted_authority), saturated),
+        ("ready", scheduler.bind(batch, 1, 5, 2000), available),
+    )
+    for token, owner, route in checks:
+        assert scheduler.poll(token, owner, *route) == POLL_SECONDS
+    scheduler.finish("other", "completed")
+    request_member_stop(journal, "repo", batch, 2, 1)
+
+    snapshots = []
+    acquire = journal._acquire_read_transaction
+
+    def count_snapshot(*args, **kwargs):
+        snapshots.append(1)
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(journal, "_acquire_read_transaction", count_snapshot)
+
+    async def wait(token, owner, route):
+        acting_member.set(owner.member)
+        if token == "expired":
+            owner = replace(owner, deadline=1000)
+        return await scheduler.check_capacity_wait(token, owner, *route)
+
+    results = await asyncio.gather(*(wait(*args) for args in checks), return_exceptions=True)
+    assert results[:3] == [True, False, False]
+    assert isinstance(results[3], StopBeforeDispatch)
+    assert results[4] is False and snapshots == [1]
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM swarm_slots WHERE state='queued'").fetchone()[0] == len(checks)
 
 
 @pytest.mark.asyncio
@@ -1022,13 +1085,13 @@ def hold_slots(path, batch, ready):
 
 
 @pytest.mark.parametrize("share_account", [False, True], ids=["same-route", "cross-workspace-account"])
-def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path, share_account):
+async def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path, share_account):
     ctx = mp.get_context("spawn")
     dead = uuid.uuid4().hex
     ready = ctx.Event()
     journal = SessionJournal(tmp_path)
-    holder = RouteScheduler(journal, "repo", clock=lambda: 1000)
-    scheduler = RouteScheduler(journal, "another-repo", clock=lambda: 1000) if share_account else holder
+    holder = RouteScheduler(journal, "repo", clock=lambda: 1000, wait_batch_size=4)
+    scheduler = RouteScheduler(journal, "another-repo", clock=lambda: 1000, wait_batch_size=4) if share_account else holder
     provider, model = ("alias", "other-model") if share_account else ("p", "m")
     if share_account:
         scheduler.set_capacity("account", 3, ["p", "alias"], account=True)
@@ -1036,18 +1099,27 @@ def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path, share_account):
     process.start()
     try:
         # Spawning a fresh test interpreter can take more than 15 seconds under load.
-        assert ready.wait(45), f"No slot-holder readiness signal (child exit code {process.exitcode})"
+        assert await asyncio.to_thread(ready.wait, 45), f"No slot-holder readiness signal (child exit code {process.exitcode})"
         live = JournalWriter(journal, scheduler.workspace, "other", "swarm")
         with live.claim():
             scheduler.start_generation(live.id, 1)
             owner = scheduler.bind(live.id, 1, 1, 3000, shared_only=share_account)
             assert scheduler.poll("fresh", owner, provider, model) > 0
-            assert scheduler.waits_on_capacity("fresh", owner, provider, model)
+            peer = scheduler.bind(live.id, 1, 2, 3000, shared_only=share_account)
+            assert scheduler.poll("peer", peer, provider, model) > 0
+
+            async def waiting():
+                return await asyncio.gather(
+                    scheduler.check_capacity_wait("fresh", owner, provider, model),
+                    scheduler.check_capacity_wait("peer", peer, provider, model),
+                )
+
+            assert await waiting() == [True, True]
             assert holder.snapshot(dead, 1)[0]["active"] == 3
             process.kill()
             process.join(8)
             assert not process.is_alive()
-            assert not scheduler.waits_on_capacity("fresh", owner, provider, model)
+            assert await waiting() == [False, False]
             scheduler.poll("fresh", owner, provider, model)  # clears the four dead tickets
             assert scheduler.poll("fresh", owner, provider, model) == 0
             assert holder.snapshot(dead, 1)[0]["abandoned"] == 4

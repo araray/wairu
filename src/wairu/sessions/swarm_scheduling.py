@@ -168,9 +168,18 @@ class _Admission:
     ready: asyncio.Future[float | None]
 
 
+@dataclass(frozen=True)
+class _WaitCheck:
+    token: str
+    owner: MemberSchedule
+    provider: str
+    model: str
+    context: Context
+
+
 class RouteScheduler:
     def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time,
-                 admission_batch_size: int = 1):
+                 admission_batch_size: int = 1, wait_batch_size: int = 1):
         self.journal = journal
         self.workspace = workspace
         self.clock = clock
@@ -180,6 +189,9 @@ class RouteScheduler:
         self._admission_lock = Lock()
         self._admissions: list[_Admission] = []
         self._admission_drain: asyncio.Task[None] | None = None
+        self.wait_batch_size = wait_batch_size
+        self._wait_checks: list[tuple[_WaitCheck, asyncio.Future[bool]]] = []
+        self._wait_drain: asyncio.Task[None] | None = None
 
     async def admit(self, token: str, owner: MemberSchedule, provider: str, model: str) -> float | None:
         if self.admission_batch_size <= 1:
@@ -446,50 +458,118 @@ class RouteScheduler:
 
     def waits_on_capacity(self, token, owner, provider, model) -> bool:
         """Defer a queued ticket while a read snapshot proves it cannot be granted."""
+        [outcome] = self._check_wait_group([_WaitCheck(token, owner, provider, model, copy_context())])
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def check_capacity_wait(self, token: str, owner: MemberSchedule, provider: str, model: str) -> bool:
+        if self.wait_batch_size <= 1:
+            return await asyncio.to_thread(self.waits_on_capacity, token, owner, provider, model)
+        ready = asyncio.get_running_loop().create_future()
+        self._wait_checks.append((_WaitCheck(token, owner, provider, model, copy_context()), ready))
+        if self._wait_drain is None:
+            self._wait_drain = asyncio.create_task(self._drain_wait_checks())
+        return await ready
+
+    async def _drain_wait_checks(self) -> None:
+        pending: list[tuple[_WaitCheck, asyncio.Future[bool]]] = []
+        try:
+            while self._wait_checks:
+                pending = self._wait_checks[:self.wait_batch_size]
+                del self._wait_checks[:self.wait_batch_size]
+                pending = [(check, future) for check, future in pending if not future.cancelled()]
+                if not pending:
+                    continue
+                try:
+                    outcomes = await asyncio.to_thread(self._check_wait_group, [check for check, _ in pending])
+                except Exception as exc:
+                    outcomes = [exc] * len(pending)
+                for (_, future), outcome in zip(pending, outcomes, strict=True):
+                    if future.done():
+                        continue
+                    if isinstance(outcome, Exception):
+                        future.set_exception(outcome)
+                    else:
+                        future.set_result(outcome)
+        finally:
+            for _, future in (*pending, *self._wait_checks):
+                future.cancel()
+            self._wait_checks.clear()
+            self._wait_drain = None
+
+    def _check_wait_group(self, checks: list[_WaitCheck]) -> list[bool | Exception]:
         now = self.clock()
-        if now >= owner.deadline:
-            return False
+        deadlines = [check.owner.deadline for check in checks if check.owner.deadline > now]
+        if not deadlines:
+            return [False] * len(checks)
         with self._release_lock:
             if self._pending_releases:
-                return False
+                return [False] * len(checks)
         try:
-            with self.journal.transaction(timeout=min(POLL_SECONDS, owner.deadline - now)) as db:
+            with self.journal.transaction(timeout=min(POLL_SECONDS, min(deadlines) - now)) as db:
                 db.execute("BEGIN")
-                ticket = db.execute(
-                    """SELECT t.seq,r.capacity,r.blocked_until
-                    FROM swarm_slots t JOIN swarm_routes r USING(workspace,provider,model)
-                    WHERE t.id=? AND t.workspace=? AND t.provider=? AND t.model=?
-                    AND t.batch=? AND t.generation=? AND t.state='queued'
-                    AND NOT EXISTS (SELECT 1 FROM swarm_member_stops
-                    WHERE batch=t.batch AND member=t.member AND generation<=t.generation)""",
-                    (token, self.workspace, provider, model, owner.batch, owner.generation),
-                ).fetchone()
-                if ticket is None or dispatch_hold_in(db, owner.batch) is not None:
-                    return False
-                key = (self.workspace, provider, model)
-                limits = capacity_limits(db, self.workspace, provider)
-                if owner.shared_only and not limits and _configured_route_ceiling(db, key) is None:
-                    return False
-                blocked_until = max(ticket["blocked_until"], account_cooldown(db, provider))
-                if blocked_until >= owner.deadline:
-                    return False
-                cooling = blocked_until > now
-                blockers = set() if cooling else self._capacity_blockers(db, key, ticket["seq"], ticket["capacity"], limits, now)
-                if not cooling and not blockers:
-                    return False
-                if owner.check_waiting is not None:
-                    owner.check_waiting(db)
-            # Release the main database snapshot before probing other leases.
-            # An apparently dead coordinator requires the transactional reap path.
-            return all(
-                (workspace, batch) == (self.workspace, owner.batch)
-                or JournalWriter(self.journal, workspace, "", "swarm", batch).claimed()
-                for workspace, batch in blockers
-            )
+                blockers_by_check = [self._wait_blockers_in(db, check) for check in checks]
         except OperationalError as exc:
             if not _is_contention(exc):
                 raise
+            return [False] * len(checks)
+        # Probe foreign leases only after releasing the read snapshot.
+        return [
+            self._still_waiting(check, blockers)
+            for check, blockers in zip(checks, blockers_by_check, strict=True)
+        ]
+
+    def _wait_blockers_in(self, db: Connection, check: _WaitCheck) -> set[tuple[str, str]] | None | Exception:
+        """An empty blocker set proves a cooldown. None requires a write-path recheck."""
+        owner = check.owner
+        now = self.clock()
+        if now >= owner.deadline:
+            return None
+        key = (self.workspace, check.provider, check.model)
+        ticket = db.execute(
+            """SELECT t.seq,r.capacity,r.blocked_until
+            FROM swarm_slots t JOIN swarm_routes r USING(workspace,provider,model)
+            WHERE t.id=? AND t.workspace=? AND t.provider=? AND t.model=?
+            AND t.batch=? AND t.generation=? AND t.state='queued'
+            AND NOT EXISTS (SELECT 1 FROM swarm_member_stops
+            WHERE batch=t.batch AND member=t.member AND generation<=t.generation)""",
+            (check.token, *key, owner.batch, owner.generation),
+        ).fetchone()
+        if ticket is None or dispatch_hold_in(db, owner.batch) is not None:
+            return None
+        limits = capacity_limits(db, self.workspace, check.provider)
+        if owner.shared_only and not limits and _configured_route_ceiling(db, key) is None:
+            return None
+        blocked_until = max(ticket["blocked_until"], account_cooldown(db, check.provider))
+        if blocked_until >= owner.deadline:
+            return None
+        cooling = blocked_until > now
+        blockers = set() if cooling else self._capacity_blockers(db, key, ticket["seq"], ticket["capacity"], limits, now)
+        if not cooling and not blockers:
+            return None
+        if owner.check_waiting is not None:
+            try:
+                check.context.run(owner.check_waiting, db)
+            except SQLiteError:
+                raise
+            except Exception as exc:
+                return exc
+        return blockers
+
+    def _still_waiting(self, check: _WaitCheck, blockers: set[tuple[str, str]] | None | Exception) -> bool | Exception:
+        if isinstance(blockers, Exception):
+            return blockers
+        if blockers is None or self.clock() >= check.owner.deadline:
             return False
+        try:
+            return all(
+                (workspace, batch) == (self.workspace, check.owner.batch)
+                or JournalWriter(self.journal, workspace, "", "swarm", batch).claimed()
+                for workspace, batch in blockers
+            )
+        except Exception as exc:
+            return False if _is_contention(exc) else exc
 
     def poll(self, token, owner, provider, model) -> float | None:
         """Return the wait in seconds or zero after atomically claiming a slot."""
@@ -790,7 +870,7 @@ class MemberSchedule:
                     waiting = True
                 await asyncio.sleep(delay)
                 if delay <= POLL_SECONDS:
-                    while await asyncio.to_thread(self.scheduler.waits_on_capacity, token, self, provider, model):
+                    while await self.scheduler.check_capacity_wait(token, self, provider, model):
                         await asyncio.sleep(POLL_SECONDS)
             self._delay_managed_error = None
             yield
