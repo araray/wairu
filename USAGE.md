@@ -5887,6 +5887,20 @@ seat can receive a prior finding when it has access to all source passages
 granted to that finding's author. The private memo identifies the commit,
 file, absolute line and verified UTF-8 byte range.
 
+To give a private seat a result from a Swarm worker's keyword search, use
+the batch, worker turn and result sequence shown by `wairu swarm timeline`.
+
+```text
+/council tool on release --budget ID --consultation --cite-receipt 'analyst=swarm:BATCH/TURN/RESULT#1'
+```
+
+Use `[wairu.coordination] council_tool_search_receipts` for the same selectors
+in a headless profile. A selector can also name a portable search receipt
+as `SEAT=PATH#RANK`. Choose a preset's seat names and a consistent source
+scope for the grant. Wairu verifies the selected workspace revisions and
+pins the ranked passages before the assistant calls Council. The result
+reports each seat's granted ranks and the file revision for each cited range.
+
 The assistant receives each seat's final outcome and the ranges it was
 granted. A timeout and a returned answer with an invalid citation have
 different outcomes. When the final round has no verified citation for
