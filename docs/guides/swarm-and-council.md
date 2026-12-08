@@ -93,6 +93,26 @@ Select only source that may go to the writer's provider.
 The same flag works with `/swarm launch`. Manifests use the
 `member_opening_sources` array, with one selector string per range.
 
+When you know the symbols or concepts, let the local keyword index
+find their lines. Build an index for the repository or pin the
+generation you already use.
+
+```sh
+wairu index build . --keyword-only --collection repository --foreground
+wairu swarm run --model INSTANCE:MODEL \
+  --task "Fix the parser and run the regression check." \
+  --worktree 1=ASSIGNMENT --require-edit 1 --draft-check 1=@all \
+  --code-index repository --opening-query '1=parse_record input format'
+```
+
+Use one opening query per writer. Wairu searches the pinned index
+locally and checks each selected excerpt against the writer's Git base.
+`swarm assignment` shows the generation and lines delivered. A query
+with no current matches fails admission. Rebuild the index for the
+assigned revision, change the query or pass an explicit range.
+The same flag works with `/swarm launch`. Use
+`member_opening_queries` in a JSON manifest.
+
 ### Require an evidence-backed answer
 
 Use `--findings FILE` with exact required read ranges. For example, save

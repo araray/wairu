@@ -114,6 +114,9 @@ Repeat `--opening-source POSITION=PATH:FIRST-LAST` to quote committed
 lines from the selected fresh writer's original Git base. Use the same
 selector strings in the manifest field `member_opening_sources`.
 Inspect the resulting prompt with `swarm assignment BATCH POSITION`.
+With `--code-index COLLECTION[@GENERATION]`, use `--opening-query POSITION=QUERY`
+or manifest field `member_opening_queries` to select excerpts through the
+retained keyword index and verify them against the managed writer's Git base.
 Use `council preview-memory PRESET 'QUESTION'` or `swarm preview-memory PRESET 'ASSIGNMENT' --worker NAME`
 to inspect private lesson selection locally. Both accept `--details N` for omitted revisions.
 Use `swarm follow AGENT_ID "instruction"` to keep the original worktree and

@@ -225,6 +225,11 @@ batch. `opening_source_max_blob_bytes` defaults to 2,097,152 bytes per
 committed file. These limits apply when admitting a new batch. Resuming
 a worker uses the excerpts already recorded.
 
+For `--opening-query`, `wairu.subagents.opening_query_results` defaults
+to three ranked candidates per writer, with a range of 1 to 20.
+`opening_query_lines` defaults to 24 lines per selected window, with
+a range of 1 to 160. The opening source byte limits also apply.
+
 For the built-in direct managed worktree follow-up policy, Wairu allows
 8,192 UTF-8 bytes of numbered source in the opening history handoff. When
 a saved check identifies a failing line, Wairu prioritizes exact saved
