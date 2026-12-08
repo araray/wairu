@@ -1083,7 +1083,8 @@ class REPLSession:
                                         participant_guidance.get("live", {}).get("with_sources"))
                         source_flag = "--with-sources " if with_sources else ""
                         edits = "".join(f"--edit {shlex.quote(path)} " for path in participant_guidance.get("patch_paths", ()))
-                        message = f"/participants use {edits}{source_flag}{reply_ids} {message}"
+                        consult = "".join(f"--consult @{alias} " for alias in participant_guidance.get("consult", {}).get("members", ()))
+                        message = f"/participants use {edits}{consult}{source_flag}{reply_ids} {message}"
                     if self.can_edit_terminal_draft:
                         self._next_prompt_draft = message
                     elif restore := getattr(self._ui, "restore_unsent_draft", None):
@@ -3090,6 +3091,9 @@ class REPLSession:
             except Exception as e:
                 logger.debug(f"Undo manager unavailable: {e}")
                 self._undo_manager = None
+            from wairu.sessions.coordination_roles import persona_catalog
+            from wairu.sessions.participants import check_participant_persona
+
             self._tool_dispatcher = ToolDispatcher(
                 client,
                 self.llmcore_session_id,
@@ -3102,6 +3106,7 @@ class REPLSession:
                 or None,
                 approval_callback=self._repl_approve_tool,
                 workspace_edit_permission=self._permits_workspace_edits,
+                participant_check=lambda member: check_participant_persona(persona_catalog(self._require_grimoire_runtime()), member),
                 # Interactive mode: feed a denial back so the model can respond
                 # within the same turn (no cross-iteration deferral like fly).
                 defer_pending_approvals=False,

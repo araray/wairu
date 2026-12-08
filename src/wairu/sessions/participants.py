@@ -41,6 +41,12 @@ def validate_participant_question(member, question):
         raise ValueError("Remove credentials from the participant question.")
 
 
+def check_participant_persona(catalog, member):
+    current = catalog.get_persona(member["persona"]["id"])
+    if catalog.origin != member["persona"]["origin"] or current.retired:
+        raise ValueError(f"The persona for @{member['alias']} is no longer available.")
+
+
 @dataclass
 class ParticipantState:
     tail: int = 0
@@ -152,7 +158,7 @@ class ConversationParticipants:
             identity = member["membership_id"]
             self._append(db, state, f"leave/{identity}", "participant.left", {"membership_id": identity})
 
-    def start(self, member, question, *, reply_to=None, delivery_turn=None, discussion=None):
+    def start(self, member, question, *, reply_to=None, delivery_turn=None, discussion=None, assistant_call=None):
         question = question.strip()
         validate_participant_question(member, question)
         with self.journal.transaction(write=True) as db:
@@ -167,6 +173,15 @@ class ConversationParticipants:
             call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
                     "actor": "owner", "question": question, "audience": member["audience"],
                     **({"engine": member["engine"]} if member.get("engine", "lite") != "lite" else {})}
+            if assistant_call is not None:
+                from wairu.sessions.participant_consult import require_assistant_call
+
+                if reply_to or delivery_turn or discussion or "memory_space" in member:
+                    raise ValueError("Assistant consultations require a conversation-visible invitation.")
+                key = require_assistant_call(db, self, member, question, assistant_call)
+                if key in state.requests:
+                    raise ValueError("The assistant consultation has already started.")
+                call.update(request_id=key, actor="assistant", assistant_call=assistant_call)
             if discussion is not None:
                 from wairu.sessions.participant_discussion import bind_discussion_call
 
@@ -245,6 +260,11 @@ class ConversationParticipants:
         key = call["request_id"]
         if state.requests.get(key) != call or key in state.outcomes:
             raise ValueError("The participant request is no longer current.")
+        if origin := call.get("assistant_call"):
+            from wairu.sessions.participant_consult import require_assistant_call
+
+            if require_assistant_call(db, self, member, call["question"], origin) != key:
+                raise ValueError("The participant consultation binding changed.")
         if "discussion_id" in call:
             from wairu.sessions.participant_discussion import bind_discussion_call
 
@@ -293,6 +313,7 @@ class ConversationParticipants:
                 "persona": member["persona"], "alias": member["alias"], "audience": call["audience"],
                 "status": status, "text": reply, "truncated": clipped,
                 **{key: call[key] for key in ("discussion_id", "discussion_round", "source_evidence_sha256", "engine") if key in call},
+                **({"assistant_call": call["assistant_call"]} if "assistant_call" in call else {}),
                 **({key: call[key] for key in ("reply_to", "reply_depth", "reply_sha256")} if "reply_to" in call else {}),
                 **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
             }
@@ -312,13 +333,15 @@ class ConversationParticipants:
                 return {**message, "delivery_state": "queued"}
             return message
 
-    async def ask(self, client, member, question, *, check_persona, reply_to=None, delivery_turn=None, discussion=None):
+    async def ask(self, client, member, question, *, check_persona, reply_to=None, delivery_turn=None, discussion=None,
+                  assistant_call=None):
         require_guarded_chat(client)
         darwin = member.get("engine", "lite") == "darwin"
         ledger = BudgetLedger(self.journal, self.workspace)
         await asyncio.to_thread(check_persona)
         call = await asyncio.to_thread(self.start, member, question, reply_to=reply_to, delivery_turn=delivery_turn,
-                                       **({"discussion": discussion} if discussion is not None else {}))
+                                       **({"discussion": discussion} if discussion is not None else {}),
+                                       **({"assistant_call": assistant_call} if assistant_call is not None else {}))
 
         def admit(db):
             self.permit(db, member, call)
@@ -342,6 +365,8 @@ class ConversationParticipants:
             )
             brief = await asyncio.to_thread(self._brief, call, member)
             system = member["system"]
+            if assistant_call is not None:
+                system += "\n\nThe main assistant asked this question under the owner's consultation grant. Answer as an adviser."
             if discussion is not None:
                 from wairu.sessions.participant_discussion import (
                     DISCUSSION_INSTRUCTIONS,

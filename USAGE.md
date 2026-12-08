@@ -6886,6 +6886,21 @@ approval. The next model request receives the new advice. An outstanding
 diff stays exactly as proposed, and you can allow or deny it separately.
 The selected paths, delivered replies and queued replies survive a restart.
 
+#### Let the assistant ask an invited persona
+
+```text
+/participants use --consult @reader --consult @verifier --live Design a compatibility smoke test.
+```
+
+Select current conversation-visible invitations with repeated `--consult`
+flags. The assistant chooses when to ask an admitted persona during that
+turn. Each participant uses its invitation's route, engine, budget and
+remaining calls. `[wairu.coordination.participants].guidance_max_consults`
+sets the additional per-turn limit. Only the focused question goes to the
+participant. Its reply appears in `/participants history` and the current
+model's tool feedback. You can combine this with `--edit` to review scoped
+patches. A saved reply can be recovered from the journal after a restart.
+
 #### Run a discussion between invited personas
 
 ```text

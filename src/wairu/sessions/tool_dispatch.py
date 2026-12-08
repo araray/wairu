@@ -2354,6 +2354,7 @@ class ToolDispatcher:
         approval_callback: Optional[ApprovalCallback] = None,
         tool_catalog_permission: Callable[[Any], bool] | None = None,
         workspace_edit_permission: Callable[[str, str], bool] | None = None,
+        participant_check: Callable[[dict], None] | None = None,
         defer_pending_approvals: bool = True,
         retry_policy: Optional[RetryPolicy] = None,
         context_window: Optional[ContextWindowPolicy] = None,
@@ -2453,6 +2454,7 @@ class ToolDispatcher:
         self._approval_callback = approval_callback
         self._tool_catalog_permission = tool_catalog_permission
         self._workspace_edit_permission = workspace_edit_permission
+        self._participant_check = participant_check
         self._defer_pending_approvals = defer_pending_approvals
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         # P5: only send the system message on the first chat() of the session.
@@ -3700,6 +3702,10 @@ class ToolDispatcher:
                             if participant_reader(td, source) or participant_patch(td, source, selection)]
             if selection.get("patch_paths") and not any(bound_patch(td) for td, _ in tool_entries):
                 raise UnsettledTurn("contract_changed", "Reviewed participant edits need the built-in workspace patch tool.")
+            if selection.get("consult") and self._participant_check is not None:
+                from wairu.sessions.participant_consult import ParticipantConsult
+
+                tool_entries.append((ParticipantConsult(selection["consult"]).definition(), None))
             plan_tool = None
         focus_reads = worker_turn.focused_edit_read_rounds if worker_turn else None
         if focus_reads is not None:
@@ -6817,7 +6823,17 @@ class ToolDispatcher:
                 or call["name"] not in (advertised_names or set())
             ):
                 raise UnsettledTurn("outcome_unknown", "Current policy blocks reconciliation")
-            if private_council:
+            if participant := proof.get("participant_consult"):
+                from wairu.sessions.participant_consult import bound_participant_consult, call_participant
+
+                if not bound_participant_consult(definition, source) or self._participant_check is None:
+                    raise UnsettledTurn("contract_changed", "The recorded participant consultation is unavailable here.")
+                result = {"tool_name": call["name"], "call_id": call_id, **await call_participant(
+                    receipts, self._llmcore, step, call, participant, self._participant_check,
+                )}
+                if self._recorder:
+                    self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
+            elif private_council:
                 if type(source) is not LocalCouncilConsult or source.activation_id != private_council["activation"]:
                     raise UnsettledTurn("outcome_unknown", "Current policy blocks private Council recovery")
                 result = {"tool_name": call["name"], "call_id": call_id,
@@ -7274,6 +7290,7 @@ class ToolDispatcher:
             name = call["name"]
             advice = receipts.opened.get("participant_guidance") if receipts else None
             participant_read = bool(advice)
+            consult = False
             if not self._is_tool_allowed(name):
                 blocked = TOOL_NOT_ALLOWED_ERROR.format(name=name)
             elif self._tool_catalog_permission is not None and not self._tool_catalog_permission(tool_def):
@@ -7281,10 +7298,14 @@ class ToolDispatcher:
             elif advertised_names is not None and name not in advertised_names:
                 blocked = TOOL_NOT_ALLOWED_ERROR.format(name=name)
             elif advice:
+                from wairu.sessions.participant_consult import bound_participant_consult
                 from wairu.sessions.participant_guidance import participant_patch, participant_patch_error, participant_read_error
 
-                participant_read = not participant_patch(tool_def, tool_source, advice)
-                if participant_read:
+                consult = bool(advice.get("consult") and bound_participant_consult(tool_def, tool_source))
+                participant_read = not consult and not participant_patch(tool_def, tool_source, advice)
+                if consult:
+                    blocked = None
+                elif participant_read:
                     blocked = participant_read_error(tool_def, tool_source, call["arguments"], receipts.workspace)
                 else:
                     blocked = participant_patch_error(call["arguments"], receipts.workspace, advice["patch_paths"])
@@ -7305,6 +7326,28 @@ class ToolDispatcher:
                         **tool_failure("denied", blocked),
                     }
                 )
+                continue
+
+            if consult:
+                from wairu.sessions.participant_consult import call_participant, consultation_limit_reached, participant_consult_proof
+
+                try:
+                    proof = participant_consult_proof(receipts, step, call)
+                    if consultation_limit_reached(receipts, advice["consult"]):
+                        raise ValueError("This turn used its participant consultation allowance.")
+                except ValueError as exc:
+                    result = tool_failure("denied", str(exc))
+                else:
+                    await receipts.add_call("effect.started", step, call["id"], call_id=call["id"],
+                                            proof={"participant_consult": proof})
+                    if recorder:
+                        recorder.tool_event("effect.started", ref, step=step,
+                                            journal_seq=receipts.effect_sequences[receipts.call_key(step, call["id"])])
+                    await self._emit_tool_activity(name, call["arguments"], "start")
+                    result = await call_participant(receipts, self._llmcore, step, call, proof, self._participant_check)
+                    tools_executed.append({"tool_name": name, "call_id": call["id"], **result})
+                    await self._emit_tool_activity(name, call["arguments"], "success" if result["success"] else "error")
+                round_results.append({"tool_name": name, "call_id": call["id"], **result})
                 continue
 
             if (verifier_preflight and tool_source is None and receipts is not None

@@ -2215,7 +2215,18 @@ class CodingReceipts(JournalWriter):
                 key in self.effects or key in self.results or not matches_local_shell(self, body.get("step"), key, proof)
             ):
                 raise ValueError("Local shell effect differs from its approved invocation")
-            if "participant_guidance" in self.opened and not (
+            if isinstance(proof, dict) and "participant_consult" in proof:
+                from wairu.sessions.participant_consult import ASK_PARTICIPANT, consultation_limit_reached, participant_consult_proof
+
+                step = body.get("step")
+                scope = self.opened.get("participant_guidance", {}).get("consult")
+                call = next((row for row in self.steps.get(step, {}).get("calls", ())
+                             if row["id"] == body["call_id"] and row["name"] == ASK_PARTICIPANT), None)
+                if (not scope or call is None or key in self.effects or key in self.results
+                        or consultation_limit_reached(self, scope)
+                        or proof != {"participant_consult": participant_consult_proof(self, step, call)}):
+                    raise ValueError("The recorded participant consultation exceeds its admitted scope.")
+            elif "participant_guidance" in self.opened and not (
                 self.opened["participant_guidance"].get("patch_paths") and isinstance(proof, dict)
                 and set(proof) == {"patch_files"}
             ):

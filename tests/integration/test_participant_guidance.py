@@ -524,6 +524,124 @@ def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, 
         assert not model.failures and len(model.requests) == 3
 
 
+def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch):
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.coordination_roles import persona_catalog
+    from wairu.sessions.participants import ADVICE
+
+    monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    question = "Which property should a compatibility test exercise?"
+    advice = "Read one recorded exchange with the previous reader."
+    parent_task = "Design a smoke check for the old reader."
+
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if messages[-1]["content"] == question:
+                assert parent_task not in json.dumps(messages) and not body.get("tools")
+                return advice
+            names = {tool["function"]["name"] for tool in body.get("tools", ())}
+            if "Ordinary next prompt." in messages[-1]["content"]:
+                assert "ask_participant" not in names
+                return "Ordinary prompt answered."
+            assert "ask_participant" in names
+            if denied := fixture.native_feedback(messages, "second"):
+                assert "consultation allowance" in denied[-1][1]
+                return "Review complete with one compatibility check."
+            if result := fixture.native_feedback(messages, "first"):
+                assert advice in result[-1][1] and '"actor": "persona"' in result[-1][1]
+                return [("second", "ask_participant", {"alias": "reader", "question": question})]
+            return [("first", "ask_participant", {"alias": "reader", "question": question})]
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        roles = tmp_path / "roles"
+        roles.mkdir()
+        GrimoireRepo.load(roles).write_spell(Spell(
+            id="reviews/reader", name="Reader", version="1.0.0",
+            attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": ADVICE, "effects": []}},
+            raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Advise on older exchange formats.")],
+        ))
+        catalog = persona_catalog(build_grimoire_runtime({"user_repo_path": str(roles)}))
+        persona = catalog.publish_persona(PersonaDraft.model_validate({
+            "display_name": "Reader", "modes": [{"purpose": "conversation", "role_id": "reviews/reader", "output": ADVICE}],
+        }), operation_id="reader")
+        config = Path(flags[1])
+        cards = tmp_path / "cards" / "deepseek"
+        cards.mkdir(parents=True)
+        (cards / f"{fixture.MODEL}.json").write_text(json.dumps({
+            "provider": "deepseek", "model_type": "chat", "model_id": fixture.MODEL,
+            "context": {"max_input_tokens": 32768, "max_output_tokens": 4096},
+            "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+        }))
+        config.write_text(config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
+                          f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n"
+                          "\n[wairu.coordination.participants]\nguidance_max_consults=1\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        host = ConversationParticipants(journal, str(workspace), "owner")
+        budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
+        flags = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner", "--record-turns"]
+        cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+async def cut(self, command, kind, body, **kwargs):
+    if kind == 'tool.result' and body['result'].get('tool_name') == 'ask_participant':
+        os.kill(os.getpid(), signal.SIGKILL)
+    return await record(self, command, kind, body, **kwargs)
+JournalWriter.record = cut
+main()
+"""
+        env |= {"TERM": "xterm-256color"}
+        invite = f"/participants invite reader persona:{persona.persona_id} --route deepseek:{fixture.MODEL} --budget {budget}\r"
+        with Peer([sys.executable, "-B", "-c", cut, *flags], env, workspace, 45, tmp_path / "cut.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(invite.encode())
+            peer.terminal(b"Invited @reader")
+            peer.send(f"/participants use --consult @reader --live {parent_task}\r".encode())
+            assert peer.process.wait(timeout=30) == -signal.SIGKILL
+
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
+        turn.load()
+        [effect] = turn.effects.values()
+        key = effect["proof"]["participant_consult"]["request_id"]
+        state = host.snapshot()
+        assert state.requests[key]["actor"] == "assistant" and state.outcomes[key]["text"] == advice
+        assert len(model.requests) == 2 and not turn.results
+
+        with Peer([str(Path(sys.executable).with_name("wairu")), *flags], env, workspace, 45, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Review complete with one compatibility check.")
+            peer.send(b"Ordinary next prompt.\r")
+            peer.terminal(b"Ordinary prompt answered.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        turn.load()
+        assert turn.closed and len(turn.effects) == 1 and len(turn.results) == 2
+        assert len(host.snapshot().requests) == len(BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]) == 1
+        assert not model.failures and len(model.requests) == 5
+
+
 @pytest.mark.parametrize("restart, with_sources", [(False, False), (True, False), (True, True)])
 def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatch, restart, with_sources):
     workspace = tmp_path / "workspace"

@@ -72,7 +72,7 @@ def prepare_participant_guidance(host, identifiers, *, max_replies, max_bytes, w
 
 
 def validate_participant_guidance(selection, *, workspace=None):
-    if (not isinstance(selection, dict) or selection.keys() - {"live", "sources", "patch_paths"} != {"version", "replies"}
+    if (not isinstance(selection, dict) or selection.keys() - {"live", "sources", "patch_paths", "consult"} != {"version", "replies"}
             or type(selection["version"]) is not int or selection["version"] != 1
             or not isinstance(selection["replies"], list) or not (selection["replies"] or selection.get("live"))):
         raise ValueError("Invalid recorded participant guidance.")
@@ -89,6 +89,10 @@ def validate_participant_guidance(selection, *, workspace=None):
         validate_patch_paths(selection["patch_paths"], workspace)
         if "live" in selection and len(render_participant_guidance(selection).encode()) > selection["live"]["max_bytes"]:
             raise ValueError("The selected patch paths exceed the live participant guidance allowance.")
+    if "consult" in selection:
+        from wairu.sessions.participant_consult import validate_consult_scope
+
+        validate_consult_scope(selection["consult"])
     validate_reply_inputs(selection["replies"], sources=selection.get("sources"))
 
 
@@ -164,24 +168,36 @@ def validate_reply_inputs(replies, *, sources=None):
 def bind_participant_guidance(db, journal, workspace, conversation, selection):
     from wairu.sessions.participants import ConversationParticipants
 
-    state = ConversationParticipants(journal, workspace, conversation)._read(db)
+    host = ConversationParticipants(journal, workspace, conversation)
+    state = host._read(db)
     saved = select_participant_replies(
         state, [reply["request_id"] for reply in selection["replies"]], with_sources="sources" in selection,
     )
-    if {key: value for key, value in selection.items() if key not in {"live", "patch_paths"}} != saved:
+    if {key: value for key, value in selection.items() if key not in {"live", "patch_paths", "consult"}} != saved:
         raise ValueError("The selected participant replies or source evidence changed. Select them again.")
     validate_participant_guidance(selection, workspace=workspace)
+    if scope := selection.get("consult"):
+        now = host.clock()
+        for alias, identity in scope["members"].items():
+            member = state.active(alias, now)
+            if not member or member["membership_id"] != identity or member["audience"] != "conversation":
+                raise ValueError(f"The participant invitation for @{alias} changed before turn admission.")
     if "live" in selection:
         from wairu.sessions.participant_inbox import install_participant_inbox
 
         install_participant_inbox(db)
     if db.execute("""SELECT 1 FROM sqlite_schema WHERE name='protect_participant_guidance'
-                     AND instr(sql,'participant_guidance.patch_paths')=0""").fetchone():
+                     AND instr(sql,'participant_guidance.consult.members')=0""").fetchone():
         db.execute("DROP TRIGGER protect_participant_guidance")
     db.execute("""CREATE TRIGGER IF NOT EXISTS protect_participant_guidance BEFORE INSERT ON events
                   WHEN NEW.kind='effect.started' AND EXISTS (
                       SELECT 1 FROM events AS opening WHERE opening.stream=NEW.stream AND opening.seq=1
                       AND json_type(opening.body,'$.participant_guidance')='object'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM json_each(opening.body,'$.participant_guidance.consult.members') AS member
+                          WHERE member.key=json_extract(NEW.body,'$.proof.participant_consult.alias')
+                          AND member.value=json_extract(NEW.body,'$.proof.participant_consult.membership_id')
+                      )
                       AND NOT EXISTS (
                           SELECT 1 FROM events AS decision WHERE decision.stream=NEW.stream
                           AND decision.kind='approval.decided'

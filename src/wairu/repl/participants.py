@@ -32,7 +32,7 @@ from wairu.sessions.participant_guidance import (
     prepare_participant_guidance,
 )
 from wairu.sessions.participant_inbox import enqueue_participant_input, live_target
-from wairu.sessions.participants import ADVICE, ConversationParticipants, participant_alias
+from wairu.sessions.participants import ADVICE, ConversationParticipants, check_participant_persona, participant_alias
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
 _HELP = (
@@ -40,7 +40,7 @@ _HELP = (
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
     "/participants use [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION\n"
-    "/participants use [--edit PATH ...] --live [--with-sources] QUESTION\n"
+    "/participants use [--edit PATH ...] [--consult @NAME ...] --live [--with-sources] QUESTION\n"
     "/participants deliver REPLY_ID[,REPLY_ID...]\n"
     "/participants discuss [--deliver] @NAME,@NAME ROUNDS [--cite PATH:FIRST-LAST] [--source-ref REF] QUESTION\n"
     "/participants discussions | discussion ID | resume-discussion ID | stop-discussion ID\n"
@@ -161,12 +161,15 @@ def _reply_text(result):
 async def participant_main_turn(session, arguments):
     from wairu.repl.command_input import split_path_argument
 
-    edit_paths = []
-    while arguments.split(maxsplit=1)[:1] == ["--edit"]:
-        path, arguments = split_path_argument(arguments[len("--edit"):].lstrip())
-        if not path or path.startswith("--"):
-            raise ValueError("Supply a workspace file path after each --edit.")
-        edit_paths.append(path)
+    edit_paths, invitees = [], []
+    while (fields := arguments.split(maxsplit=1)) and fields[0] in {"--edit", "--consult"}:
+        value, arguments = split_path_argument(fields[1] if len(fields) == 2 else "")
+        if not value or value.startswith("--"):
+            raise ValueError(f"Supply a value after {fields[0]}.")
+        if fields[0] == "--edit":
+            edit_paths.append(value)
+        else:
+            invitees.append(participant_alias(value))
     fields = arguments.split(maxsplit=1)
     with_sources = fields[:1] == ["--with-sources"]
     if with_sources and len(fields) == 2:
@@ -186,6 +189,10 @@ async def participant_main_turn(session, arguments):
         guidance = await asyncio.to_thread(live_participant_guidance, workspace=conversation.workspace, **options)
     else:
         guidance = await asyncio.to_thread(prepare_participant_guidance, conversation, fields[0].split(","), **options)
+    if invitees:
+        from wairu.sessions.participant_consult import prepare_consult_scope
+
+        guidance["consult"] = await asyncio.to_thread(prepare_consult_scope, conversation, invitees, limits["guidance_max_consults"])
     return await session._chat(fields[1], participant_guidance=guidance)
 
 
@@ -332,12 +339,6 @@ def _memory_proposal_options(detail):
     return fields[0], operation, lines
 
 
-def _check_persona(catalog, member):
-    current = catalog.get_persona(member["persona"]["id"])
-    if catalog.origin != member["persona"]["origin"] or current.retired:
-        raise ValueError(f"The persona for @{member['alias']} is no longer available.")
-
-
 def _discussion_text(opening, report, *, include_replies=True):
     roster = ", ".join(f"@{slot['alias']}" for slot in opening["roster"])
     header = f"Discussion {opening['id']} · {roster}"
@@ -431,7 +432,7 @@ async def _discussion_command(session, host, verb, rest):
                     f"Use /participants resume-discussion {identifier} to continue.")
         client = _client(session)
         catalog = persona_catalog(_runtime(session))
-    report = await run_discussion(host, client, opening, lambda member: _check_persona(catalog, member))
+    report = await run_discussion(host, client, opening, lambda member: check_participant_persona(catalog, member))
     return _discussion_text(opening, report)
 
 
@@ -510,7 +511,7 @@ async def participants_command(session, arguments):
         catalog = persona_catalog(runtime)
 
         return _reply_text(await participants.ask(
-            _client(session), member, question, check_persona=lambda: _check_persona(catalog, member),
+            _client(session), member, question, check_persona=lambda: check_participant_persona(catalog, member),
             reply_to=reply_to, delivery_turn=delivery_turn,
         ))
     raise ValueError(_HELP)

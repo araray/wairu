@@ -572,6 +572,7 @@ history_entries = 20
 max_reply_depth = 4
 guidance_max_replies = 4
 guidance_max_bytes = 16384
+guidance_max_consults = 4
 discussion_max_rounds = 6
 discussion_max_parallel = 4
 discussion_timeout_seconds = 600
