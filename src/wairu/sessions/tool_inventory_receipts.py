@@ -194,6 +194,7 @@ def _call_outcome(turn, key, tool, *, live, ended):
 
 def _call_record(turn, step, call, *, live, ended):
     from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION
+    from wairu.sessions.tool_outcomes import PARTICIPANT_VETO_SOURCE
 
     key = turn.call_key(step, call["id"])
     decision = {}
@@ -201,7 +202,8 @@ def _call_record(turn, step, call, *, live, ended):
         source = approval.get("source")
         decision = {
             "approval_granted": approval["approved"],
-            "approval_source": source if source in (SHELL_GRANT_SOURCE, WORKSPACE_EDIT_PERMISSION) else "unattributed",
+            "approval_source": source if source in (SHELL_GRANT_SOURCE, WORKSPACE_EDIT_PERMISSION, PARTICIPANT_VETO_SOURCE)
+            else "unattributed",
         }
     receipts = {
         "approval_request": turn.requests.get(key, {}).get("sequence"),

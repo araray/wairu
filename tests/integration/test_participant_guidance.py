@@ -774,8 +774,8 @@ main()
         assert not model.failures and len(model.requests) == 4 + len(expected)
 
 
-@pytest.mark.parametrize("owner_wins", [False, True], ids=["recover-veto", "owner-decides-first"])
-def test_avui_binds_a_participant_veto_to_the_original_patch(tmp_path, monkeypatch, owner_wins):
+@pytest.mark.parametrize("mode", ["recover-veto", "owner-decides-first", "recommendation-only"])
+def test_avui_binds_a_participant_veto_to_the_original_patch(tmp_path, monkeypatch, mode):
     monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
     from replacement_interactive import Peer
 
@@ -787,6 +787,8 @@ def test_avui_binds_a_participant_veto_to_the_original_patch(tmp_path, monkeypat
     revision = "sha256:" + hashlib.sha256(original.encode()).hexdigest()
     reason = "This change drops compatibility with saved records."
     entered, release = threading.Event(), threading.Event()
+    recover_veto = mode == "recover-veto"
+    owner_wins = mode == "owner-decides-first"
 
     class Model:
         def __init__(self):
@@ -813,7 +815,7 @@ def test_avui_binds_a_participant_veto_to_the_original_patch(tmp_path, monkeypat
                 return review
             if feedback := fixture.native_feedback(messages, "patch"):
                 result = feedback[-1][1]
-                if owner_wins:
+                if not recover_veto:
                     assert '"status": "applied"' in result and reason not in result
                     return "The owner approved the exact patch."
                 assert "Patch vetoed by @reader" in result and reason in result
@@ -841,8 +843,9 @@ participant_review.record_patch_veto = interrupt
 main()
 """
         env |= {"TERM": "xterm-256color"}
-        launch = cli if owner_wins else [sys.executable, "-B", "-c", cut, *flags]
-        review_command = b"/participants review @reader --veto\r"
+        launch = [sys.executable, "-B", "-c", cut, *flags] if recover_veto else cli
+        review_command = (b"/participants review @reader\r" if mode == "recommendation-only"
+                          else b"/participants review @reader --veto\r")
         try:
             with Peer(launch, env, workspace, 50, tmp_path / "review.log") as peer:
                 peer.terminal(b"Enter sends")
@@ -855,12 +858,18 @@ main()
                 turn.load()
                 [offer] = turn.pending_approval_requests()
                 peer.send(review_command)
-                if owner_wins:
-                    assert entered.wait(timeout=10)
+                if not recover_veto:
+                    if owner_wins:
+                        assert entered.wait(timeout=10)
+                    else:
+                        peer.terminal(b"The patch awaits the owner's decision.")
+                        turn.load()
+                        assert not turn.approvals and target.read_text() == original
                     peer.send(b"/allow 1\r")
                     peer.terminal(b"The owner approved the exact patch.")
-                    release.set()
-                    peer.terminal(b"Choose an exact pending patch for participant review.")
+                    if owner_wins:
+                        release.set()
+                        peer.terminal(b"Choose an exact pending patch for participant review.")
                     peer.send(b"/quit --after-turn\r")
                     assert peer.process.wait(timeout=10) == 0
                 else:
@@ -868,7 +877,7 @@ main()
         finally:
             release.set()
 
-        if not owner_wins:
+        if recover_veto:
             turn.load()
             assert not turn.approvals and target.read_text() == original
             [saved] = host.snapshot().outcomes.values()
@@ -886,7 +895,7 @@ main()
         [decision] = turn.approvals.values()
         [reply] = host.snapshot().outcomes.values()
         assert decision["request_id"] == offer["request_id"] and turn.closed
-        if owner_wins:
+        if not recover_veto:
             assert decision["approved"] and "participant_veto" not in decision and len(turn.effects) == 1
             assert target.read_text() == "reader = compatible\n"
         else:

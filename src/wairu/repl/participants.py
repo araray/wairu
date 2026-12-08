@@ -156,6 +156,8 @@ def _reply_text(result):
     relation = f" · reply to {result['reply_to']}" if "reply_to" in result else ""
     if "assistant_call" in result:
         relation += " · asked by assistant"
+    if review := result.get("patch_review"):
+        relation += f" · patch review {review['approval_id'][:12]}"
     if "discussion_round" in result:
         relation += f" · discussion round {result['discussion_round']}"
     return f"{label}\nReply {result['request_id']}{relation}\n{result['text']}{suffix}"
@@ -473,17 +475,21 @@ async def participants_command(session, arguments):
         member, review, question = await asyncio.to_thread(prepare_patch_review, participants, alias, len(fields) == 2)
         key = review_request_id(review, member["membership_id"])
         state = await asyncio.to_thread(participants.snapshot)
+        catalog = persona_catalog(_runtime(session))
+
+        def check_persona():
+            check_participant_persona(catalog, member)
+
         reply = state.outcomes.get(key)
         if reply is None:
             if key in state.requests:
                 return f"@{alias} · patch review {key} has no confirmed reply. Inspect /participants history."
             client = _client(session)
-            catalog = persona_catalog(_runtime(session))
             reply = await participants.ask(client, member, question, patch_review=review,
-                                           check_persona=lambda: check_participant_persona(catalog, member))
+                                           check_persona=check_persona)
         decision, reason = review_decision(reply)
         if decision == "veto" and review["veto"]:
-            await asyncio.to_thread(record_patch_veto, participants, member, review, key)
+            await asyncio.to_thread(record_patch_veto, participants, member, review, key, check_persona=check_persona)
             return f"@{alias} vetoed the patch · {reason}"
         return f"@{alias} · patch review · {reason}\nThe patch awaits the owner's decision."
     if verb == "deliver":
