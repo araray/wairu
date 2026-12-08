@@ -230,6 +230,12 @@ to three ranked candidates per writer, with a range of 1 to 20.
 `opening_query_lines` defaults to 24 lines per selected window, with
 a range of 1 to 160. The opening source byte limits also apply.
 
+Recorded Lite Swarm workers add nested JSON shapes to schema
+rejection feedback. Set
+`wairu.protocol.native_argument_nested_repair_hint = false`
+to keep the top-level labels only. The worker's recorded policy
+controls recovery after restart.
+
 For the built-in direct managed worktree follow-up policy, Wairu allows
 8,192 UTF-8 bytes of numbered source in the opening history handoff. When
 a saved check identifies a failing line, Wairu prioritizes exact saved
