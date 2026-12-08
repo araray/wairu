@@ -5917,12 +5917,16 @@ options on a route that supports native JSON Schema:
 [wairu.council]
 structured_ballots = true
 constrain_finding_lines = true
+constrain_question_quotes = true
 ```
 
 Each finding may cite one exact nonblank row from the passage supplied to
 its seat. The model uses the passage-local row number Wairu displays. Wairu
 verifies the citation and resolves it to the original file line. A seat may
 also return an uncited finding when its sources do not support a citation.
+With `constrain_question_quotes`, the separate question quote can be empty,
+the literal question if it fits, or one of its sentences or lines that fits
+the configured finding field limit. Source excerpts use the citation field.
 
 For an unfinished headless child, use the Council ID and parent turn ID from
 the recovery message. Run both commands from the original workspace with

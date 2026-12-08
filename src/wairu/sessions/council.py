@@ -349,7 +349,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
                               include_prior_citation_feedback=None, ballot_field_chars=None, ballot_max_citations=None,
-                              constrain_finding_lines=None):
+                              constrain_finding_lines=None, constrain_question_quotes=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -371,6 +371,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         constrain = settings is not None and configured["constrain_line_citations"]
     if constrain_finding_lines is None:
         constrain_finding_lines = settings is not None and configured["constrain_finding_lines"]
+    if constrain_question_quotes is None:
+        constrain_question_quotes = settings is not None and configured["constrain_question_quotes"]
     reserve = reserve_output_context
     if reserve is None:
         reserve = settings is not None and configured["reserve_output_context"]
@@ -397,7 +399,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         raise ValueError("Council token limits must be positive integers")
     if any(type(value) is not bool for value in (
         count, preflight, structured, lines, constrain, reserve, tally, deduplicate, fit_model, quote_array, correct_entries,
-        feedback, constrain_finding_lines,
+        feedback, constrain_finding_lines, constrain_question_quotes,
     )):
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
@@ -412,6 +414,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
             **({"constrain_finding_lines": True} if structured and constrain_finding_lines else {}),
+            **({"constrain_question_quotes": True} if structured and constrain_question_quotes else {}),
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
             **({"correct_citation_entries": True} if not lines and correct_entries else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
@@ -1542,6 +1545,7 @@ async def deliberate(
     line_citations: bool | None = None,
     constrain_line_citations: bool | None = None,
     constrain_finding_lines: bool | None = None,
+    constrain_question_quotes: bool | None = None,
     reserve_output_context: bool | None = None,
     prior_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
@@ -1682,7 +1686,8 @@ async def deliberate(
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
-        constrain_line_citations, constrain_finding_lines, reserve_output_context, prior_ballot_field_bytes, include_prior_ballot_tally,
+        constrain_line_citations, constrain_finding_lines, constrain_question_quotes, reserve_output_context,
+        prior_ballot_field_bytes, include_prior_ballot_tally,
         include_prior_citation_feedback, ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
     ))
@@ -1693,6 +1698,7 @@ async def deliberate(
                                                    context_preflight, structured_ballots, line_citations,
                                                    constrain_line_citations=constrain_line_citations,
                                                    constrain_finding_lines=constrain_finding_lines,
+                                                   constrain_question_quotes=constrain_question_quotes,
                                                    reserve_output_context=reserve_output_context,
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
@@ -2490,6 +2496,7 @@ async def deliberate(
                     if consultation:
                         response_format = findings_response_format(
                             consultation, admitted, constrain_lines=generation_policy.get("constrain_finding_lines", False),
+                            question=question if generation_policy.get("constrain_question_quotes") else None,
                         )
                     else:
                         line_entries = admitted if generation_policy.get("constrain_line_citations") else None

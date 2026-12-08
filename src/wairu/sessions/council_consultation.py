@@ -81,11 +81,18 @@ def valid_consultation(contract: object) -> bool:
             and len(labels) == len(set(labels)))
 
 
-def findings_response_format(contract: dict, entries=None, *, constrain_lines=False) -> dict:
+def findings_response_format(contract: dict, entries=None, *, constrain_lines=False, question=None) -> dict:
     text = {"type": "string", "minLength": 1, "maxLength": contract["field_chars"]}
+    quote = {"type": "string", "maxLength": contract["field_chars"]}
+    if question is not None:
+        limit = contract["field_chars"]
+        question = question.strip()
+        spans = [question] if len(question) <= limit else re.split(r"(?<=[.!?])\s+|\n+", question)
+        choices = dict.fromkeys(span.strip() for span in spans if 0 < len(span.strip()) <= limit)
+        quote["enum"] = ["", *choices]
     properties = {
         **dict.fromkeys(EXPLANATIONS, text),
-        "brief_quote": {"type": "string", "maxLength": contract["field_chars"]},
+        "brief_quote": quote,
     }
     if "source_sha256" in contract:
         citation = {"type": "null"}

@@ -84,6 +84,23 @@ def test_structured_findings_can_limit_citations_to_admitted_passage_rows():
     assert "constrain_finding_lines" not in council_generation_policy(constrain_finding_lines=True)
 
 
+def test_structured_findings_can_limit_quotes_to_the_admitted_question():
+    contract = consultation_contract(["Check"], 24, 2)
+    question = "  Verify checksum drift. Reopen the index.\nThis line is too long for the quote field.\n"
+    schema = findings_response_format(contract, question=question)["json_schema"]["schema"]
+    properties = schema["properties"]["findings"]["properties"]["Check"]["properties"]
+    assert properties["brief_quote"]["enum"] == ["", "Verify checksum drift.", "Reopen the index."]
+    legacy = findings_response_format(contract)["json_schema"]["schema"]["properties"]["findings"]
+    assert "enum" not in legacy["properties"]["Check"]["properties"]["brief_quote"]
+    check = Draft202012Validator(schema)
+    fields = {key: "Observed" for key in ("finding", "uncertainty", "objection", "verification")}
+    for quote, valid in (("", True), ("Reopen the index.", True), ("index", False), ("computed_hash", False)):
+        assert check.is_valid({"findings": {"Check": {**fields, "brief_quote": quote}}}) is valid
+    enabled = council_generation_policy(structured_ballots=True, settings={"constrain_question_quotes": True})
+    assert enabled["constrain_question_quotes"] and council_generation_policy(**enabled) == enabled
+    assert "constrain_question_quotes" not in council_generation_policy(structured_ballots=True)
+
+
 def test_consultation_preserves_earlier_citations_without_overstating_final_delivery():
     pytest.importorskip("semantiscan")
     first = _file_entry(passage_type()("recover.txt", "a" * 40, 0, 6, "check\n"))
