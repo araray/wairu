@@ -20,6 +20,7 @@ from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.provider_failure import format_provider_failure, valid_provider_failure
 from wairu.sessions.spending import format_usd
+from wairu.sessions.usage import TokenDetails
 
 _SCHEMA = "wairu.council.memo.v1"
 _OUTCOMES = {"advisory", "unresolved", "ended"}
@@ -375,8 +376,11 @@ def format_council_ballots(report):
         if route := vote.get("resolved_route"):
             lines.append(f"Served by · {route}")
         if usage := vote.get("usage"):
-            lines.append(f"Saved ballot tokens · {usage.get('prompt_tokens', 'unknown')} in / "
-                         f"{usage.get('completion_tokens', 'unknown')} out")
+            counts = (f"Saved ballot tokens · {usage.get('prompt_tokens', 'unknown')} in / "
+                      f"{usage.get('completion_tokens', 'unknown')} out")
+            if "reasoning_tokens" in usage:
+                counts += f" · including {usage['reasoning_tokens']:,} reasoning"
+            lines.append(counts)
         if failure := vote.get("provider_failure"):
             lines.append(format_provider_failure(failure))
         if ballot := vote.get("ballot"):
@@ -630,6 +634,9 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
             vote["ballot"] = {key: ballot[key] for key in _VOTE_TEXT}
         if usage := row.get("usage"):
             vote["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens") if key in usage}
+            details = TokenDetails.observed(usage)
+            if "reasoning_tokens" in details.tokens:
+                vote["usage"]["reasoning_tokens"] = details.tokens["reasoning_tokens"]
     return vote
 
 

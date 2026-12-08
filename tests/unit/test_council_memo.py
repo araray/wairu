@@ -81,6 +81,9 @@ async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
     writer = JournalWriter(journal, workspace, "owner", "council")
     earlier = decision("Original private question", 1)
     revised = decision("Revised private question", 2, carry=1)
+    earlier["seats"][0]["usage"]["reasoning_tokens"] = 0
+    earlier["seats"][1]["usage"] = {"prompt_tokens": 9, "completion_tokens": 3, "reasoning_tokens": 2}
+    earlier["seats"][2]["usage"] = {"prompt_tokens": 9, "completion_tokens": 3, "reasoning_tokens": 4}
     await writer.record("open", "council.opened", {"voter_system": "private instructions"})
     await writer.record("seal1", "round.sealed", {"round": 1, "decision": earlier})
     await writer.record("seal2", "round.sealed", {"round": 2, "decision": revised})
@@ -90,14 +93,21 @@ async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
     private = read_council_memo(journal, workspace, writer.id)
     assert private["rounds"][0]["recommendation_sensitivity"] == {"status": "unavailable"}
     assert private["source"] == {"id": writer.id, "memo_seq": 4, "memo_sha256": contract_digest(closed)}
-    assert private["known_usage"] == {"input_tokens": 9, "output_tokens": 3, "usage_samples": 1}
+    assert private["known_usage"] == {"input_tokens": 27, "output_tokens": 9, "usage_samples": 3}
     assert [entry["seal_seq"] for entry in private["rounds"]] == [2, 3]
     assert private["rounds"][0]["seats"][0]["citations"][0]["entry_id"] == "private-path"
+    assert [vote["usage"] for vote in private["rounds"][0]["seats"]] == [
+        {"prompt_tokens": 9, "completion_tokens": 3, "reasoning_tokens": 0},
+        {"prompt_tokens": 9, "completion_tokens": 3, "reasoning_tokens": 2},
+        {"prompt_tokens": 9, "completion_tokens": 3},
+    ]
     latest = json.loads(await council_ballots_command(f"{writer.id} reviewer-private --json", journal, workspace))
     assert latest["round"] == 2 and latest["seal_seq"] == 3 and latest["votes"] == [2, 1]
     assert latest["seats"] == [private["rounds"][1]["seats"][0]]
+    assert "reasoning_tokens" not in latest["seats"][0]["usage"]
     text = await council_ballots_command(f"{writer.id} 1 --round 1", journal, workspace)
     assert "seal #2" in text and "private objection" in text and "Claim 1 → passage 1" in text
+    assert "3 out · including 0 reasoning" in text
     assert "maintainer-private" not in text and "raw-private-response" not in text
     with pytest.raises(ValueError, match="Choose a named or numbered seat"):
         await council_ballots_command(f"{writer.id} absent", journal, workspace)
