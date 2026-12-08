@@ -19,6 +19,12 @@ MAX_SCHEMA_BYTES = 64 * 1024
 MAX_ANSWER_BYTES = 1024 * 1024
 _DRAFT = "https://json-schema.org/draft/2020-12/schema"
 EXIT_INVALID_RESPONSE = 4
+OUTPUT_LIMIT_REASON = "output_limit"
+OUTPUT_LIMIT_REPAIR_GUIDANCE = (
+    "The preceding answer hit the provider's output limit. "
+    "Return one complete, compact JSON value for the original task and schema. "
+    "Retain the required information and omit optional detail to fit the allowance."
+)
 
 
 def _unique_fields(pairs):

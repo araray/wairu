@@ -107,6 +107,117 @@ main()
         assert len(script.requests) == 1 and not script.failures
 
 
+@pytest.mark.parametrize(("repair_finish", "crash_at"), [
+    ("stop", None),
+    ("stop", "response.repair_requested"),
+    ("length", "attempt.settled"),
+])
+def test_structured_reply_cannot_accept_output_cutoff(tmp_path, monkeypatch, repair_finish, crash_at):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "answer.py").write_text("value = 2\n")
+    schema = workspace / "answer.schema.json"
+    schema.write_text(json.dumps({"type": "object", "required": ["finding"],
+                                  "properties": {"finding": {"type": "string"}}}))
+    prefix = '{"finding":"Partially generated"}'
+    completed = '{"finding":"The source sets value to 2."}'
+    make_reply = fixture.completion
+
+    def buffered_completion(body, answer):
+        mime, payload = make_reply(body, answer)
+        assert mime == "application/json"
+        if answer in (prefix, completed):
+            reply = json.loads(payload)
+            reply["choices"][0]["finish_reason"] = "length" if answer == prefix else repair_finish
+            payload = json.dumps(reply)
+        return mime, payload
+
+    monkeypatch.setattr(fixture, "completion", buffered_completion)
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            feedback = [message for message in messages if message["role"] == "tool"]
+            if not feedback:
+                return "read-source", "read_file_lines", {"path": "answer.py"}
+            assert len(feedback) == 1 and feedback[0]["tool_call_id"] == "read-source"
+            assert "value = 2" in feedback[0]["content"]
+            if len(self.requests) == 2:
+                return prefix
+            assert len(self.requests) == 3 and not body.get("tools")
+            assert "output limit" in messages[-1]["content"]
+            return completed
+
+    crash = """\
+import os, sys
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+target = sys.argv.pop(1)
+original = CodingReceipts.add
+async def cut(self, kind, *args, **kwargs):
+    if target == "attempt.settled" == kind and kwargs.get("step") == 1:
+        os._exit(74)
+    await original(self, kind, *args, **kwargs)
+    if target == "response.repair_requested" == kind:
+        os._exit(74)
+CodingReceipts.add = cut
+main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + 'stream_tools=false\n[wairu.plugins.files]\nallowed_dirs=["."]\n')
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "read_file_lines"]
+        start = [*common, "--provider", "deepseek", "--model", fixture.MODEL, "--record-turn",
+                 "--response-schema", str(schema), "-p", "Inspect the value in answer.py and report a finding."]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if crash_at:
+            code, expired, stdout, stderr = fixture.invoke(
+                sys.executable, ["-B", "-c", crash, crash_at, *start], env, workspace, 45,
+            )
+            assert (code, expired) == (74, False), (stdout, stderr)
+            assert len(script.requests) == 2
+            [stream] = journal.streams(str(workspace), "coding")
+            schema.unlink()
+            start = [*common, "--resume-turn", stream["id"]]
+
+        code, expired, stdout, stderr = fixture.invoke(entry, start, env, workspace, 45)
+        failed = repair_finish == "length"
+        assert (code, expired) == (4 if failed else 0, False), (stdout, stderr)
+        frames = [json.loads(row) for row in stdout.splitlines()]
+        result = frames[-1]["result"]
+        assert frames[-1]["status"] == ("invalid_response" if failed else "ok")
+        assert result["response_validation"]["repair_attempts"] == 1
+        if failed:
+            assert result["response_validation"]["reason"] == "output_limit"
+            assert result["output_truncated"] and result["response"] == "" and "structured_response" not in result
+        else:
+            assert result["structured_response"] == json.loads(completed)
+            assert not result.get("output_truncated")
+        turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+        turn.load()
+        assert turn.response_repair == {"step": 2, "reason": "output_limit"}
+        assert len(turn.results) == 1 and not turn.steps[2]["calls"]
+        assert turn.steps[1]["buffered_finish_reason"] == "length"
+        assert turn.steps[2]["buffered_finish_reason"] == repair_finish
+        if crash_at == "attempt.settled":
+            assert any(row["type"] == "model.settled" and row["step"] == 1 and row["recovered"] for row in frames)
+        reopened = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 45)
+        assert reopened[:2] == (code, False), reopened
+        assert json.loads(reopened[2].splitlines()[-1])["result"] == result
+        assert len(script.requests) == 3 and not script.failures
+
+
 @pytest.mark.parametrize("supported", [True, False])
 def test_recorded_lite_reasoning_limit_survives_a_profile_change(tmp_path, monkeypatch, supported):
     from benchmarks import replacement as fixture

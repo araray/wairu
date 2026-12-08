@@ -179,7 +179,7 @@ from wairu.sessions.process_jobs import (
     valid_job_wait_seconds,
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
-from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
+from wairu.sessions.response_schema import OUTPUT_LIMIT_REASON, OUTPUT_LIMIT_REPAIR_GUIDANCE, AnswerCheck, ResponseSchema
 from wairu.sessions.spending import (
     BudgetGuard, check_coding_throttle_hold, coding_charge_options, openrouter_accounting_scope, require_guarded_chat,
 )
@@ -4068,7 +4068,9 @@ class ToolDispatcher:
             raise UnsettledTurn("contract_changed", "The guarded worker's peer scope is unavailable")
         steering_enabled = owner_inbox
         legacy_searches = _legacy_search_names(llmcore_tools) if receipts else set()
-        repair_step = receipts.response_repair["step"] if receipts and receipts.response_repair else None
+        saved_repair = receipts.response_repair if receipts else None
+        repair_step = saved_repair["step"] if saved_repair else None
+        repair_reason = saved_repair["reason"] if saved_repair else None
         stop_on_repeat = self.coding_loop and (receipts is None or
             receipts.opened.get("repeated_tool_failure") in REPEATED_TOOL_FAILURE_POLICIES)
         tool_stall = receipts.tool_stall if receipts else None
@@ -4144,6 +4146,8 @@ class ToolDispatcher:
                 llmcore_tools = None
                 if _round == repair_step:
                     request_text, request_options = response_repair_instruction, {}
+                    if repair_reason == OUTPUT_LIMIT_REASON:
+                        request_text += f"\n\n{OUTPUT_LIMIT_REPAIR_GUIDANCE}"
             if redraft_step is not None and _round >= redraft_step:
                 llmcore_tools = None
                 if _round == redraft_step:
@@ -4747,14 +4751,17 @@ class ToolDispatcher:
                     elif unexpected_response_call:
                         check = AnswerCheck("unexpected_tool_call")
                     else:
-                        check = response_schema.check(response_text)
+                        check = (receipts.check_structured_answer(candidate) if receipts
+                                 else response_schema.check(response_text))
                     if check.reason is not None and reason is None and repair_step is None:
                         repair_step = _round + 1
+                        repair_reason = check.reason
                         if receipts:
                             await receipts.add("response.repair_requested", str(repair_step),
-                                               step=repair_step, reason=check.reason)
+                                               step=repair_step, reason=repair_reason)
                         continue
                     structured_output = response_schema.result(check, repair_step is not None)
+                    output_truncated = check.reason == OUTPUT_LIMIT_REASON
                 else:
                     saw_output_limit |= report_output_limit and output_limited_answer(candidate)
                     if redraft and not tool_stall and redraft_step is None and _round + 1 < round_limit:
@@ -5599,7 +5606,7 @@ class ToolDispatcher:
                             )
                     metered_usage = self._pending_recorded_usage[0] if self._pending_recorded_usage else None
                     terminal_text = (
-                        completion is not None and receipts.foreground_reports_output_limit
+                        completion is not None and receipts.records_buffered_finish_reason
                         and getattr(metered_usage, "finish_reason", None) in ("stop", "length")
                     )
                     if not streaming and (worker_turn or self._tool_proposal_validator is not None or terminal_text):

@@ -144,7 +144,7 @@ from wairu.sessions.process_jobs import (
     valid_job_wait_seconds,
 )
 from wairu.sessions.provider_tool_usage import read_tool_usage
-from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
+from wairu.sessions.response_schema import OUTPUT_LIMIT_REASON, AnswerCheck, ResponseSchema
 from wairu.sessions.session_plans import (
     CRITERIA_PLAN_TURN_VERSION,
     LOCAL_FILE_READS,
@@ -169,7 +169,7 @@ from wairu.sessions.tool_outcomes import (
     SOURCE_RANGE_OUTCOME_POLICIES,
     VERIFIER_ONLY_SHELL_POLICIES,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
-    FOREGROUND_OUTPUT_ARTIFACT_POLICIES, FOREGROUND_OUTPUT_LIMIT_POLICY,
+    FOREGROUND_OUTPUT_ARTIFACT_POLICIES, FOREGROUND_OUTPUT_LIMIT_POLICIES, STRUCTURED_OUTPUT_LIMIT_POLICY,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
@@ -1371,7 +1371,7 @@ class CodingReceipts(JournalWriter):
                 not self.response_schema or self.response_repair or self.closed or self.inflight is not None
                 or set(body) != {"step", "reason"} or type(step) is not int or step != len(self.steps)
                 or not previous or previous["calls"] or not previous.get("history")
-                or body["reason"] is None or body["reason"] != self.response_schema.check(previous["text"]).reason
+                or body["reason"] is None or body["reason"] != self.check_structured_answer(previous).reason
             ):
                 raise ValueError("Invalid recorded structured response repair")
             self.response_repair = body
@@ -2787,7 +2787,9 @@ class CodingReceipts(JournalWriter):
             report_output_limit = not expected_stop or (
                 post_rejection_check and last is None and not empty
             )
-            truncated = truncated_tools or (
+            structured_cutoff = (self.structured_reports_output_limit
+                                 and (body.get("response_validation") or {}).get("reason") == OUTPUT_LIMIT_REASON)
+            truncated = truncated_tools or structured_cutoff or (
                 self.reports_output_limit and report_output_limit and final != "stop"
                 and any(map(output_limited_answer, self.steps.values()))
             )
@@ -3016,6 +3018,11 @@ class CodingReceipts(JournalWriter):
                         "reason": TOOL_READ_CYCLE_STALLED, "cycle_length": length}
         return None
 
+    def check_structured_answer(self, step) -> AnswerCheck:
+        if self.structured_reports_output_limit and output_limited_answer(step):
+            return AnswerCheck(OUTPUT_LIMIT_REASON)
+        return self.response_schema.check(step["text"])
+
     def _check_structured_result(self, body):
         previous = self.steps[max(self.steps)] if self.steps else {}
         metadata = body.get("response_validation")
@@ -3039,7 +3046,7 @@ class CodingReceipts(JournalWriter):
         elif previous.get("unexpected_response_tool_call"):
             check = AnswerCheck("unexpected_tool_call")
         elif previous and not previous["calls"]:
-            check = self.response_schema.check(previous["text"])
+            check = self.check_structured_answer(previous)
             if check.reason is not None and self.response_repair is None:
                 raise ValueError("The structured output requires its one repair opportunity")
         else:
@@ -3816,7 +3823,13 @@ class CodingReceipts(JournalWriter):
     def foreground_reports_output_limit(self) -> bool:
         return (self.stream_category == "coding" and self.step_scoped and not self.planning
                 and self.response_schema is None
-                and self.opened.get("host_tool_validation") == FOREGROUND_OUTPUT_LIMIT_POLICY)
+                and self.opened.get("host_tool_validation") in FOREGROUND_OUTPUT_LIMIT_POLICIES)
+
+    @property
+    def structured_reports_output_limit(self) -> bool:
+        return (self.stream_category == "coding" and self.step_scoped
+                and self.response_schema is not None
+                and self.opened.get("host_tool_validation") == STRUCTURED_OUTPUT_LIMIT_POLICY)
 
     @property
     def recognizes_empty_cutoff(self) -> bool:
@@ -3824,7 +3837,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def records_buffered_finish_reason(self) -> bool:
-        return self.foreground_reports_output_limit or (
+        return self.foreground_reports_output_limit or self.structured_reports_output_limit or (
             self.stream_category == "swarm-turn" and self.opened.get("record_buffered_finish_reason") is True
         )
 
