@@ -636,11 +636,12 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
 
     origin = tmp_path / "origin"
     origin.mkdir()
-    (origin / "note.txt").write_text("Existing evidence.\n")
+    (origin / "note.txt").write_text("Existing evidence.\nAdjacent private text.\n")
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
     checkout = tmp_path / "writer"
+    base = fixture.git(origin, "rev-parse", "HEAD").strip()
 
     class Writer:
         def __init__(self):
@@ -653,6 +654,10 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
             assert "patch_file" in names and names <= {"read_file_lines", "patch_file", "edit_file", "patch_files"}
             if step == 0:
                 assert "Start with the scoped file tools" in messages[-1]["content"]
+                assert f"note.txt:1-1 (commit {base}, blob " in messages[-1]["content"]
+                assert "> 1|Existing evidence." in messages[-1]["content"]
+                assert "Adjacent private text." not in messages[-1]["content"]
+                assert "Uncommitted replacement." not in messages[-1]["content"]
             assert ("read_file_lines" in names) == (step < opening_reads)
             if step < opening_reads:
                 return "numbered", "read_file_lines", {"path": "note.txt", "limit": 1}
@@ -691,13 +696,15 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
 
         code, assignment, error = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "output.txt")
         assert code == 0, error
+        (origin / "note.txt").write_text("Uncommitted replacement.\n")
         code, report, error = cli("swarm", "run", "--task", "Create output.txt containing Done.",
                                   "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
-                                  "--require-edit", "1", cut=bool(opening_reads))
+                                  "--require-edit", "1", "--opening-source", "1=note.txt:1-1", cut=bool(opening_reads))
         if opening_reads:
             assert code == -signal.SIGKILL and not script.requests
             profile.write_text(profile.read_text().replace("required_edit_opening_read_rounds=1",
-                                                           "required_edit_opening_read_rounds=false"))
+                                                           "required_edit_opening_read_rounds=false")
+                               + "\n[wairu.subagents]\nopening_source_max_bytes=1\n")
             _, [batch], _ = cli("swarm", "list")
             _, recovery, _ = cli("swarm", "recovery", batch["id"])
             assert recovery["workers"][0]["retry_unknown"] is False
@@ -711,6 +718,9 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
         _, timeline, _ = cli("swarm", "timeline", report["batch_id"])
         [opened] = [event for event in timeline["worker_events"] if event["kind"] == "turn.opened"]
         assert opened["required_edit_opening_read_rounds"] == opening_reads
+        _, saved, _ = cli("swarm", "assignment", report["batch_id"], "1", "--json")
+        assert "> 1|Existing evidence." in saved["text"]
+        assert "Adjacent private text." not in saved["text"]
 
 
 @pytest.mark.parametrize("case", ["restart", "patch", "different-path", "disabled"])

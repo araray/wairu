@@ -1725,6 +1725,15 @@ class LocalSwarm:
                         operator_sources=sources if _operator_submission and not tower_launch else None,
                         required_edits=operator_marker.get("member_required_edits", ()),
                     )
+                opening_sources = {}
+                if _operator_submission and _operator_submission.opening_sources:
+                    from wairu.sessions.swarm_opening_sources import capture_opening_sources, opening_source_prompt
+
+                    opening_sources = await capture_opening_sources(
+                        _operator_submission.opening_sources, checkout_mounts, len(sources), self.plugin.config,
+                    )
+                    for position, excerpts in opening_sources.items():
+                        prompts[int(position) - 1] += opening_source_prompt(excerpts)
                 fresh_draft_checks = (board_draft_bindings(worktree_manifest.get("member_worktrees", ()), self.board_draft_checks)
                                       if spec_board else {})
                 continued_draft_checks = {}
@@ -2031,6 +2040,7 @@ class LocalSwarm:
                         **({"code_index_grant": index_reader.grant} if index_reader else {}),
                         **({"review_commits": commits, "review_source_receipts": REVIEW_SOURCE_RECEIPTS} if commits else {}),
                         **worktree_manifest,
+                        **({"opening_sources": opening_sources} if opening_sources else {}),
                         **({"fresh_draft_checks": fresh_draft_checks} if fresh_draft_checks else {}),
                         **({"continued_draft_checks": continued_draft_checks} if continued_draft_checks else {}),
                         **nested,

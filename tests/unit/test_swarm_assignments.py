@@ -13,6 +13,23 @@ from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.sessions.swarm_view import swarm_batch_report
 
 
+@pytest.mark.parametrize(("selectors", "message"), [
+    (["1=src/core.py:5-8"], "fresh managed worktree"),
+    (["2=../src/core.py:5-8"], "repository-relative"),
+    (["2=src/core.py:8-5"], "ascending line range"),
+    (["2=src/core.py:5-8", "2=src/core.py:5-8"], "must be distinct"),
+])
+def test_opening_source_manifest_rejects_invalid_grants(selectors, message):
+    from wairu.sessions.swarm_submissions import validate_submission
+
+    with pytest.raises(ValueError, match=message):
+        validate_submission({
+            "description": "Review and implement", "prompt_template": "{{item}}",
+            "items": ["Review", "Fix"], "member_worktrees": [None, "a" * 32],
+            "member_opening_sources": selectors,
+        })
+
+
 def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
     from wairu.repl.swarm_launch import _inline_submission, _launch_flags
     from wairu.sessions.swarm_submissions import worktree_options
@@ -21,6 +38,7 @@ def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
     flags = _launch_flags(
         f'--task "Review the candidate" --task "Fix the candidate" '
         f'--worktree 2={assignment} --draft-check 2=regressions --check-base --require-edit 2 '
+        '--opening-source 2=src/core.py:5-8 '
         '--max-output-tokens 2048 --reasoning-tokens 512',
     )
     worktrees = worktree_options(len(flags.task), flags.worktree)
@@ -28,6 +46,7 @@ def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
     assert args["member_worktrees"] == [None, assignment]
     assert args["member_draft_checks"] == [None, "regressions"]
     assert args["member_required_edits"] == [2]
+    assert args["member_opening_sources"] == ["2=src/core.py:5-8"]
     assert args["check_base"] is True
     assert args["worker_generation_budget"] == {"max_output_tokens": 2048, "reasoning_tokens": 512}
     with pytest.raises(ValueError, match="below the total output limit"):

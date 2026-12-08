@@ -265,6 +265,7 @@ def _submit_operator(
         args.pop("resume_draft_check", None)
         args.pop("review_commits", None)
         args.pop("member_draft_checks", None)
+        args.pop("member_opening_sources", None)
         args.pop("member_engines", None)
         args.pop("resume_engines", None)
         args.pop("check_base", None)
@@ -345,6 +346,8 @@ def run_swarm(
                                     help="Use a common route, or repeat once per assignment."),
     worktree: list[str] = typer.Option([], "--worktree", metavar="POSITION=ASSIGNMENT_ID",
                                        help="Give a numbered --task or --item an existing managed worktree."),
+    opening_source: list[str] = typer.Option([], "--opening-source", metavar="POSITION=PATH:FIRST-LAST",
+                                             help="Quote lines from a managed writer's original Git base. Repeat for more ranges."),
     draft_check: list[str] = typer.Option(
         [], "--draft-check", metavar="POSITION=CHECK",
         help="Run a pinned verifier check after edits, or use POSITION=@all for the full profile.",
@@ -406,6 +409,8 @@ def run_swarm(
             raise ValueError("Use --draft-check POSITION=CHECK with a fresh --worktree assignment.")
         if require_edit and not worktree:
             raise ValueError("Use --require-edit POSITION with a fresh --worktree assignment.")
+        if opening_source and (not worktree or manifest is not None):
+            raise ValueError("Use --opening-source with a fresh --worktree assignment, or member_opening_sources in a manifest.")
         if check_base and not draft_check:
             raise ValueError("Use --check-base with --draft-check POSITION=CHECK.")
         if member_role and (not (task or item) or compare_models or preset is not None or role is not None):
@@ -479,6 +484,8 @@ def run_swarm(
                 args["member_roles"] = role_options(len(tasks), member_role)
             if worktree:
                 args["member_worktrees"] = worktree_options(len(tasks), worktree)
+            if opening_source:
+                args["member_opening_sources"] = opening_source
             if draft_check:
                 args["member_draft_checks"] = draft_check_options(len(tasks), draft_check)
             if require_edit:

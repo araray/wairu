@@ -95,6 +95,10 @@ def recorded_worker_prompt(opened, item, ordinal):
         from wairu.sessions.swarm_worktrees import LEGACY_FRESH_EDIT_GUIDANCE
 
         prompt += opened.get("required_edit_guidance", LEGACY_FRESH_EDIT_GUIDANCE)
+    if excerpts := opened.get("opening_sources", {}).get(str(ordinal)):
+        from wairu.sessions.swarm_opening_sources import opening_source_prompt
+
+        prompt += opening_source_prompt(excerpts)
     return prompt
 
 

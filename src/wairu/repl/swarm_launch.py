@@ -142,6 +142,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["member_draft_checks"] = draft_check_options(len(tasks), flags.draft_check)
     if flags.require_edit:
         args["member_required_edits"] = required_edit_options(flags.require_edit)
+    if flags.opening_source:
+        args["member_opening_sources"] = flags.opening_source
     if flags.check_base:
         args["check_base"] = True
     if review_commits:
@@ -313,6 +315,7 @@ LAUNCH_OPTIONS = {
     "--template": (1, False, "Define the shared instruction with a literal {{item}} placeholder"),
     "--item": (1, True, "Add an item to substitute into the worker template"),
     "--worktree": (1, True, "Assign an existing managed worktree as POSITION=ASSIGNMENT_ID"),
+    "--opening-source": (1, True, "Quote lines from the assigned Git base as POSITION=PATH:FIRST-LAST"),
     "--draft-check": (1, True, "Run a pinned verifier check for a fresh writer as POSITION=CHECK"),
     "--require-edit": (1, True, "Require a recorded edit and changed draft from this fresh writer position"),
     "--check-base": (0, False, "Run each selected draft check before the fresh writer's first model request"),
@@ -367,6 +370,8 @@ def _launch_flags(arguments):
         raise ValueError("Use --draft-check POSITION=CHECK with fresh writable assignments.")
     if flags.require_edit and not flags.worktree:
         raise ValueError("Use --require-edit POSITION with a fresh --worktree assignment.")
+    if flags.opening_source and (not flags.worktree or manifest_selected):
+        raise ValueError("Use --opening-source with a fresh --worktree assignment, or member_opening_sources in a manifest.")
     if flags.check_base and not flags.draft_check:
         raise ValueError("Use --check-base with --draft-check POSITION=CHECK.")
     if flags.member_role and (not explicit or manifest_selected or flags.changes is not None

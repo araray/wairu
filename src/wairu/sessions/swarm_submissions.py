@@ -22,6 +22,7 @@ from wairu.sessions.swarm_index import parse_review_index
 from wairu.sessions.swarm_evidence import validate_required_reads
 from wairu.sessions.swarm_findings import validate_member_findings
 from wairu.sessions.swarm_member_limits import check_member_timeout
+from wairu.sessions.swarm_opening_sources import opening_source_specs, validate_opening_sources
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     MemberRoute,
@@ -43,7 +44,7 @@ _FIELDS = {
     "member_engines", "resume_engines",
     "member_timeout_seconds", "require_edit", "member_required_edits",
     "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
-    "worker_generation_budget",
+    "worker_generation_budget", "member_opening_sources",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -305,6 +306,8 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             args.pop("member_worktrees")
         elif "preset" in args:
             raise ValueError("Use explicit model and role fields for a writable swarm")
+    if "member_opening_sources" in args:
+        opening_source_specs(args["member_opening_sources"], args.get("member_worktrees"))
     if "member_engines" in args:
         engines = args["member_engines"]
         if (
@@ -439,6 +442,7 @@ class OperatorSubmission:
     member_engines: list[str | None] | None = None
     resume_engines: dict[str, str] | None = None
     worker_generation_budget: dict | None = None
+    opening_sources: dict | None = None
 
     @property
     def verification_run(self):
@@ -501,7 +505,9 @@ class OperatorSubmission:
                    require_edit=args.get("require_edit") is True, member_engines=args.get("member_engines"),
                    resume_engines=args.get("resume_engines"),
                    member_required_edits=tuple(args.get("member_required_edits", ())),
-                   worker_generation_budget=args.get("worker_generation_budget"))
+                   worker_generation_budget=args.get("worker_generation_budget"),
+                   opening_sources=opening_source_specs(args["member_opening_sources"], args.get("member_worktrees"))
+                   if "member_opening_sources" in args else None)
 
     def record(self):
         if self.tower_plan is not None:
@@ -618,7 +624,7 @@ def operator_admission(body, workspace):
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
-                          "worker_generation_budget"}:
+                          "worker_generation_budget", "opening_sources"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "fresh_draft_checks" in body:
             if "spec_board" not in body or "board_tasks" not in body.get("parent_effect", {}):
@@ -632,7 +638,7 @@ def operator_admission(body, workspace):
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
-                          "worker_generation_budget"}:
+                          "worker_generation_budget", "opening_sources"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -650,6 +656,8 @@ def operator_admission(body, workspace):
                                                "task_board", "wake_request", "nested_reviewers"))
             or ("member_worktrees" in body) != (marker["version"] == 4)):
         raise ValueError("Invalid operator swarm admission")
+    if "opening_sources" in body:
+        validate_opening_sources(body["opening_sources"], member_worktrees(body), len(body.get("continuations", ())))
     if "worker_generation_budget" in body:
         validate_worker_generation_budget(body["worker_generation_budget"], complete=True)
         if (body.get("budget_id") is not None or not body.get("worker_checkpoint")
