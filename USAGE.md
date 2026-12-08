@@ -12509,6 +12509,12 @@ If the correction still fails, exit code 4 means `invalid_response`. JSON
 and JSONL report a validation reason and the number of correction steps.
 Tool outcomes retain their own status.
 
+In a recorded turn, a verified provider output cutoff uses the same
+single correction step with a request for compact JSON. If that step
+also hits its output limit, exit code 4 carries
+`response_validation.reason: output_limit` and `output_truncated: true`.
+Wairu withholds the partial value even when it parses and matches the schema.
+
 Resume a recorded run with its saved schema and the original approval flags.
 You can omit `--response-schema` on resume, even if the file has moved. If you
 provide the file, its canonical schema digest must match the recorded one.
