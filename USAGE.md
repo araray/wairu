@@ -2915,8 +2915,9 @@ authorization before the transaction commits.
 
 Set `provider_checkpoint_batch_size` under the same table to share
 transactions for in-progress provider diagnostics. The default is
-`1`. With grouping enabled, each final checkpoint takes its own
-journal writer turn. Live progress and trace capture run independently.
+`8`, and `1` uses individual writes. With grouping enabled, each final
+checkpoint takes its own journal writer turn. Live progress and trace
+capture run independently.
 
 #### Share a concurrency limit across models and provider instances
 

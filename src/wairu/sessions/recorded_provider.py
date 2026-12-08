@@ -45,6 +45,7 @@ from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, _PHASE_ORDER, provider_fields, valid_native_input
 
 logger = logging.getLogger(__name__)
+DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE = 8
 _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
 _activity = ContextVar("recorded_provider_activity", default=None)
 _accounting_wait = ContextVar("recorded_accounting_wait", default=None)

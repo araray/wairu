@@ -35,7 +35,7 @@ from wairu.sessions.swarm_control import (
     member_stops, read_dispatch_control, read_dispatch_hold, request_member_stop, request_members_stop, set_dispatch_hold,
 )
 from wairu.sessions.swarm_history import ParentHistory
-from wairu.sessions.recorded_provider import batch_provider_checkpoints
+from wairu.sessions.recorded_provider import DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE, batch_provider_checkpoints
 from wairu.sessions.swarm_index import (
     INDEX_READER,
     INDEX_READER_RUNE,
@@ -265,7 +265,9 @@ class LocalSwarm:
         self.plugin = plugin
         self._keep_journal_open = getattr(plugin, "keep_journal_open", True)
         self._journal_append_batch_size = getattr(plugin, "journal_append_batch_size", 1)
-        self._provider_checkpoint_batch_size = getattr(plugin, "provider_checkpoint_batch_size", 1)
+        self._provider_checkpoint_batch_size = getattr(
+            plugin, "provider_checkpoint_batch_size", DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE,
+        )
         self.journal = journal or default_journal()
         self._enabled_for: str | None = None
         self.allow_fork = False

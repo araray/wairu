@@ -46,6 +46,7 @@ from typing import Any, ClassVar, Optional
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.recorded_provider import DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule
@@ -113,7 +114,9 @@ class SubagentsPlugin(WairuPlugin):
         self.journal_append_batch_size = self.config.get("journal_append_batch_size", 1)
         if type(self.journal_append_batch_size) is not int or self.journal_append_batch_size < 1:
             raise ValueError("Set wairu.subagents.journal_append_batch_size to a positive integer")
-        self.provider_checkpoint_batch_size = self.config.get("provider_checkpoint_batch_size", 1)
+        self.provider_checkpoint_batch_size = self.config.get(
+            "provider_checkpoint_batch_size", DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE,
+        )
         if type(self.provider_checkpoint_batch_size) is not int or self.provider_checkpoint_batch_size < 1:
             raise ValueError("Set wairu.subagents.provider_checkpoint_batch_size to a positive integer")
         retries = self.config.get("required_edit_retry_turns", 1)
