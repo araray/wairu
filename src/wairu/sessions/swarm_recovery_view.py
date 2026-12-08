@@ -80,7 +80,13 @@ def _worker_action(roster, member):
             **row, "action": None,
             "reason": "The saved phase reached its context limit. " + reason,
             "inspect_context": f"wairu swarm timeline {shlex.quote(roster['batch_id'])} --member {row['ordinal']} --tree",
-            **({"worktree_writes": result["worktree_writes"]} if result.get("worktree_writes") else {}),
+            **({
+                "worktree_writes": result["worktree_writes"],
+                "export_patch": (
+                    f"wairu swarm diff {shlex.quote(roster['batch_id'])} {row['ordinal']} "
+                    f"--generation {row['generation']} --patch"
+                ),
+            } if result.get("worktree_writes") else {}),
         }
     if not retry_candidate(member):
         if member.get("continued_as"):
@@ -325,6 +331,8 @@ def format_swarm_recovery(report: dict) -> str:
         if draft := worker.get("checked_draft"):
             lines.append(f"  Saved check {draft['state']} · edit receipt #{draft['edit_receipt']}")
             lines.append(f"  {draft['inspect']}")
+        elif patch := worker.get("export_patch"):
+            lines.append(f"  Export confirmed edits · {patch}")
     pending_members = {worker["ordinal"] for worker in report["workers"] if _can_check_saved_reply(worker)}
     for choice in report["choices"]:
         if choice["action"] == "resume_admission":

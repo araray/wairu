@@ -951,12 +951,28 @@ def worker_diff(
     operation: int | None = typer.Option(None, "--operation", min=1),
     page: int = typer.Option(1, "--page", min=1),
     json_output: bool = typer.Option(False, "--json"),
+    patch: bool = typer.Option(False, "--patch", help="Export a Git patch from confirmed file images."),
+    max_bytes: int | None = typer.Option(None, "--max-bytes", min=1, help="Maximum total input bytes for --patch."),
 ) -> None:
     """Read the saved edits and outcomes at one worktree worker result."""
     from wairu.sessions.swarm_diff import format_swarm_diff, read_swarm_diff
 
     try:
-        report = read_swarm_diff(default_journal(), str(Path.cwd().resolve()), uuid.UUID(batch_id).hex, member,
+        journal, workspace, batch = default_journal(), str(Path.cwd().resolve()), uuid.UUID(batch_id).hex
+        if patch:
+            from wairu.sessions.swarm_patch_export import read_swarm_patch
+
+            if operation is not None or page != 1 or json_output:
+                raise ValueError("--patch exports all confirmed edits as Git patch bytes")
+            options = {"max_bytes": max_bytes} if max_bytes is not None else {}
+            data = read_swarm_patch(journal, workspace, batch, member, generation=generation, receipt=receipt, **options)
+            stream = typer.get_binary_stream("stdout")
+            stream.write(data)
+            stream.flush()
+            return
+        if max_bytes is not None:
+            raise ValueError("--max-bytes requires --patch")
+        report = read_swarm_diff(journal, workspace, batch, member,
                                  generation=generation, receipt=receipt, operation=operation, page=page)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc

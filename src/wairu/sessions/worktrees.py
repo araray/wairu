@@ -223,9 +223,10 @@ def _check_checkout_pointer(path: Path) -> None:
             raise ValueError("Finish the outstanding Git operation before inspecting the committed checkout")
 
 
-def _tree_entries(path: Path, revision: str) -> dict[str, tuple[str, str]]:
+def _tree_entries(path: Path, revision: str, *, paths: tuple[str, ...] = ()) -> dict[str, tuple[str, str]]:
     entries = {}
-    for row in _git(path, "ls-tree", "-r", "-t", "-z", revision).stdout.split(b"\0"):
+    scope = ("--full-tree", revision, "--", *paths) if paths else ("-r", "-t", revision)
+    for row in _git(path, "ls-tree", "-z", *scope).stdout.split(b"\0"):
         if row:
             entry, name = row.split(b"\t", 1)
             mode, _, oid = entry.decode("ascii").split()

@@ -3751,6 +3751,23 @@ verifier result. Omit `--output` to leave out the saved diagnostic text.
 Inspection uses the retained Git object and journal, so later changes in the
 worker's checkout do not affect the preview.
 
+To carry forward edits without a retained verifier run, use the
+Git patch command shown by `wairu swarm recovery BATCH_ID --text`.
+The export matches the byte revisions from the worker's edit receipts
+against its Git base and the installed files. Use `--max-bytes`
+to change the input limit, which defaults to 4 MiB.
+
+```sh
+wairu swarm diff BATCH_ID MEMBER --generation GENERATION --patch > recovered.patch
+git -C REPLAY_CHECKOUT apply --check /absolute/path/to/recovered.patch
+git -C REPLAY_CHECKOUT apply /absolute/path/to/recovered.patch
+```
+
+Start the replay checkout at the original worker's admitted Git head.
+Keep the edited files in their recorded state until export completes.
+Use the ordinary `swarm diff` report to inspect receipts when the
+live files have moved on.
+
 After a Darwin context stop, run `wairu swarm recovery BATCH_ID --text`.
 When Wairu can verify a retained check for the latest edit, the report
 includes its verdict and the exact `recover-draft` command. Supply a new

@@ -471,9 +471,31 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert action["worktree_writes"] == 1
             assert action["inspect_context"] == f"wairu swarm timeline {batch['id']} --member 2 --tree"
             assert "retry excerpts" in action["reason"]
+            assert action["export_patch"] == f"wairu swarm diff {batch['id']} 2 --generation 1 --patch"
             usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
             assert sum(row.get("phase_state") == "context_rejected" for row in usage["attempts"]) == 2
             assert len(model.requests) == final_phase + 2 and not model.failures
+
+            (checkout / "other.txt").write_text("operator's later change\n")
+            patch_args = ("swarm", "diff", batch["id"], "2", "--generation", "1", "--patch")
+            code, expired, patch, stderr = fixture.invoke(
+                entry, ["--config", str(config), *patch_args], env, workspace, 40,
+            )
+            assert not expired and code == 0, stderr.decode()
+            assert b"assigned.txt" in patch and b"other.txt" not in patch and str(checkout).encode() not in patch
+            export = tmp_path / "recorded-edit.patch"
+            export.write_bytes(patch)
+            adopter = tmp_path / "adopter"
+            fixture.git(workspace, "worktree", "add", "--detach", str(adopter), "HEAD")
+            fixture.git(adopter, "apply", "--check", str(export))
+            fixture.git(adopter, "apply", str(export))
+            assert (adopter / "assigned.txt").read_bytes() == b"state=done\n"
+            assert (adopter / "other.txt").read_bytes() == b"untouched\n"
+            assert (checkout / "other.txt").read_text() == "operator's later change\n"
+            assert "byte limit" in command(*patch_args, "--max-bytes", "1", expected=2)
+            (checkout / "assigned.txt").write_text("later edited target\n")
+            assert "differs from its recorded post-image" in command(*patch_args, expected=2)
+            assert len(model.requests) == final_phase + 2
             return
         assert reader["state"] == writer["state"] == "completed", writer
         assert writer["required_edit"] is True and "required_edit" not in reader
@@ -1441,6 +1463,8 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
     writer = Writer()
     with fixture.serve(writer) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env["DARWIN_BATCH_CUT"] = boundary
         config = Path(flags[1])
         with config.open("a") as stream:
@@ -1508,6 +1532,17 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             assert member["engine_policy"]["compact_observation_actions"] is True
             assert counter.read_text().splitlines() == ["checked"]
             assert member["result"]["verified_draft"]["state"] == "passed"
+            code, expired, patch, stderr = fixture.invoke(
+                entry, [*flags[:2], "swarm", "diff", result["batch_id"], "1", "--patch"], env, origin, 40,
+            )
+            assert not expired and code == 0, stderr.decode()
+            assert b"intermediate" not in patch
+            export = tmp_path / "batch.patch"
+            export.write_bytes(patch)
+            adopter = tmp_path / "adopter"
+            fixture.git(origin, "worktree", "add", "--detach", str(adopter), "HEAD")
+            fixture.git(adopter, "apply", str(export))
+            assert (adopter / "first.txt").read_bytes() == (adopter / "second.txt").read_bytes() == b"done\n"
         timeline = command("swarm", "timeline", result["batch_id"], "--member", "1")
         calls = [event for event in timeline["worker_events"] if event["kind"] == "tool.result"]
         assert [event["tool"] for event in calls] == ["read_file_lines", "patch_files", "patch_file", "read_file_lines"]

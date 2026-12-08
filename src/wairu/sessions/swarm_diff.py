@@ -51,7 +51,7 @@ def _edit_snapshot(journal, workspace, batch, member, generation, receipt):
 
     scope = {"schema": SWARM_DIFF_SCHEMA, **ref.coordinates(), "state": result["outcome"],
              "worktree": binding["assignment"], "checkout": binding["path"]}
-    return scope, edits, opening.get("budget_id")
+    return scope, edits, opening
 
 
 def read_swarm_diff(journal, workspace, batch, member, *, generation=None, receipt=None, operation=None, page=1):
@@ -62,13 +62,13 @@ def read_swarm_diff(journal, workspace, batch, member, *, generation=None, recei
 
 def read_swarm_edit(journal, workspace, batch, member, generation, operation, *, receipt=None):
     """Read one unpaginated saved preview for an explicitly selected council input."""
-    scope, edits, budget = _edit_snapshot(journal, workspace, batch, member, generation, receipt)
+    scope, edits, opening = _edit_snapshot(journal, workspace, batch, member, generation, receipt)
     if not 1 <= operation <= len(edits):
         raise ValueError("No edit at that operation number")
     entry, diff = edits[operation - 1]
     if not diff:
         raise ValueError("This operation has no saved text diff")
-    return scope, entry, diff, budget
+    return scope, entry, diff, opening.get("budget_id")
 
 
 def decode_swarm_diff(report, ref: WorkerResultRef, *, operation=None, page=1):
