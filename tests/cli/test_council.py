@@ -14,6 +14,11 @@ from wairu.cli.main import app
 from wairu.sessions.council_decision import MAX_COUNCIL_ROUNDS
 
 
+@pytest.fixture(autouse=True)
+def isolate_council_journal(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+
+
 class Provider:
     def __init__(self, outcomes):
         self.outcomes = outcomes
