@@ -5919,6 +5919,16 @@ remove one redundant closing brace from an otherwise valid reply. The
 saved seat record keeps the original reply and records the correction.
 Set the word count to `0` to use the standard prompt.
 
+Add `--parent-evidence-bytes 4096` to `/council tool on` to return
+source excerpts with cited findings. The headless and interactive
+profile equivalent is `[wairu.coordination] council_tool_parent_evidence_bytes`.
+The default is `0`. Each excerpt stays inside its admitted seat range.
+Set `council_tool_parent_evidence_context_lines` to control the
+surrounding lines on each side. The default is one. The cap counts
+UTF-8 excerpt text, and Wairu reuses an excerpt when multiple findings
+cite the same line. The cited line alone may fit when its surrounding
+context does not. The result reports omitted excerpts.
+
 The assistant receives each seat's final outcome and the ranges it was
 granted. A timeout and a returned answer with an invalid citation have
 different outcomes. When the final round has no verified citation for
