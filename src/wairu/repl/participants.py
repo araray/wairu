@@ -203,7 +203,7 @@ def live_participant_command(text):
     if fields[0:2] == ["/participants", "deliver"] or (fields[0:2] == ["/participants", "ask"]
                                                         and fields[3:4] == ["--deliver"]):
         return text.split(maxsplit=1)[1]
-    if len(fields) >= 2 and fields[0] == "/participants" and fields[1] in _DISCUSSION_COMMANDS:
+    if len(fields) >= 2 and fields[0] == "/participants" and (fields[1] == "leave" or fields[1] in _DISCUSSION_COMMANDS):
         return text.split(maxsplit=1)[1]
     if text.startswith("@") and fields[1:2] == ["--deliver"]:
         return "ask " + text

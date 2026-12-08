@@ -524,11 +524,12 @@ def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, 
         assert not model.failures and len(model.requests) == 3
 
 
-@pytest.mark.parametrize("saved_reply,panel,owner_stops",
-                         [(True, False, False), (False, False, False), (True, True, False), (False, True, False),
-                          (False, True, True)],
-                         ids=["saved-reply", "unconfirmed-request", "settled-panel", "interrupted-panel", "stopped-panel"])
-def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply, panel, owner_stops):
+@pytest.mark.parametrize("saved_reply,panel,control_action",
+                         [(True, False, None), (False, False, None), (True, True, None), (False, True, None),
+                          (False, True, "stop"), (False, True, "leave"), (False, False, "leave")],
+                         ids=["saved-reply", "unconfirmed-request", "settled-panel", "interrupted-panel",
+                              "stopped-panel", "revoked-panel", "revoked-reply"])
+def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply, panel, control_action):
     from grimoire.models import MessageBlock, MessageRole, Spell
     from grimoire.personas import PersonaDraft
     from grimoire.store.repo import GrimoireRepo
@@ -551,7 +552,17 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
     tool = "discuss_participants" if panel else "ask_participant"
     arguments = {"aliases": aliases, "question": question, "rounds": 2} if panel else {"alias": "reader", "question": question}
     barriers = {number: threading.Barrier(2) for number in (1, 2)} if panel and saved_reply else {}
-    closing = b"Review stopped. Continuing with the original task." if owner_stops else b"Review complete with one compatibility check."
+    closing = (b"Review stopped. Continuing with the original task."
+               if control_action else b"Review complete with one compatibility check.")
+    revoked_alias = "verifier" if panel else "reader"
+
+    def hold_response(text):
+        def held():
+            entered.set()
+            assert release.wait(timeout=45)
+            return text
+
+        return held
 
     class Model:
         def __init__(self):
@@ -566,12 +577,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
                 assert parent_task not in json.dumps(messages) and not body.get("tools")
                 response = f"{topic['speaker']} round {topic['round']}: {advice}"
                 if topic["round"] == 1 and topic["speaker"] == "reader" and not saved_reply:
-                    def held():
-                        entered.set()
-                        assert release.wait(timeout=45)
-                        return response
-
-                    return held
+                    return hold_response(response)
                 if topic["round"] == 2:
                     assert [reply["alias"] for reply in topic["previous_round"]] == aliases
                 if barrier := barriers.get(topic["round"]):
@@ -583,10 +589,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
                 return response
             if messages[-1]["content"] == question:
                 assert parent_task not in json.dumps(messages) and not body.get("tools")
-                if not saved_reply:
-                    entered.set()
-                    assert release.wait(timeout=15)
-                return advice
+                return advice if saved_reply else hold_response(advice)
             names = {tool["function"]["name"] for tool in body.get("tools", ())}
             if "Ordinary next prompt." in messages[-1]["content"]:
                 assert not {"ask_participant", "discuss_participants"} & names
@@ -596,8 +599,10 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
                 assert "consultation allowance" in denied[-1][1]
                 return closing.decode()
             if result := fixture.native_feedback(messages, "first"):
-                if owner_stops:
-                    assert '"status": "stopped"' in result[-1][1] and advice not in result[-1][1]
+                if control_action:
+                    status = {"stop": "stopped", "leave": "invitation_closed"}[control_action]
+                    expected = f'"status": "{status}"' if panel else f"ended as {status}"
+                    assert expected in result[-1][1] and advice not in result[-1][1]
                 elif panel:
                     status = "complete" if saved_reply else "unsettled"
                     assert f'"status": "{status}"' in result[-1][1]
@@ -679,15 +684,24 @@ main()
                     assert peer.process.wait(timeout=30) == -signal.SIGKILL
                 else:
                     assert entered.wait(timeout=15)
-                    if owner_stops:
-                        [identifier] = host.snapshot().discussions
-                        peer.terminal(f"Discussion {identifier}".encode())
-                        with Peer(cli, env, workspace, 26, tmp_path / "controller.log") as control:
-                            control.terminal(b"Enter sends")
-                            control.send(f"/participants stop-discussion {identifier}\r".encode())
-                            control.terminal(b"stopped")
-                            control.send(b"/quit\r")
-                            assert control.process.wait(timeout=10) == 0
+                    if control_action:
+                        if panel:
+                            [identifier] = host.snapshot().discussions
+                            peer.terminal(f"Discussion {identifier}".encode())
+                        if control_action == "leave" and panel:
+                            peer.send(f"/participants leave @{revoked_alias}\r".encode())
+                            peer.terminal(f"@{revoked_alias} left this conversation.".encode())
+                        else:
+                            with Peer(cli, env, workspace, 26, tmp_path / "controller.log") as control:
+                                control.terminal(b"Enter sends")
+                                if control_action == "stop":
+                                    control.send(f"/participants stop-discussion {identifier}\r".encode())
+                                    control.terminal(b"stopped")
+                                else:
+                                    control.send(f"/participants leave @{revoked_alias}\r".encode())
+                                    control.terminal(f"@{revoked_alias} left this conversation.".encode())
+                                control.send(b"/quit\r")
+                                assert control.process.wait(timeout=10) == 0
                         finish_conversation(peer)
                         assert not release.is_set()
                     else:
@@ -695,16 +709,26 @@ main()
         finally:
             release.set()
 
-        if owner_stops:
+        if control_action:
             state = host.snapshot()
             [request] = state.requests.values()
             [reply] = state.outcomes.values()
-            assert request["alias"] == "reader" and request["discussion_round"] == 1
-            assert reply["status"] == "discussion_stopped" and reply["text"] is None
+            assert request["alias"] == "reader"
+            outcome = "discussion_stopped" if control_action == "stop" else (
+                "discussion_invitation_closed" if panel else "invitation_closed"
+            )
+            assert reply["status"] == outcome and reply["text"] is None
             [attempt] = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
             assert attempt["state"] in {"started", "unknown"}
-            assert state.discussions[identifier]["stop_poll_ms"] == 50
-            assert identifier in state.stopped_discussions and not model.failures and len(model.requests) == 5
+            if panel:
+                assert request["discussion_round"] == 1 and state.discussions[identifier]["stop_poll_ms"] == 50
+            if control_action == "stop":
+                assert identifier in state.stopped_discussions
+            else:
+                assert state.active(revoked_alias, host.clock()) is None
+                if panel:
+                    assert state.active("reader", host.clock()) and identifier not in state.stopped_discussions
+            assert not model.failures and len(model.requests) == 5
             return
 
         [stream] = journal.streams(str(workspace), "coding")

@@ -68,6 +68,30 @@ async def test_cancelling_participant_during_start_records_the_committed_request
     assert state.outcomes[request_id]["status"] == "cancelled" and state.outcomes[request_id]["text"] is None
 
 
+def test_revoking_a_discussion_member_blocks_late_peer_advice(tmp_path):
+    host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
+    limits = {"max_members": 3, "ttl_seconds": 60, "calls": 3, "question_chars": 100, "response_chars": 1_000,
+              "discussion_max_rounds": 2, "discussion_timeout_seconds": 30, "guidance_max_bytes": 950}
+    aliases = ["reader", "reviewer", "observer"]
+    members = [host.invite(alias, {"revision": 1}, Seat.from_spec(f"{alias}=fixture:model"), "budget", "Advice.", limits)
+               for alias in aliases]
+    opening = open_discussion(host, aliases, 1, "What should we verify?", limits)
+    calls = [host.start(member, opening["question"], discussion=(opening["id"], 1)) for member in members]
+    saved = host.finish(members[1], calls[1], {"status": "returned", "response": "Previously committed advice."})
+
+    host.leave("observer")
+    replacement = host.invite("observer", {"revision": 2}, Seat.from_spec("observer=fixture:model"), "budget", "Advice.", limits)
+    assert replacement["membership_id"] != members[2]["membership_id"]
+    peer = host.finish(members[0], calls[0], {"status": "returned", "response": "A late peer reply."})
+    revoked = host.finish(members[2], calls[2], {"status": "returned", "response": "A late revoked reply."})
+    assert peer["status"] == "discussion_invitation_closed" and peer["text"] is None
+    assert revoked["status"] == "invitation_closed" and revoked["text"] is None
+    report = discussion_status(host.snapshot(), opening, host.clock())
+    assert report["status"] == "invitation_closed" and report["replies"] == [peer, saved, revoked]
+    new_discussion = open_discussion(host, aliases, 1, "What should we verify next?", limits)
+    assert discussion_status(host.snapshot(), new_discussion, host.clock())["status"] == "ready"
+
+
 def test_assistant_discussion_cannot_expand_its_roster_or_rounds(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     host = ConversationParticipants(journal, str(tmp_path), "owner")

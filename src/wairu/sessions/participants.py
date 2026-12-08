@@ -9,6 +9,7 @@ import sqlite3
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import partial
 from uuid import uuid4
 
 from wairu.sessions.council import Seat, _ask
@@ -19,6 +20,7 @@ from wairu.sessions.journal import (
     contract_digest,
     drain_write,
 )
+from wairu.sessions.participant_control import run_participant_work
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
@@ -301,11 +303,15 @@ class ConversationParticipants:
                 raise ValueError("The participant request already settled or was replaced.")
             status = record.get("status", "failed")
             reply, clipped = None, False
-            if state.active(member["alias"], self.clock()) != member:
+            now = self.clock()
+            discussion = state.discussions.get(call.get("discussion_id"))
+            if state.active(member["alias"], now) != member:
                 status = "invitation_closed"
             elif call.get("discussion_id") in state.stopped_discussions:
                 status = "discussion_stopped"
-            elif call.get("discussion_id") and self.clock() >= state.discussions[call["discussion_id"]]["deadline"]:
+            elif discussion and any(slot["membership_id"] in state.closed for slot in discussion["roster"]):
+                status = "discussion_invitation_closed"
+            elif discussion and now >= discussion["deadline"]:
                 status = "discussion_expired"
             elif status == "returned" and call.get("memory_selection") and (
                 state.memory_admissions.get(key) != call["memory_selection"]
@@ -401,9 +407,16 @@ class ConversationParticipants:
             if darwin:
                 from wairu.sessions.participant_engine import ask_darwin
 
-                record = await ask_darwin(client, member, call, seat, brief, system, guard, options, phase_event)
+                request = partial(ask_darwin, client, member, call, seat, brief, system, guard, options, phase_event)
             else:
-                record = await _ask(client, seat, brief, system, limits["timeout_seconds"], guard, **options)
+                request = partial(_ask, client, seat, brief, system, limits["timeout_seconds"], guard, **options)
+            if discussion is not None:
+                record = await request()
+            else:
+                record = await run_participant_work(self, [f"leave/{member['membership_id']}"],
+                                                    limits.get("discussion_stop_poll_ms"), request)
+                if record is None:
+                    record = {"status": "invitation_closed"}
             if record["status"] == "returned":
                 try:
                     await asyncio.to_thread(check_persona)

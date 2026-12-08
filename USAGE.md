@@ -6938,6 +6938,9 @@ records the stop, interrupts its active requests, and preserves their spending
 records. A provider may still finish work it already received. Configure
 `discussion_max_rounds`, `discussion_timeout_seconds`, `discussion_stop_poll_ms`,
 and `guidance_max_bytes` in `[wairu.coordination.participants]`.
+`/participants leave @NAME` also interrupts requests that rely on that
+invitation. An active discussion closes when a member of its recorded roster
+leaves. Already published replies remain available.
 Set `discussion_max_parallel` there to choose the maximum number of active
 speakers per round. The default is four. Set it to one for sequential
 delivery. Wairu records the effective limit when a discussion opens.
