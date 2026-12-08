@@ -255,6 +255,11 @@ tool_loop = "coding"
 # Cap tool-capable steps per new Lite turn. Set 0 for replies without tools.
 # max_tool_rounds = 5
 
+# Optional reasoning share of max_output_tokens for unbudgeted recorded Lite turns.
+# The selected provider route must support a separate reasoning limit.
+# max_output_tokens = 8192
+# reasoning_tokens = 0
+
 # With a reserved required shell check, request an early check after this
 # many tool rounds. Set 0 to check before the first ordinary request.
 # Leave three slots for the checkpoint, repair, and final check.

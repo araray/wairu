@@ -26,6 +26,93 @@ from wairu.sessions.journal import JournalWriter
 routes = sdk_routes
 
 
+@pytest.mark.parametrize("supported", [True, False])
+def test_recorded_lite_reasoning_limit_survives_a_profile_change(tmp_path, monkeypatch, supported):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    complete = fixture.completion
+
+    def limited_completion(body, answer):
+        mime, content = complete(body, answer)
+        if answer == "Partial":
+            assert mime == "text/event-stream"
+            content = content.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+        return mime, content
+
+    monkeypatch.setattr(fixture, "completion", limited_completion)
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert supported
+            assert body["max_tokens"] == 320 and body["thinking_token_budget"] == 96
+            assert not body.get("tools")
+            if "Keep the user's requested format" in body["messages"][-1]["content"]:
+                return '{"verified":true}'
+            return "Partial"
+
+    crash = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+add = CodingReceipts.add
+async def cut(self, kind, *args, **kwargs):
+    await add(self, kind, *args, **kwargs)
+    if kind == "attempt.settled" and kwargs.get("stream_finish_reason") == "length":
+        os._exit(74)
+CodingReceipts.add = cut
+main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        config = profile.read_text()
+        provider = "vllm" if supported else "deepseek"
+        if supported:
+            config = config.replace('default_provider="deepseek"', 'default_provider="vllm"')
+            config = config.replace("[providers.deepseek]", '[providers.vllm]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536')
+            config = config.replace('thinking="disabled"\n', "")
+        config += "max_output_tokens=320\nreasoning_tokens=96\nstream_tools=true\n"
+        profile.write_text(config)
+        common = ["--config", str(profile), "--engine", "lite", "--output-format", "jsonl"]
+        initial = [*common, "--provider", provider, "--model", fixture.MODEL, "--record-turn",
+                   "--max-tool-rounds", "0", "-p", "Return only a JSON object with the boolean field verified."]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if not supported:
+            code, expired, stdout, stderr = fixture.invoke(entry, initial, env, workspace, 40)
+            assert code != 0 and not expired and "cannot set a separate reasoning limit" in stderr.decode(), (stdout, stderr)
+            assert not script.requests and journal.streams(str(workspace), "coding") == []
+            return
+
+        code, expired, stdout, stderr = fixture.invoke(sys.executable, ["-B", "-c", crash, *initial], env, workspace, 40)
+        assert (code, expired) == (74, False), (stdout, stderr)
+        [turn] = journal.streams(str(workspace), "coding")
+        opening = journal.events(str(workspace), "coding", turn["id"])[0]["body"]
+        assert opening["reasoning_tokens"] == 96 and opening["max_output_tokens"] == 320
+        profile.write_text(config.replace("reasoning_tokens=96", "reasoning_tokens=400"))
+        code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn["id"]], env, workspace, 40)
+        assert (code, expired) == (0, False), (stdout, stderr)
+        frames = [json.loads(line) for line in stdout.splitlines()]
+        assert frames[-1]["result"]["response"] == '{"verified":true}'
+        assert [row["finish_reason"] for row in frames if row["type"] == "model.settled"] == ["length", "stop"]
+        assert len(script.requests) == 2 and not script.failures
+        code, expired, stdout, stderr = fixture.invoke(
+            entry, ["--config", str(profile), "turn", "usage", turn["id"], "--json"], env, workspace, 40,
+        )
+        assert (code, expired) == (0, False), (stdout, stderr)
+        usage = json.loads(stdout)
+        assert usage["reasoning_tokens"] == 96 and usage["max_output_tokens"] == 320
+        assert {row["metric"] for row in usage["rows"]} >= {"Requested output limit", "Requested reasoning limit"}
+
+
 def test_pin_task_checks_the_guidance_limit_before_loading_a_provider(tmp_path, monkeypatch):
     from wairu.cli.commands import print_cmd
     from wairu.cli.main import app

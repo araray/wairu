@@ -613,6 +613,7 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         **({"automatic_idle_retries": idle_retries} if idle_retries else {}),
         **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),
         **({"max_output_tokens": turn.opened["max_output_tokens"]} if "max_output_tokens" in turn.opened else {}),
+        **({"reasoning_tokens": turn.opened["reasoning_tokens"]} if "reasoning_tokens" in turn.opened else {}),
         "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,
         "tools": tools, "budget_id": turn.budget_id, "spending": snapshot.get("spending"),
     }

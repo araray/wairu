@@ -2211,6 +2211,20 @@ class ToolTurnResult:
     tool_rejection_code: str | None = None
 
 
+def direct_output_token_options(llmcore, instance, model, output_limit, *, reasoning_tokens=0) -> dict[str, Any]:
+    """Translate an admitted token split into parameters supported by its route."""
+    supported = llmcore.get_provider(instance).get_supported_parameters(model)
+    option = next((key for key in ("max_tokens", "max_completion_tokens", "max_output_tokens") if key in supported), None)
+    if option is None:
+        raise UnsettledTurn("output_limit_unavailable", "The selected route cannot send an output-token limit")
+    options = {option: output_limit}
+    if reasoning_tokens:
+        if "thinking_token_budget" not in supported:
+            raise UnsettledTurn("reasoning_limit_unavailable", f"{instance}:{model} cannot set a separate reasoning limit")
+        options["thinking_token_budget"] = reasoning_tokens
+    return options
+
+
 class ToolDispatcher:
     """Reusable ReAct-style tool-dispatch loop shared by fly and REPL modes.
 
@@ -3390,10 +3404,21 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "This llmcore client cannot pin the selected model and effort")
             route_options = route_request(self._llmcore, provider, model, effort, listed_effort=listed_effort)
             output_instance, output_model = provider, model
-        route_options.update(self.recorded_output_options(
+        reasoning_limit = receipts.opened.get("reasoning_tokens", 0) if receipts else 0
+        output_options = self.recorded_output_options(
             output_limit, output_instance, output_model, receipts.opened.get("response_token_reserve") if receipts else None,
-            reasoning_tokens=receipts.opened.get("reasoning_tokens", 0) if receipts else 0,
-        ))
+            reasoning_tokens=reasoning_limit,
+        )
+        if reasoning_limit and receipts.stream_category == "coding" and (retry := receipts.opened.get("context_retry_target")):
+            from llmcore.routing.models import Target
+
+            target = Target.parse(retry)
+            retry_options = direct_output_token_options(
+                self._llmcore, target.instance or target.provider, target.model, output_limit, reasoning_tokens=reasoning_limit,
+            )
+            if any(output_options.get(key) != value for key, value in retry_options.items()):
+                raise UnsettledTurn("reasoning_limit_unavailable", "The context retry route requires different output-limit parameters")
+        route_options.update(output_options)
         if worker_turn:
             from wairu.sessions.swarm_compaction import worker_context_reserves
 
@@ -8571,16 +8596,9 @@ class ToolDispatcher:
         """Restore the launch's output limit and context reserve for its pinned route."""
         options: dict[str, Any] = {}
         if output_limit is not None:
-            supported = self._llmcore.get_provider(instance).get_supported_parameters(model)
-            option = next((key for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")
-                           if key in supported), None)
-            if option is None:
-                raise UnsettledTurn("output_limit_unavailable", "The selected route cannot send an output-token limit")
-            options[option] = output_limit
-            if reasoning_tokens:
-                if "thinking_token_budget" not in supported:
-                    raise UnsettledTurn("reasoning_limit_unavailable", f"{instance}:{model} cannot set a separate reasoning limit")
-                options["thinking_token_budget"] = reasoning_tokens
+            options = direct_output_token_options(
+                self._llmcore, instance, model, output_limit, reasoning_tokens=reasoning_tokens,
+            )
         if reserve is not None:
             if not self._supports_chat_field("response_token_reserve"):
                 raise UnsettledTurn("contract_changed", "The client cannot restore the recorded response-token reserve")

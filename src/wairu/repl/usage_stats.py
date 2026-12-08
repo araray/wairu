@@ -1546,6 +1546,8 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         rows.append(("Tool round limit", f"Reached at step {limit} · tools disabled for the final response"))
     if limit := report.get("max_output_tokens"):
         rows.append(("Requested output limit", f"{limit:,} tokens per model request"))
+    if limit := report.get("reasoning_tokens"):
+        rows.append(("Requested reasoning limit", f"{limit:,} tokens within the output limit"))
     if tasks := report.get("task_list"):
         status = ", ".join(f"{count} {state.replace('_', ' ')}" for state, count in sorted(tasks["statuses"].items()))
         rows.append(("Task list", f"Revision {tasks['revision']} · {status or 'empty'}"))

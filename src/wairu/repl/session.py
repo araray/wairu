@@ -95,7 +95,7 @@ from wairu.sessions.tool_dispatch import (
 )
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_output_tokens_from_config, max_tool_rounds_from_config,
-    offload_shell_feedback_from_config, recorded_reply_notices, tool_limit_notice, tool_outcome_status,
+    offload_shell_feedback_from_config, reasoning_tokens_from_config, recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
 from wairu.spec_verification import observe_spec_completion, spec_completion_failed
@@ -1622,6 +1622,7 @@ class REPLSession:
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         max_output_tokens: int | None = None,
+        reasoning_tokens: int = 0,
         tool_limit_synthesis: int | None = None,
         offload_shell_feedback: bool | int | None = None,
         offload_file_feedback: bool | int = False,
@@ -1638,7 +1639,7 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            frozen_keys = {"max_tool_rounds", "max_output_tokens", "offload_file_feedback", *RESERVED_CHECK_FIELDS}
+            frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
@@ -1687,6 +1688,7 @@ class REPLSession:
             **({"reference_dirs": self._reference_dirs} if self._reference_dirs else {}),
             **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
             **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
+            **({"reasoning_tokens": reasoning_tokens} if reasoning_tokens else {}),
             **({"tool_limit_synthesis": tool_limit_synthesis} if tool_limit_synthesis is not None else {}),
             **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
             **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
@@ -2051,8 +2053,17 @@ class REPLSession:
                 raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
             spending = None
             budget_fields = {}
-            output_limit = (max_output_tokens_from_config(self._wairu_config_section("protocol"))
-                            if not planning and self._recorded_budget is None else None)
+            protocol = self._wairu_config_section("protocol")
+            direct_turn = not planning and self._recorded_budget is None
+            output_limit = max_output_tokens_from_config(protocol) if direct_turn else None
+            reasoning_tokens = reasoning_tokens_from_config(protocol, output_limit) if direct_turn else 0
+            if reasoning_tokens:
+                provider = options.get("provider") or self.provider
+                model = options.get("model") or self.model or self._llmcore.get_provider(provider).default_model
+                self._tool_dispatcher.recorded_output_options(
+                    output_limit, provider, model, None, reasoning_tokens=reasoning_tokens,
+                )
+                options = {**options, "provider": provider, "model": model}
             if self._recorded_budget is not None:
                 if options.get("attachments"):
                     raise UnsettledTurn("contract_changed", "Budgeted interactive turns require text-only input")
@@ -2132,6 +2143,8 @@ class REPLSession:
                 tool_limits["max_tool_rounds"] = max_tool_rounds
             if output_limit is not None:
                 tool_limits["max_output_tokens"] = output_limit
+            if reasoning_tokens:
+                tool_limits["reasoning_tokens"] = reasoning_tokens
             runtime = getattr(self._llmcore, "config", None)
             defaults = runtime.get("llmcore", {}) if callable(getattr(runtime, "get", None)) else {}
             bootstrap = {key: defaults.get(f"default_{key}") for key in ("provider", "model")}
@@ -2504,6 +2517,7 @@ class REPLSession:
                            "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
+                           "reasoning_tokens": opened.get("reasoning_tokens", 0),
                            "tool_limit_synthesis": opened.get("tool_limit_synthesis"),
                            "offload_shell_feedback": opened.get("offload_shell_feedback"),
                            "offload_file_feedback": opened.get("offload_file_feedback", False)}

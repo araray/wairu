@@ -319,6 +319,15 @@ def max_output_tokens_from_config(section: object) -> int | None:
     return value
 
 
+def reasoning_tokens_from_config(section: object, output_limit: int | None) -> int:
+    value = section.get("reasoning_tokens", 0) if isinstance(section, dict) else 0
+    if type(value) is not int or value < 0:
+        raise ValueError("wairu.protocol.reasoning_tokens must be a non-negative integer")
+    if value and (output_limit is None or value >= output_limit):
+        raise ValueError("wairu.protocol.reasoning_tokens requires a larger max_output_tokens value")
+    return value
+
+
 def offload_shell_feedback_from_config(section: object) -> int | None:
     policy = section.get("offload_shell_feedback", False) if isinstance(section, dict) else False
     if type(policy) is not bool:

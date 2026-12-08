@@ -144,6 +144,7 @@ from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     ToolTurnResult,
     coding_loop_from_config,
+    direct_output_token_options,
     native_tool_feedback_supported,
     supports_retry_read_timeout,
     tool_outcome_ok,
@@ -168,6 +169,7 @@ from wairu.sessions.tool_outcomes import (
     max_output_tokens_from_config,
     max_tool_rounds_from_config,
     offload_shell_feedback_from_config,
+    reasoning_tokens_from_config,
     shell_result_summary,
     source_range_summary,
     stalled_tool_response,
@@ -475,7 +477,9 @@ def print_command(
             check_fields["required_check_tail_lines"] = check_tail_lines
         if check_timeout is not None and resume_turn is None:
             check_fields["required_check_timeout"] = check_timeout
-        output_limit = max_output_tokens_from_config(protocol_section) if record_turn and budget is None else None
+        new_direct_turn = record_turn and resume_turn is None and budget is None
+        output_limit = max_output_tokens_from_config(protocol_section) if new_direct_turn else None
+        reasoning_tokens = reasoning_tokens_from_config(protocol_section, output_limit) if new_direct_turn else 0
         # Recorded direct streams stop being live once the model stops
         # sending progress chunks; one shared parser/default for headless
         # and interactive entry points.
@@ -553,7 +557,8 @@ def print_command(
             effort = None
     explicit_instance = provider is not None and (provider_default_model or record_turn or effective_engine != "darwin")
     direct_route = resume_turn is None and (
-        effort is not None or (budget is None and (qualified or explicit_instance or key_from_dotenv is not None))
+        effort is not None
+        or (budget is None and (qualified or explicit_instance or key_from_dotenv is not None or reasoning_tokens > 0))
     )
 
     # F6: the memory plugin resolves its [wairu.memory] long_term gate from
@@ -848,7 +853,7 @@ def print_command(
                 if resume_turn is not None:
                     local_stall = receipts.opened.get("headless_local_stall")
                     tool_limits = {key: receipts.opened[key]
-                                   for key in ("max_tool_rounds", "tool_limit_synthesis", "max_output_tokens")
+                                   for key in ("max_tool_rounds", "tool_limit_synthesis", "max_output_tokens", "reasoning_tokens")
                                    if key in receipts.opened}
                     prompt_profile = receipts.opened.get("headless_prompt_version")
                     headless_compaction = receipts.opened.get("headless_compaction")
@@ -856,6 +861,8 @@ def print_command(
                     tool_limits = {"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}
                     if output_limit is not None:
                         tool_limits["max_output_tokens"] = output_limit
+                    if reasoning_tokens:
+                        tool_limits["reasoning_tokens"] = reasoning_tokens
                     if CODING_RECEIPT_VERSION > 1:
                         tool_limits["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
                     prompt_profile = None
@@ -1385,6 +1392,10 @@ async def _run_headless(
                                  "effort": choice.effort, "listed_effort": listed_effort}
             if direct_opening is not None:
                 opening, binding_fields = direct_opening
+                if reasoning := opening.get("reasoning_tokens"):
+                    direct_output_token_options(
+                        llmcore, provider, model, opening["max_output_tokens"], reasoning_tokens=reasoning,
+                    )
                 if (scope := provider_config_scope(llmcore, provider)) is None:
                     raise ValueError("Select a configured provider instance for a recorded direct route")
                 route = asdict(StartupRoute(choice, scope, listed_effort))
