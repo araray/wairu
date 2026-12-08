@@ -10131,6 +10131,13 @@ To give that writer a guarded provider pool, set its model to
 and tariff. The usage report shows which route served a phase and any
 separate holds left by earlier attempts.
 
+On a recorded native stream, set `[wairu.swarm_darwin]`
+`retry_history_iterations = 1` to enable one shorter-history retry per
+phase after the provider confirms a context-length rejection. The
+retry keeps the latest complete iteration and rerenders the same task,
+instructions, tool catalog, and current evidence. The timeline links
+its smaller prompt to the original rejection. The default is zero.
+
 Wairu reserves and settles each hosted model phase before running its proposed
 tools. For a saved OpenRouter reply awaiting accounting,
 `wairu swarm recovery BATCH` shows the resume command for checking the original

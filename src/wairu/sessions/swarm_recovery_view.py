@@ -68,6 +68,9 @@ def _worker_action(roster, member):
     if result.get("recovery_state") == WORKER_OPENING_OVER_BUDGET:
         return {**row, "action": None,
                 "reason": "The saved opening exceeds the pinned model window. A fresh assignment can use a larger window."}
+    if member.get("engine") == "darwin" and result.get("recovery_state") == "context_recovery_stopped":
+        return {**row, "action": None,
+                "reason": "The saved phase reached its context limit. A fresh assignment can use a larger window."}
     if not retry_candidate(member):
         if member.get("continued_as"):
             reason = "The reviewer continued in another batch."

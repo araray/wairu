@@ -50,6 +50,7 @@ _HISTORY_LIMITS = frozenset({"iterations", "excerpt_chars", "finalize_iterations
 _DESCRIPTOR_OPTIONS = (
     "reflection_mode", "require_final_answer", "compact_context", "history_limits", "max_proposal_repairs",
     "compact_observation_actions", "finalize_on_tool_limit", "allow_host_handoff",
+    "retry_history_iterations",
 )
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
@@ -137,6 +138,9 @@ def read_darwin_binding(binding):
         ))
         or ("history_limits" in descriptor and (
             not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
+        ))
+        or ("retry_history_iterations" in descriptor and (
+            type(descriptor["retry_history_iterations"]) is not int or descriptor["retry_history_iterations"] < 1
         ))
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
@@ -282,6 +286,13 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
         raise ValueError("Set wairu.swarm_darwin.history_limits fields to positive integers")
     if history_limits:
         policy["history_limits"] = history_limits
+    retry_history = config.get("retry_history_iterations", 0)
+    if type(retry_history) is not int or retry_history < 0:
+        raise ValueError("Set wairu.swarm_darwin.retry_history_iterations to a nonnegative integer")
+    if retry_history:
+        if "retry_history_iterations" not in inspect.signature(client.describe_hosted_tool_engine).parameters:
+            raise ValueError("Darwin context retries require llmcore's hosted history projection")
+        policy["retry_history_iterations"] = retry_history
     evidence_paths = config.get("post_edit_evidence_paths", 0)
     if type(evidence_paths) is not int or evidence_paths < 0:
         raise ValueError("Set wairu.swarm_darwin.post_edit_evidence_paths to a nonnegative integer")
@@ -441,13 +452,20 @@ def _exceeds_unreserved(calls, allowance):
     return allowance is not None and sum(call["name"] not in _WRITE_TOOLS for call in calls) > allowance
 
 
-def _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved, edit_page=None, available=None):
+def _phase_input(
+    request, evidence, revisions, binding, redirected, budget, unreserved, edit_page=None, available=None,
+    *, reduced_history=False,
+):
     messages = list(request.messages)
     if not messages or messages[-1].role != "user":
         from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
 
         raise AdviceModelRefused("engine_prompt_unsupported")
     prompt = messages.pop().content
+    if reduced_history:
+        prompt = request.reduced_history_prompt
+        if not prompt:
+            raise UnsettledTurn("replay_changed", "Darwin no longer renders the admitted shorter history")
     if revisions:
         sources = {key: value for key, value in revisions.items() if key != "content_sha256"}
         prompt += "\n\n" + render_revision_context(sources, binding["revision_context"])
@@ -617,6 +635,39 @@ def project_phase(receipts, kind, body, sequence=None):
     pool = route if isinstance(route, CodingPool) else None
     if pool and receipts.pool != pool:
         raise ValueError("Darwin phase requires its admitted pool")
+    if kind == "context.retry.stopped":
+        rejection = receipts.darwin_context_rejection
+        if (not prior or not rejection or not rejection["retry_history"] or receipts.inflight != step
+                or prior.get("darwin_context_retry") != rejection["sequence"] or body != {
+                    "step": step, "attempt_sequence": prior["sequence"], "not_sent": True, "code": "retry_refused",
+                    "reason": "The shortened Darwin request was refused before dispatch.",
+                }):
+            raise ValueError("Invalid Darwin context retry stop")
+        if sequence is not None:
+            receipts.darwin_context_rejection = {**rejection, "retry_history": False}
+            receipts.inflight = None
+        return
+    if kind == "attempt.context_rejected":
+        from llmcore.context.recovery import ChatInputRejection
+
+        rejected = ChatInputRejection(**body["rejection"])
+        if pool:
+            pool.offer({"provider": rejected.provider, "instance": rejected.instance, "model": rejected.model})
+        elif (rejected.provider, rejected.instance, rejected.model) != (route.provider, route.instance, route.model):
+            raise ValueError("Darwin context rejection names a different route")
+        if (set(body) != {"step", "attempt_sequence", "rejection", "retry_history"}
+                or not receipts.worker.engine["descriptor"].get("retry_history_iterations")
+                or not prior or receipts.inflight != step or body["attempt_sequence"] != prior["sequence"]
+                or type(body["retry_history"]) is not bool
+                or (body["retry_history"] and receipts.darwin_context_rejection is not None)):
+            raise ValueError("Invalid Darwin context rejection")
+        if sequence is not None:
+            record = {**body, "sequence": sequence}
+            receipts.darwin_context_rejection = record
+            receipts.pending_provider_retry = {**record, "source": "darwin_context"} if body["retry_history"] else None
+            receipts.inflight = None
+            receipts.blocked = None
+        return
     if kind in {"attempt.capacity_retry", "attempt.owner_retry", "attempt.undispatched_retry"}:
         owner_retry = kind == "attempt.owner_retry"
         no_send = kind == "attempt.undispatched_retry"
@@ -700,10 +751,18 @@ def project_phase(receipts, kind, body, sequence=None):
             frozen = {key: value for key, value in prior.items() if key not in {"sequence", "worker_generation", "owner_retry_sequence"}}
             if guarded:
                 frozen["completion"] = {**frozen["completion"], "key": completion["key"]}
+            if retry.get("source") == "darwin_context":
+                before, after = prior["darwin_context"], body["darwin_context"]
+                if (after["user_bytes"] >= before["user_bytes"]
+                        or {**after, "user_bytes": before["user_bytes"]} != before):
+                    raise ValueError("The sealed Darwin context retry changed more than the history prompt")
+                frozen.update(darwin_context=after, darwin_dispatch_sha256=digest, darwin_context_retry=retry["sequence"])
+                if input_binding:
+                    frozen["darwin_steered_prompt_sha256"] = prompt_digest
             expected = {**frozen, "worker_generation": body["worker_generation"], "owner_retry_sequence": retry["sequence"]}
             if body != expected or body["worker_generation"] < retry.get("retry_generation", 0):
                 raise ValueError("The recovered Darwin phase differs from its original dispatch")
-        elif "owner_retry_sequence" in body:
+        elif "owner_retry_sequence" in body or "darwin_context_retry" in body:
             raise ValueError("Darwin phase retry lacks its original authorization receipt")
         if ("darwin_repair_of" in body) != (rejected is not None) or (
             rejected is not None and (
@@ -843,6 +902,7 @@ def project_phase(receipts, kind, body, sequence=None):
         receipts.step_sequences[step] = sequence
         receipts.inflight = None
         receipts.blocked = None
+        receipts.darwin_context_rejection = None
 
 
 def validate_darwin_close(receipts, body):
@@ -891,6 +951,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
+    from llmcore.context.recovery import ChatInputRejection, ContextRecovery
     from llmcore.exceptions import LLMCoreError, StreamCompletionUnconfirmed
     from llmcore.models import ToolCall
     from llmcore.routing.reservations import SpendError
@@ -935,6 +996,11 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             if attempt.get("capacity_queue"):
                 schedule = schedule.for_request(receipts.id, attempt["sequence"])
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
+        if receipts.worker.engine["descriptor"].get("retry_history_iterations"):
+            rejection = receipts.darwin_context_rejection if attempt.get("darwin_context_retry") else None
+            options["context_recovery"] = ContextRecovery(
+                retry_after=ChatInputRejection(**rejection["rejection"]) if rejection else None,
+            )
         with ExitStack() as trace:
             if recorder := dispatcher._recorder:
                 trace.enter_context(recorder.bind_context_sequences(
@@ -1101,6 +1167,7 @@ async def run_darwin_worker(dispatcher, receipts):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedProposalRejection, HostedReplay
     from llmcore.agents.cognitive.hosted_tools import HostedToolDeferred
+    from llmcore.context.recovery import ContextRequestRejected, ContextRetryRefused
     from llmcore.models import ToolResult
     from llmcore.usage import ChatUsage
 
@@ -1127,6 +1194,10 @@ async def run_darwin_worker(dispatcher, receipts):
                 or guard.owner != worker.owner(worker.generation) or dispatcher._request_schedule is None):
             raise UnsettledTurn("contract_changed", "Darwin requires its admitted shared budget and guarded stream")
     descriptor = binding["descriptor"]
+    if descriptor.get("retry_history_iterations"):
+        from wairu.sessions.reactive_compaction import require_worker_context_recovery
+
+        require_worker_context_recovery(dispatcher._llmcore, receipts)
     if binding.get("read_redirect") and read_redirect_rejection(_redirect_detail(binding)) is None:
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen redirected Darwin reads")
     if binding.get("narrow_edit_corrections") and "allowed_tools" not in HostedProposalRejection.model_fields:
@@ -1192,9 +1263,12 @@ async def run_darwin_worker(dispatcher, receipts):
             return tuple(name for name in offered if name in _WRITE_TOOLS)
         return offered
 
-    async def dispatch(request):
+    async def dispatch_phase(request):
         nonlocal phase_usage, recovered_phase
         step = request.ordinal - 1
+        rejection = receipts.darwin_context_rejection
+        if rejection and not rejection["retry_history"]:
+            raise AdviceModelRefused("context_recovery_stopped")
         identity = phase_identity(request)
         scoped = _reserved_edit_decision(receipts, binding, step, request.operation)
         budget = _decision_budget(receipts, binding, request.operation)
@@ -1224,6 +1298,9 @@ async def run_darwin_worker(dispatcher, receipts):
             retry = receipts.pending_provider_retry
             if retry and (retry["step"] != step or attempt["darwin_input"] != identity):
                 raise AdviceModelRefused("replay_changed")
+            context_retry = attempt.get("darwin_context_retry") if retry else None
+            if retry and retry.get("source") == "darwin_context":
+                context_retry = rejection["sequence"]
             if dispatcher._worker_spend is not None:
                 try:
                     dispatcher._worker_spend.require_next_request()
@@ -1259,7 +1336,7 @@ async def run_darwin_worker(dispatcher, receipts):
                     balance = await asyncio.to_thread(guard.ledger.status, guard.budget)
                     available = balance["available"]
             original = _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved, edit_page,
-                                    available=available)
+                                    available=available, reduced_history=context_retry is not None)
             repair_of = getattr(request, "repair_of", None)
             while True:
                 phase_input = original
@@ -1277,6 +1354,8 @@ async def run_darwin_worker(dispatcher, receipts):
                     admission["capacity_queue"] = True
                 if retry:
                     admission["owner_retry_sequence"] = retry["sequence"]
+                if context_retry is not None:
+                    admission["darwin_context_retry"] = context_retry
                 try:
                     await receipts.add(
                         "attempt.started", f"{step}-after-{retry['sequence']}" if retry else str(step),
@@ -1303,8 +1382,30 @@ async def run_darwin_worker(dispatcher, receipts):
             )
         except UnsettledTurn as exc:
             raise AdviceModelRefused(exc.state) from None
+        except ContextRequestRejected as exc:
+            if not descriptor.get("retry_history_iterations") or exc.request_not_sent:
+                raise AdviceModelRefused("context_recovery_stopped") from None
+            can_retry = bool(request.reduced_history_prompt) and rejection is None
+            await receipts.add(
+                "attempt.context_rejected", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
+                rejection=asdict(exc.receipt), retry_history=can_retry,
+            )
+            if not can_retry:
+                raise AdviceModelRefused("context_recovery_stopped") from None
+            return None
+        except ContextRetryRefused:
+            if attempt.get("darwin_context_retry"):
+                await receipts.add(
+                    "context.retry.stopped", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
+                    not_sent=True, code="retry_refused", reason="The shortened Darwin request was refused before dispatch.",
+                )
+            raise AdviceModelRefused("context_recovery_stopped") from None
         recovered_phase = recovering
         return reply
+
+    async def dispatch(request):
+        reply = await dispatch_phase(request)
+        return await dispatch_phase(request) if reply is None else reply
 
     async def save(phase):
         step = len(receipts.steps)

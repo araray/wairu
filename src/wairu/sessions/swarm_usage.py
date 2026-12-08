@@ -178,7 +178,8 @@ def _guarded_rows(db, receipt, manifest, starts, member, *, provider_requests=No
                     else:
                         provider_requests.append(_worker_request(observation, ordinal, admission, stream, event))
             elif worker.engine is not None and kind in {
-                "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.owner_retry",
+                "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.owner_retry", "attempt.context_rejected",
+                "context.retry.stopped",
             }:
                 opening = start["body"] if start else {}
                 generation = opening.get("worker_generation")
@@ -186,7 +187,7 @@ def _guarded_rows(db, receipt, manifest, starts, member, *, provider_requests=No
                 if (not start or body["attempt_sequence"] != start["seq"] or body["step"] != opening.get("step")
                         or admission is None or admission.get("origin") != origin):
                     raise ValueError("Darwin retry has no matching worker phase")
-                state = _BUFFERED_END[kind]
+                state = "not_sent" if kind == "context.retry.stopped" else _BUFFERED_END[kind]
                 if phase_charges:
                     for charge in phase_charges.values():
                         charge.update(phase_state=state, end_sequence=event["seq"])
@@ -304,7 +305,7 @@ def _worker_step_rows(db, receipt, manifest, starts, member, member_deadlines, g
                 ):
                     raise ValueError("Model usage does not match its recorded worker attempt")
                 state = _BUFFERED_END[kind]
-                if kind == "attempt.context_rejected" and body.get("request_not_sent") is True:
+                if kind in {"attempt.context_rejected", "context.retry.stopped"} and body.get("request_not_sent", body.get("not_sent")) is True:
                     state = "not_sent"
                 pending.update(state=state, end_sequence=seq)
                 if kind == "attempt.capacity_retry" and deadline:

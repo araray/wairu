@@ -372,6 +372,7 @@ class RecordedWorkerTurn(CodingReceipts):
         self._step_inputs: dict[int, dict] = {}
         self._peer_inputs: dict[int, dict] = {}
         self.checked_summary: tuple[int, dict] | None = None
+        self.darwin_context_rejection: dict | None = None
 
     def _receipt_version(self):
         if isinstance(self.worker.route, CodingPool):
@@ -381,7 +382,10 @@ class RecordedWorkerTurn(CodingReceipts):
     def _apply(self, kind, body, sequence):
         route = self.worker.route
         pool = route if isinstance(route, CodingPool) else None
-        if kind in {"attempt.capacity_retry", "attempt.owner_retry", "attempt.undispatched_retry"} and self.worker.engine is not None:
+        if kind in {
+            "attempt.capacity_retry", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.context_rejected",
+            "context.retry.stopped",
+        } and self.worker.engine is not None:
             project_phase(self, kind, body, sequence)
             return
         if kind in {"attempt.started", "attempt.settled", "attempt.reconciled"}:
@@ -885,7 +889,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["worker_synthesis"] = phase
         if self.worker.engine is not None:
             if kind in {"attempt.started", "attempt.settled", "attempt.capacity_retry", "attempt.owner_retry",
-                        "attempt.undispatched_retry"}:
+                        "attempt.undispatched_retry", "attempt.context_rejected", "context.retry.stopped"}:
                 project_phase(self, kind, body)
             elif kind == "turn.closed":
                 validate_darwin_close(self, body)

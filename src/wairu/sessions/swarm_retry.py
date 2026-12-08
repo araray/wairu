@@ -158,11 +158,13 @@ def settled_missing_edit(member: dict) -> bool:
 
 
 def retry_candidate(member: dict) -> bool:
+    recovery = (member.get("result") or {}).get("recovery_state")
     return (
         member["state"] in {"queued", "failed", "started"}
         and not member.get("continued_as")
         and "stop_requested_at" not in member
-        and (member.get("result") or {}).get("recovery_state") != WORKER_OPENING_OVER_BUDGET
+        and recovery != WORKER_OPENING_OVER_BUDGET
+        and not (member.get("engine") == "darwin" and recovery == "context_recovery_stopped")
         and not settled_missing_edit(member)
     )
 

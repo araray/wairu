@@ -597,7 +597,7 @@ def _saved_worker_boundary(db, worker):
         ):
             return SAVED_CAPACITY_REQUEST
         retry = turn.pending_provider_retry or {}
-        if retry.get("source") in {"buffered_transport", "spend_ledger"} or (
+        if retry.get("source") in {"buffered_transport", "spend_ledger", "darwin_context"} or (
             worker.engine and retry.get("retry_generation")
         ):
             return SAVED_PROVIDER_RETRY

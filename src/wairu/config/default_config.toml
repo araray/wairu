@@ -432,6 +432,7 @@ warn_usd = 0.0
 # summary_budget = "<workspace-budget-id>"
 
 [wairu.swarm_darwin]
+retry_history_iterations = 0  # Keep this many recent iterations in one retry after a confirmed context rejection. Zero disables.
 phase_steering = true  # Deliver an owner instruction at the next recorded phase.
 follow_history_bytes = 16384  # Cap the evidence presented to a continued Darwin worker.
 show_tool_budget = true  # Include the remaining allowances in each native tool decision.

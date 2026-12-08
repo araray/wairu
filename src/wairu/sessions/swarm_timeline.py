@@ -394,6 +394,9 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         entry["darwin_phase"] = operation
         if entry["kind"] == "attempt.started" and valid_darwin_context(context := body.get("darwin_context"), operation):
             entry["darwin_context"] = context
+        if type(context_retry := body.get("darwin_context_retry")) is int and context_retry < sequence:
+            if entries.get(context_retry, {}).get("kind") == "attempt.context_rejected":
+                entry["darwin_context_retry"] = context_retry
         if entry["kind"] == "attempt.started" and valid_darwin_budget(budget := body.get("darwin_budget")):
             entry["darwin_budget"] = budget
         if entry["kind"] == "attempt.started" and type(available := body.get("darwin_spend_available")) is int and available >= 0:
@@ -995,6 +998,8 @@ def format_swarm_worker_entry(entry):
             f"earlier messages {context['prior_message_bytes']:,} B · "
             f"schemas {context['tool_schema_bytes']:,} B ({context['tool_count']})"
         )
+    if retry := entry.get("darwin_context_retry"):
+        details += ("\n" if details else "") + f"  Shorter history after context rejection #{retry}"
     if revisions := entry.get("darwin_revision_context"):
         details += ("\n" if details else "") + (
             f"  Revision evidence · {revisions['files']} files · {revisions['ranges']} ranges"

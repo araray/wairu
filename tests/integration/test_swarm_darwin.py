@@ -34,8 +34,11 @@ async def cut(self, kind, key, **options):
     patch_effect = kind == "tool.result" and options["result"]["tool_name"] == "patch_file"
     patch_reply = kind == "attempt.settled" and any(call["name"] == "patch_file" for call in options["calls"])
     final_reply = kind == "attempt.settled" and options["text"].startswith("Final Answer:")
-    if boundary in {"queued", "recovery"}:
+    if boundary in {"queued", "recovery", "context-cut"}:
         result = await original(self, kind, key, **options)
+        if self.worker.engine and boundary == "context-cut" and kind == "attempt.context_rejected":
+            assert options["retry_history"]
+            os.kill(os.getpid(), signal.SIGKILL)
         if self.worker.engine and boundary == "queued" and patch_effect:
             Path("edit-settled").touch()
             while not Path("allow-next-phase").exists():
@@ -66,6 +69,10 @@ main()
      pytest.param("queued", "on_failure", "direct", id="budget-queued-retry"),
      pytest.param("sent", "on_failure", "direct", id="budget-unconfirmed-resend"),
      pytest.param("contention", "on_failure", "direct", id="budget-contention"),
+     pytest.param("context-cut", "on_failure", "direct", id="context-cut"),
+     pytest.param("context-live", "on_failure", "direct", id="context-live"),
+     pytest.param("context-exhausted", "on_failure", "direct", id="context-exhausted"),
+     pytest.param("context-live", "on_failure", "pool", id="context-pool"),
      pytest.param("model", "on_failure", "pool", id="pool-saved-fallback"),
      pytest.param("queued", "on_failure", "pool", id="pool-queued-fallback"),
      pytest.param("sent", "on_failure", "pool", id="pool-uncertain-fallback")],
@@ -77,8 +84,11 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     if not hasattr(LLMCore, "run_hosted_tool_engine"):
         pytest.skip("requires llmcore hosted Darwin")
     guarded, pooled = budget_route is not None, budget_route == "pool"
+    context_retry = boundary.startswith("context-")
     if pooled and not getattr(LLMCore, "supports_guarded_chat_pools", False):
         pytest.skip("requires llmcore guarded pools")
+    if context_retry and not hasattr(HostedToolModelRequest, "reduced_history_prompt"):
+        pytest.skip("requires hosted history projection")
     entry = Path(sys.executable).with_name("wairu")
     wrapper = tmp_path / "cut-worker"
     wrapper.write_text(f"#!{sys.executable}\n" + _CUT_WORKER)
@@ -117,6 +127,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             self.proceed = threading.Event()
             self.interrupted_request = None
             self.throttled = False
+            self.context_rejected = None
 
         def answer(self, wire):
             messages = wire["messages"]
@@ -152,6 +163,15 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 assert "patch_file" not in tools
                 return "Lite review settled. GOAL_COMPLETE"
             assert "Update and verify assigned.txt" in text
+            if context_retry and self.phases == final_phase - 1:
+                if self.context_rejected is None:
+                    assert "state=done" in text
+                    self.context_rejected = text
+                    return fixture.HttpFailure(400, {"code": "context_length_exceeded", "message": "fixture limit"})
+                assert "older_iterations_omitted" in text and "state=done" in text
+                assert len(text.encode()) < len(self.context_rejected.encode())
+                if boundary == "context-exhausted":
+                    return fixture.HttpFailure(400, {"code": "context_length_exceeded", "message": "fixture limit"})
             if pooled and self.phases == fallback_phase - 1 and not self.throttled:
                 assert not self.requests[-1]["path"].startswith("/fallback/")
                 self.throttled = True
@@ -225,6 +245,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             'compact_context=false\npost_edit_evidence_paths=0\nmax_calls_per_reply=1\nshow_tool_budget=false\n'
         )
         evidence_context = f'\n[wairu.swarm_darwin]\npost_edit_evidence_paths=8\nshow_tool_budget={str(steer).lower()}\n'
+        if context_retry:
+            evidence_context += "retry_history_iterations=1\n"
         if scoped:
             evidence_context += (
                 "scope_reserved_edit_decisions=true\nreserve_edit_tool_positions=5\nedit_correction_excerpt_chars=200\n"
@@ -362,12 +384,17 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 finally:
                     model.proceed.set()
                 pending.result(timeout=75)
+        elif boundary in {"context-live", "context-exhausted"}:
+            live_roster = command(*launch)
         else:
             command(*launch, cut=True)
         assert (checkout / "assigned.txt").read_text() == (
             "state=pending\n" if boundary in ("model", "steered-model") else "state=done\n"
         )
-        stopped_at = final_phase if boundary == "final" else patch_phase + sent
+        stopped_at = (
+            final_phase if boundary in {"final", "context-live"}
+            else final_phase - 1 if context_retry else patch_phase + sent
+        )
         assert model.phases == stopped_at
         [batch] = command("swarm", "list")
         if skip_successful_reflection:
@@ -375,7 +402,13 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             if custom_guidance:
                 spell.write_text(spell.read_text().replace("Original writer", "Updated writer"))
         generation = 2
-        if interrupted_verification:
+        if boundary in {"context-live", "context-exhausted"}:
+            roster, generation = live_roster, 1
+        elif boundary == "context-cut":
+            _, writer_action = command("swarm", "recovery", batch["id"])["workers"]
+            assert writer_action["action"] == "resume" and writer_action["retry_unknown"] is False
+            roster = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "2")
+        elif interrupted_verification:
             _, writer_action = command("swarm", "recovery", batch["id"])["workers"]
             assert writer_action["retry_unknown"] is needs_resend_authority
             retry = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "2")
@@ -413,6 +446,16 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                     config.write_text(original_config)
             roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "2")
         reader, writer = roster["members"]
+        if boundary == "context-exhausted":
+            assert reader["state"] == "completed" and writer["state"] == "failed"
+            assert writer["result"]["recovery_state"] == "context_recovery_stopped"
+            assert writer["result"]["worktree_writes"] == 1 and (checkout / "assigned.txt").read_text() == "state=done\n"
+            _, action = command("swarm", "recovery", batch["id"])["workers"]
+            assert action["action"] is None
+            usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
+            assert sum(row.get("phase_state") == "context_rejected" for row in usage["attempts"]) == 2
+            assert len(model.requests) == final_phase + 2 and not model.failures
+            return
         assert reader["state"] == writer["state"] == "completed", writer
         assert writer["required_edit"] is True and "required_edit" not in reader
         if guarded:
@@ -422,12 +465,13 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert {row["owner"].split("/")[-1] for row in charges} == {"1", "2"}
             assert all(row["owner"].startswith(prefix) for row in charges)
             assert sum(row["state"] == "settled" for row in charges) == final_phase + 1
-            assert sum(row["state"] in {"started", "unknown"} for row in charges) == int(sent) + int(pooled)
+            assert sum(row["state"] in {"started", "unknown"} for row in charges) == int(sent) + int(pooled) + int(context_retry)
         if pooled:
             pool = writer["requested_route"]["pool"]
             assert pool["name"] == "writer" and all(offer.get("destination_revision") for offer in pool["offers"])
             usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
-            [rejected] = [row for row in usage["attempts"] if row["state"] == "unknown"]
+            [rejected] = [row for row in usage["attempts"]
+                          if row["state"] == "unknown" and row["phase_state"] == "unconfirmed"]
             assert rejected["configured_instance"] == "deepseek" and rejected["phase_state"] == "unconfirmed"
             attempt = [row for row in usage["attempts"] if row["start_sequence"] == rejected["start_sequence"]]
             if fallback_queued:
@@ -442,7 +486,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert writer["engine_policy"]["max_calls_per_reply"] == (4 if skip_successful_reflection else 1)
         if not guarded:
             assert roster["worker_compaction"] == "literal"
-        assert reader.get("generation", 1) == 1 and writer["generation"] == generation
+        assert reader.get("generation", 1) == 1 and writer.get("generation", 1) == generation
         assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase + sent
         transcript = writer["result"]["transcript"]
         assert transcript["messages"] == (9 if steer else 8) and transcript["session_id"] == writer["result"]["session_id"]
@@ -467,7 +511,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         phases = [event for event in timeline["worker_events"]
                   if event.get("darwin_phase") and event["kind"] == "attempt.started"]
         resumed = [event for event in timeline["worker_events"] if event.get("provider_reply_recovered")]
-        assert len(phases) == final_phase + interrupted_verification and [event["darwin_phase"] for event in phases[:2]] == [
+        assert len(phases) == final_phase + interrupted_verification + context_retry and [event["darwin_phase"] for event in phases[:2]] == [
             "cognitive.plan", "cognitive.think",
         ]
         if guarded:
@@ -497,6 +541,19 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert steered["guarded_input"]["sequence"] == queued["sequence"]
             assert phases[patch_phase - 1]["inbox_delivery"]["entries"][0]["state"] == "delivered"
         evidence_reads = [0, 0, 1] if interrupted_verification else ([0, 1] if skip_successful_reflection else [])
+        if context_retry:
+            evidence_reads += [1]
+            [rejection] = [event for event in events if event["kind"] == "attempt.context_rejected"]
+            assert rejection["body"]["retry_history"] is True
+            original, reduced = phases[-2:]
+            assert reduced["darwin_context_retry"] == rejection["seq"]
+            assert reduced["darwin_context"]["user_bytes"] < original["darwin_context"]["user_bytes"]
+            usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
+            [denied] = [row for row in usage["attempts"] if row.get("phase_state") == "context_rejected"]
+            assert denied["unconfirmed_hold"] > 0 and denied["usage"] is None
+            if pooled:
+                [charge] = [row for row in usage["attempts"] if row.get("start_sequence") == reduced["sequence"]]
+                assert charge["configured_instance"] == denied["configured_instance"]
         assert [event["darwin_edit_evidence"]["read_backs"] for event in phases if "darwin_edit_evidence" in event] == evidence_reads
         if interrupted_verification:
             kind = "attempt.owner_retry" if needs_resend_authority else "attempt.capacity_retry"
