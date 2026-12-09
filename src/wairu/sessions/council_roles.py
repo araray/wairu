@@ -6,7 +6,12 @@ import hashlib
 from dataclasses import asdict
 from typing import Any
 
-from wairu.sessions.coordination_roles import ROLE_REFERENCE, bind_coordination_role, catalog_personas, persona_receipt
+from wairu.sessions.coordination_roles import (
+    ROLE_REFERENCE,
+    bind_coordination_role,
+    catalog_personas,
+    persona_receipt,
+)
 
 BALLOT = "wairu.council.ballot.v1"
 BASE_SPELL = "wairu/council/independent_review"
@@ -17,12 +22,14 @@ RATIONALE_CITATION_INSTRUCTIONS = (
     "An abstention can omit the citation."
 )
 LINE_CITATION_INSTRUCTIONS = (
-    "Passages with a lines list use numbered references. For these passages use citations with "
-    '"field", "entry_id" and the exact displayed integer "line". Use one listed nonblank row per citation. '
-    'Supply a line number instead of a "quote" or "offset".'
+    'Use numbered citations for this vote. In the top-level "citations" array, each object has exactly '
+    '"field", "entry_id" and "line". Set "field" to "rationale", "strongest_objection" or "verification". '
+    'Use the exact "entry_id" and an integer "line" from its displayed nonblank rows.'
 )
 RATIONALE_LINE_CITATION_INSTRUCTIONS = (
-    LINE_CITATION_INSTRUCTIONS + ' For every non-null choice include at least one line citation in the "rationale" field.'
+    LINE_CITATION_INSTRUCTIONS
+    + ' For a non-null choice, include a nonempty "citations" array containing at least one object '
+      'whose "field" is "rationale". Write the explanation in "rationale" and its source reference in "citations".'
 )
 
 
@@ -31,7 +38,9 @@ def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, de
                  sourced_consultation: bool = False, require_source_citations: bool = False) -> str:
     if consultation:
         from wairu.sessions.council_consultation import (
-            CONSULTATION_SPELL, REQUIRED_SOURCE_FINDING_INSTRUCTIONS, SOURCE_FINDING_INSTRUCTIONS,
+            CONSULTATION_SPELL,
+            REQUIRED_SOURCE_FINDING_INSTRUCTIONS,
+            SOURCE_FINDING_INSTRUCTIONS,
         )
 
         system = runtime.render_system(CONSULTATION_SPELL)

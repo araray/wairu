@@ -554,6 +554,10 @@ def test_numbered_citations_keep_their_scope_after_owner_review(tmp_path, monkey
     assert again.exit_code == 0, (again.output, again.exception)
     memo = json.loads(again.stdout)
     assert len(memo["rounds"]) == 2 and len(provider.calls) == 4
+    [instructions] = set(options["system_message"] for _, _, options in provider.calls)
+    assert 'top-level "citations" array' in instructions
+    assert 'nonempty "citations" array containing at least one object' in instructions
+    assert 'whose "field" is "rationale"' in instructions
     for round_ in memo["rounds"]:
         assert [row["status"] for row in round_["seats"]] == ["voted", "voted"]
         for row, line in zip(round_["seats"], sources.values(), strict=True):
