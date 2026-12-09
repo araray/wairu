@@ -84,6 +84,12 @@ class PlacementFixture:
         })
 
 
+class RouteUnavailable(ValueError):
+    def __init__(self, code):
+        super().__init__(f"All dispatched seats received provider status {code}")
+        self.code = code
+
+
 class Trial:
     def __init__(self, args, root, env, config):
         self.args = args
@@ -153,6 +159,17 @@ class Trial:
         def vote(command, trace):
             receipt = self.call(*command, "--trace-file", str(trace), "--trace-context", "--trace-http")
             write_json(trace.with_suffix(".json"), receipt)
+            fresh = [row for row in receipt.get("seats", ()) if not row.get("carried_from")]
+            failures = {
+                row.get("provider_diagnostics", {}).get("failure", {}).get("status_code") for row in fresh
+            }
+            if len(fresh) == len(SEATS) and len(failures) == 1:
+                code = next(iter(failures))
+                if type(code) is int and (code in (401, 402, 403, 429) or 500 <= code <= 599):
+                    usage = self.call("council", "usage", receipt["council_id"], "--attempts", optional=True)
+                    if usage:
+                        write_json(directory / "usage.json", usage)
+                    raise RouteUnavailable(code)
             return receipt
 
         first = vote(options, traces[0])
@@ -287,10 +304,15 @@ def main():
             plans.extend(trial.plan(f"{repeat:02d}-{placement}", placement) for placement in placements)
         report = {"mode": "scripted" if fixture else "hosted", "route": args.route, "revisions": trial.revisions,
                   "arm_order": [plan[0] for plan in plans], "arms": []}
-        for plan in plans:
+        for index, plan in enumerate(plans):
             print(f"Running placement {plan[0]}", file=sys.stderr, flush=True)
             try:
                 report["arms"].append(trial.run(plan))
+            except RouteUnavailable as failure:
+                report["arms"].append({"name": plan[0], "state": "route_unavailable", "status_code": failure.code})
+                report["arms"].extend({"name": pending[0], "state": "not_started"} for pending in plans[index + 1:])
+                write_json(root / "report.json", report)
+                break
             except (KeyError, ValueError) as failure:
                 # A provider cut remains in the denominator and leaves its receipts intact.
                 report["arms"].append({"name": plan[0], "state": "incomplete", "failure": str(failure)})
