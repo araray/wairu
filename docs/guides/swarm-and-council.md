@@ -226,6 +226,15 @@ The original limit and round count still apply. Use
 `--no-prior-output-feedback` to turn off the guidance for a run, or set
 `include_prior_output_feedback = false` under `[wairu.council]`.
 
+For an unguarded Council, Wairu excludes a reply when the provider
+reports more tokens than the effective generation limit. It retains
+the reply's usage and records the reason in the Council timeline.
+For a route with measurable separate allowances, the check applies
+to the answer and reasoning allowances individually. Use
+`--no-enforce-output-budget` or `[wairu.council] enforce_output_budget = false`
+if you need to accept replies from a provider with different token
+accounting.
+
 ```sh
 wairu-next council list
 wairu-next council show COUNCIL_ID            # memo or partial seat receipts, no model call

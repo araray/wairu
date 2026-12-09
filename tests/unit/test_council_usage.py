@@ -1,19 +1,55 @@
 """Verify scoped financial evidence independently of ballot outcomes."""
 
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from llmcore.routing.reservations import SpendQuote
 
 from wairu.sessions.council_usage import (
+    CouncilUsageObservation,
     council_budget_snapshot,
     format_council_usage,
+    measured_output_overrun,
     read_conversation_council_usage,
     read_council_usage,
 )
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.recorded_provider import _record
 from wairu.sessions.spending import BudgetLedger
+
+
+@pytest.mark.parametrize(
+    ("total", "reasoning", "source", "overrun"),
+    [
+        (180, 80, "provider", None),
+        (120, 25, "provider", None),
+        (120, 0, "provider", {"component": "answer", "reported_tokens": 120, "limit": 100}),
+        (120, 81, "provider", {"component": "reasoning", "reported_tokens": 81, "limit": 80}),
+        (181, None, "provider", {"component": "total", "reported_tokens": 181, "limit": 180}),
+        (120, None, "provider", None),
+        (181, 80, "estimate", None),
+        (None, None, "provider", None),
+    ],
+)
+def test_separate_council_budget_checks_only_measured_token_counts(total, reasoning, source, overrun):
+    usage = {"token_source": source, "completion_tokens": total, "reasoning_tokens": reasoning}
+    generation = {"reasoning": "separate", "max_output_tokens": 180, "reasoning_tokens": 80,
+                  "answer_token_allowance": 100}
+    assert measured_output_overrun(usage, generation) == overrun
+
+
+def test_partial_provider_usage_can_prove_the_serving_seat_overran():
+    observed = CouncilUsageObservation()
+    observed.terminal = {"provider": "gpuai", "configured_instance": "review", "model": "fixture",
+                         "completion_tokens": 21}
+    route = SimpleNamespace(configured_instance="review", model="fixture")
+    generation = {"reasoning": "shared", "max_output_tokens": 20}
+    assert observed.output_overrun(route, "gpuai", generation) == {
+        "component": "total", "reported_tokens": 21, "limit": 20,
+    }
+    assert observed.counts(route, "gpuai", guarded=False) == {}
+    assert observed.output_overrun(route, "another-adapter", generation) is None
 
 
 def append(journal, workspace, council, tail, kind, body, *, parent="local-cli"):

@@ -131,6 +131,92 @@ class CouncilScript:
         })
 
 
+@pytest.mark.parametrize(
+    ("enforce", "recover"),
+    [(True, False), (False, False), (True, True)],
+    ids=["reject", "explicit-opt-out", "repair-next-round"],
+)
+def test_installed_council_checks_a_valid_reply_against_the_wire_output_cap(tmp_path, monkeypatch, enforce, recover):
+    from types import SimpleNamespace
+
+    over, within = "gpuai/qwen3.8-flash", "gpuai/gpt-oss-120b"
+    cap = 3000
+    valid_ballot = json.dumps({
+        "choice": "A", "rationale": "Evidence supports A.", "strongest_objection": "A has a cost.",
+        "verification": "Run the fixture.",
+    })
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=lambda _body: valid_ballot)
+    original_completion = replacement.completion
+
+    def brief(body):
+        return json.loads(next(row["content"] for row in reversed(body["messages"]) if row["role"] == "user"))
+
+    def complete(body, answer):
+        content_type, data = original_completion(body, answer)
+        payload = json.loads(data)
+        completion = 3606 if body["model"] == over and "previous_round" not in brief(body) else cap
+        payload["usage"] = {"prompt_tokens": 20, "completion_tokens": completion, "total_tokens": 20 + completion}
+        return content_type, json.dumps(payload)
+
+    monkeypatch.setattr(replacement, "completion", complete)
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["GPUAI_API_KEY"] = replacement.KEY
+        profile = tmp_path / "gpuai.toml"
+        profile.write_text(
+            '[llmcore]\ndefault_provider="gpuai"\n'
+            + "".join(
+                f'[providers.{name}]\ntype="gpuai"\nbase_url="{endpoint}/v1"\n'
+                f'default_model="{model}"\ntransport="httpx"\n'
+                for name, model in (("gpuai", over), ("review", within))
+            )
+            + '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            + f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        )
+        entry = Path(sys.executable).with_name("wairu")
+        assert entry.is_file(), "Requires the installed Wairu entry point"
+        prefix = [str(entry), "--config", str(profile)]
+        launch = subprocess.run(
+            [*prefix, "council", "run", "--question", "Which change?", "--option", "A", "--option", "B",
+             "--seat", f"over=gpuai:{over}", "--seat", f"within=review:{within}", "--record", "--prompt-ballots",
+             "--max-output-tokens", str(cap), "--count-reasoning-tokens", "--min-votes", "2",
+             "--max-rounds", "2" if recover else "1",
+             *([] if enforce else ["--no-enforce-output-budget"])],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45,
+        )
+        assert launch.stdout.startswith("{"), (launch.stdout, launch.stderr, script.failures)
+        memo = json.loads(launch.stdout)
+        first_round = memo["rounds"][0] if recover else memo
+        rejected, accepted = first_round["seats"]
+        assert len(script.requests) == (4 if recover else 2) and not script.failures
+        assert all(row["body"]["max_tokens"] == cap for row in script.requests)
+        assert accepted["status"] == "voted" and accepted["usage"]["completion_tokens"] == cap
+        assert rejected["usage"]["completion_tokens"] == 3606 and rejected["usage"]["token_source"] == "provider"
+        assert rejected["finish_reason"] == "stop"
+        if enforce:
+            assert rejected["status"] == "invalid_ballot"
+            assert rejected["completion_issue"] == "output_budget_exceeded"
+            assert rejected["output_budget_overrun"] == {"component": "total", "reported_tokens": 3606, "limit": cap}
+            assert "ballot" not in rejected and first_round["recommendation"] is None
+            timeline = subprocess.run(
+                [*prefix, "council", "timeline", memo["council_id"], "--tree"], cwd=tmp_path, env=env,
+                capture_output=True, text=True, timeout=15,
+            )
+            assert timeline.returncode == 0 and "exceeded the admitted token budget" in timeline.stdout
+        else:
+            assert rejected["status"] == "voted" and "completion_issue" not in rejected
+            assert memo["recommendation"] == "A"
+        if recover:
+            resumed, unaffected = memo["rounds"][1]["seats"]
+            assert resumed["status"] == unaffected["status"] == "voted"
+            assert resumed["previous_output_feedback"]["issue"] == "output_budget_exceeded"
+            assert "previous_output_feedback" not in unaffected
+            for row in script.requests:
+                payload = brief(row["body"])
+                expected = "previous_round" in payload and row["body"]["model"] == over
+                assert ("previous_output_feedback" in payload) is expected
+
+
 @pytest.mark.parametrize(("admit_common", "prepared_only"), [
     (True, False), (False, False), (True, True),
 ], ids=["wire-substitution", "empty-grant", "prepared-substitution"])

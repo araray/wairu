@@ -99,6 +99,7 @@ def context_rejection_lines(context):
 
 COMPLETION_ISSUES = {
     "output_limit": "Provider reported a token limit before returning a valid reply",
+    "output_budget_exceeded": "Provider-reported generation exceeded the admitted token budget",
     "empty_response": "Provider returned no response text",
     "citation_required": "Vote omitted a required verified rationale citation",
     "citation_coverage_required": "Vote omitted required passages from its rationale citations",

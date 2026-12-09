@@ -230,7 +230,7 @@ class CouncilReview:
                     "include_prior_output_feedback",
                     "ballot_field_chars",
                     "ballot_max_citations", "constrain_finding_lines", "constrain_question_quotes", "verified_reply_max_bytes",
-                    "stop_on_transport_failure",
+                    "stop_on_transport_failure", "enforce_output_budget",
                 } or generation != council_generation_policy(**generation)
                 or generation.get("structured_ballots") == "auto"
                 or (isinstance(native_seats := generation.get("structured_ballots"), list)

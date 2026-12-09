@@ -238,6 +238,12 @@ def test_council_request_pins_output_limit_before_voting(tmp_path, monkeypatch):
                                   "--expect-roster", roster["sha256"], "--max-output-tokens", "8192")
     assert changed.exit_code != 0 and not client.calls
 
+    changed_policy, client = run_council(
+        tmp_path, monkeypatch, seats, outcomes, "--expect-roster", roster["sha256"],
+        "--max-output-tokens", "4096", "--no-enforce-output-budget",
+    )
+    assert changed_policy.exit_code != 0 and not client.calls
+
     result, client = run_council(tmp_path, monkeypatch, seats, outcomes,
                                  "--expect-roster", roster["sha256"], "--max-output-tokens", "4096")
     assert result.exit_code == 0, result.output

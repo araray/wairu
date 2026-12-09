@@ -86,7 +86,12 @@ from wairu.sessions.council_sources import (
     missing_rationale_passages, rationale_citations, require_citation_sources, scoped_ballots, scoped_material,
     source_origin, verify_rationale_citations,
 )
-from wairu.sessions.council_usage import CouncilUsageObservation, council_budget_snapshot, council_owner_prefix
+from wairu.sessions.council_usage import (
+    OUTPUT_BUDGET_EXCEEDED,
+    CouncilUsageObservation,
+    council_budget_snapshot,
+    council_owner_prefix,
+)
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.participant_engine import participant_engine
 from wairu.sessions.provider_failure import provider_failure_metadata
@@ -359,11 +364,15 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               include_prior_output_feedback=None,
                               ballot_field_chars=None, ballot_max_citations=None,
                               constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None,
-                              stop_on_transport_failure=None):
+                              stop_on_transport_failure=None, enforce_output_budget=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
     configured = {**defaults, **(settings or {})}
+    if enforce_output_budget is None and settings is not None:
+        enforce_output_budget = configured["enforce_output_budget"]
+    if enforce_output_budget is not None and type(enforce_output_budget) is not bool:
+        raise ValueError("Council enforce_output_budget must be boolean")
     if stop_on_transport_failure is None:
         stop_on_transport_failure = settings is not None and configured["stop_on_transport_failure"]
     if type(stop_on_transport_failure) is not bool:
@@ -457,6 +466,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"constrain_question_quotes": True} if structured and constrain_question_quotes else {}),
             **({"verified_reply_max_bytes": verified_reply_max_bytes} if verified_reply_max_bytes else {}),
             **({"stop_on_transport_failure": True} if stop_on_transport_failure else {}),
+            **({"enforce_output_budget": enforce_output_budget} if enforce_output_budget is not None else {}),
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
             **({"correct_citation_entries": True} if not lines and correct_entries else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
@@ -1373,6 +1383,9 @@ async def _ask(
         )
     if not matches:
         return {**record, "status": "route_mismatch"}
+    if guard is None and (generation_policy or {}).get("enforce_output_budget"):
+        if overrun := observed_usage.output_overrun(usage, provider, record.get("generation")):
+            record.update(completion_issue=OUTPUT_BUDGET_EXCEEDED, output_budget_overrun=overrun)
     return {**record, "status": "returned"}
 
 
@@ -1417,13 +1430,16 @@ def _previous_citation_feedback(record, packet, round_number, *, line_citations=
 
 
 def _previous_output_feedback(record, round_number):
-    if (record.get("status"), record.get("completion_issue")) != ("invalid_ballot", "output_limit"):
+    issue = record.get("completion_issue")
+    if record.get("status") != "invalid_ballot" or issue not in ("output_limit", OUTPUT_BUDGET_EXCEEDED):
         return None
+    reason = ("Your previous ballot reached the generation limit." if issue == "output_limit" else
+              "The provider reported generation beyond your allotted token budget in the previous round.")
     return {
         "round": round_number,
-        "issue": "output_limit",
+        "issue": issue,
         "instruction": (
-            "Your previous ballot reached the generation limit. Start a new complete ballot in the required "
+            f"{reason} Start a new complete ballot in the required "
             "format. State your choice and keep each explanation to one short sentence. "
             "Include every required field and the minimum supporting citations or evidence requested."
         ),
@@ -1436,6 +1452,8 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
           required_rationale=()) -> dict:
     if record["status"] != "returned":
         return record
+    if record.get("completion_issue") == OUTPUT_BUDGET_EXCEEDED:
+        return {**record, "status": "invalid_ballot"}
     try:
         ballot = _ballot(record["response"], options, with_sources=entries is not None,
                          with_requests=with_requests, can_assess=can_assess)
@@ -1493,6 +1511,8 @@ def _record_findings(record: dict, consultation: dict, question: str, entries=No
 
     if record["status"] != "returned":
         return record
+    if record.get("completion_issue") == OUTPUT_BUDGET_EXCEEDED:
+        return {**record, "status": "invalid_findings"}
     correction = {}
     try:
         try:
@@ -1635,6 +1655,11 @@ async def _facilitate(
     receipt.update(reply)
     receipt["challenges"] = []
     if reply["status"] == "returned":
+        if reply.get("completion_issue") == OUTPUT_BUDGET_EXCEEDED:
+            receipt["status"] = "invalid_challenges"
+            if choose_order:
+                receipt["voting_order"] = _voting_order(ordinals, "invalid_reply")
+            return receipt
         receipt.update(_facilitator_plan(reply["response"], prior, number, choose_order=choose_order))
         if receipt["status"] == "invalid_challenges":
             receipt.update(_completion_issue(reply))
@@ -1699,6 +1724,7 @@ async def deliberate(
     include_prior_citation_feedback: bool | None = None,
     citation_feedback_version: int | None = None,
     include_prior_output_feedback: bool | None = None,
+    enforce_output_budget: bool | None = None,
     ballot_field_chars: int | None = None,
     ballot_max_citations: int | None = None,
     deduplicate_citations: bool | None = None,
@@ -1862,10 +1888,12 @@ async def deliberate(
         include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback,
         ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
-        stop_on_transport_failure,
+        stop_on_transport_failure, enforce_output_budget,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
+    if enforce_output_budget is None and expected_roster is None:
+        enforce_output_budget = True
     generation_policy = (previous.opened.get("generation_policy") if previous else
                          council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                    context_preflight, structured_ballots, line_citations,
@@ -1887,6 +1915,7 @@ async def deliberate(
                                                    require_quote_citation_array=require_quote_citation_array,
                                                    correct_citation_entries=correct_citation_entries,
                                                    stop_on_transport_failure=stop_on_transport_failure,
+                                                   enforce_output_budget=enforce_output_budget,
                                                    fit_model_output=fit_model_output if fit_model_output is not None
                                                    else expected_roster is None)
                          if generation_requested or not expected_roster else None)

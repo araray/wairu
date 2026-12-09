@@ -1283,6 +1283,7 @@ async def consult_options(
     ballot_max_citations: int | None = None,
     include_prior_citation_feedback: bool | None = None,
     include_prior_output_feedback: bool | None = None,
+    enforce_output_budget: bool | None = None,
     stop_on_transport_failure: bool | None = None,
     max_parallel: int | None = None,
     private_call: PrivateCouncilCall | None = None,
@@ -1548,6 +1549,7 @@ async def consult_options(
                                                       ballot_max_citations=ballot_max_citations,
                                                       include_prior_citation_feedback=include_prior_citation_feedback,
                                                       include_prior_output_feedback=include_prior_output_feedback,
+                                                      enforce_output_budget=enforce_output_budget,
                                                       stop_on_transport_failure=stop_on_transport_failure)
         if source_packet and generation_policy.get("line_citations"):
             from wairu.sessions.council_sources import require_display_windows
@@ -1556,7 +1558,7 @@ async def consult_options(
     elif any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
         max_parallel, prior_ballot_field_bytes, ballot_field_chars, ballot_max_citations,
-        include_prior_citation_feedback, include_prior_output_feedback, stop_on_transport_failure,
+        include_prior_citation_feedback, include_prior_output_feedback, stop_on_transport_failure, enforce_output_budget,
     )):
         raise ValueError("The pinned worktree reviewer roster supplies its request limits")
     required_rationale = (source_packet or {}).get("required_rationale")
@@ -2572,6 +2574,10 @@ def run(
     include_prior_output_feedback: bool | None = typer.Option(
         None, "--prior-output-feedback/--no-prior-output-feedback",
         help="Ask a seat whose ballot reached the output limit to answer briefly in its next scheduled round.",
+    ),
+    enforce_output_budget: bool | None = typer.Option(
+        None, "--enforce-output-budget/--no-enforce-output-budget",
+        help="Exclude replies whose provider-reported generation exceeds the fitted token budget.",
     ),
     stop_on_transport_failure: bool | None = typer.Option(
         None, "--stop-on-transport-failure/--continue-on-transport-failure",

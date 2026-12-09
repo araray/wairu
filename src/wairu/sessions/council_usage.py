@@ -22,6 +22,26 @@ _OWNER = re.compile(
 )
 _HELD = frozenset({"reserved", "started", "unknown"})
 _UNCONFIRMED = frozenset({"started", "unknown"})
+OUTPUT_BUDGET_EXCEEDED = "output_budget_exceeded"
+
+
+def measured_output_overrun(usage, generation) -> dict | None:
+    """Compare the serving provider's counts with the actual request allowances."""
+    if not usage or usage.get("token_source") != "provider" or not generation:
+        return None
+    total, limit = usage.get("completion_tokens"), generation.get("max_output_tokens")
+    if type(total) is not int or total < 0 or type(limit) is not int or limit < 1:
+        return None
+    if total > limit:
+        return {"component": "total", "reported_tokens": total, "limit": limit}
+    reasoning = usage.get("reasoning_tokens")
+    if generation.get("reasoning") == "separate" and type(reasoning) is int and 0 <= reasoning <= total:
+        if reasoning > generation["reasoning_tokens"]:
+            return {"component": "reasoning", "reported_tokens": reasoning, "limit": generation["reasoning_tokens"]}
+        if total - reasoning > generation["answer_token_allowance"]:
+            return {"component": "answer", "reported_tokens": total - reasoning,
+                    "limit": generation["answer_token_allowance"]}
+    return None
 
 
 class CouncilUsageObservation:
@@ -56,11 +76,23 @@ class CouncilUsageObservation:
 
         return {**options, "attempt_observer": observe}
 
-    def counts(self, usage, provider, *, guarded):
+    def _serving_fields(self, usage, provider):
         fields = self.terminal
         expected = {"provider": provider, "configured_instance": getattr(usage, "configured_instance", None),
                     "model": usage.model}
         if fields is None or any(value is None or fields.get(key) != value for key, value in expected.items()):
+            return None
+        return fields
+
+    def output_overrun(self, usage, provider, generation):
+        fields = self._serving_fields(usage, provider)
+        if fields is None:
+            return None
+        return measured_output_overrun({**fields, "token_source": "provider"}, generation)
+
+    def counts(self, usage, provider, *, guarded):
+        fields = self._serving_fields(usage, provider)
+        if fields is None:
             return {}
         prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
         if prompt is None or completion is None:
