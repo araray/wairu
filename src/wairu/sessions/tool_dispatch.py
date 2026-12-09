@@ -2077,7 +2077,7 @@ def _format_result_value(tool_name: str, result: Any) -> str:
             fields = ("revision", "revision_status", "size", "content")
             return json.dumps({key: result.get(key) for key in fields}, ensure_ascii=False, separators=(",", ":"))
         if (
-            tool_name in {"web_fetch", "research_read", "research_report_page"}
+            tool_name in {"web_fetch", "research_read", "research_report_page", "research_claim", "research_read_claim"}
             and result.get("feedback_format") == RESEARCH_EVIDENCE_FEEDBACK
         ):
             return format_research_evidence(result)

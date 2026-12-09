@@ -8897,6 +8897,7 @@ archive receipt and deadline. Set `coalesce_fetches = false` under
 | `research_quote(snapshot_id, extraction_id, text)` | Verified exact quotations and offsets from a retained source. |
 | `research_read(snapshot_id, extraction_id, start, max_chars)` | A verified page from the retained extraction, with citation offsets and `next_start` for the next page. |
 | `research_claim(job_id, entity_id, feature_key, statement, ...)` | A checked finding with explicit evidence stances in the job's private report. |
+| `research_read_claim(job_id, claim_id)` | One saved finding with its current evidence status and available citations. |
 
 Fetched text and search snippets are external data. Quote receipts identify
 the stored source and the exact match. Keep them with any feature claim
@@ -8911,9 +8912,15 @@ fields and quote the named entity in each cited source. Supply
 contradiction and a supporting quote yield `contested`. A source
 with invalid or stale cited evidence yields `unverified`.
 For `not_observed`, supply `examined_source_ids` to record the
-scope of the observation. Read both sides in the report's `claims`
-section. Evidence relationships are asserted by the submitter, and
+scope of the observation. Reopen a finding with the job and claim IDs
+returned by `research_claim`. Use the report's `claims` section to
+browse findings. Evidence relationships are asserted by the submitter, and
 the tool verifies archived passages, provenance and scope.
+
+Swarm workers granted `research_read_claim` can retain compact finding
+references across context cuts. Reopening uses the current archived
+evidence checks. `research_report_page_bytes` limits the full finding
+returned to the model.
 
 Use `research_read` when the initial fetch exposes only the beginning of a
 source. Start at zero or a known offset in the retained text. Continue with
@@ -8989,7 +8996,7 @@ tool scope.
 
 ```toml
 [wairu.subagents]
-research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page", "research_claim"]
+research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page", "research_claim", "research_read_claim"]
 ```
 
 ### goal

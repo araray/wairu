@@ -14,9 +14,11 @@ _NOTICE = (
 _READ = "research_read"
 _REPORT = "research_report_page"
 _PROGRESS = "research_job_status"
+_CLAIM = "research_read_claim"
+_RESEARCH_CLAIM_WRITE = "research_claim"
 _JOB_RESULTS = frozenset({"research_start", "research_resume", "research_pause", "research_cancel", _PROGRESS,
                           "research_collect", "research_report"})
-_RESEARCH_RESULTS = _JOB_RESULTS | {_READ, _REPORT, "web_fetch"}
+_RESEARCH_RESULTS = _JOB_RESULTS | {_READ, _REPORT, _CLAIM, _RESEARCH_CLAIM_WRITE, "web_fetch"}
 _SECTIONS = frozenset({"sources", "leads", "claims", "failures", "disclosures"})
 _SNAPSHOT = re.compile(r"[0-9a-f]{64}")
 _JOB = re.compile(r"[0-9a-f]{32}")
@@ -61,6 +63,22 @@ def _reference(tool, result, source, grants):
             row["quote_sha256"] = digest
         return {**row, "tool": _READ, "arguments": args}
     job_id = result.get("job_id")
+    if tool in (_CLAIM, _RESEARCH_CLAIM_WRITE) and _CLAIM in grants and result.get("status") == "success":
+        from wairu.sessions.tool_outcomes import RESEARCH_EVIDENCE_FEEDBACK
+
+        if tool == _CLAIM:
+            claim = result.get("claim")
+            if result.get("feedback_format") != RESEARCH_EVIDENCE_FEEDBACK or not isinstance(claim, dict):
+                return None
+            claim_id = claim.get("claim_id")
+        else:
+            # Older native write receipts did not carry a feedback format.
+            if result.get("claim_status") not in ("supported", "contested", "not_observed", "unverified"):
+                return None
+            claim_id = result.get("claim_id")
+        if not _matches(job_id, _JOB) or not _matches(claim_id, _SNAPSHOT):
+            return None
+        return {**row, "tool": _CLAIM, "arguments": {"job_id": job_id, "claim_id": claim_id}}
     if not _matches(job_id, _JOB) or result.get("job_status") not in (
         "running", "paused", "completed", "failed", "cancelled",
     ):
@@ -85,7 +103,7 @@ def build_research_footer(messages, available_tools, byte_limit):
         return "", 0
     from llmcore.context.tool_feedback import response_tool_calls
 
-    grants = {tool.name for tool in available_tools} & {_READ, _REPORT, _PROGRESS}
+    grants = {tool.name for tool in available_tools} & {_READ, _REPORT, _PROGRESS, _CLAIM}
     if not grants:
         return "", 0
     calls = {}
@@ -185,6 +203,10 @@ def valid_research_footer(text, source_ids, byte_limit, count):
                         or not _matches(args["job_id"], _JOB) or args["section"] not in _SECTIONS
                         or not _matches(args["revision"], _SNAPSHOT) or not _offset(args["start"])
                         or not _offset(args["max_items"]) or args["max_items"] == 0):
+                    return False
+            elif tool == _CLAIM:
+                if (set(args) != {"job_id", "claim_id"} or not _matches(args["job_id"], _JOB)
+                        or not _matches(args["claim_id"], _SNAPSHOT)):
                     return False
             elif tool != _PROGRESS or set(args) != {"job_id"} or not _matches(args["job_id"], _JOB):
                 return False

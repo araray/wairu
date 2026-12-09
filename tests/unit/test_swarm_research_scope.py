@@ -72,23 +72,27 @@ async def test_research_claim_and_report_limits_only_change_grants_using_the_too
     await web.initialize()
     config = {"wairu": {"research": {"host_store_dir": str(tmp_path)}}}
     assert configure_host_research(web, config, "session-a")
-    names = {"research_read", "research_report_page", "research_claim"}
+    names = {"research_read", "research_report_page", "research_claim", "research_read_claim"}
     parent = SimpleNamespace(list_tool_entries=lambda: [(tool, None) for tool in web.get_tools()], tool_allowlist=names)
     page_reader = SubagentsPlugin({"research_tools": ["research_read", "research_report_page"]})
     source_reader = SubagentsPlugin({"research_tools": ["research_read"]})
     claim_writer = SubagentsPlugin({"research_tools": ["research_claim"]})
+    claim_reader = SubagentsPlugin({"research_tools": ["research_read_claim"]})
     try:
-        for plugin in (page_reader, source_reader, claim_writer):
+        for plugin in (page_reader, source_reader, claim_writer, claim_reader):
             await plugin.initialize()
             plugin.configure_parent(dispatcher=parent)
         scoped, initial = page_reader.review_scope()
         _, existing = source_reader.review_scope()
         _, claim_original = claim_writer.review_scope()
+        _, original_read = claim_reader.review_scope()
         assert {tool.name for tool, _ in scoped} == {"research_read", "research_report_page"}
         web.research_report_page_bytes = 512
         _, updated = page_reader.review_scope()
         assert updated["research"]["fingerprint"] != initial["research"]["fingerprint"]
         assert claim_writer.review_scope()[1] == claim_original
+        _, updated_read = claim_reader.review_scope()
+        assert updated_read["research"]["fingerprint"] != original_read["research"]["fingerprint"]
         web.research_max_report_items = 1
         _, updated_items = page_reader.review_scope()
         assert updated_items["research"]["fingerprint"] != updated["research"]["fingerprint"]
@@ -98,5 +102,6 @@ async def test_research_claim_and_report_limits_only_change_grants_using_the_too
         web.research_page_max_chars = 128
         _, changed_claim = claim_writer.review_scope()
         assert changed_claim["research"]["fingerprint"] != claim_items["research"]["fingerprint"]
+        assert claim_reader.review_scope()[1] == updated_read
     finally:
         await web.shutdown()

@@ -72,6 +72,7 @@ async def test_research_claim_uses_compact_references_and_preserves_opposing_sou
         web.set_host_research(client, owns_store=True)
         tool = next(item for item in web.get_tools() if item.name == "research_claim")
         assert {"job_id", "evidence", "status"} <= tool.parameters.keys()
+        assert "research_read_claim" in {tool.name for tool in web.get_tools()}
         site_urls = ["https://fixture.example/guide", "https://fixture.example/release-notes"]
         collected = await web.research_collect(seeds=site_urls)
         assert collected["status"] == "success"
@@ -101,11 +102,21 @@ async def test_research_claim_uses_compact_references_and_preserves_opposing_sou
         assert [(entry["stance"], entry["anchor"]["exact"]) for entry in found["evidence"]] == [
             ("supports", "supports branching"), ("contradicts", "disables branching"),
         ]
+        reopened = await web.research_read_claim(job, saved["claim_id"])
+        assert reopened["claim"] == found and reopened["untrusted_content"]
+        limit = web.research_report_page_bytes
+        web.research_report_page_bytes = 100
+        over_limit = await web.research_read_claim(job, saved["claim_id"])
+        assert over_limit["status"] == "error" and "Claim needs at least" in over_limit["error"]
+        web.research_report_page_bytes = limit
 
         bad_evidence = [{**evidence[0], "quote_sha256": "0" * 64}]
         invalid = await web.research_claim(job, "fixture", "branching", "Invented", bad_evidence, mentions)
         assert invalid["status"] == "error" and "digest or offsets" in invalid["error"]
         assert (await web.research_report_page(job, "claims"))["total_items"] == 1
+        web.set_host_research(client)
+        assert "research_read_claim" not in {tool.name for tool in web.get_tools()}
+        assert (await web.research_read_claim(job, saved["claim_id"]))["status"] == "error"
         assert set(site.requests) == {"/robots.txt", "/guide", "/release-notes"}
     finally:
         await web.shutdown()

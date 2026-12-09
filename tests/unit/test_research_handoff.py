@@ -9,9 +9,20 @@ from llmcore.context import HistoryHandoff, history_handoff_digest
 from llmcore.models import ChatSession, Message, Role
 
 from wairu.sessions.coding_handoff import HandoffSizeExceeded, _literal_proposal
-from wairu.sessions.headless_compaction import _prepare_cut, valid_rolling_cut, worker_rolling_policy
-from wairu.sessions.research_handoff import build_research_footer, strip_research_footer, valid_research_footer
-from wairu.sessions.swarm_compaction import validate_worker_compaction_policy, worker_compaction_policy
+from wairu.sessions.headless_compaction import (
+    _prepare_cut,
+    valid_rolling_cut,
+    worker_rolling_policy,
+)
+from wairu.sessions.research_handoff import (
+    build_research_footer,
+    strip_research_footer,
+    valid_research_footer,
+)
+from wairu.sessions.swarm_compaction import (
+    validate_worker_compaction_policy,
+    worker_compaction_policy,
+)
 from wairu.sessions.tool_outcomes import RESEARCH_EVIDENCE_FEEDBACK
 
 SOURCE_TEXT = "Historical source text. " * 180
@@ -77,6 +88,36 @@ def test_research_footer_matches_native_exchanges_and_respects_grants_and_bytes(
     assert build_research_footer(altered, grants, 1500) == ("", 0)
 
 
+def test_claim_references_reopen_without_replaying_writes_or_carrying_quotes():
+    claim_id, job_id = "4" * 64, "5" * 32
+    written = exchange("research_claim", "write-claim", {
+        "status": "success", "job_id": job_id, "claim_id": claim_id, "claim_status": "contested",
+    })
+    reopened = exchange("research_read_claim", "read-claim", {
+        "status": "success", "feedback_format": RESEARCH_EVIDENCE_FEEDBACK, "job_id": job_id,
+        "claim": {"claim_id": claim_id, "evidence": [SOURCE_TEXT]},
+    })
+    spoofed = exchange("other_tool", "spoof-claim", {
+        "status": "success", "job_id": job_id, "claim_id": "6" * 64, "claim_status": "supported",
+    })
+    messages = [*written, *reopened, *spoofed]
+    assert build_research_footer(messages, tools("research_claim"), 1000) == ("", 0)
+    footer, count = build_research_footer(messages, tools("research_read_claim"), 1000)
+    assert count == 1 and SOURCE_TEXT not in footer
+    [row] = json.loads(footer.splitlines()[-1])["research_references"]
+    assert row == {
+        "source": reopened[1].id, "tool": "research_read_claim", "arguments": {
+            "job_id": job_id, "claim_id": claim_id,
+        },
+    }
+    ids = [message.id for message in messages]
+    assert valid_research_footer(footer, ids, 1000, 1)
+    assert not valid_research_footer(footer.replace("research_read_claim", "research_claim"), ids, 1000, 1)
+    assert not valid_research_footer(footer.replace(claim_id, "foreign"), ids, 1000, 1)
+    older, count = build_research_footer(written, tools("research_read_claim"), 1000)
+    assert count == 1 and claim_id in older
+
+
 @pytest.mark.asyncio
 async def test_opening_compaction_preserves_exact_research_references_within_its_bound():
     historical = Message(role=Role.USER, content="Use the archived contract.")
@@ -113,9 +154,12 @@ async def test_rolling_research_references_refresh_across_two_covered_intervals(
     settings = {"auto": "literal", "keep_recent": 1, "rolling_threshold_bytes": 2400}
     opening = Message(role=Role.USER, content=task)
     original = exchange("research_read", "first", source_feedback())
+    claim = exchange("research_claim", "claim", {
+        "status": "success", "job_id": "7" * 32, "claim_id": "8" * 64, "claim_status": "supported",
+    })
     small = exchange("research_job_status", "current", {"status": "success", "job_id": "1" * 32, "job_status": "running"})
-    session = ChatSession(name="Recorded research", messages=[opening, *original, small[0]])
-    options = {"extra_messages": list(small), "tools": tools("research_read", "research_job_status")}
+    session = ChatSession(name="Recorded research", messages=[opening, *original, *claim, small[0]])
+    options = {"extra_messages": list(small), "tools": tools("research_read", "research_job_status", "research_read_claim")}
 
     def rolling(profile):
         return worker_rolling_policy({"compaction": validate_worker_compaction_policy(worker_compaction_policy(profile))})
@@ -124,14 +168,14 @@ async def test_rolling_research_references_refresh_across_two_covered_intervals(
     assert baseline and "a" * 64 not in baseline["text"]
     policy = rolling({**settings, "research_reference_bytes": 1000})
     first = await _prepare_cut(session, policy, None, task, "Review.", options, worker=True)
-    assert first["research_references"] == 1 and first["after_bytes"] < first["before_bytes"]
+    assert first["research_references"] == 2 and first["after_bytes"] < first["before_bytes"]
     assert "a" * 64 in first["text"] and QUOTE_DIGEST in first["text"]
     first = {**first, "step": 2, "store": "e" * 64}
     assert valid_rolling_cut(first, policy, None, worker=True)
 
     repeated = exchange("research_read", "repeated", source_feedback())
     latest = exchange("research_job_status", "pending", {"status": "success", "job_id": "2" * 32, "job_status": "running"})
-    history = [opening, *original, *small, *repeated, latest[0]]
+    history = [opening, *original, *claim, *small, *repeated, latest[0]]
     session = ChatSession(name="Recorded research", messages=history)
     again = {
         "history_handoff": HistoryHandoff(source_message_ids=tuple(first["source_ids"]),
@@ -139,16 +183,17 @@ async def test_rolling_research_references_refresh_across_two_covered_intervals(
         "extra_messages": list(latest), "tools": options["tools"],
     }
     second = await _prepare_cut(session, policy, first, task, "Review.", again, worker=True)
-    assert second and second["research_references"] == 2
+    assert second and second["research_references"] == 3
     assert second["source_digest"] == history_handoff_digest(history[1:-1])
     assert second["text"].count("Saved research references.") == 1
     rows = json.loads(second["text"].splitlines()[-1])["research_references"]
-    assert [row["source"] for row in rows] == [small[1].id, repeated[1].id]
+    assert [row["source"] for row in rows] == [claim[1].id, small[1].id, repeated[1].id]
+    assert rows[0]["tool"] == "research_read_claim" and rows[0]["arguments"]["claim_id"] == "8" * 64
     assert valid_rolling_cut({**second, "step": 4, "store": "e" * 64}, policy, first, worker=True)
 
     reactive = worker_rolling_policy({"compaction": worker_compaction_policy({
         "auto": "literal", "keep_recent": 1, "reactive": True, "research_reference_bytes": 1000,
     })}, reactive=True)
     retry = await _prepare_cut(session, reactive, first, task, "Review.", again, worker=True, reactive_step=4)
-    assert retry and retry["research_references"] == 2 and retry["after_tokens"] < retry["before_tokens"]
+    assert retry and retry["research_references"] == 3 and retry["after_tokens"] < retry["before_tokens"]
     assert retry["text"].count("Saved research references.") == 1
