@@ -313,7 +313,7 @@ def test_new_generation_options_are_canonical_only_when_admitted():
         "include_prior_output_feedback": False, "stop_on_transport_failure": False,
     }, fit_model_output=False)
     assert new == {**legacy, "constrain_line_citations": True, "reserve_output_context": True,
-                   "include_prior_ballot_tally": True, "include_prior_citation_feedback": True,
+                   "include_prior_ballot_tally": True, "include_prior_citation_feedback": True, "citation_feedback_version": 2,
                    "deduplicate_citations": True, "fit_model_output": True, "verified_reply_max_bytes": reply_limit,
                    "include_prior_output_feedback": True, "stop_on_transport_failure": True}
     assert disabled == legacy
@@ -358,7 +358,7 @@ def test_previous_citation_feedback_requires_the_same_delivered_evidence(
         "seat": "reviewer", "status": "invalid_ballot", "completion_issue": "citation_required",
         "source_delivery": {"status": status, "packet_sha256": packet_sha, "entries": grants},
     }
-    feedback = _previous_citation_feedback(record, packet, 1, line_citations=line_citations)
+    feedback = _previous_citation_feedback(record, packet, 1, line_citations=line_citations, version=2)
     if expected:
         assert feedback["round"] == 1 and feedback["issue"] == "citation_required"
         instruction = feedback["instruction"]
@@ -366,6 +366,8 @@ def test_previous_citation_feedback_requires_the_same_delivered_evidence(
         assert '"entry_id"' in instruction
         assert ('"line"' if line_citations else '"quote"') in instruction
         assert ('"quote"' if line_citations else '"line"') not in instruction
+        legacy = _previous_citation_feedback(record, packet, 1, line_citations=line_citations)
+        assert legacy["instruction"] == "Include a verified rationale citation from the supplied passages for a vote."
     else:
         assert feedback is None
 

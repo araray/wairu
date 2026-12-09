@@ -353,7 +353,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None,
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
-                              include_prior_citation_feedback=None, include_prior_output_feedback=None,
+                              include_prior_citation_feedback=None, citation_feedback_version=None,
+                              include_prior_output_feedback=None,
                               ballot_field_chars=None, ballot_max_citations=None,
                               constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None,
                               stop_on_transport_failure=None):
@@ -410,6 +411,12 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     feedback = include_prior_citation_feedback
     if feedback is None:
         feedback = settings is not None and configured["include_prior_citation_feedback"]
+    if citation_feedback_version is None and feedback and settings is not None:
+        citation_feedback_version = 2
+    if citation_feedback_version is not None and (
+        type(citation_feedback_version) is not int or citation_feedback_version != 2 or not feedback
+    ):
+        raise ValueError("Invalid Council citation feedback version")
     output_feedback = include_prior_output_feedback
     if output_feedback is None:
         output_feedback = settings is not None and configured["include_prior_output_feedback"]
@@ -451,6 +458,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {}),
             **({"include_prior_ballot_tally": True} if tally else {}),
             **({"include_prior_citation_feedback": True} if feedback else {}),
+            **({"citation_feedback_version": citation_feedback_version} if citation_feedback_version else {}),
             **({"include_prior_output_feedback": True} if output_feedback else {}),
             **({"ballot_field_chars": ballot_field_chars} if ballot_field_chars else {}),
             **({"ballot_max_citations": ballot_max_citations} if ballot_max_citations else {}),
@@ -1352,7 +1360,7 @@ def _completion_issue(record):
     return {}
 
 
-def _previous_citation_feedback(record, packet, round_number, *, line_citations=False):
+def _previous_citation_feedback(record, packet, round_number, *, line_citations=False, version=None):
     if record.get("status") != "invalid_ballot":
         return None
     delivery = record.get("source_delivery") or {}
@@ -1362,7 +1370,7 @@ def _previous_citation_feedback(record, packet, round_number, *, line_citations=
     issue = record.get("completion_issue")
     if issue == "invalid_citation":
         instruction = format_citation_rejection(record)
-    elif issue == "citation_required":
+    elif issue == "citation_required" and version == 2:
         reference = ('Use the exact displayed integer in "line".' if line_citations else
                      'Copy literal source text into "quote". Include the relative byte "offset" for repeated text.')
         instruction = (
@@ -1370,6 +1378,8 @@ def _previous_citation_feedback(record, packet, round_number, *, line_citations=
             'Set "field" to "rationale" and copy the granted "entry_id". '
             f'{reference} Keep this array even if the rationale also mentions the source.'
         )
+    elif issue == "citation_required":
+        instruction = "Include a verified rationale citation from the supplied passages for a vote."
     else:
         return None
     if instruction:
@@ -1651,6 +1661,7 @@ async def deliberate(
     prior_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
     include_prior_citation_feedback: bool | None = None,
+    citation_feedback_version: int | None = None,
     include_prior_output_feedback: bool | None = None,
     ballot_field_chars: int | None = None,
     ballot_max_citations: int | None = None,
@@ -1807,7 +1818,8 @@ async def deliberate(
         constrain_line_citations, constrain_finding_lines, constrain_question_quotes, reserve_output_context,
         verified_reply_max_bytes,
         prior_ballot_field_bytes, include_prior_ballot_tally,
-        include_prior_citation_feedback, include_prior_output_feedback, ballot_field_chars, ballot_max_citations,
+        include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback,
+        ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
         stop_on_transport_failure,
     ))
@@ -1824,6 +1836,7 @@ async def deliberate(
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
                                                    include_prior_citation_feedback=include_prior_citation_feedback,
+                                                   citation_feedback_version=citation_feedback_version,
                                                    include_prior_output_feedback=include_prior_output_feedback,
                                                    ballot_field_chars=ballot_field_chars,
                                                    ballot_max_citations=ballot_max_citations,
@@ -2815,6 +2828,7 @@ async def deliberate(
                 if include_citation_feedback and previous_ballot:
                     feedback = _previous_citation_feedback(
                         previous_ballot, source_packet, number - 1, line_citations=line_citations,
+                        version=generation_policy.get("citation_feedback_version"),
                     )
                     if feedback:
                         scoped["previous_citation_feedback"] = feedback
