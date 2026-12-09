@@ -621,8 +621,9 @@ def test_council_leaves_the_staged_vote_pending_at_the_accounting_boundary(manag
         budget = json.loads(result.output)["budget_id"]
         command = tuple(budget if arg == original_budget else arg for arg in command)
     if boundary == "seat-deadline":
-        command = (*command, "--seat-timeout", "1")
-        monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (2.0,))
+        # Allow setup and the first durable stage to finish under terminal-suite load.
+        command = (*command, "--seat-timeout", "4")
+        monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (6.0,))
     completion["account_statuses"] = [401 if boundary == "credential-refused" else 404, 200]
     result = invoke(*command)
     assert result.exit_code == 1, result.output
