@@ -127,19 +127,23 @@ def test_coding_program_keeps_native_approvals_and_turn_authority(tmp_path, monk
         with Peer([*base, "--record-turns", "--session", "owner"], env, workspace, 60, tmp_path / "open.log") as term:
             term.terminal(b"Enter sends")
             term.send(PROMPT.encode() + b"\r")
-            term.terminal(b"/allow 1")
+            term.terminal(b"/allow ")
             [run] = store.list(5)
             workflow = run["id"]
             turn_id = run["plan"]["program_owner"]["turn"]
             assert run["plan"]["version"] == 13 and run["plan"]["program_runtime"] == sandbox
             assert set(run["steps"]) == {"program"}
             assert run["steps"]["program"]["state"] == "awaiting_approval"
+            original_approval = run["steps"]["program"]["approval"]
+            term.terminal(original_approval.encode())
             [proposal] = cli("turn", "show", turn_id)["calls"]
             assert proposal["id"] == CALL_ID and proposal["program_workflow"] == workflow
             cli("workflow", "run", workflow, code=2)
-            term.send(b"/allow 1\r")
-            term.terminal(b"/allow 2")
+            term.send(f"/allow {original_approval}\r".encode())
+            term.terminal(b"patch_file \xc2\xb7 /allow ")
             offer = store.show(workflow)["steps"]["program:2"]
+            replacement_command = f"/allow {offer['approval']}".encode()
+            term.terminal(offer["approval"].encode())
             assert offer["state"] == "awaiting_approval" and "+Verified evidence." in offer["request"]["diff"]
             assert note.read_text() == "Pending\n" and model.primary == 1
             if cancel:
@@ -160,8 +164,11 @@ def test_coding_program_keeps_native_approvals_and_turn_authority(tmp_path, monk
         evidence.write_text("An input changed after approval review.\n")
         with Peer([*base, "--resume-turn", turn_id], {**env, "PROGRAM_CUT": "1"}, workspace, 60,
                   tmp_path / "cut.log") as term:
-            term.terminal(b"/allow 1")
+            term.terminal(replacement_command)
+            term.send(f"/allow {original_approval}\r".encode())
+            term.terminal(b"No matching pending decision")
             assert store.show(workflow)["steps"]["program:2"]["approval"] == offer["approval"]
+            assert note.read_text() == "Pending\n"
             cli("workflow", "decide", workflow, offer["approval"], "approve")
             assert term.process.wait(timeout=20) == -signal.SIGKILL
         assert note.read_text() == "Verified evidence.\n" and model.primary == 1

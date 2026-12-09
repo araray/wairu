@@ -342,6 +342,7 @@ class WairuAvui:
         self.pending_question: tuple[dict, asyncio.Future[dict]] | None = None
         self.question_form: QuestionFormDraft | None = None
         self.decision_id = 0
+        self._temporary_decisions = 0
         self.streaming_block: int | None = None
         self._stream_report: tuple[str, TranscriptStatus] | None = None
         self._tower_reports: deque[tuple[str, TranscriptStatus]] = deque(maxlen=64)
@@ -535,10 +536,16 @@ class WairuAvui:
             return False
         self._cancel_prediction()
         self._settle_stream(TranscriptStatus.COMPLETE)
-        self.decision_id = getattr(context, "recorded_number", None) or self.decision_id + 1
+        workflow_approval = getattr(context, "workflow_approval", None)
+        reference = workflow_approval or getattr(context, "recorded_number", None)
+        if reference is None:
+            self._temporary_decisions += 1
+            reference = self._temporary_decisions
+        self.decision_id = reference
         future = self.pending = asyncio.get_running_loop().create_future()
         self._approval_context = context
-        prompt = f"{tool_def.name} · /allow {self.decision_id} or /deny {self.decision_id}"
+        separator = "\n" if workflow_approval else " or "
+        prompt = f"{tool_def.name} · /allow {self.decision_id}{separator}/deny {self.decision_id}"
         if getattr(context, "recorded_review", False):
             prompt += " [reason]"
         self.status.set_text(f"Alt+R review · {prompt}")

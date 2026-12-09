@@ -204,7 +204,7 @@ async def execute_coding_program(receipts, step, call, program, definition, appr
             )
         if editor is not None:
             return await editor.approve_program(tool, details, preview, owner, workflow, sid, record)
-        return await approve(tool, details, preview)
+        return await approve(tool, details, preview, record["approval"])
 
     def require_grants():
         if not allowed(PROGRAM_TOOL) or any(not allowed(tool.rsplit(".", 1)[1]) for tool in host.tools):

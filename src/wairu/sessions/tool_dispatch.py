@@ -2182,6 +2182,7 @@ class ApprovalContext:
         can_remember_shell: Whether this review can create an exact local shell grant.
         remember_shell: Whether the operator chose to approve and remember the command.
         recorded_number: Approval offer number in the recorded conversation, stable across restarts.
+        workflow_approval: Exact workflow offer ID for a native program review.
     """
 
     tool_name: str
@@ -2195,6 +2196,7 @@ class ApprovalContext:
     can_remember_shell: bool = False
     remember_shell: bool = False
     recorded_number: int | None = None
+    workflow_approval: str | None = None
 
 
 @dataclass
@@ -5067,6 +5069,7 @@ class ToolDispatcher:
             response_text = stalled_tool_response(stop, saved_text if expose else response_text, expose_text=expose)
         elif check_after_rejection:
             stop = TOOL_REJECTED
+            tool_rejection = receipts.steps[check_step - 1]["tool_rejection"]
             if empty_synthesis:
                 response_text = EMPTY_SYNTHESIS_NOTICE
         elif empty_synthesis:
@@ -5077,13 +5080,14 @@ class ToolDispatcher:
             # required-check exit-code precedence is a CLI choice made where
             # the command emits its result.
             stop = TOOL_REJECTED if tool_rejection else None
+        rejection_issue = (tool_rejection or {}).get("issue") if stop == TOOL_REJECTED else None
         return ToolTurnResult(
             response_text=response_text,
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
             structured_output=structured_output,
             tool_stop=stop,
-            tool_rejection_code=(tool_rejection.get("issue") or {}).get("code") if stop == TOOL_REJECTED else None,
+            tool_rejection_code=(rejection_issue or {}).get("code"),
             tool_round_limit_reached=limit_reached,
             output_truncated=output_truncated or bool(receipts and receipts.truncated_tool_stream),
             checked_summary_finish=worker_turn.checked_summary_finish if worker_turn else None,
@@ -6611,9 +6615,10 @@ class ToolDispatcher:
                 if receipts.budget_id:
                     await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
 
-                async def approve(tool, arguments, preview):
+                async def approve(tool, arguments, preview, approval_id):
                     return await self._request_approval(
-                        tool, arguments, ApprovalContext(tool.name, str(tool.risk_level), preview),
+                        tool, arguments,
+                        ApprovalContext(tool.name, str(tool.risk_level), preview, workflow_approval=approval_id),
                     )
 
                 ok, payload, error = await execute_coding_program(

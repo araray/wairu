@@ -5802,7 +5802,9 @@ Enter sends a message. The transcript displays streamed replies, tool activity
 and approval details. Type the displayed `/allow ID` or `/deny ID` to decide the
 pending request. In a recorded conversation the number stays with that exact
 offer across restarts. A new preview gets a fresh number, and automatically
-resolved offers can leave gaps. Use `/cancel` during a turn and `/quit` to leave.
+resolved offers can leave gaps. Native program reviews show the workflow's
+approval ID. Alt+R opens the exact review for either kind of offer. Use
+`/cancel` during a turn and `/quit` to leave.
 The preview uses the existing Wairu session, permissions and slash commands. The AVUI
 checkout's wheel currently carries version 0.0.0. The tested consumer used Python 3.12.
 

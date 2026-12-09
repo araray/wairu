@@ -4104,7 +4104,7 @@ class CodingReceipts(JournalWriter):
                 await asyncio.sleep(0.15)
         return self.approvals[key]["approved"]
 
-    def _approval_number(self, sequence: int) -> int:
+    def _approval_number(self, key: str) -> int:
         """Number offers in conversation append order, including stale and resolved offers."""
         with self.journal.transaction() as db:
             positions, scope = conversation_positions(db, self.workspace, self.parent)
@@ -4113,8 +4113,12 @@ class CodingReceipts(JournalWriter):
                 SELECT count(*) FROM history AS h
                 JOIN events AS e ON e.stream=h.stream AND e.seq=h.seq
                 WHERE e.kind='approval.requested'
-                  AND h.position <= (SELECT position FROM history WHERE stream=? AND seq=?)
-            """, (*scope, self.id, sequence)).fetchone()[0]
+                  AND h.position <= (
+                      SELECT target.position FROM history AS target
+                      JOIN events AS offer ON offer.stream=target.stream AND offer.seq=target.seq
+                      WHERE offer.stream=? AND offer.command=? AND offer.kind='approval.requested'
+                  )
+            """, (*scope, self.id, f"approval.requested/{key}")).fetchone()[0]
         if number == 0:
             raise UnsettledTurn("approval_changed", "The approval is missing from its recorded conversation")
         return number
@@ -4151,7 +4155,7 @@ class CodingReceipts(JournalWriter):
             task.set_result(True)
         else:
             if context is not None:
-                context.recorded_number = await asyncio.to_thread(self._approval_number, request["sequence"])
+                context.recorded_number = await asyncio.to_thread(self._approval_number, key)
             task = asyncio.create_task(prompt())
         try:
             while True:
