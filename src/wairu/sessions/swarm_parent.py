@@ -266,6 +266,18 @@ def require_parent_effect(db, receipt, effect, *, opened=None):
         raise ValueError("Swarm batch is outside the recorded parent call")
 
 
+def require_foreground_swarm(db, owner, manifest, conversation):
+    """Resolve a private review input to its original recorded chat call."""
+    from wairu.sessions.conversation_index import conversation_parent
+
+    effect = manifest.get("parent_effect")
+    if (not conversation or owner.parent != conversation or not isinstance(effect, dict)
+            or not isinstance(effect.get("turn"), str) or {"goal", "workflow", "root_batch"} & effect.keys()
+            or conversation_parent(db, owner.workspace, effect["turn"]) != conversation):
+        raise ValueError("Select a recorded Swarm launched by this conversation.")
+    coding_parent_start(db, owner, effect, opened=manifest)
+
+
 def coding_parent_start(db, receipt, effect, *, opened=None):
     """Verify the original scoped invocation even after the parent settles."""
     parent = db.execute(

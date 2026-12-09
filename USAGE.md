@@ -5995,6 +5995,22 @@ The worker receipt remains scoped to the conversation that launched
 the Swarm. The seat sees the admitted excerpts and their provenance.
 Wairu keeps the private batch, turn and result coordinates in the journal.
 
+A completed writer with a passing draft check can also supply the exact
+patch to its conversation's private Council. Open `/swarm result BATCH MEMBER`
+and copy the verified draft selector from the first page.
+
+```text
+/council tool on release --budget ID --consultation --cite-draft 'analyst=BATCH/MEMBER@GENERATION#RESULT'
+```
+
+Repeat `--cite-draft` with another seat name to grant that seat the same
+patch. The selected seats receive the saved patch and verifier result.
+Their citations use the patch's numbered lines. The patch is read from
+the retained Git snapshot at grant time. The recorded grant keeps the
+same evidence through Council recovery, even after later checkout edits.
+The source byte allowance applies. Use a dedicated grant for the patch
+and use `--require-source-citations` when every seat receives it.
+
 Add `--require-source-citations` to `/council tool on` to require one
 verified line citation per finding. In a headless or interactive profile, set
 `[wairu.coordination] council_tool_require_source_citations = true`.

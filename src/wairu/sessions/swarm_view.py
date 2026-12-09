@@ -408,6 +408,9 @@ class WorkerResultRef:
         return (f"{prefix} result {self.batch} {self.ordinal} --generation {self.generation} "
                 f"--receipt {self.receipt} --page {page}")
 
+    def draft_selector(self) -> str:
+        return f"{self.batch}/{self.ordinal}@{self.generation}#{self.receipt}"
+
 
 @dataclass(frozen=True)
 class WorkerResultPage:
@@ -435,7 +438,8 @@ class WorkerResultPage:
     def display_text(self) -> str:
         from wairu.sessions.swarm_draft_checks import format_verified_draft
 
-        evidence = format_verified_draft(self.verified_draft) if self.verified_draft is not None else ""
+        evidence = (f"{format_verified_draft(self.verified_draft)}\nVerified draft selector · {self.ref.draft_selector()}"
+                    if self.verified_draft is not None else "")
         writes = (f"Confirmed worktree write operations · {self.worktree_writes}"
                   if self.worktree_writes is not None else "")
         summary = f"Worker summary\n{self.text}" if evidence or writes else self.text

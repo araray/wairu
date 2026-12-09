@@ -59,11 +59,12 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] "
         f"[--cite-receipt SEAT=RECEIPT#RANK, {RESEARCH_SELECTOR}, {CONVERSATION_RESEARCH_SELECTOR}, "
         f"or {CONVERSATION_SWARM_RESEARCH_SELECTOR}] "
+        "[--cite-draft SEAT=BATCH/MEMBER@GENERATION#RESULT] "
         "[--require-source-citations] [--parent-evidence-bytes N], or /council tool off."
     )
     if len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget":
         raise ValueError(usage)
-    flags, citations, receipts, source_ref = set(), [], [], None
+    flags, citations, receipts, drafts, source_ref = set(), [], [], [], None
     parent_evidence_bytes = None
     remaining = iter(arguments[4:])
     for option in remaining:
@@ -74,7 +75,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 parent_evidence_bytes = int(next(remaining, ""))
             except ValueError:
                 raise ValueError("Use --parent-evidence-bytes with a nonnegative integer.") from None
-        elif option in {"--cite", "--cite-receipt"} or (option == "--source-ref" and source_ref is None):
+        elif option in {"--cite", "--cite-receipt", "--cite-draft"} or (option == "--source-ref" and source_ref is None):
             value = next(remaining, "")
             if not value or value.startswith("--"):
                 raise ValueError(usage)
@@ -82,6 +83,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 citations.append(value)
             elif option == "--cite-receipt":
                 receipts.append(value)
+            elif option == "--cite-draft":
+                drafts.append(value)
             else:
                 source_ref = value
         else:
@@ -119,12 +122,13 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         coordination = {**coordination, "council_tool_require_source_citations": True}
     if parent_evidence_bytes is not None:
         coordination = {**coordination, "council_tool_parent_evidence_bytes": parent_evidence_bytes}
-    if citations or receipts:
+    if citations or receipts or drafts:
         coordination = {
             **coordination,
             "council_tool_citations": citations,
             "council_tool_search_receipts": [spec for spec in receipts if not research_receipt(spec)],
             "council_tool_research_receipts": [spec for spec in receipts if research_receipt(spec)],
+            "council_tool_draft_receipts": drafts,
         }
         if not citations:
             coordination["council_tool_source_ref"] = "HEAD"
@@ -179,7 +183,9 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     consent = "automatic within this named budget" if automatic else "approve each consultation"
     source_note = ""
     if packet:
-        if limits["council_tool_research_receipts"]:
+        if limits["council_tool_draft_receipts"]:
+            source_note = f" Verified Swarm draft pinned in packet {packet['sha256'][:12]}."
+        elif limits["council_tool_research_receipts"]:
             source_note = f" Archived web evidence pinned in packet {packet['sha256'][:12]}."
         elif packet["commit"]:
             source_note = f" Committed sources pinned at {packet['commit'][:12]}."

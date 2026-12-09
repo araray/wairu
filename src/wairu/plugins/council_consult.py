@@ -253,6 +253,8 @@ class LocalCouncilConsult:
                     seat: [review_source(entry) for entry in entries]
                     for seat, entries in packet["seats"].items() if entries
                 }}
+                if draft := packet.get("draft"):
+                    sources["source_draft"] = {key: value for key, value in draft.items() if key != "conversation_sha256"}
             return {"question": question, admission.labels_field: list(options), "budget": admission.budget_id,
                     "roster": admission.roster_sha256, **sources,
                     **({"require_source_citations": True} if admission.require_source_citations else {}),
@@ -272,6 +274,8 @@ class LocalCouncilConsult:
             packet = (self._recorded_launch or {}).get("source_packet")
             if research_protocol(packet) is not None:
                 source_note = " The owner has supplied scoped evidence that includes archived web passages."
+            elif packet and packet.get("draft"):
+                source_note = " The owner has granted selected seats the verified patch and check from a saved Swarm result."
             else:
                 kind = "workspace" if packet is not None and packet["commit"] is None else "committed"
                 source_note = f" The owner has supplied scoped {kind} excerpts the seats can cite."

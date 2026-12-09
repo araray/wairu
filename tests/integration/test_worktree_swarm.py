@@ -3716,6 +3716,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
     first = "Delegate the required update of answer.txt."
     follow = "Ask the same writer to finish its assigned update."
     instruction = "Continue your unchanged assignment and update the answer now."
+    consultation = "Have the Council assess the verified patch."
 
     class Script:
         def __init__(self):
@@ -3725,6 +3726,8 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             self.first_batch = None
             self.writer_calls = 0
             self.observer_calls = 0
+            self.reviewed = []
+            self.council_result = None
 
         def answer(self, body):
             messages = body["messages"]
@@ -3732,6 +3735,37 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             names = {tool["function"]["name"] for tool in body.get("tools") or ()}
             if any(fixture.TITLE in user for user in users):
                 return "Foreground required edit"
+            if consultation in users:
+                if pair := fixture.native_feedback(messages, "draft-review"):
+                    result = json.loads(pair[-1][1])
+                    assert result["source_coverage"]["basis"] == "verified_swarm_draft"
+                    assert result["source_coverage"]["verification"]["check"] == "confirmed-answer"
+                    assert "+confirmed update" not in pair[-1][1]
+                    self.council_result = result
+                    return "COUNCIL_REVIEWED_DRAFT"
+                assert "agent_council" in names
+                return "draft-review", "agent_council", {"question": consultation, "deliverables": ["Patch"]}
+            try:
+                brief = json.loads(users[-1])
+            except (ValueError, IndexError, TypeError):
+                brief = {}
+            if isinstance(brief, dict) and "source_passages" in brief:
+                finding = {"finding": "The patch has a passing verifier.", "uncertainty": "Other behavior may differ.",
+                           "objection": "A narrow check has limited reach.", "verification": "Inspect the cited edit.",
+                           "brief_quote": "", "source_citation": None}
+                if entries := brief["source_passages"]:
+                    [entry] = entries
+                    assert entry["source"] == "swarm-draft.patch"
+                    [line] = [row["line"] for row in entry["lines"] if row["text"] == "+confirmed update"]
+                    assert "later edit" not in json.dumps(entry) and "unverified update" not in json.dumps(entry)
+                    assert brief["swarm_draft"]["verification"]["check"] == "confirmed-answer"
+                    assert "batch" not in brief["swarm_draft"]
+                    finding["source_citation"] = {"entry_id": entry["entry_id"], "line": line}
+                    self.reviewed.append("with patch")
+                else:
+                    assert "swarm_draft" not in brief and "+confirmed update" not in json.dumps(messages)
+                    self.reviewed.append("without patch")
+                return json.dumps({"findings": {"Patch": finding}})
             parent = next((user for user in reversed(users) if user in (first, follow)), None)
             if parent:
                 initial = parent == first
@@ -3785,6 +3819,19 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
         with config.open("a") as profile:
             profile.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
                           '\n[wairu.subagents]\nmax_parallel=1\nrequired_edit_retry_turns=1\n')
+            if restart and checked:
+                cards = tmp_path / "cards"
+                card = cards / "deepseek" / f"{fixture.MODEL}.json"
+                card.parent.mkdir(parents=True)
+                card.write_text(json.dumps({
+                    "provider": "deepseek", "model_id": fixture.MODEL, "model_type": "chat",
+                    "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
+                    "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+                }))
+                profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+                              '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
+                              '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
+                              f'seats=["reader=deepseek:{fixture.MODEL}","observer=deepseek:{fixture.MODEL}"]\n')
         launch = [str(host), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
                   "--model", fixture.MODEL]
 
@@ -3846,10 +3893,38 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                 [recovery] = [row for row in cli("swarm", "recovery", batch["id"])["workers"] if row["ordinal"] == 2]
                 assert recovery["retry_unknown"] is False and "draft check settled" in recovery["reason"]
                 assert invocations.read_text().splitlines() == ["checked"]
-            with Peer([*launch, "--resume-turn", turn["id"]], env, origin, 60, tmp_path / "resume.log") as peer:
+            with Peer([*launch, "--resume-turn", turn["id"]], env, origin, 120 if checked else 60,
+                      tmp_path / "resume.log") as peer:
                 peer.terminal(b"swarm_pending")
                 peer.send(f"/swarm recover {batch['id']} --generation 1 --member 2\r".encode())
                 peer.terminal(b"FOREGROUND_DELIVERED")
+                if checked:
+                    from uuid import uuid4
+
+                    from wairu.sessions.council_consultation import require_consultation_packet
+                    from wairu.sessions.swarm_receipts import read_swarm
+
+                    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+                    roster = read_swarm(journal, str(origin), batch["id"], include_result_sequences=True)
+                    receipt = roster["members"][1]["result_sequence"]
+                    selector = f"{batch['id']}/2@2#{receipt}"
+                    peer.send(f"/swarm result {batch['id']} 2\r".encode())
+                    peer.terminal(b"Verified draft selector")
+                    budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "512")["budget_id"]
+                    peer.send((f"/council tool on release --budget {budget} --consultation --automatic "
+                               f"--cite-draft reader={selector}\r").encode())
+                    peer.terminal(b"Verified Swarm draft pinned")
+                    (checkout / "answer.txt").write_text("later edit\n")
+                    peer.send(consultation.encode() + b"\r")
+                    peer.terminal(b"COUNCIL_REVIEWED_DRAFT")
+                    (checkout / "answer.txt").write_text("confirmed update\n")
+                    assert sorted(script.reviewed) == ["with patch", "without patch"]
+                    assert script.council_result is not None
+                    child = script.council_result["council_id"]
+                    packet = journal.events(str(origin), "council", child, limit=1)[0]["body"]["source_packet"]
+                    assert packet["draft"]["receipt"] == receipt and packet["draft"]["batch"] == batch["id"]
+                    with pytest.raises(ValueError, match="private Council scope"):
+                        require_consultation_packet(packet, packet["sha256"], conversation=uuid4().hex)
 
         assert not script.failures and script.observer_calls == 1
         assert script.writer_calls == (3 if restart else 5) + int(checked)

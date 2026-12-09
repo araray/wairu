@@ -52,7 +52,8 @@ def private_council_limits(config, preset):
     citations = limits["council_tool_citations"]
     search_receipts = limits["council_tool_search_receipts"]
     research_receipts = limits["council_tool_research_receipts"]
-    source_grants = citations or search_receipts or research_receipts
+    draft_receipts = limits["council_tool_draft_receipts"]
+    source_grants = citations or search_receipts or research_receipts or draft_receipts
     require_source_citations = limits["council_tool_require_source_citations"]
     if type(require_source_citations) is not bool:
         raise ValueError("council_tool_require_source_citations must be a boolean")
@@ -64,7 +65,7 @@ def private_council_limits(config, preset):
     ref = limits["council_tool_source_ref"]
     source_bytes = limits["council_tool_source_bytes"]
     if (any(not isinstance(items, list) or any(not isinstance(item, str) or not item.isprintable() for item in items)
-            for items in (citations, search_receipts, research_receipts))
+            for items in (citations, search_receipts, research_receipts, draft_receipts))
             or not isinstance(ref, str) or not ref.strip() or not ref.isprintable()
             or type(source_bytes) is not int or not 0 < source_bytes <= 65_536):
         raise ValueError("Invalid private Council source configuration")
@@ -76,6 +77,8 @@ def private_council_limits(config, preset):
         raise ValueError("Private Council source grants require consultation mode.")
     if search_receipts and (citations or ref != "HEAD"):
         raise ValueError("Choose either committed Council source ranges or workspace search receipts.")
+    if draft_receipts and (citations or search_receipts or research_receipts or ref != "HEAD"):
+        raise ValueError("Use a dedicated private Council grant for the verified draft.")
     parent_evidence_bytes = limits["council_tool_parent_evidence_bytes"]
     parent_evidence_lines = limits["council_tool_parent_evidence_context_lines"]
     if (type(parent_evidence_bytes) is not int or not 0 <= parent_evidence_bytes <= source_bytes
@@ -92,17 +95,25 @@ def private_council_limits(config, preset):
 
 async def freeze_private_council_sources(limits, seats, config, *, conversation=None):
     from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
+    from wairu.sessions.council_swarm_draft import freeze_foreground_draft
     from wairu.sessions.session_redaction import redact_known_secrets
 
     citations = limits["council_tool_citations"]
     receipts = [*limits["council_tool_search_receipts"], *limits["council_tool_research_receipts"]]
-    if not (citations or receipts):
+    drafts = limits["council_tool_draft_receipts"]
+    if not (citations or receipts or drafts):
         return None
-    packet = await scan_evidence_in_thread(
-        freeze_evidence, citations, None, None, [seat.name for seat in seats],
-        limits["council_tool_source_ref"] if citations else None, config_path=config,
-        cite_receipt=receipts, include_line_ranges=True, research_conversation=conversation,
-    )
+    names = [seat.name for seat in seats]
+    if drafts:
+        import asyncio
+
+        packet = await asyncio.to_thread(freeze_foreground_draft, drafts, names, conversation)
+    else:
+        packet = await scan_evidence_in_thread(
+            freeze_evidence, citations, None, None, names,
+            limits["council_tool_source_ref"] if citations else None, config_path=config,
+            cite_receipt=receipts, include_line_ranges=True, research_conversation=conversation,
+        )
     require_consultation_packet(
         packet, packet["sha256"], (seat.name for seat in seats),
         require_source_citations=limits["council_tool_require_source_citations"], conversation=conversation,

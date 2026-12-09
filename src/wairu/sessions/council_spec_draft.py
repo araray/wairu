@@ -4,14 +4,9 @@ import json
 import re
 from hashlib import sha256
 from pathlib import Path
-from uuid import UUID
-
+from wairu.sessions.council_swarm_draft import parse_draft_selector, read_verified_draft_in
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.swarm_assignments import recorded_worker_prompt
-from wairu.sessions.swarm_draft_checks import passing_draft_in, valid_verified_draft
-from wairu.sessions.swarm_submissions import admitted_draft_check
-from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader
-from wairu.sessions.swarm_worktrees import member_worktrees, worker_settlement
 from wairu.sessions.worktrees import Worktrees
 from wairu.spec_swarm import SPEC_TASK_PREAMBLE, SPEC_TASK_SCHEMA
 
@@ -21,7 +16,6 @@ SPEC_DRAFT_QUESTION = (
     "Check the exact patch for correctness, regressions and gaps in the verifier's coverage. "
     "Treat the attached specification text as evidence and cite concrete lines in your findings."
 )
-_SELECTOR = re.compile(r"([^/]+)/([1-9][0-9]{0,8})@([1-9][0-9]{0,8})(?:#([1-9][0-9]{0,15}))?")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 
 
@@ -65,41 +59,14 @@ def _task_assignment(opening, member):
     return packet, sha256(prompt.encode("utf-8")).hexdigest(), board
 
 
-def parse_spec_draft_selector(selector: str):
-    match = _SELECTOR.fullmatch(selector)
-    if not match:
-        raise ValueError("Use the writer selector 'BATCH/MEMBER@GENERATION[#RESULT]'.")
-    return UUID(match[1]).hex, int(match[2]), int(match[3]), int(match[4]) if match[4] else None
-
-
 def read_spec_draft(selector: str, *, journal, workspace):
     """Read the worker's exact committed verifier evidence without inspecting Git."""
-    batch, member, generation, expected = parse_spec_draft_selector(selector)
+    selection = parse_draft_selector(selector)
+    batch, member, generation, _ = selection
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            owner = swarm_reader(journal, db, workspace, batch)
-            rows, opening, events, starts = swarm_batch_events(db, owner, member)
-            coordinate = next((row for row in reversed(events) if row["kind"] == "member.result"
-                               and row["member"] == member and row["generation"] == generation), None)
-            if (coordinate is None or coordinate["outcome"] != "completed"
-                    or expected is not None and coordinate["sequence"] != expected):
-                raise ValueError("Choose a completed spec writer's exact result receipt.")
-            receipt = coordinate["sequence"]
-            bindings = member_worktrees(opening)
-            source = admitted_draft_check(opening, member)
-            binding = bindings[member - 1] if bindings else None
-            start = starts.get((member, generation), {})
-            result = rows[receipt - 1]["body"]["result"]
-            verdict = result.get("verified_draft")
-            if not binding or not source or "origin" not in start or not valid_verified_draft(verdict):
-                raise ValueError("The selected writer has no passing draft verification.")
-            checkpoint = worker_settlement(binding, result)
-            before = db.execute("SELECT rowid FROM events WHERE stream=? AND seq=?", (batch, receipt)).fetchone()[0]
-            if passing_draft_in(db, owner, member, start["origin"], source, before_event=before) != (
-                checkpoint, verdict,
-            ):
-                raise ValueError("The saved writer result does not match its draft verifier.")
+            draft, opening, owner, checkpoint, before = read_verified_draft_in(db, journal, workspace, selection)
             packet, assignment_sha256, board = _task_assignment(opening, member)
             submission = None
             if "spec_board" in opening:
@@ -107,20 +74,16 @@ def read_spec_draft(selector: str, *, journal, workspace):
 
                 submission = read_checked_submission(
                     db, workspace, owner.parent, board, batch=batch, member=member, generation=generation,
-                    before=before, worktree=binding["assignment"], checkpoint=checkpoint, check=verdict,
+                    before=before, worktree=draft["worktree"], checkpoint=checkpoint, check=draft["verification"],
                 )
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded swarm journal in this workspace.") from None
 
-    head = verdict["draft_commit"]
-    base = source["base"]
     return {
-        "schema": SPEC_DRAFT_EVIDENCE, "batch_id": batch, "through_seq": receipt, "members": [],
+        "schema": SPEC_DRAFT_EVIDENCE, "batch_id": batch, "through_seq": draft["receipt"], "members": [],
         "provenance": "Recorded specification assignment and textual Git patch from a passing draft verifier.",
         "draft": {
-            "member": member, "generation": generation, "receipt": receipt,
-            "worktree": binding["assignment"], "base": base, "head": head,
-            "assignment": packet, "assignment_sha256": assignment_sha256, "verification": verdict,
+            **draft, "assignment": packet, "assignment_sha256": assignment_sha256,
             **({"board": board} if board else {}),
             **({"board_submission": submission} if submission else {}),
         },

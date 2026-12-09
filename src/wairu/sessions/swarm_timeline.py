@@ -295,9 +295,9 @@ def resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id, *, membe
     owner = swarm_reader(journal, db, workspace, batch)
     _, manifest, _, starts = swarm_batch_events(db, owner, member)
     if research_conversation is not None:
-        from wairu.sessions.council_research import require_conversation_swarm_research
+        from wairu.sessions.swarm_parent import require_foreground_swarm
 
-        require_conversation_swarm_research(db, owner, manifest, research_conversation)
+        require_foreground_swarm(db, owner, manifest, research_conversation)
     turns = swarm_worker_turns(journal, db, owner, manifest, starts, member, {}, turn_id=turn_id)
     if not turns:
         raise ToolReceiptNotFound("No matching recorded worker turn in this swarm.")
@@ -332,7 +332,8 @@ def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, out
 
 def read_swarm_research_findings(journal, workspace, batch, member=None, *, conversation=None):
     """Discover findings from an operator Swarm or the caller's foreground Swarm."""
-    from wairu.sessions.council_research import operator_research_batch, require_conversation_swarm_research
+    from wairu.sessions.council_research import operator_research_batch
+    from wairu.sessions.swarm_parent import require_foreground_swarm
 
     batch = UUID(batch).hex
     try:
@@ -345,7 +346,7 @@ def read_swarm_research_findings(journal, workspace, batch, member=None, *, conv
             _, manifest, _, starts = swarm_batch_events(db, owner, member)
             scope = batch
             if not is_operator:
-                require_conversation_swarm_research(db, owner, manifest, conversation)
+                require_foreground_swarm(db, owner, manifest, conversation)
                 scope = f"session/{batch}"
             latest_generation = {
                 (ordinal, start["origin"]): generation for (ordinal, generation), start in starts.items()

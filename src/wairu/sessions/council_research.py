@@ -109,19 +109,6 @@ def operator_research_batch(db, workspace, batch):
     return owner is not None and owner["parent"] == operator_parent(workspace)
 
 
-def require_conversation_swarm_research(db, owner, manifest, conversation):
-    """Anchor a private source to its exact recorded foreground Swarm call."""
-    from wairu.sessions.conversation_index import conversation_parent
-    from wairu.sessions.swarm_parent import coding_parent_start
-
-    effect = manifest.get("parent_effect")
-    if (not conversation or owner.parent != conversation or not isinstance(effect, dict)
-            or not isinstance(effect.get("turn"), str) or {"goal", "workflow", "root_batch"} & effect.keys()
-            or conversation_parent(db, owner.workspace, effect["turn"]) != conversation):
-        raise ValueError("Select a recorded Swarm launched by this conversation.")
-    coding_parent_start(db, owner, effect, opened=manifest)
-
-
 def _recorded_conversation_page(workspace, conversation, turn_id, sequence):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.conversation_index import INTERACTIVE_TURN
