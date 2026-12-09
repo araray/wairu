@@ -63,6 +63,8 @@ async def test_dictation_keeps_the_previous_draft_and_never_submits_it():
         assert path == Path("spoken note.wav")
         reply.set_result("\x1b[32mReview the build.\x1b[0m")
         await wait_for(lambda: not host.composer.submission_pending)
+        await wait_for(lambda: "Transcript added to draft" in backend.plain_text())
+        assert "Transcribing recording" not in backend.plain_text()
         assert host.composer.value == "Existing draft\n\nReview the build."
         assert chat == []
 
@@ -76,6 +78,7 @@ async def test_dictation_keeps_the_previous_draft_and_never_submits_it():
         _, reply = await submit(command)
         assert host.composer.cancel_or_clear()
         await wait_for(reply.cancelled)
+        await wait_for(lambda: "Transcribing recording" not in backend.plain_text())
         assert host.composer.value == command and chat == []
     finally:
         host.app.stop(reason="test complete")

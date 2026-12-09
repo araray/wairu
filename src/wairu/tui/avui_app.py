@@ -2005,6 +2005,7 @@ class WairuAvui:
             self.notices.announce("Quote added to draft · Enter sends")
 
     async def _dictate_file(self, draft, done):
+        progress = None
         try:
             header, _, existing = draft.lstrip(" \t").partition("\n")
             _, *args = header.split(maxsplit=1)
@@ -2014,7 +2015,7 @@ class WairuAvui:
             transcribe = getattr(self.session, "transcribe_draft_audio", None)
             if not callable(transcribe):
                 raise ValueError("Dictation is unavailable in this session")
-            self.notices.waiting("Transcribing recording into the draft")
+            progress = self.notices.waiting("Transcribing recording into the draft")
             text = plain_output(await transcribe(Path(path))).strip()
             if not text:
                 raise ValueError("The recording produced no transcript")
@@ -2023,11 +2024,14 @@ class WairuAvui:
                 prepared = f"Transcript\n\n{prepared}"
             self._replace_submitted_draft(draft, prepared)
         except (OSError, ValueError) as exc:
-            self.notices.waiting(str(exc))
-            done(False, str(exc))
+            message = plain_output(str(exc))
+            self.notices.waiting(message)
+            done(False, message)
         else:
             done(True, "")
-            self.notices.announce("Transcript added to draft · Enter sends")
+            self.notices.announce("Transcript added to draft · Enter sends", NotificationSeverity.SUCCESS)
+        finally:
+            self.notices.resolved(progress)
 
     async def _open_workspace_source(self, args):
         from wairu.tui.draft_editor import source_open_args
