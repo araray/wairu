@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING
 from wairu.git_environment import GitOutputLimit, read_git_output
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.session_redaction import redact_known_secrets
-from wairu.sessions.worktree_verifiers import COUNTER_REPORT, counter_evidence, format_verifier_counters
+from wairu.sessions.worktree_verifiers import (
+    COUNTER_REPORT,
+    counter_evidence,
+    format_verifier_counters,
+)
 
 if TYPE_CHECKING:
     from wairu.sessions.journal import SessionJournal

@@ -46,7 +46,10 @@ def create(
     """Reserve and check out a private branch in an unused directory."""
     from wairu.config.resolver import resolve_config
     from wairu.sessions.worktree_advice import (
-        DEFAULT_REVIEW_CONTEXT_LINES, worktree_review_context_lines, worktree_review_limits, worktree_review_pin_wait,
+        DEFAULT_REVIEW_CONTEXT_LINES,
+        worktree_review_context_lines,
+        worktree_review_limits,
+        worktree_review_pin_wait,
     )
 
     try:
