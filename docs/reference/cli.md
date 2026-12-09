@@ -99,6 +99,9 @@ Darwin answer offline and clears the checkpoint.
 
 Run `wairu research TOPIC --resume` from the original workspace and profile.
 An interrupted study continues with its saved evidence and remaining limits.
+If a new study fails during runtime startup, fix the profile and repeat its
+original launch command. Wairu records the study and its effective engine
+before goal planning and session hooks.
 When `wairu status --fly` shows `research_delivery_ready`, the same command
 finishes delivery offline. To continue after exporting a partial receipt,
 pass a fresh path with `--evidence-output`.
