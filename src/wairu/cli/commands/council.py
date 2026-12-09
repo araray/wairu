@@ -2705,7 +2705,12 @@ def format_memo(report: dict) -> str:
             lines.append(f"Round {number} · {label} · {status} · request #{started_seq}")
         for row in report.get("unconfirmed", []):
             if phase := row.get("phase"):
-                lines.append(f"{row['seat']} · {phase['name']} · phase request #{phase['started_seq']}")
+                label = f"{row['seat']} · {phase['name']} · phase request #{phase['started_seq']}"
+                if code := phase.get("status_code"):
+                    label += f" · HTTP {code}"
+                if code := phase.get("stream_error_code"):
+                    label += f" · stream error {code}"
+                lines.append(label)
         for charge in report.get("pending_round_charges", []):
             route = charge["quote"]
             lines.append(f"{charge['owner']} · {route.get('configured_instance') or route['provider']}/{route['model']} · {charge['state']}")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from wairu.sessions.headless_prompt import validate_prepared_system
-from wairu.sessions.provider_failure import valid_route_transport_failure
+from wairu.sessions.provider_failure import valid_route_transport_failure, valid_stream_error_status
 from wairu.sessions.trace_context import (
     context_summary,
     validate_draft_difference,
@@ -52,7 +52,8 @@ _NAMES = {
     "provider_request": "request_id", "provider_attempt": "attempt_id",
     "route_ordinal": "ordinal", "observation_sequence": "sequence", "observed_ns": "elapsed_ns",
     **{name: name for name in (
-        "phase", "streaming", "dropped_before", "reservation_id", "status_code", "outcome", *_LABELS, _PREFLIGHT_SOURCE,
+        "phase", "streaming", "dropped_before", "reservation_id", "status_code", "status_source", "outcome",
+        *_LABELS, _PREFLIGHT_SOURCE,
         *_COUNTS, *_PREFLIGHT, _DESTINATION, "http_observation",
     )},
 }
@@ -170,6 +171,10 @@ def _validate_provider_fields(row):
     status = row.get("status_code")
     if status is not None and (type(status) is not int or not 100 <= status <= 599):
         raise ValueError("Invalid provider observation status")
+    if "status_source" in row and not (
+        row["phase"] == "finished" and row["streaming"] and outcome == "unconfirmed" and valid_stream_error_status(row)
+    ):
+        raise ValueError("Invalid provider stream status")
     if "transport_failure" in row and (
         row["phase"] != "finished" or not valid_route_transport_failure(row["transport_failure"], outcome, status)
     ):
@@ -268,7 +273,7 @@ class ProviderProjection:
         if "reservation_id" in event and "reservation_id" in item and event["reservation_id"] != item["reservation_id"]:
             raise ValueError("Inconsistent provider reservation")
         for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code",
-                    _DESTINATION, "http_observation", "transport_failure"):
+                    "status_source", _DESTINATION, "http_observation", "transport_failure"):
             if key in event:
                 item[key] = event[key]
         participant = scope.get("participant")

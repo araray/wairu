@@ -67,8 +67,11 @@ def _participant_activity(entries, providers, times, number, revision, active):
                 current["model_phase"] = {"phase": entry["phase"], "model_call": entry["model_call"],
                                           "outcome": entry.get("outcome", state),
                                           **({"attempt": entry["phase_attempt"]} if "phase_attempt" in entry else {})}
-                if kind == "seat.phase_started" and (observed := providers.get(sequence)):
-                    current.update(provider_activity_fields(observed))
+                if kind == "seat.phase_started":
+                    current.pop("status_code", None)
+                    current.pop("stream_error_code", None)
+                    if observed := providers.get(sequence):
+                        current.update(provider_activity_fields(observed))
             continue
         row = {"state": "pending", "sequence": sequence}
         if kind.endswith(".started"):
@@ -362,6 +365,8 @@ def format_council_watch(snapshot):
             details.append(f"exchange {row['exchange']}")
         if "status_code" in row:
             details.append(f"HTTP {row['status_code']}")
+        if code := row.get("stream_error_code"):
+            details.append(f"stream error {code}")
         details.extend(format_wire_transfer(row.get("http_transfer"), outcome=row.get("http_outcome")))
         if "provider_outcome" in row:
             details.append(row["provider_outcome"].replace("_", " "))

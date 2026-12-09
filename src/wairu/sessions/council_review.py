@@ -1001,6 +1001,7 @@ class CouncilReview:
             self.opened.get("budget_id") and (self.opened.get("generation_policy") or {}).get("verified_reply_max_bytes")
         )) and self.writer:
             from wairu.sessions.openrouter_recovery import COUNCIL_PHASE_RETRY
+            from wairu.sessions.recorded_provider import provider_activity_fields, provider_outcomes_for_turn_in
 
             report["pending_round_charges"] = self._pending_charges()
             charges = {charge["owner"]: charge for charge in report["pending_round_charges"]}
@@ -1017,6 +1018,14 @@ class CouncilReview:
             }
             phase_retries = {event["body"]["retry_of"]: event["seq"] for event in eligible
                              if event["kind"] == COUNCIL_PHASE_RETRY}
+            pending_phases = [phases[item["started_seq"]]["seq"] for item in report["unconfirmed"]
+                              if item["started_seq"] in phases]
+            observed = {}
+            if pending_phases:
+                with self.writer.journal.transaction() as db:
+                    observed = provider_outcomes_for_turn_in(
+                        db, self.council_id, council=True, after_attempt=min(pending_phases) - 1,
+                    )
             for item in report["unconfirmed"]:
                 original = item["started_seq"]
                 if original in saved_starts:
@@ -1028,6 +1037,11 @@ class CouncilReview:
                                      "model_call": body["model_call"],
                                      "accounting": charge["state"] if charge else "unreserved",
                                      **({"phase_attempt": body["phase_attempt"]} if "phase_attempt" in body else {})}
+                    if outcome := observed.get(phase["seq"]):
+                        activity = provider_activity_fields(outcome)
+                        if "stream_error_code" in activity:
+                            item["phase"].update({key: activity[key] for key in ("status_code", "stream_error_code")
+                                                  if key in activity})
                     if phase["seq"] in phase_retries:
                         item["phase"]["retry_authorized_at"] = phase_retries[phase["seq"]]
                     if charge and charge.get("completion_saved"):

@@ -37,7 +37,7 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.process_usage import format_resource_usage, recorded_shell_usage
 from wairu.sessions.provider_failure import (
-    buffered_retry_failure, format_provider_failure, unconfirmed_buffered_failure,
+    buffered_retry_failure, format_provider_failure, format_provider_status, unconfirmed_buffered_failure,
 )
 from wairu.sessions.recorded_provider import (
     provider_diagnostic_lines,
@@ -873,8 +873,9 @@ def inspect_local_council_timeline(
 
 def _format_route(route):
     target = "/".join(part for part in (route["instance"], route["model"]) if part) or "unknown provider"
-    status = f" · HTTP {route['status_code']}" if "status_code" in route else ""
-    text = f"Route {route['route']} · {target} · {route['outcome']}{status}"
+    text = f"Route {route['route']} · {target} · {route['outcome']}"
+    if status := format_provider_status(route):
+        text += f" · {status}"
     if native := route.get("native_input"):
         from wairu.sessions.recorded_provider import format_native_input
 

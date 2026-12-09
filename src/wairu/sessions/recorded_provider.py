@@ -22,10 +22,12 @@ from wairu.sessions.conversation_index import coding_turn, conversation_position
 from wairu.sessions.journal import SessionJournal, UninitializedJournal, drain_write, format_elapsed_us
 from wairu.sessions.provider_failure import (
     format_provider_failure,
+    format_provider_status,
     format_route_transport_failure,
     provider_failure_metadata,
     valid_provider_failure,
     valid_route_transport_failure,
+    valid_stream_error_status,
 )
 from wairu.sessions.recorded_http import (
     format_wire,
@@ -178,10 +180,9 @@ class ProviderObservation:
                 route["dispatch_timing"] = self._current["dispatch_timing"]
             if "phases" in route and "client_timing" in self._current:
                 route["client_timing"] = self._current["client_timing"]
-        if "status_code" in fields:
-            route["status_code"] = fields["status_code"]
-        if "transport_failure" in fields:
-            route["transport_failure"] = fields["transport_failure"]
+        for key in ("status_code", "status_source", "transport_failure"):
+            if key in fields:
+                route[key] = fields[key]
         if active:
             self._attach_wire(route, self._wire.attempts.pop(identity[1], None))
             self._current = self.resolved = None
@@ -393,13 +394,14 @@ def _valid_route(route):
     return (
         isinstance(route, dict)
         and required <= route.keys() <= required | {
-            "duration_ns", "status_code", "http", "phases", "prepared_context",
+            "duration_ns", "status_code", "status_source", "http", "phases", "prepared_context",
         } | _ATTACHED_FIELDS
         and all(isinstance(route[key], str) and _LABEL.fullmatch(route[key]) and "://" not in route[key]
                 for key in ("instance", "model"))
         and isinstance(route["outcome"], str) and route["outcome"] in _OUTCOMES
         and ("duration_ns" not in route or (type(route["duration_ns"]) is int and 0 <= route["duration_ns"] < 2**63))
         and ("status_code" not in route or (type(route["status_code"]) is int and 100 <= route["status_code"] <= 599))
+        and ("status_source" not in route or (route["outcome"] == "unconfirmed" and valid_stream_error_status(route)))
         and ("transport_failure" not in route or valid_route_transport_failure(
             route["transport_failure"], route["outcome"], route.get("status_code"),
         ))
@@ -1343,7 +1345,9 @@ def provider_activity_fields(summary):
                 fields["http_transfer"] = transfer
             if "status_code" in latest:
                 fields["status_code"] = latest["status_code"]
-    if "status_code" not in fields and "status_code" in route:
+    if route.get("status_source") == "stream":
+        fields["stream_error_code"] = route["status_code"]
+    elif "status_code" not in fields and "status_code" in route:
         fields["status_code"] = route["status_code"]
     return fields
 
@@ -1518,8 +1522,8 @@ def valid_provider_summary(result):
 
 def format_route_outcome(route, *, transport=False):
     parts = [f"{route['instance']}:{route['model']}", _OUTCOMES[route["outcome"]]]
-    if "status_code" in route:
-        parts.append(f"HTTP {route['status_code']}")
+    if status := format_provider_status(route):
+        parts.append(status)
     if failure := route.get("transport_failure"):
         parts.append(format_route_transport_failure(failure))
     if "duration_ns" in route:

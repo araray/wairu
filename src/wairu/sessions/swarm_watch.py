@@ -398,6 +398,8 @@ def format_worker_activity(row):
             details.append(f"exchange {exchange}")
         if code := row.get("status_code"):
             details.append(f"HTTP {code}")
+        if code := row.get("stream_error_code"):
+            details.append(f"stream error {code}")
         details.extend(format_wire_transfer(row.get("http_transfer"), outcome=row.get("http_outcome")))
         if (visible := row.get("first_visible_ms")) is not None:
             details.append(f"first text {visible:,} ms")

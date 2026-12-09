@@ -14,6 +14,7 @@ from io import BufferedReader
 from itertools import pairwise
 from pathlib import Path
 
+from wairu.sessions.provider_failure import format_provider_status, valid_stream_error_status
 from wairu.sessions.trace import (
     _ATTEMPT_SCHEMAS,
     _COUNCIL_KINDS,
@@ -168,6 +169,7 @@ def _project(source):
             "phases": phases, "outcome": outcome, "status_code": status, "streaming": item["streaming"],
             "finished": item["finished"], "reservation_observed": "reservation_id" in item,
             "directions": _directions(phases, outcome, status, item["streaming"]),
+            **({"status_source": item["status_source"]} if "status_source" in item else {}),
         })
     payload = {
         "source_schema": summary["schema"],
@@ -186,7 +188,8 @@ def _project(source):
 
 
 def _validate_attempt(item, number, phases, kind):
-    _exact(item, (
+    _valid(isinstance(item, dict))
+    _exact({key: value for key, value in item.items() if key != "status_source"}, (
         "number", "request", "route_ordinal", "host", "phases", "outcome", "status_code", "streaming",
         "finished", "reservation_observed", "directions",
     ))
@@ -204,6 +207,9 @@ def _validate_attempt(item, number, phases, kind):
     _valid(item["finished"] or item["outcome"] == "unconfirmed")
     status = item["status_code"]
     _valid(status is None or (_number(status, 100) and status <= 599))
+    if "status_source" in item:
+        _valid(item["finished"] and item["streaming"] and item["outcome"] == "unconfirmed"
+               and valid_stream_error_status(item))
     _valid(item["directions"] == _directions(phases, item["outcome"], status, item["streaming"]))
 
 
@@ -402,9 +408,9 @@ def format_trace_report(report: dict) -> str:
         else:
             seat = f" {host['ordinal']}" if host["kind"] == "seat" else ""
             position = f"Round {host['round']} · {host['kind']}{seat} · attempt {host['attempt']}"
-        status = f" · HTTP {item['status_code']}" if item["status_code"] is not None else ""
-        lines.append(f"{position} · request {item['request']} · route {item['route_ordinal']} · "
-                     f"{item['outcome']}{status}")
+        status = format_provider_status(item)
+        label = f"{position} · request {item['request']} · route {item['route_ordinal']} · {item['outcome']}"
+        lines.append(f"{label} · {status}" if status else label)
         request, response = (item["directions"][direction]["completeness"] for direction in ("request", "response"))
         reservation = " · reservation observed" if item["reservation_observed"] else ""
         lines.append(f"  Semantic evidence · request {request} · response {response}{reservation}")

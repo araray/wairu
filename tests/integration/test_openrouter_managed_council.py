@@ -419,7 +419,7 @@ def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path,
             assert body["response_format"]["type"] == "json_schema"
             if cut == "retry-ballot" and observed.count("ballot") == 1:
                 payloads["ballot"] = body
-                completion["stream_mode"] = "missing_done"
+                completion["stream_mode"] = "in_band_error"
             elif cut == "retry-ballot":
                 assert body == payloads["ballot"]
                 completion.pop("stream_mode")
@@ -456,7 +456,9 @@ def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path,
     assert preview.exit_code == 0, preview.output
     roster = json.loads(preview.stdout)["roster_preview"]
     assert roster["seats"][1]["engine_descriptor"]["recovery"] == "phase_prefix"
-    result = invoke(*run, "--expect-roster", roster["sha256"])
+    trace_file = tmp_path / "darwin-first-dispatch.jsonl"
+    trace_flags = ("--trace-file", str(trace_file), "--trace-http") if cut == "retry-ballot" else ()
+    result = invoke(*run, "--expect-roster", roster["sha256"], *trace_flags)
     if cut != "none":
         assert result.exit_code != 0, result.output
         [stream] = journal.streams(str(tmp_path), "council")
@@ -477,6 +479,29 @@ def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path,
             assert observed == expected
             held = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
             assert [row["state"] for row in held["attempts"]].count("unknown") == 1
+            if cut == "retry-ballot":
+                status = invoke("council", "show", council_id)
+                assert status.exit_code == 0, status.output
+                [pending] = json.loads(status.stdout)["unconfirmed"]
+                assert pending["phase"]["name"] == "council.ballot"
+                assert pending["phase"]["status_code"] == 200
+                assert pending["phase"]["stream_error_code"] == 502
+                assert not pending.get("completion_saved")
+                snapshot = invoke("council", "watch", council_id, "--once", "--json")
+                assert snapshot.exit_code == 0, snapshot.output
+                engine = next(seat for seat in json.loads(snapshot.stdout)["seats"] if seat["ordinal"] == 2)
+                assert engine["status_code"] == 200 and engine["stream_error_code"] == 502
+                traced = invoke("trace", "timeline", str(trace_file))
+                assert traced.exit_code == 0, traced.output
+                assert '"status_source": "stream"' in traced.stdout
+                exported = tmp_path / "shareable.jsonl"
+                export = invoke("trace", "export", str(trace_file), "--output", str(exported))
+                assert export.exit_code == 0, export.output
+                public = invoke("trace", "show", str(exported), "--tree")
+                assert public.exit_code == 0, public.output
+                assert "stream error 502" in public.stdout and "HTTP 502" not in public.stdout
+                for output in (trace_file.read_text(), snapshot.stdout, status.stdout, exported.read_text()):
+                    assert "private provider stream error" not in output
         else:
             raise AssertionError(cut)
         result = invoke("council", "resume", council_id)
@@ -559,6 +584,11 @@ def test_incomplete_managed_stream_keeps_the_hold_and_never_publishes(managed_co
     assert result.exit_code == 1, result.output
     memo = json.loads(result.output)
     assert memo["seats"][0]["status"] == "budget_unconfirmed" and not memo["recommendation"]
+    if mode == "in_band_error":
+        diagnostics = memo["seats"][0]["provider_diagnostics"]
+        assert diagnostics["failure"] == {"kind": "service_error", "status_code": 502, "status_source": "stream"}
+        [route] = diagnostics["routes"]
+        assert route["status_code"] == 502 and route["status_source"] == "stream"
     [attempt] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
     assert attempt["state"] == "unknown"
     assert "Verified scope" not in result.output and "private provider stream error" not in result.output
