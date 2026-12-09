@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, ClassVar, Optional
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.sessions.journal import contract_digest
 from wairu.sessions.research_claims import (
     MAX_CLAIM_CHARS,
     MAX_CLAIMS,
@@ -119,6 +120,10 @@ class ResearchPlugin(WairuPlugin):
         self._cleaned_up: bool = False
         self._ingested: dict[str, dict[str, Any]] = {}
         self._documents: dict[str, tuple[ImportedDocument, dict[str, Any], bool]] = {}
+        self._corpus_observer: Callable[[dict], Awaitable[None]] | None = None
+        self._ingest_lock = asyncio.Lock()
+        self._reopen_collection = False
+        self._retain_for_recovery = False
 
         self._initialized = True
 
@@ -163,6 +168,65 @@ class ResearchPlugin(WairuPlugin):
 
     def set_claim_judge(self, judge: Callable[[str], Awaitable[str]]) -> None:
         self._claim_judge = judge
+
+    def set_corpus_checkpoint(self, save: Callable[[dict], Awaitable[None]], saved: dict | None = None) -> None:
+        """Keep acknowledged imports available until the study finishes."""
+        if saved is not None:
+            self._restore_corpus_checkpoint(saved)
+        self._corpus_observer = save
+        self._retain_for_recovery = True
+
+    def _restore_corpus_checkpoint(self, saved: dict) -> None:
+        if not isinstance(saved, dict):
+            raise ValueError("Invalid research corpus checkpoint")
+        manifest = dict(saved)
+        collection = research_collection_name(self._run_id)
+        assert_run_scoped(collection, default_collection=self._default_collection)
+        if (
+            manifest.pop("digest", None) != contract_digest(manifest)
+            or manifest.get("version") != 1 or manifest.get("run") != self._run_id
+            or manifest.get("collection") != collection
+            or not isinstance(manifest.get("documents"), list) or not manifest["documents"]
+        ):
+            raise ValueError("Invalid research corpus checkpoint for this study")
+        documents = {}
+        for entry in manifest["documents"]:
+            document = ImportedDocument.from_checkpoint(entry["document"])
+            link, downloaded = entry["link"], entry["downloaded"]
+            if (
+                not isinstance(link, dict) or set(link) != {"source_id", "url", "title"}
+                or not all(isinstance(value, str) for value in link.values())
+                or not link["source_id"] or not link["url"] or type(downloaded) is not bool
+                or document.indexed_path in documents
+            ):
+                raise ValueError("Invalid research corpus source")
+            documents[document.indexed_path] = (document, link, downloaded)
+        self._documents.update(documents)
+        self._imported_sources.update({link["source_id"]: self._citation(link) for _, link, _ in documents.values()})
+        self._reopen_collection = True
+
+    @staticmethod
+    def _citation(link: dict) -> dict:
+        return {"id": link["source_id"], "url": link["url"], "title": link["title"], "snippet": "", "fetched": True}
+
+    async def _acknowledge_document(self, document: ImportedDocument, link: dict, downloaded: bool) -> None:
+        record = (document, link, downloaded)
+        documents = {**self._documents, document.indexed_path: record}
+        if self._corpus_observer is not None:
+            manifest = {
+                "version": 1, "run": self._run_id, "collection": research_collection_name(self._run_id),
+                "documents": [
+                    {"document": item.checkpoint(), "link": source, "downloaded": captured}
+                    for item, source, captured in documents.values()
+                ],
+            }
+            await self._corpus_observer({**manifest, "digest": contract_digest(manifest)})
+        self._documents[document.indexed_path] = record
+
+    async def finish_corpus(self) -> None:
+        """Release the recovery hold after checkpointing a terminal report."""
+        self._retain_for_recovery = False
+        await self._cleanup_collection()
 
     def capture_web_fetch(self, response: dict) -> None:
         self._web_evidence.capture(response)
@@ -219,7 +283,7 @@ class ResearchPlugin(WairuPlugin):
             return True
         if self._llmcore is None:
             return False
-        return self._corpus is not None or self._collection_created
+        return self._corpus is not None or self._collection_created or self._reopen_collection
 
     async def _corpus_hits_for(self, query: str) -> tuple[list[dict[str, Any]], bool]:
         """Best-effort grounded retrieval for verification (never raises)."""
@@ -401,22 +465,20 @@ class ResearchPlugin(WairuPlugin):
             return {"status": "error", "error": err or "could not resolve source", "source": src}
 
         try:
-            corpus = await self._ensure_corpus()
-            if self._corpus_override is None:
-                document = await corpus.ingest(path, max_bytes=cap)
-                link = self._source_link(src if is_temp else str(document.original))
-                self._documents[document.indexed_path] = (document, link, is_temp)
-                count = len(document.passages)
-                citation = {
-                    "id": link["source_id"], "url": link["url"], "title": link["title"],
-                    "snippet": "", "fetched": True,
-                }
-                self._imported_sources[link["source_id"]] = citation
-                provenance = {"document": document.describe(), "citation_source": citation.copy()}
-            else:
-                count = int(await corpus.ingest(path) or 0)
-                self._register_ingested(src, path, count)
-                provenance = {}
+            async with self._ingest_lock:
+                corpus = await self._ensure_corpus()
+                if self._corpus_override is None:
+                    document = await corpus.ingest(path, max_bytes=cap)
+                    link = self._source_link(src if is_temp else str(document.original))
+                    await self._acknowledge_document(document, link, is_temp)
+                    count = len(document.passages)
+                    citation = self._citation(link)
+                    self._imported_sources[link["source_id"]] = citation
+                    provenance = {"document": document.describe(), "citation_source": citation.copy()}
+                else:
+                    count = int(await corpus.ingest(path) or 0)
+                    self._register_ingested(src, path, count)
+                    provenance = {}
             return {
                 "status": "success",
                 "source": src,
@@ -466,7 +528,7 @@ class ResearchPlugin(WairuPlugin):
                 "error": "llmcore backend not configured for research retrieval",
                 "query": query,
             }
-        if self._corpus is None and self._corpus_override is None and not self._collection_created:
+        if not self._corpus_search_available():
             # Nothing has been ingested yet — no corpus to search.
             return {"status": "success", "query": query, "count": 0, "results": []}
 
@@ -514,7 +576,11 @@ class ResearchPlugin(WairuPlugin):
         if self._corpus.collection != research_collection_name(self._run_id):
             raise ValueError("Research collection belongs to a different run")
         if not self._collection_created:
-            await self._corpus.create()
+            if self._reopen_collection:
+                await self._corpus.reopen()
+                self._reopen_collection = False
+            else:
+                await self._corpus.create()
             self._collection_created = True
         return self._corpus
 
@@ -528,14 +594,15 @@ class ResearchPlugin(WairuPlugin):
 
     async def _cleanup_collection(self) -> None:
         """Delete the ephemeral run collection (best-effort, idempotent)."""
-        if self._cleaned_up:
+        if self._cleaned_up or self._retain_for_recovery:
             return
         self._cleaned_up = True
-        if self._keep_collection or not self._collection_created or self._corpus is None:
+        if self._keep_collection or not (self._collection_created or self._reopen_collection):
             return
         try:
-            await self._corpus.delete()
-            logger.info("Deleted ephemeral research collection: %s", self._corpus.collection)
+            corpus = await self._ensure_corpus()
+            await corpus.delete()
+            logger.info("Deleted ephemeral research collection: %s", corpus.collection)
         except Exception as exc:
             logger.debug("research collection cleanup failed (non-fatal): %s", exc)
 
@@ -727,6 +794,11 @@ class _SemantiscanResearchCorpus:
     async def create(self) -> None:
         self._ensure_backends()
         await self._api.create_collection(self.collection)
+
+    async def reopen(self) -> None:
+        self._ensure_backends()
+        if self.collection not in await self._api.list_collections():
+            raise ValueError("The saved research collection is unavailable on the configured vector backend.")
 
     async def ingest(self, path: str, *, max_bytes: int) -> ImportedDocument:
         self._ensure_backends()

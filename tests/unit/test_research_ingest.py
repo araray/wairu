@@ -330,6 +330,44 @@ async def test_downloaded_document_keeps_capture_provenance_after_cleanup(tmp_pa
     assert supporting["excerpt"][start:end] == citation["quote"]
 
 
+async def test_research_reopen_requires_the_saved_collection(tmp_path, document_backend):
+    pytest.importorskip("bs4")
+    source = tmp_path / "field-notes.html"
+    source.write_text(
+        "<html><body><article><h1>Field observations</h1>"
+        "<p>Crews recorded the deposit at three distinct shoreline stations over twenty weeks.</p>"
+        "</article></body></html>"
+    )
+    first = await _make_plugin()
+    first.set_llmcore(object())
+    checkpoints = []
+
+    async def save(value):
+        checkpoints.append(value)
+
+    first.set_corpus_checkpoint(save)
+    ingested = await first.research_ingest(str(source))
+    assert ingested["status"] == "success", ingested
+    [saved] = checkpoints
+    await first.shutdown()
+    assert ingested["collection"] in await document_backend.list_collections()
+
+    resumed = await _make_plugin()
+    resumed.set_llmcore(object())
+    resumed.set_corpus_checkpoint(save, saved)
+    result = await resumed.research_search("shoreline stations")
+    assert result["status"] == "success" and result["results"] and not result["withheld"]
+    await resumed.finish_corpus()
+    assert ingested["collection"] not in await document_backend.list_collections()
+
+    missing = await _make_plugin()
+    missing.set_llmcore(object())
+    missing.set_corpus_checkpoint(save, saved)
+    result = await missing.research_search("shoreline stations")
+    assert result["status"] == "error" and "saved research collection is unavailable" in result["error"]
+    assert ingested["collection"] not in await document_backend.list_collections()
+
+
 class TestSizeBound:
     async def test_oversize_local_file_rejected_without_writes(self, tmp_path):
         doc = tmp_path / "big.html"

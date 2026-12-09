@@ -117,3 +117,52 @@ class ImportedDocument:
             "source_bytes": self.revision.size,
             "observed_at": self.observed_at,
         }
+
+    def checkpoint(self) -> dict:
+        return {
+            **self.describe(),
+            "original": str(self.original),
+            "indexed_path": self.indexed_path,
+            "passages": [
+                [identifier, passage.sha256, list(passage.pages) if passage.pages is not None else None]
+                for identifier, passage in self.passages.items()
+            ],
+        }
+
+    @classmethod
+    def from_checkpoint(cls, row: dict) -> ImportedDocument:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid imported document checkpoint")
+        original, indexed = row["original"], row["indexed_path"]
+        revision = DocumentRevision(_checkpoint_sha256(row["source_sha256"]), row["source_bytes"])
+        observed = datetime.fromisoformat(row["observed_at"])
+        if (
+            not isinstance(original, str) or not isinstance(indexed, str)
+            or not Path(original).is_absolute() or not Path(indexed).is_absolute()
+            or type(revision.size) is not int or revision.size <= 0
+            or observed.tzinfo != timezone.utc
+            or row["format"] not in ("pdf", "epub", "html", "djvu")
+            or (row["document_id"] is not None and not isinstance(row["document_id"], str))
+            or not isinstance(row["passages"], list)
+        ):
+            raise ValueError("Invalid imported document checkpoint")
+        passages = {}
+        for identifier, digest, pages in row["passages"]:
+            if not isinstance(identifier, str) or not identifier or identifier in passages:
+                raise ValueError("Invalid imported passage identifier")
+            if pages is not None and (
+                not isinstance(pages, list) or len(pages) != 2
+                or any(type(page) is not int for page in pages)
+                or not 1 <= pages[0] <= pages[1]
+            ):
+                raise ValueError("Invalid imported passage pages")
+            passages[identifier] = DocumentPassage(_checkpoint_sha256(digest), tuple(pages) if pages else None)
+        return cls(
+            Path(original), indexed, revision, row["observed_at"], row["document_id"], row["format"], passages,
+        )
+
+
+def _checkpoint_sha256(value: str) -> str:
+    if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+        raise ValueError("Invalid imported document digest")
+    return value
