@@ -263,8 +263,10 @@ async def _new(connection, workspace, *, forms=False, notices=False, versioned=F
     return result.session_id
 
 
-async def _prompt(connection, session_id, text):
-    return await asyncio.wait_for(connection.prompt(session_id, [schema.TextContentBlock(text=text)]), timeout=30)
+async def _prompt(connection, session_id, text, *, timeout=30):
+    return await asyncio.wait_for(
+        connection.prompt(session_id, [schema.TextContentBlock(text=text)]), timeout=timeout,
+    )
 
 
 async def _wait_for_cut(work, path):

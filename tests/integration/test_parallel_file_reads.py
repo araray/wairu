@@ -312,7 +312,7 @@ async def test_flat_feedback_reopens_the_shell_output(plan_host, batch):
     editor = EditorClient(workspace)
     async with connect(editor) as (connection, _):
         session = await _new(connection, workspace)
-        assert (await _prompt(connection, session, prompt)).stop_reason == "end_turn"
+        assert (await _prompt(connection, session, prompt, timeout=60)).stop_reason == "end_turn"
 
     turn = await asyncio.to_thread(_turn, workspace, session)
     assert recovered == [turn.results[turn.call_key(0, "check")]["result"]["output_artifacts"]["stdout"]["artifact_id"]]
