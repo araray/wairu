@@ -274,6 +274,10 @@ class CouncilHistory(Stack):
         rows = [{"id": "attach", "label": "Add decision to draft"}]
         if self.audit_source:
             rows.insert(0, {"id": "audit-source", "label": "Open audited ballot"})
+        audit_rows, summary = self._audit_entries(self.audits)
+        if self.audits:
+            rows.append({"id": "ballots", "label": f"Inspect sealed ballots · {len(self.audits)} audits"})
+            rows.extend(audit_rows)
         if self.preview_plan is not None and memo["status"] in {"advisory", "unresolved"}:
             rows.append({"id": "preview-plan", "label": "Preview as session plan"})
         if self.reuse_roster is not None:
@@ -283,13 +287,8 @@ class CouncilHistory(Stack):
                 {"id": f"sources:{record['round']}", "label": f"Inspect round {record['round']} sources"}
                 for record in reversed(memo["rounds"]) if any(seat["citations"] for seat in record["seats"])
             )
-        if memo["rounds"]:
-            label = "Inspect sealed ballots"
-            if self.audits:
-                label += f" · {len(self.audits)} audits"
-            rows.append({"id": "ballots", "label": label})
-        audit_rows, summary = self._audit_entries(self.audits)
-        rows.extend(audit_rows)
+        if memo["rounds"] and not self.audits:
+            rows.append({"id": "ballots", "label": "Inspect sealed ballots"})
         rows.append({"id": "back", "label": "Back" if self.linked_from else "Back to decisions"})
         self._show_details("Council decision memo", self.memo_text + summary, rows, "Tab to scroll memo · Esc goes back")
 
