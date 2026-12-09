@@ -254,8 +254,11 @@ class TestSessionCleanup:
             call.kwargs["phase"] for call in state_mgr.checkpoint.await_args_list
             if "phase" in call.kwargs
         ]
-        assert checkpoint_phases == ["resumed", "iteration_start", "darwin"]
-        assert state_mgr.checkpoint.await_args.kwargs["iteration"] == 3
+        assert checkpoint_phases == ["resumed", "iteration_start", "completion_ready"]
+        completion = state_mgr.checkpoint.await_args.kwargs
+        assert completion["iteration"] == 3
+        assert completion["extra"]["darwin_completion"]["answer"] == "done"
+        state_mgr.reset.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_session_closed_on_dry_run(self, mock_session, mock_session_manager):
