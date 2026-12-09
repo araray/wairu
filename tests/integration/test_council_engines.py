@@ -158,7 +158,7 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
                           "--retry-request", str(pending["started_seq"]))
         else:
             trace = tmp_path / "council.jsonl"
-            memo = invoke(*launch, "--trace-file", str(trace))
+            memo = invoke(*launch, "--trace-file", str(trace), "--trace-http")
             council_id = memo["council_id"]
             timeline = invoke("timeline", council_id, "--capture", str(trace))
             stages = [row for row in timeline["events"] if row["kind"] == "seat.phase_started"]

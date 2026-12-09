@@ -18,6 +18,7 @@ from wairu.sessions.trace_council_wire import (
     validate_wire_grant_scope,
     validate_wire_passages,
 )
+from wairu.sessions.trace_provider import validate_scope
 from wairu.sessions.trace_tool_catalog import WIRE_TOOL_CATALOG, format_tool_catalog, validate_tool_catalog
 
 HTTP_KIND = "provider.transport"
@@ -195,8 +196,7 @@ class HttpProjection:
             attempt = self.attempts.get(identifier)
             if attempt is not None:
                 linked.add(identifier)
-            scope = {key: provider[key] for key in ("attempt", "round", "brief_revision", "seat", "participant")
-                     if key in provider}
+            scope = validate_scope(provider)
             if attempt and (provider["provider_request"] != attempt["request"] or scope != attempt["scope"]
                             or provider.get("http_observation") == "unsupported"):
                 raise ValueError("HTTP exchange differs from its provider attempt")
