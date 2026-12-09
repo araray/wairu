@@ -851,6 +851,8 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
                          f"· step {row['step'] + 1} · request #{row['attempt_sequence']}")
             lines.extend(f"    {line}" for line in provider_diagnostic_lines(provider_summary(row)))
     tool_rows = len(tools["by_tool"]) if tools is not None else 0
-    if row_limit is not None and max(len(members), len(routes), len(attempts), len(requests), len(upstreams), tool_rows) > row_limit:
+    rejection_rows = len(rejected["by_tool"]) if rejected else 0
+    section_sizes = (len(members), len(routes), len(attempts), len(requests), len(upstreams), tool_rows, rejection_rows)
+    if row_limit is not None and max(section_sizes) > row_limit:
         lines.append(f"Showing up to {row_limit:,} rows per section. Filter by member or generation for more.")
     return "\n".join(lines)

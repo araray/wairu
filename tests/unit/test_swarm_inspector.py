@@ -154,6 +154,31 @@ async def test_roster_can_mount_the_command_composer_after_the_first_refresh(tmp
         await run
 
 
+async def test_swarm_usage_view_preserves_totals_in_a_long_report(tmp_path, monkeypatch):
+    from tests.unit.test_avui_app import wait_for
+    from wairu.tui import swarm_inspector
+
+    report = "\n".join([
+        "Swarm usage · batch",
+        "Worker tool proposals rejected · 1",
+        *(f"Provider request diagnostic {i}" for i in range(2 * swarm_inspector._USAGE_ROW_LIMIT + 10)),
+        "Showing only the admitted report rows.",
+    ])
+    monkeypatch.setattr(swarm_inspector, "read_swarm_usage", lambda *_args, **_scope: {})
+    monkeypatch.setattr(swarm_inspector, "format_swarm_usage", lambda _data, **_limits: report)
+    inspector = SwarmInspector(SessionJournal(tmp_path), "workspace", "batch", backend=HeadlessBackend())
+    run = asyncio.create_task(inspector.app.run_until_stopped())
+    try:
+        await wait_for(lambda: inspector.root.mounted)
+        completed = Mock()
+        await inspector._open_usage({}, completed)
+        completed.assert_called_once_with(True, "")
+        assert inspector.usage_panel.children[0].export_text == report
+    finally:
+        inspector.app.stop(reason="test complete")
+        await run
+
+
 def test_batch_history_is_workspace_scoped_and_paginates_equal_timestamps(tmp_path):
     journal = SessionJournal(tmp_path)
     assert read_swarm_batch_page(journal, "workspace") == []

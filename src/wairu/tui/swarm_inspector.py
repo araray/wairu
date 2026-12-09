@@ -739,7 +739,7 @@ class SwarmInspector(AgentTaskActionService):
         await self._open_report(
             _USAGE,
             formatter=lambda report: format_swarm_usage(report, row_limit=_USAGE_ROW_LIMIT),
-            buffer_lines=2 * _USAGE_ROW_LIMIT + 10, done=done,
+            done=done,
             local=partial(asyncio.to_thread, read_swarm_usage, self.journal, self.workspace, self.batch, **scope),
             params=scope,
         )
@@ -748,12 +748,12 @@ class SwarmInspector(AgentTaskActionService):
         from wairu.sessions.swarm_recovery_view import format_swarm_recovery, read_swarm_recovery
 
         await self._open_report(
-            _RECOVERY, formatter=format_swarm_recovery, buffer_lines=4 * 128 + 64, done=done,
+            _RECOVERY, formatter=format_swarm_recovery, done=done,
             local=partial(asyncio.to_thread, read_swarm_recovery, self.journal, self.workspace, self.batch, members),
             params={"members": members},
         )
 
-    async def _open_report(self, method, *, formatter, buffer_lines, done, local, params):
+    async def _open_report(self, method, *, formatter, done, local, params):
         try:
             if self.connection is None:
                 report = await local()
@@ -765,7 +765,7 @@ class SwarmInspector(AgentTaskActionService):
                 raise ValueError("Return to the roster to open a report")
             text = TextView(
                 WidgetConfig("swarm-usage-report", focusable=True),
-                TextBuffer(TextBufferConfig(max_lines=buffer_lines, max_line_bytes=4096)),
+                TextBuffer(TextBufferConfig(max_lines=content.count("\n") + 1, max_line_bytes=4096)),
             )
             text.set_wrap(TextWrap.CHAR)
             text.set_selectable(True)
