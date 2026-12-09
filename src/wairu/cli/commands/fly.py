@@ -49,6 +49,10 @@ console = Console()
 _GOAL_DIGEST = "checkpoint_goal_digest"
 _GOAL_PREVIEW_CHARS = 200
 
+
+class AutonomousStartupError(ValueError):
+    """The selected runtime could not start the autonomous run."""
+
 # ── Think-block stripping ─────────────────────────────────────
 # Reasoning models (Qwen, DeepSeek-R1, etc.) wrap internal
 # chain-of-thought in <think>…</think> tags.  This is useful for
@@ -160,6 +164,9 @@ def fly_command(
         )
     except KeyboardInterrupt:
         console.print("\n[yellow]Autonomous operation interrupted by user[/yellow]")
+    except AutonomousStartupError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise SystemExit(2) from None
     except Exception as e:
         display_error(f"Autonomous operation failed: {e}")
         logger.exception("Fly command failed")
@@ -470,6 +477,7 @@ async def _run_autonomous(
         provider, model = _apply_persona_tier(persona, provider, model, cfg, explicit_pin=explicit_pin)
 
         research_brief = ""
+        research_checkpoint_extra = None
         if research and not dry_run:
             if state_mgr is None:
                 raise ValueError("Research needs its checkpoint store.")
@@ -484,10 +492,13 @@ async def _run_autonomous(
             )
             final_output_path = Path(plan["output"]) if plan["output"] is not None else None
             evidence_output = Path(plan["evidence_output"]) if plan["evidence_output"] is not None else None
-            await state_mgr.checkpoint(
-                session_id=resume_session_id, phase="research_started" if resume_state is None else None,
-                extra={"research_run": plan, "research_last_delivery": False, "execution_engine": execution_engine},
-            )
+            research_checkpoint_extra = {
+                "research_run": plan, "research_last_delivery": False, "execution_engine": execution_engine,
+            }
+            if resume_state is None:
+                await state_mgr.checkpoint(
+                    session_id=resume_session_id, phase="research_started", extra=research_checkpoint_extra,
+                )
             if resume_state is not None:
                 research_config = cfg.get("wairu", {}).get("research", {})
                 max_passages = research_config.get("recovered_evidence_passages", 6)
@@ -514,6 +525,8 @@ async def _run_autonomous(
             research=research,
             isolate_goals=True,
         )
+        if isinstance(problem := session.startup_error, str):
+            raise AutonomousStartupError(problem)
         if research_evidence is not None:
             async def observe_evidence(kind, query, hits):
                 research_evidence.observe(kind, query, hits)
@@ -547,6 +560,9 @@ async def _run_autonomous(
             if attempts is None:
                 attempts = FlyDarwinAttempts(state_mgr, Path.cwd(), session.session_id)
             session._darwin_attempts = attempts
+
+        if resume_state is not None and research_checkpoint_extra is not None:
+            await state_mgr.checkpoint(session_id=resume_session_id, extra=research_checkpoint_extra)
 
         if dry_run:
             # In dry run mode, just show the plan

@@ -15,6 +15,7 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
@@ -40,6 +41,33 @@ from wairu.sessions.tool_outcomes import tool_effect_ok
 
 logger = logging.getLogger(__name__)
 _EXECUTION_ENGINES = {"lite", "darwin", "auto"}
+
+
+def _llmcore_startup_message(error: Exception) -> str:
+    from llmcore import exceptions
+
+    failure_type = getattr(exceptions, "InitializationError", ())
+    if isinstance(error, failure_type):
+        if error.stage == "storage":
+            fields = [name for name in error.fields if re.fullmatch(r"storage\.[a-z_]+(?:\.[a-z_]+)*", name)]
+            if fields:
+                return f"llmcore rejected storage configuration. Check {', '.join(fields)} in the active profile."
+            return "llmcore could not open its storage. Check the configured session and vector stores."
+        hint = {
+            "configuration": "Check the active profile and its configuration sources.",
+            "providers": "Check the configured provider and its credentials.",
+            "search": "Check the configured search providers.",
+            "media": "Check the media configuration.",
+            "runtimes": "Check the runtime configuration.",
+            "routing": "Check the model routing configuration.",
+            "sessions": "Check the configured session store.",
+            "embedding": "Check the embedding provider and model.",
+            "memory": "Check the memory configuration.",
+            "grimoire": "Check the configured Grimoire layers and required spells.",
+        }.get(error.stage)
+        if hint is not None:
+            return f"llmcore could not initialize {error.stage}. {hint}"
+    return "llmcore could not start. Check the active profile and installed dependencies."
 
 
 class SessionManager:
@@ -128,6 +156,8 @@ class SessionManager:
         )
 
         await session.initialize()
+        if session.startup_error is not None:
+            return session
 
         # Save session metadata
         await self._save_session_metadata(
@@ -375,6 +405,7 @@ class AutonomousSession:
         self._iteration = 0
         self._total_cost = 0.0
         self._llmcore: Optional[Any] = None
+        self._llmcore_startup_error: str | None = None
         self._darwin_manager: Optional[Any] = None
         self._darwin_unavailable_reason: Optional[str] = None
         self._darwin_pending_tool_approval: list[dict[str, Any]] = []
@@ -468,6 +499,15 @@ class AutonomousSession:
         """Effective execution engine for this session."""
         return self._execution_engine
 
+    @property
+    def startup_error(self) -> str | None:
+        """Report an unavailable required runtime before an iteration can start."""
+        if self._llmcore_startup_error is not None:
+            return self._llmcore_startup_error
+        if self._requested_execution_engine == "darwin":
+            return self._darwin_unavailable_reason
+        return None
+
     # ------------------------------------------------------------------
     # Initialisation
     # ------------------------------------------------------------------
@@ -512,6 +552,8 @@ class AutonomousSession:
 
         # 2. Initialize LLMCore for actual LLM calls (shares the grimoire).
         await self._init_llmcore()
+        if self.startup_error is not None:
+            return
 
         # 2b. Load the F3 project context (WAIRU.md) once; it is appended
         # to every system prompt built for this session.
@@ -530,6 +572,8 @@ class AutonomousSession:
         # LLMCore is available because the manager shares LLMCore's providers,
         # storage, memory, tracing, prompts, and config.
         await self._init_darwin_manager()
+        if self.startup_error is not None:
+            return
 
         # 5. Initialize GoalManager for goal decomposition + progress
         await self._init_goal_manager()
@@ -796,6 +840,7 @@ class AutonomousSession:
 
     async def _init_llmcore(self) -> None:
         """Initialize LLMCore for LLM calls (sharing the grimoire instance)."""
+        self._llmcore_startup_error = None
         try:
             from llmcore.api import LLMCore
 
@@ -842,10 +887,12 @@ class AutonomousSession:
                 self._llmcore = await LLMCore.create(**create_kwargs)
             self._init_grimoire_prompt_registry()
             logger.info("LLMCore initialized for autonomous session")
-        except ImportError as e:
-            logger.warning(f"llmcore not available for autonomous mode: {e}")
+        except ImportError:
+            self._llmcore_startup_error = "llmcore could not be imported. Check the active Wairu installation."
         except Exception as e:
-            logger.warning(f"Failed to initialize LLMCore for autonomous mode: {e}")
+            self._llmcore_startup_error = _llmcore_startup_message(e)
+        if self._llmcore_startup_error is not None:
+            logger.warning("%s", self._llmcore_startup_error)
 
     async def _init_darwin_manager(self) -> None:
         """Initialize llmcore's Darwin enhanced agent manager when requested."""
@@ -897,7 +944,10 @@ class AutonomousSession:
             self._darwin_unavailable_reason = None
             logger.info("Darwin execution engine initialized")
         except Exception as e:
-            self._set_darwin_unavailable(f"Darwin manager initialization failed: {e}")
+            logger.debug("Darwin manager initialization failed (%s)", type(e).__name__)
+            self._set_darwin_unavailable(
+                "Darwin could not initialize with the active configuration. Check the engine and Grimoire settings."
+            )
 
     def _ensure_darwin_observability(self) -> Optional[Any]:
         """Create a llmcore observability bridge for Darwin runs."""
@@ -2015,21 +2065,15 @@ class AutonomousSession:
                 # No LLM configured at all — do not emit silent empty
                 # iterations that look like progress.  Surface it loudly and
                 # stop, rather than "completing" the goal with no work done.
-                logger.error(
-                    "No language model is configured (llmcore unavailable); "
-                    "cannot run the goal. Check the provider/model and API key."
-                )
+                message = self.startup_error or "No language model is configured. Check the provider, model and credentials."
+                logger.error("%s", message)
                 result = {
                     "iteration": self._iteration,
                     "phase": "error",
-                    "response": (
-                        "No language model is configured, so the goal cannot "
-                        "run. Set a provider and model whose API key is "
-                        "exported, then retry."
-                    ),
-                    "goal_complete": True,
+                    "response": message,
+                    "goal_complete": False,
                     "needs_escalation": True,
-                    "escalation_message": "No LLM configured; aborting run.",
+                    "escalation_message": message,
                     "cost": 0.0,
                     "engine": "lite",
                     "provider": self.provider,
@@ -2365,7 +2409,7 @@ class AutonomousSession:
 
     def _darwin_unavailable_result(self) -> dict:
         """Build a standard iteration result for unavailable Darwin execution."""
-        message = self._darwin_unavailable_reason or "Darwin execution engine unavailable"
+        message = self.startup_error or self._darwin_unavailable_reason or "Darwin execution engine unavailable"
         return {
             "iteration": self._iteration,
             "phase": "error",
