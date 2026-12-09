@@ -747,7 +747,7 @@ def swarm_batch_events(db, receipt, member, *, through=None):
         raise ValueError("Unknown member in this swarm")
     roster, starts = _batch_timeline(rows, size, batch)
     marker = manifest.get("operator_submission", {})
-    if checks := manifest.get("fresh_draft_checks"):
+    if checks := {**manifest.get("fresh_draft_checks", {}), **manifest.get("continued_draft_checks", {})}:
         operator_admission(manifest, workspace)
         selected = [{"member": ordinal, "check": checks[str(ordinal)]["check"],
                      **({"check_base": True} if checks[str(ordinal)].get("check_base") else {})}

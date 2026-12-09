@@ -388,6 +388,24 @@ def pin_board_draft_checks(manager, selections):
             for assignment, name in selections.items()}
 
 
+def pin_foreground_draft_checks(manager, selections):
+    """Pin owner-selected checks before a fresh or continued writer is chosen."""
+    pins = {}
+    with manager.coordinator.claim(wait_seconds=10):
+        for assignment, name in selections.items():
+            current = manager.show(assignment)
+            if current["state"] != "ready":
+                raise ValueError("A foreground draft check requires an active managed worktree")
+            recovery = current.get("recovered_draft")
+            if recovery and name != recovery["check"]:
+                raise ValueError("A recovered writer must use the original draft check")
+            digest, _ = _profile_check(current, name)
+            base = current["base"]
+            pins[assignment] = {"assignment": assignment, "base": base, "head": base, "check": name,
+                                "profile_sha256": digest, **({"check_base": True} if recovery else {})}
+    return pins
+
+
 def valid_profile_draft_pin(pin):
     return (isinstance(pin, dict) and pin.keys() - {"check_base"} == {"assignment", "base", "head", "check", "profile_sha256"}
             and pin.get("check_base", True) is True

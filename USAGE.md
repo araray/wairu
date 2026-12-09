@@ -10528,6 +10528,19 @@ grant. Reviewers can still complete without changes. Wairu records the
 starting checkout and the edit requirement in the approved batch and
 reuses them after a restart.
 
+To check the draft after edits, add a named check from the worktree's
+pinned verifier profile to the chat grant.
+
+```text
+/swarm on --worktree ASSIGNMENT_ID --require-edit ASSIGNMENT_ID --draft-check ASSIGNMENT_ID=CHECK
+```
+
+The approval shows the selected check. The writer gets its diagnostic
+output after an edit. Delivery requires the passing verdict for the
+current edited checkout. When continuing a checked writer, keep a
+draft-check grant for that worktree. The check can also use `@all` to
+run every entry in the pinned profile.
+
 By default, a Lite writer that finishes two tool-using iterations
 without a required edit receives a focused retry. Set
 `required_edit_read_limit_turns` in `[wairu.subagents]` to change that

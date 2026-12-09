@@ -2884,8 +2884,8 @@ class REPLCommandHandler:
                             draft_checks[assignment] = check
                         else:
                             raise ValueError("Unknown or incomplete /swarm on option. See /help swarm.")
-                    if required_edits and not self.session._record_coding_turns:
-                        raise ValueError("Use wairu run --record-turns --engine lite for required worktree edits.")
+                    if (required_edits or draft_checks) and not self.session._record_coding_turns:
+                        raise ValueError("Use wairu run --record-turns --engine lite for required edits or draft checks.")
                     preset = None
                     if preset_selector is not None:
                         from wairu.sessions.swarm_presets import resolve_swarm_preset
@@ -2900,13 +2900,16 @@ class REPLCommandHandler:
 
                     check_pins = None
                     if draft_checks:
-                        from wairu.sessions.worktree_verifiers import pin_board_draft_checks
+                        from wairu.sessions.worktree_verifiers import pin_board_draft_checks, pin_foreground_draft_checks
                         from wairu.sessions.worktrees import Worktrees
 
-                        if not board or draft_checks.keys() - set(worktrees) or not swarm.dispatcher.supports_board_proposals():
-                            raise ValueError("Grant the managed worktree and a recorded board before selecting a draft check.")
+                        if draft_checks.keys() - set(worktrees):
+                            raise ValueError("Grant each managed worktree before selecting its draft check.")
+                        if board and not swarm.dispatcher.supports_board_proposals():
+                            raise ValueError("Board draft checks require recorded board proposal support.")
+                        pin_checks = pin_board_draft_checks if board else pin_foreground_draft_checks
                         check_pins = await asyncio.to_thread(
-                            lambda: pin_board_draft_checks(Worktrees(swarm.journal, Path.cwd()), draft_checks),
+                            lambda: pin_checks(Worktrees(swarm.journal, Path.cwd()), draft_checks),
                         )
                     secondary = getattr(self.session, "worker_route", None)
                     if preset or (routes and secondary not in routes):
@@ -2918,7 +2921,7 @@ class REPLCommandHandler:
                         **({"roles": roles} if roles else {}),
                         **({"worktree_grants": worktrees} if worktrees else {}),
                         **({"required_edit_worktrees": required_edits} if required_edits else {}),
-                        **({"board_draft_checks": check_pins} if check_pins else {}),
+                        **({("board_draft_checks" if board else "foreground_draft_checks"): check_pins} if check_pins else {}),
                         **({"allow_peers": True} if allow_peers else {}),
                         **({"peer_group": peer_group} if peer_group else {}),
                         **({"task_board": {"id": board, "version": BOARD_PROTOCOL}} if board else {}),

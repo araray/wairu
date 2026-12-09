@@ -620,6 +620,22 @@ def _validate_fresh_draft_checks(body):
         raise ValueError("Invalid pinned profile check for a fresh writer")
 
 
+def _validate_continued_draft_checks(body, *, excluded=()):
+    checks = body["continued_draft_checks"]
+    sources = continuation_records(body)
+    continued = {
+        str(i): binding for i, binding in enumerate(member_worktrees(body)[:len(sources)], 1)
+        if binding and "checkpoint" in binding
+    }
+    if (not isinstance(checks, dict) or not checks or checks.keys() - continued.keys()
+            or checks.keys() & set(excluded)
+            or any(not valid_profile_draft_pin(pin) or "check_base" in pin
+                   or (pin["assignment"], pin["base"], pin["head"]) != (
+                       continued[position]["assignment"], continued[position]["base"], continued[position]["checkpoint"]["head"],
+                   ) for position, pin in checks.items())):
+        raise ValueError("Invalid pinned profile check for a continued writer")
+
+
 def operator_admission(body, workspace):
     commits = reviewed_commits(body)
     if "worker_replay_scope" in body and (
@@ -630,7 +646,7 @@ def operator_admission(body, workspace):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
-                          "continued_draft_checks", "worker_generation_budget", "opening_sources"}:
+                          "worker_generation_budget", "opening_sources"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "foreground_required_edits" in body:
             member_worktrees(body)
@@ -638,13 +654,28 @@ def operator_admission(body, workspace):
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
                           "required_edit_count_uncapped_turns"}:
             raise ValueError("A saved required edit needs an operator submission or a recorded foreground grant")
-        if "fresh_draft_checks" in body:
+        if "foreground_draft_checks" in body:
+            effect = body.get("parent_effect")
+            if (body["foreground_draft_checks"] is not True or "spec_board" in body
+                    or not isinstance(effect, dict) or "turn" not in effect
+                    or {"goal", "workflow", "root_batch"} & effect.keys()
+                    or not (body.get("fresh_draft_checks") or body.get("continued_draft_checks"))):
+                raise ValueError("Foreground draft checks require a recorded coding parent and checked worktree members")
+            if "fresh_draft_checks" in body:
+                _validate_fresh_draft_checks(body)
+            if "continued_draft_checks" in body:
+                _validate_continued_draft_checks(body)
+        elif "continued_draft_checks" in body:
+            raise ValueError("Continued draft checks require an operator submission or a recorded foreground grant")
+        elif "fresh_draft_checks" in body:
             if "spec_board" not in body or "board_tasks" not in body.get("parent_effect", {}):
                 raise ValueError("Draft checks require an approved board writer or operator submission")
             _validate_fresh_draft_checks(body)
         return None
     if "foreground_required_edits" in body:
         raise ValueError("Operator and foreground required edits use separate admission records")
+    if "foreground_draft_checks" in body:
+        raise ValueError("Operator and foreground draft checks use separate admission records")
     marker = body["operator_submission"]
     if isinstance(marker, dict) and marker.get("version") == 2:
         from wairu.sessions.tower_missions import validate_launch
@@ -750,20 +781,9 @@ def operator_admission(body, workspace):
             raise ValueError("Invalid pinned profile check for a fresh writer")
         _validate_fresh_draft_checks(body)
     if "continued_draft_checks" in body:
-        checks = body["continued_draft_checks"]
-        sources = continuation_records(body)
-        continued = {
-            str(i): binding for i, binding in enumerate(member_worktrees(body)[:len(sources)], 1)
-            if binding and "checkpoint" in binding
-        }
-        if (marker["version"] != 4 or not isinstance(checks, dict) or not checks or checks.keys() - continued.keys()
-                or checks.keys() & bound_verifications(marker).keys()
-                or any(not valid_profile_draft_pin(pin) or "check_base" in pin
-                       or (pin["assignment"], pin["base"], pin["head"]) != (
-                           continued[position]["assignment"], continued[position]["base"],
-                           continued[position]["checkpoint"]["head"],
-                       ) for position, pin in checks.items())):
+        if marker["version"] != 4:
             raise ValueError("Invalid pinned profile check for a continued writer")
+        _validate_continued_draft_checks(body, excluded=bound_verifications(marker))
     if "resume_draft_check" in marker:
         selection = marker["resume_draft_check"]
         pin = body.get("continued_draft_checks", {}).get("1", {})

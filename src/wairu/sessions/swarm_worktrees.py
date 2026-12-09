@@ -220,6 +220,10 @@ def worktree_binding_digest(manifest):
     if "foreground_required_edits" in manifest:
         packet.update(foreground_required_edits=manifest["foreground_required_edits"],
                       required_edit_baselines=manifest.get("required_edit_baselines", {}))
+    if "foreground_draft_checks" in manifest:
+        packet.update(foreground_draft_checks=manifest["foreground_draft_checks"],
+                      fresh_draft_checks=manifest.get("fresh_draft_checks", {}),
+                      continued_draft_checks=manifest.get("continued_draft_checks", {}))
     return contract_digest(packet)
 
 
@@ -229,7 +233,7 @@ def member_worktrees(manifest):
     baseline = manifest.get("goal_worktree_baseline")
     if bindings is None:
         if any(key in manifest for key in ("worktree_binding", "goal_worktree_handoff", "goal_worktree_baseline",
-                                           "foreground_required_edits")):
+                                           "foreground_required_edits", "foreground_draft_checks")):
             raise ValueError("Missing worktree assignments")
         return []
     if (

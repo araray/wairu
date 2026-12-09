@@ -53,7 +53,7 @@ def validate_swarm_scope(scope, session):
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
-                "board_draft_checks", "required_edit_worktrees"}
+                "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
@@ -92,6 +92,10 @@ def validate_swarm_scope(scope, session):
             raise ValueError("Task proposals require the recorded guarded board grant")
     if "board_draft_checks" in scope:
         validate_board_draft_grants(scope["board_draft_checks"], scope.get("worktree_grants"), scope.get("task_proposals"))
+    if "foreground_draft_checks" in scope:
+        validate_foreground_draft_grants(scope["foreground_draft_checks"], scope.get("worktree_grants"))
+        if {"board_draft_checks", "task_board"} & scope.keys():
+            raise ValueError("Choose foreground or board draft check grants")
     if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
            for key in grants):
         raise ValueError("Invalid recorded swarm grants")
@@ -160,6 +164,30 @@ def validate_board_draft_grants(pins, grants, protocol):
 def board_draft_bindings(bindings, grants):
     return {str(i): grants[row["assignment"]] for i, row in enumerate(bindings, 1)
             if row and row["assignment"] in grants}
+
+
+def validate_foreground_draft_grants(pins, grants):
+    from wairu.sessions.worktree_verifiers import valid_profile_draft_pin
+
+    if (not isinstance(pins, dict) or not pins or not grants or pins.keys() - set(grants)
+            or any(not valid_profile_draft_pin(pin) or pin["assignment"] != assignment
+                   or pin["head"] != pin["base"] for assignment, pin in pins.items())):
+        raise ValueError("Foreground draft checks require named profile checks on explicitly granted worktrees.")
+
+
+def foreground_draft_bindings(bindings, grants):
+    from wairu.sessions.worktree_verifiers import continue_profile_draft_pin
+
+    fresh, continued = {}, {}
+    for ordinal, binding in enumerate(bindings, 1):
+        if binding and (pin := grants.get(binding["assignment"])):
+            if binding["base"] != pin["base"]:
+                raise ValueError("The selected writer's original draft check base changed")
+            if "checkpoint" in binding:
+                continued[str(ordinal)] = continue_profile_draft_pin(pin, binding)
+            else:
+                fresh[str(ordinal)] = pin
+    return fresh, continued
 
 
 def swarm_effect(turn, step, call, batch=None):
@@ -270,6 +298,14 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             )
             if list(positions) != opened.get("foreground_required_edits", []):
                 raise ValueError("Required writer positions differ from the recorded parent grant")
+        if "foreground_draft_checks" in scope or "foreground_draft_checks" in opened:
+            fresh, continued = foreground_draft_bindings(
+                member_worktrees(opened), scope.get("foreground_draft_checks", {}),
+            )
+            if bool(fresh or continued) != opened.get("foreground_draft_checks", False) or (
+                fresh != opened.get("fresh_draft_checks", {}) or continued != opened.get("continued_draft_checks", {})
+            ):
+                raise ValueError("Draft checks differ from the recorded foreground grant")
         index = reviewed_index(opened)
         selection = scope.get("code_index")
         collection, generation = parse_review_index(selection) if selection is not None else (None, None)

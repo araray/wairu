@@ -207,7 +207,8 @@ class SwarmReceipts(JournalWriter):
                     i = int(position) - 1
                     binding = worktrees[i]
                     require_draft_verifier(db, self.journal, binding, pin)
-                    if selected_check is not None:
+                    if selected_check is not None or body.get("foreground_draft_checks") is True:
+                        # The explicit foreground selection is checked against its parent grant below.
                         continue
                     batch, ordinal = member_ref(body["continuations"][i]["source_id"])
                     prior = db.execute(

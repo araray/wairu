@@ -54,6 +54,19 @@ async def add(self, kind, key, **body):
 
 RecordedWorkerTurn.add = add
 
+if os.getenv("CUT_FOREGROUND_FAILED_CHECK"):
+    from wairu.sessions.journal import SessionJournal
+
+    append = SessionJournal.append
+
+    def cut_after_failed_check(self, **kwargs):
+        receipt = append(self, **kwargs)
+        if kwargs["kind"] == "draft_check.settled" and kwargs["body"]["state"] == "failed":
+            os.killpg(os.getpid(), signal.SIGKILL)
+        return receipt
+
+    SessionJournal.append = cut_after_failed_check
+
 if busy_settlement := os.getenv("BUSY_DRAFT_SETTLEMENT"):
     import sqlite3
     from wairu.sessions.journal import SessionJournal
@@ -3679,8 +3692,10 @@ def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, mon
         ]
 
 
-@pytest.mark.parametrize("restart", [False, True], ids=["continue-unchanged-writer", "recover-focused-turn"])
-def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkeypatch, restart):
+@pytest.mark.parametrize(("restart", "checked"), [(False, False), (True, False), (False, True), (True, True)],
+                         ids=["continue-unchanged-writer", "recover-focused-turn", "check-continued-writer",
+                              "recover-failed-check-feedback"])
+def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkeypatch, restart, checked):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -3742,12 +3757,23 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                 assert "patch_file" not in names
                 return "Observer finished. GOAL_COMPLETE"
             self.writer_calls += 1
-            if fixture.native_feedback(messages, "foreground-edit"):
+            if pair := fixture.native_feedback(messages, "foreground-repair"):
+                assert json.loads(pair[-1][1])["draft_check"]["state"] == "passed"
+                return "Repaired the file and passed the check. GOAL_COMPLETE"
+            if pair := fixture.native_feedback(messages, "foreground-edit"):
+                if checked:
+                    verdict = json.loads(pair[-1][1])["draft_check"]
+                    assert verdict["state"] == "failed" and "Answer must be confirmed" in json.dumps(verdict)
+                    return "foreground-repair", "patch_file", {
+                        "path": "answer.txt", "old_string": "unverified update", "new_string": "confirmed update",
+                    }
                 return "Updated the exact file. GOAL_COMPLETE"
             if (restart or any(instruction in user for user in users)) and "Wairu has recorded no successful edit" in users[-1]:
                 assert "patch_file" in names
+                assert "run_command" not in names
                 return "foreground-edit", "patch_file", {
-                    "path": "answer.txt", "old_string": "original", "new_string": "confirmed update",
+                    "path": "answer.txt", "old_string": "original",
+                    "new_string": "unverified update" if checked else "confirmed update",
                 }
             return "I say the update is complete. GOAL_COMPLETE"
 
@@ -3767,10 +3793,22 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             assert not expired and code == 0, (output, error)
             return json.loads(output)
 
-        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt")
+        verifier = ()
+        if checked:
+            path = tmp_path / "verifier.toml"
+            invocations = tmp_path / "verifier-invocations.txt"
+            argv = [sys.executable, "-c", "import sys\nfrom pathlib import Path\n"
+                    "with open(sys.argv[1], 'a') as out: print('checked', file=out)\n"
+                    "assert Path('answer.txt').read_bytes() == b'confirmed update' + bytes([10]), 'Answer must be confirmed'",
+                    str(invocations)]
+            path.write_text(f"version=1\n[[checks]]\nname=\"confirmed-answer\"\nargv={json.dumps(argv)}\ntimeout_seconds=10\n")
+            verifier = ("--require-verification", "--verifier-profile", str(path))
+        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt", *verifier)
         script.assignment = assignment["assignment"]
         grant = f"/swarm on --worktree {script.assignment} --require-edit {script.assignment}"
-        cut = {"CUT_REQUIRED_EDIT_RETRY": "1"} if restart else {}
+        if checked:
+            grant += f" --draft-check {script.assignment}=confirmed-answer"
+        cut = {("CUT_FOREGROUND_FAILED_CHECK" if checked else "CUT_REQUIRED_EDIT_RETRY"): "1"} if restart else {}
         with Peer([*launch, "--record-turns", "--session", "owner"], {**env, **cut}, origin, 60,
                   tmp_path / "foreground-terminal.log") as peer:
             peer.terminal(b"Enter sends")
@@ -3783,7 +3821,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             peer.send(b"/allow 1\r")
             if restart:
                 assert peer.process.wait(timeout=45) == -signal.SIGKILL
-                assert script.writer_calls == 1 and script.observer_calls == 1
+                assert script.writer_calls == 1 + int(checked) and script.observer_calls == 1
             else:
                 peer.terminal(b"FOREGROUND_UNCHANGED")
                 initial = cli("swarm", "status", script.first_batch)
@@ -3807,12 +3845,12 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                 peer.terminal(b"FOREGROUND_DELIVERED")
 
         assert not script.failures and script.observer_calls == 1
-        assert script.writer_calls == (3 if restart else 5)
+        assert script.writer_calls == (3 if restart else 5) + int(checked)
         assert (checkout / "answer.txt").read_text() == "confirmed update\n"
         assert (origin / "answer.txt").read_text() == "original\n"
         latest = cli("swarm", "status", cli("swarm", "list")[0]["id"])
         [writer] = [member for member in latest["members"] if member.get("required_edit")]
-        assert writer["result"]["worktree_writes"] == 1 and writer["state"] == "completed"
+        assert writer["result"]["worktree_writes"] == 1 + int(checked) and writer["state"] == "completed"
         assert writer["agent_id"] == f"{script.first_batch}/2"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         opened = journal.events(str(origin), "swarm", latest["batch_id"], limit=1)[0]["body"]
@@ -3831,6 +3869,22 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             assert latest["generation"] == 2 and opened["required_edit_retry_turns"] == 1
         else:
             assert opened["member_worktrees"][0]["checkpoint"] == initial["members"][1]["result"]["worktree_checkpoint"]
+        if checked:
+            assert writer["result"]["verified_draft"]["state"] == "passed"
+            kind = "fresh_draft_checks" if restart else "continued_draft_checks"
+            [pin] = opened[kind].values()
+            assert pin == parent["swarm_scope"]["foreground_draft_checks"][script.assignment]
+            unchecked = {key: value for key, value in opened.items()
+                         if key not in {"foreground_draft_checks", "fresh_draft_checks", "continued_draft_checks"}}
+            unchecked["worktree_binding"] = worktree_binding_digest(unchecked)
+            with journal.transaction() as db, pytest.raises(ValueError, match="Draft checks differ"):
+                coding_parent_start(db, owner, effect, opened=unchecked)
+            with journal.transaction() as db:
+                states = [json.loads(row[0])["state"] for row in db.execute(
+                    "SELECT body FROM events WHERE kind='draft_check.settled' ORDER BY rowid"
+                )]
+            assert states == ["failed", "passed"]
+            assert invocations.read_text().splitlines() == ["checked", "checked"]
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered-dirty", "guarded-committed"])

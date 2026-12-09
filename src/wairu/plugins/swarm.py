@@ -48,7 +48,13 @@ from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_file
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_parent import (
-    board_draft_bindings, recorded_swarm_result, require_parent_effect, validate_board_draft_grants, validate_swarm_scope,
+    board_draft_bindings,
+    foreground_draft_bindings,
+    recorded_swarm_result,
+    require_parent_effect,
+    validate_board_draft_grants,
+    validate_foreground_draft_grants,
+    validate_swarm_scope,
 )
 from wairu.sessions.swarm_nested import (
     TOOL as NESTED_REVIEW_TOOL,
@@ -264,6 +270,7 @@ class LocalSwarm:
         self.worktree_grants: tuple[str, ...] = ()
         self.required_edit_worktrees: tuple[str, ...] = ()
         self.board_draft_checks: dict = {}
+        self.foreground_draft_checks: dict = {}
         self.code_index: str | None = None
         self.dispatcher = dispatcher
         self.plugin = plugin
@@ -348,6 +355,7 @@ class LocalSwarm:
         worktree_grants: list[str] | None = None,
         required_edit_worktrees: list[str] | None = None,
         board_draft_checks: dict | None = None,
+        foreground_draft_checks: dict | None = None,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
         worker_preset: dict | None = None,
@@ -451,6 +459,10 @@ class LocalSwarm:
                 raise ValueError("Task proposals require an enrolled board and native feedback without tool hooks")
         if enabled and board_draft_checks is not None:
             validate_board_draft_grants(board_draft_checks, worktree_grants, task_proposals)
+        if enabled and foreground_draft_checks is not None:
+            validate_foreground_draft_grants(foreground_draft_checks, worktree_grants)
+            if not self.dispatcher.coding_loop or task_board:
+                raise ValueError("Foreground draft checks require the recorded Lite coding loop outside a task board")
         pins = {}
         for selector in roles or []:
             bound = bind_worker(self.runtime, selector)
@@ -502,6 +514,7 @@ class LocalSwarm:
         self.worktree_grants = tuple(dict.fromkeys(worktree_grants or [])) if enabled else ()
         self.required_edit_worktrees = tuple(required_edit_worktrees or ()) if enabled else ()
         self.board_draft_checks = deepcopy(board_draft_checks or {}) if enabled else {}
+        self.foreground_draft_checks = deepcopy(foreground_draft_checks or {}) if enabled else {}
         self.code_index = code_index if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
         self.allow_fork = enabled and allow_fork
@@ -709,6 +722,9 @@ class LocalSwarm:
             lines.append("Granted roles: " + ", ".join(self.role_grants))
         if self.required_edit_worktrees:
             lines.append("Required edits for worktrees " + ", ".join(self.required_edit_worktrees))
+        if self.foreground_draft_checks:
+            checks = ", ".join(f"{assignment}={pin['check']}" for assignment, pin in self.foreground_draft_checks.items())
+            lines.append(f"Worktree draft checks {checks}")
         if self.allow_peers:
             lines.append("New batches can exchange peer observations.")
         if self.peer_group:
@@ -930,6 +946,7 @@ class LocalSwarm:
             **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
             **({"required_edit_worktrees": list(self.required_edit_worktrees)} if self.required_edit_worktrees else {}),
             **({"board_draft_checks": deepcopy(self.board_draft_checks)} if self.board_draft_checks else {}),
+            **({"foreground_draft_checks": deepcopy(self.foreground_draft_checks)} if self.foreground_draft_checks else {}),
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
@@ -1003,8 +1020,12 @@ class LocalSwarm:
         _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
                        arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
                        minimum=1)
-        if self.required_edit_worktrees:
-            return {**arguments, "required_edit_worktrees": list(self.required_edit_worktrees)}
+        if self.required_edit_worktrees or self.foreground_draft_checks:
+            return {
+                **arguments,
+                **({"required_edit_worktrees": list(self.required_edit_worktrees)} if self.required_edit_worktrees else {}),
+                **({"draft_checks": deepcopy(self.foreground_draft_checks)} if self.foreground_draft_checks else {}),
+            }
         return None
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
@@ -1243,6 +1264,9 @@ class LocalSwarm:
                 binding = member_worktrees(manifest)[ordinal - 1]
                 if binding["assignment"] not in self.worktree_grants:
                     raise ValueError("Grant the original worktree assignment before continuing its writer")
+                if (not operator and manifest.get("foreground_draft_checks") and admitted_draft_check(manifest, ordinal)
+                        and binding["assignment"] not in self.foreground_draft_checks):
+                    raise ValueError("Grant a draft check on the original worktree before continuing its checked writer")
                 if roster.get("budget_id") != budget_id or bool(roster.get("worker_transport")) != self.guarded_streams:
                     raise ValueError("Continue a writer under its original transport and budget")
                 draft = (verifications or {}).get(str(position), {}).get("draft_failure")
@@ -1800,6 +1824,26 @@ class LocalSwarm:
                 fresh_draft_checks = (board_draft_bindings(worktree_manifest.get("member_worktrees", ()), self.board_draft_checks)
                                       if spec_board else {})
                 continued_draft_checks = {}
+                if self.foreground_draft_checks and not _operator_submission:
+                    fresh_draft_checks, continued_draft_checks = foreground_draft_bindings(
+                        worktree_manifest.get("member_worktrees", ()), self.foreground_draft_checks,
+                    )
+                    if fresh_draft_checks or continued_draft_checks:
+                        if not _parent_effect or "turn" not in _parent_effect or workflow_review or goal_round or nested_parent:
+                            raise ValueError("Worktree draft checks require a recorded foreground Lite call")
+                        from wairu.sessions.worktree_verifiers import pin_profile_draft_check
+
+                        for position, expected in fresh_draft_checks.items():
+                            checkout = checkout_mounts[int(position)]
+                            pin = await asyncio.to_thread(pin_profile_draft_check, checkout.worktrees, checkout.binding,
+                                                         expected["check"])
+                            if pin != expected:
+                                raise ValueError("The approved foreground draft check changed before launch")
+                        worktree_manifest["foreground_draft_checks"] = True
+                        worktree_manifest["worktree_binding"] = worktree_binding_digest({
+                            **worktree_manifest, "fresh_draft_checks": fresh_draft_checks,
+                            "continued_draft_checks": continued_draft_checks,
+                        })
                 if _operator_submission and checkout_mounts:
                     from wairu.sessions.worktree_verifiers import pin_profile_draft_check
 
