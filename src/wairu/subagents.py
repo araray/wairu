@@ -61,6 +61,7 @@ from wairu.sessions.signals import (
     strip_worker_control_tokens,
     worker_can_continue_after_tool_limit,
     worker_escalation,
+    worker_reports_hosted_limit,
     worker_requested_file_edit_access,
 )
 from wairu.sessions.spending import BudgetGuard
@@ -902,6 +903,9 @@ class SubagentRunner:
                 and turns < iteration_limit
                 and (can_continue_after_cutoff or reported_missing_editor)
             )
+            if (escalation is not None and turn.darwin_limit_reason and has_worktree_editor
+                    and turn_admission.get("darwin_continuation_admitted") and turns < iteration_limit):
+                continue_after_limit = worker_reports_hosted_limit(escalation)
             if continue_after_limit:
                 escalate = False
             if required_reads and complete:
@@ -1028,7 +1032,7 @@ class SubagentRunner:
             if text.strip():
                 result.summary = strip_worker_control_tokens(text) if continue_after_limit else text.strip()
             message = self._continuation
-            if turn.tool_round_limit_reached is not None and (focused_continuation or continue_after_limit):
+            if continue_after_limit or (turn.tool_round_limit_reached is not None and focused_continuation):
                 from wairu.integrations.grimoire_runtime import bundled_runtime
 
                 message = bundled_runtime().render(
@@ -1038,6 +1042,9 @@ class SubagentRunner:
                 if continue_after_limit and reported_missing_editor:
                     message += ("\n\nThe tools for your original worktree are available in this iteration. "
                                 "Use the saved evidence to make the next small edit within your assigned paths.")
+                if turn.darwin_limit_reason:
+                    message += ("\n\nDarwin reached its per-turn limit. Continue on the admitted worktree. "
+                                "Use the settled source to make the next authorized change, then verify it.")
             if finding_instruction:
                 message = f"{message}\n\n{finding_instruction}"
 
@@ -1150,6 +1157,7 @@ class SubagentRunner:
                         required_edit_reverted=receipts.closed.get("required_edit_reverted", False),
                         checked_summary_finish=receipts.checked_summary_finish,
                         darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
+                        darwin_limit_reason=receipts.closed.get("darwin_limit_reason"),
                     ), receipts.closed["output_pin"], receipts.opened)
             if require_unchanged_checkout and not receipts.effects:
                 if not await asyncio.to_thread(self._checkout.matches_required_edit_baseline):
@@ -1259,6 +1267,8 @@ class SubagentRunner:
                                    **({"read_evidence": evidence} if evidence is not None else {}),
                                    **({"finding_evidence": result.finding_evidence} if result.finding_evidence else {}),
                                    **({"darwin_host_handoff": True} if result.darwin_host_handoff else {}),
+                                   **({"darwin_limit_reason": result.darwin_limit_reason}
+                                      if result.darwin_limit_reason else {}),
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"required_edit_reverted": True} if result.required_edit_reverted else {}),
                                    **({"tool_round_limit_reached": reached}

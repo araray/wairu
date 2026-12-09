@@ -446,6 +446,7 @@ max_phase_input_tokens = 0  # Estimated native input cap before sending. Require
 phase_steering = true  # Deliver an owner instruction at the next recorded phase.
 follow_history_bytes = 16384  # Cap the evidence presented to a continued Darwin worker.
 turn_history_bytes = 16384  # Carry evidence across turns within the same Darwin assignment. Zero disables.
+continue_after_limit = true  # Let a writer continue after a reported inner limit while a Swarm turn remains.
 show_tool_budget = true  # Include the remaining allowances in each native tool decision.
 show_spend_availability = true  # Include the shared balance observed before a budgeted phase.
 reserve_edit_tool_positions = 1  # Protect native calls for a required edit. Zero disables the reserve.

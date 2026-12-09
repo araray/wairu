@@ -561,6 +561,7 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
 
 
 def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
+    from wairu.sessions.signals import worker_escalation, worker_reports_hosted_limit
     from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
 
     pending = None
@@ -570,7 +571,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
             """SELECT e.kind,json_extract(e.body,'$.read_evidence.verified') AS read_evidence_verified,
                       json_extract(e.body,'$.finding_evidence') AS finding_evidence,
                       json_extract(e.body,'$.tool_stop') AS tool_stop,
-                      json_type(e.body,'$.draft_repair') AS draft_repair
+                      json_type(e.body,'$.draft_repair') AS draft_repair,
+                      json_type(e.body,'$.darwin_limit_reason') AS darwin_limit_reason
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
             (turn.id, worker.workspace, worker.parent),
@@ -583,7 +585,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
                 report = json.loads(last["finding_evidence"])
                 if valid_finding_report(report, worker.finding_policy) and not findings_pass(report):
                     pending = SAVED_FINDING_CHECK
-            if last["tool_stop"] == TOOL_REJECTED or (worker.checkout and last["draft_repair"] == "object"):
+            if (last["tool_stop"] == TOOL_REJECTED or (worker.checkout and last["draft_repair"] == "object")
+                    or (worker.engine and last["darwin_limit_reason"] == "text")):
                 try:
                     turn.load_in(db)
                     if turn.closed.get("draft_repair") and turn.allows_draft_repair():
@@ -595,6 +598,10 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
                     return None
                 if pending != SAVED_DRAFT_REPAIR and turn.boundary_argument_issue():
                     pending = SAVED_ARGUMENT_REPAIR
+                if (pending is None and turn.opened.get("darwin_continuation_admitted")
+                        and turn.closed.get("darwin_limit_reason")
+                        and worker_reports_hosted_limit(worker_escalation(turn.closed["response"]))):
+                    pending = SAVED_DARWIN_PHASE
             continue
         try:
             turn.load_in(db)

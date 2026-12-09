@@ -43,6 +43,7 @@ _PROTOCOL = "llmcore.hosted-darwin-tools.v2"
 _BATCH_PROTOCOL = "llmcore.hosted-darwin-tools.v3"
 _REPAIR_PROTOCOL = "llmcore.hosted-darwin-tools.v4"
 _PHASES = frozenset({"cognitive.plan", "cognitive.think", "cognitive.reflect", "cognitive.finalize"})
+_LIMIT_FINALIZATIONS = frozenset({"forced_finalize", "synthesis_fallback", "tool_attempt_limit"})
 _CONTEXT_COUNTS = frozenset({
     "system_bytes", "user_bytes", "prior_message_bytes", "prior_messages", "tool_schema_bytes", "tool_count",
 })
@@ -131,7 +132,7 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
-        "max_phase_input_tokens", "turn_history",
+        "max_phase_input_tokens", "turn_history", "continue_after_limit",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -182,6 +183,7 @@ def read_darwin_binding(binding):
         or ("show_spend_availability" in binding and binding["show_spend_availability"] is not True)
         or ("follow_history" in binding and not _valid_follow_history(binding["follow_history"]))
         or ("turn_history" in binding and not _valid_turn_history(binding["turn_history"]))
+        or ("continue_after_limit" in binding and binding["continue_after_limit"] is not True)
         or ("tool_budget_guidance" in binding and not _valid_guidance(binding["tool_budget_guidance"]))
         or ("edit_tool_reserve" in binding and (
             not repairs or type(binding["edit_tool_reserve"]) is not int
@@ -328,6 +330,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
     turn_history_bytes = config.get("turn_history_bytes", 0)
     if not _valid_turn_history_bytes(turn_history_bytes):
         raise ValueError("Set wairu.swarm_darwin.turn_history_bytes within the llmcore handoff byte limit")
+    continue_after_limit = config.get("continue_after_limit", False)
+    if type(continue_after_limit) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.continue_after_limit to true or false")
     evidence_paths = config.get("post_edit_evidence_paths", 0)
     if type(evidence_paths) is not int or evidence_paths < 0:
         raise ValueError("Set wairu.swarm_darwin.post_edit_evidence_paths to a nonnegative integer")
@@ -394,6 +399,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
         **({"max_phase_input_tokens": input_limit} if input_limit else {}),
+        **({"continue_after_limit": True} if continue_after_limit else {}),
         **({"phase_steering": True} if phase_steering else {}),
         **({"show_spend_availability": True} if guarded and show_spend else {}),
         **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
@@ -463,6 +469,10 @@ def _decision_budget(receipts, binding, operation):
 def valid_darwin_budget(budget):
     return (isinstance(budget, dict) and budget.keys() == {"tool_positions", "later_model_requests"}
             and all(type(value) is int and value >= 0 for value in budget.values()))
+
+
+def valid_darwin_limit_reason(reason):
+    return isinstance(reason, str) and reason in _LIMIT_FINALIZATIONS
 
 
 def _remaining_tool_positions(receipts, binding, *, before=None):
@@ -959,8 +969,13 @@ def validate_darwin_close(receipts, body):
     step = len(receipts.steps) - 1
     latest = receipts.steps.get(step, {})
     phase = latest.get("darwin_input", {}).get("operation")
+    binding = receipts.worker.engine
+    if "darwin_limit_reason" in body:
+        reason = body["darwin_limit_reason"]
+        if (not binding.get("continue_after_limit") or phase != "cognitive.finalize" or not valid_darwin_limit_reason(reason)
+                or (reason == "tool_attempt_limit" and not _tool_limit_finalization(receipts, binding, phase))):
+            raise ValueError("Darwin finalization reason differs from the settled phase")
     if "darwin_host_handoff" in body:
-        binding = receipts.worker.engine
         calls = latest.get("calls", ())
         if (body["darwin_host_handoff"] is not True or not binding["descriptor"].get("allow_host_handoff")
                 or not receipts.allows_draft_repair() or not body.get("draft_repair") or body["response"] != ""
@@ -1605,4 +1620,6 @@ async def run_darwin_worker(dispatcher, receipts):
         return ToolTurnResult(tools_executed=executed, draft_repair=handoff_repair, darwin_host_handoff=True)
     if result.status != "returned":
         raise UnsettledTurn(result.status, "The Darwin worker stopped at its last recorded operation")
-    return ToolTurnResult(response_text=result.response, tools_executed=executed)
+    limit_reason = (result.termination_reason if binding.get("continue_after_limit")
+                    and valid_darwin_limit_reason(result.termination_reason) else None)
+    return ToolTurnResult(response_text=result.response, tools_executed=executed, darwin_limit_reason=limit_reason)

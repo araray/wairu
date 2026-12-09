@@ -472,6 +472,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["record_buffered_finish_reason"] is not True or self.worker.engine is not None
             ):
                 raise ValueError("Buffered finish evidence requires a Lite worker")
+            if "darwin_continuation_admitted" in body and (
+                body["darwin_continuation_admitted"] is not True or self.worker.checkout is None
+                or not (self.worker.engine or {}).get("continue_after_limit")
+            ):
+                raise ValueError("Darwin continuation requires its admitted worktree and engine policy")
             if "checked_draft_summary_retry" in body and (
                 body["checked_draft_summary_retry"] is not True or not self.can_retry_checked_summary()
                 or body.get("record_buffered_finish_reason") is not True
@@ -591,8 +596,8 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "turn.closed":
             if self.worker.engine is not None:
                 validate_darwin_close(self, body)
-            elif "darwin_host_handoff" in body:
-                raise ValueError("A hosted handoff requires a Darwin worker")
+            elif "darwin_host_handoff" in body or "darwin_limit_reason" in body:
+                raise ValueError("A hosted handoff or finalization reason requires a Darwin worker")
             report = body.get("finding_evidence")
             should_check = (self.worker.finding_policy is not None and not body.get("tool_stop")
                             and not body.get("output_truncated") and body.get("read_evidence", {}).get("verified")
@@ -962,6 +967,9 @@ class RecordedWorkerTurn(CodingReceipts):
                     CONTINUABLE_WORKER_SYNTHESIS_POLICY if can_continue else WORKER_TOOL_LIMIT_SYNTHESIS_POLICY
                 ),
             } if self.worker.engine is None else {}),
+            **({"darwin_continuation_admitted": True} if (
+                can_continue and self.worker.checkout is not None and (self.worker.engine or {}).get("continue_after_limit")
+            ) else {}),
             **({"budget_id": self.worker.budget} if self.worker.guarded else {}),
             llmcore_session_id=self.worker.session, worker=self._identity(),
             **({"pool_name": pool.name} if pool else {}),

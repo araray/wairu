@@ -800,7 +800,9 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         assert not packets
 
 
-def test_darwin_continuation_reuses_the_assignment_and_prior_read_across_a_cut(tmp_path):
+@pytest.mark.parametrize("ending", ["ordinary", "step-limit", "tool-limit", "operator-blocker"])
+def test_darwin_continuation_reuses_the_assignment_and_prior_read_across_a_cut(tmp_path, ending):
+    continuation_at_limit = ending in {"step-limit", "tool-limit"}
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
     (origin / "source.txt").write_text("state=pending\n")
@@ -817,7 +819,11 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 original = RecordedWorkerTurn.add
 async def add(self, kind, key, **options):
     settled = await original(self, kind, key, **options)
-    if self.iteration == 1 and kind == "attempt.settled" and options["darwin_input"]["operation"] == "cognitive.plan":
+    if os.environ["CUT_AFTER_DARWIN_LIMIT"] == "1":
+        if self.iteration == 0 and kind == "turn.closed":
+            assert options["darwin_limit_reason"] in {"tool_attempt_limit", "forced_finalize", "synthesis_fallback"}
+            os.kill(os.getpid(), signal.SIGKILL)
+    elif self.iteration == 1 and kind == "attempt.settled" and options["darwin_input"]["operation"] == "cognitive.plan":
         os.kill(os.getpid(), signal.SIGKILL)
     return settled
 RecordedWorkerTurn.add = add
@@ -838,6 +844,8 @@ main()
             assert assignment_text in text
             if phase >= 4:
                 assert "Settled evidence from the preceding Darwin turn:" in text
+                if continuation_at_limit:
+                    assert "Darwin reached its per-turn limit" in text
                 rows = [json.loads(line) for line in text.splitlines() if line.startswith('{"source":')]
                 [read] = [row for row in rows if "numbered_ranges" in row]
                 [page] = read["numbered_ranges"]
@@ -853,6 +861,12 @@ main()
             if phase == 2:
                 return "read-in-first-turn", "read_file_ranges", {"ranges": [{"path": "source.txt", "offset": 1, "limit": 1}]}
             if phase == 3:
+                if ending != "ordinary":
+                    assert not wire.get("tools") and "reason:" in text
+                    reason = ("Step budget exhausted before edits could be written. A follow-up should use the saved revision."
+                              if continuation_at_limit else
+                              "The owner needs to decide which state name is compatible with the public API.")
+                    return f"Final Answer: Inspection completed.\n\nNEEDS_ESCALATION: {reason}"
                 return "Final Answer: I inspected the state. The edit is still pending."
             if phase == 5:
                 return "edit-in-continuation", "patch_file", {
@@ -867,10 +881,16 @@ main()
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        env["CUT_AFTER_DARWIN_LIMIT"] = str(int(continuation_at_limit))
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write("\n[wairu.swarm_darwin]\nturn_history_bytes=8192\n"
-                         "[wairu.subagents]\nmax_iterations_per_child=2\n"
+                         "continue_after_limit=true\n")
+            if ending == "step-limit":
+                stream.write("max_iterations=2\n")
+            if ending in {"tool-limit", "operator-blocker"}:
+                stream.write("max_tool_attempts=1\nfinalize_on_tool_limit=true\n")
+            stream.write("[wairu.subagents]\nmax_iterations_per_child=2\n"
                          "[wairu.plugins.files]\nbatch_reads=true\n")
 
         def command(*args, interrupted=False):
@@ -883,19 +903,27 @@ main()
             return None if interrupted else json.loads(out)
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
-        command("swarm", "run", "--task", assignment_text, "--model", f"deepseek:{fixture.MODEL}",
-                "--worktree", f"1={assignment['assignment']}", "--member-engine", "1=darwin", "--require-edit", "1",
-                interrupted=True)
-        assert len(writer.requests) == 4 and (checkout / "source.txt").read_text() == "state=pending\n"
+        launch = command("swarm", "run", "--task", assignment_text, "--model", f"deepseek:{fixture.MODEL}",
+                         "--worktree", f"1={assignment['assignment']}", "--member-engine", "1=darwin", "--require-edit", "1",
+                         interrupted=ending != "operator-blocker")
+        at_cut = 4 if ending == "ordinary" else 3
+        assert len(writer.requests) == at_cut and (checkout / "source.txt").read_text() == "state=pending\n"
+        if ending == "operator-blocker":
+            [member] = launch["members"]
+            assert member["state"] == "failed" and member["result"]["error"] == "subagent requested escalation"
+            assert member["result"]["worktree_writes"] == 0
+            return
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [batch] = journal.streams(str(origin), "swarm")
-        config.write_text(config.read_text().replace("turn_history_bytes=8192", "turn_history_bytes=0"))
+        config.write_text(config.read_text().replace("turn_history_bytes=8192", "turn_history_bytes=0")
+                          .replace("continue_after_limit=true", "continue_after_limit=false"))
         [recovery] = command("swarm", "recovery", batch["id"])["workers"]
         assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
-        assert "phase is settled" in recovery["reason"] and len(writer.requests) == 4
+        assert "phase is settled" in recovery["reason"] and len(writer.requests) == at_cut
         report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         [member] = report["members"]
         assert member["engine_policy"]["turn_history_bytes"] == 8192
+        assert member["engine_policy"]["continue_after_limit"] is True
         assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
         timeline = command("swarm", "timeline", batch["id"], "--member", "1")
 
@@ -905,6 +933,9 @@ main()
     assert [(row["iteration"], row["tool"]) for row in timeline["worker_events"] if row["kind"] == "tool.result"] == [
         (0, "read_file_ranges"), (1, "patch_file"),
     ]
+    reasons = [row["darwin_limit_reason"] for row in timeline["worker_events"] if "darwin_limit_reason" in row]
+    expected = {"ordinary": [], "step-limit": ["forced_finalize"] * 2, "tool-limit": ["tool_attempt_limit"] * 2}
+    assert reasons == expected[ending]
 
 
 async def test_darwin_can_publish_a_longer_transcript_after_interrupted_delivery(monkeypatch):

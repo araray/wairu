@@ -413,7 +413,7 @@ def swarm_research_findings_command(arguments, *, conversation):
 
 
 def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
-    from wairu.sessions.swarm_darwin import valid_darwin_budget, valid_darwin_context
+    from wairu.sessions.swarm_darwin import valid_darwin_budget, valid_darwin_context, valid_darwin_limit_reason
     from wairu.sessions.swarm_draft_checks import (
         base_check_at,
         draft_check_at,
@@ -430,6 +430,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     deliveries = {}
     draft_checks = {}
     draft_repairs = {}
+    limit_reasons = {}
     reverted_edits = []
     findings = {}
     draft_source = admitted_draft_check(manifest, worker.member)
@@ -475,6 +476,9 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 }
             if row["kind"] == "turn.closed" and row["body"].get("required_edit_reverted") is True:
                 reverted_edits.append(row["seq"])
+            if (worker.engine is not None and row["kind"] == "turn.closed"
+                    and valid_darwin_limit_reason(reason := row["body"].get("darwin_limit_reason"))):
+                limit_reasons[row["seq"]] = reason
             try:
                 evidence = _handoff_evidence(db, worker, manifest, turn, row["kind"], row["body"])
             except (KeyError, TypeError, ValueError, sqlite3.Error):
@@ -486,6 +490,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     from wairu.sessions.swarm_index import INDEX_READER
 
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed, extra_tool_labels=(INDEX_READER,))
+    for sequence, reason in limit_reasons.items():
+        entries[sequence]["darwin_limit_reason"] = reason
     for sequence, body in phases.items():
         entry = entries[sequence]
         operation = body["darwin_input"]["operation"]
@@ -1086,6 +1092,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Corrects model request {repair}"
     if entry.get("darwin_tool_limit"):
         details += ("\n" if details else "") + "  Native tool allowance exhausted · report from settled evidence"
+    if reason := entry.get("darwin_limit_reason"):
+        details += ("\n" if details else "") + f"  Hosted finalization · {reason.replace('_', ' ')}"
     if budget := entry.get("darwin_budget"):
         details += ("\n" if details else "") + (
             f"  Allowance at dispatch · {budget['tool_positions']} tool positions · "

@@ -52,6 +52,11 @@ _FILE_EDIT_ACCESS_RE = re.compile(
     r"(?:^|[.!?]\s+)(?:I\s+)?need\s+file[- ]edit(?:ing)?\s+access(?=\s*(?:[.!?]|\bto\b|$))",
     re.IGNORECASE,
 )
+_HOSTED_LIMIT_ESCALATION_RE = re.compile(
+    r"^(?:the )?(?:step budget|iteration (?:budget|limit)|(?:native )?tool (?:attempt )?(?:budget|limit))"
+    r" (?:was |has been )?(?:exhausted|reached)(?: before\b|\s*[.\-–—:]|\s*$)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -93,6 +98,10 @@ def worker_completion(text: str | None) -> str | None:
 def worker_can_continue_after_tool_limit(reason: str) -> bool:
     """Accept a cutoff report or an explicit denial of a blocker after a recorded cutoff."""
     return not reason or _TOOL_LIMIT_ESCALATION_RE.match(reason) is not None
+
+
+def worker_reports_hosted_limit(reason: str | None) -> bool:
+    return bool(reason and (worker_can_continue_after_tool_limit(reason) or _HOSTED_LIMIT_ESCALATION_RE.match(reason)))
 
 
 def worker_requested_file_edit_access(reason: str) -> bool:
