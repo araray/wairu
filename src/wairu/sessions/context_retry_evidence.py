@@ -6,6 +6,10 @@ RETRY_EXHAUSTED = "The recorded turn exhausted its context retry"
 REQUEST_CHANGED = "The coding request changed after the context rejection"
 MANDATORY_INPUT_OVERFLOW = "The context retry still exceeded mandatory input"
 
+_NATIVE_APIS = {
+    "responses": ("openai", "Responses API"),
+    "anthropic_messages": ("anthropic", "Messages API"),
+}
 _LEGACY_CODES = {
     RETRY_EXHAUSTED: "retry_exhausted",
     REQUEST_CHANGED: "request_changed",
@@ -23,6 +27,17 @@ _LABELS = {
 def record_context_rejection(receipt):
     serialize = getattr(receipt, "record", None)
     return serialize() if callable(serialize) else asdict(receipt)
+
+
+def native_context_api(rejection):
+    api = rejection.get("api")
+    if isinstance(api, str) and api in _NATIVE_APIS and rejection.get("provider") == _NATIVE_APIS[api][0]:
+        return api
+    return None
+
+
+def native_context_api_label(api):
+    return _NATIVE_APIS[api][1] if isinstance(api, str) and api in _NATIVE_APIS else None
 
 
 def project_context_retry_stop(code, reason, *, not_sent):

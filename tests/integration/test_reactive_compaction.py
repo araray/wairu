@@ -55,7 +55,55 @@ def _tool_feedback(wire):
     if "input" in wire:
         return [{"tool_call_id": row["call_id"], "content": row["output"]}
                 for row in wire["input"] if row.get("type") == "function_call_output"]
+    if wire["model"].startswith("claude-"):
+        return [{"tool_call_id": block["tool_use_id"], "content": block["content"]}
+                for message in wire["messages"] if message["role"] == "user"
+                for block in message["content"] if block["type"] == "tool_result"]
     return [row for row in wire["messages"] if row["role"] == "tool"]
+
+
+def _add_messages_fixture(monkeypatch, calls, *, stream):
+    from llmcore.providers.anthropic_provider import AnthropicProvider
+    from llmcore.providers.manager import ProviderManager
+
+    from tests.integration.test_anthropic_stream_recovery import MODEL, buffered_completion, completion
+
+    pytest.importorskip("anthropic")
+    http = pytest.importorskip("httpx2")
+    register = ProviderManager._load_configured_providers
+    transport = http.AsyncHTTPTransport.handle_async_request
+
+    def register_messages(manager):
+        register(manager)
+        manager._providers["anthropic"] = AnthropicProvider({
+            "api_key": "offline-fixture", "default_model": MODEL, "capability_lookup": False,
+        })
+
+    async def handle(client, request):
+        if request.url.path == "/v1/messages/count_tokens":
+            payload = await request.aread()
+            return http.Response(200, json={"input_tokens": (len(payload) + 3) // 4})
+        if request.url.path != "/v1/messages":
+            return await transport(client, request)
+        body = json.loads(await request.aread())
+        assert body["stream"] is stream
+        calls.append((request.url.path, body))
+        if calls.http_failure and calls.http_failure(body):
+            return http.Response(400, json={"type": "error", "error": {
+                "type": "invalid_request_error", "message": "prompt is too long: 24001 tokens > 24000 maximum",
+            }})
+        reply = await calls.scripted_reply(body, None)
+        if tool_calls := reply.get("tool_calls"):
+            [tool] = tool_calls
+            answer = tool["id"], tool["function"]["name"], json.loads(tool["function"]["arguments"])
+        else:
+            answer = reply["content"]
+        content_type, payload = (completion if stream else buffered_completion)(body, answer)
+        return http.Response(200, content=payload, headers={"Content-Type": content_type})
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", register_messages)
+    monkeypatch.setattr(http.AsyncHTTPTransport, "handle_async_request", handle)
+    return MODEL
 
 
 def _add_buffered_responses_fixture(monkeypatch, calls):
@@ -96,15 +144,17 @@ def _add_buffered_responses_fixture(monkeypatch, calls):
         monkeypatch.setattr(kind, "handle_async_request", route(kind.handle_async_request, module.Response))
 
 
-@pytest.mark.parametrize(("routes", "guarded", "provider", "responses"), [
-    ("unbudgeted", False, "deepseek", False),
-    ("budgeted", True, "deepseek", False),
-    ("unbudgeted", False, "openai", False),
-    ("unbudgeted", False, "openai", True),
+@pytest.mark.parametrize(("routes", "guarded", "provider", "responses", "messages_stream"), [
+    ("unbudgeted", False, "deepseek", False, False),
+    ("budgeted", True, "deepseek", False, False),
+    ("unbudgeted", False, "openai", False, False),
+    ("unbudgeted", False, "openai", True, False),
+    ("unbudgeted", False, "anthropic", False, False),
+    ("unbudgeted", False, "anthropic", False, True),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verifier(
-    routes, monkeypatch, guarded, provider, responses,
+    routes, monkeypatch, guarded, provider, responses, messages_stream,
 ):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
@@ -117,12 +167,33 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
         pytest.skip("requires llmcore native context recovery")
     if guarded and not getattr(LLMCore, "supports_guarded_context_recovery", False):
         pytest.skip("requires llmcore guarded context recovery")
-    model = _register_openai_fixture(monkeypatch, responses=responses) if provider == "openai" else f"{provider}-fixture"
     config, calls = routes
+    if provider == "anthropic":
+        from llmcore.providers.anthropic_provider import AnthropicProvider
+
+        if not hasattr(AnthropicProvider, "supports_native_context_recovery"):
+            pytest.skip("requires llmcore Messages context recovery")
+        model = _add_messages_fixture(monkeypatch, calls, stream=messages_stream)
+    else:
+        model = _register_openai_fixture(monkeypatch, responses=responses) if provider == "openai" else f"{provider}-fixture"
     if responses:
         _add_buffered_responses_fixture(monkeypatch, calls)
     root = config.parent
     profile = config.read_text() + '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
+    if provider == "anthropic":
+        profile += f'\n[wairu.protocol]\nstream_tools={str(messages_stream).lower()}\n'
+    if messages_stream:
+        from wairu.sessions.tool_dispatch import ToolDispatcher
+
+        original_init = ToolDispatcher.__init__
+
+        async def consume_visible_text(_text):
+            pass
+
+        def with_stream_consumer(self, *args, **kwargs):
+            original_init(self, *args, **{**kwargs, "on_token": consume_visible_text})
+
+        monkeypatch.setattr(ToolDispatcher, "__init__", with_stream_consumer)
     config.write_text(profile)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=24_000))
     if guarded:
@@ -206,6 +277,7 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
     report = inspect_context_recovery(journal, workspace, "owner", "owner", turn["id"])
     assert "Context retry · prepared · shortened tool feedback · 1 result" in report
     assert ("Responses API" in report) is responses
+    assert ("Messages API" in report) is (provider == "anthropic")
     assert (root / "checks").read_text() == "once\n"
     calls.http_failure = None
     monkeypatch.setattr(session, "PromptSession", _ExitPrompt)
@@ -220,6 +292,12 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
         assert [row for row in original["input"] if row.get("type") == "function_call"] == [
             row for row in retry["input"] if row.get("type") == "function_call"
         ]
+    elif provider == "anthropic":
+        assert retry_path == followup_path == "/v1/messages"
+        assert original["system"] == retry["system"] and original["tools"] == retry["tools"]
+        [signed] = [row for row in original["messages"] if row["role"] == "assistant"]
+        assert signed in retry["messages"]
+        assert [block["type"] for block in signed["content"]] == ["thinking", "redacted_thinking", "tool_use"]
     else:
         assert original["messages"][-3] == retry["messages"][-3]
     [before], [after] = _tool_feedback(original), _tool_feedback(retry)
@@ -229,7 +307,8 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
     assert (root / "checks").read_text() == "once\n"
     status = _command(["turn", "show", turn["id"]])
     assert status["closed"] and status["context_retry"]["feedback_calls"] == 1
-    assert status["last_context_rejection"]["rejection"].get("api") == ("responses" if responses else None)
+    api = "responses" if responses else "anthropic_messages" if provider == "anthropic" else None
+    assert status["last_context_rejection"]["rejection"].get("api") == api
     if budget:
         charges = _command(["budget", "show", budget, "--attempts"])["attempts"]
         assert [charge["state"] for charge in charges] == ["settled", "unknown", "settled", "settled"]

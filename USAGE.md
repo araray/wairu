@@ -1075,6 +1075,13 @@ explicit `responses_api = "never"` use Chat Completions. The native
 rejection must arrive before the reply starts. An in-stream failure
 keeps the unconfirmed attempt available for inspection.
 
+Direct `anthropic` profiles on the SDK can also recover an unbudgeted
+recorded turn after Claude returns its Messages API prompt-length
+rejection. The retry stays on Messages and keeps signed thinking and
+the active tool exchange. The same recovery applies when a recorded
+stream is refused during opening. `/context --recovery` and
+`turn watch --json` identify the Messages receipt.
+
 If there is no smaller history handoff, a newly recorded interactive turn can
 shorten the active shell result or a revision-bound file page and retry on the
 same route. The retry uses the existing tool call and receipt. The model can

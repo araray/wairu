@@ -11,7 +11,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
-from wairu.sessions.context_retry_evidence import format_context_retry_stop, project_context_retry_stop
+from wairu.sessions.context_retry_evidence import (
+    format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
+)
 from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
 from wairu.sessions.council_memo import COMPLETION_ISSUES
@@ -373,8 +375,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             if body.get("request_not_sent") is True:
                 entry["request_not_sent"] = True
             if isinstance(rejection := body.get("rejection"), dict):
-                if rejection.get("api") == "responses":
-                    entry["context_api"] = "responses"
+                if api := native_context_api(rejection):
+                    entry["context_api"] = api
                 measured = {key: rejection[key] for key in (
                                 "input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit",
                             )
@@ -983,8 +985,8 @@ def format_timeline_entry(entry):
             "Estimated native input limit before send" if "input_limit" in entry.get("context_rejection", {})
             else "Native image limit before send"
         )
-    if entry.get("context_api") == "responses":
-        label += " · Responses API"
+    if api_label := native_context_api_label(entry.get("context_api")):
+        label += f" · {api_label}"
     if phase := entry.get("worker_synthesis"):
         label = {
             "tool_limit": "Tools-disabled final answer",

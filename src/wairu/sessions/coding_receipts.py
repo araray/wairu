@@ -27,6 +27,7 @@ from wairu.sessions.coding_program_contract import (
     valid_profile,
 )
 from wairu.sessions.context_observation import valid_context_observation
+from wairu.sessions.context_retry_evidence import native_context_api
 from wairu.sessions.conversation_index import conversation_positions
 from wairu.sessions.provider_failure import unconfirmed_buffered_failure
 from wairu.sessions.editor_edit import valid_editor_apply
@@ -1675,7 +1676,7 @@ class CodingReceipts(JournalWriter):
             rejection = body.get("rejection")
             if type(step) is not int or step != self.inflight or not isinstance(rejection, dict):
                 raise ValueError("Invalid native context rejection receipt")
-            if "api" in rejection and (rejection["api"] != "responses" or rejection.get("provider") != "openai"):
+            if "api" in rejection and native_context_api(rejection) is None:
                 raise ValueError("Invalid native context rejection API")
             if self.pool:
                 self.pool.offer(rejection)

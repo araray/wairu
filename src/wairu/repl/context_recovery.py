@@ -7,6 +7,7 @@ from uuid import UUID
 
 from wairu.sessions.coding_handoff import _event
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
+from wairu.sessions.context_retry_evidence import native_context_api, native_context_api_label
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 
@@ -134,7 +135,8 @@ def _turn_rows(turn):
         proof = rejected["rejection"]
         label = "Local image limit · request not sent" if rejected.get("request_not_sent") else "Provider rejected context"
         route = f"{_text(proof.get('instance'))}:{_text(proof.get('model'))}"
-        api = " · Responses API" if proof.get("api") == "responses" else ""
+        api_label = native_context_api_label(native_context_api(proof))
+        api = f" · {api_label}" if api_label else ""
         yield f"{label} · {route}{api} · step {rejected['step'] + 1} · receipt {rejected['sequence']}"
         counts = _counts(proof, ("input_tokens", "estimated input tokens"), ("context_window", "window"),
                          ("input_bytes", "input bytes"), ("image_count", "images"), ("image_encoded_bytes", "image bytes"))
