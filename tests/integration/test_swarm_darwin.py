@@ -800,9 +800,10 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         assert not packets
 
 
-@pytest.mark.parametrize("ending", ["ordinary", "step-limit", "tool-limit", "operator-blocker"])
+@pytest.mark.parametrize("ending", ["ordinary", "step-limit", "tool-limit", "operator-blocker", "model-claimed-limit"])
 def test_darwin_continuation_reuses_the_assignment_and_prior_read_across_a_cut(tmp_path, ending):
     continuation_at_limit = ending in {"step-limit", "tool-limit"}
+    should_escalate = ending in {"operator-blocker", "model-claimed-limit"}
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
     (origin / "source.txt").write_text("state=pending\n")
@@ -862,9 +863,10 @@ main()
                 return "read-in-first-turn", "read_file_ranges", {"ranges": [{"path": "source.txt", "offset": 1, "limit": 1}]}
             if phase == 3:
                 if ending != "ordinary":
-                    assert not wire.get("tools") and "reason:" in text
+                    if ending != "model-claimed-limit":
+                        assert not wire.get("tools") and "reason:" in text
                     reason = ("Step budget exhausted before edits could be written. A follow-up should use the saved revision."
-                              if continuation_at_limit else
+                              if ending != "operator-blocker" else
                               "The owner needs to decide which state name is compatible with the public API.")
                     return f"Final Answer: Inspection completed.\n\nNEEDS_ESCALATION: {reason}"
                 return "Final Answer: I inspected the state. The edit is still pending."
@@ -905,10 +907,10 @@ main()
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
         launch = command("swarm", "run", "--task", assignment_text, "--model", f"deepseek:{fixture.MODEL}",
                          "--worktree", f"1={assignment['assignment']}", "--member-engine", "1=darwin", "--require-edit", "1",
-                         interrupted=ending != "operator-blocker")
+                         interrupted=not should_escalate)
         at_cut = 4 if ending == "ordinary" else 3
         assert len(writer.requests) == at_cut and (checkout / "source.txt").read_text() == "state=pending\n"
-        if ending == "operator-blocker":
+        if should_escalate:
             [member] = launch["members"]
             assert member["state"] == "failed" and member["result"]["error"] == "subagent requested escalation"
             assert member["result"]["worktree_writes"] == 0
