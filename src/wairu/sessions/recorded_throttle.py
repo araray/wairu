@@ -193,7 +193,10 @@ async def wait_for_throttle_retry(
         await asyncio.sleep(delay)
 
 
-def throttle_retry_status(retry_at_ms: int, *, charge_held: bool = False) -> str:
+def throttle_retry_status(retry_at_ms: int, *, recovery: dict | None = None) -> str:
     remaining = math.ceil(retry_at_ms / 1000 - time.time())
     status = f"HTTP 429 · retry in {remaining:,}s" if remaining > 0 else "HTTP 429 · retry ready"
-    return f"{status} · original charge unconfirmed" if charge_held else status
+    if recovery and recovery.get("held_attempt"):
+        charge = {"settled": "settled", "overrun": "exceeded quote"}.get(recovery.get("charge_state"), "unconfirmed")
+        return f"{status} · original charge {charge}"
+    return status

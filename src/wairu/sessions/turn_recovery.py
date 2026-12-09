@@ -205,6 +205,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         with suppress(ValueError):
             ledger = BudgetLedger(turn.journal, turn.workspace)
             balance = ledger.recovery_balance_in(db, turn.budget_id, turn.budget_owner)
+            if (recovery := snapshot["recovery"]) and (attempt := recovery.get("held_attempt")):
+                recovery["charge_state"] = ledger.attempt_state_in(db, turn.budget_id, turn.budget_owner, attempt)
         snapshot["spending"] = balance
     return snapshot
 
@@ -245,7 +247,7 @@ def describe_recovery_phase(snapshot):
     if phase == "provider" and snapshot.get("interactive") is False and (recovery := snapshot.get("recovery")):
         state, source = recovery["state"], recovery.get("source")
         if source == "rate_limit":
-            return throttle_retry_status(recovery["retry_at_ms"], charge_held=bool(recovery.get("held_attempt")))
+            return throttle_retry_status(recovery["retry_at_ms"], recovery=recovery)
         if state == "capacity_queued" or source == "capacity_queue":
             return "Waiting for provider capacity"
         if state == "unadmitted" or source == "spend_ledger":
@@ -423,7 +425,7 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         elif snapshot.get("openrouter_native_reply") == "overrun":
             lines.append("Review the recorded overrun in the workspace budget.")
         elif source == "rate_limit":
-            lines.append(throttle_retry_status(recovery["retry_at_ms"], charge_held=bool(recovery.get("held_attempt"))))
+            lines.append(throttle_retry_status(recovery["retry_at_ms"], recovery=recovery))
         elif not live:
             if state == "capacity_queued" or source == "capacity_queue":
                 lines.append("The request waited for capacity before sending.")

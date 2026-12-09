@@ -4053,6 +4053,13 @@ attempt to account for its charge. A confirmed cancellation still
 counts toward the budget and appears in its receipt. Resuming tool
 work requires a complete reply with verified settlement.
 
+A guarded request can also retain a generation ID when OpenRouter
+rejects it before the stream starts. Run the same `budget reconcile`
+command. A pending accounting record leaves the reservation held.
+An already authorized HTTP 429 retry uses the same input and cooldown
+after reconciliation. `turn recovery` shows whether the original charge
+is still unconfirmed or has settled.
+
 If the remaining balance blocks recovery, raise the total limit on the
 same budget and then resume the saved worker or session.
 

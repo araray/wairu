@@ -282,14 +282,30 @@ def valid_managed_charge_fields(spend) -> bool:
 
 
 def check_coding_throttle_hold(db, turn, attempt: str) -> None:
-    """Require the unbound hold for one proved pre-stream managed rejection."""
+    """Check the original managed rejection before admitting its separate retry."""
     ledger = BudgetLedger(turn.journal, turn.workspace)
     charge = ledger._dispatched_attempt(db, turn.budget_id, turn.budget_owner, attempt)
     route = turn.managed_budget_route
-    if (route is None or charge["state"] != "unknown" or charge["amount"] is not None
-            or json.loads(charge["quote"]) != route.openrouter_quote
-            or json.loads(charge["receipt"] or "null") != {"usage": None, "model": None}):
+    if route is None or json.loads(charge["quote"]) != route.openrouter_quote:
         raise ValueError("The original OpenRouter throttle hold changed")
+    record = json.loads(charge["receipt"] or "{}")
+    if not isinstance(record, dict):
+        raise ValueError("The original OpenRouter throttle hold changed")
+    if charge["state"] == "unknown" and charge["amount"] is None and record == {"usage": None, "model": None}:
+        return  # Legacy holds and providers that supplied no lookup ID.
+    generation = record.get("openrouter_generation_sha256")
+    if (record.get("openrouter_rejection_status") != 429
+            or record.get("charge_basis") != route.openrouter_quote["charge_basis"]
+            or not isinstance(generation, str) or re.fullmatch(r"[a-f0-9]{64}", generation) is None):
+        raise ValueError("The original OpenRouter throttle hold changed")
+    if charge["state"] == "unknown" and charge["amount"] is None and record.get("usage") is None and record.get("model") is None:
+        return
+    if (charge["state"] == "settled" and charge["amount"] is not None
+            and record.get("model") == route.openrouter_quote["model"]
+            and record.get("billed_model") == route.openrouter_quote.get("canonical_model")
+            and valid_managed_charge_fields({"generation_sha256": generation, "reported_fee_usd": record.get("reported_fee_usd")})):
+        return
+    raise ValueError("The original OpenRouter throttle hold changed")
 
 
 async def guarded_turn_schedule(
@@ -664,13 +680,16 @@ class BudgetLedger:
         """Read one admission from a consistent workspace budget snapshot."""
         with self.journal.transaction() as db:
             db.execute("BEGIN")
-            self._budget(db, budget)
-            row = db.execute(
-                "SELECT owner,state FROM spend_attempts WHERE budget=? AND attempt=?", (budget, attempt),
-            ).fetchone()
-            if row is not None and row["owner"] != owner:
-                raise ValueError("The spending attempt belongs to another operation")
-            return row["state"] if row is not None else None
+            return self.attempt_state_in(db, budget, owner, attempt)
+
+    def attempt_state_in(self, db, budget: str, owner: str, attempt: str) -> str | None:
+        self._budget(db, budget)
+        row = db.execute(
+            "SELECT owner,state FROM spend_attempts WHERE budget=? AND attempt=?", (budget, attempt),
+        ).fetchone()
+        if row is not None and row["owner"] != owner:
+            raise ValueError("The spending attempt belongs to another operation")
+        return row["state"] if row is not None else None
 
     def has_admission(self, db, budget: str, attempts: list[str]) -> bool:
         """Check exact charge IDs under the caller's read or write transaction."""
@@ -764,6 +783,12 @@ class BudgetLedger:
         generation, _ = self._bind_openrouter_generation(budget, owner, attempt, generation_id)
         return generation
 
+    def bind_openrouter_rejection(self, budget, owner, attempt, generation_id, status_code):
+        """Bind the lookup ID of a failed generation without staging a reply."""
+        if type(status_code) is not int or not 400 <= status_code <= 599:
+            raise ValueError("OpenRouter rejection requires a failure status")
+        self._bind_openrouter_generation(budget, owner, attempt, generation_id, rejection_status=status_code)
+
     def stage_openrouter_completion(self, budget, owner, attempt, generation_id, response, reported_model,
                                     destination_revision, *, finish_reason=None):
         """Bind a verified text completion to its original request before accounting."""
@@ -780,7 +805,8 @@ class BudgetLedger:
             budget, owner, attempt, generation_id, native_completion=pending,
         )
 
-    def _bind_openrouter_generation(self, budget, owner, attempt, generation_id, *, completion=None, native_completion=None):
+    def _bind_openrouter_generation(self, budget, owner, attempt, generation_id, *, completion=None,
+                                    native_completion=None, rejection_status=None):
         from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING, generation_fingerprint
 
         generation = generation_fingerprint(generation_id)
@@ -794,12 +820,18 @@ class BudgetLedger:
             known = saved.get("openrouter_generation_sha256")
             if known != generation and (known or row["state"] in {"settled", "overrun"}):
                 raise ValueError("The attempt has a different recorded generation")
+            if known and rejection_status is not None and saved.get("openrouter_rejection_status") != rejection_status:
+                raise ValueError("The attempt already has a different OpenRouter outcome")
+            if "openrouter_rejection_status" in saved and (completion is not None or native_completion is not None):
+                raise ValueError("An OpenRouter rejection cannot stage a reply")
             if known is None:
                 db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS spend_openrouter_generations
                     ON spend_attempts(json_extract(receipt, '$.openrouter_generation_sha256'))
                     WHERE json_extract(receipt, '$.openrouter_generation_sha256') IS NOT NULL""")
                 record = {"usage": None, "model": None, "charge_basis": OPENROUTER_MANAGED_BILLING,
                           "openrouter_generation_sha256": generation}
+                if rejection_status is not None:
+                    record["openrouter_rejection_status"] = rejection_status
                 try:
                     db.execute("UPDATE spend_attempts SET state='unknown', receipt=? WHERE budget=? AND attempt=?",
                                (json.dumps(record, sort_keys=True, separators=(",", ":")), budget, attempt))
@@ -1040,6 +1072,8 @@ class BudgetLedger:
                     return
                 elif generation:
                     record.update(charge_basis=OPENROUTER_MANAGED_BILLING, openrouter_generation_sha256=generation)
+                if "openrouter_rejection_status" in saved:
+                    record["openrouter_rejection_status"] = saved["openrouter_rejection_status"]
             elif usage is not None:
                 if (
                     model != q["model"]
@@ -1093,6 +1127,7 @@ class BudgetLedger:
         if managed:
             if (quote is None or not generation_sha256 or not record or record.get("charge_basis") != actual["charge_basis"]
                     or "openrouter_cancelled" in record
+                    or "openrouter_rejection_status" in record
                     or record.get("openrouter_generation_sha256") != generation_sha256
                     or record.get("model") != model or record.get("usage") != usage or "reported_fee_usd" not in record
                     or record.get("billed_model") != actual.get("canonical_model")
@@ -1164,6 +1199,13 @@ class BudgetGuard:
         if cancelled:
             raise cancelled
         return generation
+
+    async def bind_openrouter_rejection(self, attempt, generation_id, status_code):
+        _, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.bind_openrouter_rejection, self.budget, self.owner, attempt, generation_id, status_code,
+        ))
+        if cancelled:
+            raise cancelled
 
     def openrouter_lookup_observer(self, attempt):
         active = _OPENROUTER_ACCOUNTING.get()

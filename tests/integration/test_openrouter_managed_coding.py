@@ -284,6 +284,75 @@ def test_openrouter_repairs_a_proposal_for_an_unadvertised_headless_tool(coding,
     assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
 
 
+@pytest.mark.parametrize("published", [False, True], ids=["accounting-pending", "accounting-settled"])
+def test_managed_throttle_retry_keeps_its_rejection_accounting(coding, router_script, monkeypatch, published):
+    from types import SimpleNamespace
+
+    from llmcore.providers.openrouter_spending import generation_fingerprint
+    from wairu.sessions import recorded_throttle
+    from wairu.sessions.spending import BudgetLedger
+
+    invoke, start, budget, source, wire, accounting, _ = coding
+    identifier = "gen-tool-fixture-1"
+    wall_time = recorded_throttle.time.time
+    clock = SimpleNamespace(offset=0)
+    monkeypatch.setattr(recorded_throttle, "time", SimpleNamespace(time=lambda: wall_time() + clock.offset))
+    router_script["headers"] = {"Retry-After": "600", "X-Generation-Id": identifier}
+    if not published:
+        router_script["unavailable_accounting"] = identifier
+
+    def respond(body):
+        if len(wire) == 1:
+            return 429, {"code": 429, "message": "Controlled pre-stream rejection",
+                         "metadata": {"limit_source": "upstream_provider_shared_pool"}}
+        assert len(wire) == 2 and body == wire[0]
+        return 200, [({"content": "The replacement request completed."}, "stop")]
+
+    router_script["respond"] = respond
+    stopped = invoke(*start)
+    assert stopped.exit_code == 1 and "provider_rate_limited" in stopped.stdout, stopped.output
+    assert len(wire) == 1 and not accounting
+    journal, workspace = default_journal(), str(Path.cwd())
+    [turn] = journal.streams(workspace, "coding")
+    ledger = BudgetLedger(journal, workspace)
+    before = invoke("budget", "show", budget, "--attempts")
+    [attempt] = json.loads(before.stdout)["attempts"]
+    assert before.exit_code == 0 and identifier not in before.stdout
+    assert attempt["state"] == "unknown" and attempt["receipt"]["openrouter_rejection_status"] == 429
+    assert attempt["receipt"]["openrouter_generation_sha256"] == generation_fingerprint(identifier)
+    with pytest.raises(ValueError, match="rejection cannot stage"):
+        ledger.stage_openrouter_completion(budget, attempt["owner"], attempt["id"], identifier,
+                                           "A rejected request supplied no executable response.", MODEL, "fixture-route")
+    assert ledger.read_openrouter_native_completion(budget, attempt["owner"], attempt["id"]) is None
+
+    reconciled = invoke("budget", "reconcile", budget)
+    assert reconciled.exit_code == 0 and identifier not in reconciled.stdout
+    report = json.loads(reconciled.stdout)
+    [lookup] = report["attempts"]
+    assert lookup["outcome"] == ("settled" if published else "pending")
+    assert report["held"] == (0 if published else attempt["ceiling"])
+    assert len(wire) == 1 and accounting == [identifier]
+    receipt, lookup_id = ledger.openrouter_attempt(budget, attempt["id"])
+    assert receipt["receipt"]["openrouter_rejection_status"] == 429
+    assert lookup_id == (None if published else identifier)
+    if published:
+        with pytest.raises(ValueError, match="no matching managed generation settlement"):
+            ledger.require_settled(budget, attempt["owner"], attempt["id"], MODEL, receipt["receipt"]["usage"],
+                                   quote=receipt["quote"], generation_sha256=generation_fingerprint(identifier))
+    recovery = invoke("turn", "recovery", turn["id"])
+    assert ("original charge settled" if published else "original charge unconfirmed") in recovery.stdout
+
+    clock.offset += 601
+    resumed = invoke("--engine", "lite", "--model", f"router-fixture:{MODEL}", "--allowed-tools", "edit_file",
+                     "--output-format", "json", "--resume-turn", turn["id"])
+    assert resumed.exit_code == 0, resumed.output
+    assert json.loads(resumed.stdout)["response"] == "The replacement request completed."
+    assert len(wire) == 2 and accounting == [identifier, "gen-tool-fixture-2"]
+    rows = journal.events(workspace, "coding", turn["id"])
+    assert not any(row["kind"] == "effect.started" for row in rows)
+    assert source.read_text() == "answer = 0\n"
+
+
 def test_openrouter_recovers_the_workspace_path_hint_from_a_saved_read(coding, router_script, monkeypatch):
     from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
 
