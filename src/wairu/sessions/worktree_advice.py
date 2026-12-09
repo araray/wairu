@@ -298,7 +298,22 @@ def council_advice(
         choice = selected[0]["ballot"]["choice"]
     if choice != decision:
         raise ValueError("The selected council advice does not match the requested decision")
-    if not selected or not all(_voted_with_evidence(events, row, evidence["sha256"]) for row in selected):
+    vote_events = {}
+    if retry := opening["body"].get("ballot_retry"):
+        from wairu.sessions.council_ballot_retry import load_ballot_retry_parent, verify_ballot_retry
+
+        verify_ballot_retry(council, events)
+        with journal.transaction() as db:
+            _, carried = load_ballot_retry_parent(db, stream["workspace"], retry)
+        origins = {}
+        for row in selected:
+            if carried.get(row["seat"]) == row and (source := row["carried_from"].get("council_id")):
+                if source not in origins:
+                    origins[source] = list(journal.replay(stream["workspace"], "council", source))
+                vote_events[row["seat"]] = origins[source]
+    if not selected or not all(
+        _voted_with_evidence(vote_events.get(row["seat"], events), row, evidence["sha256"]) for row in selected
+    ):
         raise ValueError("Council votes lack matching worktree delivery receipts")
     return {
         "id": council, "seq": closing["seq"], "evidence_sha256": evidence["sha256"],

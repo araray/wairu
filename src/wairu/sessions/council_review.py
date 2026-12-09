@@ -117,6 +117,7 @@ MANAGED_OPENROUTER_VERSION = 24
 MANAGED_OPENROUTER_STREAM_VERSION = 25
 CITATION_COUNCIL_VERSION = 26
 CITATION_COVERAGE_VERSION = 27
+BALLOT_RETRY_VERSION = 28
 MANAGED_OPENROUTER_STREAM_TRANSPORT = "guarded-managed-openrouter-stream-v1"
 _MANAGED_OPENROUTER_VERSIONS = {MANAGED_OPENROUTER_VERSION, MANAGED_OPENROUTER_STREAM_VERSION}
 _FINDING_VERSIONS = {FINDING_COUNCIL_VERSION, FINDING_POOL_COUNCIL_VERSION}
@@ -131,7 +132,7 @@ _STREAM_TRANSPORTS = {
     FINDING_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
     MANAGED_OPENROUTER_STREAM_VERSION: MANAGED_OPENROUTER_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, CITATION_COVERAGE_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, BALLOT_RETRY_VERSION + 1))
 QUEUE_RECOVERY = "owner.queue_recovered"
 
 
@@ -207,6 +208,20 @@ class CouncilReview:
             raise ValueError("This council was not opened for owner review")
         if "pause_between_rounds" in self.opened and type(self.opened["pause_between_rounds"]) is not bool:
             raise ValueError("Invalid recorded council round policy")
+        if self.opened["version"] == BALLOT_RETRY_VERSION:
+            from wairu.sessions.council_ballot_retry import load_ballot_retry_parent, verify_ballot_retry
+
+            if ("ballot_retry" not in self.opened
+                    or self.opened.get("ballot_retry_base_version") not in {
+                        LIVE_VERSION, QUORUM_COUNCIL_VERSION, CITATION_COUNCIL_VERSION, CITATION_COVERAGE_VERSION,
+                    }):
+                raise ValueError("Invalid Council ballot retry protocol")
+            verify_ballot_retry(self.council_id, self.events)
+            if self.writer:
+                with self.writer.journal.transaction() as db:
+                    load_ballot_retry_parent(db, self.writer.workspace, self.opened["ballot_retry"])
+        elif {"ballot_retry", "ballot_retry_base_version"} & self.opened.keys():
+            raise ValueError("Council ballot retry needs its own opening protocol")
         if "provider_checkpoint_batch_size" in self.opened:
             size = self.opened["provider_checkpoint_batch_size"]
             if type(size) is not int or size < 1:
@@ -479,12 +494,16 @@ class CouncilReview:
         return [e for e in self.events if e["kind"] == "round.sealed"]
 
     @property
+    def review_version(self) -> int:
+        return self.opened.get("ballot_retry_base_version", self.opened["version"])
+
+    @property
     def require_citations(self) -> bool:
-        return self.opened["version"] in (CITATION_COUNCIL_VERSION, CITATION_COVERAGE_VERSION)
+        return self.review_version in (CITATION_COUNCIL_VERSION, CITATION_COVERAGE_VERSION)
 
     @property
     def contract_version(self) -> int:
-        return self.opened["citation_base_version"] if self.require_citations else self.opened["version"]
+        return self.opened["citation_base_version"] if self.require_citations else self.review_version
 
     def _verify_citation_policy(self):
         from wairu.sessions.council_roles import RATIONALE_CITATION_INSTRUCTIONS, RATIONALE_LINE_CITATION_INSTRUCTIONS
@@ -493,7 +512,7 @@ class CouncilReview:
         roster = opened.get("roster_preview") or {}
         version = opened.get("citation_base_version")
         generation = opened.get("generation_policy") or {}
-        coverage = opened["version"] == CITATION_COVERAGE_VERSION
+        coverage = self.review_version == CITATION_COVERAGE_VERSION
         policy = REQUIRED_RATIONALE_POLICY if coverage else RATIONALE_CITATION_POLICY
         line_citations = generation.get("line_citations")
         instructions = RATIONALE_LINE_CITATION_INSTRUCTIONS if line_citations else RATIONALE_CITATION_INSTRUCTIONS
@@ -808,6 +827,8 @@ class CouncilReview:
             raise ValueError("The Tower finding council's reviewed question is fixed")
         if "poll" in self.opened and request["action"] == "redirect":
             raise ValueError("The named poll's question is fixed. Open a new poll for a different question.")
+        if "ballot_retry" in self.opened and request["action"] == "redirect":
+            raise ValueError("A Council ballot retry keeps its original question and evidence")
         if self.decision_method and request["action"] == "redirect":
             raise ValueError("The recorded decision method uses its original question")
         if event := self.resolved_pause(request):
@@ -956,7 +977,7 @@ class CouncilReview:
         if "evidence_requests" in self.opened:
             result["evidence_requests"] = sealed_requests(self.council_id, seals)
         for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
-                    "workflow", "finding_review", "poll", "decision_method", "blind_swarm", "citation_policy",
+                    "workflow", "finding_review", "poll", "ballot_retry", "decision_method", "blind_swarm", "citation_policy",
                     "generation_policy", "generation_output_limit", "council_output_token_limit", "max_parallel"):
             if key in self.opened:
                 result[key] = self.opened[key]
@@ -987,6 +1008,7 @@ class CouncilReview:
             "council_id": self.council_id,
             **({"consultation": self.opened["consultation"]} if "consultation" in self.opened else {}),
             **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
+            **({"ballot_retry": self.opened["ballot_retry"]} if "ballot_retry" in self.opened else {}),
             **({"decision_method": self.decision_method} if self.decision_method else {}),
             **({"quorum": self.opened["quorum"]} if "quorum" in self.opened else {}),
             **({"citation_policy": self.opened["citation_policy"]} if self.require_citations else {}),
@@ -1178,6 +1200,8 @@ class CouncilReview:
         events = self.eligible_events()
         returned = {e["body"]["record"]["seat"] for e in events if e["kind"] == "seat.returned"}
         returned.update(name for (role, name) in self.recovered if role == "seat")
+        if retry := self.opened.get("ballot_retry"):
+            returned.update(retry["carried"])
         for event in events:
             if event["kind"] == "owner.decided" and "applied_sources" in event["body"]:
                 return set(event["body"]["applied_sources"]["review_seats"]) <= returned

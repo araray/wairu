@@ -1731,6 +1731,8 @@ async def _drive(
         round_options["conversation_id"] = conversation
     refresh = round_options.get("source_refresh")
     active = refresh["review_seats"] if refresh else [s.name for s in seats]
+    if retry := (previous.opened.get("ballot_retry") if previous else round_options.get("ballot_retry")):
+        active = retry["replacements"]
     if continuing and (previous.needs_no_provider() or not active):
         runtime = llm = None
     elif session is None:
@@ -2259,6 +2261,67 @@ def resume(
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
     raise typer.Exit(council_exit_code(report))
+
+
+@app.command("retry-ballots")
+def retry_ballots(
+    ctx: typer.Context,
+    council_id: str,
+    replacements: list[str] = typer.Option(..., "--replace", metavar="SEAT=INSTANCE:MODEL"),
+    max_output_tokens: int | None = typer.Option(None, "--max-output-tokens", min=1),
+    reasoning_tokens: int | None = typer.Option(None, "--reasoning-tokens", min=1),
+    count_reasoning_tokens: bool | None = typer.Option(None, "--count-reasoning-tokens/--separate-reasoning-tokens"),
+    seat_timeout: int | None = typer.Option(None, "--seat-timeout", min=1),
+    trace_file: Path | None = typer.Option(None, "--trace-file"),
+    preview: bool = typer.Option(False, "--preview", help="Show the frozen retry plan without contacting providers."),
+) -> None:
+    """Replace failed seats in a closed unresolved first round and keep its other ballots."""
+    from wairu.sessions.council import council_generation_policy
+    from wairu.sessions.council_ballot_retry import ballot_retry_id, prepare_ballot_retry
+
+    async def run_retry():
+        parent_id = uuid.UUID(council_id).hex
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        parent = JournalWriter(journal, workspace, "local-cli", "council", parent_id)
+        original = await asyncio.to_thread(CouncilReview.read, parent)
+        opened = original.opened
+        generation = dict(opened.get("generation_policy") or {})
+        if isinstance(generation.get("structured_ballots"), list):
+            generation["structured_ballots"] = "auto"
+        generation.update({key: value for key, value in {
+            "max_output_tokens": max_output_tokens, "reasoning_tokens": reasoning_tokens,
+            "count_reasoning_tokens": count_reasoning_tokens,
+        }.items() if value is not None})
+        generation.setdefault("enforce_output_budget", True)
+        generation = council_generation_policy(**generation)
+        seat_seconds = seat_timeout or opened["seat_seconds"]
+        new_seats = [Seat.from_spec(spec) for spec in replacements]
+        plan = prepare_ballot_retry(parent_id, original.events, new_seats, generation, seat_seconds)
+        writer = JournalWriter(journal, workspace, "local-cli", "council", ballot_retry_id(plan))
+        if preview:
+            return {"council_id": writer.id, "question": opened["question"], "ballot_retry": plan}
+        routed = {seat.name: seat for seat in new_seats}
+        seats = [routed.get(row["name"]) or Seat.from_record(row) for row in opened["pinned_seats"]]
+        config = (ctx.obj or {}).get("config_path")
+        with writer.claim():
+            if not await asyncio.to_thread(_has_council, writer):
+                return await _drive(
+                    None, config, None, seats, writer, trace_file, question=opened["question"],
+                    options=opened["options"], seat_seconds=seat_seconds, rounds=1,
+                    evidence=opened.get("review_evidence"), source_packet=opened.get("source_packet"),
+                    require_citations=original.require_citations, quorum=opened.get("quorum"),
+                    max_parallel=opened.get("max_parallel", LEGACY_COUNCIL_PARALLEL), ballot_retry=plan,
+                    **{"fit_model_output": False, **generation},
+                )
+        return await _continue_council(writer.id, None, None, trace_file, None, config, pinned_writer=writer)
+
+    try:
+        report = asyncio.run(run_retry())
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    if not preview:
+        raise typer.Exit(council_exit_code(report))
 
 
 @app.command("review")
@@ -2988,7 +3051,8 @@ def format_memo(report: dict) -> str:
                 role = report["voter_roles"][row["seat"]]
                 lines.append(f"  Role · {role['name']} {role['version']} · {role['layer']} · {role['id']}")
             if carry := row.get("carried_from"):
-                lines.append(f"  Ballot carried from round {carry['round']} · no new request")
+                origin = f"Council {carry['council_id']} · " if "council_id" in carry else ""
+                lines.append(f"  Ballot carried from {origin}round {carry['round']} · no new request")
             if delivery := row.get("source_delivery"):
                 lines.append(
                     f"  Source passages · {len(delivery['entries'])} · {delivery['status']}"

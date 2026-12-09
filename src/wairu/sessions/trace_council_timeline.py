@@ -182,9 +182,12 @@ class CouncilTimeline:
                 entry["citation_entries_corrected"] = len(corrections)
         if phase == "carried":
             carried = record.get("carried_from") or {}
-            prior = self._prior(carried.get("seal_seq"), "round.sealed")
-            if prior and prior.get("round") == carried.get("round"):
-                entry["source_seal_sequence"] = prior["sequence"]
+            if origin := carried.get("council_id"):
+                entry.update(source_council=origin, source_seal_sequence=carried["seal_seq"])
+            else:
+                prior = self._prior(carried.get("seal_seq"), "round.sealed")
+                if prior and prior.get("round") == carried.get("round"):
+                    entry["source_seal_sequence"] = prior["sequence"]
         if "late_at" in body:
             pause = self._prior(body["late_at"], "owner.paused")
             if pause and (pause.get("round"), pause.get("brief_revision")) == scope[:2]:

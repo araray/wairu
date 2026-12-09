@@ -24,6 +24,90 @@ from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_council_inputs import VOTER_PRIOR_BALLOTS, inspect_local_council_inputs
 
 
+def test_retry_ballots_keeps_cited_vote_and_dispatches_only_the_replacement(tmp_path):
+    from types import SimpleNamespace
+
+    broken, peer, fresh = "gpuai/qwen3.8-flash", "gpuai/gpt-oss-120b", "gpuai/glm-5.3-flash"
+
+    def answer(body):
+        if body["model"] == broken:
+            return "incomplete response"
+        brief = json.loads(next(message["content"] for message in body["messages"] if message["role"] == "user"))
+        [source] = brief["source_passages"]
+        assert "previous_round" not in brief
+        return json.dumps({
+            "choice": "A", "rationale": "The recorded line supports A.", "strongest_objection": "A has a cost.",
+            "verification": "Run the fixture.",
+            "citations": [{"field": "rationale", "entry_id": source["entry_id"], "line": 1}],
+        })
+
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=answer)
+    (tmp_path / "broken.txt").write_text("Replacement seat evidence\n")
+    (tmp_path / "peer.txt").write_text("Peer-only evidence\n")
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["GPUAI_API_KEY"] = replacement.KEY
+        profile = tmp_path / "retry.toml"
+        entry = Path(sys.executable).with_name("wairu")
+
+        def configure(routes):
+            profile.write_text(
+                f'[llmcore]\ndefault_provider="{next(iter(routes))}"\n'
+                + "".join(
+                    f'[providers.{name}]\ntype="gpuai"\nbase_url="{endpoint}/v1"\n'
+                    f'default_model="{model}"\ntransport="httpx"\n'
+                    for name, model in routes.items()
+                )
+                + '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+                + f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+            )
+
+        def invoke(*args, code=0):
+            result = subprocess.run(
+                [str(entry), "--config", str(profile), "council", *args], cwd=tmp_path, env=env,
+                capture_output=True, text=True, timeout=35,
+            )
+            assert result.returncode == code, (result.stdout, result.stderr, script.failures)
+            return json.loads(result.stdout) if code == 0 else result.stderr
+
+        configure({"broken": broken, "peer": peer})
+        original = invoke(
+            "run", "--question", "Which change?", "--option", "A", "--option", "B",
+            "--seat", f"reviewer=broken:{broken}", "--seat", f"peer=peer:{peer}",
+            "--seat-role", "reviewer=wairu/council/roles/verifier", "--prompt-ballots", "--line-citations",
+            "--source-workspace", "--require-cite", "reviewer=broken.txt:1-1", "--require-cite", "peer=peer.txt:1-1",
+            "--min-votes", "2", "--record",
+        )
+        assert original["status"] == "unresolved"
+        bad, good = original["seats"]
+        assert bad["status"] == "invalid_ballot" and good["status"] == "voted"
+        parent = original["council_id"]
+        configure({"fresh": fresh})
+        error = invoke("retry-ballots", parent, "--replace", f"peer=fresh:{fresh}", code=2)
+        assert "distinct failed" in error
+        args = ("retry-ballots", parent, "--replace", f"reviewer=fresh:{fresh}", "--max-output-tokens", "2048")
+        preview = invoke(*args, "--preview")
+        assert list(preview["ballot_retry"]["carried"]) == ["peer"]
+        assert len(script.requests) == 2
+        (tmp_path / "broken.txt").write_text("Different live evidence\n")
+        recovered = invoke(*args)
+        assert recovered["recommendation"] == "A" and recovered["votes"] == {"A": 2, "B": 0}
+        assert recovered["council_id"] == preview["council_id"]
+        completed, carried = recovered["seats"]
+        assert completed["source_citations"] and carried["source_citations"] == good["source_citations"]
+        assert carried["usage"] is None and carried["carried_from"]["council_id"] == parent
+        assert recovered["source_packet_sha256"] == original["source_packet_sha256"]
+        [before] = [request["body"] for request in script.requests if request["body"]["model"] == broken]
+        after = script.requests[-1]["body"]
+        assert after["model"] == fresh and after["max_tokens"] == 2048
+        assert before["messages"] == after["messages"]
+        assert invoke("show", parent) == original
+        timeline = invoke("timeline", recovered["council_id"])
+        [carry] = [event for event in timeline["events"] if event["kind"] == "seat.carried"]
+        assert carry["source_council"] == parent and carry["source_seal_sequence"] == carried["carried_from"]["seal_seq"]
+        assert invoke(*args) == recovered and len(script.requests) == 3 and not script.failures
+
+
 def test_council_retries_only_the_seat_that_timed_out_reading_the_provider(tmp_path):
     from types import SimpleNamespace
 

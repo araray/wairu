@@ -1093,6 +1093,8 @@ def format_timeline_entry(entry):
     if "receipt_elapsed_us" in entry:
         label = "Approval wait" if entry["kind"] == "approval.decided" else "Invocation to result"
         lines.append(f"  {label} · {format_elapsed_us(entry['receipt_elapsed_us'])}")
+    if source_council := entry.get("source_council"):
+        lines.append(f"  Source Council · {source_council}")
     for key, label in (("proposal_sequence", "Model proposal"), ("approval_request_sequence", "Approval request"),
                        ("approval_sequence", "Approval decision"),
                        ("effect_start_sequence", "Invocation start"), ("hook_start_sequence", "Hook start"),

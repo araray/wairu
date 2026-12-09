@@ -182,6 +182,49 @@ def sent(directory):
     return [json.loads(line)[0] for line in (directory / "calls").read_text().splitlines()]
 
 
+@pytest.mark.parametrize("cut", ["council.opened", "first-fallback", "seat.returned"])
+def test_retry_ballots_recovers_the_successor_without_redispatching_the_peer(workspace, monkeypatch, cut):
+    create, _ = install_provider(workspace)
+
+    async def invalid_first(*args):
+        client = await create(*args)
+        reply = client.reply
+
+        async def with_bad_ballot(message, route, **options):
+            text, usage = await reply(message, route, **options)
+            return ("unfinished" if route.model == "one" else text), usage
+
+        client.reply = with_bad_ballot
+        return client
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", invalid_first)
+    original = invoke([
+        "council", "run", "--question", "Ship?", "--option", "A", "--option", "B", "--record", "--min-votes", "2",
+        "--seat", "lead=alpha:one", "--seat", "reviewer=beta:two", "--prompt-ballots",
+    ])
+    retry = ["council", "retry-ballots", original["council_id"], "--replace", "lead=alpha:fallback"]
+    child = invoke([*retry, "--preview"])["council_id"]
+    with stopped_command(workspace, retry, cut):
+        pass
+    show = invoke(["council", "show", child])
+    assert show["status"] == "incomplete"
+    if cut == "seat.returned":
+        monkeypatch.setattr(print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0])
+    else:
+        monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    resume = ["council", "resume", child]
+    if cut == "first-fallback":
+        [pending] = show["unconfirmed"]
+        invoke(resume, error="unconfirmed outcome")
+        resume.extend(["--retry-unknown-at", str(show["through_seq"]), "--retry-request", str(pending["started_seq"])])
+    result = invoke(resume)
+    assert result["recommendation"] == "A"
+    assert result["seats"][1]["carried_from"]["council_id"] == original["council_id"]
+    assert sent(workspace).count("two") == 1
+    assert sent(workspace).count("fallback") == (2 if cut == "first-fallback" else 1)
+    assert invoke(retry) == result
+
+
 @pytest.mark.parametrize("interrupted_sibling", [False, True], ids=["settled-sibling", "uncertain-sibling"])
 def test_successor_requeues_only_proved_unsent_council_requests(workspace, interrupted_sibling):
     from wairu.sessions.journal import default_journal

@@ -53,6 +53,7 @@ from wairu.sessions.council_decision import (
 from wairu.sessions.council_engine import darwin_ballot
 from wairu.sessions.council_evidence_requests import ASSESSMENTS, REQUEST_PROTOCOL, parse_requests
 from wairu.sessions.council_review import (
+    BALLOT_RETRY_VERSION,
     CITATION_COVERAGE_VERSION,
     CITATION_COUNCIL_VERSION,
     FACILITATOR_ORDER_VERSION,
@@ -848,7 +849,7 @@ def council_roster(
     knowledge: str = "previous-round", evidence_requests: bool = False, decision_method: str | None = None,
     decision_prompts_sha256: str | None = None, quorum: dict | None = None, live_efforts: dict | None = None,
     require_citations: bool = False, generation_policy: dict | None = None, workspace_output_limit: int | None = None,
-    max_parallel: int = LEGACY_COUNCIL_PARALLEL, required_rationale: dict | None = None,
+    max_parallel: int = LEGACY_COUNCIL_PARALLEL, required_rationale: dict | None = None, carried_seats=(),
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -858,9 +859,9 @@ def council_roster(
     latest = council_knowledge(knowledge, order) == "latest"
     pin = partial(Seat.pin, llm=llm, output_limit=output_limit if budget_id else None, guarded_stream=guarded_stream,
                   bind_destinations=bind_destinations, live_efforts=live_efforts)
-    pinned = [pin(seat) for seat in seats]
+    pinned = [seat if seat.name in carried_seats else pin(seat) for seat in seats]
     moderator = pin(facilitator) if facilitator else None
-    generation_policy = _admit_ballot_routes(llm, pinned, generation_policy)
+    generation_policy = _admit_ballot_routes(llm, [seat for seat in pinned if seat.name not in carried_seats], generation_policy)
     if decision_method == "paired" and len({seat.model_identity() for seat in pinned}) != 2:
         raise ValueError("Paired synthesis needs two distinct configured model identities")
     participants = [(seat, method_calls(decision_method, index, rounds), "voter") for index, seat in enumerate(pinned)]
@@ -874,6 +875,11 @@ def council_roster(
     voting_candidates = {}
     voting_routes = set()
     for seat, count, role in participants:
+        if seat.name in carried_seats:
+            rows.append({**seat.record(), "role": role, "calls": 0, "attempt_ceiling_nusd": 0, "carried": True})
+            voting_candidates.setdefault(seat.model_identity(), []).append(seat.name)
+            voting_routes.add((seat.instance, seat.model))
+            continue
         generation = _seat_generation(llm, seat, output_limit or _LEGACY_OUTPUT_TOKENS,
                                       generation_policy, workspace_output_limit)
         if seat.pool:
@@ -1739,6 +1745,7 @@ async def deliberate(
     correct_citation_entries: bool | None = None,
     stop_on_transport_failure: bool | None = None,
     hold_read_timeouts: bool | None = None,
+    ballot_retry: dict | None = None,
     max_parallel: int | None = None,
     provider_checkpoint_batch_size: int | None = None,
     private_call=None,
@@ -1753,6 +1760,16 @@ async def deliberate(
     )
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
+    if previous:
+        ballot_retry = previous.opened.get("ballot_retry")
+    retry_parent, retry_ballots = None, {}
+    if ballot_retry:
+        from wairu.sessions.council_ballot_retry import load_ballot_retry_parent
+
+        if writer is None:
+            raise ValueError("Ballot retry requires a recorded Council")
+        with writer.journal.transaction() as db:
+            retry_parent, retry_ballots = load_ballot_retry_parent(db, writer.workspace, ballot_retry)
     if previous:
         consultation = previous.opened.get("consultation")
     admitted_preset = previous.opened.get("preset") if previous else preset
@@ -1945,7 +1962,7 @@ async def deliberate(
         require_display_windows()
     recorded_rounds = writer is not None and rounds > 1
     owner_review = (
-        previous is not None or recorded_rounds or hold_read_timeouts
+        previous is not None or recorded_rounds or hold_read_timeouts or ballot_retry is not None
         or evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
         or (quorum is not None and writer is not None)
@@ -1965,6 +1982,10 @@ async def deliberate(
         system = previous.opened["voter_system"]
         facilitator_system = previous.opened.get("facilitator_system")
         roles = previous.opened.get("voter_roles", {})
+    elif retry_parent:
+        system = retry_parent["voter_system"]
+        facilitator_system = None
+        roles = retry_parent.get("voter_roles", {})
     else:
         system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                               require_citations=require_citations, line_citations=line_citations,
@@ -2087,6 +2108,7 @@ async def deliberate(
     review_seats = (
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
     )
+    review_seats.difference_update(retry_ballots)
     scheduler = None
     configured_only = not (scheduled or managed)
     has_effort = any(seat.effort is not None for seat in seats) or (facilitator is not None and facilitator.effort is not None)
@@ -2110,11 +2132,11 @@ async def deliberate(
                     raise ValueError("Configured Council route limits require llmcore buffered request scheduling")
                 scheduler = candidate
         if expected_roster is not None or (
-            (managed or guarded_stream or ordered or has_effort or quorum or require_citations or uses_darwin)
+            (managed or guarded_stream or ordered or has_effort or quorum or require_citations or uses_darwin or ballot_retry)
             and previous is None
         ):
             try:
-                live_efforts = await council_effort_catalogs(llm, seats, facilitator)
+                live_efforts = await council_effort_catalogs(llm, [seat for seat in seats if seat.name not in retry_ballots], facilitator)
                 binding_required = bind_decision_destinations or workflow_owned or finding_owned or bool(
                     evidence and evidence.get("reviewer_profile_version") == 2
                 )
@@ -2124,9 +2146,9 @@ async def deliberate(
                     order=order, knowledge=knowledge, guarded_stream=guarded_stream, quorum=quorum,
                     evidence_requests=evidence_requests, decision_method=decision_method,
                     decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
-                    bind_destinations=True if binding_required else (None if expected_roster else False),
+                    bind_destinations=True if binding_required else (None if expected_roster or ballot_retry else False),
                     expected=expected_roster, live_efforts=live_efforts, require_citations=require_citations,
-                    max_parallel=max_parallel, required_rationale=required_rationale,
+                    max_parallel=max_parallel, required_rationale=required_rationale, carried_seats=retry_ballots,
                 )
             except ValueError as exc:
                 if expected_roster is not None:
@@ -2167,11 +2189,13 @@ async def deliberate(
     if previous is None and preview is not None:
         generation_policy = preview.get("generation_policy")
     elif not replay_only:
-        generation_policy = _admit_ballot_routes(llm, seats, generation_policy)
+        generation_policy = _admit_ballot_routes(llm, [seat for seat in seats if seat.name not in retry_ballots], generation_policy)
     catalog_policy = previous.opened.get("model_identity_policy") if previous else None
     catalog_identities = {}
     if not replay_only and not consultation and (previous is None or catalog_policy == VLLM_IDENTITY_POLICY):
-        catalog_identities = await vllm_council_catalogs(llm, seats, timeout=seat_seconds)
+        catalog_identities = await vllm_council_catalogs(
+            llm, [seat for seat in seats if seat.name not in retry_ballots], timeout=seat_seconds,
+        )
         if previous is None and catalog_identities:
             catalog_policy = VLLM_IDENTITY_POLICY
     revision = 1
@@ -2180,7 +2204,7 @@ async def deliberate(
     return_sequences = {}
     previous_starts = {}
     previous_memory_starts = {}
-    carried = {}
+    carried = dict(retry_ballots)
     prior_agenda = None
     prior_facilitator_start = None
     prior_agenda_sequence = None
@@ -2470,10 +2494,15 @@ async def deliberate(
                         else:
                             body = stored
                             break
-            elif kind == "council.opened" and (poll or (source_packet and source_packet.get("search_hits"))):
+            elif kind == "council.opened" and (poll or ballot_retry or (source_packet and source_packet.get("search_hits"))):
                 def check_opening(db):
                     if poll:
                         require_poll_parent(db, writer=writer, opened=body)
+                    if ballot_retry:
+                        from wairu.sessions.council_ballot_retry import verify_ballot_retry
+
+                        verify_ballot_retry(writer.id, [{"kind": kind, "body": body}])
+                        load_ballot_retry_parent(db, writer.workspace, ballot_retry)
                     if source_packet and source_packet.get("search_hits"):
                         check_search_grants(db, workspace=writer.workspace, packet=source_packet)
 
@@ -2543,17 +2572,19 @@ async def deliberate(
         elif ordered and owner_review:
             opening_version = LATEST_KNOWLEDGE_VERSION if latest else ORDERED_VERSION
         policy_version = QUORUM_COUNCIL_VERSION if quorum and owner_review else opening_version
+        review_version_number = (CITATION_COVERAGE_VERSION if required_rationale else
+                                 CITATION_COUNCIL_VERSION if require_citations else policy_version)
         await publish(
             "open",
             "council.opened",
             {
-                "version": CITATION_COVERAGE_VERSION if required_rationale else
-                CITATION_COUNCIL_VERSION if require_citations else policy_version,
+                "version": BALLOT_RETRY_VERSION if ballot_retry else review_version_number,
                 **({"citation_base_version": policy_version, "citation_policy": citation_policy}
                    if require_citations else {}),
                 **({"voting_version": opening_version, "quorum": quorum} if quorum and owner_review else {}),
                 **({"conversation_id": conversation_id} if conversation_id is not None else {}),
                 **({"poll": poll} if poll else {}),
+                **({"ballot_retry": ballot_retry, "ballot_retry_base_version": review_version_number} if ballot_retry else {}),
                 **({"decision_method": decision_method} if decision_method else {}),
                 **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
                 **({"blind_swarm": blind_swarm, "passage_protocol": review_version} if blind_swarm is not None else {}),

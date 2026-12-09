@@ -5937,6 +5937,21 @@ charge for the original request and the retry. Set `hold_read_timeouts = true`
 under `[wairu.council]` to enable it for eligible Councils in that profile.
 Use `--seal-read-timeouts` to disable it for a new run.
 
+For a closed unresolved first round, retry failed seats in a linked Council.
+The original question, roles, options, evidence grants and quorum carry
+forward. Completed votes stay on their original receipts. This command
+applies to standalone concurrent Lite Councils without a shared budget.
+
+```sh
+wairu council retry-ballots ID --replace 'reviewer=openrouter:ORG/MODEL?effort=none' --preview
+wairu council retry-ballots ID --replace 'reviewer=openrouter:ORG/MODEL?effort=none' --separate-reasoning-tokens
+```
+
+Repeat `--replace` to select multiple failed, timed-out or invalid seats.
+`--seat-timeout`, `--max-output-tokens`, `--reasoning-tokens` and the
+reasoning-count switch apply to the new requests. Preview makes no model
+calls. Repeating the same accepted command reopens its saved result.
+
 The default `[wairu.council] structured_ballots = "auto"` uses a JSON
 Schema for each direct voting route that declares native support. A mixed
 roster can also contain prompt-formatted seats, including pool routes and
