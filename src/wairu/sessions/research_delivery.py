@@ -43,7 +43,7 @@ def seal_research_delivery(
             or evidence is None and (evidence_path is not None or retain)):
         raise ValueError("Could not prepare the requested research output.")
     delivery = {
-        "version": 1,
+        "version": 2 if corpus_retirement is not None else 1,
         "workspace": workspace,
         "session": session_id,
         "topic_digest": contract_digest({"topic": topic.strip()}),
@@ -71,7 +71,10 @@ def load_research_delivery(
     if not isinstance(stored, dict):
         raise ValueError("Invalid saved research delivery.")
     saved = dict(stored)
-    if saved.pop("digest", None) != contract_digest(saved) or saved.get("version") != 1:
+    if saved.pop("digest", None) != contract_digest(saved) or saved.get("version") not in (1, 2):
+        raise ValueError("Invalid saved research delivery.")
+    if saved["version"] == 2 and (saved.get("stop_reason") != "goal_complete"
+                                  or not isinstance(saved.get("corpus_retirement"), dict)):
         raise ValueError("Invalid saved research delivery.")
     if saved["topic_digest"] != contract_digest({"topic": topic.strip()}):
         raise ValueError("Resume this research delivery with its original topic.")

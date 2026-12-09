@@ -104,6 +104,11 @@ finishes delivery offline. To continue after exporting a partial receipt,
 pass a fresh path with `--evidence-output`.
 With `[wairu.research].ingest = true`, a resumed study can query its saved
 document collection on the original persistent vector backend.
+After a completed study delivers its report, Wairu retires its private
+collection unless `[wairu.research].keep_collection = true`. If cleanup is
+pending, the report is available. Restore access to the original vector
+store and repeat `wairu research TOPIC --resume` to retry the cleanup without
+a language model or an embedder.
 
 ### Inspect and recover recorded work
 

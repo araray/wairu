@@ -615,10 +615,19 @@ def test_research_retires_only_its_completed_corpus_without_a_provider(tmp_path,
     client = chromadb.PersistentClient(str(storage), settings=Settings(anonymized_telemetry=False))
     client.create_collection("unrelated-study")
     provider = Script()
-    provider.answer = lambda _body: (
-        ("ingest-document", "research_ingest", {"source": str(source)}) if len(provider.requests) == 1
-        else "Final Answer: The coastal station recorded eight bars of pressure."
-    )
+    ingest_calls = 0
+
+    def answer(body):
+        nonlocal ingest_calls
+        tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if not ingest_calls and "research_ingest" not in tools:
+            return "Plan:\n1. Import the station notes.\n2. Summarize the documented reading."
+        if not ingest_calls:
+            ingest_calls += 1
+            return "ingest-document", "research_ingest", {"source": str(source)}
+        return "Final Answer: The coastal station recorded eight bars of pressure. GOAL_COMPLETE"
+
+    provider.answer = answer
     launcher = """
 import os
 import sys
@@ -667,15 +676,17 @@ main()
             return subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=45)
 
         killed = invoke(sys.executable, "-c", launcher, boundary, *base,
-                        "--depth", "shallow", "--engine", "darwin", "--max-iterations", "1", "--output", str(report))
-        assert killed.returncode == 86, killed.stdout + killed.stderr
-        assert len(provider.requests) == 2 and not provider.failures
+                        "--depth", "shallow", "--engine", "darwin", "--max-iterations", "4", "--output", str(report))
+        assert killed.returncode == 86, (provider.failures, killed.stdout + killed.stderr)
+        requests = len(provider.requests)
+        assert ingest_calls == 1 and requests >= 2 and not provider.failures, killed.stdout + killed.stderr
         [checkpoint] = Path(env["XDG_DATA_HOME"], "wairu", "state", "fly").glob("*.json")
         extra = json.loads(checkpoint.read_bytes())["extra"]
         delivery = extra["research_delivery"]
         assert delivery["stop_reason"] == "goal_complete"
         collection = extra["research_corpus"]["collection"]
         assert (delivery.get("corpus_retirement") is None) == (boundary == "keep")
+        assert delivery["version"] == (1 if boundary == "keep" else 2)
 
         def names(store):
             return {getattr(item, "name", str(item)) for item in store.list_collections()}
@@ -697,7 +708,7 @@ main()
         assert recovered.returncode == 0, recovered.stdout + recovered.stderr
         assert "Recovered the saved research delivery" in recovered.stdout
         assert not checkpoint.exists() and "eight bars" in report.read_text()
-        assert len(provider.requests) == 2 and not provider.failures
+        assert len(provider.requests) == requests and not provider.failures
         assert names(client) == ({"unrelated-study", collection} if boundary == "keep" else {"unrelated-study"})
 
 
