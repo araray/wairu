@@ -716,6 +716,11 @@ class SubagentRunner:
         has_worktree_editor = self._checkout is not None and any(
             tool.name in WORKTREE_EDITS or tool.name == PATCH_FILES for tool, _ in self._tool_entries
         )
+        engine = (self._recorded_worker.engine or {}) if self._recorded_worker else {}
+        scoped_darwin_continuation = bool(
+            self._checkout and engine.get("scope_limit_continuation")
+            and (self._checkout.edit_baseline or engine.get("apply_edit_tool_reserve"))
+        )
         hard_cap = iteration_limit + 3
         turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None
@@ -906,9 +911,6 @@ class SubagentRunner:
                 and turns < iteration_limit
                 and (can_continue_after_cutoff or reported_missing_editor)
             )
-            scoped_darwin_continuation = bool((self._recorded_worker.engine or {}).get("scope_limit_continuation")) if (
-                self._recorded_worker and turn.darwin_limit_reason
-            ) else False
             continue_darwin = (
                 not complete and turn.darwin_limit_reason and has_worktree_editor
                 and turn_admission.get("darwin_continuation_admitted") and turns < iteration_limit
