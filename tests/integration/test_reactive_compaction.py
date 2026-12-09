@@ -831,9 +831,12 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
 
     def larger_card(self, provider, model):
         card = original(self, provider, model)
+        capabilities = {"vision": True}
+        if responses and model == _RESPONSES_MODEL:
+            capabilities["reasoning"] = True
         return card.model_copy(update={
             "context": card.context.model_copy(update={"max_input_tokens": 65536}),
-            "capabilities": card.capabilities.model_copy(update={"vision": True}),
+            "capabilities": card.capabilities.model_copy(update=capabilities),
         })
 
     monkeypatch.setattr(LLMCore, "get_model_card", larger_card)
