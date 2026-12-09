@@ -409,7 +409,11 @@ def workspace_semantiscan_config(plugins: dict[str, dict[str, Any]]) -> dict[str
     return {
         **plugins.get("semantiscan", {}),
         "_workspace_scope": (root, cwd, files.get("allowed_dirs") or ()),
-        "_files_search": {key: files[key] for key in ("max_grep_results", "search_timeout_seconds") if key in files},
+        "_files_search": {
+            key: files[key] for key in (
+                "max_grep_results", "max_search_match_bytes", "search_timeout_seconds",
+            ) if key in files
+        },
     }
 
 

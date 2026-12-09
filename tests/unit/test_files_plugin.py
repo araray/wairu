@@ -504,17 +504,16 @@ class TestGrep:
         assert result["matches"] == [] and result["files_searched"] == 0
         assert result["skipped"] == {"changed_during_search": 1}
 
-    async def test_grep_stops_at_the_byte_budget_with_complete_hits(self, initialized_plugin, tmp_path, monkeypatch):
-        from wairu.plugins.builtin import files
-
+    async def test_grep_stops_at_the_byte_budget_with_complete_hits(self, initialized_plugin, tmp_path):
         path = tmp_path / "live.txt"
         path.write_text("hit α\nhit β\n")
         first = (await initialized_plugin.grep("hit", str(path)))["matches"][0]
         limit = len(json.dumps(first, ensure_ascii=False, separators=(",", ":")).encode()) + 1
-        monkeypatch.setattr(files, "_SEARCH_REPLY_BYTES", limit)
-        result = await initialized_plugin.grep("hit", str(path))
+        bounded = FilesPlugin({"allowed_dirs": [str(tmp_path)], "max_search_match_bytes": limit})
+        await bounded.initialize()
+        result = await bounded.grep("hit", str(path))
         assert result["matches"] == [first] and result["truncated"] is True
-        second = await initialized_plugin.grep(**result["next_search"])
+        second = await bounded.grep(**result["next_search"])
         assert second["matches"][0]["line"] == 2 and "next_search" not in second
 
     async def test_grep_revalidates_filter_and_exact_revisions_at_the_cursor(self, initialized_plugin, tmp_path):

@@ -652,7 +652,7 @@ class SubagentsPlugin(WairuPlugin):
         return scoped, policy
 
     def worktree_scope(self, *, admitted=None, admitted_digest=None) -> tuple[list, list[dict]]:
-        from wairu.plugins.builtin.files import READ_FILE_RANGES, FilesPlugin
+        from wairu.plugins.builtin.files import DEFAULT_SEARCH_MATCH_BYTES, READ_FILE_RANGES, FilesPlugin
         from wairu.sessions.batch_patch import PATCH_FILES, BatchPatch
         from wairu.sessions.journal import contract_digest
         from wairu.sessions.swarm_roles import freeze_readers, reader_catalog
@@ -684,6 +684,8 @@ class SubagentsPlugin(WairuPlugin):
             if td.name in WORKTREE_SEARCHES:
                 policy["search_timeout"] = owner.search_timeout
                 policy["max_results"] = owner.max_grep_results if td.name == "grep" else owner.max_glob_results
+                if owner.max_search_match_bytes != DEFAULT_SEARCH_MATCH_BYTES:
+                    policy["max_search_match_bytes"] = owner.max_search_match_bytes
             catalog.append(policy)
 
         def recorded_scope():
@@ -712,6 +714,7 @@ class SubagentsPlugin(WairuPlugin):
 
     @staticmethod
     def _mount_worktree(checkout, entries, catalog, index_reader=None):
+        from wairu.plugins.builtin.files import DEFAULT_SEARCH_MATCH_BYTES
         from wairu.sessions.batch_patch import BatchPatch, bound_patch
 
         mounted = []
@@ -723,6 +726,7 @@ class SubagentsPlugin(WairuPlugin):
             owner.max_read_size = policy["max_read_size"]
             if td.name in WORKTREE_SEARCHES:
                 owner.search_timeout = policy["search_timeout"]
+                owner.max_search_match_bytes = policy.get("max_search_match_bytes", DEFAULT_SEARCH_MATCH_BYTES)
                 if td.name == "grep":
                     owner.max_grep_results = policy["max_results"]
                 else:

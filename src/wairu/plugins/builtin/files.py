@@ -88,7 +88,7 @@ _DEFAULT_MAX_READ: int = 1_000_000  # characters per read_file_lines call
 _DEFAULT_MAX_GREP: int = 200  # max matching lines returned by grep
 _DEFAULT_MAX_GREP_FILE_BYTES: int = 5_000_000  # skip files larger than this in grep
 _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
-_SEARCH_REPLY_BYTES = 64 * 1024
+DEFAULT_SEARCH_MATCH_BYTES = 64 * 1024
 _SEARCH_SECONDS = 30.0
 READ_FILE_RANGES = "read_file_ranges"
 READ_FILE_RANGES_LIMIT = 4
@@ -428,6 +428,7 @@ class FilesPlugin(WairuPlugin):
         max_read_size = 1000000       # max characters per read_file_lines
         max_grep_results = 200        # max matching lines from grep
         max_glob_results = 1000       # max paths from glob
+        max_search_match_bytes = 65536 # serialized matches per glob or grep page
         search_timeout_seconds = 30  # wall time allowed for a native search page
         batch_reads = false          # advertise read_file_ranges
     """
@@ -446,6 +447,9 @@ class FilesPlugin(WairuPlugin):
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
         self.max_grep_results: int = max(1, int(self.config.get("max_grep_results", _DEFAULT_MAX_GREP)))
         self.max_glob_results: int = max(1, int(self.config.get("max_glob_results", _DEFAULT_MAX_GLOB)))
+        self.max_search_match_bytes = self.config.get("max_search_match_bytes", DEFAULT_SEARCH_MATCH_BYTES)
+        if type(self.max_search_match_bytes) is not int or self.max_search_match_bytes <= 0:
+            raise ValueError("max_search_match_bytes must be a positive integer")
         self.search_timeout = float(self.config.get("search_timeout_seconds", _SEARCH_SECONDS))
         if not math.isfinite(self.search_timeout) or self.search_timeout <= 0:
             raise ValueError("search_timeout_seconds must be a positive finite duration")
@@ -636,7 +640,7 @@ class FilesPlugin(WairuPlugin):
             query["include_dependencies"] = False
         if kind != "file":
             query["kind"] = kind
-        page = SearchPage("glob", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
+        page = SearchPage("glob", query, cursor, count_limit=cap, byte_limit=self.max_search_match_bytes)
         rules = None if include_ignored else self._ignore_rules(resolved, directory=True, budget=budget)
         paths = discover_files(
             resolved, parsed, recursive=len(parsed.parts) == 1, budget=budget, skipped=skipped, rules=rules,
@@ -750,7 +754,7 @@ class FilesPlugin(WairuPlugin):
             query["before"] = before
         if after:
             query["after"] = after
-        page = SearchPage("grep", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
+        page = SearchPage("grep", query, cursor, count_limit=cap, byte_limit=self.max_search_match_bytes)
         rules = None if include_ignored else self._ignore_rules(resolved, directory=directory, budget=budget)
         if not include_ignored and rules is None:
             files = ()

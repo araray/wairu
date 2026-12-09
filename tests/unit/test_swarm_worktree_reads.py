@@ -39,6 +39,34 @@ async def test_worktree_range_opt_in_preserves_the_recorded_reader_catalog():
 
 
 @pytest.mark.asyncio
+async def test_worktree_glob_pages_at_the_admitted_byte_limit(tmp_path):
+    paths = [tmp_path / f"{name}.txt" for name in ("alpha", "bravo")]
+    for path in paths:
+        path.touch()
+    limit = len(str(paths[0]).encode("utf-8")) + 3  # quotes and separator
+    files = FilesPlugin({"allowed_dirs": [str(tmp_path)], "max_search_match_bytes": limit})
+    await files.initialize()
+    worker = SubagentsPlugin({})
+    await worker.initialize()
+    worker._parent_dispatcher = SimpleNamespace(
+        tool_allowlist=None,
+        list_tool_entries=lambda: [(tool, None) for tool in files.get_tools()],
+        _retains_tool_requests=lambda: False,
+    )
+    entries, catalog = worker.worktree_scope()
+    checkout = WorkerCheckout(SimpleNamespace(check_worker_checkout=lambda _: None), {
+        "path": str(tmp_path), "owned_paths": ["alpha.txt"],
+    })
+
+    assert worker.worktree_scope(admitted_digest=contract_digest(catalog))[1] == catalog
+    mounted = dict((tool.name, tool.handler) for tool, _ in worker._mount_worktree(checkout, entries, catalog))
+    first = await mounted["glob"]("*.txt", str(tmp_path))
+    assert first["matches"] == [str(paths[0])]
+    second = await mounted["glob"](**first["next_search"])
+    assert second["matches"] == [str(paths[1])] and not second["truncated"]
+
+
+@pytest.mark.asyncio
 async def test_worktree_range_feedback_tracks_the_latest_file_revision(tmp_path):
     root = tmp_path / "assignment"
     root.mkdir()
