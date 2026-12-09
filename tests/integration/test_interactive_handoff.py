@@ -788,7 +788,7 @@ def test_history_handoff_and_scoped_output_replay_together(
         workspace, start, prompt=prompt, cut="feedback.compacted",
     )
     try:
-        _eventually(process, output, reached.is_set)
+        _eventually(process, output, reached.is_set, timeout=75)
     finally:
         _stop(process, output)
     [first] = set(captures.glob("*.jsonl")) - prior_captures

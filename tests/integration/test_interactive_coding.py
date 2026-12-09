@@ -553,8 +553,8 @@ def _stop(process, output):
     output.close()
 
 
-def _eventually(process, output, check):
-    deadline = time.monotonic() + 35
+def _eventually(process, output, check, *, timeout=35):
+    deadline = time.monotonic() + timeout
     while process.is_alive() and time.monotonic() < deadline:
         if result := check():
             return result
