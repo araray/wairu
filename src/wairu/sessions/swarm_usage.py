@@ -31,6 +31,7 @@ from wairu.sessions.swarm_scheduling import worker_request_waited_without_dispat
 from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_worker_provider_usage
 from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
+from wairu.sessions.swarm_tool_activity import swarm_tool_result_lines, swarm_tool_results_in
 from wairu.sessions.swarm_wake import recorded_wake_source
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.turn_usage import valid_model_usage
@@ -138,15 +139,13 @@ def _worker_request(observation, ordinal, start, stream, event):
     }
 
 
-def _guarded_rows(db, receipt, manifest, starts, member, *, provider_requests=None, compare_input=False,
+def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=None, compare_input=False,
                   include_unobserved=False):
     journal, workspace = receipt.journal, receipt.workspace
     spending = BudgetLedger(journal, workspace)
     ledger = {row["id"]: row for row in _ledger_rows(db, receipt, manifest["budget_id"], starts)}
     unsent_phases = []
-    for ordinal, origin, _, stream, _, worker in swarm_worker_turns(
-        journal, db, receipt, manifest, starts, member, {},
-    ):
+    for ordinal, origin, _, stream, _, worker in turns:
         managed = isinstance(worker.route, MemberRoute) and worker.route.openrouter_quote is not None
         pool = worker.route if isinstance(worker.route, CodingPool) else None
         observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
@@ -274,13 +273,11 @@ def _admitted_route_fallback(pending, route):
             pending["route_source"] = "admitted"
 
 
-def _worker_step_rows(db, receipt, manifest, starts, member, member_deadlines, generation_deadlines, *,
+def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_deadlines, *,
                       provider_requests=None, compare_input=False,
                       include_unobserved=False):
     journal, workspace = receipt.journal, receipt.workspace
-    for ordinal, origin, iteration, stream, _, worker in swarm_worker_turns(
-        journal, db, receipt, manifest, starts, member, {},
-    ):
+    for ordinal, origin, iteration, stream, _, worker in turns:
         observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
         pending = None
         deadline = None
@@ -454,26 +451,29 @@ def format_assignment_outcomes(states: dict[str, int]) -> str:
 
 
 def _batch_usage_in(db, receipt, member=None, generation=None, *, provider_requests=None, compare_input=False,
-                    include_unobserved=False):
+                    include_unobserved=False, include_tool_results=False):
     events, manifest, roster, starts = swarm_batch_events(db, receipt, member)
     latest = roster[-1]["generation"]
     if generation is not None and (type(generation) is not int or not 1 <= generation <= latest):
         raise ValueError("Unknown generation in this swarm")
     budget = manifest.get("budget_id")
+    turns = swarm_worker_turns(receipt.journal, db, receipt, manifest, starts, member, {})
     observation_options = {"provider_requests": provider_requests, "compare_input": compare_input,
                            "include_unobserved": include_unobserved}
     if budget is not None:
-        rows = _guarded_rows(db, receipt, manifest, starts, member, **observation_options)
+        rows = _guarded_rows(db, receipt, manifest, starts, turns, **observation_options)
     else:
         member_deadlines = {(entry["member"], entry["generation"]): entry["sequence"] for entry in roster
                             if entry["kind"] == "member.result" and entry["outcome"] == "timed_out"}
         generation_deadlines = {entry["generation"]: entry["sequence"] for entry in roster
                                 if entry["kind"] == "batch.closed" and entry.get("outcome") == "timed_out"}
-        rows = [*_worker_step_rows(db, receipt, manifest, starts, member, member_deadlines, generation_deadlines,
+        rows = [*_worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_deadlines,
                                   **observation_options), *_legacy_rows(events, roster, starts)]
     return {
         "through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget,
         "assignments": _assignment_outcomes(roster, member, generation),
+        **({"tool_results": swarm_tool_results_in(db, receipt.id, starts, turns, member=member, generation=generation)}
+           if include_tool_results else {}),
     }, rows
 
 
@@ -489,7 +489,7 @@ def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, genera
         receipt = swarm_reader(journal, db, workspace, batch)
         identity, rows = _batch_usage_in(
             db, receipt, member, generation, provider_requests=provider_requests, compare_input=True,
-            include_unobserved=True,
+            include_unobserved=True, include_tool_results=True,
         )
     provider_requests = [row for row in provider_requests if generation is None or row["generation"] == generation]
     timing = coordination_provider_latency((
@@ -785,6 +785,9 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     lines.append(f"Workspace budget {report['budget_id']}" if report["metered"] else "No local spending budget")
     if assignments := format_assignment_outcomes(report.get("assignments", {})):
         lines.append(f"Assignments · {assignments}")
+    tools = report.get("tool_results")
+    if tools is not None:
+        lines.extend(swarm_tool_result_lines(tools, row_limit))
     lines.append(_summary(report) if report["usage_entries"] else "No recorded usage for this selection.")
     if pair := report.get("input_comparison"):
         lines.append(f"Input token comparison · {format_input_comparison(pair)}")
@@ -841,6 +844,7 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
             lines.append(f"  Member {row['member']} · g{row['generation']} · turn {row['turn_id']} "
                          f"· step {row['step'] + 1} · request #{row['attempt_sequence']}")
             lines.extend(f"    {line}" for line in provider_diagnostic_lines(provider_summary(row)))
-    if row_limit is not None and max(len(members), len(routes), len(attempts), len(requests), len(upstreams)) > row_limit:
+    tool_rows = len(tools["by_tool"]) if tools is not None else 0
+    if row_limit is not None and max(len(members), len(routes), len(attempts), len(requests), len(upstreams), tool_rows) > row_limit:
         lines.append(f"Showing up to {row_limit:,} rows per section. Filter by member or generation for more.")
     return "\n".join(lines)

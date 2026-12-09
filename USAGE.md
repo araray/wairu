@@ -1738,7 +1738,12 @@ With `--attempts`, recorded workers also show their observed provider requests
 by member, generation and turn step, including HTTP outcomes and timing where
 available. A rejected request can appear here even when it produced no usage.
 Assignment counts include workers that have yet to start or finish. The
-member and generation filters apply to assignments and usage receipts.
+member and generation filters apply to assignments, usage and tool results.
+The tool section counts recorded worker results by outcome and by tool.
+It identifies failed invocations even when a handler returned normally with
+an error. The coverage line shows which started assignments have associated
+worker journals. Older batches without worker journals show unavailable
+coverage. Tool arguments and result contents stay in their private receipts.
 The report shows cache reads, reasoning tokens and fees where the provider
 reports them. The fee subtotal includes the number of requests with a fee.
 In `wairu swarm attach BATCH_ID`, Tab to the composer and use `/usage`

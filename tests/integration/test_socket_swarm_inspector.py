@@ -486,6 +486,7 @@ async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_
     from tests.unit.test_avui_app import run_terminal_case
     from wairu.host.protocol import HostError
     from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_streams import RecordedWorker
     from wairu.sessions.swarm_usage import read_swarm_usage
 
     workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
@@ -506,11 +507,22 @@ async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_
     quote = SpendQuote("deepseek", "review-model", "fixture", 20, 10, 1_000_000, 2_000_000,
                        configured_instance="review-account")
     for member, receipt in ((1, {"prompt_tokens": 5, "completion_tokens": 2}), (2, None)):
-        await batch.member_event(member, None)
+        await batch.member_event(member, None, stream_origin=1 if member == 1 else None)
         owner = f"swarm/{batch.id}/generation/1/member/{member}"
         attempt = f"review-attempt-{member}"
         ledger.reserve(budget, owner, attempt, quote, dispatch=True)
         ledger.finish(budget, owner, attempt, receipt, "review-model")
+    worker = RecordedWorker(journal, str(workspace), "owner", batch.id, 1, 1, 1, budget, None)
+    scope = {"workspace": str(workspace), "parent": "owner", "stream": worker.turn_id(0), "category": "swarm-turn"}
+    journal.append(**scope, expected_tail=0, command="open", kind="turn.opened", body={
+        "worker": worker.turn_identity(0, None), "llmcore_session_id": worker.session, "budget_id": budget,
+    })
+    journal.append(**scope, expected_tail=1, command="result", kind="tool.result", body={
+        "step": 0, "executed": True, "result": {
+            "tool_name": "read_file_lines", "call_id": "read", "success": True,
+            "result": {"error": "PRIVATE_READ_ERROR"},
+        },
+    })
 
     before = ledger.status(budget, attempts=True)
     with TemporaryDirectory(prefix="wairu-sock-") as directory:
@@ -522,10 +534,18 @@ async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_
                 assert report == read_swarm_usage(journal, str(workspace), batch.id)
                 assert (report["settled"], report["held"], report["unconfirmed_hold"]) == (9_000_000, 40_000_000, 40_000_000)
                 assert (report["usage_samples"], report["input_tokens"], report["output_tokens"]) == (1, 5, 2)
+                assert report["tool_results"] == {
+                    "coverage": {"started_assignments": 2, "assignments_with_journals": 1},
+                    "outcomes": {"failed": 1},
+                    "by_tool": [{"tool": "read_file_lines", "outcomes": {"failed": 1}}],
+                }
+                assert "PRIVATE_READ_ERROR" not in json.dumps(report)
                 selected = await client.read_swarm_usage(batch.id, member=2, generation=1, details=True)
                 [entry] = selected["attempts"]
                 assert entry["usage"] is None and entry["configured_instance"] == "review-account"
                 assert entry["state"] == "unknown" and entry["id"] == "review-attempt-2"
+                assert selected["tool_results"]["outcomes"] == {}
+                assert selected["tool_results"]["coverage"]["assignments_with_journals"] == 0
                 with pytest.raises(HostError) as out_of_scope:
                     await client.read_swarm_usage(elsewhere.id)
                 assert out_of_scope.value.error["code"] == "not_found"

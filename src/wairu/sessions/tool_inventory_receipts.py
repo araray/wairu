@@ -18,7 +18,7 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION, REPEATABLE_READ_TOOLS, TOOL_ERROR_CODES,
     format_source_range_summary, format_tool_proposal_issue, local_read_round,
-    shell_detached, shell_exit_details, shell_exit_label, source_range_summary, tool_error_summary, tool_outcome_ok,
+    recorded_tool_result_state, shell_exit_details, shell_exit_label, source_range_summary, tool_error_summary, tool_outcome_ok,
     valid_tool_proposal_issue,
 )
 
@@ -171,14 +171,7 @@ def _call_outcome(turn, key, tool, *, live, ended):
     if saved := turn.results.get(key):
         result, executed = saved["result"], saved["executed"]
         error = tool_error_summary(result)
-        if not executed:
-            state = "denied" if denied or error.get("error_code") == "denied" else "skipped"
-        elif error.get("error_code") == "outcome_unknown":
-            state = "outcome unconfirmed"
-        elif shell_detached(tool, result):
-            state = "detached"
-        else:
-            state = "succeeded" if tool_outcome_ok(tool, result) else "failed"
+        state = recorded_tool_result_state(tool, result, executed=executed, denied=denied)
         return {"state": state, "executed": executed, **error, **shell_exit_details(tool, result),
                 **source_range_summary(tool, result)}
     if key in turn.effects:

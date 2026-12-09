@@ -48,6 +48,7 @@ from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STR
 from wairu.sessions.process_usage import valid_resource_usage
 from wairu.sessions.produced_artifacts import PRODUCED_CATALOG_PAGE_SIZE, PRODUCED_KINDS
 from wairu.sessions.swarm_job_notices import valid_review_completion
+from wairu.sessions.swarm_tool_activity import valid_swarm_tool_results
 from wairu.sessions.swarm_usage import SWARM_USAGE, valid_swarm_provider_requests
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT, artifact_search_needle
 
@@ -1274,6 +1275,7 @@ class HostClient:
             or type(report.get("through_seq")) is not int or report["through_seq"] < 1
             or not isinstance(report.get("members"), list)
             or (not isinstance(report.get("attempts"), list) if details else "attempts" in report)
+            or ("tool_results" in report and not valid_swarm_tool_results(report["tool_results"]))
             or ("provider_requests" in report and (
                 not details or not valid_swarm_provider_requests(
                     report["provider_requests"], member, generation, report["through_seq"],

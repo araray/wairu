@@ -36,6 +36,7 @@ from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees, req
 from wairu.sessions.tool_inventory_receipts import (
     TOOL_OUTPUT_PAGE,
     ToolReceiptNotFound,
+    _event_body,
     read_tool_receipt_in,
     verified_research_findings_in,
 )
@@ -835,18 +836,26 @@ def replay_coding_swarm_in(db, turn, effect):
     if manifest.get("parent_effect") != effect:
         raise ValueError("Swarm admission differs from the recorded coding effect")
     coding_parent_start(db, receipt, effect, opened=manifest)
-    workers = {stream: (worker, iteration) for _, _, iteration, stream, _, worker in swarm_worker_turns(
-        turn.journal, db, receipt, manifest, starts, None, {},
-    )}
-    streams = (batch, *workers)
-    placeholders = ",".join("?" for _ in streams)
+    turns = swarm_worker_turns(turn.journal, db, receipt, manifest, starts, None, {})
+    yield from swarm_generation_events_in(db, batch, turns)
+
+
+def swarm_generation_events_in(db, batch, turns, *, worker_kinds=None):
+    """Associate a worker receipt with its active generation at journal commit."""
+    workers = {stream: (worker, iteration) for _, _, iteration, stream, _, worker in turns}
+    query = "SELECT stream, seq, kind, body, digest FROM events WHERE stream IN (SELECT value FROM json_each(?))"
+    args = [json.dumps([batch, *workers])]
+    if worker_kinds is not None:
+        query += (" AND ((stream=? AND kind IN ('batch.resumed','member.started'))"
+                  " OR (stream<>? AND kind IN (SELECT value FROM json_each(?))))")
+        args.extend((batch, batch, json.dumps(worker_kinds)))
     generations = {}
-    for row in db.execute(
-        f"SELECT stream, seq, kind, body FROM events WHERE stream IN ({placeholders}) ORDER BY rowid", streams,
-    ):
-        kind, body, at = row["kind"], json.loads(row["body"]), row["seq"]
+    generation = 1
+    for row in db.execute(query + " ORDER BY rowid", args):
+        kind, at = row["kind"], row["seq"]
+        body = _event_body(row, label="swarm") if worker_kinds is not None else json.loads(row["body"])
         if row["stream"] == batch:
-            generation = body["generation"]
+            generation = body.get("generation", generation + (kind == "batch.resumed"))
             if kind == "batch.resumed":
                 generations.clear()
             elif kind == "member.started" and "stream_origin" in body:
@@ -854,10 +863,10 @@ def replay_coding_swarm_in(db, turn, effect):
             yield None, None, generation, kind, body, at
         else:
             worker, iteration = workers[row["stream"]]
-            generation = generations.get((worker.member, worker.origin))
-            if generation is None or (kind == "attempt.started" and body.get("worker_generation") != generation):
+            admitted = generations.get((worker.member, worker.origin))
+            if admitted is None or (kind == "attempt.started" and body.get("worker_generation") != admitted):
                 raise ValueError("Worker receipt is outside its admitted generation")
-            yield worker, iteration, generation, kind, body, at
+            yield worker, iteration, admitted, kind, body, at
 
 
 def swarm_timeline_in(db, receipt, member, selected, *, unavailable=()):

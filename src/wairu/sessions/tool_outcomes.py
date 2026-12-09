@@ -873,6 +873,18 @@ def tool_effect_ok(tool_name: str, execution: dict) -> bool:
     return shell_detached(tool_name, execution) or tool_outcome_ok(tool_name, execution)
 
 
+def recorded_tool_result_state(tool: str, result: dict, *, executed: bool, denied: bool = False) -> str:
+    """Classify a settled tool receipt independently of handler return status."""
+    error = tool_error_summary(result).get("error_code")
+    if not executed:
+        return "denied" if denied or error == "denied" else "skipped"
+    if error == "outcome_unknown":
+        return "outcome unconfirmed"
+    if shell_detached(tool, result):
+        return "detached"
+    return "succeeded" if tool_outcome_ok(tool, result) else "failed"
+
+
 def tool_outcome_status(outcome: dict) -> str:
     if (state := outcome.get("state")) in ("detached", "unconfirmed"):
         return state

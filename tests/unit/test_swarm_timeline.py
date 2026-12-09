@@ -72,6 +72,66 @@ def test_swarm_usage_lists_assignments_without_model_receipts_across_recovery(tm
     selected = read_swarm_usage(journal, scope["workspace"], batch, member=1, generation=2, details=True)
     assert selected["assignments"] == {"unresolved": 1} and selected["attempts"] == []
     assert "Assignments · 1 closed without result" in format_swarm_usage(selected)
+    assert "Worker tool results unavailable" in format_swarm_usage(selected)
+
+
+def test_swarm_tool_results_follow_receipt_generations_and_report_partial_coverage(tmp_path):
+    from wairu.sessions.swarm_tool_activity import valid_swarm_tool_results
+    from wairu.sessions.swarm_usage import format_swarm_usage, read_swarm_usage
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, parent, batch = str(tmp_path), "owner", "b" * 32
+    worker = RecordedWorker(journal, workspace, parent, batch, 1, 1, 1, None, None)
+    stream = worker.turn_id(0)
+    sizes = {batch: 0, stream: 0}
+
+    def append(target, kind, body):
+        tail = sizes[target]
+        journal.append(
+            workspace=workspace, parent=parent, stream=target, category="swarm" if target == batch else "swarm-turn",
+            expected_tail=tail, command=str(tail + 1), kind=kind, body=body,
+        )
+        sizes[target] += 1
+
+    def result(step, call, name, payload, *, executed=True):
+        append(stream, "tool.result", {
+            "step": step, "executed": executed, "result": {
+                "call_id": call, "tool_name": name, "success": executed, "result": payload,
+            },
+        })
+
+    append(batch, "batch.opened", {"version": 1, "items": ["review", "legacy"]})
+    append(batch, "member.started", {"ordinal": 1, "stream_origin": 1})
+    append(batch, "member.started", {"ordinal": 2})
+    append(stream, "turn.opened", {"worker": worker.turn_identity(0, None), "llmcore_session_id": worker.session})
+    result(0, "reused-wire-id", "read_file_lines", {"lines": ["1| PRIVATE_SOURCE_TEXT"]})
+    result(1, "reused-wire-id", "read_file_lines", {"error": "PRIVATE_READ_ERROR"})
+    append(stream, "approval.decided", {"step": 2, "call_id": "held", "approved": False})
+    append(batch, "batch.resumed", {"generation": 2, "ordinals": [1], "retry_unknown": True})
+    append(batch, "member.started", {"generation": 2, "ordinal": 1, "stream_origin": 1})
+    result(2, "held", "run_command", None, executed=False)
+    result(3, "new-read", "read_file_lines", {"lines": ["1| another page"]})
+
+    report = read_swarm_usage(journal, workspace, batch)
+    tools = report["tool_results"]
+    assert valid_swarm_tool_results(tools)
+    assert tools["coverage"] == {"started_assignments": 3, "assignments_with_journals": 2}
+    assert tools["outcomes"] == {"succeeded": 2, "failed": 1, "denied": 1}
+    assert tools["by_tool"] == [
+        {"tool": "read_file_lines", "outcomes": {"succeeded": 2, "failed": 1}},
+        {"tool": "run_command", "outcomes": {"denied": 1}},
+    ]
+    assert "PRIVATE_" not in json.dumps(tools)
+    assert "Worker journals · 2/3 started assignments" in format_swarm_usage(report)
+    assert "read_file_lines · 2 succeeded · 1 failed" in format_swarm_usage(report)
+    for generation, outcomes in [(1, {"succeeded": 1, "failed": 1}), (2, {"denied": 1, "succeeded": 1})]:
+        selected = read_swarm_usage(journal, workspace, batch, member=1, generation=generation)["tool_results"]
+        assert selected["coverage"] == {"started_assignments": 1, "assignments_with_journals": 1}
+        assert selected["outcomes"] == outcomes
+    legacy = read_swarm_usage(journal, workspace, batch, member=2)["tool_results"]
+    assert legacy["coverage"] == {"started_assignments": 1, "assignments_with_journals": 0}
+    assert legacy["outcomes"] == {}
+    assert not valid_swarm_tool_results({**tools, "outcomes": {"succeeded": 1}})
 
 
 def test_mixed_swarm_route_totals_keep_ledger_and_token_coverage_separate():
