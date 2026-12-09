@@ -8924,6 +8924,11 @@ returned by `research_claim`. Use the report's `claims` section to
 browse findings. Evidence relationships are asserted by the submitter, and
 the tool verifies archived passages, provenance and scope.
 
+Repeating an identical `research_claim` submission returns its original
+receipt. A recorded Swarm can also recover that receipt when a worker stops
+between saving the finding and recording the tool result. Use
+`research_read_claim` to see the finding's current verification status.
+
 Swarm workers granted `research_read_claim` can retain compact finding
 references across context cuts with a positive
 `[wairu.swarm_compaction].research_reference_bytes` setting.
