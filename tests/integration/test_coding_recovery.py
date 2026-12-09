@@ -236,6 +236,14 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     historic_search = workspace / "historic-search"
     search_version = historic_search.read_text() if historic_search.exists() else None
     reader_version = historic_reader.read_text() if historic_reader.exists() else None
+    historic_file_catalog = crash and (reader_version is not None or search_version not in (None, "context"))
+    if historic_file_catalog:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY
+
+        # These tool schemas predate the workspace-path annotations. Keep the
+        # archived hashes independent of the current host's opening policy.
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY
     if crash and reader_version is not None:
         install_historic_reader(reader_version)
     if crash and search_version is not None and search_version != "context":
@@ -253,7 +261,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             tool_dispatch._with_grouped_grep_default = lambda tool: tool
 
         def historic_tools(self):
-            definitions = tool_dispatch._catalog_before_grep_context(get_tools(self))
+            definitions = tool_dispatch._catalog_before_grep_context(tool_dispatch._catalog_before_glob_kind(get_tools(self)))
             return definitions if restore is None else restore(tool_dispatch._catalog_before_tail_reads(definitions))
 
         FilesPlugin.get_tools = historic_tools

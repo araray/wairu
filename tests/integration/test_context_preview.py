@@ -1,6 +1,7 @@
 """Inspect a draft through AVUI alongside real saved native feedback."""
 
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -504,7 +505,10 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
         assert not calls.exists() and not script.failures
 
 
-def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("historic_terminal", [False, True], ids=["current-catalog", "before-terminal-tools"])
+def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp_path, monkeypatch, historic_terminal):
+    if historic_terminal and os.name != "posix":
+        pytest.skip("The native terminal catalog requires POSIX")
     pytest.importorskip("openai")
     from llmcore.context.budgeting import estimate_tool_schema_tokens
     from llmcore.tokens import EstimateCounter
@@ -538,10 +542,18 @@ def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp
             size = estimate_tool_schema_tokens(tools, counter=EstimateCounter())
             self.sizes[self.mode].append(size)
             assert {"read_file_lines", "edit_file", "run_command"} <= names
+            if historic_terminal and self.mode == "full":
+                assert "start_terminal" in names
             if self.mode == "compact":
                 assert size <= budget and "find_tools" in names
             if result := fixture.native_feedback(messages, "optional-read"):
                 assert evidence in result[-1][1]
+                if historic_terminal and self.mode == "compact":
+                    if probe := fixture.native_feedback(messages, "probe-new-tool"):
+                        assert json.loads(probe[-1][1])["matches"] == []
+                        assert "start_terminal" not in names
+                    else:
+                        return "probe-new-tool", "find_tools", {"query": "start_terminal"}
                 return "Verified both file reads."
             if not (read := fixture.native_feedback(messages, "core-read")):
                 assert ("read_file" in names) == (self.mode == "full")
@@ -570,6 +582,16 @@ async def stop_after_search(self, kind, step, wire_id, **body):
 CodingReceipts.add_call = stop_after_search
 main()
 """
+    if historic_terminal:
+        cut = """
+from wairu.plugins.builtin.jobs import ProcessJobsPlugin
+from wairu.sessions.process_jobs import TERMINAL_TOOLS
+
+original_tools = ProcessJobsPlugin.get_tools
+def older_tools(self):
+    return [tool for tool in original_tools(self) if tool.name not in TERMINAL_TOOLS]
+ProcessJobsPlugin.get_tools = older_tools
+""" + cut
 
     script = Script()
     with fixture.serve(script) as endpoint:
@@ -577,8 +599,11 @@ main()
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
         original = config.read_text()
+        if historic_terminal:
+            original = '[wairu.plugins.jobs]\nenabled=true\n' + original
+        allowed = "edit_file,run_command,start_terminal" if historic_terminal else "edit_file,run_command"
         args = ["--config", str(config), "--output-format", "json", "--provider", "deepseek", "--model", fixture.MODEL,
-                "--allowed-tools", "edit_file,run_command"]
+                "--allowed-tools", allowed]
         open_turn = ["--record-turn", "-p", "Read evidence.txt with both file readers."]
         entry = Path(sys.executable).with_name("wairu")
         config.write_text(original + "tool_schema_budget=10\n")
@@ -604,7 +629,7 @@ main()
         code, timed_out, output, error = fixture.invoke(entry, resume, env, workspace, 45)
         assert code == 0 and not timed_out, (output.decode(), error.decode())
         assert json.loads(output)["response"] == "Verified both file reads."
-        assert len(script.sizes["compact"]) == 4 and len(script.sizes["full"]) == 3
+        assert len(script.sizes["compact"]) == 4 + int(historic_terminal) and len(script.sizes["full"]) == 3
         assert script.sizes["compact"][0] < budget < script.sizes["full"][0] and not script.failures
         print(f"Estimated schema tokens by request: {script.sizes}")
 

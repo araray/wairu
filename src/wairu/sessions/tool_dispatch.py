@@ -1008,15 +1008,19 @@ def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
             yield from _historical_search_and_read_catalogs(old_edits)
 
 
-def _historical_search_and_read_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
+def _catalog_before_glob_kind(definitions: list[Any]) -> list[Any]:
     from wairu.plugins.builtin.files import FILE_GLOB_DESCRIPTION
 
-    old_glob = [
+    return [
         replace(td, description=FILE_GLOB_DESCRIPTION, parameters={
             key: value for key, value in td.parameters.items() if key != "kind"
         }) if td.name == "glob" and _is_builtin_lexical_search(td) and "kind" in td.parameters else td
         for td in definitions
     ]
+
+
+def _historical_search_and_read_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
+    old_glob = _catalog_before_glob_kind(definitions)
     old_grep = _catalog_before_grep_context(old_glob)
     search_catalogs = (
         definitions, old_glob, old_grep, _catalog_before_dependency_filter(old_grep),
@@ -3763,12 +3767,16 @@ class ToolDispatcher:
             tool_entries = [(td, source) for td, source in tool_entries if not _implicit_builtin_range_reader(td)]
         advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
         deferred = self._deferred_catalog(tool_entries, max_tool_rounds, schema_budget=schema_budget)
+        search = deferred.definition() if deferred else None
+        resumed_worker = bool(worker_inbox and worker_inbox.checkpoint)
         if deferred:
-            search = deferred.definition()
             tool_entries.append((search, None))
             advertised.append(search)
-            if receipts:
-                # Only results from earlier proposals can activate tools before replay.
+
+        def replay_tool_selection():
+            # The latest round is replayed by dispatch. Earlier choices only
+            # apply after the matching catalog and its budget are known.
+            if deferred and receipts:
                 for step in range(max(receipts.steps, default=0)):
                     deferred.observe(
                         receipts.results[receipts.call_key(step, call["id"])]["result"]
@@ -3781,18 +3789,9 @@ class ToolDispatcher:
                 definitions.extend(deferred.active_definitions())
             return convert_tools_to_llmcore(definitions) or None
 
-        llmcore_tools = active_catalog(advertised)
-        focused_reader = next(
-            (tool for tool in llmcore_tools or () if tool.name == "read_file_lines"), None,
-        ) if worker_turn and (
-            worker_turn.opened.get("focused_anchor_read_retry") or worker_turn.opened.get("focused_revision_read_retry")
-        ) else None
-        tool_inventory = (
-            self._tool_inventory_rows(tool_entries, deferred.definitions if deferred else ())
-            if receipts and receipts.stream_category == "coding" else None
-        )
-        if llmcore_tools:
-            logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
+        if resumed_worker:
+            replay_tool_selection()
+        llmcore_tools = active_catalog(advertised) if max_tool_rounds > 0 and (not receipts or resumed_worker) else None
 
         # F12: an image/media attachment rides the FIRST chat of the turn as an
         # extra user message carrying inline_images metadata (None otherwise).
@@ -3826,9 +3825,7 @@ class ToolDispatcher:
         if required_images and not attachment_messages:
             raise UnsettledTurn("image_unavailable", "Could not prepare the required image attachments")
 
-        if max_tool_rounds <= 0:
-            llmcore_tools = None
-        if worker_inbox and worker_inbox.checkpoint:
+        if resumed_worker:
             # Recovery may regrant a peer capability revoked before the saved request.
             # Re-advertise only the original schemas, in their original order.
             current = {t.name: t for t in llmcore_tools or []}
@@ -3987,17 +3984,47 @@ class ToolDispatcher:
             if match is not None:
                 runtime, runtime_digest = match
             elif expected_runtime:
+                offered_names = {td.name for td in advertised}
                 for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_waits):
-                    prior_contract = {**runtime, "system": prior_prompt,
-                                      "tools": _runtime_tool_contract(prior, host_validation_policy=host_validation_policy)}
+                    prior_names = {td.name for td in prior}
+                    prior_contract = {**runtime, "system": prior_prompt}
+                    if deferred:
+                        hidden = prior_names & deferred.definitions.keys()
+                        if hidden:
+                            prior_contract["deferred_tools"] = {**runtime["deferred_tools"], "names": sorted(hidden)}
+                        else:
+                            prior_contract.pop("deferred_tools")
+                            prior = [td for td in prior if td is not search]
+                            prior_names.discard(FIND_TOOLS)
+                    prior_exclusive = exclusive - (offered_names - prior_names)
                     if any(bound_patch(td) for td in advertised) and not any(bound_patch(td) for td in prior):
-                        prior_contract["exclusive"] = [name for name in runtime["exclusive"] if name != PATCH_FILES]
+                        prior_exclusive.discard(PATCH_FILES)
+                    prior_contract["exclusive"] = sorted(prior_exclusive)
+                    prior_contract["tools"] = _runtime_tool_contract(prior, host_validation_policy=host_validation_policy)
                     if match := _match_coding_runtime(prior_contract, expected_runtime, budgeted=False):
                         system_prompt = prior_prompt
                         runtime, runtime_digest = match
-                        if llmcore_tools:
-                            llmcore_tools = active_catalog(prior)
+                        exclusive = prior_exclusive
                         tool_entries = _bind_recovered_tool_definitions(tool_entries, prior)
+                        if deferred:
+                            sources = {td.name: source for td, source in tool_entries}
+                            deferred = self._deferred_catalog(
+                                [(td, sources[td.name]) for td in prior if td is not search],
+                                max_tool_rounds, schema_budget=schema_budget,
+                            )
+                            actual_hidden = set(deferred.definitions) if deferred else set()
+                            if actual_hidden != hidden:
+                                raise UnsettledTurn("contract_changed", "The saved deferred tool catalog changed")
+                            restored_search = deferred.definition() if deferred else None
+                            tool_entries = [(td, source) for td, source in tool_entries if td is not search]
+                            if restored_search:
+                                tool_entries.append((restored_search, None))
+                                prior = [restored_search if td is search else td for td in prior]
+                            if resumed_worker:
+                                replay_tool_selection()
+                        advertised = prior
+                        if resumed_worker and llmcore_tools:
+                            llmcore_tools = active_catalog(prior)
                         previous_patch = next((td for td in prior if bound_patch(td)), None)
                         if previous_patch is not None:
                             tool_entries = [(previous_patch if bound_patch(td) else td, source)
@@ -4014,6 +4041,9 @@ class ToolDispatcher:
                     raise UnsettledTurn(
                         "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
                     )
+            if not resumed_worker:
+                replay_tool_selection()
+                llmcore_tools = active_catalog(advertised) if max_tool_rounds > 0 else None
             native_read_advice_version = runtime.get("native_read_advice")
             literal_edit_feedback = runtime.get("literal_edit_feedback") == 1
             verifier_preflight = runtime.get("verifier_preflight") == 1
@@ -4109,6 +4139,18 @@ class ToolDispatcher:
             receipts.opened.get("repeated_tool_failure") in REPEATED_TOOL_FAILURE_POLICIES)
         tool_stall = receipts.tool_stall if receipts else None
         previous_failure = None
+        focused_reader = next(
+            (tool for tool in llmcore_tools or () if tool.name == "read_file_lines"), None,
+        ) if worker_turn and (
+            worker_turn.opened.get("focused_anchor_read_retry") or worker_turn.opened.get("focused_revision_read_retry")
+        ) else None
+        tool_inventory = (
+            self._tool_inventory_rows(tool_entries, deferred.definitions if deferred else ())
+            if receipts and receipts.stream_category == "coding" else None
+        )
+        if llmcore_tools:
+            logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
+
         previous_mixed_failure = None
         recent_reads = []
         recent_rounds = []

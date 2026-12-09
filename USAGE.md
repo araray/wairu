@@ -228,8 +228,12 @@ to set it for new Lite turns in the current terminal. `0` restores the regular
 catalog and `default` restores the configured ceiling. Inspect the opening
 schema estimate with `/context PROMPT` or `--preview-context` in a headless
 launch. `wairu turn show TURN_ID` reports the recorded budget. A resumed turn
-uses its original ceiling.
-Native Lite prompts use the current tool schemas as their catalog. The
+uses its original ceiling and resumes its recorded `find_tools` selections.
+If Wairu recognizes an older catalog after an upgrade, the saved turn uses
+that catalog under the current tool grants. Newly added tools are available
+to new turns.
+
+Native Lite prompts use the admitted tool schemas as their catalog. The
 `wairu/tools/native_guidance` Grimoire spell supplies concise workspace and
 verification guidance that applies across tool rounds.
 
