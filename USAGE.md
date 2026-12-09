@@ -8905,6 +8905,10 @@ Use `research_read` when the initial fetch exposes only the beginning of a
 source. Start at zero or a known offset in the retained text. Continue with
 `next_start` until it is null. Offsets count Unicode code points.
 `source_truncated` reports when the original fetch ended early.
+An HTML citation can include several `byte_spans` from the retained
+body when literal text crosses inline tags. A quote affected by
+whitespace collapse, entity decoding or normalization can still
+verify using its extracted text offsets.
 Set `research_page_max_chars` under `[wairu.plugins.web]` to limit each
 page. llmcore also applies the profile's `[research]` passage limit.
 
