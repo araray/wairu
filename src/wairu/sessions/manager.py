@@ -2071,7 +2071,7 @@ class AutonomousSession:
                     "iteration": self._iteration,
                     "phase": "error",
                     "response": message,
-                    "goal_complete": False,
+                    "goal_complete": True,
                     "needs_escalation": True,
                     "escalation_message": message,
                     "cost": 0.0,
