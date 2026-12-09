@@ -366,7 +366,8 @@ def test_installed_research_resumes_with_evidence_captured_before_iteration_comm
                 return "The provider was interrupted."
 
             return block
-        assert excerpt in json.dumps(body)
+        wire = json.dumps(body)
+        assert "Recovered research passages" in wire and excerpt in wire
         return f"Final Answer: {excerpt}"
 
     script.answer = answer
@@ -464,6 +465,14 @@ main()
         receipt = verify_research_receipt(evidence)
         assert receipt["passages"] == [passage]
         assert excerpt in report.read_text() and receipt["sha256"] in report.read_text()
+        assert json.loads(state.read_bytes())["phase"] == "stopped"
+        earlier_receipt = evidence.read_bytes()
+        continued_evidence = root / "continued-evidence.json"
+        continued = invoke(topic, "--resume", "--max-iterations", "2", "--evidence-output", str(continued_evidence))
+        assert continued.returncode == 0, continued.stdout + continued.stderr
+        assert len(script.requests) == 4 and not script.failures
+        assert evidence.read_bytes() == earlier_receipt
+        assert verify_research_receipt(continued_evidence)["passages"] == [passage]
 
 
 def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeypatch):

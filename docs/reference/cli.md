@@ -97,10 +97,11 @@ Each working directory has its own default checkpoint and writer lock.
 When `wairu status --fly` shows `completion_ready`, resume displays the saved
 Darwin answer offline and clears the checkpoint.
 
-When `wairu status --fly` shows `research_delivery_ready`, run
-`wairu research TOPIC --resume` from the original workspace and profile.
-Wairu finishes delivering the saved report, evidence and retained artifacts
-using the original destinations.
+Run `wairu research TOPIC --resume` from the original workspace and profile.
+An interrupted study continues with its saved evidence and remaining limits.
+When `wairu status --fly` shows `research_delivery_ready`, the same command
+finishes delivery offline. To continue after exporting a partial receipt,
+pass a fresh path with `--evidence-output`.
 
 ### Inspect and recover recorded work
 
