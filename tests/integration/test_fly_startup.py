@@ -78,18 +78,12 @@ def test_research_startup_failure_preserves_a_study_admitted_before_planning(tmp
     waiting, release = Event(), Event()
     provider = Script()
 
-    def answer(body):
-        assert "Check what was observed" in json.dumps(body)
-        assert body["temperature"] == 0.3
+    def wait_for_cut():
+        waiting.set()
+        release.wait(25)
+        return "Plan:\n1. Review the recorded observations."
 
-        def wait_for_cut():
-            waiting.set()
-            release.wait(25)
-            return '{"sub_goals":[]}'
-
-        return wait_for_cut
-
-    provider.answer = answer
+    provider.answer = lambda _body: wait_for_cut
     with replacement.serve(provider) as endpoint:
         env, profile = _bad_storage(tmp_path, endpoint)
         rejected_profile = profile.read_text()
@@ -103,8 +97,11 @@ def test_research_startup_failure_preserves_a_study_admitted_before_planning(tmp
                 [checkpoint] = Path(env["XDG_DATA_HOME"], "wairu", "state", "fly").glob("*.json")
                 before = checkpoint.read_bytes()
                 state = json.loads(before)
-                assert state["phase"] == "research_started" and state["extra"]["execution_engine"] == "darwin"
-                assert state["extra"]["research_run"]["output"] == str(report) and len(provider.requests) == 1
+                extra = state["extra"]
+                assert extra["execution_engine"] == "darwin" and extra["research_run"]["output"] == str(report)
+                assert extra["darwin_model_attempts"]["started"] == 1 and state["iteration"] == 0
+                [request] = provider.requests
+                assert "strategic planning agent" in json.dumps(request["body"])
             finally:
                 if process.poll() is None:
                     process.kill()
