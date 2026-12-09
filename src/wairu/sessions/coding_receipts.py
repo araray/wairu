@@ -27,6 +27,7 @@ from wairu.sessions.coding_program_contract import (
     valid_profile,
 )
 from wairu.sessions.context_observation import valid_context_observation
+from wairu.sessions.conversation_index import conversation_positions
 from wairu.sessions.provider_failure import unconfirmed_buffered_failure
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
@@ -4103,6 +4104,21 @@ class CodingReceipts(JournalWriter):
                 await asyncio.sleep(0.15)
         return self.approvals[key]["approved"]
 
+    def _approval_number(self, sequence: int) -> int:
+        """Number offers in conversation append order, including stale and resolved offers."""
+        with self.journal.transaction() as db:
+            positions, scope = conversation_positions(db, self.workspace, self.parent)
+            number = db.execute(f"""
+                WITH history AS ({positions})
+                SELECT count(*) FROM history AS h
+                JOIN events AS e ON e.stream=h.stream AND e.seq=h.seq
+                WHERE e.kind='approval.requested'
+                  AND h.position <= (SELECT position FROM history WHERE stream=? AND seq=?)
+            """, (*scope, self.id, sequence)).fetchone()[0]
+        if number == 0:
+            raise UnsettledTurn("approval_changed", "The approval is missing from its recorded conversation")
+        return number
+
     async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None,
                                    swarm_job=None, swarm_message=None, workspace_edits=False, shell_profile=None,
                                    context=None, review_arguments=None) -> bool:
@@ -4134,6 +4150,8 @@ class CodingReceipts(JournalWriter):
             task = asyncio.get_running_loop().create_future()
             task.set_result(True)
         else:
+            if context is not None:
+                context.recorded_number = await asyncio.to_thread(self._approval_number, request["sequence"])
             task = asyncio.create_task(prompt())
         try:
             while True:

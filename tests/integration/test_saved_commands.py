@@ -160,9 +160,9 @@ next_main()
         if scope == "interactive":
             with Peer([str(entry), *command, "--resume-turn", turn.id], env, workspace, 70, tmp_path / "resumed.log") as peer:
                 if not reopen:
-                    peer.terminal(b"/allow 1")
-                    peer.send(b"/allow 1\r")
-                approval = b"/allow 1" if reopen else b"/allow 2"
+                    peer.terminal(b"/allow 2")
+                    peer.send(b"/allow 2\r")
+                approval = b"/allow 2" if reopen else b"/allow 3"
                 peer.terminal(approval)
                 peer.send(approval + b"\r")
                 peer.terminal(b"Required shell check passed")

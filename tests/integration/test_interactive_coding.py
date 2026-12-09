@@ -2861,10 +2861,10 @@ def test_recorded_avui_verifies_after_two_denials_and_owner_restart(workspace, m
         assert not (workspace / "checks").exists()
         peer.kill()
     with terminal("denied-stall-resumed.log", "--resume-turn", turn.id) as peer:
-        peer.terminal(b"/allow 1")
+        peer.terminal(b"/allow 3")
         turn.load()
         assert list(turn.pending_approval_requests()) == [pending]
-        peer.send(b"/allow 1\r")
+        peer.send(b"/allow 3\r")
         peer.terminal(b"Required shell check passed")
         peer.terminal(b"two identical failed rounds")
         peer.send(b"/quit\r")
@@ -3246,7 +3246,7 @@ def test_avui_workspace_edit_permission_records_exact_edit_and_still_asks_for_sh
         peer.send(b"/permission workspace-edits\r")
         peer.terminal("Tool permission · workspace-edits".encode())
         peer.send(PROMPT.encode() + b"\r")
-        peer.terminal("run_command · /allow 1".encode())
+        peer.terminal("run_command · /allow 2".encode())
         turn = _turn(workspace)
         [pending] = turn.status()["pending_approvals"]
         assert pending["tool"] == "run_command"
@@ -3263,8 +3263,8 @@ def test_avui_workspace_edit_permission_records_exact_edit_and_still_asks_for_sh
         peer.send(b"/permission\r")
         peer.terminal("Tool permission · ask".encode())
         peer.send(b"/resume-turn\r")
-        peer.terminal("run_command · /allow 1".encode())
-        peer.send(b"/allow 1\r")
+        peer.terminal("run_command · /allow 2".encode())
+        peer.send(b"/allow 2\r")
         peer.terminal(b"Verified the edit.")
         while not _turn_closed(workspace):
             assert peer.process.poll() is None and time.monotonic() < peer.deadline
@@ -3414,10 +3414,10 @@ def test_remember_local_shell_from_the_approval_prompt(workspace, monkeypatch, s
         peer.terminal(b"Shell fixture verified.")
         again = settled(peer, "again")
         peer.send(f"{SHELL_REVIEW_PROMPT}timed\r".encode())
-        peer.terminal(b"run_command \xc2\xb7 /allow 1")
-        peer.send(b"/allow 1 --remember\r")
+        peer.terminal(b"run_command \xc2\xb7 /allow 3")
+        peer.send(b"/allow 3 --remember\r")
         peer.terminal(b"Remembering is available for exact local shell commands.")
-        peer.send(b"\x01/deny 1\r")
+        peer.send(b"\x01/deny 3\r")
         peer.terminal(b"Shell fixture skipped.")
         timed = settled(peer, "timed")
         peer.send(b"/quit\r")

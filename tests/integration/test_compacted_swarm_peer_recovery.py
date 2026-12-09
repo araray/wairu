@@ -342,8 +342,8 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
             peer.send((f"/swarm on --fork --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL}\r").encode())
             peer.terminal(b"Local swarm on.")
             peer.send(FOLLOWUP.encode() + b"\r")
-            peer.terminal(b"/allow 1")
-            peer.send(b"/allow 1\r")
+            peer.terminal(b"/allow 2")
+            peer.send(b"/allow 2\r")
             if followup_mode == "off":
                 assert peer.terminal(FOLLOWUP_FINAL.encode(), b"Connection error") == FOLLOWUP_FINAL.encode()
             else:

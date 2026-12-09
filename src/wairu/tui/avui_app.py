@@ -535,7 +535,7 @@ class WairuAvui:
             return False
         self._cancel_prediction()
         self._settle_stream(TranscriptStatus.COMPLETE)
-        self.decision_id += 1
+        self.decision_id = getattr(context, "recorded_number", None) or self.decision_id + 1
         future = self.pending = asyncio.get_running_loop().create_future()
         self._approval_context = context
         prompt = f"{tool_def.name} · /allow {self.decision_id} or /deny {self.decision_id}"
@@ -960,6 +960,7 @@ class WairuAvui:
                 or self.pending.done()
                 or not decision or decision[0] != str(self.decision_id)
             ):
+                self.status.set_text("No matching pending decision")
                 done(False, "No matching pending decision")
                 return
             if len(decision) == 2:

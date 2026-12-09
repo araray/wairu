@@ -2,6 +2,7 @@
 
 import inspect
 import json
+import subprocess
 import sys
 from pathlib import Path
 from threading import Event
@@ -17,6 +18,176 @@ from wairu.sessions.headless_compaction import (
 )
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_steering import queue_steering
+
+
+def test_reopened_approval_preserves_compaction_and_requires_a_fresh_edit_after_drift(tmp_path, monkeypatch):
+    """Exercise the long-session replacement gate at a visible approval boundary."""
+    from benchmarks import replacement as fixture
+
+    from wairu.sessions.coding_handoff import CATEGORY, KIND
+
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    counter = tmp_path / "verification-runs"
+    fixture.seed(workspace, verifier_counter=counter)
+    package = workspace / "pkg"
+    package.mkdir()
+    target = package / "quote.py"
+    (workspace / "quote.py").rename(target)
+    verifier = workspace / "verify.py"
+    verifier.write_text(verifier.read_text().replace("from quote import", "from pkg.quote import"))
+    root_rule = workspace / "AGENTS.md"
+    nested_rule = package / "WAIRU.md"
+    old_root = "Original root billing instructions."
+    old_nested = "Original package discount instructions."
+    new_root = "New root guidance for future work."
+    new_nested = "New package guidance for future work."
+    root_rule.write_text(old_root + "\n")
+    nested_rule.write_text(old_nested + "\n")
+    fixture.git(workspace, "add", "quote.py", "pkg", "verify.py", "AGENTS.md")
+    author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false")
+    fixture.git(workspace, *author, "commit", "-qm", "Admit the original workspace generation")
+    original_head = fixture.git(workspace, "rev-parse", "HEAD").strip()
+    external_line = "# Preserve the owner's second-generation note.\n"
+    seen = []
+    check_command = "python3 -B verify.py"
+    prior_marker = "omitted historical payload marker"
+    transcript = conversation_fixture.conversation()
+    old_tool = next(message for message in transcript.messages if message.role == "tool")
+    old_tool.content += "\n" + "Earlier output.\n" * 600 + prior_marker + "\n" + "Later output.\n" * 600
+
+    class Script(fixture.CodingScript):
+        handoff = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                return super().answer(body)
+            step = len(seen)
+            prompt = "\n".join(str(row.get("content", "")) for row in messages if row["role"] in {"system", "user"})
+            assert self.handoff in [row["content"] for row in messages]
+            assert prior_marker not in json.dumps(messages)
+            assert old_root in prompt and new_root not in prompt and new_nested not in prompt
+            if step:
+                assert old_nested in prompt
+            if step in (0, 2):
+                if step == 2:
+                    feedback = fixture.native_feedback(messages, "old-edit")
+                    assert "[stale_target]" in feedback[-1][1]
+                    assert target.read_text() == external_line + fixture.ORIGINAL
+                reply = ("read-original" if step == 0 else "read-current", "read_file_lines", {"path": "pkg/quote.py"})
+            elif step in (1, 3):
+                reads = fixture.native_feedback(messages, "read-original" if step == 1 else "read-current")
+                assert fixture.OLD in reads[-1][1]
+                if step == 3:
+                    assert external_line.strip() in reads[-1][1]
+                reply = ("old-edit" if step == 1 else "new-edit", "patch_file",
+                         {"path": "pkg/quote.py", "old_string": fixture.OLD, "new_string": fixture.NEW})
+            elif step == 4:
+                assert target.read_text() == external_line + fixture.EXPECTED
+                assert '"replaced":1' in fixture.native_feedback(messages, "new-edit")[-1][1].replace(" ", "")
+                assert not counter.exists()
+                reply = ("check-current", "run_command", {"command": check_command})
+            else:
+                assert step == 5 and not body.get("tools")
+                assert fixture.VERIFIED in fixture.native_feedback(messages, "check-current")[-1][1]
+                reply = fixture.FINAL
+            seen.append(step)
+            return reply
+
+    script = Script("wairu", workspace)
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + "\n[wairu.project]\nscoped_instructions=true\n")
+        traces = tmp_path / "trace"
+        traces.mkdir()
+        store = tmp_path / "sessions"
+        store.mkdir()
+        (store / "owner.json").write_text(transcript.model_dump_json())
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        scope = str(workspace)
+        monkeypatch.setattr(conversation_fixture, "default_journal", lambda: journal)
+        previous = conversation_fixture._closed_turn(workspace, transcript.messages, "owner", "deepseek", fixture.MODEL)
+        preview_args = [*flags[:2], "turn", "handoff", previous.id, "--session", "owner", "--keep-recent", "3"]
+        code, timed_out, output, error = fixture.invoke(entry, preview_args, env, workspace, 25)
+        assert code == 0 and not timed_out, (output, error)
+        draft = json.loads(output)
+        code, timed_out, output, error = fixture.invoke(entry, [*preview_args, "--commit", draft["proposal"]],
+                                                        env, workspace, 25)
+        assert code == 0 and not timed_out, (output, error)
+        [stream] = journal.streams(scope, CATEGORY)
+        [cut] = list(journal.replay(scope, CATEGORY, stream["id"]))
+        assert cut["kind"] == KIND and cut["body"]["source_turn"] == previous.id
+        script.handoff = cut["body"]["text"]
+        assert prior_marker not in script.handoff
+        command = [str(entry), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui",
+                   "--trace-dir", str(traces), "--trace-context"]
+        launch = [*command, "--record-turns", "--session", "owner", "--max-tool-rounds", "5",
+                  "--require-check", check_command, "--reserve-check-round"]
+        with Peer(launch, env, workspace, 60, tmp_path / "approval-before-drift.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(fixture.PROMPT.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            [opened] = [row for row in journal.streams(scope, "coding") if row["id"] != previous.id]
+            turn = CodingReceipts(journal, scope, opened["id"], parent="owner")
+            turn.load()
+            [original] = turn.pending_approval_requests()
+            assert original["call_id"] == "old-edit" and seen == [0, 1]
+            assert target.read_text() == fixture.ORIGINAL and not counter.exists()
+            peer.kill()
+
+        target.write_text(external_line + fixture.ORIGINAL)
+        root_rule.write_text(new_root + "\n")
+        nested_rule.write_text(new_nested + "\n")
+        fixture.git(workspace, "add", "pkg", "AGENTS.md")
+        fixture.git(workspace, *author, "commit", "-qm", "Introduce an external edit and revised instructions")
+        current_head = fixture.git(workspace, "rev-parse", "HEAD").strip()
+        assert current_head != original_head
+        before_resume = fixture.snapshot(workspace)
+
+        with Peer([*command, "--resume-turn", turn.id], env, workspace, 70,
+                  tmp_path / "approval-after-drift.log") as peer:
+            peer.terminal(b"/allow 2")
+            turn.load()
+            [replacement] = turn.pending_approval_requests()
+            assert replacement["call_id"] == "new-edit" and replacement["request_id"] != original["request_id"]
+            assert turn.requests[turn.call_key(1, "old-edit")] == original
+            assert replacement["arguments_sha256"] == original["arguments_sha256"]
+            assert replacement["file"]["before"] != original["file"]["before"]
+            assert target.read_text() == external_line + fixture.ORIGINAL and seen == [0, 1, 2, 3]
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"No matching pending decision")
+            turn.load()
+            assert list(turn.pending_approval_requests()) == [replacement]
+            assert target.read_text() == external_line + fixture.ORIGINAL and seen == [0, 1, 2, 3]
+            peer.send(b"\x7f2\r")
+            peer.terminal(b"/allow 3")
+            peer.send(b"/allow 3\r")
+            peer.terminal(fixture.FINAL.encode())
+            peer.terminal(b"Required shell check passed")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    events = list(journal.replay(scope, "coding", turn.id))
+    effects = [row["body"]["call_id"] for row in events if row["kind"] == "effect.started"]
+    assert effects == ["read-original", "read-current", "new-edit", "check-current"]
+    assert [row["body"]["step"] for row in events if row["kind"] == "attempt.started"] == list(range(6))
+    assert seen == list(range(6)) and not script.failures
+    assert counter.read_text() == "verified\n" and target.read_text() == external_line + fixture.EXPECTED
+    assert fixture.git(workspace, "rev-parse", "HEAD").strip() == current_head
+    after_resume = fixture.snapshot(workspace)
+    assert {path for path in before_resume.keys() | after_resume.keys()
+            if before_resume.get(path) != after_resume.get(path)} == {"pkg/quote.py"}
+    held_out = "from pkg.quote import quote; assert quote(7, 4, 11) == 0; assert quote(8, 3, 1) == 21"
+    subprocess.run([sys.executable, "-B", "-c", held_out], cwd=workspace, env=env, check=True, capture_output=True)
 
 
 @pytest.mark.parametrize("byte_trigger", [False, True], ids=["token-trigger", "byte-trigger"])
@@ -326,9 +497,9 @@ next_main()
         ).replace("keep_recent=1", "keep_recent=12"))
         (workspace / "history.txt").write_text("Current working copy.\n")
         with Peer([str(entry), *command, "--resume-turn", turn_id], env, workspace, 55, tmp_path / "resumed.log") as peer:
-            peer.terminal(b"/allow 1")
+            peer.terminal(b"/allow 2")
             assert not counter.exists()
-            peer.send(b"/allow 1\r")
+            peer.send(b"/allow 2\r")
             peer.terminal(fixture.FINAL.encode())
             peer.send(b"/context --recovery\r")
             peer.terminal(b"estimated bytes")

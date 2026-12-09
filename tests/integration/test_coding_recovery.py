@@ -4489,11 +4489,11 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             write_workspace_check(journal, str(workspace), next_verifier)
             with Peer([*command, "--resume-turn", turn_id], env, workspace, 45,
                       tmp_path / "resumed-check.log") as peer:
-                peer.terminal(b"/allow 1")
+                peer.terminal(b"/allow 2")
                 pending.load()
                 assert list(pending.pending_approval_requests()) == [approval]
-                review_verifier(script, "/allow 1")
-                peer.send(b"/allow 1\r")
+                review_verifier(script, "/allow 2")
+                peer.send(b"/allow 2\r")
                 peer.terminal(b"Required shell check " + line)
                 if rejection:
                     peer.terminal(b"invalid native proposal")

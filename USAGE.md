@@ -5800,8 +5800,10 @@ wairu run --tui-backend avui --engine lite
 
 Enter sends a message. The transcript displays streamed replies, tool activity
 and approval details. Type the displayed `/allow ID` or `/deny ID` to decide the
-pending request. Use `/cancel` during a turn and `/quit` to leave. The preview
-uses the existing Wairu session, permissions and slash commands. The AVUI
+pending request. In a recorded conversation the number stays with that exact
+offer across restarts. A new preview gets a fresh number, and automatically
+resolved offers can leave gaps. Use `/cancel` during a turn and `/quit` to leave.
+The preview uses the existing Wairu session, permissions and slash commands. The AVUI
 checkout's wheel currently carries version 0.0.0. The tested consumer used Python 3.12.
 
 In AVUI, the slash menu completes flags and locally available preset names for

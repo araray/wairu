@@ -2181,6 +2181,7 @@ class ApprovalContext:
         denial_reason: Text supplied by the operator with this specific denial.
         can_remember_shell: Whether this review can create an exact local shell grant.
         remember_shell: Whether the operator chose to approve and remember the command.
+        recorded_number: Approval offer number in the recorded conversation, stable across restarts.
     """
 
     tool_name: str
@@ -2193,6 +2194,7 @@ class ApprovalContext:
     denial_reason: str | None = None
     can_remember_shell: bool = False
     remember_shell: bool = False
+    recorded_number: int | None = None
 
 
 @dataclass
