@@ -1067,6 +1067,12 @@ preserves the active tool exchange and uses the rejected route. The provider
 adapter sends the retry only when the prepared native input is smaller.
 `turn show` lists the rejection, the saved comparison, and any stop reason.
 
+An unbudgeted direct `openai` route can also use reactive recovery when its
+provider instance explicitly sets `responses_api = "never"` and uses the
+SDK transport. This selects Chat Completions. The native rejection must
+arrive before a reply starts. An in-stream failure keeps the unconfirmed
+attempt available for inspection.
+
 If there is no smaller history handoff, a newly recorded interactive turn can
 shorten the active shell result or a revision-bound file page and retry on the
 same route. The retry uses the existing tool call and receipt. The model can

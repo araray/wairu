@@ -19,6 +19,7 @@ from wairu.repl.context_recovery import inspect_context_recovery
 from wairu.sessions.coding_handoff import CATEGORY
 
 routes = sdk_routes
+_OPENAI_MODEL = "gpt-4o-mini"
 
 
 class _ExitPrompt:
@@ -29,9 +30,32 @@ class _ExitPrompt:
         return "/quit"
 
 
-@pytest.mark.parametrize(("routes", "guarded"), [("unbudgeted", False), ("budgeted", True)], indirect=["routes"])
+def _register_openai_fixture(monkeypatch):
+    from llmcore.providers.manager import ProviderManager
+    from llmcore.providers.openai_provider import OpenAIProvider
+
+    register = ProviderManager._load_configured_providers
+
+    def register_openai(manager):
+        register(manager)
+        manager._providers["openai"] = OpenAIProvider({
+            "api_key": "offline-fixture",
+            "default_model": _OPENAI_MODEL,
+            "responses_api": "never",
+        })
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", register_openai)
+
+
+@pytest.mark.parametrize(("routes", "guarded", "provider"), [
+    ("unbudgeted", False, "deepseek"),
+    ("budgeted", True, "deepseek"),
+    ("unbudgeted", False, "openai"),
+], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
-def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verifier(routes, monkeypatch, guarded):
+def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verifier(
+    routes, monkeypatch, guarded, provider,
+):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
 
@@ -43,6 +67,8 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
         pytest.skip("requires llmcore native context recovery")
     if guarded and not getattr(LLMCore, "supports_guarded_context_recovery", False):
         pytest.skip("requires llmcore guarded context recovery")
+    if provider == "openai":
+        _register_openai_fixture(monkeypatch)
     config, calls = routes
     root = config.parent
     profile = config.read_text() + '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
@@ -96,7 +122,8 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
         row.get("tool_call_id") == "verifier" for row in wire["messages"]
     ) else None
     base = ["--config", str(config), "run", "--engine", "lite", "--no-tui"]
-    start = [*base, "--record-turns", "--session", "owner", "--provider", "deepseek", "--model", "deepseek-fixture"]
+    model = _OPENAI_MODEL if provider == "openai" else f"{provider}-fixture"
+    start = [*base, "--record-turns", "--session", "owner", "--provider", provider, "--model", model]
     if budget:
         start.extend(["--budget", budget])
     context = multiprocessing.get_context("fork")
@@ -158,6 +185,8 @@ def prepare_reactive(
 
     if "context_recovery" not in inspect.signature(LLMCore.chat).parameters:
         pytest.skip("requires llmcore native context recovery")
+    if provider == "openai":
+        _register_openai_fixture(monkeypatch)
     settings = 'auto="literal"\nthreshold=0.99\nreactive=true'
     if retry_target:
         if not hasattr(LLMCore, "preview_context_retry_target"):
@@ -188,7 +217,8 @@ def prepare_reactive(
         return None
 
     calls.http_failure = http_failure
-    start = [*profile, "--record-turns", "--session", "owner", "--provider", provider, "--model", f"{provider}-fixture"]
+    model = _OPENAI_MODEL if provider == "openai" else f"{provider}-fixture"
+    start = [*profile, "--record-turns", "--session", "owner", "--provider", provider, "--model", model]
     return profile, start, calls, source, transcript, captures
 
 
@@ -299,14 +329,15 @@ def test_unconfigured_retry_route_fails_before_opening_a_turn(routes, monkeypatc
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+@pytest.mark.parametrize("provider", ["kimi", "deepseek", "openai"])
 def test_context_retry_preserves_open_exchange_and_publishes_the_successful_cut(routes, monkeypatch, provider):
     from llmcore.routing import context_manifest
 
     _, start, calls, source, _, captures = prepare_reactive(routes, monkeypatch, provider=provider)
     assert "Checked." in run(start)
     sent = [body for _, body in calls]
-    assert len(sent) == 4 and all(body["model"] == f"{provider}-fixture" for body in sent)
+    model = start[-1]
+    assert len(sent) == 4 and all(body["model"] == model for body in sent)
     _, rejected, recovered, following = sent
     assert _tool_projection(rejected) == _tool_projection(recovered)
     assert any("larger log payload" in (m["content"] or "") for m in rejected["messages"])
@@ -326,7 +357,7 @@ def test_context_retry_preserves_open_exchange_and_publishes_the_successful_cut(
     assert _command(["turn", "show", next_turn["id"]])["history_handoff"]["sequence"] == published["seq"]
     report = inspect_context_recovery(source.journal, source.workspace, source.parent, source.parent)
     assert f"Turn {retried['id']} · settled" in report
-    assert f"Provider rejected context · {provider}:{provider}-fixture · step 2 · receipt {proof['sequence']}" in report
+    assert f"Provider rejected context · {provider}:{model} · step 2 · receipt {proof['sequence']}" in report
     assert "below watermark" in report and "Local token estimates" in report
     assert "Context retry · settled · shorter history" in report
     assert "published from this retry" in report and "larger log payload" not in report and "value = 42" not in report
