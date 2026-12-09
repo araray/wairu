@@ -18,7 +18,7 @@ from wairu.sessions.council_decision import (
     sealed_recommendation_sensitivity,
     sensitivity_explanation,
 )
-from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY
+from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.provider_failure import format_provider_failure, valid_provider_failure
 from wairu.sessions.spending import format_usd
@@ -101,6 +101,7 @@ COMPLETION_ISSUES = {
     "output_limit": "Provider reported a token limit before returning a valid reply",
     "empty_response": "Provider returned no response text",
     "citation_required": "Vote omitted a required verified rationale citation",
+    "citation_coverage_required": "Vote omitted required passages from its rationale citations",
     "invalid_citation": "Vote included an invalid source citation",
     "invalid_ballot_format": "Reply could not be read as a ballot with the requested fields and choice",
     "ballot_length_limit": "A ballot explanation exceeded its configured character limit",
@@ -120,6 +121,13 @@ _CITATION_REJECTIONS = {
     "unverified_quote": "Copy exact text from the passage. Give a byte offset for repeated text.",
     "duplicate_citation": "Include each citation for this field only once.",
 }
+
+
+def missing_rationale_citation_ids(record):
+    items = record.get("missing_rationale_citations")
+    if isinstance(items, list) and all(isinstance(item, str) and re.fullmatch(r"[a-f0-9]{64}", item) for item in items):
+        return items
+    return []
 
 
 def recorded_citation_rejection(record):
@@ -391,6 +399,10 @@ def format_council_ballots(report):
             lines.append(counts)
         if failure := vote.get("provider_failure"):
             lines.append(format_provider_failure(failure))
+        if message := COMPLETION_ISSUES.get(vote.get("completion_issue")):
+            lines.append(message)
+        if missing := vote.get("missing_rationale_citations"):
+            lines.append("Missing rationale passages · " + ", ".join(missing))
         if ballot := vote.get("ballot"):
             for key, label in zip(_VOTE_TEXT, ("Rationale", "Objection", "Verification"), strict=True):
                 lines.extend(("", label, ballot[key]))
@@ -563,8 +575,8 @@ def _project(memo, rounds, seals, *, shareable):
         report["method"] = memo["decision_method"]
     if memo.get("stop_reason") == TRANSPORT_FAILURE_STOP:
         report["stop_reason"] = TRANSPORT_FAILURE_STOP
-    if memo.get("citation_policy") == RATIONALE_CITATION_POLICY:
-        report["citation_policy"] = RATIONALE_CITATION_POLICY
+    if memo.get("citation_policy") in (RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY):
+        report["citation_policy"] = memo["citation_policy"]
     if interrupted := memo.get("interrupted_round"):
         number = interrupted.get("round")
         if type(number) is not int or number != len(rounds) + 1:
@@ -631,6 +643,8 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
             vote["provider_failure"] = failure
         if (issue := row.get("completion_issue")) in COMPLETION_ISSUES:
             vote["completion_issue"] = issue
+        if missing := missing_rationale_citation_ids(row):
+            vote["missing_rationale_citations"] = missing
         if rejection := recorded_citation_rejection(row):
             vote["citation_rejection"] = rejection
         if corrections := recorded_citation_offset_corrections(row):
@@ -744,6 +758,8 @@ def format_council_memo(report: dict) -> str:
         lines.append(f"**Method** {method}")
     if report.get("citation_policy") == RATIONALE_CITATION_POLICY:
         lines.append("**Voting rule** Each counted vote has a verified rationale citation")
+    elif report.get("citation_policy") == REQUIRED_RATIONALE_POLICY:
+        lines.append("**Voting rule** Each counted vote has a verified rationale citation for every required passage")
     if source := report.get("source"):
         lines.extend((f"**Council** `{source['id']}` · memo #{source['memo_seq']}",
                       "", "## Decision question", "", _md(report["question"])))
@@ -821,6 +837,8 @@ def format_council_memo(report: dict) -> str:
             lines.extend(f"  - {line}" for line in context_rejection_lines(vote.get("context_rejection")))
             if message := COMPLETION_ISSUES.get(vote.get("completion_issue")):
                 lines.append(f"  - {message}")
+            if missing := vote.get("missing_rationale_citations"):
+                lines.append("  - Missing rationale passages · " + ", ".join(missing))
             if message := format_citation_rejection(vote):
                 lines.append(f"  - {message}")
             lines.extend(f"  - {message}" for message in format_citation_offset_corrections(vote))

@@ -730,6 +730,150 @@ def test_unbudgeted_required_citations_keep_the_reviewed_vote_quorum(tmp_path, m
     assert len(client.calls) == 2
 
 
+def test_required_passages_gate_ballots_and_survive_source_replacement(tmp_path, monkeypatch):
+    from wairu.sessions.council_memo import read_council_memo
+    from wairu.sessions.council_review import CITATION_COVERAGE_VERSION, CouncilReview
+    from wairu.sessions.journal import default_journal
+
+    pytest.importorskip("semantiscan.indexing.passage_stream")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "160")
+    proof = tmp_path / "proof.txt"
+    proof.write_text("vérifier passed\ncollector attached the draft\n")
+    (tmp_path / "notes.txt").write_text("Optional notes.\n")
+    runner = CliRunner()
+    run = ["council", "run", "--question", "Did the draft reach the collector?", "--option", "A", "--option", "B",
+           "--seat", "reviewer=p/a", "--seat", "observer=q/b", "--source-workspace", "--line-citations",
+           "--review-between-rounds", "--max-rounds", "3",
+           "--require-cite", "reviewer=proof.txt:1-1", "--require-cite", "reviewer=proof.txt:2-2",
+           "--cite", "reviewer=notes.txt:1-1", "--cite", "observer=notes.txt:1-1"]
+    quotes = None
+    attempts = 0
+
+    def vote(brief, target):
+        nonlocal attempts, quotes
+        sources = brief["source_passages"]
+        def cite_row(row):
+            excerpt = {"line": 1} if "lines" in row else {"quote": row["text"].splitlines()[0]}
+            return {"field": "rationale", "entry_id": row["entry_id"], **excerpt}
+
+        if target.startswith("p:"):
+            attempts += 1
+            primary, secondary = sorted((row for row in sources if row["source"] == "proof.txt"),
+                                        key=lambda row: row["start"])
+            optional = next(row for row in sources if row["source"] == "notes.txt")
+            expected = [primary["entry_id"], secondary["entry_id"]]
+            assert brief["required_rationale"] == expected
+            assert "every listed entry_id" in brief["required_rationale_instruction"]
+            quotes = expected
+            citations = [cite_row(row) for row in (primary, secondary)]
+            if attempts == 1:
+                citations[1]["field"] = "strongest_objection"
+                citations.append(cite_row(optional))
+        else:
+            assert "required_rationale" not in brief
+            [optional] = sources
+            citations = [cite_row(optional)]
+        instance, _, model = target.split("#")[0].partition(":")
+        return json.dumps({
+            "choice": "A", "rationale": "Observed the release.", "strongest_objection": "Retention.",
+            "verification": "Inspect the handoff.", "citations": citations,
+        }), SimpleNamespace(provider=instance, configured_instance=instance, model=model,
+                            prompt_tokens=3, completion_tokens=5, total_tokens=8)
+
+    provider = Provider({route: vote for route in ("p:a#p", "q:b#q")})
+
+    async def create(*args, **kwargs):
+        return provider
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    impossible = runner.invoke(app, [*run, "--ballot-max-citations", "1", "--preview-roster"])
+    assert impossible.exit_code == 2 and "Required rationale passages for reviewer" in impossible.output
+    preview = runner.invoke(app, [*run, "--preview-roster"])
+    assert preview.exit_code == 0, (preview.output, preview.exception)
+    reviewed = json.loads(preview.stdout)
+    evidence = reviewed["evidence_preview"]
+    required = evidence["sources"]["required_rationale"]
+    assert reviewed["roster_preview"]["required_rationale"] == required
+    assert len(required["reviewer"]) == 2 and "observer" not in required
+    overlap = runner.invoke(app, [*run, "--require-cite", "reviewer=proof.txt:1-2", "--preview-roster"])
+    assert overlap.exit_code == 2 and "passages for reviewer overlap" in overlap.output
+    escaped = runner.invoke(app, [*run, "--require-cite", "observer=" + required["reviewer"][0], "--preview-roster"])
+    assert escaped.exit_code == 2 and "A required rationale entry must" in escaped.output
+    named = list(run)
+    at = named.index("reviewer=proof.txt:1-1")
+    named[at - 1] = "--cite"
+    named += ["--require-cite", "reviewer=" + required["reviewer"][0], "--preview-roster"]
+    named_preview = runner.invoke(app, named)
+    assert named_preview.exit_code == 0, named_preview.output
+    named_requirements = json.loads(named_preview.stdout)["roster_preview"]["required_rationale"]
+    assert named_requirements == required
+    assert provider.calls == []
+    result = runner.invoke(app, [*run, "--expect-roster", reviewed["roster_preview"]["sha256"],
+                                 "--expect-evidence", evidence["sha256"]])
+    assert result.exit_code == 0, (result.output, result.exception)
+    opened = json.loads(result.stdout)
+    identifier = opened["council_id"]
+    assert opened["votes"] == {"A": 1, "B": 0}
+    failed = next(seat for seat in opened["seats"] if seat["seat"] == "reviewer")
+    assert failed["status"] == "invalid_ballot"
+    assert failed["completion_issue"] == "citation_coverage_required"
+    original = required["reviewer"]
+    assert failed["missing_rationale_citations"] == [original[1]]
+
+    boundary = opened["boundary"]
+    passed = runner.invoke(app, ["council", "review", identifier, "pass", "--seal", str(boundary["seal_seq"]),
+                                 "--revision", str(boundary["brief_revision"])])
+    assert passed.exit_code == 0, (passed.output, passed.exception)
+    second = json.loads(passed.stdout)
+    assert second["votes"] == {"A": 2, "B": 0} and quotes == original
+
+    proof.write_text("vérifier passed\ncollector retained the draft\n")
+    compare = ["council", "inspect", identifier, "--allow-source", "proof.txt", "--allow-source", "notes.txt", "--json"]
+    blocked = runner.invoke(app, compare)
+    assert blocked.exit_code == 0, (blocked.output, blocked.exception)
+    stranded = json.loads(blocked.stdout)
+    assert stranded["stranded_rationale_requirements"] == ["reviewer"] and not stranded["refresh_arguments"]
+    args = ["council", "review", identifier, "refresh", "--seal", str(stranded["seal_seq"]),
+            "--revision", str(stranded["brief_revision"]), "--comparison", stranded["comparison_sha256"],
+            "--allow-source", "proof.txt", "--allow-source", "notes.txt"]
+    denied = runner.invoke(app, args)
+    assert denied.exit_code == 2 and "explicitly replace each required passage" in denied.output
+    assert len(provider.calls) == 4
+
+    ready = runner.invoke(app, [*compare, "--replace", original[1] + "=2-2"])
+    assert ready.exit_code == 0, (ready.output, ready.exception)
+    refreshed = runner.invoke(app, ["council", *json.loads(ready.stdout)["refresh_arguments"]])
+    assert refreshed.exit_code == 0, (refreshed.output, refreshed.exception)
+    closed = json.loads(refreshed.stdout)
+    assert closed["votes"] == {"A": 2, "B": 0} and len(provider.calls) == 5
+    delivered = next(seat for seat in closed["seats"] if seat["seat"] == "reviewer")["source_delivery"]["entries"]
+    assert set(quotes) <= set(delivered) and quotes[1] != original[1]
+    assert closed["citation_policy"] == "rationale-required-passages-v1"
+    journal = default_journal()
+    events = list(journal.replay(str(tmp_path), "council", identifier))
+    assert events[0]["body"]["version"] == CITATION_COVERAGE_VERSION
+    replay = runner.invoke(app, ["council", "show", identifier])
+    assert replay.exit_code == 0 and len(provider.calls) == 5
+    exported = read_council_memo(journal, str(tmp_path), identifier, shareable=True)
+    assert exported["citation_policy"] == closed["citation_policy"]
+    assert "missing_rationale_citations" not in json.dumps(exported)
+    poll = ["council", "poll", identifier, "handoff", "--question", "Still delivered?", "--option", "A",
+            "--option", "B", "--reuse-evidence"]
+    planned = runner.invoke(app, [*poll, "--preview"])
+    assert planned.exit_code == 0, (planned.output, planned.exception)
+    plan = json.loads(planned.stdout)
+    assert plan["required_rationale"] == {"reviewer": quotes}
+    opened_poll = runner.invoke(app, [*poll, "--expect-plan", plan["poll"]["sha256"]])
+    assert opened_poll.exit_code == 0, (opened_poll.output, opened_poll.exception)
+    assert json.loads(opened_poll.stdout)["citation_policy"] == closed["citation_policy"]
+    returned = next(event["body"]["record"] for event in events if event["kind"] == "seat.returned"
+                    and event["body"]["record"]["seat"] == "reviewer" and event["body"]["record"]["status"] == "voted")
+    returned["source_citations"].pop()
+    with pytest.raises(ValueError, match="omits required rationale passages"):
+        CouncilReview(identifier, events)
+
+
 def test_first_round_ballot_ranking_reveals_authors_only_after_a_complete_submission(tmp_path, monkeypatch):
     from wairu.sessions.journal import default_journal
 

@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 from dataclasses import asdict, dataclass, replace
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from threading import Event
 
@@ -32,6 +33,7 @@ GIT_REVISIONS_SCHEMA = "wairu.council.git-revisions.v1"
 WORKSPACE_SOURCE_PROTOCOL = 10
 GIT_REVISIONS_PROTOCOL = 14
 RATIONALE_CITATION_POLICY = "rationale-source-v1"
+REQUIRED_RATIONALE_POLICY = "rationale-required-passages-v1"
 CITATION_OFFSET_POLICY = "unique-literal-v1"
 _MIB = 1024 * 1024
 _DEFAULT_GIT_SOURCE_MIB = 8
@@ -429,10 +431,18 @@ def _file_entry(span, pointer=None, *, commit=None):
     }
 
 
+def _file_citation(spec, flag):
+    match = re.fullmatch(r"([\w.-]+)=(.+):([0-9]+)-([0-9]+)", spec)
+    if not match:
+        raise ValueError(f"Use {flag} SEAT=PATH:FIRST-LAST with inclusive line numbers")
+    seat, source, first, last = match.groups()
+    return seat, source, (int(first), int(last))
+
+
 def freeze_sources(
     specs: list[str], seats: list[str], ref: str | None, reads: list[str] | None = None, *,
     config_path: Path | None = None, stop=None, workspace=False, json_specs=None, required_reads=(), checked_findings=(),
-    include_line_ranges=False,
+    include_line_ranges=False, required_cite=(),
 ) -> dict:
     passage_type()
     max_mib = _source_max_mib(config_path, workspace=workspace)
@@ -440,14 +450,14 @@ def freeze_sources(
     default_commit = explicit_commit
     by_source = {}
     grants = {seat: [] for seat in seats}
-    selections = []
+    selections = [_file_citation(spec, "--cite") for spec in specs]
+    required_selections = [_file_citation(spec, "--require-cite") for spec in required_cite]
+    required = set(required_selections)
+    if len(required_selections) != len(required):
+        raise ValueError("Duplicate required passage for the same seat")
+    selected = set(selections)
+    selections.extend(grant for grant in required_selections if grant not in selected)
     receipts = {}
-    for spec in specs:
-        match = re.fullmatch(r"([\w.-]+)=(.+):([0-9]+)-([0-9]+)", spec)
-        if not match:
-            raise ValueError("Use --cite SEAT=PATH:FIRST-LAST with inclusive line numbers")
-        seat, source, first, last = match.groups()
-        selections.append((seat, source, (int(first), int(last))))
     for spec in json_specs or []:
         seat, _, address = spec.partition("=")
         source, separator, pointer = address.partition("#")
@@ -556,6 +566,7 @@ def freeze_sources(
     origins = {}
     order = []
     seen = set()
+    required_grants = {}
     for seat, commit, source, selection in resolved_selections:
         entry_id = by_source[commit, source][selection]
         if (seat, commit, source, selection) in seen:
@@ -563,6 +574,8 @@ def freeze_sources(
         seen.add((seat, commit, source, selection))
         if entry_id not in grants[seat]:
             grants[seat].append(entry_id)
+        if (seat, source, selection) in required:
+            required_grants.setdefault(seat, []).append(entry_id)
         if entry_id not in order:
             order.append(entry_id)
         if key := _receipt_key(selection):
@@ -581,9 +594,10 @@ def freeze_sources(
                     {**origin, **({"revision": row["revision"]} if workspace else {"commit": commit})}
                 )
     if multiple:
-        return _packet(None, order, entries, grants, origins, schema=GIT_REVISIONS_SCHEMA)
+        return _packet(None, order, entries, grants, origins, schema=GIT_REVISIONS_SCHEMA,
+                       required_rationale=required_grants)
     return _packet(next(iter(commits), default_commit), order, entries, grants, origins,
-                   schema=WORKSPACE_SCHEMA if workspace else GIT_SCHEMA)
+                   schema=WORKSPACE_SCHEMA if workspace else GIT_SCHEMA, required_rationale=required_grants)
 
 
 def _indexed_entry(span, key, selected):
@@ -652,10 +666,17 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
 def freeze_evidence(
     cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
     cite_json=None, cite_receipt=None, required_reads=(), checked_findings=(), include_line_ranges=False,
-    research_conversation=None,
+    research_conversation=None, required_cite=(),
 ):
     """Resolve all explicitly granted sources before model admission."""
-    file_specs = cite or cite_read or cite_json or required_reads or checked_findings
+    required_files, required_entries = [], []
+    for spec in required_cite:
+        seat, _, entry = spec.partition("=")
+        if re.fullmatch(r"[\w.-]+", seat) and re.fullmatch(r"[a-f0-9]{64}", entry):
+            required_entries.append((seat, entry))
+        else:
+            required_files.append(spec)
+    file_specs = cite or cite_read or cite_json or required_reads or checked_findings or required_files
     research_specs = [spec for spec in cite_receipt or () if research_receipt(spec)]
     code_specs = [spec for spec in cite_receipt or () if not research_receipt(spec)]
     if source_ref is not None and code_specs:
@@ -667,7 +688,8 @@ def freeze_evidence(
     files = (
         freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop,
                        workspace=workspace, json_specs=cite_json, required_reads=required_reads,
-                       checked_findings=checked_findings, include_line_ranges=include_line_ranges)
+                       checked_findings=checked_findings, include_line_ranges=include_line_ranges,
+                       required_cite=required_files)
         if file_specs else None
     )
     if code_specs:
@@ -684,24 +706,37 @@ def freeze_evidence(
         schema = MIXED_SCHEMA if files["schema"] == GIT_SCHEMA else files["schema"]
         repository = _packet(files["commit"], [*files["order"], *indexed["order"]], entries, seat_entries,
                              files.get("worker_reads"), index=indexed["index"], schema=schema,
-                             search_hits=indexed.get("search_hits"), code_receipts=files.get("code_receipts"))
-    if not research_specs:
+                             search_hits=indexed.get("search_hits"), code_receipts=files.get("code_receipts"),
+                             required_rationale=files.get("required_rationale"))
+    if research_specs:
+        from wairu.sessions.council_research import research_entries
+
+        entries, grants = research_entries(research_specs, seats, config_path, stop=stop, conversation=research_conversation)
+        if repository is None:
+            repository = _packet(None, list(entries), entries, grants, schema=RESEARCH_SCHEMA)
+        else:
+            if repository["entries"].keys() & entries.keys():
+                raise ValueError("Repository and research passages have colliding identifiers")
+            native = {key: {**row, "origin": source_origin(row)} for key, row in repository["entries"].items()}
+            repository = _packet(
+                repository["commit"], [*repository["order"], *entries], {**native, **entries},
+                {seat: [*repository["seats"][seat], *grants[seat]] for seat in seats},
+                repository.get("worker_reads"), index=repository.get("index"), schema=repository["schema"],
+                search_hits=repository.get("search_hits"), code_receipts=repository.get("code_receipts"), research=True,
+                required_rationale=repository.get("required_rationale"),
+            )
+    if not required_entries:
         return repository
-
-    from wairu.sessions.council_research import research_entries
-
-    entries, grants = research_entries(research_specs, seats, config_path, stop=stop, conversation=research_conversation)
-    if repository is None:
-        return _packet(None, list(entries), entries, grants, schema=RESEARCH_SCHEMA)
-    if repository["entries"].keys() & entries.keys():
-        raise ValueError("Repository and research passages have colliding identifiers")
-    native = {key: {**row, "origin": source_origin(row)} for key, row in repository["entries"].items()}
-    return _packet(
-        repository["commit"], [*repository["order"], *entries], {**native, **entries},
-        {seat: [*repository["seats"][seat], *grants[seat]] for seat in seats},
-        repository.get("worker_reads"), index=repository.get("index"), schema=repository["schema"],
-        search_hits=repository.get("search_hits"), code_receipts=repository.get("code_receipts"), research=True,
-    )
+    grants = (repository or {}).get("seats", {})
+    required = {seat: set(keys) for seat, keys in (repository or {}).get("required_rationale", {}).items()}
+    for seat, entry in required_entries:
+        if entry not in grants.get(seat, ()):
+            raise ValueError(f"A required rationale entry must already be granted to {seat}")
+        required.setdefault(seat, set()).add(entry)
+    return _seal_packet({
+        **{key: value for key, value in repository.items() if key != "sha256"},
+        "required_rationale": {seat: [key for key in grants[seat] if key in keys] for seat, keys in required.items()},
+    })
 
 
 def _load_search_receipt(address, directory):
@@ -768,11 +803,12 @@ def _freeze_search_receipts(specs, seats, files, stop, max_mib, *, include_line_
         if entry not in grants[seat]:
             grants[seat].append(entry)
         origins.setdefault(seat, {}).setdefault(entry, []).append({"sha256": digest, "rank": rank})
-    return _packet(None, order, entries, grants, base.get("worker_reads"), schema=WORKSPACE_SCHEMA, code_receipts=origins)
+    return _packet(None, order, entries, grants, base.get("worker_reads"), schema=WORKSPACE_SCHEMA,
+                   code_receipts=origins, required_rationale=base.get("required_rationale"))
 
 
 def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=None, search_hits=None,
-            code_receipts=None, research=False):
+            code_receipts=None, research=False, required_rationale=None):
     body = {
         "schema": schema or (INDEX_SCHEMA if index else GIT_SCHEMA),
         "commit": commit,
@@ -784,7 +820,12 @@ def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=N
         **({"search_hits": search_hits} if search_hits else {}),
         **({"code_receipts": code_receipts} if code_receipts else {}),
         **({"research": True} if research else {}),
+        **({"required_rationale": required_rationale} if required_rationale else {}),
     }
+    return _seal_packet(body)
+
+
+def _seal_packet(body):
     if len(json.dumps(body, ensure_ascii=False).encode()) > 65_536:
         raise ValueError("Selected source packet exceeds 64 KiB")
     return {**body, "sha256": contract_digest(body)}
@@ -928,7 +969,7 @@ def packet_at(events, through):
     return packet
 
 
-def _project_source_grants(packet, grants, original_voters):
+def _project_source_grants(packet, grants, original_voters, *, required_rationale=None):
     if packet.get("sha256") != contract_digest({key: value for key, value in packet.items() if key != "sha256"}):
         raise ValueError("The source packet failed digest verification")
     retained = {entry for ids in grants.values() for entry in ids}
@@ -946,14 +987,16 @@ def _project_source_grants(packet, grants, original_voters):
         packet["commit"], ordered, {key: packet["entries"][key] for key in ordered}, grants,
         scoped_metadata("worker_reads"), schema=packet["schema"], index=packet.get("index"),
         search_hits=scoped_metadata("search_hits"), code_receipts=scoped_metadata("code_receipts"),
-        research=packet.get("research", False),
+        research=packet.get("research", False), required_rationale=required_rationale,
     )
 
 
 def select_packet_voters(packet: dict, voters: list[str]) -> dict:
     """Carry a sealed packet to a new vote using only each retained seat's grants."""
     return _project_source_grants(packet, {name: packet["seats"].get(name, []) for name in voters},
-                                  {name: name for name in voters})
+                                  {name: name for name in voters},
+                                  required_rationale={k: v for k, v in packet.get("required_rationale", {}).items()
+                                                      if k in voters})
 
 
 def ballot_review_sources(packet, record, reviewer):
@@ -1184,8 +1227,9 @@ def bind_citations(items, entries, *, offset_corrections=None, entry_corrections
     return validated
 
 
-def require_citation_sources(packet, voters):
+def require_citation_sources(packet, voters, *, max_citations=None):
     packet = packet or {}
+    voters = tuple(voters)
     grants = packet.get("seats", {})
     entries = packet.get("entries", {})
     missing = [name for name in voters if not any(entries.get(key, {}).get("text") for key in grants.get(name, ()))]
@@ -1195,6 +1239,42 @@ def require_citation_sources(packet, voters):
         )
     if packet.get("sha256") != contract_digest({key: value for key, value in packet.items() if key != "sha256"}):
         raise ValueError("The citation source packet differs from its admitted digest")
+    if "required_rationale" in packet:
+        requirements = packet["required_rationale"]
+        if not isinstance(requirements, dict) or not requirements or requirements.keys() - set(voters):
+            raise ValueError("Required rationale passages must belong to voting seats")
+        for seat, keys in requirements.items():
+            if (not isinstance(keys, list) or not keys or not all(isinstance(key, str) for key in keys)
+                    or len(keys) != len(set(keys)) or any(key not in grants[seat] or not entries.get(key, {}).get("text")
+                                                         for key in keys)):
+                raise ValueError(f"Required rationale passages must be granted to {seat}")
+            if len(keys) > (max_citations or MAX_BALLOT_CITATIONS):
+                raise ValueError(f"Required rationale passages for {seat} exceed the ballot citation limit")
+            try:
+                spans = sorted((row["source"], row["revision"], row["start"], row["end"])
+                               for row in (entries[key] for key in keys))
+                overlap = any(left[:2] == right[:2] and left[3] > right[2] for left, right in pairwise(spans))
+            except (KeyError, TypeError) as exc:
+                raise ValueError("Invalid required rationale passage bounds") from exc
+            if overlap:
+                raise ValueError(f"Required rationale passages for {seat} overlap")
+
+
+def missing_rationale_passages(required, citations):
+    observed = {citation["entry_id"] for citation in rationale_citations(citations)}
+    return [key for key in required if key not in observed]
+
+
+def remap_required_rationale(packet, mapping):
+    """Keep each required passage distinct when reviewing new source bytes."""
+    successor, stranded = {}, []
+    for seat, keys in packet.get("required_rationale", {}).items():
+        mapped = list(dict.fromkeys(mapping[key] for key in keys if key in mapping))
+        if len(mapped) != len(keys):
+            stranded.append(seat)
+        if mapped:
+            successor[seat] = mapped
+    return successor, stranded
 
 
 def rationale_citations(citations):
@@ -1207,6 +1287,8 @@ def verify_rationale_citations(record, packet):
     allowed = packet["seats"].get(record["seat"], ())
     if not claims or any(claim.get("entry_id") not in allowed for claim in claims):
         raise ValueError("A counted council vote has no rationale citation in its granted source packet")
+    if missing_rationale_passages(packet.get("required_rationale", {}).get(record["seat"], ()), claims):
+        raise ValueError("A counted council vote omits required rationale passages")
     try:
         for claim in claims:
             excerpt = _claim_excerpt(_restore(packet["entries"][claim["entry_id"]]), claim)
@@ -1364,6 +1446,10 @@ def inspect_sources(
         for row in rows:
             if findings := findings_for_reads(origins, row.get("worker_reads", ())):
                 row["blind_findings"] = findings
+    if required := packet.get("required_rationale"):
+        for row in rows:
+            if row["entry_id"] in required.get(row["seat"], ()):
+                row["rationale_required"] = True
     refresh = None
     replacement_preview = None
     if not recorded_only and review is not None:
@@ -1371,7 +1457,8 @@ def inspect_sources(
         if live.get("boundary", {}).get("seal_seq") == report["seal_seq"]:
             arguments = refresh_arguments(report, allow_source, replace)
             if all(arg.isprintable() for arg in arguments):
-                refresh = arguments
+                if not report.get("stranded_rationale_requirements"):
+                    refresh = arguments
                 if any(row["entry_status"] == "changed" and "json_pointer" in row for row in rows):
                     replacement_preview = [
                         "inspect", council_id, "--round", str(report["round"]),
@@ -1390,6 +1477,8 @@ def inspect_sources(
         **({"research_sources": True} if report.get("research_sources") else {}),
         "rows": rows,
         "refresh_arguments": refresh,
+        **({"stranded_rationale_requirements": report["stranded_rationale_requirements"]}
+           if report.get("stranded_rationale_requirements") else {}),
         **({"replacement_preview_arguments": replacement_preview} if replacement_preview else {}),
     }
 
@@ -1810,6 +1899,9 @@ def prepare_comparison(
     if recorded_only:
         report["comparison_sha256"] = None
         return report, {"packet": {"entries": {}}}
+    required_rationale, stranded = remap_required_rationale(packet, mapping)
+    if stranded:
+        report["stranded_rationale_requirements"] = stranded
     report["comparison_sha256"] = contract_digest(report)
     order = list(dict.fromkeys(mapping[key] for key in packet["order"] if key in mapping))
     seat_entries = {
@@ -1830,7 +1922,7 @@ def prepare_comparison(
         "packet": _packet(None if git_revisions else commit, order, successor_entries, seat_entries, origins,
                           index=current_index or packet.get("index"), schema=packet["schema"], search_hits=hits,
                           code_receipts={seat: rows for seat, rows in code.items() if rows},
-                          research=packet.get("research", False)),
+                          research=packet.get("research", False), required_rationale=required_rationale),
         "mapping": mapping,
         "removed": removed,
         "review_seats": report["review_seats"],

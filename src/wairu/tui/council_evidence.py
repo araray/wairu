@@ -115,6 +115,8 @@ class CouncilEvidence:
         instructions = "↑↓ Choose · Enter opens · Tab to read · End for actions"
         if len(self.claim_indexes) >= 2:
             instructions = "↑↓ Choose · Space pin/clear · Enter opens · Tab to read"
+        if snapshot.get("stranded_rationale_requirements"):
+            instructions = "Refresh requires an explicit replacement for each missing required passage"
         self.root = Stack(
             self.title,
             self.selection,
@@ -271,6 +273,8 @@ class CouncilEvidence:
 
     def _provenance(self, row):
         details = []
+        if row.get("rationale_required"):
+            details.append("Required rationale passage")
         if "json_pointer" in row and "original" not in row:
             details.append("JSON Pointer " + json.dumps(row["json_pointer"], ensure_ascii=True))
         if role := row.get("role"):

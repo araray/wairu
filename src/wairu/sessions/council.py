@@ -52,6 +52,7 @@ from wairu.sessions.council_decision import (
 from wairu.sessions.council_engine import darwin_ballot
 from wairu.sessions.council_evidence_requests import ASSESSMENTS, REQUEST_PROTOCOL, parse_requests
 from wairu.sessions.council_review import (
+    CITATION_COVERAGE_VERSION,
     CITATION_COUNCIL_VERSION,
     FACILITATOR_ORDER_VERSION,
     FINDING_COUNCIL_VERSION,
@@ -79,10 +80,10 @@ from wairu.sessions.council_research import research_protocol
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
     CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, GIT_REVISIONS_SCHEMA, MIXED_SCHEMA, RATIONALE_CITATION_POLICY,
-    MAX_BALLOT_CITATIONS, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, CitationRejection, bind_citations,
+    MAX_BALLOT_CITATIONS, REQUIRED_RATIONALE_POLICY, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, CitationRejection, bind_citations,
     granted_references, mixed_sources,
     citation_line_fields, passage_commits, passage_type,
-    rationale_citations, require_citation_sources, scoped_ballots, scoped_material,
+    missing_rationale_passages, rationale_citations, require_citation_sources, scoped_ballots, scoped_material,
     source_origin, verify_rationale_citations,
 )
 from wairu.sessions.council_usage import CouncilUsageObservation, council_budget_snapshot, council_owner_prefix
@@ -831,7 +832,7 @@ def council_roster(
     knowledge: str = "previous-round", evidence_requests: bool = False, decision_method: str | None = None,
     decision_prompts_sha256: str | None = None, quorum: dict | None = None, live_efforts: dict | None = None,
     require_citations: bool = False, generation_policy: dict | None = None, workspace_output_limit: int | None = None,
-    max_parallel: int = LEGACY_COUNCIL_PARALLEL,
+    max_parallel: int = LEGACY_COUNCIL_PARALLEL, required_rationale: dict | None = None,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -911,7 +912,8 @@ def council_roster(
         **({"decision_method": decision_method, "decision_prompts_sha256": decision_prompts_sha256}
            if decision_method else {}),
         **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
-        **({"citation_policy": RATIONALE_CITATION_POLICY} if require_citations else {}),
+        **({"citation_policy": REQUIRED_RATIONALE_POLICY, "required_rationale": required_rationale}
+           if required_rationale else {"citation_policy": RATIONALE_CITATION_POLICY} if require_citations else {}),
         **({"order": order} if ordered else {}),
         **({"max_parallel": max_parallel} if max_parallel != LEGACY_COUNCIL_PARALLEL else {}),
         **({"knowledge": knowledge} if latest else {}),
@@ -1402,6 +1404,11 @@ def _previous_citation_feedback(record, packet, round_number, *, line_citations=
         )
     elif issue == "citation_required":
         instruction = "Include a verified rationale citation from the supplied passages for a vote."
+    elif issue == "citation_coverage_required":
+        missing = record.get("missing_rationale_citations", ())
+        if not missing or any(entry not in delivery["entries"] for entry in missing):
+            return None
+        instruction = "Add separate rationale citations for these required entries: " + ", ".join(missing) + "."
     else:
         return None
     if instruction:
@@ -1425,7 +1432,8 @@ def _previous_output_feedback(record, round_number):
 
 def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False,
           require_citations=False, correct_citation_offsets=False, line_citations=False,
-          deduplicate_citations=False, correct_citation_entries=False, ballot_field_chars=0, ballot_max_citations=0) -> dict:
+          deduplicate_citations=False, correct_citation_entries=False, ballot_field_chars=0, ballot_max_citations=0,
+          required_rationale=()) -> dict:
     if record["status"] != "returned":
         return record
     try:
@@ -1460,8 +1468,12 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
             if isinstance(exc, CitationRejection):
                 issue["citation_rejection"] = {"reason": exc.reason, "citation": exc.number}
         return {**record, "status": "invalid_ballot", **issue}
-    if require_citations and ballot["choice"] is not None and not rationale_citations(citations or ()):
-        return {**record, "status": "invalid_ballot", "completion_issue": "citation_required"}
+    if ballot["choice"] is not None:
+        if required_rationale and (missing := missing_rationale_passages(required_rationale, citations or ())):
+            return {**record, "status": "invalid_ballot", "completion_issue": "citation_coverage_required",
+                    "missing_rationale_citations": missing}
+        if require_citations and not rationale_citations(citations or ()):
+            return {**record, "status": "invalid_ballot", "completion_issue": "citation_required"}
     return {
         **record,
         "status": "abstained" if ballot["choice"] is None else "voted",
@@ -1782,6 +1794,10 @@ async def deliberate(
     evidence_requests = previous.opened.get("evidence_requests") == REQUEST_PROTOCOL if previous else evidence_requests
     if evidence_requests and writer is None:
         raise ValueError("Evidence requests require a recorded council")
+    required_rationale = (source_packet or {}).get("required_rationale", {})
+    if required_rationale and not require_citations:
+        raise ValueError("Required rationale passages need the recorded citation policy")
+    citation_policy = REQUIRED_RATIONALE_POLICY if required_rationale else RATIONALE_CITATION_POLICY
     if require_citations:
         if writer is None:
             raise ValueError("Required rationale citations need a recorded council")
@@ -1877,6 +1893,8 @@ async def deliberate(
     line_citations = (generation_policy or {}).get("line_citations", False)
     ballot_field_chars = (generation_policy or {}).get("ballot_field_chars", 0)
     ballot_max_citations = (generation_policy or {}).get("ballot_max_citations", 0)
+    if required_rationale:
+        require_citation_sources(source_packet, (seat.name for seat in seats), max_citations=ballot_max_citations)
     if source_packet and (line_citations or consultation):
         from wairu.sessions.council_sources import require_display_windows
 
@@ -2064,7 +2082,7 @@ async def deliberate(
                     decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
                     bind_destinations=True if binding_required else (None if expected_roster else False),
                     expected=expected_roster, live_efforts=live_efforts, require_citations=require_citations,
-                    max_parallel=max_parallel,
+                    max_parallel=max_parallel, required_rationale=required_rationale,
                 )
             except ValueError as exc:
                 if expected_roster is not None:
@@ -2485,8 +2503,9 @@ async def deliberate(
             "open",
             "council.opened",
             {
-                "version": CITATION_COUNCIL_VERSION if require_citations else policy_version,
-                **({"citation_base_version": policy_version, "citation_policy": RATIONALE_CITATION_POLICY}
+                "version": CITATION_COVERAGE_VERSION if required_rationale else
+                CITATION_COUNCIL_VERSION if require_citations else policy_version,
+                **({"citation_base_version": policy_version, "citation_policy": citation_policy}
                    if require_citations else {}),
                 **({"voting_version": opening_version, "quorum": quorum} if quorum and owner_review else {}),
                 **({"conversation_id": conversation_id} if conversation_id is not None else {}),
@@ -2850,6 +2869,7 @@ async def deliberate(
                     correct_citation_entries=(generation_policy or {}).get("correct_citation_entries", False),
                     ballot_field_chars=ballot_field_chars,
                     ballot_max_citations=ballot_max_citations,
+                    required_rationale=required_rationale.get(seat.name, ()),
                 )}
             if worktree_review and record["status"] == "voted":
                 record["worktree_delivery"] = {
@@ -2933,6 +2953,12 @@ async def deliberate(
             if source_packet:
                 allowed = source_packet["seats"][seat.name]
                 scoped = scoped_material(scoped, source_packet, allowed, line_citations=line_citations or bool(consultation))
+                if required := required_rationale.get(seat.name):
+                    scoped["required_rationale"] = required
+                    scoped["required_rationale_instruction"] = (
+                        "For a non-null choice, provide a verified citation with field rationale for "
+                        "every listed entry_id. Cite each required passage separately."
+                    )
                 if include_citation_feedback and previous_ballot:
                     feedback = _previous_citation_feedback(
                         previous_ballot, source_packet, number - 1, line_citations=line_citations,
@@ -3192,7 +3218,7 @@ async def deliberate(
                     decision["mixed_research_sources"] = True
             decision["source_packet_sha256"] = source_packet["sha256"]
         if require_citations:
-            decision["citation_policy"] = RATIONALE_CITATION_POLICY
+            decision["citation_policy"] = citation_policy
         if owner_review:
             decision["brief_revision"] = revision
             if intent:

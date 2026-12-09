@@ -54,7 +54,7 @@ def read_recorded_council_roster(journal, workspace: str, source: dict | str, *,
     from wairu.sessions.council_decision import MAX_COUNCIL_ROUNDS, council_quorum, method_rounds
     from wairu.sessions.council_memo import closed_council_row_in
     from wairu.sessions.council_roles import seat_roles
-    from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY
+    from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY
     from wairu.sessions.coordination_roles import recorded_role_selector
 
     observed = source if isinstance(source, dict) else None
@@ -115,7 +115,7 @@ def read_recorded_council_roster(journal, workspace: str, source: dict | str, *,
     return RecordedCouncilRoster(
         identifier, tuple(seats), facilitator, roles, rounds, method, order, knowledge, quorum,
         data.get("pause_between_rounds") is True, bool(data.get("transport")), destinations,
-        require_citations=data.get("citation_policy") == RATIONALE_CITATION_POLICY,
+        require_citations=data.get("citation_policy") in (RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY),
     )
 
 

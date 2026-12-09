@@ -7733,6 +7733,24 @@ source refresh. An abstention can omit citations. An uncited choice
 shows `citation_required` and contributes zero votes. Its verified
 provider charge remains in the budget.
 
+Use `--require-cite` for passages every ballot from a particular seat
+must cite. Each flag grants and requires one exact passage.
+
+```sh
+wairu council run --method single --question 'Was the verified draft collected?' \
+  --option yes --option no --seat reviewer=INSTANCE:MODEL --source-workspace \
+  --require-cite reviewer=receipts.txt:2-2 --require-cite reviewer=receipts.txt:4-4
+```
+
+To require an existing grant from a worker read, search result, or other
+source, use `--require-cite SEAT=ENTRY_ID` with the ID from the evidence
+preview. In AVUI, prefix a line under **File passages** with `!` to mark
+it required. A vote needs a verified rationale citation to each marked
+passage. A quote in the objection or verification field does not fulfill
+this requirement. Other voters still need one verified rationale citation.
+If a required passage disappears during a refresh, choose its replacement
+explicitly before applying the refresh.
+
 ### Review the votes affected by a changed source
 
 A native swarm worker can supply the exact file fragment behind a vote. From the swarm’s workspace, run `wairu council reads BATCH --member 1` to inspect the worker’s numbered reads. Each row gives the source path, file revision, first and last row, character columns and a receipt ID. A non-null `confirmation` identifies the assistant response and service whose prepared context contained the paired tool result. The list supports `--generation`, `--after` and `--limit`. In a lite or AVUI session, `/council reads BATCH` displays the same addresses.

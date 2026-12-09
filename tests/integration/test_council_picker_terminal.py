@@ -1208,7 +1208,8 @@ def test_terminal_asks_a_recorded_roster_and_discloses_a_changed_destination(tmp
     assert len(rows) == 2 and rows[-1] == old
 
 
-def test_terminal_preserves_required_citations_when_reusing_a_roster(tmp_path, council_http):
+@pytest.mark.parametrize("required_passage", [False, True], ids=["any-passage", "specified-passage"])
+def test_terminal_preserves_required_citations_when_reusing_a_roster(tmp_path, council_http, required_passage):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
@@ -1225,12 +1226,14 @@ def test_terminal_preserves_required_citations_when_reusing_a_roster(tmp_path, c
         subprocess.run(["git", *command], cwd=tmp_path, env=council_http.env, check=True, capture_output=True)
     council_http.citation_quote.append(quote)
     grants = ("critic=criterion.txt:1-1", "reader=criterion.txt:1-1")
+    first_flag = "--require-cite" if required_passage else "--cite"
+    policy = "rationale-required-passages-v1" if required_passage else "rationale-source-v1"
     original = council_http.cli(
         "council", "run", "--question", "Previous decision", "--option", "A", "--option", "B",
         "--seat", "critic=ab-deep:deepseek-chat", "--seat", "reader=aa-kimi:moonshot-v1-8k",
-        "--require-citations", "--cite", grants[0], "--cite", grants[1],
+        "--require-citations", first_flag, grants[0], "--cite", grants[1],
     )
-    assert original["citation_policy"] == "rationale-source-v1"
+    assert original["citation_policy"] == policy
     council_http.calls.clear()
 
     command = (f'/council ask --question "Check rollout" --option A --option B '
@@ -1249,15 +1252,17 @@ def test_terminal_preserves_required_citations_when_reusing_a_roster(tmp_path, c
     def vote_closed():
         return len(read_council_decision_page(journal, str(tmp_path), parent="owner")["decisions"]) == 1
 
+    draft = "\n".join((("!" if required_passage else "") + grants[0], grants[1]))
+    review_marker = b"Every marked passage requires" if required_passage else b"verified source quote"
     run_terminal_case(
         [*council_http.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner"],
         council_http.env,
         [
             (b"Enter sends", command + enter),
             ((b"Missing: critic, reader", b"Rationale citations \xc2\xb7 required"), add_missing_grants),
-            (b"one SEAT=PATH:FIRST-LAST per line", b"\x1b[200~" + "\n".join(grants).encode() + b"\x1b[201~" + enter),
+            (b"one SEAT=PATH:FIRST-LAST per line", b"\x1b[200~" + draft.encode() + b"\x1b[201~" + enter),
             (b"File passages \xc2\xb7 2 selected", down * 5 + enter),
-            ((b"Review council", b"verified source quote", b"criterion.txt"), approve_reviewed_roster),
+            ((b"Review council", review_marker, b"criterion.txt"), approve_reviewed_roster),
             (vote_closed, b"/quit\r"),
         ],
         cwd=tmp_path, dimensions=(32, 140), line_input=False,
@@ -1265,13 +1270,18 @@ def test_terminal_preserves_required_citations_when_reusing_a_roster(tmp_path, c
     [new, old] = council_http.cli("council", "list")
     assert old["id"] == original["council_id"]
     memo = council_http.cli("council", "show", new["id"])
-    assert memo["citation_policy"] == "rationale-source-v1"
+    assert memo["citation_policy"] == policy
     assert memo["votes"] == {"A": 1, "B": 0}
     assert [seat["status"] for seat in memo["seats"]] == ["invalid_ballot", "voted"]
     assert len(council_http.calls) == 2
     for _, wire in council_http.calls:
-        [source] = json.loads(wire["messages"][-1]["content"])["source_passages"]
+        brief = json.loads(wire["messages"][-1]["content"])
+        [source] = brief["source_passages"]
         assert source["text"].strip() == quote
+        if required_passage and wire["model"] == "deepseek-chat":
+            assert brief["required_rationale"] == [source["entry_id"]]
+        else:
+            assert "required_rationale" not in brief
 
 
 def test_terminal_turns_a_split_council_memo_into_an_exact_reviewed_plan(tmp_path, council_http):

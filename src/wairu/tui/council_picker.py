@@ -129,6 +129,7 @@ class CouncilPicker:
         self.read_batch, self.source_ref = read_batch, source_ref
         self.source_workspace = source_workspace
         self.cite: tuple[str, ...] = ()
+        self.required_cite: tuple[str, ...] = ()
         self.cite_reads = []
         self.cite_findings: set[tuple[int | str, str, str]] = set()
         self.research_grants: dict[str, tuple[str, ...]] = {}
@@ -171,6 +172,7 @@ class CouncilPicker:
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         self.saved_seat_routes = dict(prior.saved_seat_routes)
         self.cite = prior.cite
+        self.required_cite = prior.required_cite
         self.cite_reads = list(prior.cite_reads)
         self.cite_findings = set(prior.cite_findings)
         self.research_grants = dict(prior.research_grants)
@@ -774,9 +776,12 @@ class CouncilPicker:
                 choices.append((label, self.choose_findings))
         if method:
             choices.append((f"Decision method · {method}", self.choose_method))
-        citation_label = "required" if self.require_citations else "optional"
+        citation_label = "required" if self.require_citations or self.required_cite else "optional"
         choices.append((f"Rationale citations · {citation_label}", self.toggle_citations))
-        choices.append((f"File passages · {len(self.cite)} selected", self.edit_file_passages))
+        passage_label = f"File passages · {len(self.cite) + len(self.required_cite)} selected"
+        if self.required_cite:
+            passage_label += f" · {len(self.required_cite)} required"
+        choices.append((passage_label, self.edit_file_passages))
         if not self.worktree_evidence:
             choices.append((f"Research findings · {len(self.research_grants)} selected", self.research_menu))
         title = "Council brief"
@@ -1175,10 +1180,14 @@ class CouncilPicker:
 
     def edit_file_passages(self):
         def save(value):
-            self.cite = tuple(line.strip() for line in value.splitlines() if line.strip())
+            passages = [line.strip() for line in value.splitlines() if line.strip()]
+            self.cite = tuple(line for line in passages if not line.startswith("!"))
+            self.required_cite = tuple(line[1:].strip() for line in passages if line.startswith("!"))
             self.brief()
 
-        self.field("File passages · one SEAT=PATH:FIRST-LAST per line", "\n".join(self.cite), save, self.brief)
+        current = [*self.cite, *("!" + grant for grant in self.required_cite)]
+        self.field("File passages · one SEAT=PATH:FIRST-LAST per line · prefix ! to require a citation",
+                   "\n".join(current), save, self.brief)
 
     def edit_question(self):
         def save(value):
@@ -1374,12 +1383,12 @@ class CouncilPicker:
                 if swarm != reviewed or expected_budget != source_budget:
                     raise CouncilEvidenceChanged("The recorded worker edit differs from the selection. Open the diff again.")
                 args.extend(("--swarm-edit", selector))
-            file_evidence = bool(self.cite or self.cite_reads or checked)
+            file_evidence = bool(self.cite or self.required_cite or self.cite_reads or checked)
             if file_evidence or self.research_grants:
                 packet = await scan_evidence_in_thread(
                     freeze_evidence, self.cite, self.cite_reads, None, names, self.source_ref if file_evidence else None,
                     config_path=self.session.config_path, workspace=file_evidence and self.source_workspace,
-                    checked_findings=checked, cite_receipt=list(self.research_grants),
+                    checked_findings=checked, cite_receipt=list(self.research_grants), required_cite=self.required_cite,
                 )
                 if self.research_grants:
                     self.check_research_grants(packet)
@@ -1387,14 +1396,18 @@ class CouncilPicker:
                     args.extend(("--cite-receipt", grant))
                 for grant in self.cite:
                     args.extend(("--cite", grant))
+                for grant in self.required_cite:
+                    args.extend(("--require-cite", grant))
                 for grant in self.cite_reads:
                     args.extend(("--cite-read", grant))
                 if file_evidence and self.source_workspace:
                     args.append("--source-workspace")
                 elif file_evidence and self.source_ref:
                     args.extend(("--source-ref", self.source_ref))
-            if self.require_citations:
-                require_citation_sources(packet, names)
+            require_citations = self.require_citations or bool(self.required_cite)
+            generation = council_generation_policy(settings=self.section, require_citations=require_citations)
+            if require_citations:
+                require_citation_sources(packet, names, max_citations=generation.get("ballot_max_citations"))
                 args.append("--require-citations")
             budget = bind_swarm_budget(budget, source_budget)
             guarded_stream = self.guarded_stream and budget is not None
@@ -1426,10 +1439,9 @@ class CouncilPicker:
                 selectors=selectors, runtime=self.session._require_grimoire_runtime() if selectors or method else None,
                 guarded_stream=guarded_stream, order=order, knowledge=knowledge,
                 quorum=quorum, decision_method=method, bind_destinations=True if method else None,
-                require_citations=self.require_citations,
-                generation_policy=council_generation_policy(
-                    settings=self.section, require_citations=self.require_citations,
-                ),
+                require_citations=require_citations,
+                generation_policy=generation,
+                required_rationale=(packet or {}).get("required_rationale"),
                 max_parallel=parallel,
             )
             args.extend(("--expect-roster", report["sha256"]))
@@ -1448,9 +1460,11 @@ class CouncilPicker:
                     lines.append(f"Synthesis seat · {seats[0].name}")
             if quorum := report.get("quorum"):
                 lines.append(format_quorum(quorum))
-            if self.require_citations:
+            if require_citations:
                 kind = "reference" if report.get("generation_policy", {}).get("line_citations") else "quote"
                 lines.append(f"Rationale citations required · each vote needs a verified source {kind}")
+            if report.get("required_rationale"):
+                lines.append("Every marked passage requires its own rationale citation.")
             if (structured := report.get("generation_policy", {}).get("structured_ballots")) is True:
                 lines.append("Structured ballots · the provider receives the schema for each vote")
             elif isinstance(structured, list):

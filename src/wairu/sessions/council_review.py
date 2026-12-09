@@ -35,8 +35,9 @@ from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_re
 from wairu.sessions.council_findings import has_checked_grants, validate_checked_grants
 from wairu.sessions.council_research import MIXED_RESEARCH_PROTOCOL, RESEARCH_PROTOCOL
 from wairu.sessions.council_sources import (
-    CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, RATIONALE_CITATION_POLICY, WORKSPACE_SOURCE_PROTOCOL, packet_at,
-    require_citation_sources, verify_quote_citation_bindings, verify_rationale_citations,
+    CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY,
+    WORKSPACE_SOURCE_PROTOCOL, packet_at, remap_required_rationale, require_citation_sources,
+    verify_quote_citation_bindings, verify_rationale_citations,
 )
 from wairu.sessions.council_usage import council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
@@ -114,6 +115,7 @@ QUORUM_COUNCIL_VERSION = 23
 MANAGED_OPENROUTER_VERSION = 24
 MANAGED_OPENROUTER_STREAM_VERSION = 25
 CITATION_COUNCIL_VERSION = 26
+CITATION_COVERAGE_VERSION = 27
 MANAGED_OPENROUTER_STREAM_TRANSPORT = "guarded-managed-openrouter-stream-v1"
 _MANAGED_OPENROUTER_VERSIONS = {MANAGED_OPENROUTER_VERSION, MANAGED_OPENROUTER_STREAM_VERSION}
 _FINDING_VERSIONS = {FINDING_COUNCIL_VERSION, FINDING_POOL_COUNCIL_VERSION}
@@ -128,7 +130,7 @@ _STREAM_TRANSPORTS = {
     FINDING_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
     MANAGED_OPENROUTER_STREAM_VERSION: MANAGED_OPENROUTER_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, CITATION_COUNCIL_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, CITATION_COVERAGE_VERSION + 1))
 QUEUE_RECOVERY = "owner.queue_recovered"
 
 
@@ -252,7 +254,8 @@ class CouncilReview:
                 raise ValueError("Invalid recorded Council budget ceiling")
         if self.require_citations:
             self._verify_citation_policy()
-        elif {"citation_policy", "citation_base_version"} & self.opened.keys():
+        elif ({"citation_policy", "citation_base_version"} & self.opened.keys()
+              or (self.opened.get("source_packet") or {}).get("required_rationale")):
             raise ValueError("Recorded citation policy requires its council protocol")
         if "consultation" in self.opened:
             self._verify_consultation()
@@ -476,7 +479,7 @@ class CouncilReview:
 
     @property
     def require_citations(self) -> bool:
-        return self.opened["version"] == CITATION_COUNCIL_VERSION
+        return self.opened["version"] in (CITATION_COUNCIL_VERSION, CITATION_COVERAGE_VERSION)
 
     @property
     def contract_version(self) -> int:
@@ -489,12 +492,14 @@ class CouncilReview:
         roster = opened.get("roster_preview") or {}
         version = opened.get("citation_base_version")
         generation = opened.get("generation_policy") or {}
+        coverage = opened["version"] == CITATION_COVERAGE_VERSION
+        policy = REQUIRED_RATIONALE_POLICY if coverage else RATIONALE_CITATION_POLICY
         line_citations = generation.get("line_citations")
         instructions = RATIONALE_LINE_CITATION_INSTRUCTIONS if line_citations else RATIONALE_CITATION_INSTRUCTIONS
         if (
             type(version) is not int or not LIVE_VERSION <= version < CITATION_COUNCIL_VERSION
-            or opened.get("citation_policy") != RATIONALE_CITATION_POLICY
-            or roster.get("citation_policy") != RATIONALE_CITATION_POLICY
+            or opened.get("citation_policy") != policy
+            or roster.get("citation_policy") != policy
             or roster.get("sha256") != contract_digest({
                 key: value for key, value in roster.items() if key not in {"sha256", "ballot_instructions"}
             })
@@ -505,7 +510,10 @@ class CouncilReview:
             raise ValueError("Recorded citation policy differs from the admitted council roster")
         packet = packet_at(self.events, self.events[0]["seq"])
         voters = [seat["name"] for seat in opened["pinned_seats"]]
-        require_citation_sources(packet, voters)
+        require_citation_sources(packet, voters, max_citations=generation.get("ballot_max_citations"))
+        required = packet.get("required_rationale")
+        if bool(required) != coverage or roster.get("required_rationale") != required:
+            raise ValueError("Required rationale passages differ from the admitted council roster")
 
         def verify_vote(record):
             verify_rationale_citations(record, packet)
@@ -520,13 +528,20 @@ class CouncilReview:
         for event in self.events[1:]:
             kind, body = event["kind"], event["body"]
             if kind == "owner.decided" and "applied_sources" in body:
-                packet = packet_at(self.events, event["seq"])
-                require_citation_sources(packet, voters)
+                successor = packet_at(self.events, event["seq"])
+                require_citation_sources(successor, voters, max_citations=generation.get("ballot_max_citations"))
+                if coverage:
+                    required, stranded = remap_required_rationale(packet, body["applied_sources"]["mapping"])
+                    if stranded or successor.get("required_rationale") != required:
+                        raise ValueError("Refreshed sources changed the required rationale passages")
+                elif successor.get("required_rationale"):
+                    raise ValueError("Required rationale passages require their recorded council protocol")
+                packet = successor
             elif kind in ("seat.returned", "seat.carried") and body["record"]["status"] == "voted":
                 verify_vote(body["record"])
             elif kind == "round.sealed":
                 decision = body["decision"]
-                if decision.get("citation_policy") != RATIONALE_CITATION_POLICY:
+                if decision.get("citation_policy") != policy:
                     raise ValueError("Sealed council round differs from its admitted citation policy")
                 for record in decision["seats"]:
                     if record["status"] == "voted":

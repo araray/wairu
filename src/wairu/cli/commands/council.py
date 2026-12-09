@@ -49,7 +49,8 @@ from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import (
     COMPLETION_ISSUES, context_rejection_lines, format_citation_entry_corrections,
     format_citation_offset_corrections, format_citation_rejection,
-    format_council_discussion, format_council_memo, read_council_memo, recorded_context_rejection,
+    format_council_discussion, format_council_memo, missing_rationale_citation_ids,
+    read_council_memo, recorded_context_rejection,
 )
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
@@ -981,9 +982,15 @@ async def poll_options(
     if expected_plan is not None and expected_plan != plan["sha256"]:
         raise ValueError("The named poll differs from its preview. Run --preview again.")
     child = poll_id(plan["parent"], plan["name"])
+    required_rationale = (packet or {}).get("required_rationale")
+    if required_rationale:
+        from wairu.sessions.council_sources import require_citation_sources
+
+        require_citation_sources(packet, (seat.name for seat in seats))
     if preview_only:
         return {"council_id": child, "poll": plan, "question": question, "options": options,
-                "source_grants": packet["seats"] if packet else {}}
+                "source_grants": packet["seats"] if packet else {},
+                **({"required_rationale": required_rationale} if required_rationale else {})}
     owner = review_owner(session)
     writer = JournalWriter(journal, workspace, owner, "council", child)
     with writer.claim():
@@ -997,6 +1004,7 @@ async def poll_options(
             question=question, options=options, seat_seconds=plan["seat_seconds"], rounds=1, evidence=None,
             source_packet=packet, budget_id=plan["budget"], role_selectors=plan["roles"],
             guarded_stream=plan["guarded_stream"], order="fixed", poll=plan, evidence_requests=True,
+            require_citations=bool(required_rationale),
         )
 
 
@@ -1124,7 +1132,7 @@ async def preview_roster(
     bind_destinations=None, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
     decision_method=None, quorum=None, require_citations=False, generation_policy=None,
     max_parallel=LEGACY_COUNCIL_PARALLEL, consultation=False, sourced_consultation=False, seat_memory=None,
-    require_source_citations=False,
+    require_source_citations=False, required_rationale=None,
 ):
     from wairu.sessions.council import prepare_managed_council
     from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat
@@ -1166,7 +1174,7 @@ async def preview_roster(
         evidence_requests=evidence_requests, decision_method=decision_method, decision_prompts_sha256=decision_prompts,
         quorum=quorum, live_efforts=await council_effort_catalogs(llm, seats, moderator), require_citations=require_citations,
         generation_policy=generation_policy, workspace_output_limit=workspace_limit,
-        max_parallel=max_parallel,
+        max_parallel=max_parallel, required_rationale=required_rationale,
     )
     if roles:
         preview["ballot_instructions"] = base
@@ -1231,6 +1239,7 @@ async def consult_options(
     trace_http_bodies: int | None = None,
     review_between_rounds: bool = False,
     cite: list[str] | None = None,
+    required_cite: list[str] | None = None,
     cite_json: list[str] | None = None,
     cite_read: list[str] | None = None,
     cite_required_reads: list[str] | None = None,
@@ -1282,6 +1291,9 @@ async def consult_options(
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
+    require_citations = require_citations or bool(required_cite)
+    if consultation is not None and required_cite:
+        raise ValueError("Required rationale passages apply to Council ballots")
     worktrees = None
     policy = None
     custom_quorum = {
@@ -1422,7 +1434,7 @@ async def consult_options(
         raise ValueError("Use a separate Council to review research receipts from an operator Swarm.")
     if code_receipt_grants and source_ref is not None:
         raise ValueError("Search receipts select verified working-tree bytes. Omit --source-ref.")
-    file_passages = cite or cite_read or cite_required_reads or cite_finding or cite_json
+    file_passages = cite or required_cite or cite_read or cite_required_reads or cite_finding or cite_json
     if source_ref is not None and not file_passages:
         raise ValueError("--source-ref requires a file citation grant")
     if source_workspace and (source_ref is not None or not (file_passages or code_receipt_grants)):
@@ -1479,6 +1491,7 @@ async def consult_options(
                 cite_receipt=cite_receipt,
                 required_reads=required_reads,
                 checked_findings=checked_findings,
+                required_cite=required_cite or (),
                 workspace=source_workspace,
                 config_path=config if config is not None else getattr(session, "config_path", None),
             )
@@ -1486,10 +1499,6 @@ async def consult_options(
             if expected_evidence is not None and (cite_finding or research_grants):
                 raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
             raise
-    if require_citations:
-        from wairu.sessions.council_sources import require_citation_sources
-
-        require_citation_sources(source_packet, (seat.name for seat in seats))
     if decision_method is not None:
         validate_method_inputs(decision_method, source_packet, seats, moderator)
     evidence_preview = (
@@ -1550,6 +1559,12 @@ async def consult_options(
         include_prior_citation_feedback, include_prior_output_feedback, stop_on_transport_failure,
     )):
         raise ValueError("The pinned worktree reviewer roster supplies its request limits")
+    required_rationale = (source_packet or {}).get("required_rationale")
+    if require_citations:
+        from wairu.sessions.council_sources import require_citation_sources
+
+        require_citation_sources(source_packet, (seat.name for seat in seats),
+                                 max_citations=(generation_policy or {}).get("ballot_max_citations"))
     else:
         max_parallel = LEGACY_COUNCIL_PARALLEL
     if preview_only:
@@ -1578,6 +1593,7 @@ async def consult_options(
                 max_parallel=max_parallel, consultation=consultation is not None,
                 sourced_consultation=bool(consultation and source_packet),
                 require_source_citations=bool(consultation and consultation.get("require_source_citations")),
+                required_rationale=required_rationale,
                 seat_memory=selected.seat_memory if selected else None,
             )
             if policy and (result["sha256"] != expected_roster
@@ -2103,6 +2119,11 @@ async def _continue_council(
                         raise ValueError(
                             "A selected source is unverifiable. Resolve it or withdraw its grant."
                         )
+                    if blocked := preview.get("stranded_rationale_requirements"):
+                        raise ValueError(
+                            "Retain or explicitly replace each required passage for " + ", ".join(blocked)
+                            + " before refreshing the Council."
+                        )
                 source_packet = refresh["packet"]
             seats = [Seat.from_record(entry) for entry in opened["pinned_seats"]]
             facilitator = (
@@ -2434,6 +2455,10 @@ def run(
         "--cite",
         help="Send SEAT=PATH:FIRST-LAST from the selected Git commit and record the council.",
     ),
+    required_cite: list[str] = typer.Option(
+        [], "--require-cite",
+        help="Require a rationale citation for SEAT=PATH:FIRST-LAST or an already granted SEAT=ENTRY_ID.",
+    ),
     cite_json: list[str] = typer.Option([], "--cite-json", help="Send SEAT=PATH#POINTER from a JSON source."),
     cite_read: list[str] = typer.Option(
         [], "--cite-read", help="Grant SEAT=BATCH/READ_ID or SEAT=BATCH/#SEQUENCE after verifying the worker read against Git."
@@ -2698,6 +2723,8 @@ def _serving_route_lines(record: dict) -> list[str]:
         lines.append(f"  Provider-reported model · {reported}")
     if message := COMPLETION_ISSUES.get(record.get("completion_issue")):
         lines.append(f"  {message}")
+    if missing := missing_rationale_citation_ids(record):
+        lines.append("  Missing rationale passages · " + ", ".join(missing))
     if message := format_citation_rejection(record):
         lines.append(f"  {message}")
     if feedback := record.get("previous_citation_feedback"):
@@ -3347,7 +3374,9 @@ async def council_command(
             lines.append(f"Comparison · {report['comparison_sha256']}")
             lines.append("Seats needing review · " + (", ".join(report["review_seats"]) or "none"))
             live = await asyncio.to_thread(recorded_memo, report["council_id"])
-            if live.get("boundary", {}).get("seal_seq") == report["seal_seq"]:
+            if stranded := report.get("stranded_rationale_requirements"):
+                lines.append("Refresh requires replacement passages for · " + ", ".join(stranded))
+            elif live.get("boundary", {}).get("seal_seq") == report["seal_seq"]:
                 command = ["/council", *refresh_arguments(
                     report, context.params["allow_source"], context.params["replace"]
                 )]
