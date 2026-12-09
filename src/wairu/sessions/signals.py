@@ -38,7 +38,8 @@ _GOAL_COMPLETE_RE = token_regex(GOAL_COMPLETE)
 _NEEDS_ESCALATION_RE = token_regex(NEEDS_ESCALATION)
 _WORKER_COMPLETE_RE = re.compile(rf"(?<!\S){re.escape(GOAL_COMPLETE)}\Z", re.IGNORECASE)
 _WORKER_ESCALATION_RE = re.compile(
-    rf"(?:\A|\n)[ \t]*{re.escape(NEEDS_ESCALATION)}(?:[ \t]*:[ \t]*(?P<reason>[^\r\n]+))?\Z",
+    rf"(?:\A|\n|(?<=[.!?])[ \t]+)[ \t]*{re.escape(NEEDS_ESCALATION)}"
+    r"(?:[ \t]*:[ \t]*(?P<reason>[^\r\n]+))?\Z",
     re.IGNORECASE,
 )
 _TOOL_LIMIT_ESCALATION_RE = re.compile(

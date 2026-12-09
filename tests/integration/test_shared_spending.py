@@ -1935,7 +1935,7 @@ async def test_continue_worker_and_spawn_fresh_peer_then_follow_stable_id_after_
         old_count = len(sends)
         denied = await swarm.execute("agent_swarm", mixed)
         assert not denied["ok"] and "not granted" in denied["error"]
-        swarm.set_enabled(True, routes=[KIMI])
+        swarm.set_enabled(True, routes=[KIMI, DEEP])
         for illegal in [
             {**mixed, "fork": True},
             {**mixed, "resume_agent_ids": {root_id: "valid", "0" * 32 + "/1": "missing"}},
@@ -1959,7 +1959,10 @@ async def test_continue_worker_and_spawn_fresh_peer_then_follow_stable_id_after_
         assert fresh["ordinal"] == 2 and fresh["agent_id"] == fresh["id"]
         assert old["session_id"] != worker["session_id"]
         assert (await client.get_session(worker["session_id"])).messages == before.messages
-        parent_request, follow, new, parent_feedback = [body for _, body in sends[old_count:]]
+        parent_request, *worker_requests, parent_feedback = [body for _, body in sends[old_count:]]
+        assert len(worker_requests) == 2
+        by_model = {request["model"]: request for request in worker_requests}
+        follow, new = by_model["kimi-fixture"], by_model["deepseek-fixture"]
         assert "agent_swarm" in {tool["function"]["name"] for tool in parent_request["tools"]}
         assert any(m["role"] == "tool" for m in parent_feedback["messages"])
         assert (
@@ -1970,7 +1973,6 @@ async def test_continue_worker_and_spawn_fresh_peer_then_follow_stable_id_after_
             next(m["content"] for m in new["messages"] if m["role"] == "system")
             == "New review role for fresh workers"
         )
-        assert follow["model"] == "kimi-fixture" and new["model"] == "deepseek-fixture"
         assert any(
             m["role"] == "tool" and "evidence_from_first_review = 19" in str(m["content"])
             for m in follow["messages"]

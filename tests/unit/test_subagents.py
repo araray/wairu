@@ -269,6 +269,9 @@ class TestSubagentRunner:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("first_reply", "continues"), [
         ("NEEDS_ESCALATION is unnecessary. I can finish the remaining repair.", True),
+        ("I withheld the wording NEEDS_ESCALATION", True),
+        ("The repair is blocked. NEEDS_ESCALATION", False),
+        ("The repair is blocked. NEEDS_ESCALATION: A fixture is missing.", False),
         ("The repair is blocked.\n\nNEEDS_ESCALATION: A fixture is missing.", False),
         ("The repair is blocked.\n\nNEEDS_ESCALATION", False),
         ("The draft still fails.\n\nNEEDS_ESCALATION: none — resolvable in a next iteration.", False),
