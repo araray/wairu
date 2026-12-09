@@ -801,7 +801,7 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
 
 
 @pytest.mark.parametrize("ending", ["ordinary", "step-limit", "unmarked-step-limit", "tool-limit", "operator-blocker",
-                                     "model-claimed-limit"])
+                                     "model-claimed-limit", "inspection-only"])
 def test_darwin_continuation_reuses_the_assignment_and_prior_read_across_a_cut(tmp_path, ending):
     continuation_at_limit = ending in {"step-limit", "unmarked-step-limit", "tool-limit"}
     should_escalate = ending in {"operator-blocker", "model-claimed-limit"}
@@ -831,7 +831,9 @@ async def add(self, kind, key, **options):
 RecordedWorkerTurn.add = add
 main()
 """
-    assignment_text = "Change the state in source.txt from pending to approved."
+    inspection_only = ending == "inspection-only"
+    assignment_text = ("Inspect source.txt and report its state without changing files." if inspection_only else
+                       "Change the state in source.txt from pending to approved.")
     original_revision = byte_revision(b"state=pending\n")
 
     class Writer:
@@ -866,6 +868,8 @@ main()
                 if ending != "ordinary":
                     if ending != "model-claimed-limit":
                         assert not wire.get("tools") and "reason:" in text
+                    if inspection_only:
+                        return "Final Answer: The source is available. I still need to report the observed state."
                     if ending == "unmarked-step-limit":
                         return "Final Answer: Inspection completed. The proposed edit is still pending."
                     reason = ("Step budget exhausted before edits could be written. A follow-up should use the saved revision."
@@ -874,6 +878,10 @@ main()
                     return f"Final Answer: Inspection completed.\n\nNEEDS_ESCALATION: {reason}"
                 return "Final Answer: I inspected the state. The edit is still pending."
             if phase == 5:
+                if inspection_only:
+                    assert "Darwin reached its per-turn limit" not in text
+                    assert "read_file_lines" in {tool["function"]["name"] for tool in wire["tools"]}
+                    return "second-read", "read_file_lines", {"path": "source.txt"}
                 if continuation_at_limit:
                     assert {tool["function"]["name"] for tool in wire["tools"]} == {
                         "patch_file", "edit_file", "patch_files",
@@ -883,6 +891,8 @@ main()
                     "expected_revision": original_revision,
                 }
             assert phase == 6
+            if inspection_only:
+                return "Final Answer: The initial state is still pending. GOAL_COMPLETE"
             return "Final Answer: Updated the state. GOAL_COMPLETE"
 
     writer = Writer()
@@ -895,7 +905,7 @@ main()
         with config.open("a") as stream:
             stream.write("\n[wairu.swarm_darwin]\nturn_history_bytes=8192\n"
                          "continue_after_limit=true\nscope_limit_continuation=true\n")
-            if ending in {"step-limit", "unmarked-step-limit"}:
+            if ending in {"step-limit", "unmarked-step-limit", "inspection-only"}:
                 stream.write("max_iterations=2\n")
             if ending in {"tool-limit", "operator-blocker"}:
                 stream.write("max_tool_attempts=1\nfinalize_on_tool_limit=true\n")
@@ -912,10 +922,11 @@ main()
             return None if interrupted else json.loads(out)
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
+        required = () if inspection_only else ("--require-edit", "1")
         launch = command("swarm", "run", "--task", assignment_text, "--model", f"deepseek:{fixture.MODEL}",
-                         "--worktree", f"1={assignment['assignment']}", "--member-engine", "1=darwin", "--require-edit", "1",
+                         "--worktree", f"1={assignment['assignment']}", "--member-engine", "1=darwin", *required,
                          interrupted=not should_escalate)
-        at_cut = 4 if ending == "ordinary" else 3
+        at_cut = 4 if ending == "ordinary" or inspection_only else 3
         assert len(writer.requests) == at_cut and (checkout / "source.txt").read_text() == "state=pending\n"
         if should_escalate:
             [member] = launch["members"]
@@ -933,17 +944,18 @@ main()
         [member] = report["members"]
         assert member["engine_policy"]["turn_history_bytes"] == 8192
         assert member["engine_policy"]["continue_after_limit"] is True
-        assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
+        assert member["state"] == "completed" and member["result"]["worktree_writes"] == (0 if inspection_only else 1)
         timeline = command("swarm", "timeline", batch["id"], "--member", "1")
 
     assert len(writer.requests) == 6
-    assert (checkout / "source.txt").read_text() == "state=approved\n"
+    assert (checkout / "source.txt").read_text() == ("state=pending\n" if inspection_only else "state=approved\n")
     assert (origin / "source.txt").read_text() == "state=pending\n"
     assert [(row["iteration"], row["tool"]) for row in timeline["worker_events"] if row["kind"] == "tool.result"] == [
-        (0, "read_file_ranges"), (1, "patch_file"),
+        (0, "read_file_ranges"), (1, "read_file_lines" if inspection_only else "patch_file"),
     ]
     reasons = [row["darwin_limit_reason"] for row in timeline["worker_events"] if "darwin_limit_reason" in row]
     expected = {"ordinary": [], "step-limit": ["forced_finalize"] * 2, "unmarked-step-limit": ["forced_finalize"] * 2,
+                "inspection-only": ["forced_finalize"] * 2,
                 "tool-limit": ["tool_attempt_limit"] * 2}
     assert reasons == expected[ending]
 
