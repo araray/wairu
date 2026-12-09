@@ -8971,6 +8971,17 @@ and approval can be reopened offline after further research. The JSON
 contains source references and capped quote excerpts. The archived
 source bodies stay in the private store.
 
+Use `report --format md` to review the draft in Markdown and
+`read-published-report --format md` to export an approved copy.
+
+```bash
+/av/venvs/wairu/bin/python -m llmcore.research --store "$STORE" --config "$CONFIG" read-published-report "$JOB" "$DIGEST" --format md > report.md
+```
+
+The Markdown shows the finding status, both sides of a disputed
+claim, quote references, source links, usage and disclosures. The
+SHA-256 in either format identifies the same canonical JSON report.
+
 Grant the host tools explicitly to Swarm reviewers through
 `[wairu.subagents]`. When `allow_tools` is set, it must include the
 research tools you grant. A recorded batch pins the web policy with its
