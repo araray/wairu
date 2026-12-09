@@ -100,7 +100,8 @@ def provider_tool_budgeted() -> bool:
     return selection is not None and selection.guarded
 
 
-def _current_route() -> ToolRoute | None:
+def current_tool_route() -> ToolRoute | None:
+    """Return the admitted route for a tool making an unguarded model call."""
     if problem := provider_tool_problem():
         raise ValueError(problem)
     selection = _active.get()
@@ -108,7 +109,7 @@ def _current_route() -> ToolRoute | None:
 
 
 def active_tool_provider(client, *, configured_route: ToolRoute | None = None):
-    turn_route = _current_route()
+    turn_route = current_tool_route()
     route = configured_route or turn_route
     if route is None:
         provider = client.get_provider(None)
@@ -125,7 +126,7 @@ def tool_model_card(client, provider, model):
 
 
 def tool_chat_options(client) -> dict[str, str]:
-    route = _current_route()
+    route = current_tool_route()
     if route is None:
         return {}
     from wairu.repl.route_picker import route_request

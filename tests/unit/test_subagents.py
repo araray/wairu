@@ -603,6 +603,25 @@ class TestSubagentsPlugin:
         assert "not wired" in result["error"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("guarded", [True, False], ids=["guarded", "unconfirmed-route"])
+    async def test_task_requires_parent_route_and_unguarded_authority(self, guarded):
+        from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
+
+        mock = MockLLMCore()
+        parent = ToolDispatcher(mock, "parent-sess", tools=[_mk_tool("read_file")])
+        plugin = SubagentsPlugin({"enabled": True})
+        await plugin.initialize()
+        plugin.set_llmcore(mock)
+        plugin.configure_parent(dispatcher=parent, provider="startup", model="old")
+        route = ToolRoute("selected", "new") if guarded else None
+
+        with provider_tool_scope(route, guarded=guarded):
+            result = await plugin.task(description="Inspect the workspace")
+
+        assert result["ok"] is False and result["iterations"] == 0
+        assert ("own admission" if guarded else "could not be confirmed") in result["error"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(("configured", "expected"), [(185, 185.0), (0, None)])
     async def test_child_dispatcher_uses_the_profile_stream_deadline(self, monkeypatch, configured, expected):
         mock = MockLLMCore()

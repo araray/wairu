@@ -102,6 +102,80 @@ async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup
     assert fake.failures == []
 
 
+@pytest.mark.parametrize(("adapter", "selected_model"), [("deepseek", "deepseek-chat"), ("openai", "gpt-4.1-mini")])
+async def test_delegated_tasks_use_the_provider_selected_after_startup(tmp_path, monkeypatch, adapter, selected_model):
+    single = "Delegate one workspace read."
+    parallel = "Delegate two parallel workspace reads."
+    evidence = "Exact evidence from the delegated file read."
+
+    class StartupGateway(Script):
+        def answer(self, body):
+            if any(row["role"] == "user" and row["content"].startswith("Task: Review ") for row in body["messages"]):
+                return "Answered by the startup gateway. GOAL_COMPLETE"
+            return super().answer(body)
+
+    class SelectedGateway(Script):
+        def answer(self, body):
+            assert body["model"] == selected_model
+            messages, tools = body["messages"], body.get("tools", [])
+            latest_user = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+            if latest_user.startswith("Task: Review "):
+                names = {tool["function"]["name"] for tool in tools}
+                assert names == {"read_file_lines"}
+                return "read-evidence", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+            if feedback := replacement.native_feedback(messages, "read-evidence"):
+                assert evidence in feedback[-1][1]
+                return "Checked the file. GOAL_COMPLETE"
+            if latest_user == single:
+                return "single-child", "task", {"description": "Review single", "tools": ["read_file_lines"]}
+            if latest_user == parallel:
+                return "parallel-children", "batch_task", {"tasks": [
+                    {"description": f"Review {name}", "tools": ["read_file_lines"]} for name in ("first", "second")
+                ]}
+            if result := replacement.native_feedback(messages, "parallel-children"):
+                assert all(row["ok"] for row in json.loads(result[-1][1])["results"])
+                return "Parallel delegation finished."
+            result = replacement.native_feedback(messages, "single-child")
+            assert json.loads(result[-1][1])["ok"]
+            return "Single delegation finished."
+
+    primary, target = StartupGateway(), SelectedGateway()
+    with replacement.serve(primary) as base, replacement.serve(target) as next_base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="deepseek", name="deepseek",
+                                 adapter="deepseek", model=replacement.MODEL)
+        (tmp_path / "evidence.txt").write_text(evidence + "\n")
+        with config.open("a") as stream:
+            stream.write(
+                f'[providers.review-gateway]\ntype="{adapter}"\n'
+                f'base_url="{next_base}/v1"\ndefault_model="{selected_model}"\n'
+                'api_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\nthinking="disabled"\n'
+                '[wairu.subagents]\nenabled=true\nmax_parallel=2\nallow_tools=["read_file_lines"]\n'
+            )
+        session = REPLSession(config_path=config, provider="deepseek", enable_tui=False)
+        await session.initialize()
+        try:
+            allow = AsyncMock(return_value=True)
+            monkeypatch.setattr(session._tool_dispatcher, "_approval_callback", allow)
+            assert await session._run_cognitive_cycle("Establish the initial conversation route.") == "Wairu route verified."
+            await session.process_input(f"/model review-gateway:{selected_model}")
+            assert current_route(session).provider == "review-gateway"
+            assert await session._run_cognitive_cycle(single) == "Single delegation finished."
+            assert await session._run_cognitive_cycle(parallel) == "Parallel delegation finished."
+            assert [call.args[0].name for call in allow.await_args_list] == ["task", "batch_task"]
+        finally:
+            await session.cleanup()
+
+    original_gateway_tasks = [
+        row["content"] for request in primary.requests for row in request["body"]["messages"]
+        if row["role"] == "user" and row["content"].startswith("Task: Review ")
+    ]
+    assert original_gateway_tasks == []
+    assert len(primary.requests) == 1 and not primary.failures and not target.failures
+    child_prompts = [row["content"] for request in target.requests for row in request["body"]["messages"]
+                     if row["role"] == "user" and row["content"].startswith("Task: Review ")]
+    assert set(child_prompts) == {"Task: Review single", "Task: Review first", "Task: Review second"}
+
+
 async def test_startup_with_a_missing_key_names_the_provider_and_environment_variable(tmp_path, monkeypatch):
     from wairu.repl.usage_stats import status_rows
 

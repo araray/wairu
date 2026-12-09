@@ -51,6 +51,7 @@ from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS, WORKTREE_SEARCHES, WORKTREE_TOOLS
+from wairu.sessions.tool_routes import current_tool_route
 from wairu.sessions.usage import nonnegative_usd
 from wairu.subagents import (
     DEFAULT_CHILD_TOOL_ROUNDS,
@@ -340,6 +341,8 @@ class SubagentsPlugin(WairuPlugin):
         max_iterations: Any,
     ) -> "SubagentRunner | dict[str, Any]":
         """Scope tools and build a runner, or return an error payload."""
+        from llmcore.exceptions import ConfigError
+
         try:
             parent_entries = self._parent_dispatcher.list_tool_entries()
             persona_allow = getattr(self._parent_dispatcher, "tool_allowlist", None)
@@ -361,7 +364,22 @@ class SubagentsPlugin(WairuPlugin):
                 "tools_used": [],
             }
 
-        return self._runner_from_scope(scoped, self._resolve_iterations(max_iterations))
+        member_route = None
+        try:
+            if parent_route := current_tool_route():
+                grant = worker_grant(parent_route.instance, parent_route.model, None)
+                member_route = self.preview_member_route(grant, None)
+                if not isinstance(member_route, MemberRoute) or member_route.instance != parent_route.instance:
+                    raise ValueError("The delegated task requires the parent turn's configured provider")
+                preview = getattr(self._llmcore, "preview_chat_destination", None)
+                if callable(preview):
+                    destination = preview(member_route.target)
+                    if destination.status == "resolved":
+                        member_route = replace(member_route, destination_revision=destination.revision)
+        except (ConfigError, ValueError) as exc:
+            return {"error": str(exc), "ok": False, "summary": "", "iterations": 0, "tools_used": []}
+
+        return self._runner_from_scope(scoped, self._resolve_iterations(max_iterations), member_route=member_route)
 
     async def capture_parent_history(self, provider: str | None, model: str | None):
         from wairu.sessions.swarm_history import ParentHistory

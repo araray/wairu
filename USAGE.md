@@ -13849,6 +13849,13 @@ For schemas observed at the provider boundary, use the optional native trace.
 
 MCP servers add their tools as `<server>__<tool>` (see [MCP](#mcp-client--server)).
 
+For `task` and `batch_task`, each child uses the provider instance and model
+that served the parent turn. Switching with `/model` applies to newly delegated
+work. Children use the provider's configured effort defaults. If Wairu cannot
+confirm the parent route, it returns an error before launching a child.
+Swarm supports [explicit worker routes](#choose-a-separate-model-for-fresh-swarm-workers)
+and [shared spending limits](#stream-budgeted-review-workers).
+
 <a name="deep-research-details"></a>
 ### Deep research tools
 
