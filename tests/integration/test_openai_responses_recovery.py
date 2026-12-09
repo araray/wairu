@@ -1,11 +1,14 @@
 """Qualify the installed Lite loop against the OpenAI Responses wire format."""
 
 import json
+import os
 import subprocess
 import sys
 from functools import partial
 from pathlib import Path
+from threading import Lock
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 
@@ -134,6 +137,137 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
         '\n[wairu.interactive]\nrecord_turns=true\ntui=true\ntui_backend="avui"\n'
     ))
     return env, profile
+
+
+@pytest.mark.parametrize("scenario", ["ordinary", "resume", "second-rejection"])
+def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path, scenario):
+    from llmcore.context.native_input import RESPONSES_API, measure_native_input
+
+    pytest.importorskip("openai")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "archive.txt").write_text("Older evidence. " * 750 + "\n")
+    (workspace / "current.txt").write_text("Current verified evidence.\n")
+    assignment = "Check the archived evidence and give the current result."
+    refusal = replacement.HttpFailure(400, {
+        "type": "invalid_request_error", "code": "context_length_exceeded", "message": "Input context limit exceeded.",
+    })
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+
+    def exchange(body, call_id):
+        return [row for row in body["input"] if row.get("call_id") == call_id or row == reasoning_item(call_id)]
+
+    def answer(body):
+        step = len(script.requests)
+        assert body["model"] == MODEL and body["stream"] is True and body["store"] is False
+        assert not body.get("previous_response_id") and assignment in json.dumps(body["input"])
+        if step == 1:
+            return "call_archive", "read_file_lines", {"path": "archive.txt", "limit": 1}
+        if step == 2:
+            assert len(exchange(body, "call_archive")) == 3
+            return "call_current", "read_file_lines", {"path": "current.txt", "limit": 1}
+        current = exchange(body, "call_current")
+        assert [item["type"] for item in current] == ["reasoning", "function_call", "function_call_output"]
+        if step == 3:
+            assert len(exchange(body, "call_archive")) == 3
+            return "Current verified evidence. GOAL_COMPLETE" if scenario == "ordinary" else refusal
+        assert step == 4 and not exchange(body, "call_archive")
+        previous = script.requests[2]["body"]
+        assert current == exchange(previous, "call_current")
+        assert measure_native_input(body, api=RESPONSES_API)[1] < measure_native_input(previous, api=RESPONSES_API)[1]
+        return refusal if scenario == "second-rejection" else "Current verified evidence. GOAL_COMPLETE"
+
+    script.answer = answer
+    bootstrap = """
+import os
+import sys
+from openai import _base_client
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+transport = getattr(_base_client, 'httpx2', None) or _base_client.httpx
+forward = transport.AsyncHTTPTransport.handle_async_request
+fixture_endpoint = sys.argv[1]
+async def local_fixture(self, request):
+    assert request.url.host == 'api.openai.com' and request.method == 'POST' and request.url.path == '/v1/responses'
+    forwarded = transport.Request(request.method, fixture_endpoint + request.url.path, content=await request.aread(),
+                                  headers={'content-type': 'application/json'})
+    return await forward(self, forwarded)
+
+transport.AsyncHTTPTransport.handle_async_request = local_fixture
+if sys.argv[2] == 'cut':
+    record = RecordedWorkerTurn.add
+    async def exit_after_retry(self, kind, *args, **kwargs):
+        await record(self, kind, *args, **kwargs)
+        if kind == 'context.retry.prepared':
+            os._exit(74)
+    RecordedWorkerTurn.add = exit_after_retry
+del sys.argv[1:3]
+main()
+"""
+    entrypoint = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script, responses=responses_completion) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n', "") + (
+            '\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\nthreshold=0.99\n'
+            if scenario != "ordinary" else ""
+        ))
+
+        def cli(*args, mode=None, expected=0):
+            flags = ["--config", str(profile), "swarm", *args]
+            if mode:
+                flags = ["-B", "-c", bootstrap, endpoint, mode, *flags]
+            code, expired, output, error = replacement.invoke(sys.executable if mode else entrypoint, flags, env, workspace, 55)
+            assert code == expected and not expired and not script.failures, (
+                output.decode(errors="replace"), error.decode(errors="replace"), script.failures,
+            )
+            return json.loads(output) if output else None
+
+        outcome = cli("run", "--task", assignment, "--model", f"openai:{MODEL}", "--stream",
+                      "--require-workspace-read", "current.txt:1-1",
+                      mode="run" if scenario == "ordinary" else "cut", expected=0 if scenario == "ordinary" else 74)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        assert len(script.requests) == 3
+        before = None
+        if scenario != "ordinary":
+            member, = cli("watch", batch["id"], "--once", "--json")["members"]
+            before = member["activity"]
+            assert before["phase"] == "context_recovery" and before["context_api"] == RESPONSES_API
+            assert before["context_retry_sequence"] > before["at"] and before["input_bytes"] > 0
+            assert member["read_coverage"]["confirmed"] == 0
+            profile.write_text(profile.read_text().replace("reactive=true", "reactive=false"))
+            outcome = cli("resume", batch["id"], "--generation", "1", "--member", "1", mode="resume",
+                          expected=1 if scenario == "second-rejection" else 0)
+            assert len(script.requests) == 4
+        rows = journal.events(str(workspace), "swarm-turn", turn["id"])
+        assert sum(row["kind"] == "tool.result" for row in rows) == 2
+        assert not [row for row in rows if row["kind"] == "attempt.owner_retry"]
+        if before is not None:
+            [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+            assert retry["seq"] == before["context_retry_sequence"]
+            assert any(row["kind"] == "attempt.started" and row["body"].get("context_retry_sequence") == retry["seq"]
+                       for row in rows)
+        after, = cli("watch", batch["id"], "--once", "--json")["members"]
+        if scenario == "second-rejection":
+            assert outcome["members"][0]["state"] == "failed"
+            assert after["activity"]["context_retry_stop"]["code"] == "retry_exhausted"
+        else:
+            assert outcome["members"][0]["state"] == "completed"
+            assert after["read_coverage"] == {"confirmed": 1, "awaiting_confirmation": 0, "sealed": True, "total": 1}
+            if before is not None:
+                [handoff] = journal.streams(str(workspace), "coding-context")
+                [published] = journal.events(str(workspace), "coding-context", handoff["id"])
+                assert published["body"] == retry["body"]["handoff"]
+        (tmp_path / "scheduled-responses-grade.json").write_text(json.dumps({
+            "scenario": scenario, "native_api": RESPONSES_API, "completion_requests": len(script.requests),
+            "original_input_bytes": before["input_bytes"] if before else None,
+            "final_input_bytes": measure_native_input(script.requests[-1]["body"], api=RESPONSES_API)[1],
+            "tool_results": 2, "final_state": outcome["members"][0]["state"],
+        }, indent=2) + "\n")
 
 
 @pytest.mark.parametrize("crossed_item", [False, True])
