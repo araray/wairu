@@ -4764,6 +4764,7 @@ class REPLSession:
             self._launch_key_provider = None
         mark_private_provider_credentials(client, bindings)
         client._wairu_tracks_private_credentials = bool(credentials)
+        client._wairu_launch_config_overrides = overrides.copy()
         return await check_selected_provider_key(client, provider)
 
     async def _ensure_provider_ready(self, provider: str) -> bool:

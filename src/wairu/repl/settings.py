@@ -6,7 +6,6 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass
-from urllib.parse import urlsplit
 
 from wairu.config.resolver import (
     EffectiveConfig,
@@ -98,21 +97,10 @@ class SettingsInspection:
         return "\n".join(lines)
 
 
-def _project_urls(value):
-    if isinstance(value, str) and "://" in value:
-        url = urlsplit(value)
-        return f"{url.scheme}://{url.netloc}" if url.netloc else "<redacted>"
-    if isinstance(value, dict):
-        return {key: _project_urls(child) for key, child in value.items()}
-    if isinstance(value, list):
-        return [_project_urls(child) for child in value]
-    return value
-
-
 def _change_value(value, path):
     if value is _ABSENT:
         return "absent"
-    return _value_text(_project_urls(display_value(value, path)), scan_secrets=True)
+    return _value_text(display_value(value, path), scan_secrets=True)
 
 
 @dataclass(frozen=True)
@@ -207,6 +195,7 @@ def _read_diff(session, route):
     restart = _restart_keys(loaded.values, desired.values)
     guidance = []
     valid_mcp = True
+    mcp_changed = False
     try:
         servers = load_mcp_server_configs(desired.mcp, strict=True)
     except ValueError:
@@ -214,8 +203,7 @@ def _read_diff(session, route):
         guidance.append("MCP settings are invalid. Fix the server configuration before applying it.")
     else:
         active_servers = session._mcp_server_configs
-        if active_servers is not None and active_servers != servers and not restart:
-            guidance.append("Use /config reload between Lite turns to apply the MCP server changes.")
+        mcp_changed = active_servers is not None and active_servers != servers
 
     client = session._llmcore
     runtime_changes = ()
@@ -225,8 +213,10 @@ def _read_diff(session, route):
     else:
         try:
             current_runtime = client.get_runtime_config()
+            overrides = getattr(client, "_wairu_launch_config_overrides", None)
             next_runtime = LLMCore.load_config(
                 llmcore_config_path(session.config_path), load_dotenv_file=False,
+                **({"config_overrides": overrides} if overrides else {}),
             ).as_dict()
         except Exception:
             guidance.append("Could not compare effective llmcore settings without loading providers.")
@@ -243,8 +233,12 @@ def _read_diff(session, route):
                     reload_problem = str(exc)
     if reload_problem:
         guidance.append(reload_problem)
+        if mcp_changed and not restart:
+            guidance.append("Use /config reload between Lite turns to apply the MCP server changes.")
     elif valid_mcp and (restart or runtime_changes):
         guidance.append("Use /reload between turns to apply profile changes to this conversation.")
+    elif mcp_changed:
+        guidance.append("Use /config reload between Lite turns to apply the MCP server changes.")
     elif not guidance:
         guidance.append("File settings changed without a reloadable runtime change." if file_changes
                         else "Loaded settings match the current profile.")

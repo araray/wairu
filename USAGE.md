@@ -9270,12 +9270,15 @@ the last successful `/config reload`. The file overview also shows the
 current session route and what selected its provider, model and effort.
 Launch configuration, saved routes and selections made in chat appear
 alongside the loaded file layers. Sensitive settings and credential URLs
-appear masked. Use `/mcp` for the live MCP inventory.
+appear masked. Other endpoint URLs show their origin without the path.
+Use `/mcp` for the live MCP inventory.
 
 Use `/settings --diff [KEY]` to compare the running session with the current
 files and inherited environment. For example, `/settings --diff wairu.project`
 shows changed workspace preferences. `/settings --diff llmcore-runtime.providers`
-shows changes in llmcore's effective provider configuration. The preview
+shows changes in llmcore's effective provider configuration under the
+same launch overrides as the active client. File changes appear separately
+even when a launch option takes precedence. The preview
 shows which reload path applies and flags a changed session store before
 reopening the conversation. Secret values stay masked, and URLs show their
 origin when it can be displayed safely. Inspection uses local configuration

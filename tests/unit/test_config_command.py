@@ -159,7 +159,7 @@ class TestConfigShow:
         user.write_text(
             '[wairu.mcp.servers.demo]\nurl = "https://user:url-secret@example.test/?token=hidden"\n'
             'env = { AUTH = "env-secret" }\nargs = ["--token", "arg-secret"]\n'
-            '[providers.test]\napi_key = "old-secret"\n'
+            '[providers.test]\napi_key = "old-secret"\nbase_url = "https://[::1]:8443/opaque-relay-path/v1"\n'
             'settings = [{ clientSecret = "array-secret", name = "public-name" }]\n'
         )
         explicit = tmp_path / "explicit.toml"
@@ -167,10 +167,13 @@ class TestConfigShow:
         with patch(_PATCH_USER, return_value=user):
             config_command(action="show", config=explicit)
             config_command(action="explain", config=explicit, key="providers.test.api_key")
+            config_command(action="explain", config=explicit, key="providers.test.base_url")
         output = capsys.readouterr().out
         assert "public-name" in output and "<redacted>" in output
+        assert '"https://[::1]:8443"' in output
         assert all(phrase not in output for phrase in (
             "url-secret", "token=hidden", "env-secret", "arg-secret", "old-secret", "array-secret", "new-secret",
+            "opaque-relay-path",
         ))
 
 

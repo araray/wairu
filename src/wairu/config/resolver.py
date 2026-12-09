@@ -199,8 +199,12 @@ def display_value(value: Any, keys: tuple[str, ...]) -> Any:
     if isinstance(value, str) and "://" in value:
         try:
             url = urlsplit(value)
-            if url.username or url.password or url.query or url.fragment:
+            host, port = url.hostname, url.port
+            if (not url.scheme or not host or url.username is not None or url.password is not None
+                    or url.query or url.fragment or any(char.isspace() or not char.isprintable() for char in host)):
                 return REDACTED
         except ValueError:
             return REDACTED
+        authority = f"[{host}]" if ":" in host else host
+        return f"{url.scheme}://{authority}" + (f":{port}" if port is not None else "")
     return value
