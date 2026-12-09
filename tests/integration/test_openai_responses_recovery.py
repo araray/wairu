@@ -427,7 +427,7 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
         assert [step["stream_finish_reason"] for step in settled] == ["tool_calls"] * 3 + ["stop"]
 
 
-def test_incomplete_responses_edit_never_becomes_a_tool_proposal(tmp_path, monkeypatch):
+def test_incomplete_responses_edit_is_rejected_before_repair(tmp_path, monkeypatch):
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
@@ -435,27 +435,46 @@ def test_incomplete_responses_edit_never_becomes_a_tool_proposal(tmp_path, monke
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
     script = ResponsesCodingScript(workspace)
+    original_answer = script.answer
+    final = "The edit was not completed."
+
+    def answer(body):
+        if len(script.requests) <= 2:
+            return original_answer(body)
+        assert len(script.requests) == 3
+        items = body["input"]
+        rejected = script.call_ids[1]
+        assert not any(item.get("call_id") == rejected or item == reasoning_item(rejected) for item in items)
+        assert any(item.get("type") == "function_call_output" and item.get("call_id") == script.call_ids[0]
+                   for item in items)
+        assert "output limit" in json.dumps(items)
+        return final
+
+    script.answer = answer
     responder = partial(responses_completion, truncate_edit=True)
     with replacement.serve(script, responses=responder) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint)
-        command = [str(entry), "--config", str(profile), "--engine", "lite", "--provider", "openai", "--model", MODEL]
+        command = [str(entry), "--config", str(profile), "--engine", "lite", "--provider", "openai", "--model", MODEL,
+                   "--allowed-tools", "edit_file"]
         first = subprocess.run([*command, "--record-turn", "-p", replacement.PROMPT], cwd=workspace, env=env,
                                capture_output=True, text=True, timeout=30)
-        assert first.returncode == 3
-        assert "incomplete native tool proposal" in " ".join((first.stdout + first.stderr).split())
+        assert first.returncode == 0 and final in first.stdout, (first.stdout, first.stderr)
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [turn] = journal.streams(str(workspace), "coding")
         resumed = subprocess.run([*command, "--resume-turn", turn["id"]], cwd=workspace, env=env,
                                  capture_output=True, text=True, timeout=30)
-        assert resumed.returncode == 1
-        assert "provider_outcome_unknown" in resumed.stdout + resumed.stderr
+        assert resumed.returncode == 0 and final in resumed.stdout, (resumed.stdout, resumed.stderr)
 
     assert not script.failures and script.checks == list(replacement.MAIN_STEPS[:2])
-    assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    assert len(script.requests) == 3 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
     events = journal.events(str(workspace), "coding", turn["id"])
     assert not any(event["kind"] == "approval.requested" for event in events)
     settled = [event["body"] for event in events if event["kind"] in ("attempt.settled", "attempt.reconciled")]
-    assert [step["step"] for step in settled] == [0]
+    assert [step["step"] for step in settled] == [0, 1, 2]
+    assert settled[1]["calls"] == []
+    assert settled[1]["tool_rejection"] == {"issue": {"call": 1, "code": "output_limit"},
+                                               "reason": "rejected", "repair": True}
+    assert sum(event["kind"] == "effect.started" for event in events) == 1
 
 
 @pytest.mark.parametrize("fault", ["disconnect", "conflict", "output-cap", "reject-effort"])
