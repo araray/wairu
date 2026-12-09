@@ -22,6 +22,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_DARWIN_PHASE,
+    SAVED_DARWIN_TURN,
     SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
     SAVED_DRAFT_FEEDBACK,
@@ -59,6 +60,7 @@ _SAVED_BOUNDARIES = {
     SAVED_DRAFT_FEEDBACK: "draft feedback pending",
     SAVED_DRAFT_REPAIR: "checked draft repair pending",
     SAVED_DARWIN_PHASE: "Darwin phase saved",
+    SAVED_DARWIN_TURN: "Darwin turn settled",
     SAVED_WORKER_COMPACTION: "compacted context saved",
     SAVED_WORKER_OPENING: "worker turn saved before dispatch",
 }

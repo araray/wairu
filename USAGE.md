@@ -10749,6 +10749,12 @@ keep the regular tool catalog for reports that identify the limit, or
 `continue_after_limit = false` to disable this continuation policy for
 new workers. Both settings are under `[wairu.swarm_darwin]`.
 
+After an interruption, `wairu swarm recovery BATCH_ID` identifies a
+settled Darwin turn. Use the displayed ordinary resume command to start
+the next eligible turn or publish an already completed result. An
+unconfirmed provider request still requires reconciliation or explicit
+retry authorization.
+
 A managed Darwin writer can share `--budget BUDGET_ID` with Lite workers on
 supported direct routes, including configured managed OpenRouter endpoints.
 To give that writer a guarded provider pool, set its model to

@@ -960,8 +960,12 @@ main()
     assert reasons == expected[ending]
 
 
-@pytest.mark.parametrize("history_turns", [1, 3], ids=["previous-turn-only", "rolling-history"])
-def test_darwin_keeps_a_numbered_read_across_a_report_only_turn(tmp_path, history_turns):
+@pytest.mark.parametrize(
+    ("history_turns", "boundary"),
+    [(1, "saved-plan"), (3, "saved-plan"), (3, "closed-interim"), (3, "closed-terminal"), (3, "unknown-plan")],
+    ids=["previous-turn-only", "rolling-history", "between-turns", "before-publication", "unconfirmed-phase"],
+)
+def test_darwin_keeps_a_numbered_read_across_a_report_only_turn(tmp_path, history_turns, boundary):
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
     (origin / "source.txt").write_text("state=pending\n")
@@ -979,8 +983,15 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 original = RecordedWorkerTurn.add
 async def add(self, kind, key, **options):
+    boundary = os.environ["DARWIN_TEST_CUT"]
+    plan = (self.iteration == 2 and kind == "attempt.settled"
+            and options["darwin_input"]["operation"] == "cognitive.plan")
+    if boundary == "unknown-plan" and plan:
+        os.kill(os.getpid(), signal.SIGKILL)
     settled = await original(self, kind, key, **options)
-    if self.iteration == 2 and kind == "attempt.settled" and options["darwin_input"]["operation"] == "cognitive.plan":
+    if ((boundary == "saved-plan" and plan)
+        or (boundary == "closed-interim" and self.iteration == 1 and kind == "turn.closed")
+        or (boundary == "closed-terminal" and self.iteration == 2 and kind == "turn.closed")):
         os.kill(os.getpid(), signal.SIGKILL)
     return settled
 RecordedWorkerTurn.add = add
@@ -1024,6 +1035,7 @@ main()
     writer = Writer()
     with fixture.serve(writer) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["DARWIN_TEST_CUT"] = boundary
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         config = Path(flags[1])
@@ -1033,27 +1045,46 @@ main()
                 stream.write("turn_history_turns=1\n")
             stream.write("[wairu.subagents]\nmax_iterations_per_child=3\n[wairu.plugins.files]\nbatch_reads=true\n")
 
-        def command(*args, interrupted=False):
+        def command(*args, interrupted=False, expected=0):
             launch = (sys.executable, ["-c", cut]) if interrupted else (entry, [])
             code, expired, out, err = fixture.invoke(launch[0], [*launch[1], *flags[:2], *args], env, origin, 60)
-            assert not expired and code == (-signal.SIGKILL if interrupted else 0), (
+            assert not expired and code == (-signal.SIGKILL if interrupted else expected), (
                 (out + err).decode(errors="replace"), writer.failures,
             )
             assert not writer.failures, writer.failures
-            return None if interrupted else json.loads(out)
+            if interrupted:
+                return None
+            if expected:
+                return (out + err).decode()
+            return json.loads(out)
 
         prepared = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
         command("swarm", "run", "--task", assignment, "--model", f"deepseek:{fixture.MODEL}",
                 "--worktree", f"1={prepared['assignment']}", "--member-engine", "1=darwin", "--require-edit", "1",
                 interrupted=True)
-        assert len(writer.requests) == 6 and (checkout / "source.txt").read_text() == "state=pending\n"
+        requests_at_cut = {"closed-interim": 5, "closed-terminal": 8}.get(boundary, 6)
+        assert len(writer.requests) == requests_at_cut
+        assert (checkout / "source.txt").read_text() == (
+            "state=approved\n" if boundary == "closed-terminal" else "state=pending\n"
+        )
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [batch] = journal.streams(str(origin), "swarm")
         if history_turns > 1:
             config.write_text(config.read_text().replace(
                 "turn_history_bytes=8192\n", "turn_history_bytes=8192\nturn_history_turns=1\n",
             ))
-        report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+        resume = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        assert recovery["action"] == "resume"
+        if boundary == "unknown-plan":
+            assert recovery["retry_unknown"] is True
+            assert "Ineligible swarm members" in command(*resume, expected=2)
+            assert len(writer.requests) == requests_at_cut and (checkout / "source.txt").read_text() == "state=pending\n"
+            return
+        assert recovery["retry_unknown"] is False
+        if boundary.startswith("closed-"):
+            assert "Darwin turn is settled" in recovery["reason"]
+        report = command(*resume)
         [member] = report["members"]
         assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
 

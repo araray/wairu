@@ -45,6 +45,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_DARWIN_PHASE,
+    SAVED_DARWIN_TURN,
     SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
     SAVED_DRAFT_FEEDBACK,
@@ -560,11 +561,27 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
                 member["dispatch_state"] = "before_first_request"
 
 
+def _settled_darwin_turn(db, turn):
+    try:
+        turn.load_in(db)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (
+        turn.closed is not None and turn.inflight is None
+        and not (turn.cancelled or turn.archive_request or turn.pending_provider_retry or turn.context_retry_stop)
+        and all(
+            turn.call_key(step, call["id"]) in turn.results
+            for step, reply in turn.steps.items() for call in reply["calls"]
+        )
+    )
+
+
 def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
     from wairu.sessions.signals import worker_can_continue_after_hosted_limit
     from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
 
     pending = None
+    closed_darwin = None
     for iteration in count():
         turn = worker.turn(iteration)
         last = db.execute(
@@ -578,8 +595,14 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
             (turn.id, worker.workspace, worker.parent),
         ).fetchone()
         if last is None:
+            # Only classify a complete turn if no subsequent turn has opened.
+            # Its final reply and effects are checked against the same snapshot.
+            if pending is None and closed_darwin is not None and _settled_darwin_turn(db, closed_darwin):
+                pending = SAVED_DARWIN_TURN
             return {"dispatch_state": pending} if pending else None
         if last["kind"] == "turn.closed":
+            if worker.engine is not None and worker.checkout:
+                closed_darwin = turn
             pending = SAVED_READ_CHECK if worker.required_reads and last["read_evidence_verified"] == 0 else None
             if worker.finding_policy is not None and last["finding_evidence"] is not None:
                 report = json.loads(last["finding_evidence"])
