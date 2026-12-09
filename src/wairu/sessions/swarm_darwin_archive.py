@@ -55,8 +55,8 @@ async def darwin_follow_history(client, source, max_bytes, runtime=None):
     }
 
 
-def darwin_turn_history(worker, iteration, question, max_bytes):
-    """Recover the original assignment and the immediately preceding settled turn."""
+def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns):
+    """Recover the original assignment and project a bounded window of settled turns."""
     from llmcore.models import Message
 
     from wairu.sessions.coding_handoff import (
@@ -73,11 +73,16 @@ def darwin_turn_history(worker, iteration, question, max_bytes):
     if question != original and not question.startswith(original + "\n\n"):
         question = f"Original admitted assignment:\n{original}\n\nCurrent continuation:\n{question}"
 
-    rows, (source,) = _public_rows(worker, iteration, start=iteration - 1)
-    # The system and opening task have their own current slots. Retain settled
-    # calls, observations, the answer, and any attributed steering from the prior turn.
-    messages = [Message.model_validate({**row, "id": f"{source['id']}:{index}"})
-                for index, row in enumerate(rows[2:], 2)]
+    start = max(0, iteration - max_turns)
+    openings = []
+    rows, sources = _public_rows(worker, iteration, start=start, turn_openings=openings)
+    # Each opening task already has a current slot. Use turn-local row numbers
+    # so a retained observation keeps its ID as the window advances.
+    messages = [
+        Message.model_validate({**rows[index], "id": f"{source['id']}:{index - opening + 1}"})
+        for source, opening, end in zip(sources, openings, [*openings[1:], len(rows)], strict=True)
+        for index in range(opening + 1, end)
+    ]
     if not messages:
         return question, "", False
     pages, excerpts, ranges = opening_worktree_read_evidence(
@@ -93,16 +98,19 @@ def darwin_turn_history(worker, iteration, question, max_bytes):
         try:
             history, retained = _archive_extract(
                 messages, max_bytes, prioritize_worktree_reads=True,
+                priority_sources=ranges if max_turns > 1 else (),
                 archive_notice="Earlier observations may be omitted from this continuation.", **options,
             )
         except HandoffSizeExceeded:
+            if iteration - start > 1:
+                return darwin_turn_history(worker, iteration, question, max_bytes, max_turns=1)
             return question, "", False
     numbered_read = any("numbered_read" in quote or any("numbered_read" in item for item in quote.get("numbered_ranges", ()))
                         for quote in retained)
     return question, history, numbered_read
 
 
-def _public_rows(worker, iterations, prefix=(), *, start=0):
+def _public_rows(worker, iterations, prefix=(), *, start=0, turn_openings=None):
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
     rows, turns = [], []
@@ -132,6 +140,8 @@ def _public_rows(worker, iterations, prefix=(), *, start=0):
                     row(message.role, message.content, **fields)
             elif rows[0]["content"] != system:
                 raise ValueError("Darwin worker instruction changed between turns")
+            if turn_openings is not None:
+                turn_openings.append(len(rows))
             row("user", turn.opened["prompt"], **({"metadata": {"draft_repair": host_repair}} if host_repair else {}))
             host_repair = None
             for step, reply in turn.steps.items():

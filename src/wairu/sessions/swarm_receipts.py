@@ -973,7 +973,8 @@ def read_swarm(
                        if key not in {"descriptor", "post_edit_evidence", "revision_context", "follow_history",
                                       "tool_budget_guidance", "turn_history"}},
                     **({"show_tool_budget": True} if "tool_budget_guidance" in engine else {}),
-                    **({"turn_history_bytes": engine["turn_history"]["max_bytes"]} if "turn_history" in engine else {}),
+                    **({"turn_history_bytes": history["max_bytes"], "turn_history_turns": history.get("max_turns", 1)}
+                       if (history := engine.get("turn_history")) else {}),
                     **({"follow_history": {key: engine["follow_history"][key] for key in ("quoted_messages", "max_bytes")}}
                        if "follow_history" in engine else {}),
                     "reflection_mode": descriptor.get("reflection_mode", "on_action"),

@@ -1207,8 +1207,10 @@ class SubagentRunner:
                         and await asyncio.to_thread(self._checkout.matches_required_edit_baseline)):
                     from wairu.sessions.swarm_darwin_archive import darwin_turn_history
 
+                    history = engine["turn_history"]
                     _, _, scope_darwin_edit = await asyncio.to_thread(
-                        darwin_turn_history, self._recorded_worker, iteration, prompt, engine["turn_history"]["max_bytes"],
+                        darwin_turn_history, self._recorded_worker, iteration, prompt, history["max_bytes"],
+                        max_turns=history.get("max_turns", 1),
                     )
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),

@@ -960,6 +960,115 @@ main()
     assert reasons == expected[ending]
 
 
+@pytest.mark.parametrize("history_turns", [1, 3], ids=["previous-turn-only", "rolling-history"])
+def test_darwin_keeps_a_numbered_read_across_a_report_only_turn(tmp_path, history_turns):
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    (origin / "source.txt").write_text("state=pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    assignment = "Change the state in source.txt from pending to approved."
+    revision = byte_revision(b"state=pending\n")
+    entry = Path(sys.executable).with_name("wairu")
+    cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def add(self, kind, key, **options):
+    settled = await original(self, kind, key, **options)
+    if self.iteration == 2 and kind == "attempt.settled" and options["darwin_input"]["operation"] == "cognitive.plan":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return settled
+RecordedWorkerTurn.add = add
+main()
+"""
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.reads = 0
+            self.pages = []
+
+        def answer(self, wire):
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            phase = len(self.requests)
+            assert assignment in text
+            if phase >= 6:
+                rows = [json.loads(line) for line in text.splitlines() if line.startswith('{"source":')]
+                pages = [row for row in rows if "numbered_ranges" in row]
+                if phase > 6:
+                    assert self.pages == pages
+                self.pages = pages
+                assert "The repair plan is ready" in text
+            if phase in (1, 4, 6):
+                return "Plan:\n1. Advance the assigned state.\nReasoning:\nUse the recorded source."
+            if phase == 2 or (phase == 7 and not self.pages):
+                self.reads += 1
+                return "read-source", "read_file_ranges", {"ranges": [{"path": "source.txt", "offset": 1, "limit": 1}]}
+            if phase == 3:
+                return "Final Answer: Inspection completed. The edit is still pending."
+            if phase == 5:
+                return "Final Answer: The repair plan is ready. The edit is still pending."
+            if phase == 7 or (phase == 8 and not self.pages):
+                return "write-source", "patch_file", {
+                    "path": "source.txt", "old_string": "state=pending", "new_string": "state=approved",
+                    "expected_revision": revision,
+                }
+            return "Final Answer: Updated the state. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write("\n[wairu.swarm_darwin]\nturn_history_bytes=8192\n")
+            if history_turns == 1:
+                stream.write("turn_history_turns=1\n")
+            stream.write("[wairu.subagents]\nmax_iterations_per_child=3\n[wairu.plugins.files]\nbatch_reads=true\n")
+
+        def command(*args, interrupted=False):
+            launch = (sys.executable, ["-c", cut]) if interrupted else (entry, [])
+            code, expired, out, err = fixture.invoke(launch[0], [*launch[1], *flags[:2], *args], env, origin, 60)
+            assert not expired and code == (-signal.SIGKILL if interrupted else 0), (
+                (out + err).decode(errors="replace"), writer.failures,
+            )
+            assert not writer.failures, writer.failures
+            return None if interrupted else json.loads(out)
+
+        prepared = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
+        command("swarm", "run", "--task", assignment, "--model", f"deepseek:{fixture.MODEL}",
+                "--worktree", f"1={prepared['assignment']}", "--member-engine", "1=darwin", "--require-edit", "1",
+                interrupted=True)
+        assert len(writer.requests) == 6 and (checkout / "source.txt").read_text() == "state=pending\n"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(origin), "swarm")
+        if history_turns > 1:
+            config.write_text(config.read_text().replace(
+                "turn_history_bytes=8192\n", "turn_history_bytes=8192\nturn_history_turns=1\n",
+            ))
+        report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        [member] = report["members"]
+        assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
+
+    assert (checkout / "source.txt").read_text() == "state=approved\n"
+    assert (origin / "source.txt").read_text() == "state=pending\n"
+    assert writer.reads == (2 if history_turns == 1 else 1)
+    assert len(writer.requests) == (9 if history_turns == 1 else 8)
+    assert member["engine_policy"].get("turn_history_turns", 1) == history_turns
+    if history_turns > 1:
+        [read] = writer.pages
+        [page] = read["numbered_ranges"]
+        assert page["numbered_read"]["revision"] == revision
+        assert page["numbered_read"]["lines"] == ["1|state=pending"]
+
+
 async def test_darwin_can_publish_a_longer_transcript_after_interrupted_delivery(monkeypatch):
     from llmcore.exceptions import SessionNotFoundError
     from llmcore.models import Message

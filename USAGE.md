@@ -10731,11 +10731,13 @@ Add `--draft-check 2=CHECK` to require the assignment's named verifier before
 delivery. Use `--check-base` to include a check of the starting revision.
 
 When a Darwin writer needs another turn, it keeps the original assignment
-and reuses bounded evidence from the preceding turn. That evidence can
-include numbered reads, tool results and attributed steering. Set
-`turn_history_bytes` in `[wairu.swarm_darwin]` to adjust the default 16 KiB
-of previous-turn evidence, or set it to `0` to disable this behavior for
-new workers. A resumed worker keeps the settings it started with.
+and reuses bounded evidence from the last three settled turns by default.
+That evidence can include numbered reads, tool results and attributed
+steering. A useful read can survive an intervening plan or report. In
+`[wairu.swarm_darwin]`, set `turn_history_turns` to change the number of
+turns or set `turn_history_bytes` to change the shared 16 KiB allowance.
+A byte allowance of `0` disables the projection. A resumed worker keeps
+the settings it started with.
 
 When Darwin confirms an inner limit, Wairu can continue unfinished work
 within the remaining Swarm turns. A report that needs an operator decision

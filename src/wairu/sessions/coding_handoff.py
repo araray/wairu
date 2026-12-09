@@ -373,7 +373,7 @@ def _grouped_evidence_notes(options, grouped_refs):
 
 def _archive_extract(
     sources, byte_limit, *, head_chars=256, tail_chars=512, archive_notice=None,
-    prioritize_worktree_reads=False, **options,
+    prioritize_worktree_reads=False, priority_sources=(), **options,
 ):
     """Bounded rendering for an interval no literal variant can render in full.
 
@@ -442,9 +442,11 @@ def _archive_extract(
             reserved.update(message.id for message in span)
 
     newest_first = list(reversed(spans))
-    if prioritize_worktree_reads:
-        pages = options.get("worktree_read_pages") or {}
-        newest_first.sort(key=lambda span: not any(message.id in pages for message in span))
+    if prioritize_worktree_reads or priority_sources:
+        preferred = set(priority_sources)
+        if prioritize_worktree_reads:
+            preferred.update(options.get("worktree_read_pages") or {})
+        newest_first.sort(key=lambda span: not any(message.id in preferred for message in span))
 
     def fit(remaining):
         selected = set(reserved)

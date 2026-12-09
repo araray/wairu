@@ -206,6 +206,29 @@ def test_batched_read_handoff_keeps_result_position_revision_and_cursors(tmp_pat
     assert (pages, excerpts) == (0, 1) and 0 < size <= budget
 
 
+def test_archive_can_keep_an_older_native_batch_ahead_of_a_newer_report(tmp_path):
+    checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["owned.txt"]})
+    call = Message(role=Role.ASSISTANT, content="", tool_calls=[{
+        "type": "function", "id": "read", "function": {"name": "read_file_ranges", "arguments": "{}"},
+    }])
+    page = {"path": str(tmp_path / "owned.txt"), "revision": "sha256:" + "a" * 64, "offset": 1,
+            "total_lines": 1, "truncated": False, "lines": ["1|source"]}
+    result = Message(role=Role.TOOL, content=json.dumps({"results": [page]}), tool_call_id="read")
+    report = Message(role=Role.ASSISTANT, content="Interim plan. " * 110)
+    messages = [call, result, report]
+    _, _, ranges = opening_worktree_read_evidence(checkout, messages, messages, "Edit the source.", 2048, batches=True)
+    settings = {"native_calls": True, "line_evidence": True, "worktree_read_ranges": ranges}
+    report_text, _ = _literal_extract([report], 8192, head_chars=len(report.content), **settings)
+    cap = len(report_text.encode()) + 300
+
+    _, control = _archive_extract(messages, cap, **settings)
+    assert [row["source"] for row in control] == [report.id]
+    history, prioritized = _archive_extract(messages, cap, priority_sources=ranges, **settings)
+    assert len(history.encode()) <= cap
+    assert [row["source"] for row in prioritized] == [call.id, result.id]
+    assert prioritized[-1]["numbered_ranges"][0]["numbered_read"]["lines"] == ["1|source"]
+
+
 def test_batch_references_preserve_revision_offsets_and_survive_archiving(tmp_path):
     revision = "sha256:" + "a" * 64
     path = str(tmp_path / "source.py")

@@ -122,9 +122,12 @@ def _valid_turn_history_bytes(value):
 
 
 def _valid_turn_history(policy):
-    return (isinstance(policy, dict) and policy.keys() == {"max_bytes", "guidance"}
-            and _valid_turn_history_bytes(policy["max_bytes"]) and policy["max_bytes"] > 0
-            and _valid_guidance(policy["guidance"]))
+    return (
+        isinstance(policy, dict) and policy.keys() - {"max_turns"} == {"max_bytes", "guidance"}
+        and _valid_turn_history_bytes(policy["max_bytes"]) and policy["max_bytes"] > 0
+        and ("max_turns" not in policy or (type(policy["max_turns"]) is int and policy["max_turns"] > 1))
+        and _valid_guidance(policy["guidance"])
+    )
 
 
 def read_darwin_binding(binding):
@@ -334,6 +337,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
     turn_history_bytes = config.get("turn_history_bytes", 0)
     if not _valid_turn_history_bytes(turn_history_bytes):
         raise ValueError("Set wairu.swarm_darwin.turn_history_bytes within the llmcore handoff byte limit")
+    turn_history_turns = config.get("turn_history_turns", 1)
+    if type(turn_history_turns) is not int or turn_history_turns < 1:
+        raise ValueError("Set wairu.swarm_darwin.turn_history_turns to a positive integer")
     continue_after_limit = config.get("continue_after_limit", False)
     if type(continue_after_limit) is not bool:
         raise ValueError("Set wairu.swarm_darwin.continue_after_limit to true or false")
@@ -380,6 +386,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
         if turn_history_bytes:
             evidence["turn_history"] = {
                 "max_bytes": turn_history_bytes, "guidance": runtime.capture_spell(_TURN_HISTORY_SPELL, system=True),
+                **({"max_turns": turn_history_turns} if turn_history_turns > 1 else {}),
             }
         if show_tool_budget:
             evidence["tool_budget_guidance"] = runtime.capture_spell(_TOOL_BUDGET_SPELL, system=True)
@@ -1609,9 +1616,11 @@ async def run_darwin_worker(dispatcher, receipts):
     if (history_policy := binding.get("turn_history")) and receipts.iteration:
         from wairu.sessions.swarm_darwin_archive import darwin_turn_history
 
+        max_turns = history_policy.get("max_turns", 1)
         try:
             question, history, numbered_read = await asyncio.to_thread(
                 darwin_turn_history, worker, receipts.iteration, question, history_policy["max_bytes"],
+                max_turns=max_turns,
             )
         except ValueError as exc:
             raise UnsettledTurn("history_changed", str(exc)) from exc
@@ -1619,7 +1628,8 @@ async def run_darwin_worker(dispatcher, receipts):
             raise UnsettledTurn("history_changed", "Darwin continuation no longer has its admitted numbered source")
         question += "\n\n" + history_policy["guidance"]["text"]
         if history:
-            question += "\n\nSettled evidence from the preceding Darwin turn:\n" + history
+            source = "preceding Darwin turn" if min(max_turns, receipts.iteration) == 1 else "recent Darwin turns"
+            question += f"\n\nSettled evidence from the {source}:\n" + history
     if history := binding.get("follow_history"):
         if "guidance" in history:
             context += "\n\nHistorical evidence from the previous assignment:\n" + history["text"]
