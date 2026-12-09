@@ -36,6 +36,14 @@ wairu-next status --account openrouter --json              # balance / key limit
 `--check-chat` and `--check-tools` make a real, bounded request and may be
 billed. `status --check-provider` exits 1 if the probe did not respond.
 
+For a configured GPU.ai instance, `/usage account gpuai` or
+`wairu status --account gpuai --json` reads the organization wallet.
+Use the instance's name if it is configured under an alias. The report
+shows credit in USD, the hourly rate for GPU rentals when known, and the
+reported auto-pay state. The wallet read uses the selected credential
+and sends one balance request.
+[GPU.ai balance reference](https://gpu.ai/docs/cli/gpu_billing_balance)
+
 ## Add an OpenAI-compatible endpoint
 
 Inside the terminal run `/provider add` (or choose **Add OpenAI-compatible

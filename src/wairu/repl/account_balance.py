@@ -20,6 +20,7 @@ from wairu.credentials import (
 
 _BALANCE_METHODS = {
     "deepseek": "get_balance",
+    "gpuai": "get_balance",
     "kimi": "check_balance",
     "moonshot": "check_balance",
     "openrouter": "get_key_usage",
@@ -133,6 +134,22 @@ def _amount(value) -> str | None:
 
 
 def _balance_fields(kind: str, origin: str | None, payload) -> list[tuple[str, str]]:
+    if kind == "gpuai":
+        from llmcore.runtimes import AccountBalance
+
+        if not isinstance(payload, AccountBalance) or not payload.ok:
+            return []
+        credit = _amount(payload.balance_usd)
+        burn = _amount(payload.burn_usd_per_hour)
+        rows = []
+        if credit is not None:
+            rows.append(("Wallet balance · USD", f"{payload.balance_usd:,.2f}"))
+        if type(payload.auto_pay) is bool:
+            rows.append(("Auto-pay", "On" if payload.auto_pay else "Off"))
+        if rows or burn is not None:
+            rows.append(("GPU rental burn rate · USD/h",
+                         f"{payload.burn_usd_per_hour:,.2f}" if burn is not None else "Unknown"))
+        return rows
     if not isinstance(payload, Mapping):
         return []
     if kind == "deepseek":

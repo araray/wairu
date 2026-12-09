@@ -38,12 +38,14 @@ def accounts(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    for kind in ("deepseek", "moonshot", "poe"):
+    for kind in ("deepseek", "gpuai", "moonshot", "poe"):
         monkeypatch.setenv(f"WAIRU_TEST_{kind.upper()}_KEY", f"fixture-only-{kind}")
     path = tmp_path / "wairu.toml"
     path.write_text(
         '[providers.deepseek-lab]\ntype = "deepseek"\napi_key_env_var = "WAIRU_TEST_DEEPSEEK_KEY"\n'
         'base_url = "http://127.0.0.1:18027"\n'
+        '[providers.gpuai-lab]\ntype = "gpuai"\napi_key_env_var = "WAIRU_TEST_GPUAI_KEY"\n'
+        'base_url = "http://127.0.0.1:18027/staging/v1"\n'
         '[providers.moonshot-lab]\ntype = "moonshot"\napi_key_env_var = "WAIRU_TEST_MOONSHOT_KEY"\n'
         '[providers.poe-lab]\ntype = "poe"\napi_key_env_var = "WAIRU_TEST_POE_KEY"\n'
         '[providers.proxied-poe]\ntype = "poe"\nbase_url = "https://proxy.example/v1"\n'
@@ -67,6 +69,8 @@ def accounts(tmp_path, monkeypatch):
             payload = {"data": {"available_balance": 0, "cash_balance": -0.25, "voucher_balance": 0.0}}
         elif request.url.path == "/usage/current_balance":
             payload = {"current_point_balance": 1234}
+        elif request.url.path == "/staging/v1/billing/balance":
+            payload = {"balance_cents": 464, "burn_cents_per_hour": None, "auto_pay_enabled": False}
         else:
             raise AssertionError(f"Unexpected request {request.method} {request.url.path}")
         return 200, {**payload, "private_data": "DO-NOT-DISPLAY"}
@@ -84,6 +88,8 @@ def accounts(tmp_path, monkeypatch):
         ("account MOONSHOT-LAB", "moonshot-lab", "/v1/users/me/balance", "moonshot",
          {"Available balance · USD": "0", "Cash · USD": "-0.25"}),
         ("account poe-lab", "poe-lab", "/usage/current_balance", "poe", {"Available points": "1,234"}),
+        ("account gpuai-lab", "gpuai-lab", "/staging/v1/billing/balance", "gpuai",
+         {"Wallet balance · USD": "4.64", "GPU rental burn rate · USD/h": "Unknown", "Auto-pay": "Off"}),
     ],
 )
 async def test_balance_command_uses_exact_instance_without_a_running_client(accounts, args, name, path, headers, expected):
@@ -102,15 +108,17 @@ async def test_balance_command_uses_exact_instance_without_a_running_client(acco
     assert any(candidate == "/usage account" for candidate, _ in handler.registry.complete("/usage acc"))
 
 
-async def test_account_uses_active_client_and_classic_command(accounts, capsys):
+@pytest.mark.parametrize(("name", "credit"), [("deepseek-lab", "12.30"), ("gpuai-lab", "4.64")])
+async def test_account_uses_active_client_and_classic_command(accounts, capsys, name, credit):
     session, requests = accounts
     scope = LLMCore.load_config(str(session.config_path))
-    async with open_provider_instance("deepseek-lab", scope.get("providers")["deepseek-lab"]) as provider:
+    session.get_session_info = lambda: {"provider": name}
+    async with open_provider_instance(name, scope.get("providers")[name]) as provider:
         # The active client has already resolved its own credential.
         session._llmcore = SimpleNamespace(
             config=scope,
-            get_available_providers=lambda: ["deepseek-lab"],
-            get_provider=lambda name: provider if name == "deepseek-lab" else pytest.fail("Wrong provider"),
+            get_available_providers=lambda: [name],
+            get_provider=lambda selected: provider if selected == name else pytest.fail("Wrong provider"),
         )
         handler = REPLCommandHandler(session)
         assert await handler.handle("/usage account")
@@ -118,7 +126,7 @@ async def test_account_uses_active_client_and_classic_command(accounts, capsys):
         assert await handler.handle("/status")
     assert len(requests) == 1
     output = capsys.readouterr().out
-    assert "12.30" in output and "deepseek-lab" in output
+    assert credit in output and name in output
     assert "fixture-only" not in output and "DO-NOT-DISPLAY" not in output
 
 
@@ -141,13 +149,22 @@ async def test_local_and_unsupported_requests_do_not_contact_providers(accounts)
     assert requests == []
 
 
-async def test_balance_errors_hide_the_provider_response(accounts, monkeypatch):
+@pytest.mark.parametrize("name", ["deepseek-lab", "gpuai-lab"])
+async def test_balance_errors_hide_the_provider_response(accounts, monkeypatch, name):
     session, _ = accounts
 
     intercept_requests(monkeypatch, lambda request: (401, {"error": {"message": "SECRET-FIXTURE-BODY"}}))
     with pytest.raises(ValueError, match="rejected the balance lookup") as exc:
-        await usage_rows(session, "account")
+        await usage_rows(session, f"account {name}")
     assert "SECRET-FIXTURE-BODY" not in str(exc.value)
+
+
+async def test_gpuai_wallet_preserves_reported_zeroes(accounts, monkeypatch):
+    session, _ = accounts
+    intercept_requests(monkeypatch, lambda _request: (200, {"balance_cents": 0, "burn_cents_per_hour": 0}))
+    rows = dict(await usage_rows(session, "account gpuai-lab"))
+    assert rows["Wallet balance · USD"] == rows["GPU rental burn rate · USD/h"] == "0.00"
+    assert "Auto-pay" not in rows
 
 
 def test_installed_openrouter_key_usage_works_without_a_chat_client(tmp_path, monkeypatch):
