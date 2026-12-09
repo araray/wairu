@@ -192,6 +192,11 @@ The turn remains incomplete. Headless exits with code 8 and marks the request
 and result with `truncated_tool_stream`. `turn usage TURN_ID --attempts`
 identifies the original cutoff.
 
+Direct OpenAI Responses supports that recorded headless path when
+`response.incomplete` reports `max_output_tokens` and its final snapshot
+agrees with the streamed response. A disconnect or conflicting snapshot
+leaves the request unconfirmed for explicit recovery.
+
 On a compatible llmcore build, native tool results attach to the assistant
 message that requested them. A reviewer can read a file, read it again after
 an edit in a later assignment, and compare both results even when the service

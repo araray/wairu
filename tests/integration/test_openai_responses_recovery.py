@@ -31,7 +31,7 @@ def function_arguments(arguments):
     return json.dumps(arguments, sort_keys=True, separators=(", ", " : "))
 
 
-def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None):
+def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None, partial_arguments=False):
     truncated = False
     if isinstance(answer, str):
         output = [{"type": "message", "id": "msg_answer", "role": "assistant", "status": "completed",
@@ -39,13 +39,16 @@ def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None
     else:
         call_id, name, arguments = answer
         truncated = truncate_edit and name == "edit_file"
+        arguments_json = function_arguments(arguments)
         output = [reasoning_item(call_id), {
-            "type": "function_call", "id": f"fc_{call_id}", "status": "completed",
-            "call_id": call_id, "name": name, "arguments": function_arguments(arguments),
+            "type": "function_call", "id": f"fc_{call_id}", "status": "incomplete" if truncated else "completed",
+            "call_id": call_id, "name": name,
+            "arguments": arguments_json[:-3] if truncated and partial_arguments else arguments_json,
         }]
+    output_tokens = body.get("max_output_tokens", 5) if truncated and partial_arguments else 5
     response = {
         "id": "resp_fixture", "object": "response", "created_at": 1, "model": body["model"], "status": "completed",
-        "output": output, "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
+        "output": output, "usage": {"input_tokens": 20, "output_tokens": output_tokens, "total_tokens": 20 + output_tokens},
         **({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}} if truncated else {}),
     }
     if not body.get("stream"):
@@ -530,3 +533,77 @@ def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatc
     assert not any(event["kind"] == "approval.requested" for event in events)
     settled = [event["body"] for event in events if event["kind"] in ("attempt.settled", "attempt.reconciled")]
     assert [step["step"] for step in settled] == [0]
+
+
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+def test_recorded_responses_output_cutoff_recovers_without_running_partial_edit(tmp_path, transport):
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+
+    def answer(body):
+        assert body["max_output_tokens"] == 8192 and body["stream"] is True
+        if len(script.requests) == 1:
+            return "prior-read", "read_file_lines", {"path": "quote.py"}
+        feedback = [item for item in body["input"] if item.get("type") == "function_call_output"]
+        assert len(feedback) == 1 and feedback[0]["call_id"] == "prior-read"
+        if len(script.requests) == 2:
+            return "cutoff-edit", "edit_file", {"path": "quote.py", "edits": [
+                {"old": replacement.ORIGINAL, "new": replacement.EXPECTED},
+            ]}
+        assert len(script.requests) == 3
+        assert not body.get("tools") and "cutoff-edit" not in json.dumps(body["input"])
+        assert "Do not repeat any action" in json.dumps(body["input"])
+        return "The source was read. The edit remains unfinished."
+
+    script.answer = answer
+    bootstrap = """
+import os
+import runpy
+import sys
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add = CodingReceipts.add
+async def cut_after_provider_save(self, kind, key, **body):
+    if kind == 'attempt.settled' and body.get('truncated_tool_stream') is True:
+        os._exit(73)
+    return await add(self, kind, key, **body)
+CodingReceipts.add = cut_after_provider_save
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+    respond = partial(responses_completion, truncate_edit=True, partial_arguments=True)
+    with replacement.serve(script, responses=respond) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True, transport=transport)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+        ))
+        options = ["--config", str(profile), "--model", f"openai:{MODEL}", "--engine", "lite",
+                   "--allowed-tools", "edit_file", "--output-format", "jsonl"]
+
+        def cli(argv, expected):
+            result = subprocess.run(argv, cwd=workspace, env=env, text=True, capture_output=True, timeout=45)
+            assert result.returncode == expected and not script.failures, (result.stdout, result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        cli([sys.executable, "-B", "-c", bootstrap, str(entry), *options, "--pin-task", "-p", replacement.PROMPT], 73)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+        profile.write_text(profile.read_text().replace("max_output_tokens=8192", "max_output_tokens=256"))
+        frames = cli([str(entry), *options, "--resume-turn", turn["id"]], 8)
+        [cutoff] = [event for event in frames if event["type"] == "model.settled" and event.get("truncated_tool_stream")]
+        assert cutoff["recovered"] is True and cutoff["finish_reason"] == "length" and cutoff["step"] == 1
+        assert not any(event["type"] == "tool.proposed" and event["step"] >= 1 for event in frames)
+        assert frames[-1]["status"] == "incomplete" and frames[-1]["result"]["truncated_tool_stream"] is True
+        assert "The source was read." in frames[-1]["result"]["response"]
+        [usage] = cli([str(entry), "--config", str(profile), "turn", "usage", turn["id"], "--attempts", "--json"], 0)
+        [meter] = [row for row in usage["requests"] if row.get("truncated_tool_stream")]
+        assert meter["request_sequence"] == cutoff["attempt_at"] and meter["usage"]["source"] == "provider-reported"
+        assert meter["usage"]["fields"]["completion_tokens"] == 8192
+    assert len(script.requests) == 3 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    events = journal.events(str(workspace), "coding", turn["id"])
+    assert sum(event["kind"] == "effect.started" for event in events) == 1
