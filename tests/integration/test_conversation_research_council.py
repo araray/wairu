@@ -14,6 +14,7 @@ from benchmarks import replacement as fixture
 from tests.unit.test_council_research import CLAIM_QUOTES, ArchiveOrigin, archive_finding
 from wairu.repl.council_tool import council_tool_command
 from wairu.repl.session import REPLSession
+from wairu.repl.swarm_launch import operator_swarm_command
 from wairu.repl.tool_inventory import inventory_report
 from wairu.sessions.council_consultation import require_consultation_packet
 from wairu.sessions.council_memo import read_council_memo
@@ -21,16 +22,19 @@ from wairu.sessions.council_polls import prepare_poll
 from wairu.sessions.council_research import research_entries
 from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_timeline import read_swarm_research_findings
 
 
 class ConversationModel:
-    def __init__(self, finding=False):
+    def __init__(self, finding=False, swarm=False):
         self.lock = Lock()
         self.failures, self.requests = [], []
         self.reader_args = {}
         self.vote_sources = []
         self.consultation = None
         self.finding = finding
+        self.swarm = swarm
+        self.batch_id = None
 
     def answer(self, body):
         messages = body["messages"]
@@ -54,6 +58,9 @@ class ConversationModel:
                     assert [(row["research"]["claim"]["stance"], row["lines"][0]["text"])
                             for row in (entry, *other)] == list(CLAIM_QUOTES.items())
                     assert "Evaluate each stance" in brief["research_source_policy"]
+                    if self.swarm:
+                        assert all(not ({"batch", "turn", "result", "conversation_sha256"} & row["research"].keys())
+                                   for row in (entry, *other))
                 else:
                     assert not other and line["text"] == "λ café."
                 assert "Local migration check" not in json.dumps(brief, ensure_ascii=False)
@@ -71,16 +78,28 @@ class ConversationModel:
         tools = {entry["function"]["name"] for entry in body.get("tools", ())}
         if "agent_council" in tools:
             return "consult", "agent_council", {"question": "Which details support the migration?", "deliverables": ["Check"]}
+        if self.swarm and "agent_swarm" in tools:
+            if returned := fixture.native_feedback(messages, "delegate"):
+                result = json.loads(returned[-1][1])
+                assert result["ok"]
+                self.batch_id = result["batch_id"]
+                return "I read the archived source."
+            return "delegate", "agent_swarm", {
+                "description": "Open the archived finding",
+                "prompt_template": "Verify the archived migration finding for {{item}}.",
+                "items": ["the rollout", "the rollback"],
+            }
         if fixture.native_feedback(messages, "page"):
-            return "I read the archived source."
+            return "I read the archived source. GOAL_COMPLETE" if self.swarm else "I read the archived source."
         tool = "research_read_claim" if self.finding else "research_read"
         assert tool in tools
         return "page", tool, self.reader_args
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finding", [False, True])
-async def test_same_conversation_research_is_available_to_private_council(tmp_path, monkeypatch, finding):
+@pytest.mark.parametrize("source", ["passage", "finding", "swarm"])
+async def test_same_conversation_research_is_available_to_private_council(tmp_path, monkeypatch, capsys, source):
+    finding, swarm = source != "passage", source == "swarm"
     workspace = tmp_path / "repo"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
@@ -90,7 +109,7 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
     fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "commit", "-qm", "Record local migration check")
     host_store = tmp_path / "host-store"
-    model = ConversationModel(finding)
+    model = ConversationModel(finding, swarm)
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         for key, value in env.items():
@@ -111,6 +130,7 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
                 '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
                 '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
                 f'seats=["reader=deepseek:{fixture.MODEL}","observer=deepseek:{fixture.MODEL}"]\n'
+                + ('\n[wairu.subagents]\nresearch_tools=["research_read_claim"]\n' if swarm else "")
             )
         session = REPLSession(config_path=config, provider="deepseek", model=fixture.MODEL,
                               engine="lite", enable_tui=False, record_turns=True)
@@ -134,24 +154,55 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
             assert "research_read" in {tool.name for tool in session._plugin_registry.get("web").get_tools()}
             prompts = AsyncMock(return_value="y")
             monkeypatch.setattr(session._prompt_session, "prompt_async", prompts)
+            if swarm:
+                await session.process_input(f"/swarm on --route deepseek:{fixture.MODEL}")
             await session.process_input("Read the archived migration passage.")
             assert session.get_transcript()[-1]["content"] == "I read the archived source."
             journal = default_journal()
-            [turn] = [row["id"] for row in journal.streams(str(workspace), "coding") if row["parent"] == session.session_id]
-            [receipt] = [event["seq"] for event in journal.events(str(workspace), "coding", turn)
-                         if event["kind"] == "tool.result"]
-            selector = f"reader=research:session/{turn}/{receipt}"
-            receipt_view = inventory_report(session, f"receipt #{receipt} --turn {turn}")
-            assert f"use --cite-receipt {selector.replace('reader=', 'SEAT=', 1)}" in receipt_view
+            if swarm:
+                batch_id = model.batch_id
+                assert batch_id
+                before = len(model.requests)
+                await session.process_input(f"/swarm research-findings {batch_id} --member 1")
+                assert "Recorded research findings" in capsys.readouterr().out
+                listing = await operator_swarm_command(session, "research-findings", f"{batch_id} --json")
+                [worker_finding] = json.loads(listing)["findings"]
+                assert worker_finding["claim_id"] == archived["claim"]["claim_id"]
+                assert {row["member"] for row in worker_finding["observations"]} == {1, 2}
+                latest = worker_finding["observations"][0]
+                address = f"research:session/{batch_id}/{latest['turn_id']}/{latest['receipt']}"
+                selector = latest["council_selector"].replace("SEAT=", "reader=", 1)
+                assert selector == f"reader={address}" and len(model.requests) == before
+                with pytest.raises(ValueError, match="operator Swarm"):
+                    read_swarm_research_findings(journal, str(workspace), batch_id)
+                with pytest.raises(ValueError, match="launched by this conversation"):
+                    read_swarm_research_findings(journal, str(workspace), batch_id, conversation=uuid4().hex)
+                with pytest.raises(ValueError, match="operator Swarm"):
+                    research_entries([selector.replace("research:session/", "research:")], ["reader"], config)
+                unbound = uuid4().hex
+                journal.append(workspace=str(workspace), parent=session.session_id, category="swarm", stream=unbound,
+                               command="open", kind="batch.opened", body={"items": ["Not a parent effect"]}, expected_tail=0)
+                with pytest.raises(ValueError, match="launched by this conversation"):
+                    read_swarm_research_findings(journal, str(workspace), unbound, conversation=session.session_id)
+                await session.process_input("/swarm off")
+            else:
+                [turn] = [row["id"] for row in journal.streams(str(workspace), "coding") if row["parent"] == session.session_id]
+                [receipt] = [event["seq"] for event in journal.events(str(workspace), "coding", turn)
+                             if event["kind"] == "tool.result"]
+                selector = f"reader=research:session/{turn}/{receipt}"
+                receipt_view = inventory_report(session, f"receipt #{receipt} --turn {turn}")
+                assert f"use --cite-receipt {selector.replace('reader=', 'SEAT=', 1)}" in receipt_view
             with pytest.raises(ValueError, match="same recorded Lite session"):
                 research_entries([selector], ["reader"], config)
-            with pytest.raises(ValueError, match="this conversation and workspace"):
+            wrong_conversation = "launched by this conversation" if swarm else "this conversation and workspace"
+            wrong_workspace = "Unknown swarm in this workspace" if swarm else wrong_conversation
+            with pytest.raises(ValueError, match=wrong_conversation):
                 research_entries([selector], ["reader"], config, conversation=uuid4().hex)
             other_workspace = tmp_path / "other"
             other_workspace.mkdir()
             with monkeypatch.context() as other:
                 other.chdir(other_workspace)
-                with pytest.raises(ValueError, match="this conversation and workspace"):
+                with pytest.raises(ValueError, match=wrong_workspace):
                     research_entries([selector], ["reader"], config, conversation=session.session_id)
 
             budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
@@ -169,6 +220,13 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
             if finding:
                 assert [review["stance"] for review in reviews] == list(CLAIM_QUOTES)
             saved = session._agent_council.recorded_scope()["launch"]["source_packet"]
+            if swarm:
+                research = [row["research"] for row in saved["entries"].values() if row.get("origin") == "research"]
+                assert len(research) == 2 and {proof["batch"] for proof in research} == {batch_id}
+                assert {proof["conversation_sha256"] for proof in research} == {
+                    hashlib.sha256(json.dumps({"conversation": session.session_id}, sort_keys=True,
+                                             separators=(",", ":")).encode()).hexdigest(),
+                }
             with pytest.raises(ValueError, match="different private Council conversation"):
                 require_consultation_packet(saved, saved["sha256"], conversation=uuid4().hex)
 
@@ -189,6 +247,12 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
             if finding:
                 assert citation["claim_id"] == archived["claim"]["claim_id"]
                 assert citation["stance"] == "supports"
+            if swarm:
+                (tmp_path / "private-swarm-research-grant.json").write_text(json.dumps({
+                    "batch_id": batch_id, "receipt_turn": latest["turn_id"], "receipt": latest["receipt"],
+                    "viewer": "reader", "stances": [proof["claim"]["stance"] for proof in research],
+                    "sealed_source_sha256": saved["sha256"], "citation": citation,
+                }, indent=2))
             with pytest.raises(ValueError, match="stays in its private Council"):
                 prepare_poll(journal, str(workspace), child, "recheck", "Confirm the result?", ["A", "B"],
                              [], reuse_evidence=True)

@@ -17,6 +17,7 @@ RESEARCH_PROTOCOL = 17
 MIXED_RESEARCH_PROTOCOL = 18
 RESEARCH_SELECTOR = "SEAT=research:BATCH/TURN/RESULT"
 CONVERSATION_RESEARCH_SELECTOR = "SEAT=research:session/TURN/RESULT"
+CONVERSATION_SWARM_RESEARCH_SELECTOR = "SEAT=research:session/BATCH/TURN/RESULT"
 RESEARCH_RECEIPT_TOOLS = frozenset({"research_read", "research_read_claim", "research_claim"})
 _HASH = re.compile(r"[0-9a-f]{64}")
 _JOB = re.compile(r"[0-9a-f]{32}")
@@ -61,18 +62,23 @@ def research_passage_reference(entry):
 
 
 def _coordinate(address):
-    batch, turn, sequence = address.removeprefix("research:").split("/")
+    parts = address.removeprefix("research:").split("/")
+    if len(parts) == 4 and parts[0] == "session":
+        _, worker_batch, turn, sequence = parts
+        scope = f"session/{UUID(worker_batch).hex}"
+    else:
+        batch, turn, sequence = parts
+        scope = "session" if batch == "session" else UUID(batch).hex
     if not re.fullmatch(r"[1-9][0-9]{0,18}", sequence) or int(sequence) >= 2**63:
         raise ValueError("Invalid result sequence")
-    authority = "session" if batch == "session" else UUID(batch).hex
-    return authority, UUID(turn).hex, int(sequence)
+    return scope, UUID(turn).hex, int(sequence)
 
 
 def conversation_research_digest(conversation):
     return contract_digest({"conversation": conversation})
 
 
-def _recorded_page(workspace, batch, turn_id, sequence):
+def _recorded_page(workspace, batch, turn_id, sequence, *, conversation=None):
     from wairu.sessions.journal import UninitializedJournal
     from wairu.sessions.swarm_timeline import (
         require_worker_result_admission,
@@ -84,11 +90,13 @@ def _recorded_page(workspace, batch, turn_id, sequence):
         journal = default_journal()
         with journal.transaction() as db:
             db.execute("BEGIN")
-            turn, starts = resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id)
+            turn, starts = resolve_worker_tool_turn_in(
+                journal, db, workspace, batch, turn_id, research_conversation=conversation,
+            )
+            if conversation is None and not operator_research_batch(db, workspace, batch):
+                raise ValueError("Select a research result from an operator Swarm in this workspace.")
             metadata, step, call, result = verified_tool_result_in(db, turn, sequence)
             require_worker_result_admission(db, turn, starts, sequence)
-            if not operator_research_batch(db, workspace, batch):
-                raise ValueError("Select a research result from an operator Swarm in this workspace.")
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded Swarm journal in this workspace.") from None
     return _research_result(metadata, call, result, proof=turn.effects.get(turn.call_key(step, call["id"]), {}).get("proof"))
@@ -99,6 +107,19 @@ def operator_research_batch(db, workspace, batch):
 
     owner = db.execute("SELECT parent FROM streams WHERE id=?", (batch,)).fetchone()
     return owner is not None and owner["parent"] == operator_parent(workspace)
+
+
+def require_conversation_swarm_research(db, owner, manifest, conversation):
+    """Anchor a private source to its exact recorded foreground Swarm call."""
+    from wairu.sessions.conversation_index import conversation_parent
+    from wairu.sessions.swarm_parent import coding_parent_start
+
+    effect = manifest.get("parent_effect")
+    if (not conversation or owner.parent != conversation or not isinstance(effect, dict)
+            or not isinstance(effect.get("turn"), str) or {"goal", "workflow", "root_batch"} & effect.keys()
+            or conversation_parent(db, owner.workspace, effect["turn"]) != conversation):
+        raise ValueError("Select a recorded Swarm launched by this conversation.")
+    coding_parent_start(db, owner, effect, opened=manifest)
 
 
 def _recorded_conversation_page(workspace, conversation, turn_id, sequence):
@@ -301,20 +322,27 @@ def research_entries(specs, seats, config_path, *, stop=None, conversation=None)
         try:
             coordinate = _coordinate(address)
         except ValueError:
-            allowed = f"{RESEARCH_SELECTOR} or {CONVERSATION_RESEARCH_SELECTOR}" if conversation else RESEARCH_SELECTOR
+            allowed = RESEARCH_SELECTOR
+            if conversation:
+                allowed += f", {CONVERSATION_RESEARCH_SELECTOR}, or {CONVERSATION_SWARM_RESEARCH_SELECTOR}"
             raise ValueError(f"Use --cite-receipt {allowed}.") from None
         if coordinate not in receipts:
-            batch, turn, result = coordinate
-            if batch == "session":
+            scope, turn, result = coordinate
+            if scope == "session" or scope.startswith("session/"):
                 if not conversation:
                     raise ValueError("Conversation research requires an owner grant in the same recorded Lite session.")
                 owner = conversation
                 proof_scope = {"conversation_sha256": conversation_research_digest(conversation)}
-                page = _recorded_conversation_page(workspace, conversation, turn, result)
+                if scope == "session":
+                    page = _recorded_conversation_page(workspace, conversation, turn, result)
+                else:
+                    batch = scope.removeprefix("session/")
+                    proof_scope["batch"] = batch
+                    page = _recorded_page(workspace, batch, turn, result, conversation=conversation)
             else:
                 owner = operator_parent(workspace)
-                proof_scope = {"batch": batch}
-                page = _recorded_page(workspace, batch, turn, result)
+                proof_scope = {"batch": scope}
+                page = _recorded_page(workspace, scope, turn, result)
             namespace = hashlib.sha256(owner.encode()).hexdigest()
             directory = Path(store_dir).expanduser() / namespace
             if not (directory / "snapshots.sqlite3").is_file():
@@ -347,22 +375,24 @@ def verify_research_entry(entry, span):
     if isinstance(proof, dict) and "claim" in proof:
         fields.add("claim")
         _verify_claim_metadata(proof["claim"])
-    if not isinstance(proof, dict) or proof.keys() not in (fields | {"batch"}, fields | {"conversation_sha256"}):
+    if not isinstance(proof, dict) or proof.keys() not in (
+        fields | {"batch"}, fields | {"conversation_sha256"}, fields | {"batch", "conversation_sha256"},
+    ):
         raise ValueError("Invalid recorded research provenance.")
+    if "batch" in proof and (not isinstance(proof["batch"], str) or not _JOB.fullmatch(proof["batch"])):
+        raise ValueError("Invalid recorded research receipt.")
     if "conversation_sha256" in proof:
         if not _digest(proof["conversation_sha256"]):
             raise ValueError("Invalid recorded research conversation scope.")
-        batch = "session"
+        scope = f"session/{proof['batch']}" if "batch" in proof else "session"
     else:
-        batch = proof["batch"]
-        if batch == "session":
-            raise ValueError("Invalid recorded research receipt.")
+        scope = proof["batch"]
     start, end, spans = proof["text_start"], proof["text_end"], proof["byte_spans"]
     try:
-        coordinate = _coordinate(f"research:{batch}/{proof['turn']}/{proof['result']}")
+        coordinate = _coordinate(f"research:{scope}/{proof['turn']}/{proof['result']}")
     except ValueError:
         raise ValueError("Invalid recorded research receipt.") from None
-    if (type(proof["result"]) is not int or coordinate != (batch, proof["turn"], proof["result"])
+    if (type(proof["result"]) is not int or coordinate != (scope, proof["turn"], proof["result"])
             or not all(_digest(proof[key]) for key in ("snapshot_id", "extraction_id", "body_sha256", "text_sha256"))
             or not _range(start, end) or end - start != len(span.text)
             or not isinstance(spans, list) or any(
@@ -397,8 +427,8 @@ def verify_claim_grants(entries, grants):
         for entry_id in ids:
             proof = entries[entry_id].get("research", {})
             if claim := proof.get("claim"):
-                scope = proof.get("batch", proof.get("conversation_sha256"))
-                receipts.setdefault((scope, proof["turn"], proof["result"]), []).append(claim)
+                scope = proof.get("batch"), proof.get("conversation_sha256")
+                receipts.setdefault((*scope, proof["turn"], proof["result"]), []).append(claim)
         for claims in receipts.values():
             first = claims[0]
             metadata = {key: value for key, value in first.items() if key not in ("stance", "position")}

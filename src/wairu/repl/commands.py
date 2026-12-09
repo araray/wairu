@@ -2586,6 +2586,7 @@ class REPLCommandHandler:
             "/swarm assignment BATCH MEMBER [--page N] [--sha256 DIGEST]\n"
             "/swarm brief BATCH [--member N[@GENERATION]] [--focus QUESTION]    Prepare a synthesis draft\n"
             "/swarm find QUERY [--batch BATCH] [--before CURSOR]    Search saved worker findings\n"
+            "/swarm research-findings BATCH [--member N] [--json]    Find archived research receipts\n"
             "/swarm result BATCH MEMBER [--generation N] [--receipt SEQ] [--page N]\n"
             "/swarm diff BATCH MEMBER [--generation N] [--receipt SEQ] [--operation N] [--page N]\n"
             "/swarm compare BATCH LEFT RIGHT [--left-page N] [--right-page N]\n"
@@ -2596,7 +2597,8 @@ class REPLCommandHandler:
         ),
         options=(
             "address", "assignment", "brief", "broadcast", "commit", "compare", "continue", "diff", "find", "follow",
-            "launch", "lineage", "list", "off", "on", "pause", "pick", "presets", "preview-memory", "recover", "recovery", "result", "resume", "retry", "roles",
+            "launch", "lineage", "list", "off", "on", "pause", "pick", "presets", "preview-memory", "recover", "recovery",
+            "research-findings", "result", "resume", "retry", "roles",
             "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch",
         ),
     )
@@ -2631,7 +2633,7 @@ class REPLCommandHandler:
         if fields and (
             fields[0].lower() in {
                 "assignment", "brief", "commit", "compare", "continue", "diff", "find",
-                "launch", "list", "follow", "pause", "preview-memory", "recovery", "retry", "result",
+                "launch", "list", "follow", "pause", "preview-memory", "recovery", "research-findings", "retry", "result",
             }
             or (len(fields) == 2 and fields[0].lower() == "status")
         ):

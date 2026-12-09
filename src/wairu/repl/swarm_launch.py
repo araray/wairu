@@ -45,6 +45,10 @@ from wairu.sessions.swarm_submissions import (
 
 
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
+    if action == "research-findings":
+        from wairu.sessions.swarm_timeline import swarm_research_findings_command
+
+        return await asyncio.to_thread(swarm_research_findings_command, arguments, conversation=session.session_id)
     if action == "preview-memory":
         from wairu.cli.commands.swarm import swarm_memory_command
 

@@ -291,9 +291,13 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     ).turn(iteration)
 
 
-def resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id, *, member=None):
+def resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id, *, member=None, research_conversation=None):
     owner = swarm_reader(journal, db, workspace, batch)
     _, manifest, _, starts = swarm_batch_events(db, owner, member)
+    if research_conversation is not None:
+        from wairu.sessions.council_research import require_conversation_swarm_research
+
+        require_conversation_swarm_research(db, owner, manifest, research_conversation)
     turns = swarm_worker_turns(journal, db, owner, manifest, starts, member, {}, turn_id=turn_id)
     if not turns:
         raise ToolReceiptNotFound("No matching recorded worker turn in this swarm.")
@@ -326,18 +330,23 @@ def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, out
         raise ToolReceiptNotFound("No recorded swarm journal in this workspace.") from None
 
 
-def read_swarm_research_findings(journal, workspace, batch, member=None):
-    """Discover recorded findings across an operator Swarm's admitted worker turns."""
-    from wairu.sessions.council_research import operator_research_batch
+def read_swarm_research_findings(journal, workspace, batch, member=None, *, conversation=None):
+    """Discover findings from an operator Swarm or the caller's foreground Swarm."""
+    from wairu.sessions.council_research import operator_research_batch, require_conversation_swarm_research
 
     batch = UUID(batch).hex
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             owner = swarm_reader(journal, db, workspace, batch)
-            if not operator_research_batch(db, workspace, batch):
+            is_operator = operator_research_batch(db, workspace, batch)
+            if not is_operator and conversation is None:
                 raise ValueError("Select an operator Swarm in this workspace.")
             _, manifest, _, starts = swarm_batch_events(db, owner, member)
+            scope = batch
+            if not is_operator:
+                require_conversation_swarm_research(db, owner, manifest, conversation)
+                scope = f"session/{batch}"
             latest_generation = {
                 (ordinal, start["origin"]): generation for (ordinal, generation), start in starts.items()
                 if "origin" in start
@@ -347,7 +356,7 @@ def read_swarm_research_findings(journal, workspace, batch, member=None):
                 journal, db, owner, manifest, starts, member, {},
             ):
                 turn = replay_worker_turn(worker, iteration, manifest, latest_generation[ordinal, origin])
-                recorded = verified_research_findings_in(db, turn, batch)
+                recorded = verified_research_findings_in(db, turn, scope)
                 if recorded:
                     require_worker_result_admission(db, turn, starts, recorded[-1][1])
                 for position, sequence, tool, reference in recorded:
@@ -381,6 +390,24 @@ def format_swarm_research_findings(report):
             if selector := entry.get("council_selector"):
                 lines.append(f"    --cite-receipt {selector}")
     return "\n".join(lines)
+
+
+def swarm_research_findings_command(arguments, *, conversation):
+    usage = "Usage: /swarm research-findings BATCH [--member N] [--json]"
+    fields = shlex.split(arguments)
+    json_output = fields[-1:] == ["--json"]
+    if json_output:
+        fields.pop()
+    if len(fields) == 1:
+        member = None
+    elif len(fields) == 3 and fields[1] == "--member" and fields[2].isascii() and fields[2].isdecimal():
+        member = int(fields[2])
+    else:
+        raise ValueError(usage)
+    report = read_swarm_research_findings(
+        default_journal(), str(Path.cwd().resolve()), fields[0], member, conversation=conversation,
+    )
+    return json.dumps(report, indent=2) if json_output else format_swarm_research_findings(report)
 
 
 def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):

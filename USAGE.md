@@ -5980,6 +5980,21 @@ then verifies it in the conversation's archive. Approval and recovery use
 the packet pinned when you enabled the tool. To use archive evidence in a
 separate operator poll, select a new grant from an operator Swarm receipt.
 
+If the assistant delegated research with `agent_swarm`, run
+`/swarm research-findings BATCH` in that recorded Lite conversation.
+Choose a checked result from the list and copy its private Council
+selector. `--member N` filters by worker and `--json` returns the receipt
+coordinates for scripts. Wairu verifies the original parent call and the
+worker result before granting the complete finding to the selected seat.
+
+```text
+/council tool on release --budget ID --consultation --cite-receipt 'analyst=research:session/BATCH/TURN/RESULT'
+```
+
+The worker receipt remains scoped to the conversation that launched
+the Swarm. The seat sees the admitted excerpts and their provenance.
+Wairu keeps the private batch, turn and result coordinates in the journal.
+
 Add `--require-source-citations` to `/council tool on` to require one
 verified line citation per finding. In a headless or interactive profile, set
 `[wairu.coordination] council_tool_require_source_citations = true`.
