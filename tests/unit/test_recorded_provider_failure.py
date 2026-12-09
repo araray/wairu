@@ -280,7 +280,7 @@ def test_rendering_folds_only_an_identical_terminal_route_diagnosis(request_scop
     }
     assert valid_provider_outcome(result, attempt_sequence=2, step=0)
     summary = provider_summary(result)
-    rows = turn_attempt_rows({"turn_id": "fixture", "through_seq": 2, "requests": [
+    rows = turn_attempt_rows({"turn_id": "fixture", "through_seq": 2, "next_before": None, "requests": [
         {"step": 0, "request_sequence": 2, "state": "unconfirmed", "provider_outcome": result},
     ]})
     for lines in (provider_diagnostic_lines(summary), provider_outcome_lines(result),
