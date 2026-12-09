@@ -372,6 +372,7 @@ async def _run_autonomous(
             prev_state = await state_mgr.load()
             if not prev_state.is_empty:
                 previous_extra = getattr(prev_state, "extra", {}) or {}
+                completion_ready = getattr(prev_state, "phase", None) == "completion_ready"
                 if resume:
                     saved_workspace = previous_extra.get("checkpoint_workspace")
                     if saved_workspace is not None and saved_workspace != str(Path.cwd().resolve()):
@@ -379,12 +380,12 @@ async def _run_autonomous(
                     resume_state = prev_state
                     if not engine:
                         execution_engine = previous_extra.get("execution_engine") or execution_engine
-                    if prev_state.phase == "completion_ready":
+                    if completion_ready:
                         await _publish_saved_darwin_completion(
                             state_mgr, prev_state, goal, execution_engine, dry_run, skip_unknown_effect,
                         )
                         return
-                elif not dry_run and prev_state.phase == "completion_ready":
+                elif not dry_run and completion_ready:
                     raise ValueError("Fly has a completed answer pending. Use --resume with the original goal.")
                 elif not dry_run and isinstance(pending := previous_extra.get("darwin_effect"), dict) and (
                     pending.get("state") in ("started", "unknown")
@@ -1084,7 +1085,9 @@ async def _checkpoint_autonomous_state(
 
 
 def _darwin_completed(result: dict[str, Any]) -> bool:
-    return bool(result.get("goal_complete")) and result.get("stop_reason") in (None, "goal_complete")
+    return bool(result.get("goal_complete")) and result.get("stop_reason") not in (
+        "deadline", "cost_limit", ATTEMPT_CHECKPOINT_FAILED, *EFFECT_STOP_REASONS,
+    )
 
 
 async def _checkpoint_darwin_completion(
@@ -1376,14 +1379,13 @@ async def _run_darwin_streaming_loop(
                     iteration_results.append(result)
                     segment_final = result
 
-                    if recover_completion and _darwin_completed(result):
+                    completion_ready = recover_completion and _darwin_completed(result)
+                    if completion_ready:
                         response_text = _strip_think_blocks(result.get("response") or "")
                         await _checkpoint_darwin_completion(
                             state_mgr, session, iteration, goal, result,
                             response_text or last_response, pricing_available,
                         )
-                        break
-
                     _render_darwin_stream_update(progress, result)
                     progress.update(
                         task,
@@ -1395,6 +1397,9 @@ async def _run_darwin_streaming_loop(
                     resource_warning = result.get("resource_warning")
                     if resource_warning:
                         progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
+
+                    if completion_ready:
+                        break
 
                     if state_mgr is not None:
                         await _checkpoint_autonomous_state(

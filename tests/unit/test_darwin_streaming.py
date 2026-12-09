@@ -772,6 +772,7 @@ class TestFlyStreamingLoop:
                         phase="complete",
                         response="ALL DONE",
                         progress=1.0,
+                        stop_reason="final_answer_text",
                     ),
                 ]
             ]
