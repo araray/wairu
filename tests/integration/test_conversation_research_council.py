@@ -163,6 +163,12 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
                 batch_id = model.batch_id
                 assert batch_id
                 before = len(model.requests)
+                conversation = session.session_id
+                await session.cleanup()
+                session = REPLSession(config_path=config, provider="deepseek", model=fixture.MODEL,
+                                      session_id=conversation, engine="lite", enable_tui=False, record_turns=True)
+                await session.initialize()
+                monkeypatch.setattr(session._prompt_session, "prompt_async", prompts)
                 await session.process_input(f"/swarm research-findings {batch_id} --member 1")
                 assert "Recorded research findings" in capsys.readouterr().out
                 listing = await operator_swarm_command(session, "research-findings", f"{batch_id} --json")
