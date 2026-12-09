@@ -34,7 +34,7 @@ _REVIEWED: dict[tuple[str, ...], _BoundedInt | _Enum | tuple[str]] = {
     ("wairu", "context", "max_history_turns"): ("int", 0, 10_000),
     ("wairu", "context", "max_history_tokens"): ("int", 0, 10_000_000),
     # LLM message protocol (wairu.protocol).
-    ("wairu", "protocol", "tool_role"): ("enum", frozenset({"auto", "off"})),
+    ("wairu", "protocol", "tool_role"): ("enum", frozenset({"auto", "off", "legacy"})),
     ("wairu", "protocol", "tool_loop"): ("enum", frozenset({"coding", "legacy"})),
     ("wairu", "protocol", "stream_tools"): ("bool",),
     ("wairu", "protocol", "repair_failed_draft_after_cutoff"): ("bool",),

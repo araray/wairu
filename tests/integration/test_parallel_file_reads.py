@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -16,10 +17,21 @@ from wairu.sessions.trace_links import inspect_effect_link
 
 READS = ("first", "second", "third", "fourth", "fifth")
 ENTRY = """
+import os
 from tests.integration.test_parallel_file_reads import install_read_gates
 from wairu.cli import app
 
 install_read_gates()
+if os.getenv("WAIRU_FIXTURE_LEGACY_FLAT") == "1":
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    initialize = ToolDispatcher.__init__
+
+    def legacy_flat(self, *args, **kwargs):
+        assert kwargs.get("tool_role") == "off"
+        initialize(self, *args, **{**kwargs, "tool_role": "legacy"})
+
+    ToolDispatcher.__init__ = legacy_flat
 app()
 """
 
@@ -51,9 +63,18 @@ def connect_gated(editor, workspace, command, env, *options):
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize("action", ["recover", "cancel"])
-async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, request):
+@pytest.mark.parametrize(("action", "mode"), [
+    ("recover", "auto"), ("cancel", "auto"), ("recover", "off"), ("recover", "legacy"),
+])
+async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, mode, request):
     workspace, _, model, transport, command, env = plan_host
+    config = Path(command[2])
+    original_config = config.read_text()
+
+    def select_tool_role(role):
+        config.write_text(original_config.replace("[wairu.protocol]\n", f'[wairu.protocol]\ntool_role="{role}"\n'))
+
+    select_tool_role("off" if mode == "legacy" else mode)
     traces = workspace / "traces"
     traces.mkdir()
     feedback = []
@@ -72,6 +93,22 @@ async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, 
         messages = body["messages"]
         if transport.TITLE in json.dumps(messages) and not body.get("tools"):
             return "Parallel read fixture"
+        query = messages[-1]["content"]
+        if mode == "off" and query.startswith("Tool call results in proposal order (JSON):\n"):
+            assert not any(message["role"] == "tool" for message in messages)
+            rows = json.loads(query.split("\n", 2)[1])
+            assert [(row["call_id"], row["tool"], row["arguments"]) for row in rows] == calls
+            assert [row["ok"] for row in rows] == [True] * len(READS) + [False, True]
+            assert "denied" in rows[-2]["content"].lower()
+            feedback.extend(json.loads(row["content"]) for row in [*rows[:-2], rows[-1]])
+            return "Read the evidence. The edit was denied."
+        if mode == "legacy" and query.startswith("=== read_file_lines executed successfully ==="):
+            assert not any(message["role"] == "tool" for message in messages)
+            assert "=== patch_file FAILED ===" in query and "denied" in query.lower()
+            reads = re.findall(r"=== read_file_lines executed successfully ===\n(.*?)\n=== end of read_file_lines output ===",
+                               query, re.DOTALL)
+            feedback.extend(map(json.loads, reads))
+            return "Read the evidence. The edit was denied."
         if replies := [message for message in messages if message["role"] == "tool"]:
             assert [reply["tool_call_id"] for reply in replies] == [call[0] for call in calls]
             for call_id, tool, _ in calls:
@@ -83,7 +120,8 @@ async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, 
 
     model.answer = answer
     editor = EditorClient(workspace)
-    async with connect_gated(editor, workspace, command, env, "--trace-dir=traces") as (connection, process):
+    initial_env = {**env, "WAIRU_FIXTURE_LEGACY_FLAT": "1"} if mode == "legacy" else env
+    async with connect_gated(editor, workspace, command, initial_env, "--trace-dir=traces") as (connection, process):
         session = await _new(connection, workspace)
         work = asyncio.create_task(_prompt(connection, session, "Read five files, then update answer.py and verify."))
 
@@ -132,7 +170,12 @@ async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, 
 
     (workspace / "fifth.txt").write_text("changed after first host exited\n")
     release_all()
-    resumed = EditorClient(workspace)
+    class ReopenedEditor(EditorClient):
+        async def request_permission(self, session_id, tool_call, options, **kwargs):
+            offered = await super().request_permission(session_id, tool_call, options, **kwargs)
+            return offered if mode == "auto" else {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+
+    resumed = ReopenedEditor(workspace)
     async with connect_gated(resumed, workspace, command, env) as (connection, _):
         await _initialize(connection)
         await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
@@ -140,8 +183,9 @@ async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, 
 
     assert [approval.title for approval in resumed.permissions] == ["patch_file"]
     assert [reply["lines"] for reply in feedback[:5]] == [[f"1|original {name}"] for name in READS]
-    assert feedback[-1]["lines"] == ["1|value = 2"]
-    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    value = 2 if mode == "auto" else 1
+    assert feedback[-1]["lines"] == [f"1|value = {value}"]
+    assert (workspace / "answer.py").read_text() == f"value = {value}\n"
     for name in ("second", "fifth"):
         assert (workspace / f"{name}.starts").read_text() == "read\n"
     for name in ("first", "third", "fourth"):
@@ -154,6 +198,9 @@ async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, 
     result_order = sorted(final.result_sequences, key=final.result_sequences.get)
     assert result_order[:2] == [final.call_key(0, name) for name in ("second", "fifth")]
     assert result_order[-2:] == [final.call_key(0, name) for name in ("edit", "verify")]
+    if mode != "auto":
+        key = final.call_key(0, "edit")
+        assert final.approvals[key]["approved"] is False and key not in final.effects
 
 
 async def test_tool_hooks_keep_builtin_reads_serial(plan_host, request):

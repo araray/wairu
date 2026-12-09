@@ -483,7 +483,7 @@ def _usage_method(client):
 
 def native_tool_feedback_supported(client, mode: str = "auto") -> bool:
     """Check that the client can carry native call and result messages."""
-    if mode == "off":
+    if mode in ("off", "legacy"):
         return False
     try:
         from llmcore.models import Message
@@ -509,23 +509,11 @@ def coding_loop_from_config(section: Any, *, schema_budget: int | None = None) -
 
 
 def tool_role_mode_from_config(section: Any) -> str:
-    """Parse the ``[wairu.protocol] tool_role`` config guard (R-2).
-
-    ``"auto"`` (default) sends tool results back as native tool-role
-    messages when the llmcore backend supports them; ``"off"`` forces the
-    legacy user-role text path.  Missing/non-dict sections and unknown
-    values fall back to ``"auto"`` (unknown values with a warning).
-
-    Args:
-        section: The ``[wairu.protocol]`` config section (or anything).
-
-    Returns:
-        ``"auto"`` or ``"off"``.
-    """
+    """Select native when available, flattened coding feedback, or legacy text."""
     if not isinstance(section, dict):
         return "auto"
     value = str(section.get("tool_role", "auto")).strip().lower()
-    if value in ("auto", "off"):
+    if value in ("auto", "off", "legacy"):
         return value
     logger.warning("[wairu.protocol] tool_role=%r not recognized — using 'auto'", value)
     return "auto"
@@ -1066,6 +1054,11 @@ def _match_coding_runtime(runtime, expected, *, budgeted):
                      for version in versions]
     if "verifier_preflight" in runtime:
         versions += [{key: value for key, value in version.items() if key != "verifier_preflight"}
+                     for version in versions]
+    if runtime["native_feedback"] is False:
+        # A pending flat turn keeps the renderer that produced its recorded prefix.
+        versions += [{key: value for key, value in version.items() if key != "paired_flat_feedback"}
+                     if "paired_flat_feedback" in version else {**version, "paired_flat_feedback": 1}
                      for version in versions]
     for candidate in versions:
         digest = contract_digest(candidate)
@@ -2047,6 +2040,22 @@ def format_tool_result_content(tool_result: dict[str, Any], *, include_error_cod
     return f"Error: {prefix}{tool_result.get('error') or 'unknown error'}"
 
 
+def _format_paired_flat_feedback(calls, results, continuation, *, include_error_code):
+    if len(calls) != len(results):
+        raise UnsettledTurn("tool_feedback_mismatch", "A tool batch must have one result per call")
+    exchanges = []
+    for call, result in zip(calls, results):
+        if call["id"] != result["call_id"] or call["name"] != result["tool_name"]:
+            raise UnsettledTurn("tool_feedback_mismatch", "Tool feedback differs from its original call")
+        exchanges.append({
+            "call_id": call["id"], "tool": call["name"], "arguments": call["arguments"],
+            "ok": tool_outcome_ok(call["name"], result),
+            "content": format_tool_result_content(result, include_error_code=include_error_code),
+        })
+    payload = json.dumps(exchanges, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return f"Tool call results in proposal order (JSON):\n{payload}\n\n{continuation}"
+
+
 def _append_output_references(content, artifacts):
     for name, record in artifacts.items():
         if artifact_id := record.get("artifact_id"):
@@ -2342,10 +2351,10 @@ class ToolDispatcher:
             llmcore backend supports the tool-role protocol (feature-
             detected once: ``Message.tool_call_id``/``.tool_calls`` fields
             AND chat entries explicitly accepting ``extra_messages``).
-            ``"off"`` forces the legacy path: results flattened into a
-            single user-role text block
-            (:func:`format_tool_results_as_message`), which is also the
-            automatic fallback when detection fails.
+            ``"off"`` uses a user-role message, retaining paired call IDs
+            and arguments for coding batches. ``"legacy"`` selects the
+            original tool-name text blocks. Automatic fallback uses the
+            same format as ``"off"``.
         moderation: Optional :class:`~wairu.sessions.moderation.ModerationGuard`
             (SF-1).  When set, the dispatcher moderates the turn input BEFORE
             the first ``chat()`` (a BLOCK returns a :class:`ToolTurnResult`
@@ -2509,9 +2518,8 @@ class ToolDispatcher:
         # run, not any one llmcore session.
         self._usage_tally = UsageTally()
         # R-2: [wairu.protocol] tool_role guard ("auto" uses native tool-role
-        # feedback when llmcore supports it; "off" forces the legacy text
-        # path).  Support detection runs once, lazily, and is cached.
-        self._tool_role_mode = "off" if str(tool_role).strip().lower() == "off" else "auto"
+        # feedback when llmcore supports it). Support detection runs once and is cached.
+        self._tool_role_mode = tool_role_mode_from_config({"tool_role": tool_role})
         self._tool_role_support_cache: Optional[bool] = None
         # F12: whether the llmcore backend accepts ``extra_messages`` — the
         # channel image attachments ride on (an inline_images-carrying user
@@ -3855,6 +3863,8 @@ class ToolDispatcher:
         include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, *FLAT_TOOL_REPAIR_POLICIES)
         repair_flat_proposal = (self.coding_loop and host_validation_policy in FLAT_TOOL_REPAIR_POLICIES
                                 and not self.supports_native_tool_feedback())
+        paired_flat_feedback = (self.coding_loop and self._tool_role_mode != "legacy"
+                                and not self.supports_native_tool_feedback())
         start = 0
         output_redraft_policy = receipts.opened.get("output_limit_redraft") if receipts else None
         output_redraft = output_redraft_policy in OUTPUT_LIMIT_REDRAFT_POLICIES
@@ -3914,6 +3924,8 @@ class ToolDispatcher:
                 runtime["tool_limit_synthesis"] = synthesis_policy
             if host_validation_policy:
                 runtime["host_tool_validation"] = host_validation_policy
+            if paired_flat_feedback:
+                runtime["paired_flat_feedback"] = 1
             if worker_turn and worker_turn.opened.get("native_argument_repair_scope"):
                 runtime["native_argument_repair_scope"] = worker_turn.opened["native_argument_repair_scope"]
             if worker_turn and worker_turn.opened.get("native_argument_nested_repair_hint"):
@@ -3994,6 +4006,7 @@ class ToolDispatcher:
             native_read_advice_version = runtime.get("native_read_advice")
             literal_edit_feedback = runtime.get("literal_edit_feedback") == 1
             verifier_preflight = runtime.get("verifier_preflight") == 1
+            paired_flat_feedback = runtime.get("paired_flat_feedback") == 1
             if receipts.steps:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
@@ -5043,9 +5056,14 @@ class ToolDispatcher:
                     continuation += f"\n\n{check_hint}"
             if check_after_rejection:
                 continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
-            results_text = format_tool_results_as_message(
-                feedback_results, continuation=continuation, include_error_code=include_error_code,
-            )
+            if paired_flat_feedback and len(tool_calls) > 1:
+                results_text = _format_paired_flat_feedback(
+                    tool_calls, feedback_results, continuation, include_error_code=include_error_code,
+                )
+            else:
+                results_text = format_tool_results_as_message(
+                    feedback_results, continuation=continuation, include_error_code=include_error_code,
+                )
             if feedback_messages is not None:
                 request_text = continuation
                 request_options = {
@@ -8826,17 +8844,16 @@ class ToolDispatcher:
     def supports_native_tool_feedback(self) -> bool:
         """Whether the native tool-role feedback path may be used (R-2).
 
-        ``False`` immediately when the config guard is ``"off"``.  Otherwise
+        ``False`` immediately when the config guard is ``"off"`` or ``"legacy"``. Otherwise
         the llmcore backend is probed once (result cached): support requires
         BOTH the ``Message`` model advertising the ``tool_call_id`` /
         ``tool_calls`` fields AND every chat entry the dispatcher uses
         (``chat``, plus ``chat_with_usage`` when present) explicitly
         declaring the additive ``extra_messages`` keyword — a bare
         ``**provider_kwargs`` catch-all does not count.  Any probe failure
-        (old llmcore, uninspectable mock doubles) selects the legacy
-        user-role text path, which is byte-identical to pre-R-2 behavior.
+        (old llmcore, uninspectable mock doubles) selects flattened feedback.
         """
-        if self._tool_role_mode == "off":
+        if self._tool_role_mode != "auto":
             return False
         if self._tool_role_support_cache is None:
             self._tool_role_support_cache = native_tool_feedback_supported(self._llmcore)

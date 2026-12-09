@@ -14339,7 +14339,7 @@ The supported keys are `wairu.interactive.tui` and `tui_backend`,
 | `[wairu.darwin]` | `streaming`, `repl_routing`, `repl_max_iterations` (Darwin engine only) |
 | `[wairu.context]` | `enabled`, `max_context_tokens`, `max_history_turns`, `max_history_tokens` (lite-loop prompt bounding) |
 | `[wairu.resilience]` | `max_attempts`, `base_delay`, `max_delay` (retry/backoff for LLM calls) |
-| `[wairu.protocol]` | `tool_role` (`auto` native tool-role feedback / `off` legacy text) |
+| `[wairu.protocol]` | `tool_role` (`auto` prefers native, `off` flattens with paired call IDs for coding batches, `legacy` uses tool-name text blocks) |
 | `[wairu.moderation]` | `enabled`, `provider`, `fail_safe`, `default_action`, `default_threshold`, `[wairu.moderation.thresholds]` |
 | `[wairu.budget]` | `max_output_tokens`, `council_max_output_tokens`, `warn_tokens`, `warn_usd` |
 | `[wairu.project]` | `enabled`, `context_file`, `max_chars`, `git` (WAIRU.md injection + git awareness) |

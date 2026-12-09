@@ -223,9 +223,9 @@ max_delay = 30.0
 #   "auto" (default): use native tool-role messages (an assistant message
 #           carrying the round's tool_calls plus one role="tool" result per
 #           call, paired by tool_call_id) whenever the installed llmcore
-#           supports them; otherwise fall back to the legacy user-role text
-#           block automatically.
-#   "off":  always use the legacy user-role text block.
+#           supports them, or flatten the results into a user message.
+#   "off":  flatten results, keeping call IDs and arguments in coding batches.
+#   "legacy": use the original tool-name text blocks even for coding batches.
 tool_role = "auto"
 
 # "coding" keeps approved tools available on intermediate feedback requests
