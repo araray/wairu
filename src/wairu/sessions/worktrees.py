@@ -1273,7 +1273,8 @@ class Worktrees:
         limits = manifest.get("review_limits")
         patch = review_patch(self.origin, base, head, limits=limits)
         profile = manifest.get("reviewer_profile")
-        packet = review_packet(manifest["assignment"], base, head, patch, paths, touched, runs, profile, limits=limits)
+        packet = review_packet(manifest["assignment"], base, head, patch, paths, touched, runs, profile,
+                               limits=limits, verifier_profile=manifest.get("verification_profile"))
         recovery = manifest.get("recovered_draft")
         if recovery is None:
             return packet

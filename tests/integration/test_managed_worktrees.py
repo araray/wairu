@@ -740,13 +740,13 @@ def test_profile_counter_report_preserves_only_admitted_results(workspace, tmp_p
         ("missing", prelude + "assert not p.exists()", True),
         ("duplicate", prelude + f"p.write_text({duplicate!r})", True),
         ("symlink", prelude + "p.symlink_to('untrusted.json')", True),
-        ("failed", prelude + f"p.write_text({report!r}); raise SystemExit(3)", True),
+        ("failed", prelude + f"p.write_text({report!r}); print('private execution output'); raise SystemExit(3)", True),
     ]
     profile = tmp_path / "checks.toml"
     profile.write_text("version = 1\n" + "".join(
         f"\n[[checks]]\nname = {json.dumps(name)}\nargv = {json.dumps([sys.executable, '-c', script])}\ntimeout_seconds = 10\n"
         + ('report = "counters-v1"\n' if structured else "") for name, script, structured in checks
-    ))
+    ) + 'review_purpose = "Exercise the importer contract. token=fixture-value"\n')
     path = tmp_path / "candidate"
     assignment = command("create", path, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
     head = write_commit(path, "left.txt", "candidate\n")
@@ -759,6 +759,15 @@ def test_profile_counter_report_preserves_only_admitted_results(workspace, tmp_p
         assert (invalid["state"], invalid["report_error"]) == ("unavailable", "invalid")
     assert failed["state"] == "failed" and failed["counters"] == {"tests_passed": 2}
     assert not inherited.exists()
+    origin, journal = workspace
+    packet = Worktrees(journal, origin).council_packet(assignment["assignment"], assignment["base"], head, [])
+    received = {check["check"]: check for check in packet["verifications"]}
+    assert "review_purpose" not in received["legacy"] and "report_error" not in received["missing"]
+    assert received["failed"]["state"] == "failed" and received["failed"]["returncode"] == 3
+    assert received["failed"]["review_purpose"] == "Exercise the importer contract. token=[REDACTED]"
+    assert received["failed"]["counters"] == {"tests_passed": 2}
+    packed = json.dumps(packet)
+    assert "private execution output" not in packed and "fixture-value" not in packed
 
 
 def kill_before_verifier_receipt(origin, journal, args):

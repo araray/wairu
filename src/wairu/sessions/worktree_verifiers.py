@@ -19,6 +19,7 @@ _CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 ALL_DRAFT_CHECKS = "@all"
 COUNTER_REPORT = "counters-v1"
 COUNTER_REPORT_ENV = "WAIRU_VERIFIER_REPORT"
+_REVIEW_PURPOSE_BYTES = 320
 GOAL_DIAGNOSTICS = "diagnostics"
 _COUNTER_NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _REPORT_BYTES = 8192
@@ -112,13 +113,18 @@ def _profile_payload(document):
     fields = {"name", "argv", "timeout_seconds"}
     optional = {
         "report", "goal_feedback", "goal_baseline", "diagnostic_source_bytes",
-        "diagnostic_context_lines", "diagnostic_head_bytes", "diagnostic_bytes",
+        "diagnostic_context_lines", "diagnostic_head_bytes", "diagnostic_bytes", "review_purpose",
     }
     for check in checks:
         if not isinstance(check, dict) or not fields <= check.keys() <= fields | optional:
             raise ValueError("Each verifier check requires name, argv and timeout_seconds")
         if "report" in check and check["report"] != COUNTER_REPORT:
             raise ValueError("The verifier report must use counters-v1")
+        if "review_purpose" in check:
+            purpose = check["review_purpose"]
+            if (not isinstance(purpose, str) or not purpose.strip() or not purpose.isprintable()
+                    or len(purpose.encode()) > _REVIEW_PURPOSE_BYTES):
+                raise ValueError(f"Verifier review_purpose must be one printable line of at most {_REVIEW_PURPOSE_BYTES} bytes")
         if "goal_feedback" in check and check["goal_feedback"] != GOAL_DIAGNOSTICS:
             raise ValueError("Goal check feedback must use diagnostics")
         if "goal_baseline" in check and type(check["goal_baseline"]) is not bool:

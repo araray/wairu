@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 
 from wairu.git_environment import GitOutputLimit, read_git_output
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.session_redaction import redact_known_secrets
+from wairu.sessions.worktree_verifiers import COUNTER_REPORT, counter_evidence, format_verifier_counters
 
 if TYPE_CHECKING:
     from wairu.sessions.journal import SessionJournal
@@ -65,6 +67,12 @@ def worktree_council_summary(packet):
                      f" · original edit #{recovery['edit_receipt']}")
     for check in packet["verifications"]:
         lines.append(f"{check.get('check', check['executable'])} · {check['state']} · verification #{check['seq']}")
+        if purpose := check.get("review_purpose"):
+            lines.append(f"  {purpose}")
+        if counters := check.get("counters"):
+            lines.append(f"  {format_verifier_counters(counters)}")
+        if error := check.get("report_error"):
+            lines.append(f"  Structured report {error}")
     return lines
 
 
@@ -113,26 +121,37 @@ def review_patch(origin: Path, base: str, head: str, *, limits=None, path: str |
         raise ValueError("This review requires a UTF-8 textual diff") from exc
 
 
-def review_packet(assignment, base, head, diff, paths, touched, runs, profile=None, *, limits=None) -> dict:
+def _review_check(run, check):
+    receipt = {
+        "seq": run["seq"], "state": run["state"], "returncode": run["returncode"],
+        "timeout_seconds": run["timeout_seconds"],
+        "executable": Path(run["argv"][0]).name,
+        "argv_sha256": contract_digest({"argv": run["argv"]}),
+        **({"check": run["check"]} if "check" in run else {}),
+    }
+    if check is not None and "review_purpose" in check:
+        if (run["argv"] != check["argv"] or run["timeout_seconds"] != check["timeout_seconds"]
+                or run.get("report") != check.get("report")):
+            raise ValueError("The verifier receipt differs from its pinned check")
+        receipt["review_purpose"] = redact_known_secrets(check["review_purpose"])
+        if check.get("report") == COUNTER_REPORT:
+            receipt.update(counter_evidence(run))
+    return receipt
+
+
+def review_packet(assignment, base, head, diff, paths, touched, runs, profile=None, *, limits=None,
+                  verifier_profile=None) -> dict:
     try:
         for path in touched:
             path.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError("This review requires UTF-8 Git paths") from exc
+    checks = {check["name"]: check for check in (verifier_profile or {}).get("checks", ())}
     evidence = {
         "schema": WORKTREE_REVIEW_SCHEMA,
         "assignment": assignment, "base": base, "head": head,
         "paths": paths, "touched_paths": touched, "diff": diff,
-        "verifications": [
-            {
-                "seq": run["seq"], "state": run["state"], "returncode": run["returncode"],
-                "timeout_seconds": run["timeout_seconds"],
-                "executable": Path(run["argv"][0]).name,
-                "argv_sha256": contract_digest({"argv": run["argv"]}),
-                **({"check": run["check"]} if "check" in run else {}),
-            }
-            for run in runs
-        ],
+        "verifications": [_review_check(run, checks.get(run.get("check"))) for run in runs],
         **({"verification_round": runs[0]["round"], "profile_sha256": runs[0]["profile_sha256"]}
            if runs and "round" in runs[0] else {}),
         **({"reviewer_profile_sha256": profile["sha256"]} if profile else {}),
