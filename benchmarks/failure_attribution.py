@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -50,6 +50,9 @@ def grade(case, report, entry):
         else:
             lines.add(spans[location][0])
     verdict = report.get("recommendation") if seat.get("status") == "voted" else None
+    diagnostics = seat.get("provider_diagnostics") or {}
+    routes = diagnostics.get("routes", [])
+    native_input = [route["native_input"] for route in routes if "native_input" in route]
     return {
         "expected": case.expected, "verdict": verdict, "verdict_correct": verdict == case.expected,
         "cited_lines": sorted(lines), "decisive_lines": list(case.decisive_lines), "invalid_citations": invalid,
@@ -57,15 +60,16 @@ def grade(case, report, entry):
         "false_blame": case.expected == "contradicted" and verdict == "supported",
         "overclaimed_missing_evidence": case.expected == "insufficient" and verdict in ("supported", "contradicted"),
         "seat_status": seat.get("status"), "usage": seat.get("usage"),
+        "provider_failure": diagnostics.get("failure"), "native_input": native_input,
     }
 
 
-def run_case(args, shared_env, root, identifier, case):
+def run_case(args, shared_env, root, identifier, case, rubric):
     directory = root / identifier
     directory.mkdir()
     evidence = directory / "evidence.txt"
     evidence.write_text(case.evidence, encoding="utf-8")
-    (directory / "question.txt").write_text(f"Hypothesis: {case.hypothesis}\n\n{RUBRIC}\n", encoding="utf-8")
+    (directory / "question.txt").write_text(f"Hypothesis: {case.hypothesis}\n\n{rubric}\n", encoding="utf-8")
     env = {**shared_env, **replacement.isolated_environment(directory)}
     env.pop("PYTHONPATH", None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -146,6 +150,7 @@ def main():
     parser.add_argument("--seed", type=int, default=567)
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--expect-pack", help="Refuse a changed case pack before making provider calls.")
+    parser.add_argument("--rubric-file", type=Path, help="Replace the grading instructions sent to the reviewer.")
     args = parser.parse_args()
     if bool(args.config) != bool(args.route) or (args.dispatch and not args.config):
         parser.error("Use --config and --route together for provider runs.")
@@ -163,13 +168,16 @@ def main():
     random.Random(args.seed).shuffle(cases)
     indexed = [(f"case-{index:02d}", case) for index, case in enumerate(cases, 1)]
     packed = [{"id": identifier, **asdict(case)} for identifier, case in indexed]
-    digest = contract_digest({"rubric": RUBRIC, "cases": packed})
+    rubric = args.rubric_file.read_text(encoding="utf-8").strip() if args.rubric_file else RUBRIC
+    if not rubric:
+        parser.error("The review rubric must be nonempty.")
+    digest = contract_digest({"rubric": rubric, "cases": packed})
     if args.expect_pack and digest != args.expect_pack:
         parser.error("The rebuilt case pack differs from the expected digest.")
     root = args.output.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     write_json(root / "key.json", {"sha256": digest, "cases": packed})
-    write_json(root / "cards.json", {"rubric": RUBRIC, "cases": [
+    write_json(root / "cards.json", {"rubric": rubric, "cases": [
         {"id": identifier, "hypothesis": case.hypothesis, "rows": case.rows} for identifier, case in indexed
     ]})
     env = os.environ.copy()
@@ -181,14 +189,21 @@ def main():
     if args.config:
         args.config, args.wairu = args.config.resolve(strict=True), args.wairu.resolve(strict=True)
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            jobs = [pool.submit(run_case, args, env, root, identifier, case) for identifier, case in indexed]
-            reports = [job.result() for job in jobs]
+            jobs = [pool.submit(run_case, args, env, root, identifier, case, rubric) for identifier, case in indexed]
+            completed = {}
+            for job in as_completed(jobs):
+                row = job.result()
+                completed[row["id"]] = row
+                write_json(root / row["id"] / "result.json", row)
+            reports = [completed[identifier] for identifier, _ in indexed]
     else:
         reports = [{"id": identifier, "state": "frozen"} for identifier, _ in indexed]
     metrics = [row["grade"] for row in reports if "grade" in row]
     result = {
         "schema": "wairu.failure-attribution-benchmark.v1", "pack_sha256": digest, "route": args.route,
+        "cases_sha256": contract_digest(packed), "rubric_sha256": sha256(rubric.encode()).hexdigest(),
         "budget_limit_usd": str(usd * len(cases)) if args.config else None, "cases": reports,
+        "returned_verdicts": sum(row["verdict"] is not None for row in metrics),
         "verdicts_correct": sum(row["verdict_correct"] for row in metrics),
         "grounded_verdicts": sum(row["verdict_correct"] and row["grounded"] for row in metrics),
         "false_blame": sum(row["false_blame"] for row in metrics),
