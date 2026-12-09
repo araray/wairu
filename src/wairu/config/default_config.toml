@@ -288,7 +288,7 @@ tool_loop = "coding"
 # native_argument_repair_scope = "selected"  # use "full" to keep other tools in the catalog during a writer correction
 # focused_anchor_read_retry = true  # reopen one bounded read of the rejected edit's file in a focused Lite turn
 # focused_batch_anchor_read_retry = true  # include rejected literal replacements in native multi-file patches
-# focused_revision_read_retry = true  # also reopen a bounded read after a preflight revision mismatch
+# focused_revision_read_retry = true  # also reopen a bounded read for a stale, missing, or invalid patch revision
 # required_edit_opening_read_rounds = false  # set a nonnegative count to start fresh managed Lite writers with focused file tools
 
 # A positive schema token budget enables the Lite coding loop and loads

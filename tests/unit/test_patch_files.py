@@ -352,6 +352,27 @@ def test_preflight_rejects_failed_hunks_duplicate_targets_and_aliases(tmp_path, 
     assert first.read_text() == "one one"
 
 
+def test_invalid_revision_identifies_only_an_existing_patch_source(tmp_path, resolve, monkeypatch):
+    first, absent = tmp_path / "first", tmp_path / "absent"
+    first.write_text("before")
+    edits = [{"old": "before", "new": "after"}]
+
+    def refuse_full_read(*args):
+        pytest.fail("An unpinned patch must reject before reading the source bytes")
+
+    monkeypatch.setattr(patch_files._Target, "read", refuse_full_read)
+    for operation, recoverable in (
+        ({"path": str(first), "edits": edits}, str(first)),
+        ({"path": str(first), "delete": True, "expected_revision": "invalid"}, str(first)),
+        ({"path": str(absent), "edits": edits}, None),
+        ({"path": str(absent), "content": "after"}, None),
+    ):
+        with pytest.raises(patch_files.PatchRevisionRequired) as caught:
+            patch_files.prepare_files([operation], resolve)
+        assert caught.value.read_path == recoverable
+    assert first.read_text() == "before" and not absent.exists()
+
+
 async def test_unbound_native_handler_does_not_accept_a_patch():
     with pytest.raises(ValueError, match="requires the recorded workspace approval"):
         await BatchPatch(None, None).definition().handler(files=[])

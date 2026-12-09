@@ -49,7 +49,8 @@ from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WorkerCheckout, requi
 from wairu.sessions.tool_outcomes import (
     FOCUSED_ANCHOR_READ,
     FOCUSED_REVISION_READ,
-    FAILED_DRAFT_CUTOFF_REPAIR_POLICY,
+    FAILED_DRAFT_CUTOFF_REPAIR_POLICIES,
+    FOCUSED_PATCH_REVISION_POLICY,
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
@@ -453,6 +454,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 or body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds")) is None
             ):
                 raise ValueError("A focused revision read requires an admitted Lite read allowance")
+            if body.get("host_tool_validation") == FOCUSED_PATCH_REVISION_POLICY and (
+                body.get("focused_revision_read_retry") is not True or self.worker.engine is not None
+                or self.worker.checkout is None
+            ):
+                raise ValueError("Patch revision recovery requires an admitted focused Lite writer")
             if "focus_failed_draft" in body and (
                 body["focus_failed_draft"] is not True or self.worker.engine is not None
                 or self.worker.checkout is None or self.worker.draft_check is None
@@ -470,7 +476,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("A checked draft summary retry requires a direct buffered Lite writer")
             if "repair_failed_draft_after_cutoff" in body and (
                 body["repair_failed_draft_after_cutoff"] is not True
-                or body.get("host_tool_validation") != FAILED_DRAFT_CUTOFF_REPAIR_POLICY
+                or body.get("host_tool_validation") not in FAILED_DRAFT_CUTOFF_REPAIR_POLICIES
                 or body.get("tool_limit_synthesis") != CONTINUABLE_WORKER_SYNTHESIS_POLICY
                 or self.worker.engine is not None or self.worker.checkout is None or self.worker.draft_check is None
             ):
@@ -858,7 +864,9 @@ class RecordedWorkerTurn(CodingReceipts):
                 context["history_handoff"] = pin
         await self.add(
             "turn.opened", "", version=self._receipt_version(),
-            host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
+            host_tool_validation=(FOCUSED_PATCH_REVISION_POLICY if (
+                focused_revision_read_retry and focused_edits and self.worker.engine is None and self.worker.checkout is not None
+            ) else HOST_TOOL_VALIDATION_POLICY),
             **({
                 "repeated_tool_failure": REPEATED_TOOL_FAILURE_POLICY,
                 "record_buffered_finish_reason": True,

@@ -10797,6 +10797,13 @@ offers only editors. In `[wairu.subagents]`, set
 Use `0` for editors only or `false` to keep the usual tools. Wairu always
 leaves at least one round for an edit.
 
+If a focused `patch_files` call supplies a stale or unusable revision,
+Wairu can offer a single numbered read of the rejected source when there
+is room for both the read and a corrected edit. An omitted revision uses
+the same path. The patch still requires a fresh, complete proposal with
+the exact revision for each source. Set `focused_revision_read_retry = false`
+under `[wairu.protocol]` to disable this recovery for new turns.
+
 If a named draft check fails and the writer ends its turn with work
 remaining, Wairu carries that exact failure into the next focused repair
 turn. A repair that makes no new edit leaves the failed draft available

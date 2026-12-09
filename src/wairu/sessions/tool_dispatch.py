@@ -72,7 +72,7 @@ from wairu.sessions.private_council import council_effect, recorded_council_resu
 from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
-from wairu.plugins.patch_files import PatchAnchorMismatch, guard_directory_retry, observe_write_images
+from wairu.plugins.patch_files import PatchAnchorMismatch, PatchRevisionRequired, guard_directory_retry, observe_write_images
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, StaleProposalRevision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
 from wairu.sessions import correlation
@@ -241,6 +241,7 @@ from wairu.sessions.tool_outcomes import (
     FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     FOCUSED_ANCHOR_READ,
+    FOCUSED_PATCH_REVISION_POLICY,
     FOCUSED_REVISION_READ,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
@@ -1570,7 +1571,7 @@ def _validate_exclusive_group(calls, exclusive):
 
 def _validate_coding_group(
     calls: list[dict[str, Any]], catalog: dict[str, Any], *, schema_limits: bool = False,
-    schema_fields: bool = False, verifier_opening: dict | None = None,
+    schema_fields: bool = False, verifier_opening: dict | None = None, patch_revision_preflight: bool = False,
 ) -> None:
     """Validate every invocation against the advertised schema before permitting effects."""
     for position, call in enumerate(calls, 1):
@@ -1579,8 +1580,18 @@ def _validate_coding_group(
             raise _ToolProposalError(
                 f"call {position} requested a tool outside the advertised catalog", "unadvertised_tool", position,
             )
+        arguments = call["arguments"]
+        if patch_revision_preflight and len(calls) == 1 and call["name"] == PATCH_FILES:
+            # The local patch preflight still receives the original arguments and
+            # rejects an unpinned operand before producing an approval or write.
+            if isinstance(files := arguments.get("files"), list) and any(
+                isinstance(operand, dict) and "expected_revision" not in operand for operand in files
+            ):
+                arguments = {**arguments, "files": [
+                    {"expected_revision": "", **operand} if isinstance(operand, dict) else operand for operand in files
+                ]}
         try:
-            validate_tool_arguments(call["arguments"], schema, label=f"call {position}",
+            validate_tool_arguments(arguments, schema, label=f"call {position}",
                                     schema_limits=schema_limits, schema_fields=schema_fields)
         except ValueError as exc:
             error = _ToolProposalError(str(exc), "argument_schema", position)
@@ -1608,12 +1619,13 @@ def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _valid_retained_proposal(
     calls, *, catalog, exclusive, typed=False, schema_limits=False, schema_fields=False, verifier_opening=None,
+    patch_revision_preflight=False,
 ):
     try:
         group = extract_tool_calls({"message": {"tool_calls": calls}}, strict=True)
         _validate_exclusive_group(group, exclusive)
         _validate_coding_group(group, catalog, schema_limits=schema_limits, schema_fields=schema_fields,
-                               verifier_opening=verifier_opening)
+                               verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight)
     except _ToolProposalError as exc:
         if typed and valid_tool_proposal_issue(exc.issue):
             from llmcore.context.tool_feedback import ToolProposalIssue, ToolProposalIssueCode
@@ -4161,6 +4173,13 @@ class ToolDispatcher:
         focused_reader = next(
             (tool for tool in llmcore_tools or () if tool.name == "read_file_lines"), None,
         ) if focused_read_recovery else None
+        focused_patch = False
+        if focused_reader is not None and host_validation_policy == FOCUSED_PATCH_REVISION_POLICY:
+            definition, source = self._resolve_tool(PATCH_FILES, tool_entries)
+            patch = bound_patch(definition) if source is None else None
+            focused_patch = (
+                patch is not None and definition.requires_approval and patch.worker_checkout is worker_turn.worker.checkout
+            )
         tool_inventory = (
             self._tool_inventory_rows(tool_entries, deferred.definitions if deferred else ())
             if receipts and receipts.stream_category == "coding" else None
@@ -4260,10 +4279,14 @@ class ToolDispatcher:
                         except (OSError, ValueError) as exc:
                             raise UnsettledTurn("draft_check_changed", str(exc)) from exc
             focused_read_path = None
+            patch_revision_preflight = False
             if (
                 focused_reader is not None and llmcore_tools and not verifier_round and not tool_stall
                 and self._focused_edit_reader(tool_entries, worker_turn)
             ):
+                patch_revision_preflight = focused_patch and worker_turn.may_offer_focused_edit_read(
+                    _round, reason=FOCUSED_REVISION_READ,
+                )
                 focused_read_path = worker_turn.focused_edit_read_path(_round)
                 if focused_read_path:
                     schema = focused_reader.parameters
@@ -4359,6 +4382,7 @@ class ToolDispatcher:
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
                         exclusive=exclusive, typed=sdk_proposal_issues, schema_limits=schema_limits,
                         schema_fields=schema_fields, verifier_opening=verifier_opening,
+                        patch_revision_preflight=patch_revision_preflight,
                     )
                 try:
                     if self._worker_spend is not None:
@@ -4579,7 +4603,7 @@ class ToolDispatcher:
                     if strict and tool_calls:
                         _validate_coding_group(tool_calls, {t.name: t.parameters for t in llmcore_tools or []},
                                                schema_limits=schema_limits, schema_fields=schema_fields,
-                                               verifier_opening=verifier_opening)
+                                               verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight)
                 except ValueError as exc:
                     if cached:
                         raise UnsettledTurn(
@@ -6465,24 +6489,31 @@ class ToolDispatcher:
         return message
 
     def _focused_edit_feedback(self, entries, receipts, step, call, error):
-        if isinstance(error, StaleProposalRevision):
+        if not isinstance(receipts, RecordedWorkerTurn):
+            return None
+        if (isinstance(error, PatchRevisionRequired)
+                and receipts.opened.get("host_tool_validation") != FOCUSED_PATCH_REVISION_POLICY):
+            return None
+        if isinstance(error, (StaleProposalRevision, PatchRevisionRequired)):
             reason = FOCUSED_REVISION_READ
         elif isinstance(error, PatchAnchorMismatch):
             reason = FOCUSED_ANCHOR_READ
         else:
             return None
         if (
-            not isinstance(receipts, RecordedWorkerTurn)
-            or not receipts.focused_edit_read_candidate(step, call, error.read_path, reason=reason)
+            not receipts.focused_edit_read_candidate(step, call, error.read_path, reason=reason)
             or not self._focused_edit_reader(entries, receipts)
         ):
             return None
         if reason == FOCUSED_ANCHOR_READ:
             message = self._focused_anchor_message(f"No edits were applied. {error}", error.locations)
         else:
+            cause = (
+                "The existing patch source requires expected_revision."
+                if isinstance(error, PatchRevisionRequired) else "The file revision differs from the proposal."
+            )
             message = (
-                "The file revision differs from the proposal. No edit was applied. "
-                "One read_file_lines call is available next for the stale file. "
+                f"{cause} No edit was applied. One read_file_lines call is available next for the rejected source. "
                 "Read a small window at the intended edit, then use that file's current revision in a fresh proposal."
             )
         return {**tool_failure(reason, message), "focused_read_path": error.read_path}

@@ -36,6 +36,7 @@ MAX_FILES = 16
 MAX_BYTES = 4 * 1024 * 1024
 MAX_DIFF_BYTES = 64 * 1024
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
+_REVISION_REQUIRED = "Each patch file requires its exact expected_revision or absent"
 _PATCH_WRITER = Lock()
 _WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
 _DIRECTORY_RETRY_GUARD = ContextVar("wairu_directory_retry_guard", default=None)
@@ -49,6 +50,14 @@ class PatchAnchorMismatch(ValueError):
         super().__init__(message)
         self.read_path = read_path
         self.locations = locations
+
+
+class PatchRevisionRequired(ValueError):
+    """A patch source was proposed without a usable revision."""
+
+    def __init__(self, read_path: str | None):
+        super().__init__(_REVISION_REQUIRED)
+        self.read_path = read_path
 
 
 class PatchDirectoryBusy(ValueError):
@@ -462,6 +471,10 @@ def _read_operand(raw, expected, resolve, seen, root, *, allow_missing_parent=Fa
         raise ValueError(f"A patch file cannot also be a parent directory: {path}")
     seen.add(path)
     with _open_target(path, allow_missing_parent=allow_missing_parent) as target:
+        if expected is None:
+            with target.open_file() as (source, _):
+                exists = source is not None
+            raise PatchRevisionRequired(raw if exists else None)
         data, mode = (None, None) if target is None else target.read()
     if expected != ("absent" if data is None else byte_revision(data)):
         raise StaleProposalRevision(f"Stale file revision: {path}", raw if data is not None and reread_source else None)
@@ -489,17 +502,18 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
     prepared = []
     seen: set[Path] = set()
     size = 0
+    existing_actions = ({"edits"},) if legacy else ({"edits"}, {"delete"}, {"move_to"}, {"move_to", "edits"})
     for spec in files:
         if not isinstance(spec, dict):
             raise ValueError("A patch file requires a path")
         requested = spec.get("expected_revision")
         revision = canonical_file_revision(requested) if isinstance(requested, str) else ""
-        if revision != "absent" and not _REVISION.fullmatch(revision):
-            raise ValueError("Each patch file requires its exact expected_revision or absent")
         fields = set(spec) - {"path", "expected_revision"}
-        allowed = ({"content"},) if revision == "absent" else ({"edits"},)
-        if not legacy and revision != "absent":
-            allowed += ({"delete"}, {"move_to"}, {"move_to", "edits"})
+        if revision != "absent" and not _REVISION.fullmatch(revision):
+            if legacy or fields not in existing_actions:
+                raise PatchRevisionRequired(None)
+            revision = None
+        allowed = ({"content"},) if revision == "absent" else existing_actions
         if fields not in allowed:
             raise ValueError("Patch entry requires a creation, replacements, a deletion, or a move with optional replacements")
         create_parents = revision == "absent"
