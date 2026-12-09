@@ -1183,9 +1183,11 @@ def verify_rationale_citations(record, packet):
 
 def verify_quote_citation_bindings(record, packet, *, correct_offsets=False, deduplicate=False):
     """Reproduce the recorded quote bindings from the reply and the admitted grants."""
+    from wairu.sessions.council import _read_object
+
     corrections = []
     try:
-        reply = json.loads(record["response"])
+        reply = _read_object(record["response"])
         entries = {key: packet["entries"][key] for key in packet["seats"][record["seat"]]}
         claims = bind_citations(
             reply.get("citations", []), entries, entry_corrections=corrections,
