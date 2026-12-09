@@ -89,6 +89,8 @@ def managed_council(tmp_path, monkeypatch):
             if check := completion.get("check_response_format"):
                 expected.add("response_format")
                 check(body["response_format"])
+            elif completion.get("engine_reply") and "response_format" in body:
+                expected.add("response_format")
             if effort := completion.get("expected_effort"):
                 expected.add("reasoning")
                 assert body["reasoning"] == {"effort": effort}
@@ -384,6 +386,104 @@ def test_managed_roster_rejects_a_repriced_endpoint_then_publishes_its_exact_cha
         ("POST", "/api/v1/chat/completions"), ("GET", "/api/v1/generation"),
     ]
     assert "gen-council-fixture" not in json.dumps(memo)
+
+
+@pytest.mark.parametrize("cut", ["none", "pending-plan", "lost-think", "before-ballot-publication"])
+def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path, monkeypatch, cut):
+    from wairu.sessions.council_decision import model_identity
+    from wairu.sessions.journal import default_journal
+
+    invoke, _, budget, calls, _, _, completion = managed_council
+    with (tmp_path / "council.toml").open("a") as config:
+        config.write('\n[wairu.council]\ndarwin_planning_mode="first"\ndarwin_max_model_attempts=2\n')
+    completion.update(stream=True, canonical={MODEL: CANONICAL},
+                      supported_parameters=["max_tokens", "response_format", "structured_outputs"])
+    observed = []
+    advice = "Compare the byte projection against the admitted source."
+    ballot = json.dumps({"choice": "A", "rationale": "Check the receipt.", "strongest_objection": "Cost.",
+                         "verification": "Independently verify the receipt."})
+    journal = default_journal()
+
+    def respond(body):
+        prompt = body["messages"][-1]["content"]
+        if body["model"] == CRITIC:
+            observed.append("lite")
+            assert "darwin_advice" not in prompt and body["response_format"]["type"] == "json_schema"
+            return ballot
+        if prompt.startswith("{"):
+            observed.append("ballot")
+            assert json.loads(prompt)["darwin_advice"] == advice
+            assert body["response_format"]["type"] == "json_schema"
+            if cut == "before-ballot-publication":
+                with journal.transaction(write=True) as db:
+                    db.execute("""CREATE TRIGGER cut_council_ballot BEFORE INSERT ON events
+                        WHEN NEW.kind='seat.returned' AND json_extract(NEW.body,'$.record.seat')='engine'
+                        BEGIN SELECT RAISE(ABORT,'publication interrupted'); END""")
+            return ballot
+        assert "response_format" not in body and "tools" not in body
+        if "This hosted run has no tools" in body["messages"][0]["content"]:
+            observed.append("think")
+            if cut == "lost-think":
+                completion["stream_mode"] = "missing_done"
+            return f"Final Answer: {advice}"
+        observed.append("plan")
+        if cut == "pending-plan":
+            completion["account_statuses"] = [401]
+        return "Plan:\n1. Compare the admitted evidence."
+
+    completion["engine_reply"] = respond
+    run = (
+        "council", "run", "--budget", budget, "--guarded-stream", "--order", "fixed",
+        "--seat", f"reader=router-fixture:{CRITIC}", "--seat", f"engine=router-fixture:{MODEL}?engine=darwin",
+        "--question", "Which release decision does the receipt support?", "--option", "A", "--option", "B",
+        "--max-rounds", "1", "--structured-ballots",
+    )
+    preview = invoke(*run, "--preview-roster")
+    assert preview.exit_code == 0, preview.output
+    roster = json.loads(preview.stdout)["roster_preview"]
+    assert roster["seats"][1]["engine_descriptor"]["recovery"] == "phase_prefix"
+    result = invoke(*run, "--expect-roster", roster["sha256"])
+    if cut != "none":
+        assert result.exit_code != 0, result.output
+        [stream] = journal.streams(str(tmp_path), "council")
+        council_id = stream["id"]
+        if cut == "before-ballot-publication":
+            assert observed == ["lite", "plan", "think", "ballot"]
+            with journal.transaction(write=True) as db:
+                db.execute("DROP TRIGGER cut_council_ballot")
+        elif cut == "pending-plan":
+            assert observed == ["lite", "plan"]
+            status = invoke("council", "show", council_id)
+            assert status.exit_code == 0, status.output
+            [pending] = json.loads(status.stdout)["unconfirmed"]
+            assert pending["phase"]["name"] == "cognitive.plan"
+            assert pending["phase"]["accounting"] == "unknown" and pending["completion_saved"]
+        else:
+            assert observed == ["lite", "plan", "think"]
+            held = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
+            assert [row["state"] for row in held["attempts"]].count("unknown") == 1
+        result = invoke("council", "resume", council_id)
+        if cut == "lost-think":
+            assert result.exit_code == 2 and "unconfirmed outcome" in result.output
+            assert observed == ["lite", "plan", "think"]
+            return
+    assert result.exit_code == 0, result.output
+    memo = json.loads(result.stdout)
+    assert observed == ["lite", "plan", "think", "ballot"]
+    assert memo["recommendation"] == "A"
+    lite, darwin = memo["seats"]
+    assert lite["status"] == darwin["status"] == "voted"
+    assert model_identity(darwin) == ("openrouter", CANONICAL)
+    assert [phase["phase"] for phase in darwin["engine_phases"]] == ["cognitive.plan", "cognitive.think", "council.ballot"]
+    assert darwin["usage"]["total_tokens"] == 330
+    stats = invoke("council", "usage", memo["council_id"], "--round", "1", "--attempts")
+    assert stats.exit_code == 0, stats.output
+    attempts = json.loads(stats.stdout)["attempts"]
+    assert sorted(row["model_call"] for row in attempts if row["seat"] == "engine") == [1, 2, 3]
+    charged = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
+    assert charged["settled"] == 1428 and charged["held"] == 0 and len(charged["attempts"]) == 4
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM openrouter_council_completions").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("mode", ["missing_done", "missing_usage", "wrong_id", "wrong_header", "in_band_error", "after_usage"])

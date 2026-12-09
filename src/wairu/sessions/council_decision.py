@@ -167,7 +167,10 @@ def method_calls(method: str | None, seat_index: int, rounds: int) -> int:
 
 def model_identity(record: dict) -> tuple[str, str] | None:
     adapter, _, model = record["resolved"].partition(":")
-    if proof := record.get("openrouter_spend"):
+    proof = record.get("openrouter_spend")
+    if not proof and (phases := record.get("engine_phases")) and phases[-1]["phase"] == "council.ballot":
+        proof = phases[-1].get("managed_charge", {}).get("openrouter_spend")
+    if proof:
         return "openrouter", proof.get("billed_model") or record.get("reported_model") or model
     if VLLM_IDENTITY in record:
         proof = record[VLLM_IDENTITY]

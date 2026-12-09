@@ -196,6 +196,60 @@ async def read_managed_text_reply(ledger, budget, owner, started, requested, sea
     }
 
 
+def council_phase_owner(owner: str, number: int) -> str:
+    return f"{owner}/phase/{number}/"
+
+
+def _phase_has_attempt(ledger, budget, owner):
+    with ledger.journal.transaction() as db:
+        return ledger.has_owner_attempts(db, budget, owner)
+
+
+def _replayable_council_phases(ledger, budget, root, phases, seat):
+    for number, event in enumerate(phases, 1):
+        body = event["body"]
+        owner = council_phase_owner(root["body"]["budget_owner"], number)
+        if (body.get("budget_owner") != owner or body.get("model_call") != number
+                or event["seq"] <= root["seq"] or body.get("seat") != root["body"]["seat"]):
+            raise ValueError("The managed Darwin phase differs from its original Council seat")
+        saved = ledger.managed_text_completion(budget, owner, event["seq"])
+        if saved is None:
+            if _phase_has_attempt(ledger, budget, owner):
+                return False
+            continue
+        charge, completion = saved
+        if (charge["quote"] != seat["openrouter_quote"]
+                or completion["destination_revision"] != seat["destination_revision"]):
+            raise ValueError("The saved Darwin phase differs from its admitted destination or quote")
+        if (charge["state"] not in {"unknown", "settled", "overrun"}
+                or (charge.get("receipt") or {}).get("openrouter_cancelled")):
+            return False
+    return True
+
+
+async def recover_managed_council_phase(client, ledger, budget, owner, source, seat, timeout):
+    saved = await asyncio.to_thread(ledger.managed_text_completion, budget, owner, source)
+    if saved is None:
+        if await asyncio.to_thread(_phase_has_attempt, ledger, budget, owner):
+            return {"status": "reply_unconfirmed"}
+        return None
+    charge, _ = saved
+    if charge["state"] == "overrun":
+        return {"status": "budget_overrun"}
+    provider = client.get_provider(seat.instance) if charge["state"] == "unknown" else None
+    try:
+        reply = await read_managed_text_reply(
+            ledger, budget, owner, source, seat.target, seat.record(),
+            provider=provider, wait_seconds=timeout, read_accounting=provider is not None,
+        )
+    except OpenRouterReconciliationError:
+        return {"status": "accounting_pending"}
+    if reply is not None:
+        return reply
+    current, _ = await asyncio.to_thread(ledger.openrouter_attempt, budget, charge["id"])
+    return {"status": "budget_overrun" if current["state"] == "overrun" else "reply_unconfirmed"}
+
+
 async def recover_openrouter_council(review, *, config_path=None, session_keys=None, read_accounting=True):
     """Recover only the unfinished requests in the admitted revision and round."""
     writer = review.writer
@@ -217,6 +271,12 @@ async def recover_openrouter_council(review, *, config_path=None, session_keys=N
         if (not seat or not seat.get("openrouter_quote") or not body.get("budget_owner")
                 or body.get("round", body.get("for_round")) != boundary["round"]
                 or body.get("brief_revision") != boundary["brief_revision"]):
+            return
+        if seat.get("engine") == "darwin":
+            phases = [event for event in starts.values() if event["kind"] == "seat.phase_started"
+                      and event["body"].get("started_seq") == start["seq"]]
+            if await asyncio.to_thread(_replayable_council_phases, ledger, budget, start, phases, seat):
+                review.replayable_phase_roots.add(start["seq"])
             return
         owner = body["budget_owner"]
         guard = await asyncio.to_thread(ledger.bind, budget, owner)

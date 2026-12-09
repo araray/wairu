@@ -192,6 +192,7 @@ class CouncilReview:
     events: list[dict]
     writer: JournalWriter | None = None
     recovered: dict[tuple[str, str | None], RecoveredCouncilReply] = field(default_factory=dict)
+    replayable_phase_roots: set[int] = field(default_factory=set)
     prior_finding_links: dict[int, list[dict]] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
@@ -1000,15 +1001,29 @@ class CouncilReview:
             self.opened.get("budget_id") and (self.opened.get("generation_policy") or {}).get("verified_reply_max_bytes")
         )) and self.writer:
             report["pending_round_charges"] = self._pending_charges()
-            saved_owners = {charge["owner"] for charge in report["pending_round_charges"] if charge.get("completion_saved")}
+            charges = {charge["owner"]: charge for charge in report["pending_round_charges"]}
+            saved_owners = {owner for owner, charge in charges.items() if charge.get("completion_saved")}
             saved_starts = {
                 event["seq"] for event in self.eligible_events()
                 if event["kind"] in {"seat.started", "facilitator.started"}
                 and event["body"].get("budget_owner") in saved_owners
             }
+            phases = {
+                event["body"]["started_seq"]: event for event in self.eligible_events()
+                if event["kind"] == "seat.phase_started" and event["body"].get("budget_owner")
+            }
             for item in report["unconfirmed"]:
-                if item["started_seq"] in saved_starts:
+                original = item["started_seq"]
+                if original in saved_starts:
                     item["completion_saved"] = True
+                if phase := phases.get(original):
+                    body = phase["body"]
+                    charge = charges.get(body["budget_owner"])
+                    item["phase"] = {"started_seq": phase["seq"], "name": body["phase"],
+                                     "model_call": body["model_call"],
+                                     "accounting": charge["state"] if charge else "unreserved"}
+                    if charge and charge.get("completion_saved"):
+                        item["completion_saved"] = True
         if pause:
             report["pause"] = self.pause_receipt(pause)
             report.update(self.paused_slots())
@@ -1019,7 +1034,8 @@ class CouncilReview:
 
         owners = {
             event["body"]["budget_owner"] for event in self.pending_events()
-            if event["kind"] in {"seat.started", "facilitator.started"} and "budget_owner" in event["body"]
+            if event["kind"] in {"seat.started", "seat.phase_started", "facilitator.started"}
+            and "budget_owner" in event["body"]
         }
         if not owners or self.writer is None:
             return []
@@ -1167,7 +1183,8 @@ class CouncilReview:
                         raise ValueError("Queue recovery does not match a pending council request")
                     pending.pop(key, None)
         return [item for key, item in pending.items()
-                if key not in self.recovered or self.recovered[key].start["seq"] != item["started_seq"]]
+                if item["started_seq"] not in self.replayable_phase_roots
+                and (key not in self.recovered or self.recovered[key].start["seq"] != item["started_seq"])]
 
     @property
     def undispatched_retry(self) -> dict | None:

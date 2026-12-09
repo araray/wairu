@@ -915,7 +915,7 @@ class BudgetLedger:
             opening = db.execute(
                 """SELECT e.seq FROM events e JOIN streams s ON s.id=e.stream
                 WHERE e.stream=? AND s.workspace=? AND s.category='council'
-                AND e.kind IN ('seat.started','facilitator.started')
+                AND e.kind IN ('seat.started','seat.phase_started','facilitator.started')
                 AND json_extract(e.body,'$.budget_owner')=?
                 ORDER BY e.seq DESC LIMIT 1""", (stream, self.workspace, owner),
             ).fetchone()

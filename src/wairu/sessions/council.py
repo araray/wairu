@@ -146,8 +146,8 @@ class Seat:
         if self.engine not in ("lite", "darwin"):
             raise ValueError("Choose lite or darwin for a Council seat engine")
         if self.engine == "darwin":
-            if self.pool_name or self.openrouter_quote:
-                raise ValueError("Darwin Council seats require a single direct route without a managed provider quote")
+            if self.pool_name:
+                raise ValueError("Darwin Council seats require a single pinned route")
             if self.engine_limits is not None and (
                 not isinstance(self.engine_limits, dict) or self.engine_limits.keys() - _DARWIN_OPTIONS.values()
             ):
@@ -239,7 +239,7 @@ class Seat:
 
         descriptor = self.engine_descriptor
         if self.engine == "darwin":
-            available = participant_engine(llm, self.engine)
+            available = participant_engine(llm, self.engine, replayable=bool(self.openrouter_quote))
             if descriptor is not None and descriptor != available:
                 raise ValueError(f"Darwin engine changed since Council seat {self.name!r} was admitted")
             descriptor = available
@@ -2249,13 +2249,30 @@ async def deliberate(
     def check_managed_charge(db, record, seat):
         if seat is None or not seat.openrouter_quote:
             return
+        from wairu.sessions.openrouter_recovery import check_managed_text_charge, council_phase_owner
+
+        if seat.engine == "darwin":
+            phases = record.get("engine_phases", [])
+            terminal = record["status"] in {"voted", "abstained", "consulted", "invalid_ballot", "returned"}
+            if terminal and (not phases or phases[-1]["phase"] != "council.ballot"):
+                raise CouncilChargeChanged("The Darwin Council reply has no final ballot phase")
+            for number, phase in enumerate(phases, 1):
+                proof = phase.get("managed_charge")
+                if proof is None and phase["status"] != "returned":
+                    continue
+                owner = council_phase_owner(record["budget_owner"], number)
+                try:
+                    if phase["model_call"] != number or phase["usage"] != proof["usage"]:
+                        raise ValueError("The phase receipt does not match the reply")
+                    check_managed_text_charge(ledger, db, budget_id, owner, seat.record(), proof)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise CouncilChargeChanged("The recorded charge no longer confirms the Darwin phase") from exc
+            return
         proof = record.get("openrouter_spend")
         if proof is None and record["status"] not in {
             "voted", "abstained", "published", "invalid_ballot", "invalid_challenges", "returned",
         }:
             return
-        from wairu.sessions.openrouter_recovery import check_managed_text_charge
-
         try:
             check_managed_text_charge(ledger, db, budget_id, record["budget_owner"], seat.record(), record)
         except (KeyError, TypeError, ValueError) as exc:
@@ -2263,8 +2280,11 @@ async def deliberate(
 
     def record_managed_return(db, record, seat):
         check_managed_charge(db, record, seat)
-        if seat and seat.openrouter_quote:
-            ledger.discard_text_completions(db, budget_id, record["budget_owner"])
+        if seat and seat.openrouter_quote and (owner := record.get("budget_owner")):
+            if seat.engine == "darwin":
+                ledger.discard_text_completions(db, budget_id, f"{owner}/phase/", by_prefix=True)
+            else:
+                ledger.discard_text_completions(db, budget_id, owner)
 
     retain_verified_reply = (generation_policy or {}).get("verified_reply_max_bytes", 0) if budget_id and writer else 0
 
@@ -2593,6 +2613,7 @@ async def deliberate(
             attempt = attempts.get(("seat", seat.name), 1)
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
             hosted = seat.engine == "darwin"
+            hosted_managed = hosted and bool(seat.openrouter_quote)
             pins = []
             memory_changed = False
             if memory:
@@ -2711,13 +2732,39 @@ async def deliberate(
                     schedule = schedule_for(ordinals[seat.name])
                     if schedule is not None and type(started) is int:
                         schedule = replace(schedule, request_start_seq=started, track_dispatch=True)
+                    phase_owners = {}
 
                     async def request(prompt, instructions, source, schema):
                         start_kind = "seat.phase_started" if hosted else "seat.started"
-                        return await _ask(
-                            llm, seat, prompt, instructions, seat_seconds, guard, trace=None if memory else trace,
+                        request_guard, request_schedule = guard, schedule
+                        if hosted_managed:
+                            from wairu.sessions.openrouter_recovery import recover_managed_council_phase
+
+                            owner, operation = phase_owners[source]
+                            reply = await recover_managed_council_phase(
+                                llm, ledger, budget_id, owner, source, seat,
+                                min(seat_seconds, guard.accounting_wait_seconds),
+                            )
+                            if reply is not None:
+                                if operation != "council.ballot" and reply.get("finish_reason") == "length":
+                                    return {**reply, "status": "phase_output_limit"}
+                                return reply
+
+                            def admit_phase(db):
+                                (admit_memory if memory else admit_darwin)(db)
+                                if ledger.has_owner_attempts(db, budget_id, owner):
+                                    raise ValueError("This Darwin Council phase already has a spending attempt")
+
+                            request_guard = await asyncio.to_thread(
+                                ledger.bind, budget_id, owner, output_limit=budget_limit, attempt_limit=1,
+                                check_admission=admit_phase,
+                            )
+                            if schedule is not None:
+                                request_schedule = replace(schedule, request_start_seq=source)
+                        reply = await _ask(
+                            llm, seat, prompt, instructions, seat_seconds, request_guard, trace=None if memory else trace,
                             guarded_stream=guarded_stream, output_limit=output_limit or _LEGACY_OUTPUT_TOKENS,
-                            generation_policy=generation_policy, schedule=schedule,
+                            generation_policy=generation_policy, schedule=request_schedule,
                             trace_inputs=None if hosted else trace_inputs,
                             provider_capture=(record_provider_outcomes(writer, number - 1, source, start_kind=start_kind)
                                               if writer else None),
@@ -2726,21 +2773,37 @@ async def deliberate(
                                          "attempt": attempt, "seat": ordinals[seat.name],
                                          **({"phase_sequence": source} if hosted else {})},
                         )
+                        if hosted_managed:
+                            if reply["status"] == "budget_unconfirmed" or (
+                                reply["status"] == "returned" and not request_guard.openrouter_completion_staged
+                            ):
+                                return {**reply, "status": "reply_unconfirmed"}
+                            if operation != "council.ballot" and reply.get("finish_reason") == "length":
+                                return {**reply, "status": "phase_output_limit"}
+                        return reply
 
                     async def phase_event(kind, body):
-                        return await publish(
+                        if hosted_managed:
+                            from wairu.sessions.openrouter_recovery import council_phase_owner
+
+                            owner = council_phase_owner(guard.owner, body["model_call"])
+                            body = {**body, "budget_owner": owner}
+                        source = await publish(
                             f"phase:{number}:{seat.name}:{body['model_call']}:{kind}", f"seat.phase_{kind}",
                             {**body, "round": number, "seat": seat.name, "started_seq": started},
                         )
+                        if hosted_managed and kind == "started" and type(source) is int:
+                            phase_owners[source] = (owner, body["phase"])
+                        return source
 
                     reply = (await darwin_ballot(llm, seat, question, brief, seat_system, seat_seconds,
                                                  guard, request, phase_event, response_format) if hosted else
                              await request(brief, seat_system, started, response_format))
                 if memory_changed:
                     reply = {**reply, "status": "memory_changed"}
-                elif memory and reply["status"] == "returned" and not guard.admissions:
+                elif memory and reply["status"] == "returned" and not guard.admissions and not hosted_managed:
                     reply = {k: v for k, v in reply.items() if k != "response"} | {"status": "memory_unconfirmed"}
-            if reply["status"] in {"accounting_pending", "verified_reply_pending"}:
+            if reply["status"] in {"accounting_pending", "verified_reply_pending", "reply_unconfirmed"}:
                 return None
             if not recovered and catalog_policy == VLLM_IDENTITY_POLICY:
                 attach_vllm_identity(reply, seat, catalog_identities)
@@ -2775,7 +2838,9 @@ async def deliberate(
                     record[key] = feedback
             if memory:
                 record["findings_audience"] = "owner"
-                record["memory_admitted"] = pins if recovered or guard.admissions else []
+                record["memory_admitted"] = pins if recovered or guard.admissions or (
+                    hosted_managed and any("managed_charge" in phase for phase in reply.get("engine_phases", []))
+                ) else []
             if source_packet:
                 record["source_delivery"] = {
                     "status": "returned"

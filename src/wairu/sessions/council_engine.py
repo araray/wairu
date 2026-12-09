@@ -37,6 +37,7 @@ def _model_usage(calls):
 async def darwin_ballot(client, seat, question, brief, system, seat_seconds, guard, request, phase_event, response_format):
     phases = []
     latest = {"requested": seat.target, "resolved": None}
+    managed = bool(seat.openrouter_quote)
 
     async def send(prompt, instructions, started, response_format=None):
         nonlocal latest
@@ -45,6 +46,15 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
 
     async def observe(kind, body):
         if kind == "returned":
+            if managed and latest["status"] in {"accounting_pending", "reply_unconfirmed"}:
+                return None
+            if managed and "openrouter_spend" in latest:
+                body = {**body, "managed_charge": {
+                    key: latest[key] for key in (
+                        "budget_owner", "resolved", "usage", "configured_instance", "destination_revision",
+                        "reported_model", "openrouter_spend",
+                    )
+                }, "response_sha256": contract_digest(latest["response"])}
             phases.append(body)
         return await phase_event(kind, body)
 
@@ -53,8 +63,11 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
         material["darwin_advice"] = advice
         prompt = json.dumps(material, ensure_ascii=False)
         instructions = system + "\n\n" + _BALLOT_SYSTEM
+        inputs = {"prompt": prompt, "system": instructions}
+        if managed and response_format is not None:
+            inputs["response_format"] = response_format
         identity = {"engine": "darwin", "phase": "council.ballot", "model_call": len(phases) + 1,
-                    "input_sha256": contract_digest({"prompt": prompt, "system": instructions})}
+                    "input_sha256": contract_digest(inputs)}
         started = await observe("started", identity)
         if started is False:
             return "paused"
@@ -71,9 +84,14 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
             if status == "returned":
                 status = await vote(advice)
     except TimeoutError:
-        status = "budget_unconfirmed" if await guard.has_unconfirmed() else "timed_out"
+        status = "reply_unconfirmed" if managed else (
+            "budget_unconfirmed" if await guard.has_unconfirmed() else "timed_out"
+        )
 
     if status != "returned":
         latest.pop("response", None)
+    if managed:
+        latest.pop("openrouter_spend", None)
+        latest["budget_owner"] = guard.owner
     return {**latest, "status": status, "usage": _model_usage([row["usage"] for row in phases]),
             "engine": "darwin", "engine_phases": phases}
