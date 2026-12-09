@@ -800,9 +800,10 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         assert not packets
 
 
-@pytest.mark.parametrize("ending", ["ordinary", "step-limit", "tool-limit", "operator-blocker", "model-claimed-limit"])
+@pytest.mark.parametrize("ending", ["ordinary", "step-limit", "unmarked-step-limit", "tool-limit", "operator-blocker",
+                                     "model-claimed-limit"])
 def test_darwin_continuation_reuses_the_assignment_and_prior_read_across_a_cut(tmp_path, ending):
-    continuation_at_limit = ending in {"step-limit", "tool-limit"}
+    continuation_at_limit = ending in {"step-limit", "unmarked-step-limit", "tool-limit"}
     should_escalate = ending in {"operator-blocker", "model-claimed-limit"}
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
@@ -865,12 +866,18 @@ main()
                 if ending != "ordinary":
                     if ending != "model-claimed-limit":
                         assert not wire.get("tools") and "reason:" in text
+                    if ending == "unmarked-step-limit":
+                        return "Final Answer: Inspection completed. The proposed edit is still pending."
                     reason = ("Step budget exhausted before edits could be written. A follow-up should use the saved revision."
                               if ending != "operator-blocker" else
                               "The owner needs to decide which state name is compatible with the public API.")
                     return f"Final Answer: Inspection completed.\n\nNEEDS_ESCALATION: {reason}"
                 return "Final Answer: I inspected the state. The edit is still pending."
             if phase == 5:
+                if continuation_at_limit:
+                    assert {tool["function"]["name"] for tool in wire["tools"]} == {
+                        "patch_file", "edit_file", "patch_files",
+                    }
                 return "edit-in-continuation", "patch_file", {
                     "path": "source.txt", "old_string": "state=pending", "new_string": "state=approved",
                     "expected_revision": original_revision,
@@ -887,8 +894,8 @@ main()
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write("\n[wairu.swarm_darwin]\nturn_history_bytes=8192\n"
-                         "continue_after_limit=true\n")
-            if ending == "step-limit":
+                         "continue_after_limit=true\nscope_limit_continuation=true\n")
+            if ending in {"step-limit", "unmarked-step-limit"}:
                 stream.write("max_iterations=2\n")
             if ending in {"tool-limit", "operator-blocker"}:
                 stream.write("max_tool_attempts=1\nfinalize_on_tool_limit=true\n")
@@ -936,7 +943,8 @@ main()
         (0, "read_file_ranges"), (1, "patch_file"),
     ]
     reasons = [row["darwin_limit_reason"] for row in timeline["worker_events"] if "darwin_limit_reason" in row]
-    expected = {"ordinary": [], "step-limit": ["forced_finalize"] * 2, "tool-limit": ["tool_attempt_limit"] * 2}
+    expected = {"ordinary": [], "step-limit": ["forced_finalize"] * 2, "unmarked-step-limit": ["forced_finalize"] * 2,
+                "tool-limit": ["tool_attempt_limit"] * 2}
     assert reasons == expected[ending]
 
 

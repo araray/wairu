@@ -561,7 +561,7 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
 
 
 def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
-    from wairu.sessions.signals import worker_escalation, worker_reports_hosted_limit
+    from wairu.sessions.signals import worker_can_continue_after_hosted_limit
     from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
 
     pending = None
@@ -600,7 +600,9 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
                     pending = SAVED_ARGUMENT_REPAIR
                 if (pending is None and turn.opened.get("darwin_continuation_admitted")
                         and turn.closed.get("darwin_limit_reason")
-                        and worker_reports_hosted_limit(worker_escalation(turn.closed["response"]))):
+                        and worker_can_continue_after_hosted_limit(
+                            turn.closed["response"], allow_unmarked=bool(worker.engine.get("scope_limit_continuation")),
+                        )):
                     pending = SAVED_DARWIN_PHASE
             continue
         try:

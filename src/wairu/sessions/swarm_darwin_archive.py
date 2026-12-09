@@ -79,7 +79,7 @@ def darwin_turn_history(worker, iteration, question, max_bytes):
     messages = [Message.model_validate({**row, "id": f"{source['id']}:{index}"})
                 for index, row in enumerate(rows[2:], 2)]
     if not messages:
-        return question, ""
+        return question, "", False
     pages, excerpts, ranges = opening_worktree_read_evidence(
         worker.checkout, messages, messages, question, max_bytes // 2, batches=True,
     )
@@ -88,16 +88,18 @@ def darwin_turn_history(worker, iteration, question, max_bytes):
         "worktree_read_pages": pages, "worktree_read_excerpts": excerpts, "worktree_read_ranges": ranges,
     }
     try:
-        history, _ = _bounded_literal_extract(messages, max_bytes, **options)
+        history, retained = _bounded_literal_extract(messages, max_bytes, **options)
     except HandoffSizeExceeded:
         try:
-            history, _ = _archive_extract(
+            history, retained = _archive_extract(
                 messages, max_bytes, prioritize_worktree_reads=True,
                 archive_notice="Earlier observations may be omitted from this continuation.", **options,
             )
         except HandoffSizeExceeded:
-            history = ""
-    return question, history
+            return question, "", False
+    numbered_read = any("numbered_read" in quote or any("numbered_read" in item for item in quote.get("numbered_ranges", ()))
+                        for quote in retained)
+    return question, history, numbered_read
 
 
 def _public_rows(worker, iterations, prefix=(), *, start=0):

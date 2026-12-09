@@ -132,7 +132,7 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
-        "max_phase_input_tokens", "turn_history", "continue_after_limit",
+        "max_phase_input_tokens", "turn_history", "continue_after_limit", "scope_limit_continuation",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -184,6 +184,10 @@ def read_darwin_binding(binding):
         or ("follow_history" in binding and not _valid_follow_history(binding["follow_history"]))
         or ("turn_history" in binding and not _valid_turn_history(binding["turn_history"]))
         or ("continue_after_limit" in binding and binding["continue_after_limit"] is not True)
+        or ("scope_limit_continuation" in binding and (
+            binding["scope_limit_continuation"] is not True or not binding.get("continue_after_limit")
+            or "turn_history" not in binding
+        ))
         or ("tool_budget_guidance" in binding and not _valid_guidance(binding["tool_budget_guidance"]))
         or ("edit_tool_reserve" in binding and (
             not repairs or type(binding["edit_tool_reserve"]) is not int
@@ -333,6 +337,12 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
     continue_after_limit = config.get("continue_after_limit", False)
     if type(continue_after_limit) is not bool:
         raise ValueError("Set wairu.swarm_darwin.continue_after_limit to true or false")
+    scope_limit_continuation = config.get("scope_limit_continuation", False)
+    if type(scope_limit_continuation) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.scope_limit_continuation to true or false")
+    scope_limit_continuation = bool(
+        scope_limit_continuation and continue_after_limit and turn_history_bytes and _supports_reserved_edit_scope()
+    )
     evidence_paths = config.get("post_edit_evidence_paths", 0)
     if type(evidence_paths) is not int or evidence_paths < 0:
         raise ValueError("Set wairu.swarm_darwin.post_edit_evidence_paths to a nonnegative integer")
@@ -400,6 +410,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
         "descriptor": descriptor,
         **({"max_phase_input_tokens": input_limit} if input_limit else {}),
         **({"continue_after_limit": True} if continue_after_limit else {}),
+        **({"scope_limit_continuation": True} if scope_limit_continuation else {}),
         **({"phase_steering": True} if phase_steering else {}),
         **({"show_spend_availability": True} if guarded and show_spend else {}),
         **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
@@ -491,6 +502,11 @@ def _unreserved_tool_positions(receipts, binding, *, before=None):
 
 
 def _reserved_edit_decision(receipts, binding, step, operation):
+    if operation == "cognitive.think" and receipts.opened.get("darwin_limit_edit_focus") and not any(
+        ordinal < step and row["darwin_input"]["operation"] == "cognitive.think"
+        for ordinal, row in receipts.steps.items()
+    ):
+        return True
     return (
         bool(binding.get("scope_reserved_edit_decisions")) and operation == "cognitive.think"
         and _remaining_tool_positions(receipts, binding, before=step) > 0
@@ -1279,7 +1295,8 @@ async def run_darwin_worker(dispatcher, receipts):
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen redirected Darwin reads")
     if binding.get("narrow_edit_corrections") and "allowed_tools" not in HostedProposalRejection.model_fields:
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen narrowed Darwin corrections")
-    scope_edits = binding.get("scope_reserved_edit_decisions")
+    scope_limit = receipts.opened.get("darwin_limit_edit_focus")
+    scope_edits = scope_limit or binding.get("scope_reserved_edit_decisions")
     if scope_edits and not _supports_reserved_edit_scope():
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen scoped Darwin edit decisions")
     policy = {
@@ -1300,7 +1317,7 @@ async def run_darwin_worker(dispatcher, receipts):
         td for td, _ in entries if td.name in _TOOLS and dispatcher._is_tool_allowed(td.name)
     ])
     names = {tool.name for tool in tools}
-    if scope_edits and binding.get("apply_edit_tool_reserve") and not names & _WRITE_TOOLS:
+    if (scope_limit or (scope_edits and binding.get("apply_edit_tool_reserve"))) and not names & _WRITE_TOOLS:
         raise UnsettledTurn("tool_denied", "The required Darwin edit has no authorized editor")
     hooks = dispatcher._hooks
     redirect_readers = {}
@@ -1593,11 +1610,13 @@ async def run_darwin_worker(dispatcher, receipts):
         from wairu.sessions.swarm_darwin_archive import darwin_turn_history
 
         try:
-            question, history = await asyncio.to_thread(
+            question, history, numbered_read = await asyncio.to_thread(
                 darwin_turn_history, worker, receipts.iteration, question, history_policy["max_bytes"],
             )
         except ValueError as exc:
             raise UnsettledTurn("history_changed", str(exc)) from exc
+        if scope_limit and not numbered_read:
+            raise UnsettledTurn("history_changed", "Darwin continuation no longer has its admitted numbered source")
         question += "\n\n" + history_policy["guidance"]["text"]
         if history:
             question += "\n\nSettled evidence from the preceding Darwin turn:\n" + history

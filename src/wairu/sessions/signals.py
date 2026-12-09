@@ -100,7 +100,11 @@ def worker_can_continue_after_tool_limit(reason: str) -> bool:
     return not reason or _TOOL_LIMIT_ESCALATION_RE.match(reason) is not None
 
 
-def worker_reports_hosted_limit(reason: str | None) -> bool:
+def worker_can_continue_after_hosted_limit(text: str, *, allow_unmarked: bool = False) -> bool:
+    """Classify the report after the engine independently confirms its limit."""
+    reason = worker_escalation(text)
+    if reason is None:
+        return allow_unmarked and worker_completion(text) is None
     return bool(reason and (worker_can_continue_after_tool_limit(reason) or _HOSTED_LIMIT_ESCALATION_RE.match(reason)))
 
 

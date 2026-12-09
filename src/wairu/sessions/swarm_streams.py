@@ -477,6 +477,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 or not (self.worker.engine or {}).get("continue_after_limit")
             ):
                 raise ValueError("Darwin continuation requires its admitted worktree and engine policy")
+            if "darwin_limit_edit_focus" in body and (
+                body["darwin_limit_edit_focus"] is not True or self.iteration < 1 or self.worker.checkout is None
+                or not (self.worker.engine or {}).get("scope_limit_continuation")
+            ):
+                raise ValueError("Darwin edit focus requires an admitted continuation scope")
             if "checked_draft_summary_retry" in body and (
                 body["checked_draft_summary_retry"] is not True or not self.can_retry_checked_summary()
                 or body.get("record_buffered_finish_reason") is not True
@@ -906,7 +911,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    retry_argument_at_boundary=False, focused_anchor_read_retry=True, focused_revision_read_retry=True,
                    focused_batch_anchor_read_retry=True,
                    focused_batch_revision_read_retry=True,
-                   required_edit_opening_read_rounds=None) -> None:
+                   required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
         if type(retry_checked_summary) is not bool:
@@ -967,6 +972,7 @@ class RecordedWorkerTurn(CodingReceipts):
                     CONTINUABLE_WORKER_SYNTHESIS_POLICY if can_continue else WORKER_TOOL_LIMIT_SYNTHESIS_POLICY
                 ),
             } if self.worker.engine is None else {}),
+            **({"darwin_limit_edit_focus": True} if darwin_limit_edit_focus else {}),
             **({"darwin_continuation_admitted": True} if (
                 can_continue and self.worker.checkout is not None and (self.worker.engine or {}).get("continue_after_limit")
             ) else {}),

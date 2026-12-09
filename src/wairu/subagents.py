@@ -59,9 +59,9 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.signals import (
     strip_worker_control_tokens,
+    worker_can_continue_after_hosted_limit,
     worker_can_continue_after_tool_limit,
     worker_escalation,
-    worker_reports_hosted_limit,
     worker_requested_file_edit_access,
 )
 from wairu.sessions.spending import BudgetGuard
@@ -723,6 +723,7 @@ class SubagentRunner:
         repair_input = None
         repair_focus = False
         retrying_boundary_argument = False
+        focus_darwin_edit = False
         edit_retry_limit = (
             self._recorded_worker.required_edit_retry_turns
             if has_worktree_editor and self._recorded_worker and self._recorded_worker.engine is None
@@ -769,6 +770,7 @@ class SubagentRunner:
                         retrying_boundary_argument=retrying_boundary_argument,
                         previous_edit=edit_recorded if edit_retry_limit else None,
                         require_unchanged_checkout=require_unchanged_checkout,
+                        focus_darwin_edit=focus_darwin_edit,
                         edit_focus_read_rounds=(
                             focus_reads if focused_repair_turn or (edit_retries and not edit_recorded) else None
                         ),
@@ -777,6 +779,7 @@ class SubagentRunner:
                     repair_focus = False
                     retrying_boundary_argument = False
                     require_unchanged_checkout = False
+                    focus_darwin_edit = False
                 else:
                     turn = await dispatcher.run_turn(
                         message, instruction,
@@ -903,9 +906,15 @@ class SubagentRunner:
                 and turns < iteration_limit
                 and (can_continue_after_cutoff or reported_missing_editor)
             )
-            if (escalation is not None and turn.darwin_limit_reason and has_worktree_editor
-                    and turn_admission.get("darwin_continuation_admitted") and turns < iteration_limit):
-                continue_after_limit = worker_reports_hosted_limit(escalation)
+            scoped_darwin_continuation = bool((self._recorded_worker.engine or {}).get("scope_limit_continuation")) if (
+                self._recorded_worker and turn.darwin_limit_reason
+            ) else False
+            continue_darwin = (
+                not complete and turn.darwin_limit_reason and has_worktree_editor
+                and turn_admission.get("darwin_continuation_admitted") and turns < iteration_limit
+                and worker_can_continue_after_hosted_limit(text, allow_unmarked=scoped_darwin_continuation)
+            )
+            continue_after_limit = continue_after_limit or continue_darwin
             if continue_after_limit:
                 escalate = False
             if required_reads and complete:
@@ -1032,7 +1041,13 @@ class SubagentRunner:
             if text.strip():
                 result.summary = strip_worker_control_tokens(text) if continue_after_limit else text.strip()
             message = self._continuation
-            if continue_after_limit or (turn.tool_round_limit_reached is not None and focused_continuation):
+            if continue_darwin and scoped_darwin_continuation:
+                message = ("Darwin reached its per-turn limit. Continue on the admitted worktree. "
+                           "Use the settled source to make the next authorized edit before inspecting again. "
+                           "Read a new page only if the required anchor or its current revision is missing. "
+                           "Verify the change once applied.")
+                focus_darwin_edit = not edit_recorded
+            elif continue_after_limit or (turn.tool_round_limit_reached is not None and focused_continuation):
                 from wairu.integrations.grimoire_runtime import bundled_runtime
 
                 message = bundled_runtime().render(
@@ -1083,7 +1098,7 @@ class SubagentRunner:
     async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix,
                                         iteration_limit, repair_input=None, protocol=None, edit_focus_read_rounds=None,
                                         retrying_boundary_argument=False, previous_edit: bool | None = None,
-                                        require_unchanged_checkout: bool = False):
+                                        require_unchanged_checkout: bool = False, focus_darwin_edit: bool = False):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -1183,11 +1198,22 @@ class SubagentRunner:
 
                     instance = route.instance or route.provider
                     retry_buffered = isinstance(self._llmcore.get_provider(instance), VLLMProvider)
+                scope_darwin_edit = False
+                engine = self._recorded_worker.engine or {}
+                if (focus_darwin_edit and engine.get("scope_limit_continuation")
+                        and (self._checkout.edit_baseline or self._checkout.binding.get("checkpoint"))
+                        and await asyncio.to_thread(self._checkout.matches_required_edit_baseline)):
+                    from wairu.sessions.swarm_darwin_archive import darwin_turn_history
+
+                    _, _, scope_darwin_edit = await asyncio.to_thread(
+                        darwin_turn_history, self._recorded_worker, iteration, prompt, engine["turn_history"]["max_bytes"],
+                    )
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
                     output_limit=output_limit, response_token_reserve=reserve,
                     edit_focus_read_rounds=edit_focus_read_rounds,
+                    darwin_limit_edit_focus=scope_darwin_edit,
                     required_edit_opening_read_rounds=opening_reads,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
