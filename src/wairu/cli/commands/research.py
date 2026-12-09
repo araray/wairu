@@ -199,7 +199,7 @@ async def _resume_research(
                 raise ValueError("Resume this research delivery with its original engine.")
             if skip_unknown_effect is not None:
                 raise ValueError("No unresolved invocation matches --skip-unknown-effect.")
-            await _finish_research_delivery(manager, delivery, resumed=True)
+            await _finish_research_delivery(manager, delivery, config_path=config, resumed=True)
             return
         plan, report, evidence = restore_research_plan(
             state, topic, output=output, evidence_output=evidence_output, retain=retain,

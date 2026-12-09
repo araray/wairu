@@ -968,6 +968,7 @@ async def _run_autonomous(
                 report_path=final_output_path, report=report, evidence_path=evidence_output, evidence=evidence,
                 evidence_summary=receipt, retain=retain_artifacts, answer=last_response, stop_reason=stop_reason,
                 workspace=str(Path.cwd().resolve()), session_id=session.session_id,
+                corpus_retirement=session.research_corpus_retirement() if stop_reason == "goal_complete" else None,
             )
             saved_paths = state_mgr.state.extra["research_run"]
             if (delivery["report_path"], delivery["evidence_path"]) != (saved_paths["output"], saved_paths["evidence_output"]):
@@ -979,8 +980,6 @@ async def _run_autonomous(
                 extra={"checkpoint_phase": RESEARCH_DELIVERY_PHASE, "research_delivery": delivery,
                        "stop_reason": stop_reason, "execution_engine": session.execution_engine},
             )
-            if stop_reason == "goal_complete":
-                await session.finish_research_corpus()
 
         # Display final status
         goal_status = session.get_goal_status() if session else None
@@ -1014,7 +1013,7 @@ async def _run_autonomous(
         )
 
         if delivery is not None:
-            await _finish_research_delivery(state_mgr, delivery)
+            await _finish_research_delivery(state_mgr, delivery, config_path=config, session=session)
             return
 
         if final_output_path is not None:
@@ -1238,7 +1237,9 @@ async def _publish_saved_darwin_completion(
     await state_mgr.reset()
 
 
-async def _finish_research_delivery(state_mgr: Any, delivery: dict, *, resumed: bool = False) -> None:
+async def _finish_research_delivery(
+    state_mgr: Any, delivery: dict, *, config_path: Path | None, session: Any = None, resumed: bool = False,
+) -> None:
     from wairu.sessions.research_delivery import clear_research_delivery, publish_research_delivery
 
     await publish_research_delivery(delivery, workspace=str(Path.cwd().resolve()), session_id=state_mgr.state.session_id)
@@ -1258,6 +1259,19 @@ async def _finish_research_delivery(state_mgr: Any, delivery: dict, *, resumed: 
         retained = delivery["catalog"]
         console.print(f"Retained research artifacts · {retained}\n"
                       f"wairu artifact list research {retained} --tui", markup=False)
+    if delivery["stop_reason"] == "goal_complete":
+        if (retirement := delivery.get("corpus_retirement")) is not None:
+            from wairu.sessions.research_retirement import retire_research_corpus
+
+            try:
+                await retire_research_corpus(retirement, config_path=config_path, session_id=state_mgr.state.session_id)
+            except Exception as exc:
+                logger.debug("Research retirement failed (%s)", type(exc).__name__)
+                console.print("[yellow]Research delivery is saved. Corpus cleanup is pending. "
+                              "Check the original vector storage configuration and retry with --resume.[/yellow]")
+                return
+        elif session is not None:
+            await session.finish_research_corpus()
     await clear_research_delivery(state_mgr, delivery)
 
 

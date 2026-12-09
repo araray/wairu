@@ -31,6 +31,7 @@ def seal_research_delivery(
     *, topic: str, report_path: Path | None, report: bytes | None,
     evidence_path: Path | None, evidence: bytes | None, evidence_summary: dict | None,
     retain: bool, answer: str, stop_reason: str | None, workspace: str, session_id: str,
+    corpus_retirement: dict | None = None,
 ) -> dict:
     report_path = report_path.expanduser().resolve() if report_path is not None else None
     if evidence_path is not None:
@@ -56,6 +57,8 @@ def seal_research_delivery(
         "answer": answer,
         "stop_reason": stop_reason,
     }
+    if corpus_retirement is not None:
+        delivery["corpus_retirement"] = corpus_retirement
     return {**delivery, "digest": contract_digest(delivery)}
 
 

@@ -229,6 +229,16 @@ class ResearchPlugin(WairuPlugin):
         self._retain_for_recovery = False
         await self._cleanup_collection()
 
+    def corpus_retirement(self) -> dict | None:
+        if self._keep_collection or not (self._collection_created or self._reopen_collection):
+            return None
+        config = getattr(self._llmcore, "config", None)
+        if config is None:
+            return None
+        from wairu.sessions.research_retirement import research_retirement
+
+        return research_retirement(config, self._run_id)
+
     def capture_web_fetch(self, response: dict) -> None:
         self._web_evidence.capture(response)
 
@@ -824,7 +834,7 @@ class _SemantiscanResearchCorpus:
 
     async def delete(self) -> None:
         self._ensure_backends()
-        await self._api.delete_collection(self.collection)
+        await self._api.delete_collection(self.collection, force=True)
 
 
 __all__ = ["ResearchPlugin"]

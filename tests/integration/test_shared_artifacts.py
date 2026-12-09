@@ -599,6 +599,108 @@ main()
         assert verify_research_receipt(second_receipt)["passages"] == receipt["passages"]
 
 
+@pytest.mark.parametrize("boundary", ["sealed", "deleted", "keep"])
+def test_research_retires_only_its_completed_corpus_without_a_provider(tmp_path, boundary):
+    chromadb = pytest.importorskip("chromadb")
+    pytest.importorskip("bs4")
+    from chromadb.config import Settings
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    source = root / "field-notes.html"
+    source.write_text("<html><body><article><h1>Station notes</h1>"
+                      "<p>The coastal station recorded a reading of eight bars of pressure.</p>"
+                      "</article></body></html>")
+    storage = root / "vectors"
+    client = chromadb.PersistentClient(str(storage), settings=Settings(anonymized_telemetry=False))
+    client.create_collection("unrelated-study")
+    provider = Script()
+    provider.answer = lambda _body: (
+        ("ingest-document", "research_ingest", {"source": str(source)}) if len(provider.requests) == 1
+        else "Final Answer: The coastal station recorded eight bars of pressure."
+    )
+    launcher = """
+import os
+import sys
+from semantiscan.adapters import llmcore_adapter
+from semantiscan.adapters.standalone import SimpleEmbedder
+from wairu.cli.commands import fly
+from wairu.sessions import research_retirement
+
+boundary = sys.argv.pop(1)
+def adapters(core):
+    return {"storage": llmcore_adapter.LLMCoreVectorStoreAdapter(core), "embedder": SimpleEmbedder(dim=32)}
+llmcore_adapter.create_adapters_from_llmcore = adapters
+
+if boundary == "deleted":
+    retire = research_retirement.retire_research_corpus
+    async def cut(*args, **kwargs):
+        await retire(*args, **kwargs)
+        os._exit(86)
+    research_retirement.retire_research_corpus = cut
+else:
+    async def cut(*args, **kwargs):
+        os._exit(86)
+    fly._finish_research_delivery = cut
+
+from wairu.cli.main import main
+main()
+"""
+    topic = "Summarize the imported station reading."
+    report = root / "report.md"
+    with replacement.serve(provider) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["NO_PROXY"] = "127.0.0.1"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(
+            replacement.MODEL, "gpt-4.1-mini",
+        ).replace(
+            'default_provider="deepseek"', 'default_provider="openai"',
+        ).replace(
+            '[providers.deepseek]', '[providers.openai]\ntransport="httpx"',
+        ).replace('thinking="disabled"', 'responses_api="never"').replace(
+            '[storage.vector]\ntype=""', f'[storage.vector]\ntype="chromadb"\npath={json.dumps(str(storage))}',
+        ) + f"\n[wairu.research]\ningest = true\nkeep_collection = {str(boundary == 'keep').lower()}\n")
+        base = ["--config", str(profile), "research", topic]
+
+        def invoke(*args):
+            return subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=45)
+
+        killed = invoke(sys.executable, "-c", launcher, boundary, *base,
+                        "--depth", "shallow", "--engine", "darwin", "--max-iterations", "1", "--output", str(report))
+        assert killed.returncode == 86, killed.stdout + killed.stderr
+        assert len(provider.requests) == 2 and not provider.failures
+        [checkpoint] = Path(env["XDG_DATA_HOME"], "wairu", "state", "fly").glob("*.json")
+        extra = json.loads(checkpoint.read_bytes())["extra"]
+        delivery = extra["research_delivery"]
+        assert delivery["stop_reason"] == "goal_complete"
+        collection = extra["research_corpus"]["collection"]
+        assert (delivery.get("corpus_retirement") is None) == (boundary == "keep")
+
+        def names(store):
+            return {getattr(item, "name", str(item)) for item in store.list_collections()}
+
+        assert (collection in names(client)) == (boundary != "deleted")
+        profile_text = profile.read_text().replace("api_key=", "unused_key=")
+        resume = [*CLI, *base, "--resume"]
+        if boundary == "sealed":
+            alternate_path = root / "alternate"
+            alternate = chromadb.PersistentClient(str(alternate_path), settings=Settings(anonymized_telemetry=False))
+            alternate.create_collection(collection)
+            profile.write_text(profile_text.replace(json.dumps(str(storage)), json.dumps(str(alternate_path))))
+            pending = invoke(*resume)
+            assert pending.returncode == 0 and "Corpus cleanup is pending" in pending.stdout
+            assert names(alternate) == {collection} and collection in names(client)
+            assert checkpoint.exists() and "eight bars" in report.read_text()
+        profile.write_text(profile_text)
+        recovered = invoke(*resume)
+        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+        assert "Recovered the saved research delivery" in recovered.stdout
+        assert not checkpoint.exists() and "eight bars" in report.read_text()
+        assert len(provider.requests) == 2 and not provider.failures
+        assert names(client) == ({"unrelated-study", collection} if boundary == "keep" else {"unrelated-study"})
+
+
 def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeypatch):
     from wairu.host.service import HostService
     from wairu.sessions import tool_artifacts

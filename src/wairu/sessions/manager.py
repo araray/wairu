@@ -736,6 +736,12 @@ class AutonomousSession:
         if callable(finish):
             await finish()
 
+    def research_corpus_retirement(self) -> dict | None:
+        """Get the terminal cleanup target from the active study plugin."""
+        plugin = self._plugin_registry.get("research") if self._plugin_registry is not None else None
+        describe = getattr(plugin, "corpus_retirement", None)
+        return describe() if callable(describe) else None
+
     def _log_budget_warnings(self) -> None:
         """Log each newly crossed ``[wairu.budget]`` threshold once (F12)."""
         if self._budget_watcher is None:
