@@ -36,6 +36,37 @@ def prompts(request):
     return "\n".join(row["content"] for row in request["body"]["messages"] if isinstance(row.get("content"), str))
 
 
+def test_goal_manager_decomposes_through_the_installed_llmcore_facade(tmp_path):
+    provider = Script()
+    provider.answer = lambda _body: json.dumps([{"description": STEP}])
+    launcher = """
+import asyncio
+import json
+import sys
+from llmcore import LLMCore
+from llmcore.autonomous.goals import GoalManager, GoalStore
+
+async def run():
+    async with await LLMCore.create(config_file_path=sys.argv[1]) as core:
+        manager = GoalManager(GoalStore(sys.argv[2]), llm_provider=core)
+        await manager.initialize()
+        goal = await manager.set_primary_goal(sys.argv[3], auto_decompose=True)
+        steps = [(await manager.get_goal(key)).description for key in goal.sub_goal_ids]
+        print(json.dumps(steps))
+
+asyncio.run(run())
+"""
+    with replacement.serve(provider) as endpoint:
+        root, env, _ = study(tmp_path, endpoint)
+        result = subprocess.run([sys.executable, "-c", launcher, str(tmp_path / "wairu.toml"),
+                                 str(root / "goals.json"), TOPIC], cwd=root, env=env,
+                                capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == [STEP]
+    request, = provider.requests
+    assert TOPIC in prompts(request) and not request["body"].get("tools")
+
+
 @pytest.mark.parametrize("constrained", [False, True])
 def test_lite_plan_is_visible_and_uses_the_research_budget(tmp_path, constrained):
     provider = Script()
