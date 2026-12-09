@@ -646,3 +646,119 @@ ProcessJobsPlugin.get_tools = older_tools
         assert code == 0 and not timed_out, error.decode()
         assert json.loads(output)["response"] == "No tools needed."
         assert len(script.requests) == previous + 1 and not script.failures
+
+
+@pytest.mark.parametrize("tool_rounds", [1, 3], ids=["eager-only", "with-discovery"])
+def test_schema_budget_validates_the_admitted_catalog_after_an_upgrade(tmp_path, tool_rounds):
+    pytest.importorskip("openai")
+    from benchmarks import replacement as fixture
+    from llmcore.context.budgeting import estimate_tool_schema_tokens
+    from llmcore.tokens import EstimateCounter
+
+    import wairu
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    evidence = "The original reader finished exactly once."
+    (workspace / "evidence.txt").write_text(evidence + "\n")
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.schema_sizes = []
+
+        def answer(self, request):
+            messages, tools = request["messages"], request.get("tools", ())
+            self.schema_sizes.append(estimate_tool_schema_tokens(tools, counter=EstimateCounter()))
+            names = {item["function"]["name"]: item["function"] for item in tools}
+            if tools:
+                assert set(names["read_file_lines"]["parameters"]["properties"]) == {"path", "offset", "limit"}
+                assert ("find_tools" in names) == (tool_rounds > 1)
+            if result := fixture.native_feedback(messages, "pre-upgrade-read"):
+                assert evidence in result[-1][1]
+                return "Verified the earlier read."
+            return "pre-upgrade-read", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+
+    older_host = """
+import os
+from wairu.cli.main import main
+from wairu.plugins.builtin.files import FilesPlugin
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.tool_dispatch import _catalog_before_column_reads
+
+current_tools = FilesPlugin.get_tools
+def older_tools(self):
+    return _catalog_before_column_reads(current_tools(self))
+FilesPlugin.get_tools = older_tools
+
+save = CodingReceipts.add_call
+async def stop_after_read(self, kind, step, wire_id, **body):
+    await save(self, kind, step, wire_id, **body)
+    if kind == "tool.result" and wire_id == "pre-upgrade-read":
+        os._exit(75)
+CodingReceipts.add_call = stop_after_read
+main()
+"""
+    higher_estimate = """
+from llmcore.context import budgeting
+from wairu.cli.main import main
+
+estimate = budgeting.estimate_tool_schema_tokens
+def revised_estimate(*args, **kwargs):
+    return estimate(*args, **kwargs) + 1
+budgeting.estimate_tool_schema_tokens = revised_estimate
+main()
+"""
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        args = ["--config", str(tmp_path / "wairu.toml"), "--output-format", "json", "--provider", "deepseek",
+                "--model", fixture.MODEL, "--allowed-tools", "edit_file,run_command"]
+        open_turn = ["--record-turn", "--max-tool-rounds", str(tool_rounds), "-p", "Read the saved evidence."]
+        entry = Path(sys.executable).with_name("wairu")
+
+        def launch(*options, driver=None):
+            command = sys.executable if driver else entry
+            prefix = ("-c", driver) if driver else ()
+            code, timed_out, output, error = fixture.invoke(command, [*prefix, *args, *options], env, workspace, 60)
+            assert not timed_out, error.decode()
+            return code, output, error
+
+        def opening_floor(*, old):
+            code, output, error = launch(*open_turn, "--tool-schema-budget", "1", driver=older_host if old else None)
+            assert code == 1, error.decode()
+            stopped = json.loads(output)
+            assert stopped["state"] == "tool_schema_budget_exceeded"
+            return int(re.search(r"need (\d+) estimated tokens", stopped["detail"])[1])
+
+        budget = opening_floor(old=True)
+        assert opening_floor(old=False) > budget
+        code, output, _ = launch(*open_turn, "--tool-schema-budget", str(budget))
+        assert code == 1 and json.loads(output)["state"] == "tool_schema_budget_exceeded"
+        assert not script.requests
+
+        code, _, error = launch(*open_turn, "--tool-schema-budget", str(budget), driver=older_host)
+        assert code == 75, error.decode()
+        identifier = re.search(r"Recorded coding turn ([a-f0-9]{32})", error.decode())[1]
+        code, output, _ = launch("--resume-turn", identifier, driver=higher_estimate)
+        refused = json.loads(output)
+        assert code == 1 and refused["state"] == "tool_schema_budget_exceeded"
+        assert f"need {budget + 1} estimated tokens" in refused["detail"]
+        assert len(script.requests) == 1
+        code, output, error = launch("--resume-turn", identifier)
+        assert code == 0, (output.decode(), error.decode())
+        assert json.loads(output)["response"] == "Verified the earlier read."
+        assert len(script.requests) == len(script.schema_sizes) == 2 and not script.failures
+        assert max(script.schema_sizes) <= budget
+
+        from wairu.sessions.coding_receipts import CodingReceipts
+        from wairu.sessions.journal import SessionJournal
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        saved_turn = CodingReceipts(journal, str(workspace), identifier)
+        saved_turn.load()
+        assert saved_turn.opened["tool_schema_budget"] == budget
+        assert saved_turn.closed and len(saved_turn.results) == 1

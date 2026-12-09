@@ -230,8 +230,8 @@ schema estimate with `/context PROMPT` or `--preview-context` in a headless
 launch. `wairu turn show TURN_ID` reports the recorded budget. A resumed turn
 uses its original ceiling and resumes its recorded `find_tools` selections.
 If Wairu recognizes an older catalog after an upgrade, the saved turn uses
-that catalog under the current tool grants. Newly added tools are available
-to new turns.
+that catalog under the current tool grants and checks it against the recorded
+ceiling. Newly added tools are available to new turns.
 
 Native Lite prompts use the admitted tool schemas as their catalog. The
 `wairu/tools/native_guidance` Grimoire spell supplies concise workspace and

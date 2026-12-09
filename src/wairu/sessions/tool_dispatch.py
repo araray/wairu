@@ -3127,11 +3127,18 @@ class ToolDispatcher:
         return []
 
     def _deferred_catalog(self, entries, max_tool_rounds, *, schema_budget=0):
+        deferred, budget_error = self._plan_deferred_catalog(entries, max_tool_rounds, schema_budget=schema_budget)
+        if budget_error:
+            raise budget_error
+        return deferred
+
+    def _plan_deferred_catalog(self, entries, max_tool_rounds, *, schema_budget):
+        """Build a catalog for contract matching and report an eager schema overflow."""
         if max_tool_rounds == 0:
-            return None
+            return None, None
         candidates = self._deferred_candidates(entries, max_tool_rounds, schema_budget=schema_budget)
         if not schema_budget:
-            return DeferredTools(candidates, self._is_tool_allowed) if candidates else None
+            return (DeferredTools(candidates, self._is_tool_allowed) if candidates else None), None
 
         from llmcore.context.budgeting import estimate_tool_schema_tokens
         from llmcore.tokens import EstimateCounter
@@ -3149,11 +3156,13 @@ class ToolDispatcher:
         deferred = DeferredTools(candidates, self._is_tool_allowed, fits=fits) if candidates else None
         if deferred:
             eager.extend(convert_tools_to_llmcore([deferred.definition()]))
-        if not fits([]):
-            floor = estimate_tool_schema_tokens(eager, counter=counter)
-            raise UnsettledTurn("tool_schema_budget_exceeded", f"The required tool schemas need {floor} estimated tokens. "
-                               f"The configured tool schema budget is {schema_budget}.")
-        return deferred
+        floor = estimate_tool_schema_tokens(eager, counter=counter)
+        if floor > schema_budget:
+            return deferred, UnsettledTurn(
+                "tool_schema_budget_exceeded", f"The required tool schemas need {floor} estimated tokens. "
+                f"The configured tool schema budget is {schema_budget}.",
+            )
+        return deferred, None
 
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
@@ -3765,8 +3774,18 @@ class ToolDispatcher:
             # A pinned schema budget preserves the user's budgeted catalog:
             # only the implicitly added local range reader is dropped here.
             tool_entries = [(td, source) for td, source in tool_entries if not _implicit_builtin_range_reader(td)]
+        expected_runtime = None
+        if receipts:
+            previous_attempt = recovered[0] if recovered else receipts.provider_attempt
+            previous_completion = (previous_attempt or {}).get("completion") or {}
+            expected_runtime = (receipts.steps[max(receipts.steps)]["runtime"] if receipts.steps else
+                                previous_completion.get("runtime"))
         advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
-        deferred = self._deferred_catalog(tool_entries, max_tool_rounds, schema_budget=schema_budget)
+        deferred, opening_budget_error = self._plan_deferred_catalog(
+            tool_entries, max_tool_rounds, schema_budget=schema_budget,
+        )
+        if opening_budget_error and not expected_runtime:
+            raise opening_budget_error
         search = deferred.definition() if deferred else None
         resumed_worker = bool(worker_inbox and worker_inbox.checkpoint)
         if deferred:
@@ -3960,12 +3979,6 @@ class ToolDispatcher:
                 else:
                     runtime["budgeted_route"] = self._member_route.record()
             runtime_digest = contract_digest(runtime)
-            previous_attempt = recovered[0] if recovered else receipts.provider_attempt
-            previous_completion = (previous_attempt or {}).get("completion") or {}
-            expected_runtime = (
-                receipts.steps[max(receipts.steps)]["runtime"] if receipts.steps else
-                previous_completion.get("runtime")
-            )
             if expected_runtime and repair_tools:
                 prior_contract = {key: value for key, value in runtime.items() if key != "tool_proposal_repair"}
                 if match := _match_coding_runtime(prior_contract, expected_runtime, budgeted=bool(receipts.budget_id)):
@@ -3982,12 +3995,15 @@ class ToolDispatcher:
                 if match is not None:
                     exclusive.discard(PATCH_FILES)
             if match is not None:
+                if opening_budget_error:
+                    raise opening_budget_error
                 runtime, runtime_digest = match
             elif expected_runtime:
                 offered_names = {td.name for td in advertised}
                 for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_waits):
                     prior_names = {td.name for td in prior}
                     prior_contract = {**runtime, "system": prior_prompt}
+                    hidden = set()
                     if deferred:
                         hidden = prior_names & deferred.definitions.keys()
                         if hidden:
@@ -4006,7 +4022,7 @@ class ToolDispatcher:
                         runtime, runtime_digest = match
                         exclusive = prior_exclusive
                         tool_entries = _bind_recovered_tool_definitions(tool_entries, prior)
-                        if deferred:
+                        if deferred or opening_budget_error:
                             sources = {td.name: source for td, source in tool_entries}
                             deferred = self._deferred_catalog(
                                 [(td, sources[td.name]) for td in prior if td is not search],
