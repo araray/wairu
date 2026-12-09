@@ -1377,6 +1377,94 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
     assert not script.failures
 
 
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "buffered"])
+def test_installed_fly_replays_completed_answer_after_process_death(tmp_path, streaming):
+    import stat
+    import subprocess
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+
+    first = "Private fixture answer [bold] with literal brackets."
+    last = "End of completed answer ✓"
+    answer = "\n".join([first, *["An artifact is finished." for _ in range(100)], last])
+    goal = "Complete the fixture. " + "Verify the outcome. " * 11 + "Original goal suffix."
+    script = Script()
+    script.answer = lambda _body: f"Final Answer: <think>Private reasoning</think>{answer}"
+    state = tmp_path / "fly.json"
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["NO_PROXY"] = "127.0.0.1"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(replacement.MODEL, "gpt-4.1-mini").replace(
+            'default_provider="deepseek"', 'default_provider="openai"',
+        ).replace('[providers.deepseek]', '[providers.openai]\ntransport="httpx"')
+            .replace('thinking="disabled"', 'responses_api="never"') + (
+            f'\n[autonomous.state]\npath={json.dumps(str(state))}\n'
+            f'[wairu.darwin]\nstreaming={str(streaming).lower()}\n'
+        ))
+        base = ["--config", str(profile)]
+        fly = ["fly", goal, "--engine", "darwin", "--max-iterations", "3", "--no-warm-up"]
+        cut = """
+import os
+from wairu.cli.commands import fly
+from wairu.cli.main import app
+
+fly._display_completion = lambda *args, **kwargs: os._exit(86)
+app()
+"""
+
+        def invoke(*args, cwd=tmp_path):
+            return subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+
+        crashed = invoke(sys.executable, "-c", cut, *base, *fly)
+        assert crashed.returncode == 86, crashed.stdout + crashed.stderr
+        requests = len(script.requests)
+        assert requests > 0 and not script.failures
+        assert all(request["body"]["model"] == "gpt-4.1-mini" for request in script.requests)
+        checkpoint = state.read_bytes()
+        saved = json.loads(checkpoint)
+        assert saved["phase"] == "completion_ready"
+        assert saved["extra"]["darwin_completion"]["answer"].endswith(answer)
+        assert "Private reasoning" not in saved["extra"]["darwin_completion"]["answer"]
+        assert stat.S_IMODE(state.stat().st_mode) == 0o600
+
+        # A completion is local: recovery does not need the original key,
+        # provider, or unused spend, and never publishes to another workspace.
+        profile.write_text(profile.read_text().replace("api_key=", "unused_key="))
+        status = invoke(str(entry), *base, "status", "--fly", "--json")
+        assert status.returncode == 0, status.stderr
+        public = json.loads(status.stdout)
+        assert (public["phase"], public["stop_reason"]) == ("completion_ready", "goal_complete")
+        assert public["budget_cost_usd"] == saved["total_cost_usd"] > 0
+        assert "Private fixture" not in status.stdout and "End of completed answer" not in status.stdout
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        wrong_goal = ["fly", goal.replace("Original", "Changed"), *fly[2:]]
+        for refused, message in (
+            (invoke(str(entry), *base, *fly), "completed answer pending"),
+            (invoke(str(entry), *base, *wrong_goal, "--resume"), "original goal"),
+            (invoke(str(entry), *base, *fly, "--resume", cwd=foreign), "original workspace"),
+        ):
+            assert refused.returncode != 0 and message in refused.stdout + refused.stderr
+        assert state.read_bytes() == checkpoint
+
+        recovered = invoke(str(entry), *base, *fly, "--resume", "--max-cost", "0")
+        assert recovered.returncode == 0, (recovered.stdout, recovered.stderr)
+        assert first in recovered.stdout and last in recovered.stdout
+        assert "Recovered the completed Darwin answer" in recovered.stdout
+        assert len(script.requests) == requests
+        assert not state.exists()
+
+        empty = invoke(str(entry), *base, *fly, "--resume")
+        assert empty.returncode != 0 and "No Fly checkpoint is available" in empty.stdout + empty.stderr
+        assert len(script.requests) == requests
+
+
 @pytest.mark.parametrize("crash_point", ["during", "after", "post-image", "shell-exit", "earlier-effects"])
 def test_fly_darwin_recovers_effect_checkpoint_after_process_death(tmp_path, monkeypatch, darwin_provider, crash_point):
     import os

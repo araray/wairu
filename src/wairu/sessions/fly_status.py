@@ -82,7 +82,7 @@ def _checkpoint_summary(state: dict, workspace: str, owner: str) -> dict:
         "iteration": iteration,
         "phase": phase,
         "updated_at": _timestamp(state.get("updated_at")),
-        "stop_reason": _label(extra.get("stop_reason")) if phase == "stopped" else None,
+        "stop_reason": _label(extra.get("stop_reason")) if phase in ("stopped", "completion_ready") else None,
         "total_tokens_used": _counter(state.get("total_tokens_used", 0)),
         "budget_cost_usd": nonnegative_usd(state.get("total_cost_usd", 0)),
         "effects": {

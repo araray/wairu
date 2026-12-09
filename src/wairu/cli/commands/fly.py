@@ -36,6 +36,7 @@ from wairu.config import fly_checkpoint_path, read_fly_config
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FLY_ATTEMPTS, FlyDarwinAttempts
 from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
+from wairu.sessions.journal import contract_digest
 from wairu.tui.components import display_error
 
 logger = logging.getLogger(__name__)
@@ -349,26 +350,7 @@ async def _run_autonomous(
     # Display constraints
     _display_constraints(max_iterations, max_hours, max_cost, deadline)
 
-    # F5: smart-route the goal to a model tier at intake. Config-gated
-    # ([wairu.router] enabled=false by default); --model auto opts in for
-    # this run; an explicit --provider/--model always wins (never routed).
-    cfg = early_config if early_config is not None else read_fly_config(config)
-    from wairu.router import is_auto_model
-
-    explicit_pin = provider is not None or (model is not None and not is_auto_model(model))
-    provider, model, route_decision = _apply_smart_router(goal, provider, model, cfg)
-    if route_decision is not None:
-        console.print(f"[dim]{route_decision.note}[/dim]")
-
-    # F7: a persona's model tier forces the model unless the user pinned
-    # --provider/--model explicitly (same precedence as F5 routing). Applied
-    # after routing so the persona's tier wins over goal classification.
-    provider, model = _apply_persona_tier(
-        persona, provider, model, cfg, explicit_pin=explicit_pin
-    )
-
-    # Initialize session manager
-    session_manager = SessionManager(config_path=config)
+    session_manager = None
     session = None
     heartbeat = None
     state_mgr = _create_state_manager(config_path=config)
@@ -376,6 +358,8 @@ async def _run_autonomous(
     execution_engine = _resolve_execution_engine(engine, early_config, config)
     warm_up_enabled = _resolve_warm_up(warm_up, early_config, config)
     checkpoint = ExitStack()
+    # Research output and artifact publication has a separate lifecycle.
+    recover_completion = not (research or final_output_path or evidence_output or retain_artifacts)
 
     try:
         effects = None
@@ -395,6 +379,13 @@ async def _run_autonomous(
                     resume_state = prev_state
                     if not engine:
                         execution_engine = previous_extra.get("execution_engine") or execution_engine
+                    if prev_state.phase == "completion_ready":
+                        await _publish_saved_darwin_completion(
+                            state_mgr, prev_state, goal, execution_engine, dry_run, skip_unknown_effect,
+                        )
+                        return
+                elif not dry_run and prev_state.phase == "completion_ready":
+                    raise ValueError("Fly has a completed answer pending. Use --resume with the original goal.")
                 elif not dry_run and isinstance(pending := previous_extra.get("darwin_effect"), dict) and (
                     pending.get("state") in ("started", "unknown")
                 ):
@@ -424,7 +415,18 @@ async def _run_autonomous(
         if not resume and not dry_run and callable(getattr(type(state_mgr), "start_fresh", None)):
             state_mgr.start_fresh()
 
-        # Create autonomous session
+        # Route only goals that still need a runtime. Explicit pins beat the
+        # persona tier, which in turn beats automatic goal classification.
+        from wairu.router import is_auto_model
+
+        cfg = early_config if early_config is not None else read_fly_config(config)
+        explicit_pin = provider is not None or (model is not None and not is_auto_model(model))
+        provider, model, route_decision = _apply_smart_router(goal, provider, model, cfg)
+        if route_decision is not None:
+            console.print(f"[dim]{route_decision.note}[/dim]")
+        provider, model = _apply_persona_tier(persona, provider, model, cfg, explicit_pin=explicit_pin)
+
+        session_manager = SessionManager(config_path=config)
         session = await session_manager.create_autonomous_session(
             goal=goal,
             provider=provider,
@@ -583,6 +585,7 @@ async def _run_autonomous(
                     handle_signal=handle_signal,
                     start_iteration=iteration,
                     start_cost=total_cost,
+                    recover_completion=recover_completion,
                 )
                 iteration = outcome["iteration"]
                 total_cost = outcome["total_cost"]
@@ -642,14 +645,6 @@ async def _run_autonomous(
                                     console.print(
                                         f"\n[green]✓ Solver: goal complete — {pre_decision.reason}[/green]"
                                     )
-                                    if state_mgr is not None:
-                                        try:
-                                            await state_mgr.reset()
-                                        except Exception as exc:
-                                            logger.debug(
-                                                "State reset failed (non-fatal): %s",
-                                                exc,
-                                            )
                                     break
                                 if pre_decision.action == SolverAction.ABORT:
                                     stop_reason = "solver_abort"
@@ -688,15 +683,28 @@ async def _run_autonomous(
                         # that finished the goal.
                         response_text = result.get("response") or ""
                         display_text = _strip_think_blocks(response_text)
+                        completion_ready = (
+                            recover_completion and not use_wairu_solver and _darwin_completed(result)
+                        )
+                        if completion_ready:
+                            await _checkpoint_darwin_completion(
+                                state_mgr, session, iteration, goal, result,
+                                display_text or last_response, pricing_available,
+                            )
                         if display_text:
                             progress.print(
                                 Panel(
-                                    display_text,
+                                    Text(display_text),
                                     title=f"[bold]Iteration {iteration}[/bold]",
                                     border_style="blue",
                                 )
                             )
                             last_response = display_text
+
+                        if completion_ready:
+                            stop_reason = "goal_complete"
+                            console.print("\n[green]✓ Goal completed![/green]")
+                            break
 
                         # --- Solver post-iteration hook ---
                         if solver is not None and solver_state is not None:
@@ -714,14 +722,6 @@ async def _run_autonomous(
                                     result["goal_complete"] = True
                                     stop_reason = "goal_complete"
                                     console.print(f"\n[green]✓ Solver: {post_decision.reason}[/green]")
-                                    if state_mgr is not None:
-                                        try:
-                                            await state_mgr.reset()
-                                        except Exception as exc:
-                                            logger.debug(
-                                                "State reset failed (non-fatal): %s",
-                                                exc,
-                                            )
                                     break
 
                                 # Solver did NOT accept completion — clear the
@@ -808,12 +808,6 @@ async def _run_autonomous(
                         if result.get("goal_complete", False):
                             stop_reason = "goal_complete"
                             console.print("\n[green]✓ Goal completed![/green]")
-                            # Reset state on successful completion
-                            if state_mgr is not None:
-                                try:
-                                    await state_mgr.reset()
-                                except Exception as exc:
-                                    logger.debug("State reset failed (non-fatal): %s", exc)
                             break
 
                         # Check if escalation needed
@@ -940,6 +934,8 @@ async def _run_autonomous(
             )
             console.print(f"Retained research artifacts · {retained}\n"
                           f"wairu artifact list research {retained} --tui", markup=False)
+        if state_mgr is not None and stop_reason == "goal_complete":
+            await state_mgr.reset()
 
     except DarwinStop as stop:
         raise ValueError(stop.detail or stop.reason) from None
@@ -953,7 +949,8 @@ async def _run_autonomous(
         try:
             if session is not None:
                 await session.close()
-            await session_manager.close()
+            if session_manager is not None:
+                await session_manager.close()
         finally:
             checkpoint.close()
 
@@ -1049,6 +1046,7 @@ async def _checkpoint_autonomous_state(
     cost_usd: float = 0.0,
     error: bool = False,
     stop_reason: Optional[str] = None,
+    completion: dict[str, Any] | None = None,
 ) -> None:
     """Persist one best-effort autonomous state checkpoint."""
     result_data = result or {}
@@ -1062,6 +1060,8 @@ async def _checkpoint_autonomous_state(
         extra["checkpoint_phase"] = phase
         if stop_reason:
             extra["stop_reason"] = stop_reason
+        if completion is not None:
+            extra["darwin_completion"] = completion
 
         await state_mgr.checkpoint(
             session_id=getattr(session, "session_id", None),
@@ -1078,7 +1078,54 @@ async def _checkpoint_autonomous_state(
             error=error,
         )
     except Exception as exc:
+        if completion is not None:
+            raise ValueError("Could not save the completed Darwin answer.") from exc
         logger.debug("State checkpoint failed (non-fatal): %s", exc)
+
+
+def _darwin_completed(result: dict[str, Any]) -> bool:
+    return bool(result.get("goal_complete")) and result.get("stop_reason") in (None, "goal_complete")
+
+
+async def _checkpoint_darwin_completion(
+    state_mgr: Any, session: Any, iteration: int, goal: str, result: dict[str, Any],
+    answer: str, pricing_available: bool,
+) -> None:
+    await _checkpoint_autonomous_state(
+        state_mgr, session=session, iteration=iteration, phase="completion_ready",
+        goal=goal, solver=None, result=result, tokens_used=_checkpoint_tokens(result),
+        cost_usd=result.get("cost", 0.0), stop_reason="goal_complete",
+        completion={
+            "goal_digest": contract_digest({"goal": goal}),
+            "answer": answer,
+            "pricing_available": pricing_available,
+        },
+    )
+
+
+async def _publish_saved_darwin_completion(
+    state_mgr: Any, state: Any, goal: str, engine: str, dry_run: bool, skip: str | None,
+) -> None:
+    if (engine != "darwin" or state.extra.get("execution_engine") != "darwin"
+            or state.extra.get("checkpoint_workspace") != str(Path.cwd().resolve())
+            or not state.session_id):
+        raise ValueError("Resume the completed answer in its original workspace with Darwin.")
+    saved = state.extra.get("darwin_completion")
+    if not isinstance(saved, dict) or not isinstance(saved.get("answer"), str):
+        raise ValueError("Invalid saved Darwin completion.")
+    if saved.get("goal_digest") != contract_digest({"goal": goal}):
+        raise ValueError("Resume the completed answer with its original goal.")
+    if skip is not None:
+        raise ValueError("No unresolved Darwin invocation matches --skip-unknown-effect.")
+    if dry_run:
+        console.print("A completed Darwin answer is ready. Resume without --dry-run to display it.")
+        return
+    console.print("[green]✓ Recovered the completed Darwin answer.[/green]")
+    _display_completion(
+        state.iteration, state.total_cost_usd, datetime.fromisoformat(state.started_at),
+        last_response=saved["answer"], pricing_available=saved.get("pricing_available") is True,
+    )
+    await state_mgr.reset()
 
 
 def _checkpoint_extra(result: dict[str, Any], session: Any) -> dict[str, Any]:
@@ -1254,6 +1301,7 @@ async def _run_darwin_streaming_loop(
     handle_signal: Any,
     start_iteration: int = 0,
     start_cost: float = 0.0,
+    recover_completion: bool = False,
 ) -> dict[str, Any]:
     """Drive the goal via the F4 streaming Darwin path with live rendering.
 
@@ -1328,6 +1376,14 @@ async def _run_darwin_streaming_loop(
                     iteration_results.append(result)
                     segment_final = result
 
+                    if recover_completion and _darwin_completed(result):
+                        response_text = _strip_think_blocks(result.get("response") or "")
+                        await _checkpoint_darwin_completion(
+                            state_mgr, session, iteration, goal, result,
+                            response_text or last_response, pricing_available,
+                        )
+                        break
+
                     _render_darwin_stream_update(progress, result)
                     progress.update(
                         task,
@@ -1379,7 +1435,7 @@ async def _run_darwin_streaming_loop(
             if segment_final.get("is_final") and response_text:
                 progress.print(
                     Panel(
-                        response_text,
+                        Text(response_text),
                         title=f"[bold]Iteration {iteration}[/bold]",
                         border_style="blue",
                     )
@@ -1389,11 +1445,6 @@ async def _run_darwin_streaming_loop(
             if segment_final.get("goal_complete", False):
                 stop_reason = "goal_complete"
                 console.print("\n[green]✓ Goal completed![/green]")
-                if state_mgr is not None:
-                    try:
-                        await state_mgr.reset()
-                    except Exception as exc:
-                        logger.debug("State reset failed (non-fatal): %s", exc)
                 break
 
             if segment_final.get("needs_escalation", False):
@@ -1530,7 +1581,7 @@ def _display_completion(
     if last_response:
         console.print(
             Panel(
-                last_response.strip(),
+                Text(last_response.strip()),
                 title="[bold]Final Response[/bold]",
                 border_style="green",
             )

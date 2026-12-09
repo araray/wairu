@@ -780,19 +780,20 @@ class TestFlyStreamingLoop:
         state_mgr.checkpoint = AsyncMock()
         state_mgr.reset = AsyncMock()
 
-        outcome = await self._run(session, state_mgr=state_mgr)
+        outcome = await self._run(session, state_mgr=state_mgr, recover_completion=True)
 
         assert outcome["stop_reason"] == "goal_complete"
         assert outcome["iteration"] == 2
         assert outcome["last_response"] == "ALL DONE"
         assert outcome["pricing_available"] is False
         assert len(outcome["iteration_results"]) == 2
-        state_mgr.reset.assert_awaited_once()
+        state_mgr.reset.assert_not_awaited()
         # Budget for the single segment = full remaining window.
         assert session.stream_calls[0]["max_iterations"] == 5
         # Per-update checkpoints + iteration_start.
         phases = [call.kwargs["phase"] for call in state_mgr.checkpoint.await_args_list]
-        assert phases == ["iteration_start", "update", "complete"]
+        assert phases == ["iteration_start", "update", "completion_ready"]
+        assert state_mgr.checkpoint.await_args.kwargs["extra"]["darwin_completion"]["answer"] == "ALL DONE"
 
     async def test_cost_limit_stops_mid_stream(self):
         session = FakeStreamingSession(
