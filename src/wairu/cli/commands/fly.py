@@ -492,13 +492,7 @@ async def _run_autonomous(
             )
             final_output_path = Path(plan["output"]) if plan["output"] is not None else None
             evidence_output = Path(plan["evidence_output"]) if plan["evidence_output"] is not None else None
-            research_checkpoint_extra = {
-                "research_run": plan, "research_last_delivery": False, "execution_engine": execution_engine,
-            }
-            if resume_state is None:
-                await state_mgr.checkpoint(
-                    session_id=resume_session_id, phase="research_started", extra=research_checkpoint_extra,
-                )
+            research_checkpoint_extra = {"research_run": plan, "research_last_delivery": False}
             if resume_state is not None:
                 research_config = cfg.get("wairu", {}).get("research", {})
                 max_passages = research_config.get("recovered_evidence_passages", 6)
@@ -508,6 +502,20 @@ async def _run_autonomous(
                 research_brief = research_evidence.resume_brief(
                     max_passages=max_passages, excerpt_chars=excerpt_chars,
                 )
+
+        def require_darwin_admission(candidate):
+            if state_mgr is None:
+                raise ValueError("Darwin Fly needs its checkpoint store before executing tools.")
+            if getattr(candidate, "_darwin_model_checkpoint_available", False) is not True:
+                raise ValueError("Darwin Fly needs model attempt admission support from llmcore.")
+
+        async def admit_new_study(candidate):
+            if candidate.execution_engine == "darwin":
+                require_darwin_admission(candidate)
+            await state_mgr.checkpoint(
+                session_id=candidate.session_id, phase="research_started",
+                extra={**research_checkpoint_extra, "execution_engine": candidate.execution_engine},
+            )
 
         session_manager = SessionManager(config_path=config)
         session = await session_manager.create_autonomous_session(
@@ -524,6 +532,7 @@ async def _run_autonomous(
             persona=persona,
             research=research,
             isolate_goals=True,
+            before_work=admit_new_study if research_checkpoint_extra is not None and resume_state is None else None,
         )
         if isinstance(problem := session.startup_error, str):
             raise AutonomousStartupError(problem)
@@ -548,10 +557,7 @@ async def _run_autonomous(
         if (effects is not None or attempts is not None) and session.execution_engine != "darwin":
             raise ValueError("Could not start the Darwin engine for this checkpoint.")
         if not dry_run and session.execution_engine == "darwin":
-            if state_mgr is None:
-                raise ValueError("Darwin Fly needs its checkpoint store before executing tools.")
-            if getattr(session, "_darwin_model_checkpoint_available", False) is not True:
-                raise ValueError("Darwin Fly needs model attempt admission support from llmcore.")
+            require_darwin_admission(session)
             if effects is None:
                 effects = DarwinEffectCheckpoint(state_mgr, Path.cwd(), session.session_id)
                 await effects.initialize()
@@ -562,7 +568,10 @@ async def _run_autonomous(
             session._darwin_attempts = attempts
 
         if resume_state is not None and research_checkpoint_extra is not None:
-            await state_mgr.checkpoint(session_id=resume_session_id, extra=research_checkpoint_extra)
+            await state_mgr.checkpoint(
+                session_id=resume_session_id,
+                extra={**research_checkpoint_extra, "execution_engine": session.execution_engine},
+            )
 
         if dry_run:
             # In dry run mode, just show the plan

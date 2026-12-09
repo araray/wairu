@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -113,6 +113,7 @@ class SessionManager:
         persona: Optional[str] = None,
         research: bool = False,
         isolate_goals: bool = False,
+        before_work: Callable[["AutonomousSession"], Awaitable[None]] | None = None,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -128,6 +129,7 @@ class SessionManager:
             session_id: Optional existing session ID to resume
             warm_up: Enable llmcore provider and embedding warm-up during startup
             isolate_goals: Persist this run's goals in its own workspace and session scope
+            before_work: Admit work after runtime setup and before startup planning or hooks
 
         Returns:
             AutonomousSession instance
@@ -155,7 +157,14 @@ class SessionManager:
             goal_store_path=goal_store_path,
         )
 
-        await session.initialize()
+        try:
+            await session.initialize(before_work=before_work)
+        except BaseException:
+            try:
+                await session.close()
+            except Exception as exc:
+                logger.debug("Failed to close an incomplete autonomous startup (%s)", type(exc).__name__)
+            raise
         if session.startup_error is not None:
             return session
 
@@ -512,12 +521,13 @@ class AutonomousSession:
     # Initialisation
     # ------------------------------------------------------------------
 
-    async def initialize(self) -> None:
+    async def initialize(
+        self, *, before_work: Callable[["AutonomousSession"], Awaitable[None]] | None = None,
+    ) -> None:
         """Initialize the autonomous session with LLMCore and cognitive components.
 
-        Attempts to set up each autonomous infrastructure component in order.
-        Failures are logged but non-fatal — the session will degrade
-        gracefully to a simple LLMCore.chat() loop.
+        The runtime and caller admission precede goal planning and hooks.
+        Optional infrastructure failures can fall back to the basic model loop.
         """
         try:
             # Prefer EnhancedAgentState (has working_memory for cross-iteration
@@ -574,6 +584,8 @@ class AutonomousSession:
         await self._init_darwin_manager()
         if self.startup_error is not None:
             return
+        if before_work is not None:
+            await before_work(self)
 
         # 5. Initialize GoalManager for goal decomposition + progress
         await self._init_goal_manager()

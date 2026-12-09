@@ -45,7 +45,13 @@ def mock_session():
 def mock_session_manager(mock_session):
     """Create a mock SessionManager that returns mock_session."""
     manager = MagicMock()
-    manager.create_autonomous_session = AsyncMock(return_value=mock_session)
+
+    async def create_session(*, before_work=None, **kwargs):
+        if before_work is not None:
+            await before_work(mock_session)
+        return mock_session
+
+    manager.create_autonomous_session = AsyncMock(side_effect=create_session)
     manager.close = AsyncMock()
     return manager
 
@@ -70,6 +76,25 @@ class TestSessionCleanup:
 
         mock_session.close.assert_awaited_once()
         mock_session_manager.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_failed_admission_closes_the_partial_session_before_planning(self, tmp_path):
+        from wairu.sessions.manager import AutonomousSession, SessionManager
+
+        manager = SessionManager(data_dir=tmp_path)
+        admit = AsyncMock(side_effect=PermissionError("Checkpoint is not writable"))
+        with (
+            patch.object(AutonomousSession, "_init_grimoire", new_callable=AsyncMock),
+            patch.object(AutonomousSession, "_init_llmcore", new_callable=AsyncMock),
+            patch.object(AutonomousSession, "_init_goal_manager", new_callable=AsyncMock) as plan,
+            patch.object(AutonomousSession, "close", new_callable=AsyncMock) as close,
+            pytest.raises(PermissionError, match="Checkpoint is not writable"),
+        ):
+            await manager.create_autonomous_session("Research the fixture", before_work=admit)
+
+        admit.assert_awaited_once()
+        plan.assert_not_awaited()
+        close.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_research_receipt_is_linked_before_the_session_closes(
