@@ -38,9 +38,8 @@ from wairu.sessions.council_blind import (
     swarm_finding,
 )
 from wairu.sessions.council_decision import (
+    COUNCIL_STOP_TEXT,
     READ_TRANSPORT_TIMEOUT,
-    TRANSPORT_FAILURE_STOP,
-    TRANSPORT_FAILURE_STOP_TEXT,
     DIVERSITY_MINIMA, MAX_COUNCIL_ROUNDS, configured_quorum_diversity, council_quorum, format_quorum, method_rounds,
     quorum_diversity, terminal_seal, validate_council_rounds, validate_method_inputs,
 )
@@ -1286,6 +1285,7 @@ async def consult_options(
     include_prior_output_feedback: bool | None = None,
     enforce_output_budget: bool | None = None,
     stop_on_transport_failure: bool | None = None,
+    stop_after_stable_rounds: int | None = None,
     hold_read_timeouts: bool | None = None,
     max_parallel: int | None = None,
     private_call: PrivateCouncilCall | None = None,
@@ -1544,6 +1544,11 @@ async def consult_options(
     )
     if hold_read_timeouts and not can_hold_read_timeouts:
         raise ValueError("Holding read timeouts requires a standalone recorded concurrent Lite Council without a shared budget")
+    can_stop_stable = rounds > 1 and not (policy or private_call or consultation or review_between_rounds or decision_method)
+    if stop_after_stable_rounds and not can_stop_stable:
+        raise ValueError("Stable-round stopping requires an automatic recorded standalone voting council")
+    if stop_after_stable_rounds is None and can_stop_stable:
+        stop_after_stable_rounds = (council_config or {}).get("stop_after_stable_rounds", 0)
     generation_policy = None
     # Worktree review uses the token assumptions in its already pinned roster.
     if policy is None:
@@ -1559,6 +1564,7 @@ async def consult_options(
                                                       include_prior_output_feedback=include_prior_output_feedback,
                                                       enforce_output_budget=enforce_output_budget,
                                                       stop_on_transport_failure=stop_on_transport_failure,
+                                                      stop_after_stable_rounds=stop_after_stable_rounds,
                                                       hold_read_timeouts=hold_read_timeouts if can_hold_read_timeouts else False)
         if source_packet and generation_policy.get("line_citations"):
             from wairu.sessions.council_sources import require_display_windows
@@ -1632,7 +1638,7 @@ async def consult_options(
     hold_read_timeouts = (generation_policy or {}).get("hold_read_timeouts", False)
     recording = (
         decision_method or evidence_requests or record or review_between_rounds or source_packet or blind_swarm
-        or guarded_stream or worktree is not None or hold_read_timeouts
+        or guarded_stream or worktree is not None or hold_read_timeouts or stop_after_stable_rounds
         or (quorum is not None and any(key in quorum for key in DIVERSITY_MINIMA))
         or getattr(session, "_record_coding_turns", False) is True
     )
@@ -2286,6 +2292,7 @@ def retry_ballots(
         original = await asyncio.to_thread(CouncilReview.read, parent)
         opened = original.opened
         generation = dict(opened.get("generation_policy") or {})
+        generation.pop("stop_after_stable_rounds", None)
         if isinstance(generation.get("structured_ballots"), list):
             generation["structured_ballots"] = "auto"
         generation.update({key: value for key, value in {
@@ -2656,6 +2663,10 @@ def run(
         None, "--stop-on-transport-failure/--continue-on-transport-failure",
         help="Stop automatic rounds when every seat loses its provider connection.",
     ),
+    stop_after_stable_rounds: int | None = typer.Option(
+        None, "--stop-after-stable-rounds", min=0,
+        help="Stop after this many matching sealed rounds. Use zero to disable.",
+    ),
     hold_read_timeouts: bool | None = typer.Option(
         None, "--hold-read-timeouts/--seal-read-timeouts",
         help="Keep timed-out seat requests open for explicit retry and preserve the other ballots.",
@@ -2825,8 +2836,8 @@ def format_memo(report: dict) -> str:
         from wairu.sessions.council_consultation import bounded_findings
 
         lines = [f"Council consultation · {report['status']}", report["question"]]
-        if report.get("stop_reason") == TRANSPORT_FAILURE_STOP:
-            lines.append(TRANSPORT_FAILURE_STOP_TEXT)
+        if stop := COUNCIL_STOP_TEXT.get(report.get("stop_reason")):
+            lines.append(stop)
         for seat in report["seats"]:
             if seat.get("findings_audience") == "owner":
                 refs = ", ".join(f"{row['id']}@{row['revision']}" for row in seat["memory_admitted"])
@@ -2977,8 +2988,8 @@ def format_memo(report: dict) -> str:
             lines.append(shlex.join(command))
         return "\n".join(lines)
     lines = [*heading, report["question"]]
-    if report.get("stop_reason") == TRANSPORT_FAILURE_STOP:
-        lines.append(TRANSPORT_FAILURE_STOP_TEXT)
+    if stop := COUNCIL_STOP_TEXT.get(report.get("stop_reason")):
+        lines.append(stop)
     if report.get("order") == "fixed":
         lines.append("Voting order · fixed roster order")
     elif report.get("order") == "facilitator":

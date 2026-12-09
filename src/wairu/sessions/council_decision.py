@@ -318,6 +318,11 @@ def record_method_outcome(decision: dict, method: str, number: int, agenda: dict
 TRANSPORT_FAILURE_STOP = "all_seat_connections_failed"
 READ_TRANSPORT_TIMEOUT = {"kind": "transport_timeout", "timeout_scope": "read"}
 TRANSPORT_FAILURE_STOP_TEXT = "The round ended with a connection failure for every seat. Automatic rounds stopped."
+STABLE_ROUND_STOP = "stable_round_evidence"
+COUNCIL_STOP_TEXT = {
+    TRANSPORT_FAILURE_STOP: TRANSPORT_FAILURE_STOP_TEXT,
+    STABLE_ROUND_STOP: "Automatic rounds stopped after the configured number of matching sealed rounds.",
+}
 
 
 def all_seat_connections_failed(records) -> bool:
@@ -335,11 +340,63 @@ def all_seat_connections_failed(records) -> bool:
     return True
 
 
+def _stability_digest(decision):
+    from wairu.sessions.journal import contract_digest
+
+    if (decision.get("status") not in {"advisory", "unresolved"}
+            or not decision.get("seats") or decision.get("source_refresh")):
+        return None
+    if (agenda := decision.get("facilitation")) and (agenda.get("status") != "published" or agenda.get("challenges")):
+        return None
+    votes = []
+    for row in decision["seats"]:
+        if row.get("status") != "voted" or row.get("evidence_requests") or not (identity := model_identity(row)):
+            return None
+        ballot = row["ballot"]
+        if ballot["choice"] is None:
+            return None
+        citations = sorted({tuple(citation[key] for key in ("field", "entry_id", "start", "end", "quote_sha256"))
+                            for citation in row.get("source_citations", ())})
+        votes.append({
+            "seat": row["seat"], "route": row["resolved"], "model": identity, "choice": ballot["choice"],
+            "objection": " ".join(ballot["strongest_objection"].split()),
+            "verification": " ".join(ballot["verification"].split()),
+            "assessment": row.get("evidence_assessment"),
+            "citations": citations,
+            **({"rationale": " ".join(ballot["rationale"].split())} if not citations else {}),
+        })
+    return contract_digest({
+        "question": decision["question"], "options": decision["options"],
+        "brief_revision": decision.get("brief_revision"), "source_packet_sha256": decision.get("source_packet_sha256"),
+        "recommendation": decision["recommendation"], "status": decision["status"],
+        "quorum": decision.get("quorum"),
+        "voting_order": (decision.get("voting_order") or {}).get("seats"),
+        "votes": sorted(votes, key=lambda row: row["seat"]),
+    })
+
+
+def stable_round_evidence(decisions, threshold):
+    """Return a proof only for a consecutive, complete run of comparable seals."""
+    if not threshold or len(decisions) < threshold:
+        return None
+    digest = _stability_digest(decisions[-1])
+    if digest is None or any(_stability_digest(row) != digest for row in decisions[-threshold:-1]):
+        return None
+    return {"round_count": threshold, "state_sha256": digest}
+
+
 def terminal_seal(body: dict, rounds: int) -> bool:
     decision = body.get("decision", {})
     if decision.get("stop_reason") == TRANSPORT_FAILURE_STOP:
         if (body["round"] >= rounds or decision.get("status") != "unresolved"
                 or not all_seat_connections_failed(decision.get("seats"))):
             raise ValueError("The council stop reason differs from its sealed seat outcomes")
+        return True
+    if decision.get("stop_reason") == STABLE_ROUND_STOP:
+        proof = decision.get("round_stability")
+        if (not isinstance(proof, dict) or proof.keys() != {"round_count", "state_sha256"}
+                or type(proof["round_count"]) is not int or not 2 <= proof["round_count"] <= body["round"] < rounds
+                or not (digest := _stability_digest(decision)) or proof["state_sha256"] != digest):
+            raise ValueError("The council stability stop differs from its sealed seat outcomes")
         return True
     return body["round"] == rounds or decision.get("decision_stage", {}).get("state") == "incomplete"

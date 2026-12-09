@@ -23,6 +23,7 @@ from wairu.sessions.council_consultation import (
 )
 from wairu.sessions.council_decision import (
     READ_TRANSPORT_TIMEOUT,
+    STABLE_ROUND_STOP,
     TRANSPORT_FAILURE_STOP,
     active_seats,
     all_seat_connections_failed,
@@ -30,6 +31,7 @@ from wairu.sessions.council_decision import (
     method_calls,
     method_failure,
     method_rounds,
+    stable_round_evidence,
     terminal_seal,
 )
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
@@ -246,7 +248,7 @@ class CouncilReview:
                     "include_prior_output_feedback",
                     "ballot_field_chars",
                     "ballot_max_citations", "constrain_finding_lines", "constrain_question_quotes", "verified_reply_max_bytes",
-                    "stop_on_transport_failure", "enforce_output_budget", "hold_read_timeouts",
+                    "stop_on_transport_failure", "enforce_output_budget", "hold_read_timeouts", "stop_after_stable_rounds",
                 } or generation != council_generation_policy(**generation)
                 or generation.get("structured_ballots") == "auto"
                 or (isinstance(native_seats := generation.get("structured_ballots"), list)
@@ -255,6 +257,15 @@ class CouncilReview:
                 or (roster is not None and (roster.get("generation_policy") != generation
                                             or roster.get("output_token_limit") != cap))):
                 raise ValueError("Recorded council generation limits differ from the admitted request")
+        stable_rounds = (generation or {}).get("stop_after_stable_rounds", 0)
+        if stable_rounds and (
+            not self.automatic or self.opened["round_limit"] < 2 or self.profiled_worktree or self.workflow_owned
+            or self.finding_owned or any(key in self.opened for key in (
+                "private_council", "consultation", "decision_method", "ballot_retry", "poll",
+            ))
+        ):
+            raise ValueError("Recorded council stability policy requires automatic standalone voting")
+        stability_history = []
         for seal in self.seals:
             body = seal["body"]
             if body.get("decision", {}).get("stop_reason") == TRANSPORT_FAILURE_STOP and (
@@ -262,6 +273,17 @@ class CouncilReview:
                 or not terminal_seal(body, self.opened["round_limit"])
             ):
                 raise ValueError("Recorded council stop differs from its admitted policy")
+            decision = body.get("decision", {})
+            stability_history.append(decision)
+            expected = (stable_round_evidence(stability_history, stable_rounds)
+                        if body["round"] < self.opened["round_limit"] else None)
+            if (decision.get("round_stability") != expected
+                    or (decision.get("stop_reason") == STABLE_ROUND_STOP) != (expected is not None)):
+                raise ValueError("Recorded stability stop differs from its preceding sealed rounds")
+            if expected is not None:
+                terminal_seal(body, self.opened["round_limit"])
+        if any(seal["body"]["decision"].get("stop_reason") == STABLE_ROUND_STOP for seal in self.seals[:-1]):
+            raise ValueError("A settled council cannot continue beyond its stability stop")
         if "council_output_token_limit" in self.opened:
             limit = self.opened["council_output_token_limit"]
             output = self.opened.get("generation_output_limit", (self.opened.get("roster_preview") or {}).get("output_token_limit"))
@@ -1228,8 +1250,18 @@ class CouncilReview:
         records = [e["body"]["record"] for e in self.eligible_events() if e["kind"] == "seat.returned"]
         if self.decision_method:
             return method_failure(self.decision_method, number, records, None) is not None
-        return (bool((self.opened.get("generation_policy") or {}).get("stop_on_transport_failure"))
-                and all_seat_connections_failed(records))
+        generation = self.opened.get("generation_policy") or {}
+        if generation.get("stop_on_transport_failure") and all_seat_connections_failed(records):
+            return True
+        if (stable := generation.get("stop_after_stable_rounds")) and self.seals and not (
+            self.opened.get("pinned_facilitator")
+            or any(event["kind"] in {"owner.decided", "owner.pause_resolved"} for event in self.pending_events())
+        ):
+            history = [event["body"]["decision"] for event in self.seals]
+            # With the same brief and quorum, the same ordered votes and identities
+            # yield the same outcome. No provider is needed to seal these ballots.
+            return stable_round_evidence([*history, {**history[-1], "seats": records}], stable) is not None
+        return False
 
     def unconfirmed(self) -> list[dict]:
         pending = {}

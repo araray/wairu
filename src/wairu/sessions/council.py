@@ -37,6 +37,7 @@ from wairu.sessions.council_memo import format_citation_rejection
 from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS,
     READ_TRANSPORT_TIMEOUT,
+    STABLE_ROUND_STOP,
     TRANSPORT_FAILURE_STOP,
     active_seats,
     all_seat_connections_failed,
@@ -46,6 +47,7 @@ from wairu.sessions.council_decision import (
     method_rounds,
     quorum_diversity,
     record_method_outcome,
+    stable_round_evidence,
     terminal_seal,
     validate_method_inputs,
     voting_support,
@@ -366,7 +368,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               include_prior_output_feedback=None,
                               ballot_field_chars=None, ballot_max_citations=None,
                               constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None,
-                              stop_on_transport_failure=None, enforce_output_budget=None, hold_read_timeouts=None):
+                              stop_on_transport_failure=None, enforce_output_budget=None, hold_read_timeouts=None,
+                              stop_after_stable_rounds=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -379,6 +382,9 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         stop_on_transport_failure = settings is not None and configured["stop_on_transport_failure"]
     if type(stop_on_transport_failure) is not bool:
         raise ValueError("Council stop_on_transport_failure must be boolean")
+    stable_rounds = 0 if stop_after_stable_rounds is None else stop_after_stable_rounds
+    if type(stable_rounds) is not int or stable_rounds < 0 or stable_rounds == 1:
+        raise ValueError("Council stop_after_stable_rounds must be zero or at least two")
     if hold_read_timeouts is None:
         hold_read_timeouts = configured["hold_read_timeouts"]
     if type(hold_read_timeouts) is not bool:
@@ -472,6 +478,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"constrain_question_quotes": True} if structured and constrain_question_quotes else {}),
             **({"verified_reply_max_bytes": verified_reply_max_bytes} if verified_reply_max_bytes else {}),
             **({"stop_on_transport_failure": True} if stop_on_transport_failure else {}),
+            **({"stop_after_stable_rounds": stable_rounds} if stable_rounds else {}),
             **({"hold_read_timeouts": True} if hold_read_timeouts else {}),
             **({"enforce_output_budget": enforce_output_budget} if enforce_output_budget is not None else {}),
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
@@ -1747,6 +1754,7 @@ async def deliberate(
     require_quote_citation_array: bool | None = None,
     correct_citation_entries: bool | None = None,
     stop_on_transport_failure: bool | None = None,
+    stop_after_stable_rounds: int | None = None,
     hold_read_timeouts: bool | None = None,
     ballot_retry: dict | None = None,
     max_parallel: int | None = None,
@@ -1915,7 +1923,7 @@ async def deliberate(
         include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback,
         ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
-        stop_on_transport_failure, enforce_output_budget, hold_read_timeouts,
+        stop_on_transport_failure, enforce_output_budget, hold_read_timeouts, stop_after_stable_rounds,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
@@ -1942,6 +1950,7 @@ async def deliberate(
                                                    require_quote_citation_array=require_quote_citation_array,
                                                    correct_citation_entries=correct_citation_entries,
                                                    stop_on_transport_failure=stop_on_transport_failure,
+                                                   stop_after_stable_rounds=stop_after_stable_rounds,
                                                    hold_read_timeouts=hold_read_timeouts,
                                                    enforce_output_budget=enforce_output_budget,
                                                    fit_model_output=fit_model_output if fit_model_output is not None
@@ -1976,6 +1985,12 @@ async def deliberate(
         else previous.opened.get("pause_between_rounds", review_between_rounds) if previous
         else review_between_rounds
     )
+    stable_rounds = (generation_policy or {}).get("stop_after_stable_rounds", 0)
+    if stable_rounds and (
+        not recorded_rounds or pause_between_rounds or profiled or workflow_owned or finding_owned
+        or private_call or consultation or decision_method or ballot_retry or poll
+    ):
+        raise ValueError("Stable-round stopping requires an automatic recorded standalone voting council")
     transport = previous.stream_transport if previous else (
         POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT if guarded_stream else None
     )
@@ -2651,6 +2666,7 @@ async def deliberate(
     if trace and writer and not workflow_effect:
         await asyncio.to_thread(index_council_capture, writer, trace)
     history = []
+    stability_history = [event["body"]["decision"] for event in previous.seals] if stable_rounds and previous else []
     limit = asyncio.Semaphore(max_parallel)
     owner_prefix = f"revision/{revision}/" if owner_review else ""
     if scheduler is not None:
@@ -3304,6 +3320,11 @@ async def deliberate(
             decision["brief_revision"] = revision
             if intent:
                 decision["owner_decision"] = intent
+            if stable_rounds:
+                stability_history.append(decision)
+                if number < rounds and not decision.get("stop_reason"):
+                    if proof := stable_round_evidence(stability_history, stable_rounds):
+                        decision.update(stop_reason=STABLE_ROUND_STOP, round_stability=proof)
             seal["decision"] = decision
             if budget_id:
                 seal.update(await asyncio.to_thread(council_budget_snapshot, ledger, budget_id, council_id))

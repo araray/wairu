@@ -7389,10 +7389,17 @@ blocks recovery.
 ### Resume a recorded council
 
 Start an automatic multi-round Council with `--record --max-rounds N`.
+Use `--stop-after-stable-rounds 3` to stop after three consecutive sealed
+rounds with the same votes and evidence. The option records the Council
+and keeps `--max-rounds` as the ceiling. The result preserves dissent and
+an unresolved split. Set `stop_after_stable_rounds` under `[wairu.council]`
+for automatic standalone runs, or pass `--stop-after-stable-rounds 0`
+to keep the usual round behavior for one run.
+
 After an interruption, run `wairu council list` in the same workspace,
 then `wairu council resume ID`. Wairu keeps sealed rounds and settled
-ballots, finishes the interrupted round, and continues to the admitted
-round limit. Ballots still use the originally admitted routes.
+ballots, finishes the interrupted round, and follows the admitted
+round limit and stopping rules. Ballots still use the originally admitted routes.
 
 If `wairu council show ID` lists an unconfirmed request, use its
 `started_seq` and the report's `through_seq` to retry that one request.

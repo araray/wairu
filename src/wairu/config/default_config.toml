@@ -497,6 +497,8 @@ max_parallel = 3
 provider_checkpoint_batch_size = 8
 # End automatic rounds after every seat loses its provider connection.
 stop_on_transport_failure = true
+# Stop automatic standalone voting after this many consecutive matching sealed rounds. Zero disables.
+stop_after_stable_rounds = 0
 # Keep buffered provider read timeouts open for an explicit recorded seat retry.
 hold_read_timeouts = false
 # Advisory Darwin cycle limits per voting seat. A final ballot uses one more call.

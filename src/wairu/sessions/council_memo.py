@@ -10,9 +10,9 @@ from uuid import UUID
 from wairu.sessions.council_catalog import VLLM_IDENTITY
 from wairu.sessions.council_consultation import CONSULTATION_SCHEMA, EXPLANATIONS, bounded_findings
 from wairu.sessions.council_decision import (
+    COUNCIL_STOP_TEXT,
     METHODS,
-    TRANSPORT_FAILURE_STOP,
-    TRANSPORT_FAILURE_STOP_TEXT,
+    STABLE_ROUND_STOP,
     quorum_explanation,
     sealed_quorum_evidence,
     sealed_recommendation_sensitivity,
@@ -218,7 +218,7 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         memo = json.loads(row["body"])
         if shareable and memo.get("schema") == CONSULTATION_SCHEMA:
             raise ValueError("Use a private memo for Council consultation findings.")
-        if shareable:
+        if shareable and memo.get("stop_reason") != STABLE_ROUND_STOP:
             seals = [(e["seq"], json.loads(e["body"])) for e in db.execute(
                 "SELECT seq, body FROM events WHERE stream=? AND seq<? AND kind='round.sealed' ORDER BY seq",
                 (identifier, row["seq"]),
@@ -235,8 +235,8 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         contract = memo["consultation"]
         packet = saved.opened.get("source_packet")
         report = {key: memo[key] for key in ("schema", "question", "status", "consultation")}
-        if memo.get("stop_reason") == TRANSPORT_FAILURE_STOP:
-            report["stop_reason"] = TRANSPORT_FAILURE_STOP
+        if memo.get("stop_reason") in COUNCIL_STOP_TEXT:
+            report["stop_reason"] = memo["stop_reason"]
         if packet and (draft := packet.get("draft")):
             report["recorded_swarm_draft"] = {key: value for key, value in draft.items() if key != "conversation_sha256"}
         report["rounds"] = [{"round": number, "seal_seq": sequence, "status": seal["decision"]["status"],
@@ -244,6 +244,10 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
                              for number, (sequence, seal) in enumerate(seals, 1)]
         report["source"] = {"id": identifier, "memo_seq": row["seq"], "memo_sha256": contract_digest(memo)}
         return {**report, "sha256": contract_digest(report)}
+    if memo.get("stop_reason") == STABLE_ROUND_STOP:
+        from wairu.sessions.council_review import CouncilReview
+
+        CouncilReview(identifier, events)
     rounds = closed_round_decisions(identifier, memo, seals)
     if "blind_swarm" in memo:
         from wairu.sessions.council_blind import validate_blind_swarm
@@ -364,8 +368,8 @@ def format_council_ballots(report):
     ]
     recommendation = options.get(report["recommendation"])
     lines.append(f"Outcome · {report['status']}" + (f" · Recommendation {recommendation}" if recommendation else ""))
-    if report.get("stop_reason") == TRANSPORT_FAILURE_STOP:
-        lines.append(TRANSPORT_FAILURE_STOP_TEXT)
+    if stop := COUNCIL_STOP_TEXT.get(report.get("stop_reason")):
+        lines.append(stop)
     names = {vote["seat"]: vote["label"] for vote in report["seats"]}
 
     def seat_label(number):
@@ -508,7 +512,8 @@ def closed_round_decisions(identifier, memo, seals):
         if seal.get("round") != number or ("decision" in seal and seal["decision"] != decision):
             raise ValueError("The closed council memo differs from its sealed rounds")
     if memo["status"] != "ended" and any(
-        memo.get(key) != rounds[-1].get(key) for key in ("question", "options", "seats", "status", "recommendation")
+        memo.get(key) != rounds[-1].get(key)
+        for key in ("question", "options", "seats", "status", "recommendation", "stop_reason", "round_stability")
     ):
         raise ValueError("The council recommendation differs from its final seal")
     return rounds
@@ -544,8 +549,8 @@ def _project_ballot_rounds(rounds, seals, options, *, shareable):
             "votes": votes,
             "seats": roster,
         }
-        if decision.get("stop_reason") == TRANSPORT_FAILURE_STOP:
-            summary["stop_reason"] = TRANSPORT_FAILURE_STOP
+        if decision.get("stop_reason") in COUNCIL_STOP_TEXT:
+            summary["stop_reason"] = decision["stop_reason"]
         if quorum := sealed_quorum_evidence(decision, option_ids=options, seat_ids=seats):
             summary["quorum"] = quorum
         if not shareable:
@@ -574,8 +579,10 @@ def _project(memo, rounds, seals, *, shareable):
     }
     if memo.get("decision_method") in METHODS:
         report["method"] = memo["decision_method"]
-    if memo.get("stop_reason") == TRANSPORT_FAILURE_STOP:
-        report["stop_reason"] = TRANSPORT_FAILURE_STOP
+    if memo.get("stop_reason") in COUNCIL_STOP_TEXT:
+        report["stop_reason"] = memo["stop_reason"]
+    if proof := memo.get("round_stability"):
+        report["round_stability"] = {"round_count": proof["round_count"]} if shareable else proof
     if memo.get("citation_policy") in (RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY):
         report["citation_policy"] = memo["citation_policy"]
     if interrupted := memo.get("interrupted_round"):
@@ -718,8 +725,8 @@ def format_council_memo(report: dict) -> str:
         source = report["source"]
         lines = ["# Private Council consultation", "", f"**Outcome** {report['status']}",
                  f"**Council** `{source['id']}` · memo #{source['memo_seq']}", "", _md(report["question"])]
-        if report.get("stop_reason") == TRANSPORT_FAILURE_STOP:
-            lines.append(TRANSPORT_FAILURE_STOP_TEXT)
+        if stop := COUNCIL_STOP_TEXT.get(report.get("stop_reason")):
+            lines.append(stop)
         draft = report.get("recorded_swarm_draft")
         if draft:
             lines.extend(("", "## Verified Swarm draft", "",
@@ -751,8 +758,8 @@ def format_council_memo(report: dict) -> str:
         return "\n".join(lines) + "\n"
     options = {row["number"]: _md(row.get("label", f"Option {row['number']}")) for row in report["options"]}
     lines = ["# Council decision memo", "", f"**Outcome** {report['status']}"]
-    if report.get("stop_reason") == TRANSPORT_FAILURE_STOP:
-        lines.append(TRANSPORT_FAILURE_STOP_TEXT)
+    if stop := COUNCIL_STOP_TEXT.get(report.get("stop_reason")):
+        lines.append(stop)
     if recommendation := report["recommendation"]:
         lines.append(f"**Recommendation** {options[recommendation]}")
     if method := report.get("method"):

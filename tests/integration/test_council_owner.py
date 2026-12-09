@@ -113,6 +113,42 @@ def invoke(args, *, error=None, exit_code=0):
     return json.loads(result.stdout)
 
 
+@pytest.mark.parametrize("control", ["disabled", "stable", "stability-seal", "stability-votes"],
+                         ids=["ceiling", "early-stop", "after-terminal-seal", "before-terminal-seal"])
+def test_automatic_council_stops_on_matching_sealed_rounds(workspace, monkeypatch, control):
+    from wairu.sessions.journal import default_journal
+
+    profile = workspace / "stability.toml"
+    profile.write_text("[wairu.council]\nstop_after_stable_rounds = 3\n")
+    config = ["--config", str(profile)]
+    command = [
+        *config, "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
+        "--seat", "lead=alpha/one", "--seat", "reviewer=beta/two", "--max-rounds", "5",
+    ]
+    if control == "disabled":
+        memo = invoke([*command, "--stop-after-stable-rounds", "0", "--record"])
+        assert len(memo["rounds"]) == 5 and len(sent(workspace)) == 10 and "stop_reason" not in memo
+        return
+    if control.startswith("stability-"):
+        with stopped_command(workspace, command, control):
+            assert len(sent(workspace)) == 6
+        journal = default_journal()
+        [stream] = journal.streams(str(workspace), "council")
+        profile.write_text("[wairu.council]\nstop_after_stable_rounds = 0\n")
+        monkeypatch.setattr(print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0])
+        memo = invoke([*config, "council", "resume", stream["id"]])
+    else:
+        memo = invoke(command)
+    assert memo["status"] == "advisory" and memo["recommendation"] == "A"
+    assert memo["stop_reason"] == "stable_round_evidence" and memo["round_stability"]["round_count"] == 3
+    assert memo["generation_policy"]["stop_after_stable_rounds"] == 3
+    assert len(memo["rounds"]) == 3 and len(sent(workspace)) == 6
+    snapshot = invoke(["council", "watch", memo["council_id"], "--once", "--json"])
+    assert snapshot["stop_reason"] == memo["stop_reason"] and snapshot["round_stability"] == memo["round_stability"]
+    export = invoke(["council", "memo", memo["council_id"], "--format", "json", "--shareable"])
+    assert export["stop_reason"] == memo["stop_reason"] and export["round_stability"] == {"round_count": 3}
+
+
 def open_args():
     return [
         "council",
@@ -1166,7 +1202,10 @@ if __name__ == "__main__":
         if kind == "seat.returned":
             count += 1
         if (kind == boundary or (boundary == "votes-complete" and count == 2)
-                or (boundary == "last-seal" and kind == "round.sealed" and body["round"] == 3)):
+                or (boundary == "stability-votes" and count == 6)
+                or (boundary == "last-seal" and kind == "round.sealed" and body["round"] == 3)
+                or (boundary == "stability-seal" and kind == "round.sealed"
+                    and body.get("decision", {}).get("stop_reason") == "stable_round_evidence")):
             await pause()
         return sequence
 
