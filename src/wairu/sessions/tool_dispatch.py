@@ -3703,7 +3703,8 @@ class ToolDispatcher:
         if receipts and receipts.opened.get("editor_reader") == EDITOR_READER_VERSION:
             editor_reader = self._editor_line_reader(tool_entries, receipts.workspace)
             if editor_reader is None:
-                raise UnsettledTurn("editor_buffer_unavailable", "Resume this turn from an ACP editor with the admitted file reads")
+                state = "editor_handoff_pending" if receipts.opened.get("editor_edit_handoff") else "editor_buffer_unavailable"
+                raise UnsettledTurn(state, "Resume this turn from an ACP editor with the admitted file reads")
             tool_entries.append((editor_reader.definition(), None))
         output_reader = None if planning else self._output_reader(receipts, tool_entries)
         if output_reader:
