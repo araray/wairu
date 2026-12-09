@@ -54,6 +54,25 @@ def test_quota_error_uses_known_code_even_with_http_429():
     assert provider_failure_metadata(error)["kind"] == "rate_limit"
 
 
+@pytest.mark.parametrize("status", [404, 429])
+def test_saved_openrouter_reply_labels_the_accounting_lookup(status):
+    from llmcore.routing.reservations import SpendUnconfirmed
+
+    spending = pytest.importorskip("llmcore.providers.openrouter_spending")
+    pending = getattr(spending, "OpenRouterAccountingPending", None)
+    if pending is None:
+        pytest.skip("Requires retained OpenRouter replies")
+    error = ProviderError("fixture", PRIVATE, status_code=status, retry_after_seconds=30)
+    diagnostic = provider_failure_metadata(pending(PRIVATE, provider_error=error))
+    assert diagnostic == {"kind": "accounting_pending", "status_code": status}
+    assert valid_provider_failure(diagnostic)
+    assert f"accounting HTTP {status}" in format_provider_failure(diagnostic)
+    assert PRIVATE not in format_provider_failure(diagnostic)
+    assert provider_failure_metadata(SpendUnconfirmed(PRIVATE, provider_error=error))["kind"] == (
+        "missing_endpoint_or_model" if status == 404 else "rate_limit"
+    )
+
+
 @pytest.mark.parametrize(("error", "scope"), [
     (ConnectTimeout, "connect"), (ReadTimeout, "read"), (WriteTimeout, "write"), (PoolTimeout, "pool"),
 ])

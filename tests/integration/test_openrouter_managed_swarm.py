@@ -554,6 +554,11 @@ def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_scrip
     counts = captures[waited_path]["counts"]
     assert counts["attempt.accounting_pending"] == counts["attempt.reconciled"] == 1
     assert "attempt.failed" not in counts and "attempt.returned" not in counts
+    usage = invoke("swarm", "usage", batch, "--attempts")
+    assert usage.exit_code == 0, usage.output
+    [pending] = [row for row in json.loads(usage.stdout)["provider_requests"] if "failure" in row]
+    assert pending["failure"] == {"kind": "accounting_pending", "status_code": status}
+    assert pending["routes"][0]["http"]["exchanges"][0]["status_code"] == 200
     [sibling] = [capture for path, capture in captures.items() if path != waited_path]
     assert sibling["counts"]["attempt.returned"] == 1 and "attempt.accounting_pending" not in sibling["counts"]
     timings = inspect_trace_timing(waited_path)["categories"]

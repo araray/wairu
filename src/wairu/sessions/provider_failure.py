@@ -19,6 +19,7 @@ _DETAILS = {
     "transport_timeout": ("Model request timed out", "Check route capacity and provider reachability."),
     "transport_connection": ("Provider connection failed", "Check provider reachability and the configured endpoint."),
     "stream_unconfirmed": ("Stream ended without a verified reply", "Inspect recovery for a saved reply or resend eligibility."),
+    "accounting_pending": ("Provider accounting was delayed", "Check the saved charge before authorizing another request."),
     "provider_configuration": ("Provider configuration error", "Check the selected route and credential source with /status providers."),
     "provider_error": ("Provider request failed", "Check the selected route and credential source with /status providers."),
 }
@@ -104,6 +105,14 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
     status = getattr(provider, "status_code", None)
     if not _error_status(status):
         status = observed_status if _error_status(observed_status) else None
+    if any(isinstance(exc, SpendUnconfirmed) for exc in chain):
+        try:
+            from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+        except ImportError:
+            pass
+        else:
+            if any(isinstance(exc, OpenRouterAccountingPending) for exc in chain):
+                return {"kind": "accounting_pending", **({"status_code": status} if status is not None else {})}
     original = getattr(provider, "original_exception", None)
     code = getattr(original, "code", None)
     quota = status == 429 and isinstance(code, str) and code in _QUOTA_CODES
@@ -172,6 +181,8 @@ def valid_stream_error_status(record):
 
 def format_provider_status(record):
     if status := record.get("status_code"):
+        if record.get("kind") == "accounting_pending":
+            return f"accounting HTTP {status}"
         source = "stream error" if record.get("status_source") == "stream" else "HTTP"
         return f"{source} {status}"
     return None
