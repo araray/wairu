@@ -119,7 +119,8 @@ class Trial:
     def plan(self, name, placement):
         options = [
             "council", "run", "--question", QUESTION, "--max-rounds", "3", "--review-between-rounds",
-            "--order", "fixed", "--line-citations", "--require-citations", "--prompt-ballots",
+            "--order", "fixed", "--line-citations", "--require-citations",
+            "--structured-ballots" if self.args.structured_ballots else "--prompt-ballots",
             "--min-votes", "2", "--min-model-identities", "1", "--min-serving-routes", "1",
             "--source-ref", self.revisions[0], "--max-output-tokens", str(self.args.output_tokens),
             "--seat-timeout", str(self.args.seat_timeout),
@@ -270,6 +271,8 @@ def main():
     parser.add_argument("--seed", type=int, default=742)
     parser.add_argument("--distractor-lines", type=int, default=54)
     parser.add_argument("--output-tokens", type=int, default=640)
+    parser.add_argument("--structured-ballots", action="store_true",
+                        help="Pin native ballot schemas for every seat.")
     parser.add_argument("--seat-timeout", type=int, default=90)
     parser.add_argument("--timeout", type=int, default=210)
     args = parser.parse_args()
@@ -312,6 +315,7 @@ def main():
         report = {"mode": "scripted" if fixture else "hosted", "route": args.route, "revisions": trial.revisions,
                   "transport": "guarded_stream" if args.usd else "direct",
                   "output_token_cap": args.output_tokens, "usd_per_arm": args.usd,
+                  "structured_ballots": args.structured_ballots,
                   "arm_order": [plan[0] for plan in plans], "arms": []}
         for index, plan in enumerate(plans):
             print(f"Running placement {plan[0]}", file=sys.stderr, flush=True)
