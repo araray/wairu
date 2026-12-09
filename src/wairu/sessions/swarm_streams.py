@@ -25,6 +25,7 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
 from wairu.sessions.provider_failure import buffered_retry_failure
+from wairu.sessions.signals import worker_escalation
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_batch_event, validate_darwin_close
@@ -44,7 +45,7 @@ from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, re
 from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING, parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
-from wairu.sessions.swarm_worktrees import WorkerCheckout, required_edit_members
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WorkerCheckout, required_edit_members
 from wairu.sessions.tool_outcomes import (
     FOCUSED_ANCHOR_READ,
     FOCUSED_REVISION_READ,
@@ -52,7 +53,7 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
-    TOOL_REJECTED, output_limited_answer, valid_tool_proposal_issue,
+    TOOL_REJECTED, output_limited_answer, tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.usage import nonnegative_usd
@@ -573,9 +574,11 @@ class RecordedWorkerTurn(CodingReceipts):
             body["required_edit_reverted"] is not True or not self.worker.required_edit_retry_turns
             or self.worker.engine is not None or self.worker.checkout is None
             or any(field in body for field in ("tool_stop", "output_truncated", "draft_repair"))
-            or finding_completion(body["response"], self.worker.finding_policy) is None
+            or worker_escalation(body["response"]) is not None
+            or (finding_completion(body["response"], self.worker.finding_policy) is None
+                and not self.has_settled_worktree_edit)
         ):
-            raise ValueError("An unchanged checkout needs a settled required Lite edit completion")
+            raise ValueError("An unchanged checkout needs a settled required Lite edit or completion")
         if kind == "turn.closed":
             if self.worker.engine is not None:
                 validate_darwin_close(self, body)
@@ -733,6 +736,15 @@ class RecordedWorkerTurn(CodingReceipts):
                 and valid_tool_proposal_issue(issue) and issue["code"] == "argument_schema"):
             return issue
         return None
+
+    @property
+    def has_settled_worktree_edit(self) -> bool:
+        """Check the native outcomes in this turn for an executed edit."""
+        return any(
+            saved["executed"] and (name := saved["result"].get("tool_name")) in WORKTREE_EDITS | {PATCH_FILES}
+            and tool_outcome_ok(name, saved["result"])
+            for saved in self.results.values()
+        )
 
     @property
     def focused_edit_read_rounds(self) -> int | None:

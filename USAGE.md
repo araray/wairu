@@ -10522,6 +10522,12 @@ threshold or use `0` to disable it. Set
 `required_edit_count_uncapped_turns = false` to count only iterations
 that exhaust their tool rounds. The roster saves this policy for resume.
 
+If native writes restore the admitted checkout, Wairu detects the
+unchanged bytes when the iteration closes. A progress-only reply can
+trigger the same focused retry. If the writer uses up that allowance
+and restores the baseline again, Wairu keeps the checkpoint and reports
+the missing edit.
+
 On an edit-focused Lite retry, Wairu offers native editors and the exact
 file reader for the configured opening read rounds. The rest of the turn
 offers only editors. In `[wairu.subagents]`, set

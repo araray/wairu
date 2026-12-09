@@ -377,6 +377,7 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
 @pytest.mark.parametrize("case", ["repair", "false-completion", "restart", "stop", "select-check", "read-ceiling",
                                   "early-read", "early-read-restart", "early-read-disabled",
                                   "revert", "revert-restart", "revert-exhausted", "revert-checkout-changed",
+                                  "revert-progress", "revert-progress-restart", "revert-progress-exhausted",
                                   "focus-reads", "unfocused", "disabled", "escalate",
                                   "cutoff-restart", "cutoff-exhausted", "cutoff-disabled", "generation-restart",
                                   "settle-before-commit", "settle-after-commit"])
@@ -387,9 +388,12 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
     focused_read = case == "focus-reads"
     early_read = case.startswith("early-read")
     reverted = case.startswith("revert")
+    revert_progress = case.startswith("revert-progress")
+    exhausted = case == "revert-progress-exhausted"
     generation = case == "generation-restart"
     checkout_changed = case == "revert-checkout-changed"
-    restart = case in ("restart", "cutoff-restart", "early-read-restart", "revert-restart") or generation or checkout_changed
+    restart = case in ("restart", "cutoff-restart", "early-read-restart", "revert-restart",
+                       "revert-progress-restart") or generation or checkout_changed
     cutoff = case.startswith("cutoff-") or generation
     settle_contention = case.startswith("settle-")
     check_invocations = tmp_path / "check-invocations.txt"
@@ -438,16 +442,31 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                     assert json.loads(edit[-1][1])["draft_check"]["state"] == "passed"
                 return "Created the file. GOAL_COMPLETE"
             if reverted:
+                if exhausted:
+                    if fixture.native_feedback(messages, "retry-revert"):
+                        return "The actual edit is coming next."
+                    if changed := fixture.native_feedback(messages, "retry-write"):
+                        return "retry-revert", "patch_file", {
+                            "path": "assigned.txt", "old_string": "another temporary value", "new_string": "original",
+                            "expected_revision": json.loads(changed[-1][1])["revision"],
+                        }
                 if "The worktree matches its admitted checkout after the earlier edits." in messages[-1]["content"]:
                     assert "read_file_lines" in names and "patch_file" in names
                     if case == "revert-exhausted":
                         return "The change is complete. GOAL_COMPLETE"
                     before = json.loads(fixture.native_feedback(messages, "revert-write")[-1][1])["revision"]
+                    if exhausted:
+                        return "retry-write", "patch_file", {
+                            "path": "assigned.txt", "old_string": "original", "new_string": "another temporary value",
+                            "expected_revision": before,
+                        }
                     return "edit", "patch_file", {
                         "path": "assigned.txt", "old_string": "original", "new_string": "worker output",
                         "expected_revision": before,
                     }
                 if fixture.native_feedback(messages, "revert-write"):
+                    if revert_progress:
+                        return "I am about to make the required change in the next turn."
                     return "The change is complete. GOAL_COMPLETE"
                 if forward := fixture.native_feedback(messages, "temporary-write"):
                     if case == "revert-restart" and not self.reported_temporary_edit:
@@ -599,26 +618,30 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
         result = roster["members"][0]["result"]
         if reverted:
             timeline = command("swarm", "timeline", roster["batch_id"])
-            [matched] = [row for row in timeline["worker_events"] if row.get("required_edit_reverted")]
-            assert matched["iteration"] == int(case == "revert-restart") and matched["kind"] == "turn.closed"
+            matched = [row for row in timeline["worker_events"] if row.get("required_edit_reverted")]
+            expected = [0, 1] if exhausted else [int(case == "revert-restart")]
+            assert [row["iteration"] for row in matched] == expected
+            assert all(row["kind"] == "turn.closed" for row in matched)
         if checkout_changed:
             assert len(script.requests) == 3 and not result["ok"]
             assert result["recovery_state"] == "worktree_changed"
             assert result["worktree_writes"] == 2 and (checkout / "assigned.txt").read_text() == "external change\n"
             return
         repaired = restart or settle_contention or case in (
-            "repair", "false-completion", "read-ceiling", "early-read", "early-read-disabled", "focus-reads", "unfocused", "revert",
+            "repair", "false-completion", "read-ceiling", "early-read", "early-read-disabled", "focus-reads",
+            "unfocused", "revert", "revert-progress",
         )
         expected_requests = {"read-ceiling": 6, "early-read": 6, "early-read-restart": 6,
                              "early-read-disabled": 6,
                              "revert": 5, "revert-restart": 6, "revert-exhausted": 4,
+                             "revert-progress": 5, "revert-progress-restart": 5, "revert-progress-exhausted": 6,
                              "repair": 3, "false-completion": 3, "restart": 3,
                              "stop": 2, "select-check": 2, "disabled": 1, "escalate": 1,
                              "focus-reads": 4, "unfocused": 3,
                              "cutoff-restart": 3, "cutoff-exhausted": 2, "cutoff-disabled": 1,
                              "generation-restart": 3, "settle-before-commit": 3, "settle-after-commit": 3}
         assert len(script.requests) == expected_requests[case]
-        assert result["worktree_writes"] == int(repaired) + (2 if reverted else 0)
+        assert result["worktree_writes"] == int(repaired) + (2 if reverted else 0) + (2 if exhausted else 0)
         if reverted:
             assert (origin / "assigned.txt").read_text() == "original\n"
         else:

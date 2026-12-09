@@ -766,7 +766,7 @@ class SubagentRunner:
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
                         protocol=protocol, iteration_limit=iteration_limit,
                         retrying_boundary_argument=retrying_boundary_argument,
-                        previous_edit=edit_recorded if edit_retries < edit_retry_limit else None,
+                        previous_edit=edit_recorded if edit_retry_limit else None,
                         require_unchanged_checkout=require_unchanged_checkout,
                         edit_focus_read_rounds=(
                             focus_reads if focused_repair_turn or (edit_retries and not edit_recorded) else None
@@ -950,7 +950,7 @@ class SubagentRunner:
             read_limit_exhausted = bool(read_limit and read_limit_hits >= read_limit)
             stalled_edit = (
                 edit_retry_limit > 0 and not edit_recorded and not escalate
-                and (retry_cutoff or complete or read_limit_exhausted or edit_retries > 0
+                and (retry_cutoff or complete or turn.required_edit_reverted or read_limit_exhausted or edit_retries > 0
                      or not successful_tools)
             )
             stalled_repair = focused_repair_turn and not native_edit and not escalate
@@ -1243,11 +1243,9 @@ class SubagentRunner:
                              or self._recorded_worker.engine is not None)):
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                     result.focus_draft_repair = bool(result.draft_repair and receipts.opened.get("focus_failed_draft"))
-                if (previous_edit is not None and complete and not result.draft_repair
-                        and iteration + 1 < iteration_limit and (previous_edit or any(
-                            tool_outcome_ok(edit["tool_name"], edit) for edit in result.tools_executed
-                            if edit.get("tool_name") in WORKTREE_EDITS | {PATCH_FILES}
-                        ))):
+                if (previous_edit is not None and escalation is None and not result.draft_repair
+                        and not result.tool_stop and not result.output_truncated and iteration + 1 < iteration_limit
+                        and (receipts.has_settled_worktree_edit or (complete and previous_edit))):
                     try:
                         result.required_edit_reverted = await asyncio.to_thread(
                             self._checkout.matches_required_edit_baseline,
