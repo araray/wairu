@@ -467,12 +467,23 @@ class SubagentsPlugin(WairuPlugin):
             if guarded_stream and callable(get_provider):
                 candidate = get_provider(instance)
                 if getattr(candidate, "requires_explicit_managed_quote", False) is True:
-                    if (output_limit is None
-                            or getattr(self._llmcore, "supports_saved_managed_openrouter_streams", False) is not True):
-                        raise ValueError("Managed OpenRouter workers require a budget and an exact route")
+                    if output_limit is None:
+                        raise ValueError("Managed OpenRouter workers need a budget with an output token limit")
+                    if getattr(self._llmcore, "supports_saved_managed_openrouter_streams", False) is not True:
+                        raise ValueError("This llmcore build cannot save managed OpenRouter worker replies")
                     destination = self._llmcore.preview_chat_destination(target_spec)
-                    if not destination.revision or (destination.instance, destination.model) != (instance, model):
-                        raise ValueError("Managed OpenRouter workers require a pinned native destination")
+                    if not destination.revision:
+                        raise ValueError(
+                            f'Budgeted Swarm on OpenRouter instance {instance} needs backend = "openai" '
+                            'and transport = "sdk" for native Chat Completions'
+                        )
+                    if getattr(candidate, "supports_guarded_context_recovery", False) is not True:
+                        raise ValueError(
+                            f'Budgeted Swarm on OpenRouter instance {instance} needs responses_api = "never" '
+                            "and an exact guarded_endpoint. Use wairu model endpoint-profile to save that route."
+                        )
+                    if (destination.instance, destination.model) != (instance, model):
+                        raise ValueError(f"OpenRouter worker route resolved away from {instance}:{model}. Select it explicitly.")
                     return MemberRoute(grant, destination.provider, instance, destination.revision,
                                        openrouter_policy_scope=policy_scope)
             target = preview(

@@ -2074,14 +2074,24 @@ class LocalSwarm:
                 compaction_policy = self.worker_compaction
                 worker_generation_budget = None
                 if _operator_submission and not tower_launch:
-                    config = getattr(self.dispatcher._llmcore, "config", {}) or {}
-                    worker_generation_budget = worker_generation_budget_from_config(
-                        config.get("wairu", {}).get("protocol", {}), _operator_submission.worker_generation_budget,
-                    )
+                    requested_generation = _operator_submission.worker_generation_budget
+                    direct_lite = (worker_checkpoint and not budget_id and not any(engine_names) and routes
+                                   and all(isinstance(route, MemberRoute) and not route.openrouter_quote for route in routes))
+                    if direct_lite:
+                        config = getattr(self.dispatcher._llmcore, "config", {}) or {}
+                        worker_generation_budget = worker_generation_budget_from_config(
+                            config.get("wairu", {}).get("protocol", {}), requested_generation,
+                        )
+                    elif requested_generation:
+                        if budget_id:
+                            raise ValueError(
+                                "Budgeted Swarm uses the output limit set by wairu budget create. "
+                                "Omit --max-output-tokens and --reasoning-tokens from swarm run."
+                            )
+                        raise ValueError(
+                            "--max-output-tokens and --reasoning-tokens require a recorded direct Lite roster."
+                        )
                 if worker_generation_budget is not None:
-                    if (not worker_checkpoint or budget_id or any(engine_names) or not routes
-                            or any(not isinstance(route, MemberRoute) or route.openrouter_quote for route in routes)):
-                        raise ValueError("Worker generation settings require a recorded direct Lite roster without a spending guard")
                     for route in set(routes):
                         self.dispatcher.recorded_output_options(
                             worker_generation_budget["max_output_tokens"], route.instance or route.provider,

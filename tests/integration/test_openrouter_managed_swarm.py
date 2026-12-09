@@ -19,6 +19,32 @@ _NEEDS_FORK = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize(("setting", "hint"), [
+    ("transport", 'transport = "sdk"'),
+    ("endpoint", "wairu model endpoint-profile"),
+    ("output", "budget create"),
+])
+def test_managed_swarm_explains_route_and_generation_refusals(coding, setting, hint):
+    invoke, _, budget, source, wire, accounting, _ = coding
+    profile = source.parent / "wairu.toml"
+    text = profile.read_text()
+    options = []
+    if setting == "transport":
+        profile.write_text(text.replace('[providers.router-fixture]\n', '[providers.router-fixture]\ntransport="httpx"\n'))
+    elif setting == "endpoint":
+        profile.write_text(text.replace(f'guarded_endpoint="{ENDPOINT}"\n', ""))
+    else:
+        options = ["--max-output-tokens", "32"]
+    failed = invoke("swarm", "run", "--task", "Inspect the project.", "--model", f"router-fixture:{MODEL}",
+                    "--budget", budget, *options)
+    message = " ".join(failed.output.replace("│", " ").split())
+    assert failed.exit_code == 2 and hint in message, failed.output
+    assert not wire and not accounting
+    ledger = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
+    assert ledger["held"] == 0 and ledger["settled"] == 0
+    assert not default_journal().streams(str(source.parent), "swarm")
+
+
 @pytest.mark.parametrize(("engine", "mode"), [
     ("darwin", "settled"),
     ("darwin", "accounting-pending"),
@@ -47,7 +73,10 @@ def test_managed_openrouter_requires_the_charge_before_a_worktree_edit(
     git(workspace, "init", "-qb", "main")
     git(workspace, "add", source.name)
     git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "origin")
-    with (scratch / "wairu.toml").open("a") as config:
+    profile = scratch / "wairu.toml"
+    profile.write_text(profile.read_text().replace('tool_loop="coding"\n',
+                                                   'tool_loop="coding"\nworker_reasoning_tokens=24\n'))
+    with profile.open("a") as config:
         config.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(scratch))}]\n")
         if mode == "accounting-cut":
             config.write("\n[wairu.subagents]\nmax_parallel=1\n")
