@@ -1,6 +1,7 @@
 """Allocate and inspect an operator-owned spending ceiling."""
 
 import asyncio
+import inspect
 import json
 import sqlite3
 from dataclasses import asdict
@@ -200,7 +201,8 @@ async def _quote_openrouter(model, endpoint, output_limit, *, instance, local_to
         raise ValueError("This llmcore build lacks OpenRouter endpoint quotes") from None
     try:
         canonical = await read_canonical_model(model)
-        catalog = await read_endpoint_prices(model)
+        scope = {"endpoint": endpoint} if "endpoint" in inspect.signature(read_endpoint_prices).parameters else {}
+        catalog = await read_endpoint_prices(model, **scope)
     except ProviderError as exc:
         raise ValueError(exc.message) from None
     return OpenRouterTextQuote.from_catalog(

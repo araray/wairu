@@ -1,5 +1,6 @@
 """Project OpenRouter endpoint observations for the operator."""
 
+import inspect
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 
@@ -24,7 +25,8 @@ async def openrouter_model_endpoints(model: str, endpoint: str | None = None) ->
 
     model = model.removeprefix("openrouter:")
     try:
-        options = await read_endpoint_prices(model)
+        scope = {"endpoint": endpoint} if endpoint and "endpoint" in inspect.signature(read_endpoint_prices).parameters else {}
+        options = await read_endpoint_prices(model, **scope)
     except ProviderError as exc:
         if exc.status_code == 404:
             raise ValueError("The public OpenRouter catalog has no endpoint listing for this model.") from None
