@@ -863,6 +863,8 @@ class BudgetLedger:
                     or pending.get("generation") != receipt.get("openrouter_generation_sha256")
                     or pending.get("quote") != json.loads(row["quote"])):
                 raise ValueError("The pending native reply no longer matches its bound generation")
+            if "openrouter_cancelled" in receipt:
+                return None
             if row["state"] == "settled":
                 return pending, None, receipt
             if row["state"] != "unknown" or not row["generation_id"]:
@@ -882,7 +884,8 @@ class BudgetLedger:
         if _has_table(db, "openrouter_native_completions"):
             row = db.execute("""SELECT a.state FROM openrouter_native_completions p
                 JOIN spend_attempts a USING (budget,attempt) JOIN budgets b ON b.id=p.budget
-                WHERE b.workspace=? AND p.budget=? AND p.attempt=? AND a.owner=?""",
+                WHERE b.workspace=? AND p.budget=? AND p.attempt=? AND a.owner=?
+                AND json_type(a.receipt, '$.openrouter_cancelled') IS NULL""",
                 (self.workspace, budget, key, owner)).fetchone()
             if row is not None:
                 return row["state"]
@@ -1015,7 +1018,7 @@ class BudgetLedger:
                     return report, pending["generation_id"]
             return report, None
 
-    def finish(self, budget, owner, attempt, usage, model, *, charge=None, write_timeout=None):
+    def finish(self, budget, owner, attempt, usage, model, *, charge=None, write_timeout=None, allow_cancelled=False):
         with self.journal.transaction(write=True, timeout=write_timeout) as db:
             row = self._dispatched_attempt(db, budget, owner, attempt)
             q = json.loads(row["quote"])
@@ -1030,7 +1033,11 @@ class BudgetLedger:
                 if charge is not None:
                     if not generation:
                         raise ValueError("No OpenRouter generation is bound to this attempt")
-                    record, amount = managed_charge_receipt(q, generation, charge)
+                    record, amount = managed_charge_receipt(
+                        q, generation, charge, **({"allow_cancelled": True} if allow_cancelled else {}),
+                    )
+                elif row["state"] in {"settled", "overrun"}:
+                    return
                 elif generation:
                     record.update(charge_basis=OPENROUTER_MANAGED_BILLING, openrouter_generation_sha256=generation)
             elif usage is not None:
@@ -1085,6 +1092,7 @@ class BudgetLedger:
         managed = "charge_basis" in actual
         if managed:
             if (quote is None or not generation_sha256 or not record or record.get("charge_basis") != actual["charge_basis"]
+                    or "openrouter_cancelled" in record
                     or record.get("openrouter_generation_sha256") != generation_sha256
                     or record.get("model") != model or record.get("usage") != usage or "reported_fee_usd" not in record
                     or record.get("billed_model") != actual.get("canonical_model")
@@ -1150,7 +1158,12 @@ class BudgetGuard:
             raise cancelled
 
     async def bind_openrouter_generation(self, attempt, generation_id):
-        return await asyncio.to_thread(self.ledger.bind_openrouter_generation, self.budget, self.owner, attempt, generation_id)
+        generation, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.bind_openrouter_generation, self.budget, self.owner, attempt, generation_id,
+        ))
+        if cancelled:
+            raise cancelled
+        return generation
 
     def openrouter_lookup_observer(self, attempt):
         active = _OPENROUTER_ACCOUNTING.get()

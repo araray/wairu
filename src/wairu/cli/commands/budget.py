@@ -122,7 +122,7 @@ def reconcile(
             typer.echo(json.dumps(asyncio.run(reconcile_openrouter_budget(ledger, budget_id, config_path=config))))
             return
         report = asyncio.run(reconcile_openrouter_charge(
-            ledger, budget_id, attempt_id, config_path=config, capture=capture, exchange=exchange,
+            ledger, budget_id, attempt_id, config_path=config, capture=capture, exchange=exchange, allow_cancelled=True,
         ))
         typer.echo(json.dumps({"budget_id": budget_id, "unit": "nanoUSD", "attempt": report}))
     except (ValueError, OSError, sqlite3.Error) as exc:

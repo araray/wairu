@@ -16,7 +16,7 @@ class OpenRouterReconciliationError(ValueError):
 
 async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=None, capture=None, exchange=None,
                                       session_keys=None, provider=None, wait_seconds=None, initial_pending=None,
-                                      lookup_observer=None):
+                                      lookup_observer=None, allow_cancelled=False):
     from llmcore.exceptions import LLMCoreError, ProviderError
     from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL, OpenRouterProvider
     from llmcore.providers.openrouter_spending import OpenRouterAccountingPending, generation_fingerprint
@@ -95,7 +95,8 @@ async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=No
         raise OpenRouterReconciliationError(
             "lookup_failed", "Could not read the verified charge from the recorded OpenRouter instance.",
         ) from None
-    await asyncio.to_thread(ledger.finish, budget, report["owner"], attempt, None, None, charge=evidence)
+    flags = {"allow_cancelled": True} if allow_cancelled and evidence.cancelled else {}
+    await asyncio.to_thread(ledger.finish, budget, report["owner"], attempt, None, None, charge=evidence, **flags)
     settled, _ = await asyncio.to_thread(ledger.openrouter_attempt, budget, attempt)
     return settled
 
@@ -116,13 +117,14 @@ async def reconcile_openrouter_budget(ledger, budget, *, config_path=None):
             continue
         try:
             charge = await reconcile_openrouter_charge(ledger, budget, row["id"],
-                                                       config_path=config_path, wait_seconds=0)
+                                                       config_path=config_path, wait_seconds=0, allow_cancelled=True)
         except OpenRouterReconciliationError as exc:
             results.append({**row, "outcome": exc.outcome, "message": str(exc)})
         except ValueError:
             results.append({**row, "outcome": "rejected", "message": "The record did not match the saved charge."})
         else:
-            results.append({**row, "outcome": charge["state"], "settled": charge["settled"]})
+            results.append({**row, "outcome": charge["state"], "settled": charge["settled"],
+                            **({"cancelled": True} if (charge["receipt"] or {}).get("openrouter_cancelled") else {})})
     balance = await asyncio.to_thread(ledger.status, budget)
     return {**balance, "attempts": results}
 
@@ -176,6 +178,8 @@ async def read_managed_text_reply(ledger, budget, owner, started, requested, sea
     if charge["state"] != "settled":
         return None
     receipt = charge["receipt"]
+    if "openrouter_cancelled" in receipt:
+        return None
     model = seat["model"]
     if (receipt.get("model") != model or receipt.get("billed_model") != quote.get("canonical_model")
             or completion["reported_model"] not in (model, quote.get("canonical_model") or model)):

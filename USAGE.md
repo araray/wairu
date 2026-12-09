@@ -3971,6 +3971,12 @@ fingerprint and no lookup ID, select the attempt and add `--capture FILE
 --exchange ATTEMPT.EXCHANGE` to use a matching retained private trace. A hold
 with no bound generation still requires evidence from the provider.
 
+Guarded OpenRouter streams save the lookup identity after the first
+verified frame. If the stream stops early, reconcile the original
+attempt to account for its charge. A confirmed cancellation still
+counts toward the budget and appears in its receipt. Resuming tool
+work requires a complete reply with verified settlement.
+
 If the remaining balance blocks recovery, raise the total limit on the
 same budget and then resume the saved worker or session.
 

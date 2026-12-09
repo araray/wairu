@@ -118,9 +118,12 @@ def coding(tmp_path, monkeypatch, router_script):
             [feedback] = [row for row in body["messages"] if row["role"] == "tool"]
             assert feedback["tool_call_id"] == "edit"
             frames = [chunk({"content": "Updated the file."}, "stop")]
-        frames.append({**chunk({}, frames[-1]["choices"][0]["finish_reason"]),
-                       "usage": {"prompt_tokens": 555, "completion_tokens": 40, "total_tokens": 595}})
-        events = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
+        if (disconnect_after := router_script.get("disconnect_after")) is not None:
+            events = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames[:disconnect_after])
+        else:
+            frames.append({**chunk({}, frames[-1]["choices"][0]["finish_reason"]),
+                           "usage": {"prompt_tokens": 555, "completion_tokens": 40, "total_tokens": 595}})
+            events = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
         return 200, events.encode(), {"Content-Type": "text/event-stream", "X-Generation-Id": head["id"]}
 
     intercept_requests(monkeypatch, respond)
@@ -172,6 +175,81 @@ def test_openrouter_budget_verifies_the_charge_before_the_native_edit(coding, re
     reopened = invoke("--resume-turn", turn["id"], "--output-format", "json")
     assert reopened.exit_code == 0, reopened.output
     assert json.loads(reopened.output)["response"] == "Updated the file." and len(wire) == len(accounting) == 2
+
+
+@pytest.mark.parametrize("interruption", ["upstream-finished", "upstream-cancelled", "process-cut"])
+def test_interrupted_openrouter_stream_retains_only_its_charge_identity(coding, router_script, monkeypatch, interruption):
+    from llmcore.providers.openrouter_spending import generation_fingerprint
+    from wairu.sessions.spending import BudgetGuard, BudgetLedger
+
+    invoke, start, budget, source, wire, accounting, billing = coding
+    cancelled = interruption == "upstream-cancelled"
+    billing["cancelled"] = cancelled
+    if interruption == "process-cut":
+        if "fork" not in multiprocessing.get_all_start_methods():
+            pytest.skip("Requires a forked process interruption fixture")
+        context = multiprocessing.get_context("fork")
+        generation_saved = context.Event()
+        bind = BudgetGuard.bind_openrouter_generation
+
+        async def interrupt(self, key, generation_id):
+            await bind(self, key, generation_id)
+            assert len(wire) == 1 and not accounting
+            generation_saved.set()
+            await asyncio.Event().wait()
+
+        with monkeypatch.context() as cut:
+            cut.setattr(BudgetGuard, "bind_openrouter_generation", interrupt)
+            process = context.Process(target=invoke, args=start)
+            process.start()
+            try:
+                assert generation_saved.wait(20), f"The first host did not bind a generation (exit {process.exitcode})"
+            finally:
+                if process.is_alive():
+                    process.kill()
+                process.join(10)
+        assert process.exitcode == -9
+        dispatches_here = 0
+    else:
+        router_script["disconnect_after"] = 2
+        stopped = invoke(*start)
+        assert stopped.exit_code == 1 and "budget_unconfirmed" in stopped.output
+        dispatches_here = 1
+    assert len(wire) == dispatches_here and not accounting
+    assert source.read_text() == "answer = 0\n"
+
+    generation_id = "gen-tool-fixture-1"
+    report = invoke("budget", "show", budget, "--attempts")
+    assert report.exit_code == 0 and generation_id not in report.stdout
+    [attempt] = json.loads(report.stdout)["attempts"]
+    assert attempt["state"] == "unknown"
+    assert attempt["receipt"]["openrouter_generation_sha256"] == generation_fingerprint(generation_id)
+    journal = default_journal()
+    workspace = str(Path.cwd())
+    ledger = BudgetLedger(journal, workspace)
+    assert ledger.read_openrouter_native_completion(budget, attempt["owner"], attempt["id"]) is None
+
+    reconciled = invoke("budget", "reconcile", budget)
+    assert reconciled.exit_code == 0 and generation_id not in reconciled.stdout
+    charge = json.loads(reconciled.stdout)
+    assert charge["held"] == 0 and charge["settled"] == 357
+    [outcome] = charge["attempts"]
+    assert outcome["outcome"] == "settled" and outcome.get("cancelled", False) is cancelled
+    receipt, private_id = ledger.openrouter_attempt(budget, attempt["id"])
+    assert private_id is None
+    if cancelled:
+        with pytest.raises(ValueError, match="no matching managed generation settlement"):
+            ledger.require_settled(
+                budget, attempt["owner"], attempt["id"], MODEL, receipt["receipt"]["usage"], quote=receipt["quote"],
+                generation_sha256=generation_fingerprint(generation_id),
+            )
+
+    [turn] = journal.streams(workspace, "coding")
+    resumed = invoke("--resume-turn", turn["id"], "--output-format", "json")
+    assert resumed.exit_code != 0
+    assert len(wire) == dispatches_here and accounting == [generation_id]
+    assert source.read_text() == "answer = 0\n"
+    assert not any(row["kind"] == "effect.started" for row in journal.events(workspace, "coding", turn["id"]))
 
 
 def test_openrouter_repairs_a_proposal_for_an_unadvertised_headless_tool(coding, router_script):
