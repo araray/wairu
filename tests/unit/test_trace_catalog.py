@@ -28,11 +28,11 @@ async def test_lookup_scopes_recent_and_exact_captures_and_keeps_receipt_cursors
     workspace = tmp_path / "repo"
     workspace.mkdir()
     captures = tmp_path / "private captures"
-    captures.mkdir()
     monkeypatch.chdir(workspace)
     monkeypatch.setattr("wairu.sessions.trace_catalog.default_journal", lambda: journal)
     assert "No saved trace captures" in conversation_trace("recent", "owner")
     older = await capture(journal, captures, workspace, "owner", "a" * 32)
+    assert captures.stat().st_mode & 0o777 == 0o700
     latest = await capture(journal, captures, workspace, "owner", "b" * 32)
     another = await capture(journal, captures, workspace, "another", "c" * 32)
     foreign = await capture(journal, captures, tmp_path, "owner", "d" * 32)

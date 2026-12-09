@@ -973,7 +973,13 @@ def _interactive_trace_options(
             if value:
                 raise typer.BadParameter(f"--{name.replace('_', '-')} requires --trace-dir")
         return {}
-    return {"trace_dir": trace_dir, "trace_context": trace_context,
+    from wairu.sessions.trace_capture import prepare_capture_directory
+
+    try:
+        directory = prepare_capture_directory(trace_dir)
+    except OSError as exc:
+        raise typer.BadParameter(f"Cannot use {str(trace_dir)!r} for --trace-dir: {exc.strerror or exc}") from exc
+    return {"trace_dir": directory, "trace_context": trace_context,
             **{name: value for name, value in options.items() if value}}
 
 
@@ -984,7 +990,7 @@ def acp_command(
                                              help="Bind the stdio agent to this workspace."),
     edit_handoff: bool = typer.Option(False, "--edit-handoff", help="Ask the editor to apply and save approved file edits."),
     trace_dir: Path | None = typer.Option(
-        None, "--trace-dir", exists=True, file_okay=False, resolve_path=True,
+        None, "--trace-dir", file_okay=False, resolve_path=True,
         help="Write a private trace for each recorded turn or recovery.",
     ),
     trace_context: bool = typer.Option(False, "--trace-context", help="Include private context and tool comparison evidence."),
@@ -1003,9 +1009,6 @@ def acp_command(
     import asyncio
     import os
 
-    trace_options = _interactive_trace_options(
-        trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies,
-    )
     try:
         from wairu.host.acp import serve_acp
     except ModuleNotFoundError as exc:
@@ -1013,6 +1016,9 @@ def acp_command(
             raise
         typer.echo("Install Wairu with the acp extra to use this command.", err=True)
         raise typer.Exit(2) from None
+    trace_options = _interactive_trace_options(
+        trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies,
+    )
     root = (workspace or Path.cwd()).resolve()
     config = ctx.obj.get("config_path") if ctx.obj else None
     config = config.resolve() if config else None
@@ -1097,7 +1103,7 @@ def run(
     budget: str | None = typer.Option(None, "--budget", help="Workspace budget for recorded lite model rounds."),
     pool: str | None = typer.Option(None, "--pool", help="Explicit llmcore pool for budgeted recorded lite turns."),
     trace_dir: Path | None = typer.Option(
-        None, "--trace-dir", exists=True, file_okay=False, resolve_path=True,
+        None, "--trace-dir", file_okay=False, resolve_path=True,
         help="Write a private trace for each recorded Lite or Darwin turn.",
     ),
     trace_context: bool = typer.Option(
@@ -1144,9 +1150,6 @@ def run(
         raise typer.BadParameter("--budget requires --record-turns or profile recording for a new interactive run.")
     if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
         raise typer.BadParameter("--pool requires --budget and selects the route for recorded lite turns.")
-    trace_options = _interactive_trace_options(
-        trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies,
-    )
     darwin_capture = normalize_engine(engine) == "darwin" and not (trace_workers or trace_worker_http_bodies)
     if trace_dir is not None and not (recording or resume_turn or reopening_conversation or darwin_capture):
         raise typer.BadParameter("--trace-dir requires recorded Lite turns, a saved conversation, or --engine darwin.")
@@ -1162,6 +1165,9 @@ def run(
             schema = ResponseSchema.read(response_schema.expanduser())
         except (OSError, ValueError) as exc:
             raise typer.BadParameter(str(exc)) from exc
+    trace_options = _interactive_trace_options(
+        trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies,
+    )
     run_command(
         config=config_path,
         provider=provider,

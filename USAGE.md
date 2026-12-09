@@ -897,13 +897,13 @@ parent session.
 
 #### Capture a recorded interactive turn
 
-Give the lite REPL or AVUI an existing directory for private captures. Wairu
-prints the path for the current turn. Use `--trace-context` to include
+Give the Lite REPL or AVUI a directory for private captures. If the directory
+is new and its parent exists, Wairu creates it with mode 0700. Wairu prints
+the capture path for the current turn. Use `--trace-context` to include
 normalized preparation evidence such as history cuts, native tool pair counts
 and token estimates.
 
 ```sh
-mkdir -p .wairu-traces
 wairu run --engine lite --tui-backend avui --record-turns --trace-dir .wairu-traces --trace-context
 wairu run --engine lite --tui-backend avui --resume-turn "$turn" --trace-dir .wairu-traces --trace-context
 wairu trace show "$capture" --tree

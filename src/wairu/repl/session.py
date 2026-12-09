@@ -2341,7 +2341,7 @@ class REPLSession:
         if mode == "off":
             return None
         from wairu.sessions.trace import TraceRecorder
-        from wairu.sessions.trace_capture import local_capture_directory
+        from wairu.sessions.trace_capture import local_capture_directory, prepare_capture_directory
         from wairu.sessions.trace_catalog import RecordedTrace
         from wairu.sessions.trace_follow import TraceBinding
 
@@ -2349,7 +2349,9 @@ class REPLSession:
             directory = self._trace_dir
             if directory is None:
                 directory = await asyncio.to_thread(lambda: local_capture_directory(default_journal()))
-            path = (directory / f"darwin-{uuid.uuid4().hex}.jsonl").absolute()
+            else:
+                directory = await asyncio.to_thread(prepare_capture_directory, directory)
+            path = directory / f"darwin-{uuid.uuid4().hex}.jsonl"
             launch = mode == "launch"
             recorder = TraceRecorder(
                 path, agent_turn=True, provider_attempts=True, darwin_timeline=True,

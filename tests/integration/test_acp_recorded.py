@@ -578,6 +578,7 @@ async def test_acp_reports_unavailable_trace_without_interrupting_the_turn(works
     async with _connection(workspace, client, "--trace-dir=traces") as (connection, _):
         session_id = await _new(connection, workspace)
         trace_dir.rmdir()
+        trace_dir.write_text("This path is no longer a directory.\n")
         result = await _prompt(connection, session_id, PROMPT)
     assert result.stop_reason == "end_turn"
     assert result.field_meta["wairu.dev/trace"] == {"state": "unavailable"}
@@ -747,10 +748,10 @@ async def test_acp_reopens_one_grouped_handoff_until_every_saved_file_matches(wo
         {"path": obsolete.name, "expected_revision": byte_revision(obsolete.read_bytes()), "delete": True},
     ], "states": ["after"] * 3, "handoff": True}
     (workspace / "patch-group.json").write_text(json.dumps(spec))
-    (workspace / "traces").mkdir()
     client = PatchHandoffClient(workspace, hold_handoff=True)
     async with _connection(workspace, client, "--edit-handoff", "--trace-dir=traces") as (connection, _):
         session_id = await _new(connection, workspace)
+        assert (workspace / "traces").stat().st_mode & 0o777 == 0o700
         prompt = asyncio.create_task(_prompt(connection, session_id, PROMPT))
         await asyncio.wait_for(client.handoff_ready.wait(), timeout=15)
         try:

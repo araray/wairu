@@ -62,7 +62,6 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
         (root / "example.py").write_text("value = 42\n")
     store, captures = root / "sessions", root / "prepared traces"
     store.mkdir()
-    captures.mkdir()
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=32000))
     monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
 
@@ -101,6 +100,7 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
             assert "1/1 requests measured" in result.output
             assert "Peak measured native input" in result.output
         if trace_args:
+            assert captures.stat().st_mode & 0o777 == 0o700
             assert "Recent traces for this conversation" in result.output
             assert "Trace closed" in result.output
         else:

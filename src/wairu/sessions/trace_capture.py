@@ -16,6 +16,13 @@ from wairu.sessions.coding_receipts import UnsettledTurn
 logger = logging.getLogger(__name__)
 
 
+def prepare_capture_directory(directory: Path) -> Path:
+    """Create an explicitly selected trace directory under its existing parent."""
+    directory = directory.absolute()
+    directory.mkdir(mode=0o700, exist_ok=True)
+    return directory
+
+
 def local_capture_directory(journal) -> Path:
     """Create the private trace directory beside the already-open journal."""
     from wairu.sessions.tool_artifacts import _private_directory
@@ -48,8 +55,9 @@ async def capture_recorded_turn(
 
     stem = (f"swarm-{worker['batch']}-{worker['member']}-g{worker['generation']}-i{worker['iteration']}"
             if worker else receipts.id)
-    path = (directory / f"{stem}-{uuid.uuid4().hex}.jsonl").absolute()
     try:
+        directory = await asyncio.to_thread(prepare_capture_directory, directory)
+        path = directory / f"{stem}-{uuid.uuid4().hex}.jsonl"
         recorder = TraceRecorder(
             path, turn_id=receipts.id, provider_attempts=True, trace_context=context,
             trace_http=http, trace_http_bodies=http_bodies, body_workspace=receipts.workspace,
