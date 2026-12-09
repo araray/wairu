@@ -3566,7 +3566,7 @@ result identifies the historical revision. It requires the current
 reader grant, and the timeline links it to the source receipt and cut.
 
 Set `research_reference_bytes = 1200` to retain reopening arguments for
-archived passages, report pages, and job status when research feedback
+archived passages, report pages, findings, and job status when research feedback
 is covered by a handoff. The allowance applies at a follow-up's opening,
 during rolling compaction, and on a reactive retry. The worker uses its
 current research tool grants and can check reopened passage text against
@@ -8918,7 +8918,9 @@ browse findings. Evidence relationships are asserted by the submitter, and
 the tool verifies archived passages, provenance and scope.
 
 Swarm workers granted `research_read_claim` can retain compact finding
-references across context cuts. Reopening uses the current archived
+references across context cuts with a positive
+`[wairu.swarm_compaction].research_reference_bytes` setting.
+Reopening uses the current archived
 evidence checks. `research_report_page_bytes` limits the full finding
 returned to the model.
 
