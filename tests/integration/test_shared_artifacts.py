@@ -491,7 +491,7 @@ main()
         assert continued.returncode == 0, continued.stdout + continued.stderr
         assert len(script.requests) == 4 and not script.failures
         assert evidence.read_bytes() == earlier_receipt
-        assert verify_research_receipt(continued_evidence)["passages"] == [passage]
+        assert verify_research_receipt(continued_evidence)["passages"] == passages
 
 
 def test_installed_research_reopens_a_persistent_document_corpus(tmp_path):
