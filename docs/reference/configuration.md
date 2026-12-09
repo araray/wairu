@@ -40,11 +40,16 @@ tokens, headers, env blocks).
 | `$XDG_DATA_HOME/wairu/` (default `~/.local/share/wairu/`) | Data home. |
 | `…/wairu/journal/` | Private journal: recorded turns, conversations, swarms, councils, budgets. Records are scoped to the resolved working directory. |
 | `…/wairu/logs/wairu.log` | Log file; always written. |
-| `…/wairu/state/fly_state.json` | Default Fly checkpoint. |
+| `…/wairu/state/fly/<workspace-digest>.json` | Default Fly checkpoint for the resolved working directory. |
 | `WAIRU.md` in the project | Project context injected into sessions started there (`wairu init` creates it; never overwritten). |
 
 Run commands that inspect recorded work (`turn`, `session`, `swarm`,
 `council`, `budget`) **from the same workspace** that created the work.
+
+Set `[autonomous.state].path` to use a specific Fly checkpoint file.
+Fly uses an existing `state/fly_state.json` from older versions in place
+when its recorded workspace matches. To inspect an older checkpoint
+without a workspace binding, select its file explicitly.
 
 ## Settings most people change
 

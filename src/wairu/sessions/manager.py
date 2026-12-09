@@ -84,6 +84,7 @@ class SessionManager:
         auto_decompose: bool = False,
         persona: Optional[str] = None,
         research: bool = False,
+        isolate_goals: bool = False,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -98,11 +99,16 @@ class SessionManager:
             execution_engine: Autonomous execution engine: "lite", "darwin", or "auto"
             session_id: Optional existing session ID to resume
             warm_up: Enable llmcore provider and embedding warm-up during startup
+            isolate_goals: Persist this run's goals in its own workspace and session scope
 
         Returns:
             AutonomousSession instance
         """
         session_id = session_id or str(uuid.uuid4())[:8]
+        goal_store_path = None
+        if isolate_goals:
+            key = contract_digest({"workspace": str(Path.cwd().resolve()), "session": session_id})
+            goal_store_path = self._session_dir / "goals" / f"{key}.json"
 
         session = AutonomousSession(
             session_id=session_id,
@@ -118,6 +124,7 @@ class SessionManager:
             auto_decompose=auto_decompose,
             persona=persona,
             research=research,
+            goal_store_path=goal_store_path,
         )
 
         await session.initialize()
@@ -335,6 +342,7 @@ class AutonomousSession:
         auto_decompose: bool = False,
         persona: Optional[str] = None,
         research: bool = False,
+        goal_store_path: Path | None = None,
     ):
         self.session_id = session_id
         self.goal = goal
@@ -344,6 +352,7 @@ class AutonomousSession:
         self.max_cost_usd = max_cost_usd
         self.deadline = deadline
         self._manager = manager
+        self._goal_store_path = goal_store_path
         self._requested_execution_engine = self._normalize_execution_engine(execution_engine)
         self._execution_engine = self._requested_execution_engine
         self.warm_up = bool(warm_up)
@@ -920,7 +929,9 @@ class AutonomousSession:
         try:
             from llmcore.autonomous.goals import GoalManager, GoalStore
 
-            goal_store_path = self._manager._data_dir / "llmcore_goals.json"
+            goal_store_path = self._goal_store_path or self._manager._data_dir / "llmcore_goals.json"
+            if self._goal_store_path is not None:
+                goal_store_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             store = GoalStore(str(goal_store_path))
             # Pass LLMCore as llm_provider so goal decomposition can work
             self._goal_manager = GoalManager(
@@ -928,6 +939,10 @@ class AutonomousSession:
                 llm_provider=self._llmcore,
             )
             await self._goal_manager.initialize()
+            if self._goal_store_path is not None:
+                stored_goals = await self._goal_manager.get_all_goals()
+                if any(goal.parent_id is None and goal.description == self.goal for goal in stored_goals):
+                    return
 
             # Set the primary goal.  Auto-decomposition (an LLM call per
             # sub-goal) is off by default for fly, and enabled by `wairu

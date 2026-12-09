@@ -93,6 +93,7 @@ Flags that imply recording: `--require-check`, `--swarm`,
 
 Resume Fly with `wairu fly GOAL --resume` using the original goal, profile and
 workspace. Omitting `--engine` or passing `--engine auto` reuses the saved engine.
+Each working directory has its own default checkpoint and writer lock.
 When `wairu status --fly` shows `completion_ready`, resume displays the saved
 Darwin answer offline and clears the checkpoint.
 

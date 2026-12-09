@@ -1,48 +1,50 @@
 """Inspect the local Fly checkpoint without starting its runtime."""
 
-import json
-import os
 import re
 import sqlite3
-import stat
 from datetime import datetime
 from pathlib import Path
 
-from wairu.config import fly_checkpoint_path
-from wairu.sessions.darwin_attempts import FLY_ATTEMPTS, read_fly_attempts
+from wairu.config import fly_checkpoint_paths
+from wairu.sessions.darwin_attempts import read_fly_attempts
 from wairu.sessions.darwin_effects import DarwinEffectCheckpoint, fly_checkpoint_lease
+from wairu.sessions.fly_checkpoint import (
+    FlyCheckpointTooLarge,
+    fly_checkpoint_workspace,
+    read_fly_checkpoint,
+    select_fly_checkpoint,
+)
 from wairu.sessions.usage import format_estimated_cost, format_reported_fees, nonnegative_usd
-
-_MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024
 
 
 def read_fly_checkpoint_report(config_path: Path | None = None) -> dict:
     report = {"schema": "wairu.fly.status.v1", "status": "unavailable", "owner": "unknown"}
     try:
-        path = fly_checkpoint_path(config_path)
-        workspace = str(Path.cwd().resolve())
+        workspace_path = Path.cwd().resolve()
+        workspace = str(workspace_path)
+        primary, legacy = fly_checkpoint_paths(config_path, workspace_path)
+        path = select_fly_checkpoint(primary, legacy, workspace)
     except (OSError, RuntimeError, ValueError):
         return report
 
     missing = False
     try:
-        with open(path, "rb", opener=_open_nonblocking) as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return report
-            content = stream.read(_MAX_CHECKPOINT_BYTES + 1)
-        if len(content) > _MAX_CHECKPOINT_BYTES:
-            return {**report, "status": "too_large"}
-        checkpoint = json.loads(content)
+        checkpoint = read_fly_checkpoint(path)
     except FileNotFoundError:
         missing = True
         checkpoint = None
     except OSError:
         return report
+    except FlyCheckpointTooLarge:
+        return {**report, "status": "too_large"}
     except (ValueError, RecursionError):
         return {**report, "status": "invalid"}
 
     try:
-        report["owner"] = "active" if fly_checkpoint_lease(path).claimed() else "idle"
+        active = fly_checkpoint_lease(primary).claimed()
+        if path != primary and not active:
+            active = fly_checkpoint_lease(path).claimed()
+        report["owner"] = "active" if active else "idle"
     except (OSError, RuntimeError, sqlite3.Error):
         pass
 
@@ -54,20 +56,13 @@ def read_fly_checkpoint_report(config_path: Path | None = None) -> dict:
         return {**report, "status": "invalid"}
 
 
-def _open_nonblocking(path, flags):
-    return os.open(path, flags | os.O_NONBLOCK)
-
-
 def _checkpoint_summary(state: dict, workspace: str, owner: str) -> dict:
-    if not isinstance(state, dict) or not isinstance(extra := state.get("extra", {}), dict):
-        raise ValueError("Invalid Fly checkpoint")
+    extra = state.get("extra", {})
     session_id = state.get("session_id", "")
-    iteration = _counter(state.get("iteration", 0))
-    if not isinstance(session_id, str):
-        raise ValueError("Invalid Fly session")
+    iteration = state.get("iteration", 0)
     if iteration == 0 and not session_id:
         return {"status": "missing"}
-    scope = _checkpoint_scope(extra)
+    scope = fly_checkpoint_workspace(extra)
     if scope is None:
         return {"status": "workspace_unverified"}
     if scope != workspace:
@@ -98,24 +93,6 @@ def _checkpoint_summary(state: dict, workspace: str, owner: str) -> dict:
             "recent": [_attempt_summary(row, owner) for row in saved_attempts["recent"]],
         }
     return summary
-
-
-def _checkpoint_scope(extra: dict) -> str | None:
-    if "checkpoint_workspace" in extra:
-        scope = extra["checkpoint_workspace"]
-        if not isinstance(scope, str) or not Path(scope).is_absolute():
-            raise ValueError("Invalid Fly workspace binding")
-        return scope
-    # Older Darwin checkpoints bind their individual receipts to the workspace.
-    for key in (FLY_ATTEMPTS, "darwin_effect"):
-        if isinstance(record := extra.get(key), dict) and isinstance(scope := record.get("workspace"), str):
-            return scope
-    for key in ("darwin_effect_history", "darwin_recovered_effects"):
-        if isinstance(records := extra.get(key), list) and records:
-            first = records[0]
-            if isinstance(first, dict) and isinstance(scope := first.get("workspace"), str):
-                return scope
-    return None
 
 
 def _counter(value) -> int:

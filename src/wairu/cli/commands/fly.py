@@ -32,10 +32,11 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from rich.table import Table
 from rich.text import Text
 
-from wairu.config import fly_checkpoint_path, read_fly_config
+from wairu.config import fly_checkpoint_paths, read_fly_config
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FLY_ATTEMPTS, FlyDarwinAttempts
 from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
+from wairu.sessions.fly_checkpoint import fly_checkpoint_workspace, read_fly_checkpoint, select_fly_checkpoint
 from wairu.sessions.journal import contract_digest
 from wairu.tui.components import display_error
 
@@ -338,7 +339,7 @@ async def _run_autonomous(
 
     This is the main async entry point for autonomous mode.
     """
-    from wairu.sessions.darwin_effects import DarwinEffectCheckpoint, claim_fly_checkpoint
+    from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
     from wairu.sessions.darwin_stream import DarwinStop
     from wairu.sessions.manager import SessionManager
 
@@ -356,7 +357,6 @@ async def _run_autonomous(
     session = None
     heartbeat = None
     goal_digest = contract_digest({"goal": goal})
-    state_mgr = _create_state_manager(config_path=config, goal_digest=goal_digest)
     resume_state = None
     execution_engine = _resolve_execution_engine(engine, early_config, config)
     warm_up_enabled = _resolve_warm_up(warm_up, early_config, config)
@@ -369,17 +369,19 @@ async def _run_autonomous(
         attempts = None
         recovery_context = ""
         previous_extra = {}
+        state_mgr = _create_state_manager(
+            config_path=config, goal_digest=goal_digest, leases=None if dry_run else checkpoint,
+        )
         if state_mgr is not None:
-            if not dry_run:
-                checkpoint.enter_context(claim_fly_checkpoint(state_mgr))
             prev_state = await state_mgr.load()
             if not prev_state.is_empty:
                 previous_extra = getattr(prev_state, "extra", {}) or {}
                 completion_ready = getattr(prev_state, "phase", None) == "completion_ready"
-                if resume:
-                    saved_workspace = previous_extra.get("checkpoint_workspace")
+                if resume or not dry_run:
+                    saved_workspace = fly_checkpoint_workspace(previous_extra)
                     if saved_workspace is not None and saved_workspace != str(Path.cwd().resolve()):
-                        raise ValueError("Resume this Fly checkpoint in its original workspace.")
+                        raise ValueError("Use this Fly checkpoint in its original workspace.")
+                if resume:
                     _validate_resume_goal(prev_state, previous_extra, goal, goal_digest)
                     resume_state = prev_state
                     saved_engine = previous_extra.get("execution_engine")
@@ -449,6 +451,7 @@ async def _run_autonomous(
             auto_decompose=auto_decompose,
             persona=persona,
             research=research,
+            isolate_goals=True,
         )
         research_evidence = None
         if evidence_output is not None or retain_artifacts:
@@ -1744,47 +1747,57 @@ def _create_state_manager(
     config_path: Optional[Path] = None,
     *,
     goal_digest: str | None = None,
+    leases: ExitStack | None = None,
 ) -> Any:
     """Create a StateManager for checkpoint/recovery.
 
     Reads the state file path from ``[autonomous.state].path`` in
     the TOML config.  Falls back to
-    ``wairu/state/fly_state.json`` under the XDG data home if not configured.
+    a workspace-specific file under ``wairu/state/fly`` in the XDG data home.
 
     Returns ``None`` if the state module is unavailable.
 
     Args:
         config_path: Optional path to TOML config file.
         goal_digest: Full goal identity to pin on each Fly save.
+        leases: Hold the writer locks for an executing run when supplied.
 
     Returns:
         Configured StateManager, or None.
     """
     try:
         from llmcore.autonomous.state import AutonomousState, StateManager
-        from wairu.sessions.darwin_effects import save_fly_checkpoint
-
-        workspace = str(Path.cwd().resolve())
-
-        class FlyStateManager(StateManager):
-            def start_fresh(self) -> None:
-                # Replace the old snapshot only once the new run checkpoints.
-                self._state = AutonomousState()
-
-            async def save(self) -> None:
-                self.state.extra["checkpoint_workspace"] = workspace
-                if goal_digest is not None and self.state.extra.setdefault(_GOAL_DIGEST, goal_digest) != goal_digest:
-                    raise ValueError("Resume this Fly checkpoint with its original goal.")
-                save_fly_checkpoint(self.path, self.state.to_dict())
-
-        return FlyStateManager(state_path=fly_checkpoint_path(config_path))
-
     except ImportError:
         logger.debug("StateManager not available (llmcore.autonomous.state)")
         return None
-    except Exception as e:
-        logger.debug("StateManager creation failed (non-fatal): %s", e)
-        return None
+    from wairu.sessions.darwin_effects import save_fly_checkpoint
+
+    workspace_path = Path.cwd().resolve()
+    workspace = str(workspace_path)
+    primary, legacy = fly_checkpoint_paths(config_path, workspace_path)
+    path = select_fly_checkpoint(primary, legacy, workspace, leases=leases)
+
+    class FlyStateManager(StateManager):
+        def start_fresh(self) -> None:
+            # Replace the old snapshot only once the new run checkpoints.
+            self._state = AutonomousState()
+
+        async def load(self) -> AutonomousState:
+            try:
+                self._state = AutonomousState.from_dict(read_fly_checkpoint(self.path))
+            except FileNotFoundError:
+                self.start_fresh()
+            except (OSError, ValueError, TypeError, RecursionError) as exc:
+                raise ValueError(f"Could not read Fly checkpoint {self.path}: {exc}") from exc
+            return self._state
+
+        async def save(self) -> None:
+            self.state.extra["checkpoint_workspace"] = workspace
+            if goal_digest is not None and self.state.extra.setdefault(_GOAL_DIGEST, goal_digest) != goal_digest:
+                raise ValueError("Resume this Fly checkpoint with its original goal.")
+            save_fly_checkpoint(self.path, self.state.to_dict())
+
+    return FlyStateManager(state_path=path)
 
 
 def _write_output(

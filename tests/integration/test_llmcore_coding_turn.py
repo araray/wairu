@@ -1394,6 +1394,116 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
     assert not script.failures
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["scoped", "legacy"])
+def test_installed_fly_keeps_concurrent_checkouts_independent(tmp_path, legacy):
+    import subprocess
+    from threading import Event
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    goal_a = "Inspect the first checkout."
+    goal_b = "Inspect the second checkout."
+    script = Script()
+    held, release = Event(), Event()
+
+    def answer(body):
+        wire = json.dumps(body)
+        if goal_a in wire:
+            assert goal_b not in wire
+            if not held.is_set():
+                def block_first():
+                    held.set()
+                    release.wait(60)
+                    return "Final Answer: First checkout finished."
+
+                return block_first
+            return "Final Answer: First checkout finished."
+        assert goal_b in wire
+        return "Final Answer: Second checkout finished."
+
+    script.answer = answer
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["NO_PROXY"] = "127.0.0.1"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(
+            replacement.MODEL, "gpt-4.1-mini",
+        ).replace(
+            'default_provider="deepseek"', 'default_provider="openai"',
+        ).replace(
+            '[providers.deepseek]', '[providers.openai]\ntransport="httpx"',
+        ).replace('thinking="disabled"', 'responses_api="never"'))
+        legacy_path = Path(env["XDG_DATA_HOME"], "wairu", "state", "fly_state.json")
+        if legacy:
+            legacy_path.parent.mkdir(parents=True)
+            legacy_path.write_text(json.dumps({
+                "session_id": "legacy-fly",
+                "goal_snapshot": {"description": goal_a},
+                "extra": {"execution_engine": "darwin", "checkpoint_workspace": str(first)},
+            }))
+        base = [str(entry), "--config", str(profile)]
+        goals_dir = Path(env["HOME"], ".local", "share", "wairu", "sessions", "goals")
+
+        def fly(goal):
+            return [*base, "fly", goal, "--engine", "darwin", "--max-iterations", "3", "--no-warm-up"]
+
+        def run(command, workspace):
+            return subprocess.run(command, cwd=workspace, env=env, capture_output=True, text=True, timeout=30)
+
+        def status(workspace):
+            result = run([*base, "status", "--fly", "--json"], workspace)
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
+
+        active = [*fly(goal_a), *(["--resume"] if legacy else [])]
+        with subprocess.Popen(active, cwd=first, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as owner:
+            try:
+                assert held.wait(20) and owner.poll() is None
+                seen = status(first)
+                assert seen["status"] == "saved" and seen["owner"] == "active"
+                other_before = status(second)
+                paths = list(legacy_path.parent.rglob("*.json"))
+                [saved] = paths
+                before = saved.read_bytes()
+                [goals_a] = goals_dir.glob("*.json")
+                goals_before = goals_a.read_bytes()
+                duplicate = run(fly(goal_a), first)
+                assert duplicate.returncode != 0 and "coordinator owns this stream" in duplicate.stdout
+                other = run(fly(goal_b), second)
+                assert other.returncode == 0, other.stdout + other.stderr
+                assert other_before["status"] == "missing" and (saved == legacy_path) is legacy
+                assert "Second checkout finished." in other.stdout and "First checkout finished." not in other.stdout
+                assert owner.poll() is None and saved.read_bytes() == before
+                assert goals_a.read_bytes() == goals_before
+                [goals_b] = set(goals_dir.glob("*.json")) - {goals_a}
+                assert [item["description"] for item in json.loads(goals_b.read_bytes())["goals"]] == [goal_b]
+                assert status(second)["status"] == "missing"
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                release.set()
+                owner.communicate(timeout=10)
+
+        stopped = status(first)
+        assert stopped["status"] == "saved" and stopped["owner"] == "idle"
+        recovered = run([*fly(goal_a), "--resume"], first)
+        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+        assert "First checkout finished." in recovered.stdout and "Second checkout finished." not in recovered.stdout
+        assert not saved.exists() and status(first)["status"] == "missing"
+        assert [item["description"] for item in json.loads(goals_a.read_bytes())["goals"]] == [goal_a]
+        assert len([req for req in script.requests if goal_b in json.dumps(req["body"])]) >= 1
+        assert not script.failures
+
+
 @pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "buffered"])
 def test_installed_fly_replays_completed_answer_after_process_death(tmp_path, streaming):
     import stat

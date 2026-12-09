@@ -46,7 +46,8 @@ class TestCreateStateManager:
         mgr = fn(config_path=None)
         assert mgr is not None
         assert isinstance(mgr, StateManager)
-        assert mgr.path == tmp_path / "wairu" / "state" / "fly_state.json"
+        assert mgr.path.parent == tmp_path / "wairu" / "state" / "fly"
+        assert mgr.path.suffix == ".json"
 
     def test_creates_manager_with_config_path(self, tmp_path):
         """_create_state_manager reads state path from config."""
@@ -215,6 +216,32 @@ async def test_fly_resume_validates_a_legacy_checkpoint_before_runtime(tmp_path,
         )
     sessions.assert_not_called()
     assert manager.path.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt", [False, True], ids=["foreign", "corrupt"])
+async def test_fly_preserves_an_unusable_checkpoint_at_an_explicit_path(tmp_path, monkeypatch, corrupt):
+    import json
+
+    from wairu.cli.commands.fly import _run_autonomous
+
+    monkeypatch.chdir(tmp_path)
+    profile = tmp_path / "profile.toml"
+    profile.write_text('[autonomous.state]\npath = "fly.json"\n')
+    checkpoint = tmp_path / "fly.json"
+    content = b"incomplete JSON" if corrupt else json.dumps({
+        "session_id": "prior-fly", "iteration": 2, "phase": "stopped",
+        "extra": {"checkpoint_workspace": str(tmp_path / "foreign")},
+    }).encode()
+    checkpoint.write_bytes(content)
+    message = "Could not read Fly checkpoint" if corrupt else "original workspace"
+    with patch("wairu.sessions.manager.SessionManager") as sessions, pytest.raises(ValueError, match=message):
+        await _run_autonomous(
+            goal="Finish the report", config=profile, provider=None, model=None,
+            max_iterations=3, max_hours=1, max_cost=1, dry_run=False,
+        )
+    sessions.assert_not_called()
+    assert checkpoint.read_bytes() == content
 
 
 class TestSessionStateRestore:

@@ -8,6 +8,7 @@ Configuration is loaded via llmcore's confy integration.
 
 import importlib.resources
 import os
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -60,14 +61,17 @@ def read_fly_config(config_path: Path | None) -> dict:
         return {}
 
 
-def fly_checkpoint_path(config_path: Path | None) -> Path:
+def fly_checkpoint_paths(config_path: Path | None, workspace: Path) -> tuple[Path, Path | None]:
+    """Return the workspace checkpoint and any former default to inspect."""
     config = read_fly_config(config_path)
     autonomous = config.get("autonomous")
     state = autonomous.get("state") if isinstance(autonomous, dict) else None
     path = state.get("path") if isinstance(state, dict) else None
-    if path is None:
-        path = get_user_data_dir() / "state" / "fly_state.json"
-    return Path(os.path.expandvars(os.path.expanduser(str(path)))).resolve()
+    if path is not None:
+        return Path(os.path.expandvars(os.path.expanduser(str(path)))).resolve(), None
+    state_dir = (get_user_data_dir() / "state").resolve()
+    key = sha256(os.fsencode(workspace.resolve())).hexdigest()
+    return state_dir / "fly" / f"{key}.json", state_dir / "fly_state.json"
 
 
 def llmcore_config_path(explicit: str | Path | None) -> str | None:
