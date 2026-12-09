@@ -85,7 +85,7 @@ Flags that imply recording: `--require-check`, `--swarm`,
 |---|---|---|
 | `run` | Interactive terminal (AVUI, Textual, or classic REPL). | `-p/--provider`, `-m/--model`, `--effort`, `--route`, `--tui/--no-tui`, `--tui-backend avui\|textual`, `--persona`, `--engine`, `--record-turns/--no-record-turns`, `--resume-turn`, `--continue`, `--resume`, `--require-check`, `--response-schema`, `--budget`, `--trace-dir` |
 | `fly GOAL` | Autonomous goal loop. | `-n/--max-iterations` (10), `--max-hours` (24), `--max-cost` (10 USD), `--engine`, `--resume`, `--dry-run`, `--skip-unknown-effect ID`, `--persona` |
-| `research TOPIC` | Research preset of `fly` with citations. | `--depth shallow\|medium\|deep`, `-o/--output`, `--evidence-output`, `--retain-artifacts` |
+| `research TOPIC` | Research preset of `fly` with citations. | `--depth shallow\|medium\|deep`, `-o/--output`, `--evidence-output`, `--retain-artifacts`, `--resume` |
 | `verify-research RECEIPT` | Offline check of a research evidence receipt. | `--expect SHA256`, `--source SHA256=FILE` |
 | `acp` | ACP v1 agent on stdio for editors. Needs the `acp` extra. | `--workspace DIR`, `--edit-handoff`, `--trace-dir` |
 | `goal ACTION` | Legacy goals, or verified conversation goals with `--session`. | `run AT --session S --rounds N --route R --budget B`, `watch --session S [--json]` |
@@ -96,6 +96,11 @@ workspace. Omitting `--engine` or passing `--engine auto` reuses the saved engin
 Each working directory has its own default checkpoint and writer lock.
 When `wairu status --fly` shows `completion_ready`, resume displays the saved
 Darwin answer offline and clears the checkpoint.
+
+When `wairu status --fly` shows `research_delivery_ready`, run
+`wairu research TOPIC --resume` from the original workspace and profile.
+Wairu finishes delivering the saved report, evidence and retained artifacts
+using the original destinations.
 
 ### Inspect and recover recorded work
 
