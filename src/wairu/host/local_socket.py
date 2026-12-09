@@ -8,6 +8,7 @@ import signal
 import socket
 import stat
 import struct
+from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
@@ -19,6 +20,8 @@ _LOCK_MARKER = b"wairu-host-v1\n"
 _MAX_CONNECTIONS = 32
 _READ_TIMEOUT = 120
 _WRITE_TIMEOUT = 10
+_MAX_PATH_BYTES = 107  # Linux sockaddr_un.sun_path includes the terminating NUL.
+_FD_DIRECTORY = Path("/proc/self/fd")
 
 
 def require_peer_credentials() -> None:
@@ -41,13 +44,53 @@ def _private(info) -> bool:
     return info.st_uid == os.geteuid() and not info.st_mode & 0o077
 
 
+def _require_private_directory(info) -> None:
+    if not stat.S_ISDIR(info.st_mode) or not _private(info):
+        raise ValueError("The socket directory must be owned by this user and private")
+
+
+@contextmanager
+def local_socket_path(path: Path, *, listener: bool = False) -> Iterator[Path]:
+    """Shorten a long Linux address through its open parent directory."""
+    encoded = os.fsencode(path)
+    if not path.name or path.name == ".." or b"\0" in encoded:
+        raise ValueError("Choose a valid Unix socket filename.")
+    if len(encoded) <= _MAX_PATH_BYTES:
+        if listener:
+            _require_private_directory(path.parent.lstat())
+        yield path
+        return
+
+    flags = os.O_PATH | os.O_DIRECTORY
+    try:
+        fd = os.open(path.parent, flags | (os.O_NOFOLLOW if listener else 0))
+    except NotADirectoryError as exc:
+        if listener:
+            raise ValueError("The socket directory must be owned by this user and private") from exc
+        raise
+    try:
+        parent = os.fstat(fd)
+        if listener:
+            _require_private_directory(parent)
+        anchor = _FD_DIRECTORY / str(fd)
+        try:
+            reachable = os.path.samestat(parent, anchor.stat())
+        except OSError:
+            reachable = False
+        if not reachable:
+            raise ValueError("This Unix socket path requires /proc/self/fd. Choose a shorter socket path.")
+        address = anchor / path.name
+        if len(os.fsencode(address)) > _MAX_PATH_BYTES:
+            raise ValueError("The Unix socket filename is too long. Choose a shorter filename.")
+        yield address
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def _lock_socket(path: Path):
     import fcntl
 
-    directory = path.parent.lstat()
-    if not stat.S_ISDIR(directory.st_mode) or not _private(directory):
-        raise ValueError("The socket directory must be owned by this user and private")
     lock = path.with_name(path.name + ".lock")
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
@@ -100,13 +143,16 @@ def _retire_socket(path: Path, previous: bytes) -> None:
 
 @contextmanager
 def _listener(path: Path):
-    path = path.absolute()
-    with _lock_socket(path) as (receipt, previous), socket.socket(socket.AF_UNIX) as sock:
-        _retire_socket(path, previous)
-        sock.bind(str(path))
-        identity = _identity(path.lstat())
+    with (
+        local_socket_path(path.absolute(), listener=True) as endpoint,
+        _lock_socket(endpoint) as (receipt, previous),
+        socket.socket(socket.AF_UNIX) as sock,
+    ):
+        _retire_socket(endpoint, previous)
+        sock.bind(str(endpoint))
+        identity = _identity(endpoint.lstat())
         try:
-            path.chmod(0o600)
+            endpoint.chmod(0o600)
             receipt.seek(0)
             receipt.write(_LOCK_MARKER + identity)
             receipt.truncate()
@@ -117,8 +163,8 @@ def _listener(path: Path):
             yield sock
         finally:
             with suppress(FileNotFoundError):
-                if _identity(path.lstat()) == identity:
-                    path.unlink()
+                if _identity(endpoint.lstat()) == identity:
+                    endpoint.unlink()
 
 
 async def _serve_client(reader, writer, connection: HostConnection) -> None:

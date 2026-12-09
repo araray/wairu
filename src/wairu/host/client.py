@@ -8,7 +8,7 @@ import json
 import re
 from base64 import b64decode
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -1471,12 +1471,18 @@ async def attach_host(
     socket_path: str | Path, *, workspace: str | Path | None = None, request_timeout: float = 10.0,
 ) -> AsyncIterator[HostClient]:
     """Attach to a running Unix socket host and optionally verify its workspace."""
-    from wairu.host.local_socket import is_owner, require_peer_credentials
+    from wairu.host.local_socket import is_owner, local_socket_path, require_peer_credentials
 
     require_peer_credentials()
-    reader, writer = await asyncio.wait_for(
-        asyncio.open_unix_connection(socket_path, limit=MAX_FRAME), request_timeout,
-    )
+    address = str(socket_path)
+    transport = nullcontext(address) if address.startswith("\0") else local_socket_path(Path(address))
+    try:
+        with transport as endpoint:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(endpoint, limit=MAX_FRAME), request_timeout,
+            )
+    except ValueError as exc:
+        raise HostConnectionError(str(exc)) from exc
     client = HostClient(reader, writer, request_timeout)
     try:
         if not is_owner(writer.get_extra_info("socket")):

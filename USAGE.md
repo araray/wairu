@@ -13436,6 +13436,10 @@ wairu swarm attach BATCH_ID --socket /path/to/host.sock
 ```
 
 Use the socket path printed by the first terminal.
+Wairu's host and built-in clients can use a socket inside a deeply nested
+private directory when Linux exposes `/proc/self/fd`. Use a short filename
+such as `host.sock`. On systems without that descriptor directory, use a
+shorter socket path.
 The inspector keeps its selected worker and draft during reconnect. It
 verifies the current roster before it enables controls. For steering, retry
 and wake, resubmitting the same retained draft after a lost reply reuses its

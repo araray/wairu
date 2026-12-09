@@ -66,7 +66,10 @@ async def ready_socket(process, endpoint, workspace, *, request_timeout=2):
         await peer.__aexit__(None, None, None)
 
 
-async def test_socket_reconnect_preserves_scope_and_survives_host_death(tmp_path):
+@pytest.mark.parametrize("nested", [False, True], ids=["standard-path", "long-path"])
+async def test_socket_reconnect_preserves_scope_and_survives_host_death(tmp_path, nested):
+    from wairu.host.local_socket import local_socket_path
+
     workspace, home = tmp_path / "project", tmp_path / "home"
     workspace.mkdir()
     journal = SessionJournal(home / ".local/share/wairu/journal")
@@ -77,7 +80,11 @@ async def test_socket_reconnect_preserves_scope_and_survives_host_death(tmp_path
             expected_tail=seq - 1, command=str(seq), kind="test.committed", body={"private": "marker"},
         )
     with TemporaryDirectory(prefix="wairu-sock-") as directory:
-        endpoint = Path(directory) / "host.sock"
+        folder = Path(directory)
+        if nested:
+            folder /= "reviews-" + "é" * 56
+            folder.mkdir(mode=0o700)
+        endpoint = folder / "host.sock"
         with local_host(workspace, home, endpoint, "--read-only") as process:
             async with ready_socket(process, endpoint, workspace) as first, attach_host(endpoint) as second:
                 assert first.hello["instance_id"] == second.hello["instance_id"]
@@ -91,7 +98,8 @@ async def test_socket_reconnect_preserves_scope_and_survives_host_death(tmp_path
                     async with attach_host(endpoint, workspace=tmp_path):
                         pytest.fail("A mismatched workspace attached")
 
-                reader, writer = await asyncio.open_unix_connection(endpoint)
+                with local_socket_path(endpoint) as address:
+                    reader, writer = await asyncio.open_unix_connection(address)
                 try:
                     writer.write(b" " * MAX_FRAME + b"\n")
                     await writer.drain()
@@ -124,14 +132,72 @@ async def test_socket_reconnect_preserves_scope_and_survives_host_death(tmp_path
         assert not endpoint.exists()
 
 
-def test_socket_refuses_to_replace_an_unrelated_path(tmp_path):
+@pytest.mark.parametrize("nested", [False, True], ids=["standard-path", "long-path"])
+def test_socket_refuses_to_replace_an_unrelated_path(tmp_path, nested):
     with TemporaryDirectory(prefix="wairu-sock-") as directory:
-        endpoint = Path(directory) / "host.sock"
+        folder = Path(directory)
+        if nested:
+            folder /= "reviews-" + "é" * 56
+            folder.mkdir(mode=0o700)
+        endpoint = folder / "host.sock"
         endpoint.write_text("existing file")
         with local_host(tmp_path, tmp_path, endpoint) as process:
             assert process.wait(timeout=8) == 1
             assert "unrecognized file" in process.stderr.read().decode()
         assert endpoint.read_text() == "existing file"
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("long-leaf", "Unix socket filename is too long"),
+    ("symlink-parent", "socket directory must be owned by this user and private"),
+    ("public-parent", "socket directory must be owned by this user and private"),
+])
+def test_long_socket_path_refusals_leave_no_lock_or_socket(tmp_path, case, expected):
+    target = tmp_path / "private-directory"
+    target.mkdir(mode=0o700)
+    path = tmp_path / ("nested-review-" * 9)
+    if case == "symlink-parent":
+        path.symlink_to(target, target_is_directory=True)
+    else:
+        path.mkdir(mode=0o700)
+        if case == "public-parent":
+            path.chmod(0o755)
+    name = "review-" + "é" * 58 + ".sock" if case == "long-leaf" else "host.sock"
+    with local_host(tmp_path, tmp_path, path / name) as process:
+        assert process.wait(timeout=8) == 1
+        assert expected in process.stderr.read().decode()
+    assert list(path.iterdir()) == []
+
+
+def test_long_socket_path_requires_a_reachable_descriptor_directory(tmp_path, monkeypatch):
+    from wairu.host import local_socket
+
+    private = tmp_path / ("nested-review-" * 9)
+    private.mkdir(mode=0o700)
+    monkeypatch.setattr(local_socket, "_FD_DIRECTORY", tmp_path / "missing")
+    with pytest.raises(ValueError, match="requires /proc/self/fd"):
+        with local_socket.local_socket_path(private / "host.sock", listener=True):
+            pytest.fail("A missing descriptor directory yielded a socket address")
+    assert list(private.iterdir()) == []
+
+
+async def test_long_socket_shutdown_removes_its_own_inode_after_directory_move(tmp_path):
+    private = tmp_path / ("nested-review-" * 9)
+    private.mkdir(mode=0o700)
+    endpoint = private / "host.sock"
+    moved = tmp_path / "moved"
+    with local_host(tmp_path, tmp_path, endpoint, "--read-only") as process:
+        async with ready_socket(process, endpoint, tmp_path) as client:
+            private.rename(moved)
+            private.mkdir(mode=0o700)
+            endpoint.write_text("different file")
+            assert client.hello["workspace"] == str(tmp_path)
+            assert (moved / endpoint.name).is_socket()
+            process.terminate()
+            assert await asyncio.to_thread(process.wait, 8) == 0
+    assert not (moved / endpoint.name).exists()
+    assert (moved / (endpoint.name + ".lock")).is_file()
+    assert endpoint.read_text() == "different file"
 
 
 async def test_workspace_usage_counts_each_local_workload_with_its_own_date_and_limit_coverage(tmp_path, monkeypatch):
