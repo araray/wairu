@@ -8877,6 +8877,11 @@ Set `research.store_metered_limit` to cap the total across jobs in the
 same session store. Wairu follows the chosen route and records the
 outbound disclosure and metered attempts.
 
+Set `[research].parallelism` for the number of tasks a job can run at
+once. `[research.fetch].global_concurrency` also caps active operations
+within the client. A slot becomes available after its task settles,
+including when a search adds new source URLs.
+
 | Tool | Result |
 | --- | --- |
 | `web_search(query, count)` | Discovery leads and a durable job ID. |
