@@ -487,7 +487,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 original_config = config.read_text()
                 try:
                     config.write_text(original_config.replace('strategy="priority"\n', 'strategy="priority"\nmax_attempts=1\n'))
-                    reopen(b"routing policy changed")
+                    reopen((b"routing policy", b"changed"))
                     assert cli("swarm", "status", ident)["generation"] == 1 and len(calls) == prior_sends
                 finally:
                     config.write_text(original_config)
