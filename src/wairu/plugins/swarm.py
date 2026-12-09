@@ -114,6 +114,7 @@ from wairu.sessions.swarm_routes import (
     pool_grant,
     read_member_route,
     split_worker_route,
+    swarm_route_digest,
     verify_worker_efforts,
     worker_grant,
 )
@@ -1061,6 +1062,61 @@ class LocalSwarm:
             }
         return None
 
+    def review_worker_routes(self, arguments: dict[str, Any], step: dict | None) -> tuple[list[dict], str] | None:
+        """Resolve the destinations shown in a direct, unguarded Swarm approval."""
+        if (self.budget_id is not None or self.worker_preset or arguments.get("fork") or "board_tasks" in arguments):
+            return None
+        items, _, requests = _review_inputs(
+            arguments.get("description"), arguments.get("prompt_template"),
+            arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
+        )
+        choices = self._fresh_model_choices(
+            len(items), arguments.get("model", _OMITTED), arguments.get("member_models", _OMITTED),
+        )
+        if choices:
+            fresh = self._pin_direct_worker_destinations(self._resolve_routes(choices, None))
+        elif items:
+            _, parent = self._parent_worker_route(step)
+            if parent is None:
+                return None
+            fresh = [parent] * len(items)
+        else:
+            fresh = []
+
+        workspace = str(Path.cwd().resolve())
+        parent_id = self.dispatcher.session_id
+        saved = {}
+        routes, sources = [], []
+        for agent in requests:
+            head = current_member(self.journal, workspace, parent_id, agent)
+            batch, ordinal = member_ref(head)
+            if batch not in saved:
+                roster = read_swarm(self.journal, workspace, batch)
+                if roster["session_id"] != parent_id:
+                    raise ValueError("Source worker belongs to another parent session")
+                if roster.get("budget_id") or roster.get("worker_transport"):
+                    raise ValueError("Continue this worker under its original spending budget and transport")
+                (opened,) = self.journal.events(workspace, "swarm", batch, limit=1)
+                saved[batch] = opened["body"], roster["members"]
+            manifest, members = saved[batch]
+            if ordinal > len(members):
+                raise ValueError("Unknown source member ordinal")
+            member = members[ordinal - 1]
+            route, _ = self._continuation_route(member, manifest, ordinal, None)
+            routes.append(route)
+            sources.append({"agent_id": member["agent_id"], "source_id": head, "generation": member.get("generation", 1)})
+        routes = self._pin_direct_worker_destinations(routes) + fresh
+        rows = []
+        for index, route in enumerate(routes):
+            instance, model, effort = split_worker_route(route.grant)
+            rows.append({
+                "position": index + 1,
+                "route": f"{instance}:{model}",
+                **({"effort": effort} if effort else {}),
+                **({"continuing": sources[index]["agent_id"]} if index < len(sources) else {}),
+            })
+        return rows, swarm_route_digest(routes, sources)
+
     def get_tool_definitions(self) -> list[ToolDefinition]:
         if not self.enabled:
             return []
@@ -1075,20 +1131,20 @@ class LocalSwarm:
             ))]
         return [self._tool]
 
-    async def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+    async def execute(self, tool_name: str, arguments: dict[str, Any], *, approved_routes: str | None = None) -> Any:
         if tool_name != self._tool.name:
             raise LookupError("Unknown swarm tool")
-        return await self._model_run(**arguments)
-
-    async def _model_run(self, **arguments):
         if any(name.startswith("_") for name in arguments):
             raise ValueError("Internal swarm arguments are unavailable to the model")
-        result = await self.run(**arguments)
+        result = await self.run(**arguments, _approved_routes=approved_routes)
         if result.get("results_audience") == "owner":
             from wairu.sessions.swarm_memory import owner_swarm_feedback
 
             return owner_swarm_feedback(result)
         return result
+
+    async def _model_run(self, **arguments):
+        return await self.execute(self._tool.name, arguments)
 
     def _unavailable(self) -> str | None:
         if not self.enabled:
@@ -1188,6 +1244,40 @@ class LocalSwarm:
             return None
         return pinned if isinstance(pinned, MemberRoute) and pinned.destination_revision else None
 
+    def _parent_worker_route(self, step: dict | None) -> tuple[ToolRoute | None, MemberRoute | None]:
+        if step is None:
+            parent = current_tool_route()
+        elif "tool_route" not in step:
+            return None, None  # Existing recorded steps can predate provider evidence.
+        else:
+            if provider_tool_budgeted():
+                raise ValueError("Choose an independently admitted worker route for this budgeted turn")
+            parent = ToolRoute.from_receipt(step["tool_route"])
+            if parent is None:
+                raise ValueError("The parent provider and model for this swarm could not be confirmed")
+        if parent is None:
+            return None, None
+        grant = worker_grant(parent.instance, parent.model, None)
+        if self.route_grants and grant not in self.route_grants:
+            raise ValueError("The parent route is outside the Swarm grant. Choose an allowed worker route.")
+        return parent, self.plugin.preview_parent_worker_route(parent)
+
+    def _fresh_model_choices(self, count, model, member_models, *, fork=False):
+        if model is not _OMITTED or member_models is not _OMITTED:
+            if not count:
+                raise ValueError("Model overrides apply only to fresh items")
+            if fork:
+                raise ValueError("Forked members inherit their parent route")
+            if model is not _OMITTED and member_models is not _OMITTED:
+                raise ValueError("Choose either model or member_models")
+            choices = [model] * count if model is not _OMITTED else member_models
+            if not isinstance(choices, list) or len(choices) != count:
+                raise ValueError("member_models requires one route per item")
+            return choices
+        if count and not fork and self.worker_default:
+            return [self.worker_default.grant] * count
+        return []
+
     def _bind_worker_default(self, grant, routes, preset, budget, guarded, *, listed_effort=False) -> MemberRoute:
         grant = canonical_worker_route(grant)
         instance, _, _ = split_worker_route(grant)
@@ -1250,6 +1340,31 @@ class LocalSwarm:
                 return replace(resolved, listed_effort=True)
         return resolved
 
+    def _continuation_route(self, member, manifest, ordinal, budget_id):
+        service = (member.get("result") or {}).get("last_service") or {}
+        if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
+            raise ValueError("Source worker has no confirmed configured serving instance")
+        requested = member.get("requested_route")
+        observed = MemberRoute(
+            f"{service['configured_instance']}/{service['model']}",
+            service.get("adapter_provider", service["provider"]), service["configured_instance"],
+        )
+        route = read_member_route(requested) if requested else observed
+        if isinstance(route, CodingPool):
+            route.quote({"provider": observed.provider, "instance": observed.instance, "model": observed.model})
+        elif (route.provider, route.model, route.instance or observed.instance) != (
+            observed.provider, observed.model, observed.instance,
+        ):
+            raise ValueError("Source worker's observed service differs from its requested route")
+        elif route.instance is None:
+            route = MemberRoute(route.grant, route.provider, observed.instance)
+        ancestry = continuation_records(manifest)
+        authority = ancestry[ordinal - 1]["authority"] if ordinal <= len(ancestry) else _fresh_route_authority(
+            requested, manifest.get("fork"), manifest.get("inherited_worker_route"),
+        )
+        resolved = self._check_source_route(route, authority, budget_id, guarded_stream=self.guarded_streams)
+        return resolved, authority
+
     async def _continuations(self, receipt, requests, policy, budget_id, scoped, *, verifications=None,
                              operator=False):
         sources, routes, items, packets = [], [], [], []
@@ -1280,8 +1395,8 @@ class LocalSwarm:
                 )
                 if catalog is not None and catalog != reader_catalog(scoped):
                     raise ValueError("Source worker reader schemas differ from the admitted catalog")
-                batches[batch] = roster, continuation_records(manifest), manifest_roles(manifest), manifest
-            roster, ancestry, archived, manifest = batches[batch]
+                batches[batch] = roster, manifest_roles(manifest), manifest
+            roster, archived, manifest = batches[batch]
             if ordinal > len(roster["members"]):
                 raise ValueError("Unknown source member ordinal")
             member = roster["members"][ordinal - 1]
@@ -1309,29 +1424,8 @@ class LocalSwarm:
                     if operator or "foreground_required_edits" in manifest else None,
                 )
                 writers[position] = (binding, checkpoint, manifest, requires_exact_continuation(result, manifest))
-            service = result.get("last_service") or {}
-            if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
-                raise ValueError("Source worker has no confirmed configured serving instance")
-            requested = member.get("requested_route")
-            observed = MemberRoute(
-                f"{service['configured_instance']}/{service['model']}",
-                service.get("adapter_provider", service["provider"]), service["configured_instance"],
-            )
-            route = read_member_route(requested) if requested else observed
-            if isinstance(route, CodingPool):
-                route.quote({"provider": observed.provider, "instance": observed.instance, "model": observed.model})
-            elif (route.provider, route.model, route.instance or observed.instance) != (
-                observed.provider, observed.model, observed.instance,
-            ):
-                raise ValueError("Source worker's observed service differs from its requested route")
-            elif route.instance is None:
-                route = MemberRoute(route.grant, route.provider, observed.instance)
-            if ordinal <= len(ancestry):
-                authority = ancestry[ordinal - 1]["authority"]
-            else:
-                authority = _fresh_route_authority(requested, "fork" in roster, manifest.get("inherited_worker_route"))
-            resolved = await asyncio.to_thread(
-                self._check_source_route, route, authority, budget_id, guarded_stream=self.guarded_streams,
+            resolved, authority = await asyncio.to_thread(
+                self._continuation_route, member, manifest, ordinal, budget_id,
             )
             if destinations := (manifest.get("operator_submission") or {}).get("destinations"):
                 if roster.get("budget_id") != budget_id:
@@ -1475,6 +1569,7 @@ class LocalSwarm:
         _operator_route_pins: dict[str, MemberRoute] | None = None,
         _tower_completed=None,
         _parent_tool_step: dict | None = None,
+        _approved_routes: str | None = None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -1602,27 +1697,18 @@ class LocalSwarm:
                 "ok": False,
                 "error": "Parent forks and worker continuations cannot share a batch",
             }
-        if not items and (model is not _OMITTED or member_models is not _OMITTED):
-            return {"ok": False, "error": "Model overrides apply only to fresh items"}
         if type(fork) is not bool:
             return {"ok": False, "error": "fork must be a boolean"}
-        choices = []
-        if model is not _OMITTED or member_models is not _OMITTED:
-            if fork:
-                return {"ok": False, "error": "Forked members inherit their parent route"}
-            if model is not _OMITTED and member_models is not _OMITTED:
-                return {"ok": False, "error": "Choose either model or member_models"}
-            choices = [model] * len(items) if model is not _OMITTED else member_models
-            if not isinstance(choices, list) or len(choices) != len(items):
-                return {"ok": False, "error": "member_models requires one route per item"}
+        try:
+            choices = self._fresh_model_choices(len(items), model, member_models, fork=fork)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         if fork and not self.allow_fork:
             return {"ok": False, "error": "Enable parent history with /swarm on --fork"}
         if fork and (not self._history or self._history.session != self.dispatcher.session_id):
             return {"ok": False, "error": self._history_error}
         budget_id = self.budget_id
         guarded = self.guarded_streams
-        if self.worker_default and items and not fork and not choices:
-            choices = [self.worker_default.grant] * len(items)
         if guarded and items and not fork and not choices:
             if len(self.route_grants) != 1:
                 return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}
@@ -1674,19 +1760,8 @@ class LocalSwarm:
                     _parent_effect is None and _operator_submission is None and not _wake_request
                     and provider_tool_active()
                 )):
-                    if _parent_tool_step is None:
-                        inherited_route = current_tool_route()
-                    elif "tool_route" in _parent_tool_step:
-                        if provider_tool_budgeted():
-                            raise ValueError("Choose an independently admitted worker route for this budgeted turn")
-                        inherited_route = ToolRoute.from_receipt(_parent_tool_step["tool_route"])
-                        if inherited_route is None:
-                            raise ValueError("The parent provider and model for this swarm could not be confirmed")
-                    if inherited_route is not None:
-                        grant = worker_grant(inherited_route.instance, inherited_route.model, None)
-                        if self.route_grants and grant not in self.route_grants:
-                            raise ValueError("The parent route is outside the Swarm grant. Choose an allowed worker route.")
-                        route = await asyncio.to_thread(self.plugin.preview_parent_worker_route, inherited_route)
+                    inherited_route, route = await asyncio.to_thread(self._parent_worker_route, _parent_tool_step)
+                    if route is not None:
                         routes = [route] * len(items)
             except (ConfigError, ValueError) as exc:
                 return {"ok": False, "error": str(exc)}
@@ -1818,6 +1893,10 @@ class LocalSwarm:
                 elif not guarded and routes and len(sources) < len(routes) and not (self.worker_preset or _wake_request):
                     fresh_routes = await asyncio.to_thread(self._pin_direct_worker_destinations, routes[len(sources):])
                     routes = routes[:len(sources)] + fresh_routes
+                if _approved_routes is not None:
+                    routes = await asyncio.to_thread(self._pin_direct_worker_destinations, routes)
+                    if swarm_route_digest(routes, sources) != _approved_routes:
+                        raise ValueError("Worker routes changed after approval. Propose the swarm again for review.")
                 native_stream = bool(_operator_submission and _operator_submission.stream)
                 if native_stream:
                     await asyncio.to_thread(self._require_streaming_workers, routes)

@@ -17,7 +17,10 @@ from wairu.sessions.swarm_nested import (
     validate_nested_limit,
 )
 from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
-from wairu.sessions.swarm_routes import MemberRoute, pinned_route, read_member_route, worker_grant
+from wairu.sessions.swarm_continuations import continuation_records
+from wairu.sessions.swarm_routes import (
+    MemberRoute, manifest_routes, pinned_route, read_member_route, swarm_route_digest, worker_grant,
+)
 from wairu.sessions.swarm_worktrees import (
     ASSIGNMENT_ID, member_worktrees, required_worktree_positions, validate_required_edit_worktrees,
 )
@@ -190,7 +193,7 @@ def foreground_draft_bindings(bindings, grants):
     return fresh, continued
 
 
-def swarm_effect(turn, step, call, batch=None):
+def swarm_effect(turn, step, call, batch=None, *, reviewed_routes=None):
     return {
         "batch": batch or uuid4().hex,
         "turn": turn.id,
@@ -198,6 +201,7 @@ def swarm_effect(turn, step, call, batch=None):
         "call_id": call["id"],
         "arguments_sha256": contract_digest(call["arguments"]),
         "scope_sha256": contract_digest(turn.opened["swarm_scope"]),
+        **({"reviewed_routes": reviewed_routes} if reviewed_routes is not None else {}),
         **({"board_tasks": call["arguments"]["board_tasks"]} if "board_tasks" in call["arguments"] else {}),
     }
 
@@ -301,6 +305,14 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
         raise ValueError("Swarm batch is outside the recorded parent call")
     if opened is not None:
         scope = parent_scope["swarm_scope"]
+        if reviewed := effect.get("reviewed_routes"):
+            request = db.execute(
+                "SELECT body FROM events WHERE stream=? AND command=? AND seq<?",
+                (effect["turn"], f"approval.requested/{call_key}", started["seq"]),
+            ).fetchone()
+            if ((request and json.loads(request["body"]).get("swarm_routes_sha256") != reviewed)
+                    or swarm_route_digest(manifest_routes(opened), continuation_records(opened)) != reviewed):
+                raise ValueError("Swarm routes differ from the approved routing")
         if inherited := opened.get("inherited_worker_route"):
             step = effect["step"]
             settled = db.execute(

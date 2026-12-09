@@ -202,6 +202,15 @@ def pinned_route(route: WorkerRoute | None) -> bool:
     return isinstance(route, CodingPool) or (isinstance(route, MemberRoute) and route.instance is not None)
 
 
+def swarm_route_digest(routes, sources) -> str:
+    return contract_digest({
+        "routes": [route.record() if route is not None else None for route in routes],
+        "continuations": [
+            {key: source[key] for key in ("agent_id", "source_id", "generation")} for source in sources
+        ],
+    })
+
+
 def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
     version = opened.get("version")
     if type(version) is not int or version not in (1, 2, 3, *SWARM_ROLE_VERSIONS):

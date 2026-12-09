@@ -1861,6 +1861,13 @@ list. Forked workers also inherit their parent's history. Continued workers keep
 their admitted routes under the current grants, even in a batch with fresh
 workers. Guarded workers use their admitted route, destination and workspace budget.
 
+For a direct unbudgeted `agent_swarm` call, the approval review lists the
+resolved provider and model for each worker in launch order, including
+continued worker IDs and explicit effort selections. Open the AVUI review
+with `Alt+R`. The review ties execution to those routes and any supported
+destination fingerprints. If the route changes before launch, Wairu asks
+the model to submit a new proposal for approval.
+
 ### Let a reviewer delegate a nested review
 
 Open a recorded lite turn. Enable the guarded swarm and set the total number

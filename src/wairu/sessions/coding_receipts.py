@@ -2213,6 +2213,12 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid review for a background swarm job")
             if "swarm_message" in body and (body["tool"] != STEER_SWARM or self._swarm_steering(body) is None):
                 raise ValueError("Invalid review for a reviewer instruction")
+            if "swarm_routes_sha256" in body and (
+                body["tool"] != "agent_swarm" or not isinstance(body["swarm_routes_sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", body["swarm_routes_sha256"])
+                or self._reviewed_call(body) is None
+            ):
+                raise ValueError("Invalid Swarm route approval")
             if "managed_job" in body and (body["tool"] != START_MANAGED_JOB or not self._valid_managed_review(body)):
                 raise ValueError("Invalid review for a managed job")
             self.requests[key] = {**body, "sequence": sequence}
@@ -2298,12 +2304,16 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("The recovered private Council differs from its saved approval")
             if isinstance(proof, dict) and "swarm" in proof:
                 effect = proof["swarm"]
+                reviewed = effect.get("reviewed_routes") if isinstance(effect, dict) else None
+                request = self.requests.get(key)
                 call = next((call for call in self.steps.get(body["step"], {}).get("calls", ())
                              if call["id"] == body["call_id"] and call["name"] == "agent_swarm"), None)
                 if (not self.opened.get("swarm_scope") or call is None or key in self.effects
                     or self.approvals.get(key, {}).get("approved") is not True or set(proof) != {"swarm"}
                     or not isinstance(effect, dict) or not _valid_identifier(effect.get("batch"))
-                    or effect != swarm_effect(self, body["step"], call, effect["batch"])):
+                    or (reviewed is not None and (not isinstance(reviewed, str) or not re.fullmatch(r"[a-f0-9]{64}", reviewed)))
+                    or (request and request.get("swarm_routes_sha256") != reviewed)
+                    or effect != swarm_effect(self, body["step"], call, effect["batch"], reviewed_routes=reviewed)):
                     raise ValueError("Invalid recorded swarm effect binding")
             if isinstance(proof, dict) and "program" in proof:
                 call = next((call for call in self.steps.get(body["step"], {}).get("calls", ())
@@ -4064,7 +4074,7 @@ class CodingReceipts(JournalWriter):
         await self.add("approval.decided", key, **decision)
 
     async def _offer_approval(self, call, step, preview, *, index_job=None, managed_job=None,
-                              swarm_job=None, swarm_message=None, review_arguments=None):
+                              swarm_job=None, swarm_message=None, review_arguments=None, swarm_routes_sha256=None):
         key = self.call_key(step, call["id"])
         identity = {"turn_id": self.id, "step": step, "call_id": call["id"]}
         files = getattr(preview, "files", None)
@@ -4080,6 +4090,7 @@ class CodingReceipts(JournalWriter):
             **({"swarm_job": swarm_job} if swarm_job is not None else {}),
             **({"swarm_message": swarm_message} if swarm_message is not None else {}),
             **({"review_arguments": review_arguments} if review_arguments is not None else {}),
+            **({"swarm_routes_sha256": swarm_routes_sha256} if swarm_routes_sha256 is not None else {}),
             "diff": preview.diff if preview else None,
         }
         if saved := self.requests.get(key):
@@ -4155,10 +4166,11 @@ class CodingReceipts(JournalWriter):
 
     async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None,
                                    swarm_job=None, swarm_message=None, workspace_edits=False, shell_profile=None,
-                                   context=None, review_arguments=None) -> bool:
+                                   context=None, review_arguments=None, swarm_routes_sha256=None) -> bool:
         request, saved = await self._offer_approval(call, step, preview, index_job=index_job, managed_job=managed_job,
                                                     swarm_job=swarm_job, swarm_message=swarm_message,
-                                                    review_arguments=review_arguments)
+                                                    review_arguments=review_arguments,
+                                                    swarm_routes_sha256=swarm_routes_sha256)
         key = self.call_key(step, call["id"])
         if key in self.approvals:
             return self.approvals[key]["approved"]

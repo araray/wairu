@@ -7312,7 +7312,10 @@ class ToolDispatcher:
             if any(name.startswith("_") for name in arguments):
                 return {"success": False, "result": None, "error": "Internal swarm arguments are unavailable to the model"}
             outcome = await _run_tool_invocation(
-                lambda: source.run(**arguments, _parent_effect=effect, _parent_tool_step=receipts.steps[effect["step"]]),
+                lambda: source.run(
+                    **arguments, _parent_effect=effect, _parent_tool_step=receipts.steps[effect["step"]],
+                    _approved_routes=effect.get("reviewed_routes"),
+                ),
                 call["name"],
             )
             admitted, sealed = await observe()
@@ -7411,6 +7414,7 @@ class ToolDispatcher:
         entries).  Extracted verbatim from :meth:`run_turn` so the SF-1
         moderation seam can skip it wholesale on a BLOCK.
         """
+        from llmcore.exceptions import ConfigError
         from wairu.plugins.swarm import LocalSwarm
 
         round_results: list[dict[str, Any]] = []
@@ -7546,6 +7550,7 @@ class ToolDispatcher:
 
             proposed_arguments = _lexical_search_arguments(tool_def, call["arguments"])
             swarm_review = None
+            reviewed_worker_routes = None
             if name == "agent_swarm" and type(tool_source) is LocalSwarm:
                 try:
                     validate_tool_arguments(proposed_arguments, tool_argument_schema(tool_def), label=name,
@@ -7556,7 +7561,14 @@ class ToolDispatcher:
                             or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
                         raise ValueError("Board-backed Swarm assignments require a recorded Lite conversation without tool hooks.")
                     swarm_review = await asyncio.to_thread(tool_source.review_proposal, proposed_arguments)
-                except (ValueError, OSError, sqlite3.Error) as exc:
+                    offer = receipts.requests.get(receipts.call_key(step, call["id"])) if receipts else None
+                    if offer is None or "swarm_routes_sha256" in offer:
+                        parent_step = receipts.steps.get(step) if receipts else None
+                        route_review = await asyncio.to_thread(tool_source.review_worker_routes, proposed_arguments, parent_step)
+                        if route_review is not None:
+                            rows, reviewed_worker_routes = route_review
+                            swarm_review = {**(swarm_review or proposed_arguments), "worker_routes": rows}
+                except (ConfigError, ValueError, OSError, sqlite3.Error) as exc:
                     message = str(exc)
                     if isinstance(exc, _ArgumentSchemaError):
                         missing = [".".join(map(str, item["path"])) for item in exc.violations
@@ -7846,6 +7858,7 @@ class ToolDispatcher:
                         lambda: self._request_approval(tool_def, call["arguments"], context),
                         workspace_edits=workspace_edits, shell_profile=shell_profile, context=context,
                         **({"review_arguments": swarm_review} if swarm_review is not None else {}),
+                        swarm_routes_sha256=reviewed_worker_routes,
                         **review_binding,
                     )
                 elif (receipts and receipts.step_scoped and tool_source is None
@@ -7876,6 +7889,7 @@ class ToolDispatcher:
                         reviewed = True
                         approved = await receipts.headless_approval(
                             call, step, preview, review_arguments=context.review_arguments, **review_binding,
+                            swarm_routes_sha256=reviewed_worker_routes,
                         )
                         context.approved_arguments_sha256 = contract_digest(call["arguments"])
                 else:
@@ -8073,7 +8087,7 @@ class ToolDispatcher:
                 if type(tool_source) is LocalSwarm:
                     if tool_source.recorded_scope() != receipts.opened["swarm_scope"]:
                         raise UnsettledTurn("contract_changed", "The recorded swarm grant changed before dispatch")
-                    recorded_swarm = swarm_effect(receipts, step, call)
+                    recorded_swarm = swarm_effect(receipts, step, call, reviewed_routes=reviewed_worker_routes)
             private_council = None
             if (receipts and receipts.opened.get("private_council_scope") and not has_tool_hooks
                     and type(tool_source) is LocalCouncilConsult):
@@ -8317,6 +8331,11 @@ class ToolDispatcher:
                 exec_result = {"success": True, "result": payload}
             elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
+            elif reviewed_worker_routes is not None:
+                exec_result = await _run_tool_invocation(
+                    lambda: tool_source.execute(call["name"], proposed_arguments, approved_routes=reviewed_worker_routes),
+                    call["name"],
+                )
             elif private_council:
                 exec_result = await self._recorded_private_council_call(receipts, step, call, private_council, source=tool_source)
             elif swarm_launch is not None:

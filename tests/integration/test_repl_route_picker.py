@@ -194,8 +194,9 @@ async def test_startup_with_a_missing_key_names_the_provider_and_environment_var
         await session.cleanup()
 
 
-@pytest.mark.parametrize("record", [False, True], ids=["interactive", "recorded"])
-async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_path, monkeypatch, record):
+@pytest.mark.parametrize(("record", "drift"), [(False, False), (True, False), (True, True)],
+                         ids=["interactive", "recorded", "changed-destination"])
+async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_path, monkeypatch, record, drift):
     from wairu.sessions.swarm_receipts import read_swarm
 
     selected_model = "deepseek-chat"
@@ -227,6 +228,9 @@ async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_p
                 call_id = "initial-swarm" if request == kickoff else "mixed-swarm"
                 if feedback := replacement.native_feedback(messages, call_id):
                     report = json.loads(feedback[-1][1])
+                    if drift:
+                        assert report["ok"] is False and "Worker routes changed after approval" in report["error"], report
+                        return "Swarm route change refused."
                     assert report["ok"] and len(report["members"]) == 2, report
                     if request == kickoff:
                         launches[follow]["resume_agent_ids"] = {report["members"][0]["agent_id"]: "confirm first"}
@@ -247,13 +251,28 @@ async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_p
             )
         session = REPLSession(config_path=config, provider="deepseek", enable_tui=False, record_turns=record)
         await session.initialize()
+        reviews = []
+
+        async def approve(definition, arguments, context):
+            assert definition.name == "agent_swarm" and "worker_routes" not in arguments
+            reviews.append((context.review_arguments or {}).get("worker_routes"))
+            if drift:
+                adapter = session._llmcore.get_provider("review-gateway")
+                monkeypatch.setattr(adapter, "chat_destination_revision", lambda: "b" * 64)
+            return True
+
         try:
-            monkeypatch.setattr(session._tool_dispatcher, "_approval_callback", AsyncMock(return_value=True))
+            monkeypatch.setattr(session._tool_dispatcher, "_approval_callback", approve)
             assert await session._run_cognitive_cycle("Establish the initial conversation route.") == "Wairu route verified."
             await session.process_input(f"/model review-gateway:{selected_model}")
             await session.process_input("/swarm on")
-            assert await session._run_cognitive_cycle(kickoff) == "Swarm verified."
+            expected = "Swarm route change refused." if drift else "Swarm verified."
+            assert await session._run_cognitive_cycle(kickoff) == expected
+            assert reviews == [[{"position": position, "route": f"review-gateway:{selected_model}"} for position in (1, 2)]]
             assert not primary.worker_tasks
+            if drift:
+                assert not selected.worker_tasks and not default_journal().streams(str(tmp_path), "swarm")
+                return
             assert sorted(selected.worker_tasks) == ["first", "second"]
 
             if record:
@@ -264,7 +283,7 @@ async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_p
                     enable_tui=False, record_turns=True, startup_route_is_explicit=True,
                 )
                 await session.initialize()
-                monkeypatch.setattr(session._tool_dispatcher, "_approval_callback", AsyncMock(return_value=True))
+                monkeypatch.setattr(session._tool_dispatcher, "_approval_callback", approve)
                 await session.process_input("/swarm on")
             await session.process_input(f"/model deepseek:{replacement.MODEL}")
             assert await session._run_cognitive_cycle(follow) == "Swarm verified."
@@ -284,6 +303,10 @@ async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_p
     assert initial["inherited_worker_route"] == {"instance": "review-gateway", "model": selected_model}
     assert mixed["inherited_worker_route"] == {"instance": "deepseek", "model": replacement.MODEL}
     assert mixed["continuations"][0]["authority"] == "inherited"
+    assert reviews[1] == [
+        {"position": 1, "route": f"review-gateway:{selected_model}", "continuing": mixed["continuations"][0]["agent_id"]},
+        {"position": 2, "route": f"deepseek:{replacement.MODEL}"},
+    ]
     if record:
         assert (initial["policy"]["provider"], mixed["policy"]["provider"]) == ("deepseek", "review-gateway")
     result = read_swarm(journal, str(tmp_path), mixed["continuations"][0]["source_id"].split("/")[0])
