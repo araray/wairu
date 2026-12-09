@@ -9,6 +9,8 @@ from time import monotonic, sleep, time
 from wairu.host.job_access import plain_output
 from wairu.sessions.context_retry_evidence import (
     format_context_retry_stop,
+    native_context_api,
+    native_context_api_label,
     project_context_retry_stop,
 )
 from wairu.sessions.journal import JournalWriter, UninitializedJournal
@@ -140,6 +142,9 @@ def _context_activity_in(db, fields, stop):
     turn_id, sequence, step = fields["turn_id"], fields["at"], fields.get("step")
     rejected = db.execute("""
         SELECT seq,json_extract(body,'$.rejection.input_tokens') AS input_tokens,
+               json_extract(body,'$.rejection.input_bytes') AS input_bytes,
+               json_extract(body,'$.rejection.api') AS api,
+               json_extract(body,'$.rejection.provider') AS provider,
                json_extract(body,'$.rejection.context_window') AS context_window,
                json_extract(body,'$.rejection.input_limit') AS input_limit,
                json_type(body,'$.request_not_sent') AS not_sent
@@ -149,8 +154,10 @@ def _context_activity_in(db, fields, stop):
     """, (turn_id, sequence, step)).fetchone()
     result = {**fields, "phase": "context_recovery"}
     if rejected is not None:
-        result.update({key: rejected[key] for key in ("input_tokens", "context_window")
+        result.update({key: rejected[key] for key in ("input_tokens", "input_bytes", "context_window")
                        if type(rejected[key]) is int and rejected[key] > 0})
+        if api := native_context_api(dict(rejected)):
+            result["context_api"] = api
         if rejected["not_sent"] == "true" and type(rejected["input_limit"]) is int and rejected["input_limit"] >= 0:
             result["input_limit"] = rejected["input_limit"]
     retry = db.execute("""
@@ -414,6 +421,10 @@ def format_worker_activity(row):
                 details.append(f"context rejection #{rejection}")
         if estimate := row.get("input_tokens"):
             details.append(f"{estimate:,} estimated input tokens rejected")
+        if size := row.get("input_bytes"):
+            details.append(f"{size:,} native input bytes")
+        if api := native_context_api_label(row.get("context_api")):
+            details.append(api)
         if "input_limit" in row:
             details.append(f"{row['input_limit']:,} estimated token limit · before send")
         if limit := row.get("context_window"):

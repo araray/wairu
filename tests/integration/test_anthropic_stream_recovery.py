@@ -1,12 +1,14 @@
 """Verify recorded Claude Messages streams against the installed SDK and HTTP transports."""
 
 import json
+import os
 import sys
 import time
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock, Thread
+from types import SimpleNamespace
 from types import SimpleNamespace
 
 import pytest
@@ -130,6 +132,139 @@ def buffered_completion(_body, answer):
             *signed_blocks(call_id), {"type": "tool_use", "id": call_id, "name": name, "input": args},
         ])
     return "application/json", json.dumps(message)
+
+
+@pytest.mark.parametrize("reject_retry", [False, True], ids=["resume", "second-rejection"])
+def test_scheduled_swarm_reuses_a_saved_messages_context_retry(tmp_path, reject_retry):
+    from llmcore.context.native_input import ANTHROPIC_MESSAGES_API, measure_native_input
+
+    pytest.importorskip("anthropic")
+    pytest.importorskip("httpx2")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "archive.txt").write_text("Older evidence. " * 750 + "\n")
+    (workspace / "current.txt").write_text("Current verified evidence.\n")
+    assignment = "Check the archived evidence and give the current result."
+    failure = replacement.HttpFailure(400, {
+        "type": "invalid_request_error", "message": "prompt is too long: 200001 tokens > 200000 maximum",
+    })
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+
+    def exchange(body, call_id):
+        pair = []
+        for row in body["messages"]:
+            if matches := [block for block in row["content"]
+                           if block.get("id") == call_id or block.get("tool_use_id") == call_id]:
+                pair.extend(row["content"] if row["role"] == "assistant" else matches)
+        return pair
+
+    def answer(body):
+        step = len(script.requests)
+        assert body["model"] == MODEL and body["stream"] is True
+        assert assignment in json.dumps(body["messages"])
+        if step == 1:
+            return "toolu_archive", "read_file_lines", {"path": "archive.txt", "limit": 1}
+        if step == 2:
+            assert exchange(body, "toolu_archive")
+            return "toolu_current", "read_file_lines", {"path": "current.txt", "limit": 1}
+        if step == 3:
+            assert exchange(body, "toolu_archive") and exchange(body, "toolu_current")
+            return failure
+        assert step == 4 and not exchange(body, "toolu_archive")
+        previous = script.requests[2]["body"]
+        assert exchange(body, "toolu_current") == exchange(previous, "toolu_current")
+        assert measure_native_input(body, api=ANTHROPIC_MESSAGES_API)[1] < measure_native_input(
+            previous, api=ANTHROPIC_MESSAGES_API,
+        )[1]
+        return failure if reject_retry else "Current verified evidence. GOAL_COMPLETE"
+
+    script.answer = answer
+    bootstrap = """
+import os
+import sys
+import httpx2
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+forward = httpx2.AsyncHTTPTransport.handle_async_request
+fixture_endpoint = sys.argv[1]
+async def local_fixture(self, request):
+    assert request.url.host == "api.anthropic.com"
+    forwarded = httpx2.Request(request.method, fixture_endpoint + request.url.path, content=await request.aread(),
+                               headers={"content-type": "application/json"})
+    return await forward(self, forwarded)
+
+httpx2.AsyncHTTPTransport.handle_async_request = local_fixture
+if sys.argv[2] == "cut":
+    record = RecordedWorkerTurn.add
+    async def stop_after_retry(self, kind, *args, **kwargs):
+        await record(self, kind, *args, **kwargs)
+        if kind == "context.retry.prepared":
+            os._exit(74)
+    RecordedWorkerTurn.add = stop_after_retry
+del sys.argv[1:3]
+main()
+"""
+    entrypoint = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script, messages=completion) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "sdk")
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}"\n', "") + (
+            '\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\nthreshold=0.99\n'
+        ))
+
+        def cli(*args, mode=None, expected=0):
+            flags = ["--config", str(profile), "swarm", *args]
+            if mode:
+                flags = ["-B", "-c", bootstrap, endpoint, mode, *flags]
+            code, expired, output, error = replacement.invoke(
+                sys.executable if mode else entrypoint, flags, env, workspace, 55,
+            )
+            assert code == expected and not expired and not script.failures, (output, error, len(script.requests), script.failures)
+            return json.loads(output) if output else None
+
+        cli("run", "--task", assignment, "--model", f"anthropic:{MODEL}", "--stream",
+            "--require-workspace-read", "current.txt:1-1", mode="cut", expected=74)
+        assert len(script.requests) == 3
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        member_before, = cli("watch", batch["id"], "--once", "--json")["members"]
+        before = member_before["activity"]
+        assert before["phase"] == "context_recovery" and before["context_api"] == ANTHROPIC_MESSAGES_API
+        assert before["context_retry_sequence"] > before["at"] and before["input_bytes"] > 0
+        assert member_before["read_coverage"]["confirmed"] == 0
+        profile.write_text(profile.read_text().replace("reactive=true", "reactive=false"))
+        outcome = cli("resume", batch["id"], "--generation", "1", "--member", "1", mode="resume",
+                      expected=1 if reject_retry else 0)
+        assert len(script.requests) == 4
+        assert outcome["members"][0]["state"] == ("failed" if reject_retry else "completed")
+        rows = journal.events(str(workspace), "swarm-turn", turn["id"])
+        assert sum(row["kind"] == "tool.result" for row in rows) == 2
+        assert not [row for row in rows if row["kind"] == "attempt.owner_retry"]
+        [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+        assert retry["seq"] == before["context_retry_sequence"]
+        [admitted] = [row for row in rows if row["kind"] == "attempt.started" and row["body"].get("context_retry_sequence")]
+        assert admitted["body"]["context_retry_sequence"] == retry["seq"]
+        if reject_retry:
+            stopped = cli("watch", batch["id"], "--once", "--json")["members"][0]["activity"]
+            assert stopped["context_api"] == ANTHROPIC_MESSAGES_API
+            assert stopped["context_retry_stop"] == {"code": "retry_exhausted", "request_not_sent": False}
+        else:
+            completed, = cli("watch", batch["id"], "--once", "--json")["members"]
+            assert completed["read_coverage"] == {"confirmed": 1, "awaiting_confirmation": 0, "sealed": True, "total": 1}
+            [handoff] = journal.streams(str(workspace), "coding-context")
+            [published] = journal.events(str(workspace), "coding-context", handoff["id"])
+            assert published["body"] == retry["body"]["handoff"]
+        (tmp_path / "scheduled-messages-recovery.json").write_text(json.dumps({
+            "native_api": before["context_api"], "retry_rejected": reject_retry,
+            "original_input_bytes": before["input_bytes"],
+            "retry_input_bytes": measure_native_input(script.requests[-1]["body"], api=ANTHROPIC_MESSAGES_API)[1],
+            "recorded_tool_results": sum(row["kind"] == "tool.result" for row in rows),
+            "completion_requests": len(script.requests), "retry_sequence": retry["seq"],
+            "final_state": outcome["members"][0]["state"],
+        }, indent=2) + "\n")
 
 
 @pytest.mark.parametrize("fault", [None, "missing-stop", "open-block", "late-event", "crossed-delta", "missing-signature"])

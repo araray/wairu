@@ -3139,7 +3139,7 @@ class LocalSwarm:
             or not all(isinstance(route, MemberRoute) and route.destination_revision
                        and supports(route.target) is True for route in routes)
         ):
-            raise ValueError("Native worker streaming requires exact Chat Completions routes with saved tool-result evidence")
+            raise ValueError("Native worker streaming requires pinned routes with saved native tool-result evidence")
 
     async def _launch(
         self,

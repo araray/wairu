@@ -2031,9 +2031,10 @@ native recovery.
 
 Add `--stream` to a fresh standalone read-only batch to receive live output
 while keeping saved replies and file-read evidence. A JSON manifest can set
-`"stream": true`. Use exact Chat Completions routes, such as
+`"stream": true`. Use a qualified exact route, such as
 `openrouter:z-ai/glm-5.3-flash` through the OpenAI-compatible OpenRouter
-backend. Wairu saves this mode with the batch. Run `swarm resume` as usual
+backend or `anthropic:claude-sonnet-4-6` through the direct Messages SDK.
+Wairu saves this mode with the batch. Run `swarm resume` as usual
 after an interruption. A saved completion is recovered directly. An
 unconfirmed request requires `--retry-unknown` before Wairu resends it.
 
