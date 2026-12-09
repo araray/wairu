@@ -15,7 +15,7 @@ from wairu.sessions.council_memo import COMPLETION_ISSUES, context_rejection_lin
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.journal import JournalWriter
-from wairu.sessions.provider_failure import format_provider_failure
+from wairu.sessions.provider_failure import format_provider_failure, route_transport_diagnosis
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_client_timing,
@@ -48,6 +48,13 @@ def _boundary(rows, opened, projected, review, active):
     return state, boundary.get("round", 1), boundary.get("brief_revision", 1)
 
 
+def _watch_provider_fields(summary):
+    fields = provider_activity_fields(summary)
+    if (routes := summary["routes"]) and (failure := route_transport_diagnosis(routes[-1])):
+        fields["route_failure"] = failure
+    return fields
+
+
 def _participant_activity(entries, providers, times, number, revision, active):
     participants = {}
     reused = {seq for entry in entries.values() for seq in entry.get("reused_ballot_sequences", ())}
@@ -70,8 +77,9 @@ def _participant_activity(entries, providers, times, number, revision, active):
                 if kind == "seat.phase_started":
                     current.pop("status_code", None)
                     current.pop("stream_error_code", None)
+                    current.pop("route_failure", None)
                     if observed := providers.get(sequence):
-                        current.update(provider_activity_fields(observed))
+                        current.update(_watch_provider_fields(observed))
             continue
         row = {"state": "pending", "sequence": sequence}
         if kind.endswith(".started"):
@@ -103,7 +111,7 @@ def _participant_activity(entries, providers, times, number, revision, active):
             row["context_rejection"] = rejection
         saved = providers.get(row.get("start_sequence"))
         if summary := entry.get("provider_diagnostics") or saved:
-            row.update(provider_activity_fields(summary))
+            row.update(_watch_provider_fields(summary))
             failure = summary.get("failure")
             local_refusal = row.get("context_rejection", {}).get("window_evidence")
             if failure and (failure["kind"] != "context_limit" or not local_refusal):
@@ -111,7 +119,7 @@ def _participant_activity(entries, providers, times, number, revision, active):
             if saved is not None and summary is not saved and summary["routes"] and saved["routes"]:
                 route = dict(saved["routes"][-1])
                 if route.pop("http_transfers", None) and route == summary["routes"][-1]:
-                    row.update(provider_activity_fields(saved))
+                    row.update(_watch_provider_fields(saved))
         participants[role, ordinal] = row
     return participants
 
@@ -373,7 +381,10 @@ def format_council_watch(snapshot):
         details.extend(format_wire_transfer(row.get("http_transfer"), outcome=row.get("http_outcome")))
         if "provider_outcome" in row:
             details.append(row["provider_outcome"].replace("_", " "))
-        if failure := row.get("provider_failure"):
+        failure = row.get("provider_failure")
+        if (route_failure := row.get("route_failure")) and route_failure != failure:
+            details.append(f"Route diagnosis · {format_provider_failure(route_failure)}")
+        if failure:
             details.append(format_provider_failure(failure))
         if message := COMPLETION_ISSUES.get(row.get("completion_issue")):
             details.append(message)

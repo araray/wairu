@@ -205,6 +205,14 @@ def format_route_transport_failure(record):
     return _TIMEOUT_DETAILS.get(record.get("timeout_scope"), _DETAILS["transport_timeout"])[0]
 
 
+def route_transport_diagnosis(route):
+    """Express a validated route failure in the request diagnosis vocabulary."""
+    failure = route.get("transport_failure")
+    if not valid_route_transport_failure(failure, route.get("outcome"), route.get("status_code")):
+        return None
+    return {**failure, "kind": f"transport_{failure['kind']}"}
+
+
 def unconfirmed_buffered_failure(record):
     return (
         valid_provider_failure(record) and "status_code" not in record

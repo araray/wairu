@@ -547,11 +547,17 @@ def test_two_rounds_and_providers_return_metered_ballots(routes):
     saved = cli(["budget", "show", budget, "--attempts"])
     assert len({a["id"] for a in saved["attempts"]}) == 4
     assert {a["owner"] for a in saved["attempts"]} == {
-        f"council/{report['council_id']}/round/{n}/seat/{s}"
+        f"council/{report['council_id']}/revision/1/round/{n}/seat/{s}"
         for n in (1, 2)
         for s in ("reader", "reviewer")
     }
     assert {a["quote"]["provider"] for a in saved["attempts"]} == {"kimi", "deepseek"}
+    usage = cli(["council", "usage", report["council_id"], "--attempts"])
+    assert {a["id"] for a in usage["attempts"]} == {a["id"] for a in saved["attempts"]}
+    assert {(a["brief_revision"], a["round"], a["seat"]) for a in usage["attempts"]} == {
+        (1, number, seat) for number in (1, 2) for seat in ("reader", "reviewer")
+    }
+    assert len(calls) == 4
 
 
 def test_guarded_council_preserves_read_timeout_and_stream_progress(routes):
@@ -572,14 +578,19 @@ def test_guarded_council_preserves_read_timeout_and_stream_progress(routes):
     assert len(calls) == 2
     text = format_memo(reopened)
     assert text.count("Provider read timed out") == 2
+    assert text.count("Check stream progress and the provider instance's timeout.") == 2
     assert "HTTP response received · no stream chunks observed" in text
     assert "1 reasoning · no answer text or tool fragments observed" in text
     assert "Private" not in text and "Private" not in json.dumps(reopened)
     watch = CliRunner().invoke(app, ["council", "watch", report["council_id"], "--once"])
     assert watch.exit_code == 0, watch.output
     assert watch.stdout.count("Provider read timed out") == 2 and "budget unconfirmed" in watch.stdout
+    snapshot = cli(["council", "watch", report["council_id"], "--once", "--json"])
+    for seat in snapshot["seats"]:
+        assert seat["route_failure"] == seat["provider_failure"] == {"kind": "transport_timeout", "timeout_scope": "read"}
     attempts = cli(["budget", "show", budget, "--attempts"])["attempts"]
     assert [attempt["state"] for attempt in attempts] == ["unknown", "unknown"]
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("routes", ["council-output"], indirect=True)

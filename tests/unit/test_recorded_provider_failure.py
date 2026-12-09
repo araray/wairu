@@ -265,6 +265,34 @@ async def test_failed_route_keeps_typed_diagnosis_after_the_same_request_returns
     assert "transport_failure" not in report["routes"][0]
 
 
+@pytest.mark.parametrize("request_scope", ["read", "seat"])
+def test_rendering_folds_only_an_identical_terminal_route_diagnosis(request_scope):
+    from wairu.sessions.recorded_provider import provider_diagnostic_lines, provider_outcome_lines, provider_summary
+
+    result = {
+        "step": 0, "attempt_sequence": 2, "observed_routes": 2,
+        "failure": {"kind": "transport_timeout", "timeout_scope": request_scope},
+        "routes": [
+            {"instance": instance, "model": "fixture", "outcome": "failed",
+             "transport_failure": {"kind": "timeout", "timeout_scope": "read"}}
+            for instance in ("primary", "fallback")
+        ],
+    }
+    assert valid_provider_outcome(result, attempt_sequence=2, step=0)
+    summary = provider_summary(result)
+    rows = turn_attempt_rows({"turn_id": "fixture", "through_seq": 2, "requests": [
+        {"step": 0, "request_sequence": 2, "state": "unconfirmed", "provider_outcome": result},
+    ]})
+    for lines in (provider_diagnostic_lines(summary), provider_outcome_lines(result),
+                  (f"{label} · {value}" for label, value in rows)):
+        rendered = "\n".join(lines)
+        assert "primary:fixture · failed · Provider read timed out" in rendered
+        assert ("fallback:fixture · failed · Provider read timed out" in rendered) is (request_scope == "seat")
+        assert f"Provider diagnosis · {format_provider_failure(result['failure'])}" in rendered
+        assert rendered.count("Provider read timed out") == 2
+    assert all(route["transport_failure"]["timeout_scope"] == "read" for route in result["routes"])
+
+
 @pytest.mark.parametrize("category", ["workflow", "coding"])
 async def test_only_workflow_replaces_prior_closed_observation_on_new_dispatch(tmp_path, category):
     from wairu.sessions.recorded_provider import batch_provider_checkpoints

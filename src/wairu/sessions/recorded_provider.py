@@ -25,6 +25,7 @@ from wairu.sessions.provider_failure import (
     format_provider_status,
     format_route_transport_failure,
     provider_failure_metadata,
+    route_transport_diagnosis,
     valid_provider_failure,
     valid_route_transport_failure,
     valid_stream_error_status,
@@ -1240,8 +1241,8 @@ def turn_attempt_rows(report):
                 rows.append(("Provider diagnosis", format_provider_failure(failure)))
             if outcome["observed_routes"] > len(outcome["routes"]):
                 rows.append(("Retention", f"Showing the latest {len(outcome['routes'])} of {outcome['observed_routes']} routes"))
-            for route in outcome["routes"]:
-                rows.append(("Provider route", format_route_outcome(route, transport=True)))
+            for route, label in _observed_route_labels(outcome, transport=True):
+                rows.append(("Provider route", label))
                 if route.get("phases"):
                     rows.append(("Provider phases", _format_route_phases(route)))
                 if timing := format_dispatch_timing(route.get("dispatch_timing")):
@@ -1520,11 +1521,13 @@ def valid_provider_summary(result):
     )
 
 
-def format_route_outcome(route, *, transport=False):
+def format_route_outcome(route, *, transport=False, request_failure=None):
     parts = [f"{route['instance']}:{route['model']}", _OUTCOMES[route["outcome"]]]
     if status := format_provider_status(route):
         parts.append(status)
-    if failure := route.get("transport_failure"):
+    if (failure := route.get("transport_failure")) and (
+        request_failure is None or request_failure != route_transport_diagnosis(route)
+    ):
         parts.append(format_route_transport_failure(failure))
     if "duration_ns" in route:
         parts.append(f"{route['duration_ns'] / 1_000_000_000:.2f}s")
@@ -1535,6 +1538,15 @@ def format_route_outcome(route, *, transport=False):
     if transport and "http" in route:
         parts.append(format_wire(route["http"], transfers=route.get("http_transfers", ())))
     return " · ".join(parts)
+
+
+def _observed_route_labels(observed, *, transport=False):
+    routes = observed["routes"]
+    for index, route in enumerate(routes, 1):
+        # The request diagnosis can explain the terminal route. Earlier routes
+        # retain their own outcomes, including repeated failures during retries.
+        request_failure = observed.get("failure") if index == len(routes) else None
+        yield route, format_route_outcome(route, transport=transport, request_failure=request_failure)
 
 
 def _format_route_phases(route):
@@ -1550,8 +1562,8 @@ def provider_outcome_lines(observed):
         yield f"Provider diagnosis · {format_provider_failure(failure)}"
     if count > len(routes):
         yield f"Showing the latest {len(routes)} of {count} observed routes."
-    for route in routes:
-        yield f"Provider observation · request #{observed['attempt_sequence']} · {format_route_outcome(route)}"
+    for route, label in _observed_route_labels(observed):
+        yield f"Provider observation · request #{observed['attempt_sequence']} · {label}"
         if route.get("phases"):
             yield f"Provider phases · {_format_route_phases(route)}"
         if timing := format_client_timing(route):
@@ -1570,8 +1582,8 @@ def provider_diagnostic_lines(summary):
     routes, total = summary["routes"], summary["observed_routes"]
     if total > len(routes):
         yield f"Showing the latest {len(routes)} of {total} observed routes."
-    for route in routes:
-        yield format_route_outcome(route)
+    for route, label in _observed_route_labels(summary):
+        yield label
         if route.get("phases"):
             yield f"  Provider phases · {_format_route_phases(route)}"
         if timing := format_client_timing(route):

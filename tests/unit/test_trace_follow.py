@@ -285,6 +285,45 @@ def test_council_watch_reads_only_new_receipts_and_tracks_changes_between_writes
     assert frames[3] == council_watch.council_watch_snapshot(journal, workspace, writer.id)
 
 
+@pytest.mark.parametrize("terminal_timeout", [None, "read", "seat"], ids=["route-only", "both-match", "different-scopes"])
+def test_council_watch_reports_transport_failure_from_saved_route(tmp_path, terminal_timeout):
+    from wairu.sessions.council_watch import council_watch_snapshot, format_council_watch
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.recorded_provider import _record
+
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, workspace, "operator", "council")
+    scope = dict(stream=writer.id, workspace=workspace, parent=writer.parent, category="council")
+    tail = journal.append(**scope, expected_tail=0, command="open", kind="council.opened",
+                          body={"roster": [{"seat": "lead"}], "round_limit": 1})
+    start = journal.append(**scope, expected_tail=tail, command="start", kind="seat.started",
+                           body={"seat": "lead", "round": 1})
+    route_failure = {"kind": "timeout", "timeout_scope": "read"}
+    observed = {"step": 0, "attempt_sequence": start, "observed_routes": 1, "routes": [
+        {"instance": "fixture", "model": "reader", "outcome": "unconfirmed", "transport_failure": route_failure},
+    ]}
+    record = {"seat": "lead", "status": "budget_unconfirmed", "provider_diagnostics": {
+        "observed_routes": 1, "routes": observed["routes"],
+    }}
+    if terminal_timeout:
+        request_failure = {"kind": "transport_timeout", "timeout_scope": terminal_timeout}
+        observed["failure"] = request_failure
+        record["provider_diagnostics"]["failure"] = request_failure
+    _record(journal, workspace, writer.id, start, observed, category="council", start_kind="seat.started")
+    if terminal_timeout:
+        journal.append(**scope, expected_tail=start, command="return", kind="seat.returned",
+                       body={"round": 1, "record": record})
+
+    snapshot = council_watch_snapshot(journal, workspace, writer.id)
+    seat, = snapshot["seats"]
+    assert seat["route_failure"] == {"kind": "transport_timeout", "timeout_scope": "read"}
+    assert seat.get("provider_failure", {}).get("timeout_scope") == terminal_timeout
+    rendered = format_council_watch(snapshot)
+    assert rendered.count("Provider read timed out") == 1
+    assert ("Council seat deadline elapsed" in rendered) is (terminal_timeout == "seat")
+
+
 def test_model_trace_binding_refuses_changed_step_on_the_same_file(tmp_path):
     path = tmp_path / "model.jsonl"
     scope = {"workflow": "f" * 32, "call_id": "c" * 32, "step": "evaluate:1",
