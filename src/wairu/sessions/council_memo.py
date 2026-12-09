@@ -228,6 +228,8 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         report = {key: memo[key] for key in ("schema", "question", "status", "consultation")}
         if memo.get("stop_reason") == TRANSPORT_FAILURE_STOP:
             report["stop_reason"] = TRANSPORT_FAILURE_STOP
+        if packet and (draft := packet.get("draft")):
+            report["recorded_swarm_draft"] = {key: value for key, value in draft.items() if key != "conversation_sha256"}
         report["rounds"] = [{"round": number, "seal_seq": sequence, "status": seal["decision"]["status"],
                               "role_findings": bounded_findings(seal["decision"]["seats"], contract, source_packet=packet)}
                              for number, (sequence, seal) in enumerate(seals, 1)]
@@ -697,6 +699,12 @@ def format_council_memo(report: dict) -> str:
                  f"**Council** `{source['id']}` · memo #{source['memo_seq']}", "", _md(report["question"])]
         if report.get("stop_reason") == TRANSPORT_FAILURE_STOP:
             lines.append(TRANSPORT_FAILURE_STOP_TEXT)
+        draft = report.get("recorded_swarm_draft")
+        if draft:
+            lines.extend(("", "## Verified Swarm draft", "",
+                          f"Batch `{draft['batch']}` · member {draft['member']} · generation {draft['generation']} · "
+                          f"result #{draft['receipt']}",
+                          f"Draft `{draft['head']}` · {_md(draft['verification']['check'])} passed"))
         for row in report["rounds"]:
             lines.extend(("", f"## Round {row['round']} · {row['status']}"))
             for finding in row["role_findings"]:
@@ -713,6 +721,9 @@ def format_council_memo(report: dict) -> str:
                         path = _md(citation["path"])
                         source = f"{path}:{citation['file_line']}" if "file_line" in citation else path
                         kind = "Committed source" if "commit" in citation else "Workspace source"
+                        if draft:
+                            source = f"{path}:{citation['line']}"
+                            kind = "Verified patch"
                         revision = citation.get("commit") or citation["revision"]
                         lines.append(f"- **{kind}** {source} at `{revision}` · "
                                      f"UTF-8 bytes {citation['start']}–{citation['end']} (end excluded)")
