@@ -8901,8 +8901,10 @@ page. llmcore also applies the profile's `[research]` passage limit.
 If a draft lists omitted items, use `research_report_page` with the same
 job ID and the section you need. Start at zero, then pass the returned
 `next_start` and `revision` for that section until `next_start` is null.
-If more events settle between reads, Wairu asks you to reopen the section
-at zero. A job that failed or was cancelled can still have useful pages.
+When the job, evidence freshness, or verification settings change,
+Wairu asks you to reopen the section at zero. Set `max_source_age_s`
+and `max_quote_chars` under `[research]` to configure those checks.
+A job that failed or was cancelled can still have useful pages.
 Set `research_max_report_items` and `research_report_page_bytes` under
 `[wairu.plugins.web]` to bound the count and UTF-8 size. Pages keep items
 whole. If one is too large, the reply says how many bytes it needs.
