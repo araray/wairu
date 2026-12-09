@@ -1614,6 +1614,16 @@ async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tm
     monkeypatch.chdir(tmp_path)
     swarm = await make_swarm(tmp_path)
     swarm.accept_attached_retries = True
+    worker_entered, release_worker = asyncio.Event(), asyncio.Event()
+    chat = swarm.dispatcher._llmcore.chat
+
+    async def wait_on_first_worker(message, **kwargs):
+        if message.split()[-1] == "beta":
+            worker_entered.set()
+            await release_worker.wait()
+        return await chat(message, **kwargs)
+
+    monkeypatch.setattr(swarm.dispatcher._llmcore, "chat", wait_on_first_worker)
     batch = SwarmReceipts(swarm.journal, str(tmp_path), "parent")
     _, policy = swarm.plugin.review_scope()
     await batch.record("open", "batch.opened", {
@@ -1724,9 +1734,13 @@ async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tm
         assert queued["id"] != declined["id"] == receipt["id"]
         assert queued["state"] == "queued" and declined["state"] == "declined"
         release.set()
-        await wait_for(lambda: "Retry admitted" in view.nodes[batch.id]["detail"])
+        await asyncio.wait_for(worker_entered.wait(), 4)
+        await wait_for(lambda: "Retry generation 2 progress · 0/2 completed · 1 queued · 1 running"
+                       in view.nodes[batch.id]["detail"])
         receipt, _ = requests()
         assert receipt["state"] == "admitted" and receipt["admitted_generation"] == 2
+        release_worker.set()
+        await wait_for(lambda: "Retry generation 2 progress · 2/2 completed" in view.nodes[batch.id]["detail"])
         roster = read_swarm(swarm.journal, str(tmp_path), batch.id)
         assert [m["result"]["summary"] for m in roster["members"]] == [
             "Saved alpha", "reviewed beta", "reviewed gamma", "Saved delta",
@@ -1734,6 +1748,7 @@ async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tm
         assert sorted((tmp_path / "invocations").read_text().splitlines()) == ["beta", "gamma"]
     finally:
         release.set()
+        release_worker.set()
         host.app.stop(reason="test complete")
         await run
 

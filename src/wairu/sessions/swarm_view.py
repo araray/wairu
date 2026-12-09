@@ -817,6 +817,39 @@ def _node(identity, label, state, detail, *, parent=None, result=None, worktree=
     }
 
 
+def _retry_progress(request, roster, members_by_ordinal):
+    generation = request["admitted_generation"]
+    live = (
+        roster["generation"] == generation
+        and roster["state"] == "open"
+        and not roster.get("retry_available")
+    )
+    counts = Counter()
+    for ordinal in request["members"]:
+        member = members_by_ordinal.get(ordinal, {})
+        attempt = next(
+            (row for row in (member, *member.get("history", ())) if row.get("generation", 1) == generation),
+            None,
+        )
+        if attempt is None:
+            counts["awaiting roster evidence"] += 1
+            continue
+        state = attempt["state"]
+        if attempt.get("result_settlement_pending"):
+            state = "settlement pending"
+        elif state == "started":
+            state = "running" if live else "outcome unknown"
+        elif state == "queued" and not live:
+            state = "unstarted"
+        elif (attempt.get("result") or {}).get("timed_out") is True:
+            state = "timed out"
+        counts[state.replace("_", " ")] += 1
+    completed = counts.pop("completed", 0)
+    parts = [f"{completed}/{len(request['members'])} completed"]
+    parts.extend(f"{number} {state}" for state, number in sorted(counts.items()))
+    return f"Retry generation {generation} progress · " + " · ".join(parts)
+
+
 def _batch_detail(batch, roster, requests):
     lines = [f"Batch {batch}", f"{roster['state']} · journal event {roster['through_seq']}"]
     if commits := roster.get("review_commits"):
@@ -845,12 +878,15 @@ def _batch_detail(batch, roster, requests):
         lines.append(f"Reviewer time limit {timeout:,} seconds after start")
     if balance := roster.get("budget_detail"):
         lines.append(balance)
+    members_by_ordinal = {member["ordinal"]: member for member in roster["members"]} if requests else {}
     for request in requests:
         members = ",".join(map(str, request["members"]))
         text = f"Retry {request['state']} · g{request['generation']} · members {members}"
         if request["admitted_generation"]:
             text += f" · admitted as g{request['admitted_generation']}"
         lines.extend([text, f"Request {request['id']}"])
+        if request["admitted_generation"]:
+            lines.append(_retry_progress(request, roster, members_by_ordinal))
         if request["detail"]:
             lines.append(request["detail"])
     for route in roster.get("routes", []):
@@ -983,6 +1019,7 @@ def project_swarm_view(batch, roster):
                                "failed" if prior["state"] == "started" else prior["state"],
                                "\n".join(filter(None, details)), parent=owner,
                                result=worker_result_ref(batch, ordinal, prior), worktree=bool(member.get("worktree"))))
+    latest_retry = requests[0] if requests else None
     return {
         "schema": SWARM_VIEW, "batch_id": batch, "generation": generation, "through_seq": roster["through_seq"],
         "nodes": nodes, "eligible": eligible, "retryable": retryable,
@@ -998,5 +1035,9 @@ def project_swarm_view(batch, roster):
         "composer": bool(roster.get("steering") or retryable or any(
             m.get("continued_as") or (m.get("result") or {}).get("transcript") for m in roster["members"]
         )),
-        "retry_notice": f"Retry {requests[0]['state']} · generation {requests[0]['generation']}" if requests else None,
+        "retry_notice": (
+            f"Retry {latest_retry['state']} · generation "
+            f"{latest_retry['admitted_generation'] or latest_retry['generation']}"
+            if latest_retry else None
+        ),
     }

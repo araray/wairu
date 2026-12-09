@@ -3507,6 +3507,10 @@ Use `--retry-unknown` only after inspecting the earlier attempt and its
 possible charge. The retry receipt shows whether the parent admitted it,
 declined it, or advanced the generation directly. A request queued before
 the parent exits stays available to that conversation when it opens again.
+After admission, select the batch in `/tasks`, `/swarm watch BATCH_ID` or
+`wairu swarm attach BATCH_ID` to see how many selected workers completed
+in the retry generation. The batch detail also shows running workers,
+queued workers and outcomes that still need confirmation.
 
 ### Require numbered file reads for a swarm review
 

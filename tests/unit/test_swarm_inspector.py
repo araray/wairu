@@ -417,6 +417,31 @@ async def test_guarded_pending_reply_keeps_avui_retry_in_lookup_mode(tmp_path):
     assert not sealed["retryable"] and "--retry-unknown" not in sealed["nodes"][1]["detail"]
 
 
+def test_retry_progress_keeps_the_admitted_generation_and_marks_unconfirmed_results():
+    request = {"id": "retry", "state": "admitted", "generation": 1, "admitted_generation": 2,
+               "members": [1, 2, 3, 4, 5, 6], "detail": ""}
+    trials = [
+        {"generation": 2, "state": "completed"},
+        {"generation": 2, "state": "started"},
+        {"generation": 2, "state": "queued"},
+        {"generation": 2, "state": "started", "result_settlement_pending": True},
+        {"generation": 2, "state": "failed", "result": {"timed_out": True}},
+    ]
+    members = [
+        {"id": f"batch/{ordinal}", "ordinal": ordinal, "item": f"item {ordinal}", "state": "completed",
+         "generation": 3, "history": [trials[ordinal - 1]] if ordinal <= len(trials) else []}
+        for ordinal in range(1, 8)
+    ]
+    roster = {"description": "Review", "state": "open", "generation": 3, "through_seq": 20,
+              "members": members, "retry_requests": [request]}
+    view = project_swarm_view("batch", roster)
+    assert view["retry_notice"] == "Retry admitted · generation 2"
+    assert (
+        "Retry generation 2 progress · 1/6 completed · 1 awaiting roster evidence · 1 outcome unknown"
+        " · 1 settlement pending · 1 timed out · 1 unstarted"
+    ) in view["nodes"][0]["detail"]
+
+
 async def test_mixed_recovery_migrates_the_existing_checkpoint_fence(tmp_path):
     from wairu.sessions.swarm_retry import MIXED_CHECKPOINT_RESUME, parse_retry_options, resumed_fresh_members
 
