@@ -928,23 +928,58 @@ def packet_at(events, through):
     return packet
 
 
-def select_packet_voters(packet: dict, voters: list[str]) -> dict:
-    """Carry a sealed packet to a new vote using only each retained seat's grants."""
+def _project_source_grants(packet, grants, original_voters):
     if packet.get("sha256") != contract_digest({key: value for key, value in packet.items() if key != "sha256"}):
         raise ValueError("The source packet failed digest verification")
-    seats = {name: packet["seats"].get(name, []) for name in voters}
-    retained = {entry for ids in seats.values() for entry in ids}
+    retained = {entry for ids in grants.values() for entry in ids}
     if not retained:
         raise ValueError("The selected voters have no source passages to reuse")
     ordered = [key for key in packet["order"] if key in retained]
-    origins = {name: packet["worker_reads"][name] for name in voters if name in packet.get("worker_reads", {})}
-    searches = {name: packet["search_hits"][name] for name in voters if name in packet.get("search_hits", {})}
-    code = {name: packet["code_receipts"][name] for name in voters if name in packet.get("code_receipts", {})}
+
+    def scoped_metadata(field):
+        metadata = packet.get(field, {})
+        return {name: rows for name, entries in grants.items()
+                if (rows := {key: metadata[original_voters[name]][key] for key in entries
+                             if key in metadata.get(original_voters[name], {})})}
+
     return _packet(
-        packet["commit"], ordered, {key: packet["entries"][key] for key in ordered}, seats, origins,
-        schema=packet["schema"], index=packet.get("index"), search_hits=searches, code_receipts=code,
+        packet["commit"], ordered, {key: packet["entries"][key] for key in ordered}, grants,
+        scoped_metadata("worker_reads"), schema=packet["schema"], index=packet.get("index"),
+        search_hits=scoped_metadata("search_hits"), code_receipts=scoped_metadata("code_receipts"),
         research=packet.get("research", False),
     )
+
+
+def select_packet_voters(packet: dict, voters: list[str]) -> dict:
+    """Carry a sealed packet to a new vote using only each retained seat's grants."""
+    return _project_source_grants(packet, {name: packet["seats"].get(name, []) for name in voters},
+                                  {name: name for name in voters})
+
+
+def ballot_review_sources(packet, record, reviewer):
+    """Grant a reviewer only passages cited by the selected ballot."""
+    verify_rationale_citations(record, packet)
+    voter = record["seat"]
+    allowed = packet["seats"][voter]
+    cited = set()
+    for claim in record["source_citations"]:
+        try:
+            key = claim["entry_id"]
+            source = packet["entries"][key]
+            if key not in allowed or "conversation_sha256" in source.get("research", {}):
+                raise ValueError("The ballot cites a passage outside the ballot review scope")
+            span = _restore(source)
+            start, end = claim["start"], claim["end"]
+            if type(start) is not int or type(end) is not int or not span.start <= start < end <= span.end:
+                raise ValueError("The ballot cites a range outside its admitted passage")
+            if claim["field"] not in ("rationale", "strongest_objection", "verification"):
+                raise ValueError("The ballot citation has an invalid field")
+            if (excerpt := _claim_excerpt(span, claim)).start != start or excerpt.end != end:
+                raise ValueError("The ballot citation range changed")
+        except (KeyError, TypeError) as exc:
+            raise ValueError("The ballot has an invalid citation receipt") from exc
+        cited.add(key)
+    return _project_source_grants(packet, {reviewer: [key for key in allowed if key in cited]}, {reviewer: voter})
 
 
 def passage_commits(passages):

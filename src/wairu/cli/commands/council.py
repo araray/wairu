@@ -652,6 +652,84 @@ def ballots(
         raise typer.BadParameter(str(exc)) from exc
 
 
+async def audit_ballot(
+    council_id, seat, reviewer, *, number=None, budget=None, guarded_stream=False,
+    seat_seconds=120, max_output_tokens=None, structured_ballots=None, preview_only=False,
+    trace_file=None, config=None, grimoire=None, session=None,
+):
+    from wairu.sessions.council_ballot_audit import OPTIONS, QUESTION, SCHEMA, prepare_ballot_audit
+
+    if guarded_stream and not budget:
+        raise ValueError("Guarded ballot review requires a budget")
+    [auditor] = parse_seats([f"auditor={reviewer}"], minimum=1)
+    if auditor.pool_name or auditor.engine != "lite":
+        raise ValueError("Choose one direct reviewer route for the ballot audit")
+    owner = review_owner(session)
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    origin, evidence, sources = await asyncio.to_thread(
+        prepare_ballot_audit, journal, workspace, council_id, seat, number, auditor.name, owner=owner,
+    )
+    audit = contract_digest({
+        "schema": SCHEMA, "origin": origin, "route": auditor.route_spec, "budget": budget,
+        "guarded_stream": guarded_stream, "seat_seconds": seat_seconds, "max_output_tokens": max_output_tokens,
+        "structured_ballots": structured_ballots,
+    })[:32]
+    if preview_only:
+        return {
+            "council_id": audit, "audit_of": origin, "reviewer": auditor.target,
+            "sources": preview_evidence(None, sources)["sources"], "budget_id": budget,
+        }
+    writer = JournalWriter(journal, workspace, owner, "council", audit)
+    with writer.claim():
+        if await asyncio.to_thread(_has_council, writer):
+            saved = await asyncio.to_thread(CouncilReview.read, writer)
+            saved.require_owner(owner)
+            if (saved.opened.get("review_evidence") != evidence
+                    or saved.opened.get("source_packet", {}).get("sha256") != sources["sha256"]):
+                raise ValueError("The recorded ballot audit differs from its original evidence")
+            report = saved.inspect()
+        else:
+            report = await _drive(
+                session, config, grimoire, [auditor], writer, trace_file,
+                trace_context=trace_file is not None, trace_http=trace_file is not None,
+                question=QUESTION, options=list(OPTIONS), rounds=1, seat_seconds=seat_seconds,
+                source_packet=sources, evidence=evidence, order="fixed", budget_id=budget,
+                guarded_stream=guarded_stream, max_output_tokens=max_output_tokens,
+                require_citations=True, line_citations=True, structured_ballots=structured_ballots,
+                quorum={"minimum_votes": 1, "minimum_model_identities": 1, "minimum_serving_routes": 1},
+            )
+    return {**report, "audit_of": origin}
+
+
+@app.command("audit")
+def audit(
+    ctx: typer.Context,
+    council_id: str,
+    seat: str,
+    reviewer: str = typer.Option(..., "--reviewer", help="Use INSTANCE:MODEL with optional reasoning effort."),
+    number: int | None = typer.Option(None, "--round", min=1, help="Defaults to the latest sealed round."),
+    budget: str | None = typer.Option(None, "--budget", help="Use a named budget for the separate audit request."),
+    guarded_stream: bool = typer.Option(False, "--guarded-stream"),
+    seat_seconds: int = typer.Option(120, "--seat-timeout", min=1),
+    max_output_tokens: int | None = typer.Option(None, "--max-output-tokens", min=1),
+    structured_ballots: bool | None = typer.Option(None, "--structured-ballots/--prompt-ballots"),
+    preview_only: bool = typer.Option(False, "--preview", help="Show the scope and reviewer without dispatch."),
+    trace_file: Path | None = typer.Option(None, "--trace-file"),
+) -> None:
+    """Review one sealed vote against the passages it cited."""
+    config = ctx.obj or {}
+    try:
+        report = asyncio.run(audit_ballot(
+            **ctx.params, config=config.get("config_path"),
+            grimoire=config.get("early_config", {}).get("wairu", {}).get("grimoire", {}),
+        ))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    if not preview_only:
+        raise typer.Exit(council_exit_code(report))
+
+
 def _discussion_text(journal, workspace, council_id, session, focus, *, owning_session=None):
     if owning_session is not None and session not in (None, owning_session):
         raise ValueError("Use the current conversation for the latest council decision.")
@@ -2942,7 +3020,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, preview-memory, list, show, diff, compare, rank, timeline, usage or watch")
+        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, audit, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, preview-memory, list, show, diff, compare, rank, timeline, usage or watch")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -3068,6 +3146,7 @@ async def council_command(
             "Use /council usage ID to inspect spend and token usage for one council. "
             "Use /council memo ID [--shareable] [--retain-artifacts] to export a closed decision. "
             "Use /council ballots ID [SEAT] [--round N] to inspect a sealed round. "
+            "Use /council audit ID SEAT --reviewer INSTANCE:MODEL to review one vote against its cited passages. "
             "Use --cite-receipt SEAT=PATH#RANK on a council run or poll to grant a verified code search hit. "
             "Use /council rank ID to compare first-round ballots before revealing their authors. "
             "Use /council discuss [ID|latest] [--focus TEXT] to draft a follow-up in chat. "
@@ -3129,6 +3208,13 @@ async def council_command(
             return await _memo_in_terminal(default_journal(), str(Path.cwd().resolve()), context.params)
         if verb == "ballots":
             return await asyncio.to_thread(_ballots_output, default_journal(), str(Path.cwd().resolve()), **context.params)
+        if verb == "audit":
+            report = await audit_ballot(session=session, config=session.config_path, **context.params)
+            if context.params["preview_only"]:
+                return json.dumps(report, ensure_ascii=True, indent=2)
+            origin = report["audit_of"]
+            header = f"Ballot audit · {origin['council_id']} · round {origin['round']} · {origin['seat']}"
+            return header + "\n" + format_memo(report)
         if verb == "discuss":
             text = await asyncio.to_thread(_discussion_text, default_journal(), str(Path.cwd().resolve()),
                                            **context.params, owning_session=session.session_id)

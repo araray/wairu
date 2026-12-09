@@ -2588,3 +2588,86 @@ def test_reading_or_editing_a_role_preview_cannot_change_the_resolved_preset():
     assert preset.snapshot()["roles"] == {"reader": "review/verifier"}
     assert preset.snapshot()["sha256"] == digest
     assert resolve_preset(section, "team").snapshot()["sha256"] != digest
+
+
+def test_ballot_audit_uses_one_sealed_vote_and_reopens_without_a_new_request(tmp_path, monkeypatch):
+    pytest.importorskip("semantiscan.indexing.passages")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "ticket.txt").write_text("Only option B preserves every acknowledged write.\n")
+    (tmp_path / "unrelated.txt").write_text("Unused private grant.\n")
+    (tmp_path / "other.txt").write_text("Sibling seat only.\n")
+
+    def wrong_vote(brief, _target):
+        ticket = next(row for row in brief["source_passages"] if row["source"] == "ticket.txt")
+        return json.dumps({
+            "choice": "A", "rationale": "Only B preserves the writes.",
+            "strongest_objection": "Read the cutover ticket.", "verification": "Check acknowledged writes.",
+            "citations": [{"field": "rationale", "entry_id": ticket["entry_id"], "line": 1}],
+        }), SimpleNamespace(provider="p", configured_instance="p", model="m", prompt_tokens=5, completion_tokens=3, total_tokens=8)
+
+    def review(brief, _target):
+        evidence = brief["review_evidence"]
+        assert evidence["subject"]["ballot"]["choice"] == "A"
+        assert evidence["subject"]["ballot"]["rationale"] == "Only B preserves the writes."
+        assert "seat" not in evidence["origin"]
+        [ticket] = brief["source_passages"]
+        assert ticket["source"] == "ticket.txt"
+        assert ticket["lines"] == [{"line": 1, "text": "Only option B preserves every acknowledged write."}]
+        assert brief["options"] == ["supported", "contradicted", "insufficient"]
+        return json.dumps({
+            "choice": "contradicted", "rationale": "The ticket and rationale support B. The vote selects A.",
+            "strongest_objection": "A later revision could change the decision.",
+            "verification": "Confirm the ticket's recorded revision.",
+            "citations": [{"field": "rationale", "entry_id": ticket["entry_id"], "line": 1}],
+        }), SimpleNamespace(provider="z", configured_instance="z", model="judge", prompt_tokens=5, completion_tokens=3, total_tokens=8)
+
+    def sibling_vote(brief, _target):
+        [source] = brief["source_passages"]
+        return json.dumps({
+            "choice": "A", "rationale": "My own cited reasoning.",
+            "strongest_objection": "Verify the scope.", "verification": "Read my source.",
+            "citations": [{"field": "rationale", "entry_id": source["entry_id"], "line": 1}],
+        }), SimpleNamespace(provider="q", configured_instance="q", model="m", prompt_tokens=5,
+                            completion_tokens=3, total_tokens=8)
+
+    result, provider = run_council(
+        tmp_path, monkeypatch, ["reviewed=p/m", "sibling=q/m"],
+        {"p:m#p": wrong_vote, "q:m#q": sibling_vote, "z:judge#z": review},
+        "--source-workspace", "--line-citations", "--require-citations", "--record",
+        "--cite", "reviewed=ticket.txt:1-1", "--cite", "reviewed=unrelated.txt:1-1", "--cite", "sibling=other.txt:1-1",
+    )
+    assert result.exit_code == 0, result.output
+    original = json.loads(result.stdout)
+    identifier = original["council_id"]
+    runner = CliRunner()
+    command = ["council", "audit", identifier, "reviewed", "--reviewer", "z:judge", "--prompt-ballots"]
+
+    preview = runner.invoke(app, [*command, "--preview"])
+    assert preview.exit_code == 0, (preview.output, preview.exception)
+    plan = json.loads(preview.stdout)
+    assert plan["audit_of"]["seat"] == "reviewed"
+    assert {row["source"] for row in plan["sources"]["entries"].values()} == {"ticket.txt"}
+    assert len(provider.calls) == 2
+
+    from wairu.sessions.council_ballot_audit import prepare_ballot_audit
+    from wairu.sessions.journal import default_journal
+
+    with pytest.raises(ValueError, match="different parent session"):
+        prepare_ballot_audit(default_journal(), str(tmp_path), identifier, "reviewed", 1, "auditor",
+                             owner="session/unrelated")
+    assert len(provider.calls) == 2
+
+    receipt = runner.invoke(app, command)
+    assert receipt.exit_code == 0, (receipt.output, receipt.exception)
+    report = json.loads(receipt.stdout)
+    assert report["recommendation"] == "contradicted"
+    assert report["council_id"] == plan["council_id"] != identifier
+    assert report["audit_of"] == plan["audit_of"]
+    assert len(report["seats"][0]["source_citations"]) == 1
+
+    reopened = runner.invoke(app, command)
+    assert reopened.exit_code == 0, (reopened.output, reopened.exception)
+    assert json.loads(reopened.stdout) == report
+    assert len(provider.calls) == 3
+    original_again = runner.invoke(app, ["council", "show", identifier])
+    assert json.loads(original_again.stdout) == original
