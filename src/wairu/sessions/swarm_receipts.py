@@ -957,8 +957,9 @@ def read_swarm(
                 member["engine_policy"] = {
                     **{key: value for key, value in engine.items()
                        if key not in {"descriptor", "post_edit_evidence", "revision_context", "follow_history",
-                                      "tool_budget_guidance"}},
+                                      "tool_budget_guidance", "turn_history"}},
                     **({"show_tool_budget": True} if "tool_budget_guidance" in engine else {}),
+                    **({"turn_history_bytes": engine["turn_history"]["max_bytes"]} if "turn_history" in engine else {}),
                     **({"follow_history": {key: engine["follow_history"][key] for key in ("quoted_messages", "max_bytes")}}
                        if "follow_history" in engine else {}),
                     "reflection_mode": descriptor.get("reflection_mode", "on_action"),

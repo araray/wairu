@@ -799,6 +799,110 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         assert not packets
 
 
+def test_darwin_continuation_reuses_the_assignment_and_prior_read_across_a_cut(tmp_path):
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    (origin / "source.txt").write_text("state=pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    entry = Path(sys.executable).with_name("wairu")
+    cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def add(self, kind, key, **options):
+    settled = await original(self, kind, key, **options)
+    if self.iteration == 1 and kind == "attempt.settled" and options["darwin_input"]["operation"] == "cognitive.plan":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return settled
+RecordedWorkerTurn.add = add
+main()
+"""
+    assignment_text = "Change the state in source.txt from pending to approved."
+    original_revision = byte_revision(b"state=pending\n")
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.history = None
+
+        def answer(self, wire):
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            phase = len(self.requests)
+            assert assignment_text in text
+            if phase >= 4:
+                assert "Settled evidence from the preceding Darwin turn:" in text
+                rows = [json.loads(line) for line in text.splitlines() if line.startswith('{"source":')]
+                [read] = [row for row in rows if "numbered_ranges" in row]
+                [page] = read["numbered_ranges"]
+                assert read["result_for"] and page["range"] == 1
+                assert page["numbered_read"]["revision"] == original_revision
+                assert page["numbered_read"]["lines"] == ["1|state=pending"]
+                assert "1|state=pending" in text
+                if self.history is not None:
+                    assert read == self.history
+                self.history = read
+            if phase in (1, 4):
+                return "Plan:\n1. Advance the assigned state.\nReasoning:\nUse the recorded source."
+            if phase == 2:
+                return "read-in-first-turn", "read_file_ranges", {"ranges": [{"path": "source.txt", "offset": 1, "limit": 1}]}
+            if phase == 3:
+                return "Final Answer: I inspected the state. The edit is still pending."
+            if phase == 5:
+                return "edit-in-continuation", "patch_file", {
+                    "path": "source.txt", "old_string": "state=pending", "new_string": "state=approved",
+                    "expected_revision": original_revision,
+                }
+            assert phase == 6
+            return "Final Answer: Updated the state. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write("\n[wairu.swarm_darwin]\nturn_history_bytes=8192\n"
+                         "[wairu.subagents]\nmax_iterations_per_child=2\n"
+                         "[wairu.plugins.files]\nbatch_reads=true\n")
+
+        def command(*args, interrupted=False):
+            launch = (sys.executable, ["-c", cut]) if interrupted else (entry, [])
+            code, expired, out, err = fixture.invoke(launch[0], [*launch[1], *flags[:2], *args], env, origin, 60)
+            assert not expired and code == (-signal.SIGKILL if interrupted else 0), (
+                (out + err).decode(errors="replace"), writer.failures,
+            )
+            assert not writer.failures, writer.failures
+            return None if interrupted else json.loads(out)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
+        command("swarm", "run", "--task", assignment_text, "--model", f"deepseek:{fixture.MODEL}",
+                "--worktree", f"1={assignment['assignment']}", "--member-engine", "1=darwin", "--require-edit", "1",
+                interrupted=True)
+        assert len(writer.requests) == 4 and (checkout / "source.txt").read_text() == "state=pending\n"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(origin), "swarm")
+        config.write_text(config.read_text().replace("turn_history_bytes=8192", "turn_history_bytes=0"))
+        report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        [member] = report["members"]
+        assert member["engine_policy"]["turn_history_bytes"] == 8192
+        assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
+        timeline = command("swarm", "timeline", batch["id"], "--member", "1")
+
+    assert len(writer.requests) == 6
+    assert (checkout / "source.txt").read_text() == "state=approved\n"
+    assert (origin / "source.txt").read_text() == "state=pending\n"
+    assert [(row["iteration"], row["tool"]) for row in timeline["worker_events"] if row["kind"] == "tool.result"] == [
+        (0, "read_file_ranges"), (1, "patch_file"),
+    ]
+
+
 _CUT_DRAFT_WRITER = """
 import os
 import signal

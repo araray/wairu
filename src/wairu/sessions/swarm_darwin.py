@@ -63,6 +63,7 @@ _REVISION_CONTEXT_SPELL = "wairu/subagents/revision_context"
 _READ_REDIRECT_SPELL = "wairu/subagents/read_redirect"
 _TOOL_BUDGET_SPELL = "wairu/subagents/tool_budget"
 _EDIT_CORRECTION_SPELL = "wairu/subagents/edit_correction_evidence"
+_TURN_HISTORY_SPELL = "wairu/subagents/darwin_turn_history"
 DRAFT_CHECK_FEEDBACK = "native_v1"
 
 
@@ -113,12 +114,24 @@ def _supports_reserved_edit_scope():
     return "select_tool_names" in inspect.signature(run_hosted_darwin_tools).parameters
 
 
+def _valid_turn_history_bytes(value):
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    return type(value) is int and 0 <= value <= MAX_HANDOFF_BYTES
+
+
+def _valid_turn_history(policy):
+    return (isinstance(policy, dict) and policy.keys() == {"max_bytes", "guidance"}
+            and _valid_turn_history_bytes(policy["max_bytes"]) and policy["max_bytes"] > 0
+            and _valid_guidance(policy["guidance"]))
+
+
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
-        "max_phase_input_tokens",
+        "max_phase_input_tokens", "turn_history",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -168,6 +181,7 @@ def read_darwin_binding(binding):
         or ("phase_steering" in binding and binding["phase_steering"] is not True)
         or ("show_spend_availability" in binding and binding["show_spend_availability"] is not True)
         or ("follow_history" in binding and not _valid_follow_history(binding["follow_history"]))
+        or ("turn_history" in binding and not _valid_turn_history(binding["turn_history"]))
         or ("tool_budget_guidance" in binding and not _valid_guidance(binding["tool_budget_guidance"]))
         or ("edit_tool_reserve" in binding and (
             not repairs or type(binding["edit_tool_reserve"]) is not int
@@ -311,6 +325,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
 
         if not retry_history or not hasattr(ContextRecovery, "max_input_tokens"):
             raise ValueError("Darwin input limits require shorter history retries and native llmcore input limits")
+    turn_history_bytes = config.get("turn_history_bytes", 0)
+    if not _valid_turn_history_bytes(turn_history_bytes):
+        raise ValueError("Set wairu.swarm_darwin.turn_history_bytes within the llmcore handoff byte limit")
     evidence_paths = config.get("post_edit_evidence_paths", 0)
     if type(evidence_paths) is not int or evidence_paths < 0:
         raise ValueError("Set wairu.swarm_darwin.post_edit_evidence_paths to a nonnegative integer")
@@ -341,10 +358,14 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
                 raise ValueError("The installed llmcore cannot scope Darwin's reserved edit decisions")
             reserve["scope_reserved_edit_decisions"] = True
     edit_evidence = edit_excerpt_chars and (reserve.get("narrow_edit_corrections") or reserve.get("scope_reserved_edit_decisions"))
-    if evidence_paths or revision_paths or read_redirect or show_tool_budget or edit_evidence:
+    if evidence_paths or revision_paths or read_redirect or show_tool_budget or edit_evidence or turn_history_bytes:
         from wairu.integrations.grimoire_runtime import bundled_runtime
 
         runtime = runtime or bundled_runtime()
+        if turn_history_bytes:
+            evidence["turn_history"] = {
+                "max_bytes": turn_history_bytes, "guidance": runtime.capture_spell(_TURN_HISTORY_SPELL, system=True),
+            }
         if show_tool_budget:
             evidence["tool_budget_guidance"] = runtime.capture_spell(_TOOL_BUDGET_SPELL, system=True)
         if evidence_paths:
@@ -1553,6 +1574,18 @@ async def run_darwin_worker(dispatcher, receipts):
         replay = HostedReplay(save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None)
 
     question, context = receipts.opened["prompt"], receipts.opened["system_prompt"]
+    if (history_policy := binding.get("turn_history")) and receipts.iteration:
+        from wairu.sessions.swarm_darwin_archive import darwin_turn_history
+
+        try:
+            question, history = await asyncio.to_thread(
+                darwin_turn_history, worker, receipts.iteration, question, history_policy["max_bytes"],
+            )
+        except ValueError as exc:
+            raise UnsettledTurn("history_changed", str(exc)) from exc
+        question += "\n\n" + history_policy["guidance"]["text"]
+        if history:
+            question += "\n\nSettled evidence from the preceding Darwin turn:\n" + history
     if history := binding.get("follow_history"):
         if "guidance" in history:
             context += "\n\nHistorical evidence from the previous assignment:\n" + history["text"]

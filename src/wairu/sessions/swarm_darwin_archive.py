@@ -52,7 +52,52 @@ async def darwin_follow_history(client, source, max_bytes, runtime=None):
     }
 
 
-def _public_rows(worker, iterations, prefix=()):
+def darwin_turn_history(worker, iteration, question, max_bytes):
+    """Recover the original assignment and the immediately preceding settled turn."""
+    from llmcore.models import Message
+
+    from wairu.sessions.coding_handoff import (
+        HandoffSizeExceeded,
+        _archive_extract,
+        _bounded_literal_extract,
+    )
+    from wairu.sessions.worktree_read_context import opening_worktree_read_evidence
+
+    first = worker.turn(0)
+    if not first.load_if_started() or not first.closed:
+        raise ValueError("Darwin continuation requires a settled original assignment")
+    original = first.opened["prompt"]
+    if question != original and not question.startswith(original + "\n\n"):
+        question = f"Original admitted assignment:\n{original}\n\nCurrent continuation:\n{question}"
+
+    rows, (source,) = _public_rows(worker, iteration, start=iteration - 1)
+    # The system and opening task have their own current slots. Retain settled
+    # calls, observations, the answer, and any attributed steering from the prior turn.
+    messages = [Message.model_validate({**row, "id": f"{source['id']}:{index}"})
+                for index, row in enumerate(rows[2:], 2)]
+    if not messages:
+        return question, ""
+    pages, excerpts, ranges = opening_worktree_read_evidence(
+        worker.checkout, messages, messages, question, max_bytes // 2, batches=True,
+    )
+    options = {
+        "native_calls": True, "worker_evidence": True, "line_evidence": True, "alias_repeated_user_text": True,
+        "worktree_read_pages": pages, "worktree_read_excerpts": excerpts, "worktree_read_ranges": ranges,
+    }
+    try:
+        history, _ = _bounded_literal_extract(messages, max_bytes, **options)
+    except HandoffSizeExceeded:
+        try:
+            history, _ = _archive_extract(
+                messages, max_bytes, prioritize_worktree_reads=True,
+                archive_notice="Earlier observations may be omitted from this continuation.", **options,
+            )
+        except HandoffSizeExceeded:
+            history = ""
+    return question, history
+
+
+def _public_rows(worker, iterations, prefix=(), *, start=0):
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
     rows, turns = [], []
@@ -64,7 +109,7 @@ def _public_rows(worker, iterations, prefix=()):
     with worker.journal.transaction() as db:
         db.execute("BEGIN")
         host_repair = None
-        for iteration in range(iterations):
+        for iteration in range(start, iterations):
             turn = worker.turn(iteration)
             turn.load_in(db)
             if not turn.closed:
