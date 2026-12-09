@@ -1018,6 +1018,9 @@ def _ballot(
     if not isinstance(text, str):
         raise ValueError("Expected ballot text")
     ballot = _read_object(text)
+    if not with_sources and ballot.get("citations") == []:
+        # Some models emit an empty optional field even when they received no source passages.
+        ballot.pop("citations")
     required = _BALLOT_EXPLANATIONS
     fields = set(ballot) - ({"citations"} if with_sources else set())
     if with_requests:

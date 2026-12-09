@@ -400,3 +400,22 @@ def test_previous_citation_feedback_requires_the_same_delivered_evidence(
 def test_ballot_format_has_a_diagnostic_but_keeps_provider_limit_precedence(finish, issue):
     vote = _vote({"status": "returned", "response": '{"choice":', "finish_reason": finish}, ["Ship"])
     assert vote["status"] == "invalid_ballot" and vote["completion_issue"] == issue
+
+
+@pytest.mark.parametrize("extra,status", [
+    ({"citations": []}, "voted"),
+    ({"citations": None}, "invalid_ballot"),
+    ({"citations": [{"entry_id": "ungranted", "quote": "invented"}]}, "invalid_ballot"),
+    ({"citations": [], "unrecognized": []}, "invalid_ballot"),
+])
+def test_ballot_with_no_source_grant_accepts_only_an_empty_optional_citations_array(extra, status):
+    ballot = {"choice": "Ship", "rationale": "Read the patch.", "strongest_objection": "No integration test.",
+              "verification": "Run the import suite."}
+    response = json.dumps({**ballot, **extra})
+    vote = _vote({"status": "returned", "response": response}, ["Ship"])
+    assert vote["status"] == status and vote["response"] == response
+    if status == "voted":
+        assert vote["ballot"] == ballot and "source_citations" not in vote
+        assert _vote({"status": "returned", "response": response}, ["Ship"], {}, require_citations=True)[
+            "completion_issue"
+        ] == "citation_required"
