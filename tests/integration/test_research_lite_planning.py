@@ -22,7 +22,7 @@ def study(tmp_path, endpoint):
     root = tmp_path / "workspace"
     root.mkdir()
     profile = tmp_path / "wairu.toml"
-    profile.write_text(profile.read_text() + '\n[wairu.solver]\nstrategy="reactive"\n')
+    profile.write_text(profile.read_text() + '\n[wairu.solver]\ndefault_strategy="reactive"\n')
     command = [*CLI, "--config", str(profile), "research", TOPIC, "--engine", "lite"]
     return root, env, command
 
