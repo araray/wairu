@@ -475,7 +475,7 @@ main()
         assert len(script.requests) == 2 and state.read_bytes() == before
         source.unlink()
         if trim:
-            profile.write_text(profile.read_text() + "\n[wairu.context]\nmax_context_tokens=3500\n")
+            profile.write_text(profile.read_text() + "\n[wairu.context]\nmax_context_tokens=4800\n")
         result = invoke(topic, "--resume")
         assert result.returncode == 0, result.stdout + result.stderr
         assert len(script.requests) == 3 and not script.failures

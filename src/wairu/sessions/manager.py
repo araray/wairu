@@ -3046,6 +3046,8 @@ class AutonomousSession:
                 to the iteration prompt.
         """
         turn_options = {}
+        from wairu.sessions.research_context import ResearchContextLimit
+
         if self._research_flag:
             from wairu.sessions.research_context import fit_research_iteration_prompt
             from wairu.sessions.research_receipt import render_recovered_passages
@@ -3170,6 +3172,8 @@ class AutonomousSession:
                 result_dict["research_iteration_context"] = context
             return result_dict
 
+        except ResearchContextLimit:
+            raise
         except Exception as e:
             logger.error(f"LLMCore iteration failed: {e}")
             return {

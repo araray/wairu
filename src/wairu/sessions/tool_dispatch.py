@@ -4473,6 +4473,11 @@ class ToolDispatcher:
                     exc.tools = [entry["tool_name"] for entry in tools_executed if entry.get("tool_name")]
                     raise
                 except Exception as exc:
+                    if (research_response_reserve is not None and _round == 0
+                            and isinstance(exc, RequiredContextOverflow) and getattr(exc, "request_not_sent", False)):
+                        from wairu.sessions.research_context import ResearchContextLimit
+
+                        raise ResearchContextLimit(exc.required_input, exc.available_input) from exc
                     if (guard and guard.failure_status(exc) == "budget_denied"
                             and guard.admissions == admissions):
                         await asyncio.to_thread(worker_inbox.budget_denied)

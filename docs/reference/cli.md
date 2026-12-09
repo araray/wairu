@@ -109,6 +109,10 @@ output cap uses `[context_management].reserved_response_tokens` when positive.
 `wairu status --fly` shows the recorded context decision and token limits
 without revealing the prompt. Resume reuses a saved plan or skip decision and
 continues past an unconfirmed planning attempt without repeating it.
+Lite chooses which recovered passages fit the first resumed prompt. The full
+evidence stays with the study. If the required prompt is too large, status
+shows `research_context_limit` and the available input. Adjust the context
+cap or model window and resume to retry the same iteration.
 When `wairu status --fly` shows `research_delivery_ready`, the same command
 finishes delivery offline. To continue after exporting a partial receipt,
 pass a fresh path with `--evidence-output`.

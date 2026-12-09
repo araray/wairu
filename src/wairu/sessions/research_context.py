@@ -13,8 +13,8 @@ class ResearchContextLimit(ValueError):
         self.input_limit = input_limit
         super().__init__(
             f"The required research prompt could not fit. Local estimate {input_tokens:,} tokens, "
-            f"available input {input_limit:,}. Adjust the context settings or select a model with a larger "
-            "window, then resume this study."
+            f"available input {input_limit:,}. Adjust [wairu.context].max_context_tokens or select a model "
+            "with a larger window, then resume this study."
         )
 
     def checkpoint(self) -> dict[str, int]:

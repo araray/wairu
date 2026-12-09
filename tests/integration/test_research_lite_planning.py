@@ -141,6 +141,34 @@ def test_over_context_plan_is_skipped_without_an_attempt_and_recovers_as_skipped
         assert all("Current plan:" not in prompts(request) for request in provider.requests)
 
 
+def test_research_keeps_iteration_unspent_when_actual_model_window_is_smaller(tmp_path):
+    provider = Script()
+    launcher = """
+from llmcore.memory.manager import MemoryManager
+
+async def serving_window(self, provider, model, **kwargs):
+    return 512
+
+MemoryManager._get_precise_context_length = serving_window
+from wairu.cli.main import main
+main()
+"""
+    with replacement.serve(provider) as endpoint:
+        root, env, command = study(tmp_path, endpoint)
+        report = root / "report.md"
+        result = subprocess.run(
+            [sys.executable, "-c", launcher, *command[3:], "--depth", "shallow", "--max-iterations", "1",
+             "--output", str(report)], cwd=root, env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=35,
+        )
+        assert result.returncode == 2 and "required research prompt" in result.stdout, result.stdout + result.stderr
+        assert not provider.requests and not report.exists()
+        saved = checkpoint(env)
+        assert saved["iteration"] == saved["total_tokens_used"] == saved["total_cost_usd"] == 0
+        assert saved["extra"]["stop_reason"] == "research_context_limit"
+        assert saved["extra"]["research_context_limit"]["input_limit"] < 512
+
+
 def test_lite_does_not_resend_an_interrupted_planning_request(tmp_path):
     provider = Script()
     waiting, release = Event(), Event()
