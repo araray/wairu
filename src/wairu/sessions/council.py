@@ -36,6 +36,7 @@ from wairu.sessions.council_findings import checked_links, has_checked_grants, v
 from wairu.sessions.council_memo import format_citation_rejection
 from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS,
+    READ_TRANSPORT_TIMEOUT,
     TRANSPORT_FAILURE_STOP,
     active_seats,
     all_seat_connections_failed,
@@ -364,7 +365,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               include_prior_output_feedback=None,
                               ballot_field_chars=None, ballot_max_citations=None,
                               constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None,
-                              stop_on_transport_failure=None, enforce_output_budget=None):
+                              stop_on_transport_failure=None, enforce_output_budget=None, hold_read_timeouts=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -377,6 +378,10 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         stop_on_transport_failure = settings is not None and configured["stop_on_transport_failure"]
     if type(stop_on_transport_failure) is not bool:
         raise ValueError("Council stop_on_transport_failure must be boolean")
+    if hold_read_timeouts is None:
+        hold_read_timeouts = configured["hold_read_timeouts"]
+    if type(hold_read_timeouts) is not bool:
+        raise ValueError("Council hold_read_timeouts must be boolean")
     output = configured["max_output_tokens"] if max_output_tokens is None else max_output_tokens
     reasoning = configured["reasoning_tokens"] if reasoning_tokens is None else reasoning_tokens
     count = configured["count_reasoning_tokens"] if count_reasoning_tokens is None else count_reasoning_tokens
@@ -466,6 +471,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"constrain_question_quotes": True} if structured and constrain_question_quotes else {}),
             **({"verified_reply_max_bytes": verified_reply_max_bytes} if verified_reply_max_bytes else {}),
             **({"stop_on_transport_failure": True} if stop_on_transport_failure else {}),
+            **({"hold_read_timeouts": True} if hold_read_timeouts else {}),
             **({"enforce_output_budget": enforce_output_budget} if enforce_output_budget is not None else {}),
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
             **({"correct_citation_entries": True} if not lines and correct_entries else {}),
@@ -1732,6 +1738,7 @@ async def deliberate(
     require_quote_citation_array: bool | None = None,
     correct_citation_entries: bool | None = None,
     stop_on_transport_failure: bool | None = None,
+    hold_read_timeouts: bool | None = None,
     max_parallel: int | None = None,
     provider_checkpoint_batch_size: int | None = None,
     private_call=None,
@@ -1888,7 +1895,7 @@ async def deliberate(
         include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback,
         ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
-        stop_on_transport_failure, enforce_output_budget,
+        stop_on_transport_failure, enforce_output_budget, hold_read_timeouts,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
@@ -1915,10 +1922,18 @@ async def deliberate(
                                                    require_quote_citation_array=require_quote_citation_array,
                                                    correct_citation_entries=correct_citation_entries,
                                                    stop_on_transport_failure=stop_on_transport_failure,
+                                                   hold_read_timeouts=hold_read_timeouts,
                                                    enforce_output_budget=enforce_output_budget,
                                                    fit_model_output=fit_model_output if fit_model_output is not None
                                                    else expected_roster is None)
                          if generation_requested or not expected_roster else None)
+    hold_read_timeouts = (generation_policy or {}).get("hold_read_timeouts", False)
+    if hold_read_timeouts and (
+        writer is None or ordered or budget_id or guarded_stream or uses_darwin or pooled or private_call
+        or profiled or workflow_owned or finding_owned or decision_method or poll or facilitator
+        or (previous and previous.stream_transport)
+    ):
+        raise ValueError("Holding read timeouts requires a standalone recorded concurrent Lite Council without a shared budget")
     line_citations = (generation_policy or {}).get("line_citations", False)
     ballot_field_chars = (generation_policy or {}).get("ballot_field_chars", 0)
     ballot_max_citations = (generation_policy or {}).get("ballot_max_citations", 0)
@@ -1930,7 +1945,7 @@ async def deliberate(
         require_display_windows()
     recorded_rounds = writer is not None and rounds > 1
     owner_review = (
-        previous is not None or recorded_rounds
+        previous is not None or recorded_rounds or hold_read_timeouts
         or evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
         or (quorum is not None and writer is not None)
@@ -2878,6 +2893,9 @@ async def deliberate(
                 elif memory and reply["status"] == "returned" and not guard.admissions and not hosted_managed:
                     reply = {k: v for k, v in reply.items() if k != "response"} | {"status": "memory_unconfirmed"}
             if reply["status"] in {"accounting_pending", "verified_reply_pending", "reply_unconfirmed"}:
+                return None
+            if (hold_read_timeouts and reply["status"] in {"failed", "timed_out"}
+                    and (reply.get("provider_diagnostics") or {}).get("failure") == READ_TRANSPORT_TIMEOUT):
                 return None
             if not recovered and catalog_policy == VLLM_IDENTITY_POLICY:
                 attach_vllm_identity(reply, seat, catalog_identities)

@@ -38,6 +38,7 @@ from wairu.sessions.council_blind import (
     swarm_finding,
 )
 from wairu.sessions.council_decision import (
+    READ_TRANSPORT_TIMEOUT,
     TRANSPORT_FAILURE_STOP,
     TRANSPORT_FAILURE_STOP_TEXT,
     DIVERSITY_MINIMA, MAX_COUNCIL_ROUNDS, configured_quorum_diversity, council_quorum, format_quorum, method_rounds,
@@ -1285,6 +1286,7 @@ async def consult_options(
     include_prior_output_feedback: bool | None = None,
     enforce_output_budget: bool | None = None,
     stop_on_transport_failure: bool | None = None,
+    hold_read_timeouts: bool | None = None,
     max_parallel: int | None = None,
     private_call: PrivateCouncilCall | None = None,
     consultation: dict | None = None,
@@ -1536,6 +1538,12 @@ async def consult_options(
                 evidence, anonymous_sources, evidence_preview = legacy_evidence, legacy_sources, approved
         if evidence_preview["sha256"] != expected_evidence:
             raise CouncilEvidenceChanged("Council evidence changed since preview. Run --preview-roster again.")
+    can_hold_read_timeouts = not (
+        policy or budget or guarded_stream or private_call or decision_method or moderator or pooled
+        or order != "concurrent" or any(item.engine == "darwin" for item in seats)
+    )
+    if hold_read_timeouts and not can_hold_read_timeouts:
+        raise ValueError("Holding read timeouts requires a standalone recorded concurrent Lite Council without a shared budget")
     generation_policy = None
     # Worktree review uses the token assumptions in its already pinned roster.
     if policy is None:
@@ -1550,7 +1558,8 @@ async def consult_options(
                                                       include_prior_citation_feedback=include_prior_citation_feedback,
                                                       include_prior_output_feedback=include_prior_output_feedback,
                                                       enforce_output_budget=enforce_output_budget,
-                                                      stop_on_transport_failure=stop_on_transport_failure)
+                                                      stop_on_transport_failure=stop_on_transport_failure,
+                                                      hold_read_timeouts=hold_read_timeouts if can_hold_read_timeouts else False)
         if source_packet and generation_policy.get("line_citations"):
             from wairu.sessions.council_sources import require_display_windows
 
@@ -1620,9 +1629,10 @@ async def consult_options(
             if expected_evidence is not None:
                 raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
             raise
+    hold_read_timeouts = (generation_policy or {}).get("hold_read_timeouts", False)
     recording = (
         decision_method or evidence_requests or record or review_between_rounds or source_packet or blind_swarm
-        or guarded_stream or worktree is not None
+        or guarded_stream or worktree is not None or hold_read_timeouts
         or (quorum is not None and any(key in quorum for key in DIVERSITY_MINIMA))
         or getattr(session, "_record_coding_turns", False) is True
     )
@@ -1630,7 +1640,7 @@ async def consult_options(
         review_owner(session)
         if (recording and rounds > 1) or evidence_requests or require_citations or review_between_rounds or pooled
         or order != "concurrent" or blind_swarm or quorum
-        or research_grants or any(item.engine == "darwin" for item in seats)
+        or research_grants or hold_read_timeouts or any(item.engine == "darwin" for item in seats)
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
     if private_call:
@@ -2583,6 +2593,10 @@ def run(
         None, "--stop-on-transport-failure/--continue-on-transport-failure",
         help="Stop automatic rounds when every seat loses its provider connection.",
     ),
+    hold_read_timeouts: bool | None = typer.Option(
+        None, "--hold-read-timeouts/--seal-read-timeouts",
+        help="Keep timed-out seat requests open for explicit retry and preserve the other ballots.",
+    ),
     budget: str | None = typer.Option(
         None,
         "--budget",
@@ -2838,8 +2852,11 @@ def format_memo(report: dict) -> str:
                 if request["action"] == "redirect":
                     lines.extend((f"Revised question · {request['question']}", f"Reason · {request['reason']}"))
         saved_replies = {row["started_seq"] for row in report.get("unconfirmed", []) if row.get("completion_saved")}
+        held_reads = {row["started_seq"] for row in report.get("unconfirmed", []) if row.get("failure") == READ_TRANSPORT_TIMEOUT}
         for (_, number, _), (label, started_seq) in pending.items():
             status = "saved completion" if started_seq in saved_replies else "outcome unconfirmed"
+            if started_seq in held_reads:
+                status = "provider read timed out"
             lines.append(f"Round {number} · {label} · {status} · request #{started_seq}")
         for row in report.get("unconfirmed", []):
             if phase := row.get("phase"):
@@ -2889,6 +2906,8 @@ def format_memo(report: dict) -> str:
                     if phase:
                         command.extend(("--retry-request", str(phase["started_seq"])))
                         lines.append("Retry this phase using the saved replies from earlier phases.")
+                    elif len(pending) == 1 and pending[0]["started_seq"] in held_reads:
+                        command.extend(("--retry-request", str(pending[0]["started_seq"])))
                     else:
                         lines.append("Another attempt for each unconfirmed request requires owner consent.")
                         lines.append("Add --retry-request STARTED_SEQ to retry one request by its number.")
@@ -3197,6 +3216,7 @@ async def council_command(
             "and --guarded-stream for supported budgeted seats are available. "
             "--max-parallel bounds in-flight voting requests in concurrent rounds. Use --max-output-tokens, "
             "--reasoning-tokens or --count-reasoning-tokens to adjust this run's generation limits. "
+            "Use --hold-read-timeouts to preserve completed ballots while you retry a timed-out request. "
             "Use --structured-ballots on supported direct routes to constrain the ballot format. "
             "Use --line-citations to cite numbered rows of the passages admitted to each seat. "
             "Use /council tool on PRESET --budget ID to let the assistant consult that Council in this conversation. "

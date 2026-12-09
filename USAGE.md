@@ -5922,6 +5922,21 @@ the seat deadline. A seat deadline can produce `timed_out`. An earlier
 provider timeout can appear as a failed ballot with `transport_timeout`
 in its provider diagnostics. The recorded memo keeps both outcomes.
 
+Add `--hold-read-timeouts` to a standalone concurrent Lite Council without
+a shared budget to keep the round open after a buffered provider read
+timeout. Wairu records the Council and keeps any completed votes. Use
+`wairu council show ID` to get `through_seq` and the affected request's
+`started_seq`, then run:
+
+```sh
+wairu council resume ID --retry-unknown-at CURSOR --retry-request STARTED_SEQ
+```
+
+This resends one request to its saved model and route. The provider may
+charge for the original request and the retry. Set `hold_read_timeouts = true`
+under `[wairu.council]` to enable it for eligible Councils in that profile.
+Use `--seal-read-timeouts` to disable it for a new run.
+
 The default `[wairu.council] structured_ballots = "auto"` uses a JSON
 Schema for each direct voting route that declares native support. A mixed
 roster can also contain prompt-formatted seats, including pool routes and

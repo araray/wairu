@@ -490,6 +490,8 @@ max_parallel = 3
 provider_checkpoint_batch_size = 8
 # End automatic rounds after every seat loses its provider connection.
 stop_on_transport_failure = true
+# Keep buffered provider read timeouts open for an explicit recorded seat retry.
+hold_read_timeouts = false
 # Advisory Darwin cycle limits per voting seat. A final ballot uses one more call.
 darwin_max_iterations = 3
 darwin_max_model_attempts = 5

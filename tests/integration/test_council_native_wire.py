@@ -6,7 +6,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 
 import pytest
 
@@ -22,6 +22,89 @@ from tests.integration.test_openai_responses_recovery import responses_completio
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_council_inputs import VOTER_PRIOR_BALLOTS, inspect_local_council_inputs
+
+
+def test_council_retries_only_the_seat_that_timed_out_reading_the_provider(tmp_path):
+    from types import SimpleNamespace
+
+    from wairu.cli.commands.council import format_memo
+
+    slow, fast = "gpuai/qwen3.8-flash", "gpuai/gpt-oss-120b"
+    recovered = Event()
+    ballot = json.dumps({
+        "choice": "A", "rationale": "Evidence supports A.", "strongest_objection": "A has a cost.",
+        "verification": "Run the fixture.",
+    })
+
+    def delayed_ballot():
+        recovered.wait(6)
+        return ballot
+
+    def answer(body):
+        return delayed_ballot if body["model"] == slow and not recovered.is_set() else ballot
+
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=answer)
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["GPUAI_API_KEY"] = replacement.KEY
+        profile = tmp_path / "gpuai.toml"
+        profile.write_text(
+            '[llmcore]\ndefault_provider="gpuai"\n'
+            + "".join(
+                f'[providers.{name}]\ntype="gpuai"\nbase_url="{endpoint}/v1"\n'
+                f'default_model="{model}"\ntransport="httpx"\ntimeout=1\nmax_retries=0\n'
+                for name, model in (("gpuai", slow), ("peer", fast))
+            )
+            + '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            + f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        )
+        entry = Path(sys.executable).with_name("wairu")
+
+        def invoke(*args):
+            return subprocess.run(
+                [str(entry), "--config", str(profile), "council", *args], cwd=tmp_path, env=env,
+                capture_output=True, text=True, timeout=30,
+            )
+
+        run = invoke("run", "--question", "Which change?", "--option", "A", "--option", "B",
+                     "--seat", f"slow=gpuai:{slow}", "--seat", f"peer=peer:{fast}",
+                     "--hold-read-timeouts", "--prompt-ballots", "--min-votes", "2")
+        assert run.returncode == 1 and run.stdout.startswith("{"), (run.stdout, run.stderr, script.failures)
+        incomplete = json.loads(run.stdout)
+        assert incomplete["status"] == "incomplete"
+        identifier = incomplete["council_id"]
+        show = invoke("show", identifier)
+        assert show.returncode == 0, show.stderr
+        state = json.loads(show.stdout)
+        [pending] = state["unconfirmed"]
+        assert pending["seat"] == "slow" and pending["attempt"] == 1
+        assert pending["failure"] == {"kind": "transport_timeout", "timeout_scope": "read"}
+        display = format_memo(state)
+        assert "provider read timed out" in display
+        assert f"--retry-unknown-at {state['through_seq']} --retry-request {pending['started_seq']}" in display
+        [peer_vote] = [event for event in state["events"] if event["kind"] == "seat.returned"]
+        assert peer_vote["body"]["record"]["seat"] == "peer"
+        assert peer_vote["body"]["record"]["status"] == "voted"
+        assert not any(event["kind"] == "round.sealed" for event in state["events"])
+        assert sorted(row["body"]["model"] for row in script.requests) == sorted([fast, slow])
+
+        recovered.set()
+        observe = invoke("resume", identifier)
+        assert observe.returncode != 0 and "unconfirmed outcome" in observe.stderr, observe.stderr
+        selected = ["--retry-request", str(pending["started_seq"])]
+        stale = invoke("resume", identifier, "--retry-unknown-at", str(state["through_seq"] - 1), *selected)
+        assert stale.returncode != 0 and len(script.requests) == 2, (stale.stdout, stale.stderr)
+
+        resume = invoke("resume", identifier, "--retry-unknown-at", str(state["through_seq"]), *selected)
+        assert resume.returncode == 0, (resume.stdout, resume.stderr, script.failures)
+        final = json.loads(resume.stdout)
+        assert final["recommendation"] == "A"
+        assert all(row["status"] == "voted" for row in final["seats"])
+        assert [row["body"]["model"] for row in script.requests].count(fast) == 1
+        original, retry = [row["body"] for row in script.requests if row["body"]["model"] == slow]
+        assert retry["messages"] == original["messages"]
+        assert not script.failures
+
 
 # Simulate a provider adapter rewriting the serialized payload after llmcore
 # reports its prepared messages. The real transport still sends the mutation.

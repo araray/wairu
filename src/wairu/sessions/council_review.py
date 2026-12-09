@@ -22,6 +22,7 @@ from wairu.sessions.council_consultation import (
     scoped_prior_findings, valid_consultation, validate_findings,
 )
 from wairu.sessions.council_decision import (
+    READ_TRANSPORT_TIMEOUT,
     TRANSPORT_FAILURE_STOP,
     active_seats,
     all_seat_connections_failed,
@@ -230,7 +231,7 @@ class CouncilReview:
                     "include_prior_output_feedback",
                     "ballot_field_chars",
                     "ballot_max_citations", "constrain_finding_lines", "constrain_question_quotes", "verified_reply_max_bytes",
-                    "stop_on_transport_failure", "enforce_output_budget",
+                    "stop_on_transport_failure", "enforce_output_budget", "hold_read_timeouts",
                 } or generation != council_generation_policy(**generation)
                 or generation.get("structured_ballots") == "auto"
                 or (isinstance(native_seats := generation.get("structured_ballots"), list)
@@ -1002,6 +1003,16 @@ class CouncilReview:
             "unconfirmed": self.unconfirmed(),
             "events": self.events,
         }
+        if (self.writer and report["unconfirmed"]
+                and (self.opened.get("generation_policy") or {}).get("hold_read_timeouts")):
+            from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
+
+            first_pending = min(item["started_seq"] for item in report["unconfirmed"])
+            with self.writer.journal.transaction() as db:
+                outcomes = provider_outcomes_for_turn_in(db, self.council_id, council=True, after_attempt=first_pending - 1)
+            for item in report["unconfirmed"]:
+                if (failure := outcomes.get(item["started_seq"], {}).get("failure")) == READ_TRANSPORT_TIMEOUT:
+                    item["failure"] = failure
         if retry := self.undispatched_retry:
             report["authorized_retry"] = retry
         if active is not None:

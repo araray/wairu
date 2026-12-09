@@ -316,6 +316,7 @@ def record_method_outcome(decision: dict, method: str, number: int, agenda: dict
 
 
 TRANSPORT_FAILURE_STOP = "all_seat_connections_failed"
+READ_TRANSPORT_TIMEOUT = {"kind": "transport_timeout", "timeout_scope": "read"}
 TRANSPORT_FAILURE_STOP_TEXT = "The round ended with a connection failure for every seat. Automatic rounds stopped."
 
 
