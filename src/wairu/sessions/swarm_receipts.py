@@ -599,7 +599,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
             turn.load_in(db)
         except (KeyError, TypeError, ValueError):
             return None
-        if worker.engine and turn.pending_openrouter_reply_in(db):
+        if turn.pending_openrouter_reply_in(db):
             return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
         if (
             ((turn.provider_retry_eligible or (worker.engine and turn.inflight is not None))
@@ -686,9 +686,7 @@ def _mark_saved_worker_requests(
             ordinal = member["ordinal"]
             binding = worktrees[ordinal - 1] if worktrees else None
             engine = member_engine(opened, ordinal)
-            guarded_writer_repair_only = bool(opened.get("worker_transport") and not engine)
-            if guarded_writer_repair_only and not binding:
-                continue
+            guarded_lite = bool(opened.get("worker_transport") and not engine)
             worker = RecordedWorker(
                 journal, workspace, opened["session_id"], batch, ordinal,
                 member.get("generation", 1), member["stream_origin"], opened.get("budget_id"),
@@ -722,7 +720,9 @@ def _mark_saved_worker_requests(
                                       and result.get("session_id") == worker.session and not result.get("timed_out"))
             if projection := _saved_worker_boundary(db, worker, inspect_buffered_reply=inspect_buffered_reply):
                 boundary = projection.get("dispatch_state")
-                if guarded_writer_repair_only and boundary not in {SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
+                if guarded_lite and boundary not in {
+                    SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR,
+                }:
                     continue
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
