@@ -5326,7 +5326,11 @@ class ToolDispatcher:
         )
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
-        from wairu.sessions.headless_compaction import rolling_compaction_options, worker_rolling_policy
+        from wairu.sessions.headless_compaction import (
+            rolling_compaction_options,
+            worker_assignment_guidance,
+            worker_rolling_policy,
+        )
         from wairu.sessions.participant_inbox import ParticipantInputAdvanced, bind_participant_input, pending_participant_attempt
 
         if receipts.headless_task_context:
@@ -5502,6 +5506,13 @@ class ToolDispatcher:
                     if len(combined.encode()) > MAX_GUIDANCE_BYTES:
                         raise UnsettledTurn("context_instructions_overflow", "Swarm memory exceeds the request guidance limit.")
                     prepared_options = {**prepared_options, "request_guidance": combined}
+            if worker_turn and prepared_options.get("required_tool_result_ids"):
+                task = receipts.opened["prompt"]
+                allowance = receipts.opened.get("feedback_assignment_bytes", 0)
+                if allowance and len(task.encode("utf-8")) <= allowance:
+                    guidance = worker_assignment_guidance(prepared_options.get("request_guidance"), task)
+                    if len(guidance.encode("utf-8")) <= MAX_GUIDANCE_BYTES:
+                        prepared_options = {**prepared_options, "request_guidance": guidance}
             worker_options = prepared_options if worker_turn and reactive else None
             participant_inputs = {}
             if selection := receipts.opened.get("participant_guidance"):

@@ -29,6 +29,9 @@ def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_pat
     workspace = tmp_path / "work"
     workspace.mkdir()
     (workspace / "answer.txt").write_text("The fixture answer is 42.\n")
+    assignment = "Read answer.txt and report the answer."
+    reminder_limit = 4096 if pending_retry else 4
+    reminder = f"Original worker assignment:\nTask: {assignment}"
 
     class Reviewer:
         def __init__(self):
@@ -39,8 +42,12 @@ def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_pat
             assert not body.get("stream")
             feedback = [row for row in body["messages"] if row["role"] == "tool"]
             if not feedback:
+                assert all(reminder not in (row.get("content") or "") for row in body["messages"])
                 return "read", "read_file_lines", {"path": "answer.txt", "offset": 1, "limit": 1}
             assert len(feedback) == 1 and "The fixture answer is 42." in feedback[0]["content"]
+            query = body["messages"][-1]["content"]
+            assert body["messages"][-1]["role"] == "user"
+            assert query.count(reminder) == int(pending_retry)
 
             def answer_after_timeout():
                 time.sleep(1.6)
@@ -55,6 +62,8 @@ def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_pat
         profile = config.read_text().replace('providers.deepseek', 'providers.vllm').replace(
             'default_provider="deepseek"', 'default_provider="vllm"',
         ).replace('thinking="disabled"', 'timeout=1\ntransport="httpx"\nfallback_context_length=32768')
+        profile = profile.replace("[wairu.protocol]\n",
+                                  f"[wairu.protocol]\nworker_feedback_assignment_bytes={reminder_limit}\n")
         config.write_text(profile)
         cli = Path(sys.executable).with_name("wairu")
 
@@ -63,7 +72,7 @@ def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_pat
             assert code == expected and not expired and not script.failures, (out, err, script.failures)
             return json.loads(out) if out else {}
 
-        initial = run("run", "--task", "Read answer.txt and report the answer.", "--model", f"vllm:{fixture.MODEL}")
+        initial = run("run", "--task", assignment, "--model", f"vllm:{fixture.MODEL}")
         batch = initial["batch_id"]
         assert len(script.requests) == 2
         assert initial["members"][0]["result"]["recovery_state"] == "provider_outcome_unknown"
@@ -75,6 +84,8 @@ def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_pat
         assert not lookup["retry_unknown"] and resend["retry_unknown"]
         assert resend["command"] == lookup["command"] + " --retry-unknown"
         assert len(script.requests) == 2
+        config.write_text(profile.replace(f"worker_feedback_assignment_bytes={reminder_limit}",
+                                          "worker_feedback_assignment_bytes=0"))
         generation = "1"
         if pending_retry:
             cut = """
@@ -109,6 +120,7 @@ main()
                  if row["kind"] == "batch.resumed" and "retry_read_timeout" in row["body"]]
         assert pin["member"] == 1 and pin["seconds"] == 8
         events = journal.events(str(workspace), "swarm-turn", pin["turn_id"])
+        assert events[0]["body"]["feedback_assignment_bytes"] == reminder_limit
         [authorization] = [row for row in events if row["kind"] == "attempt.owner_retry"]
         assert authorization["body"]["attempt_sequence"] == pin["attempt_sequence"]
         if pending_retry:

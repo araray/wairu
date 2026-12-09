@@ -59,7 +59,7 @@ from wairu.sessions.tool_outcomes import (
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED, output_limited_answer, tool_outcome_ok, valid_tool_proposal_issue,
 )
-from wairu.sessions.turn_steering import SteeringAdvanced
+from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES, SteeringAdvanced
 from wairu.sessions.usage import nonnegative_usd
 from wairu.sessions.worktree_retirement import require_active_assignment
 
@@ -428,6 +428,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 or body.get("compaction") != (self.worker.compaction or {}).get("policy")
             ):
                 raise ValueError("The recorded worker turn differs from its admitted identity")
+            if "feedback_assignment_bytes" in body:
+                allowance = body["feedback_assignment_bytes"]
+                if self.worker.engine is not None or type(allowance) is not int or not 0 < allowance <= MAX_GUIDANCE_BYTES:
+                    raise ValueError("Invalid recorded Lite worker assignment reminder allowance")
             if "edit_focus_read_rounds" in body:
                 allowance = self.worker.required_edit_focus_read_rounds
                 rounds = body["edit_focus_read_rounds"]
@@ -911,9 +915,12 @@ class RecordedWorkerTurn(CodingReceipts):
                    retry_argument_at_boundary=False, focused_anchor_read_retry=True, focused_revision_read_retry=True,
                    focused_batch_anchor_read_retry=True,
                    focused_batch_revision_read_retry=True,
-                   required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False) -> None:
+                   required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False,
+                   feedback_assignment_bytes=0) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
+        if type(feedback_assignment_bytes) is not int or not 0 <= feedback_assignment_bytes <= MAX_GUIDANCE_BYTES:
+            raise ValueError(f"wairu.protocol.worker_feedback_assignment_bytes must be an integer from 0 to {MAX_GUIDANCE_BYTES}")
         if type(retry_checked_summary) is not bool:
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
         if type(repair_failed_draft_after_cutoff) is not bool:
@@ -998,6 +1005,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 and self.worker.engine is None and self.worker.checkout is not None and not self.worker.peer_effects
             ) else {}),
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
+            **({"feedback_assignment_bytes": feedback_assignment_bytes}
+               if feedback_assignment_bytes and self.worker.engine is None else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
             **({"required_edit_opening_read_rounds": required_edit_opening_read_rounds}

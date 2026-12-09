@@ -413,15 +413,17 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
     if current.get("retain_assignment"):
         from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
-        guidance = _assignment_guidance(options.get("request_guidance"), task)
+        guidance = worker_assignment_guidance(options.get("request_guidance"), task)
         if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
             raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
         prepared["request_guidance"] = guidance
     return prepared
 
 
-def _assignment_guidance(guidance, task):
+def worker_assignment_guidance(guidance: str | None, task: str) -> str:
     assignment = f"Original worker assignment:\n{task}"
+    if guidance and (guidance == assignment or guidance.endswith(f"\n\n{assignment}")):
+        return guidance
     return f"{guidance}\n\n{assignment}" if guidance else assignment
 
 
@@ -575,7 +577,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     # The assistant declaration in extras repeats the last saved assistant message.
     feedback = extras if opening else extras[1:]
     guidance = options.get("request_guidance")
-    before_guidance = _assignment_guidance(guidance, task) if (current or {}).get("retain_assignment") else guidance
+    before_guidance = worker_assignment_guidance(guidance, task) if (current or {}).get("retain_assignment") else guidance
     counter = LocalMessageCounter()
     watermarks = _rolling_watermarks(policy)
     tokenizer_window = None
@@ -617,7 +619,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     if not eligible:
         return {"outcome": "no_eligible_cut", **observation} if diagnose_skip else None
     retain_assignment = bool(worker and not opening and start <= task_index < start + len(covered))
-    after_guidance = _assignment_guidance(guidance, task) if retain_assignment else guidance
+    after_guidance = worker_assignment_guidance(guidance, task) if retain_assignment else guidance
     if retain_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
         return None
     prefix = base.text if base else ""
