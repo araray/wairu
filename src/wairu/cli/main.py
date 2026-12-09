@@ -225,6 +225,8 @@ def configure_logging(
         "llmcore.api",
         "httpx",
         "httpcore",
+        "httpx2",
+        "httpcore2",
         "openai",
         "anthropic",
         "google",

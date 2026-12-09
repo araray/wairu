@@ -10,6 +10,9 @@ These tests import wairu modules and are skipped when wairu is not
 installed (e.g. when running from llmcore's test environment alone).
 """
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -30,6 +33,29 @@ def _write_toml(path: Path, content: str) -> None:
     """Write TOML content to a file, creating parent directories."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
+
+
+def test_cli_logging_respects_transport_levels_for_current_sdks(tmp_path):
+    probe = """
+import logging
+from wairu.cli.main import configure_logging
+
+configure_logging(verbose=False, debug=False, effective_config={})
+logging.getLogger('httpcore2.http11').debug('synthetic wire header')
+logging.getLogger('httpx2').debug('synthetic client debug')
+logging.getLogger('httpx2').warning('synthetic transport warning')
+configure_logging(verbose=False, debug=False, effective_config={'logging': {'components': {'httpx2': 'INFO'}}})
+logging.getLogger('httpx2').info('configured transport timing')
+"""
+    subprocess.run(
+        [sys.executable, "-B", "-c", probe], check=True, timeout=20,
+        env={**os.environ, "XDG_DATA_HOME": str(tmp_path)},
+    )
+    log = (tmp_path / "wairu" / "logs" / "wairu.log").read_text()
+    assert "synthetic wire header" not in log
+    assert "synthetic client debug" not in log
+    assert "synthetic transport warning" in log
+    assert "configured transport timing" in log
 
 
 def test_config_explain_displays_source_precedence_from_the_cli(tmp_path, monkeypatch):
