@@ -11756,6 +11756,18 @@ timings, speaker labels, and word confidence supplied by the speech provider.
 Recorded usage attributes the call to that speech instance. Budgeted turns
 require separate admission for media calls.
 
+### Turn a recording into an AVUI draft
+
+With an explicit `[wairu.plugins.media].transcription_route` configured,
+use `/dictate "meeting note.wav"` in the owning AVUI terminal. Choose a
+WAV, MP3, FLAC, Ogg, or M4A recording in the current workspace. The
+configured speech model must accept the format.
+
+To keep accompanying text, put it on the lines below the command before
+submitting. Wairu appends the transcript to that text and returns it to
+the composer. Review or edit it, then press Enter to send. Escape
+cancels an in-progress transcription and keeps the command draft.
+
 ### Attach images in AVUI
 
 In the owning terminal, use `/image "screen detail.png"` to stage a local
