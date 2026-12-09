@@ -1,6 +1,7 @@
 """Exercise private writable swarm assignments through the native AVUI parent."""
 
 import json
+import os
 import signal
 import socket
 import sqlite3
@@ -328,6 +329,137 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
         assert continued["result"]["worktree_writes"] == 0
 
     assert not script.failures
+
+
+@pytest.mark.parametrize(
+    ("boundary", "guarded"),
+    [("closed-interim", False), ("closed-terminal", False), ("closed-terminal", True),
+     ("unknown-reply", False), ("closed-reader", False)],
+    ids=["between-turns", "before-publication", "guarded-publication", "unconfirmed-request", "reader-publication"],
+)
+def test_operator_recovers_a_settled_lite_worker_turn(tmp_path, boundary, guarded):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "source.txt").write_text("state=pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    entry = Path(sys.executable).with_name("wairu")
+    reader = boundary == "closed-reader"
+    cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def add(self, kind, key, **options):
+    boundary = os.environ["LITE_TEST_CUT"]
+    if (boundary == "unknown-reply" and self.iteration == 1 and kind == "attempt.settled"
+            and options["step"] == 0):
+        os.kill(os.getpid(), signal.SIGKILL)
+    settled = await original(self, kind, key, **options)
+    if kind == "turn.closed" and (
+        (boundary in {"closed-interim", "closed-reader"} and self.iteration == 0)
+        or (boundary == "closed-terminal" and self.iteration == 1)
+    ):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return settled
+RecordedWorkerTurn.add = add
+main()
+"""
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            messages = wire["messages"]
+            if (phase := len(self.requests)) == 1:
+                return "read-source", "read_file_lines", {"path": "source.txt"}
+            _, (_, feedback, failed) = fixture.native_feedback(messages, "read-source")
+            assert not failed
+            revision = json.loads(feedback)["revision"]
+            if phase == 2:
+                if reader:
+                    return "Observed the pending state. GOAL_COMPLETE"
+                return "Inspected the source. The edit is still pending."
+            if phase == 3:
+                return "edit-source", "patch_file", {
+                    "path": "source.txt", "old_string": "state=pending", "new_string": "state=approved",
+                    "expected_revision": revision,
+                }
+            assert phase == 4 and fixture.native_feedback(messages, "edit-source")
+            return "Updated the state. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        env["LITE_TEST_CUT"] = boundary
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write("\n[wairu.subagents]\nmax_iterations_per_child=2\nrequired_edit_retry_turns=0\n")
+
+        def command(*args, interrupted=False, expected=0):
+            launch = (sys.executable, ["-c", cut]) if interrupted else (entry, [])
+            code, expired, out, err = fixture.invoke(launch[0], [*launch[1], *flags[:2], *args], env, origin, 55)
+            assert not expired and code == (-signal.SIGKILL if interrupted else expected), (
+                (out + err).decode(errors="replace"), writer.failures,
+            )
+            assert not writer.failures, writer.failures
+            if interrupted:
+                return None
+            if expected:
+                return (out + err).decode()
+            return json.loads(out)
+
+        worktree_args = ()
+        if not reader:
+            prepared = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
+            worktree_args = ("--worktree", f"1={prepared['assignment']}", "--require-edit", "1")
+        budget = None
+        if guarded:
+            budget = command("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
+        task = "Read the state." if reader else "Update the state in the isolated checkout."
+        command("swarm", "run", "--task", task, "--model", f"deepseek:{fixture.MODEL}", *worktree_args,
+                *(("--budget", budget) if budget else ()), interrupted=True)
+        requests = {"closed-interim": 2, "closed-terminal": 4, "unknown-reply": 3, "closed-reader": 2}[boundary]
+        assert len(writer.requests) == requests
+        if not reader:
+            expected_state = "state=approved\n" if boundary == "closed-terminal" else "state=pending\n"
+            assert (checkout / "source.txt").read_text() == expected_state
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(origin), "swarm")
+        [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+        assert recovery["action"] == "resume"
+        resume = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        if boundary == "unknown-reply":
+            assert recovery["retry_unknown"] is True
+            assert "Ineligible swarm members" in command(*resume, expected=2)
+            assert len(writer.requests) == requests and (checkout / "source.txt").read_text() == "state=pending\n"
+            return
+        assert recovery["retry_unknown"] is False
+        assert "Worker turn is settled" in recovery["reason"]
+        [worker] = command(*resume)["members"]
+        assert worker["state"] == "completed"
+        if reader:
+            assert worker["result"]["summary"] == "Observed the pending state."
+            assert len(writer.requests) == 2
+        else:
+            assert worker["result"]["worktree_writes"] == 1 and worker["result"]["summary"] == "Updated the state."
+            assert len(writer.requests) == 4 and (checkout / "source.txt").read_text() == "state=approved\n"
+        if budget:
+            ledger = command("budget", "show", budget, "--attempts")
+            assert ledger["held"] == 0 and len(ledger["attempts"]) == 4
+            assert {row["state"] for row in ledger["attempts"]} == {"settled"}
+
+    assert (origin / "source.txt").read_text() == "state=pending\n"
 
 
 @pytest.mark.parametrize(("repair", "failure"), [(True, "create"), (False, "create"), (True, "anchor"),

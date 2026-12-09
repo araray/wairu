@@ -33,6 +33,7 @@ SAVED_DARWIN_PHASE = "saved_darwin_phase"
 SAVED_DARWIN_TURN = "saved_darwin_turn"
 SAVED_WORKER_COMPACTION = "saved_worker_compaction"
 SAVED_WORKER_OPENING = "saved_worker_opening"
+SAVED_WORKER_TURN = "saved_worker_turn"
 WORKER_ACCOUNTING_PENDING = "budget_accounting_pending"
 WORKER_FEEDBACK_PENDING = "worker_feedback_pending"
 WORKER_REPLY_PENDING = "worker_reply_pending"
@@ -144,7 +145,7 @@ def needs_replay_authority(member):
     if member.get("sent_messages") or (member["state"] == "started" and boundary not in {
         "before_first_request", SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_TOOL_REQUEST, SAVED_SYNTHESIS,
         SAVED_ARGUMENT_REPAIR, SAVED_READ_CHECK, SAVED_FINDING_CHECK, SAVED_WORKER_COMPACTION, SAVED_WORKER_OPENING,
-        SAVED_DARWIN_PHASE, SAVED_DARWIN_TURN,
+        SAVED_DARWIN_PHASE, SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
     }):
         return True
     # Only the latest parked checkpoint is retried. Earlier instructions

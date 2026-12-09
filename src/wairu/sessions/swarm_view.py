@@ -33,6 +33,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_TOOL_REQUEST,
     SAVED_WORKER_COMPACTION,
     SAVED_WORKER_OPENING,
+    SAVED_WORKER_TURN,
     batch_retries,
     coordinator_available,
     needs_fresh_reader,
@@ -63,6 +64,7 @@ _SAVED_BOUNDARIES = {
     SAVED_DARWIN_TURN: "Darwin turn settled",
     SAVED_WORKER_COMPACTION: "compacted context saved",
     SAVED_WORKER_OPENING: "worker turn saved before dispatch",
+    SAVED_WORKER_TURN: "worker turn settled",
 }
 SWARM_BATCH_PAGE_SIZE = 24
 

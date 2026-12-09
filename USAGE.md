@@ -4126,6 +4126,11 @@ request is sent. The second command authorizes a resend and reuses the
 original input and settled tool results. A fresh restart also needs that
 authorization when the selection includes an unconfirmed request.
 
+If a recorded Lite worker's latest turn is settled and the next turn has
+yet to open, the recovery view offers ordinary resume. Wairu continues
+the original assignment or publishes the completed result from its
+saved replies, tool results and spending receipts.
+
 For a recorded Lite worker that was still in the local route queue,
 `wairu swarm recovery BATCH_ID` can show that its saved request never got
 a slot. Use the displayed resume command to queue the same input and

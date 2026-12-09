@@ -56,6 +56,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_TOOL_REQUEST,
     SAVED_WORKER_COMPACTION,
     SAVED_WORKER_OPENING,
+    SAVED_WORKER_TURN,
     WORKER_ACCOUNTING_PENDING,
     admit_retry,
     resumed_fresh_members,
@@ -561,13 +562,17 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
                 member["dispatch_state"] = "before_first_request"
 
 
-def _settled_darwin_turn(db, turn):
+def _settled_worker_turn(db, turn):
+    from llmcore.sessions.input_pin import SessionInputPin
+
     try:
         turn.load_in(db)
+        pin = SessionInputPin(**turn.closed["output_pin"])
     except (KeyError, TypeError, ValueError):
         return False
     return (
-        turn.closed is not None and turn.inflight is None
+        pin.session_id == turn.worker.session and pin.digest is not None
+        and isinstance(turn.closed.get("response"), str) and bool(turn.steps) and turn.inflight is None
         and not (turn.cancelled or turn.archive_request or turn.pending_provider_retry or turn.context_retry_stop)
         and all(
             turn.call_key(step, call["id"]) in turn.results
@@ -581,7 +586,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
     from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
 
     pending = None
-    closed_darwin = None
+    closed_turn = None
     for iteration in count():
         turn = worker.turn(iteration)
         last = db.execute(
@@ -597,12 +602,11 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
         if last is None:
             # Only classify a complete turn if no subsequent turn has opened.
             # Its final reply and effects are checked against the same snapshot.
-            if pending is None and closed_darwin is not None and _settled_darwin_turn(db, closed_darwin):
-                pending = SAVED_DARWIN_TURN
+            if pending is None and closed_turn is not None and _settled_worker_turn(db, closed_turn):
+                pending = SAVED_DARWIN_TURN if worker.engine is not None else SAVED_WORKER_TURN
             return {"dispatch_state": pending} if pending else None
         if last["kind"] == "turn.closed":
-            if worker.engine is not None and worker.checkout:
-                closed_darwin = turn
+            closed_turn = turn
             pending = SAVED_READ_CHECK if worker.required_reads and last["read_evidence_verified"] == 0 else None
             if worker.finding_policy is not None and last["finding_evidence"] is not None:
                 report = json.loads(last["finding_evidence"])
@@ -762,7 +766,7 @@ def _mark_saved_worker_requests(
             if projection := _saved_worker_boundary(db, worker, inspect_buffered_reply=inspect_buffered_reply):
                 boundary = projection.get("dispatch_state")
                 if guarded_lite and boundary not in {
-                    SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR,
+                    SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
                 }:
                     continue
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
