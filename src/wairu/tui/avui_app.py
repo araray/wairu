@@ -2029,7 +2029,11 @@ class WairuAvui:
             done(False, message)
         else:
             done(True, "")
-            self.notices.announce("Transcript added to draft · Enter sends", NotificationSeverity.SUCCESS)
+            message = "Transcript added to draft · Enter sends"
+            if self.turn is None or self.turn.done():
+                self.status.set_text(message)
+            else:
+                self.notices.announce(message, NotificationSeverity.SUCCESS)
         finally:
             self.notices.resolved(progress)
 
