@@ -8896,10 +8896,24 @@ archive receipt and deadline. Set `coalesce_fetches = false` under
 | `research_report_page(job_id, section, start, revision, max_items)` | A page from `sources`, `leads`, `claims`, `failures`, or `disclosures` in a retained draft. |
 | `research_quote(snapshot_id, extraction_id, text)` | Verified exact quotations and offsets from a retained source. |
 | `research_read(snapshot_id, extraction_id, start, max_chars)` | A verified page from the retained extraction, with citation offsets and `next_start` for the next page. |
+| `research_claim(job_id, entity_id, feature_key, statement, ...)` | A checked finding with explicit evidence stances in the job's private report. |
 
 Fetched text and search snippets are external data. Quote receipts identify
 the stored source and the exact match. Keep them with any feature claim
 that uses the source.
+
+To submit a finding, copy `snapshot_id`, `extraction_id`, `text_start`,
+`text_end` and `quote_sha256` from each `research_quote` result.
+Add `stance` to each item in `evidence` using `supports`,
+`contradicts` or `context`. The `entity_anchors` use the same five
+fields and quote the named entity in each cited source. Supply
+`entity_aliases` if sources use an alternate name. A checked
+contradiction and a supporting quote yield `contested`. A source
+with invalid or stale cited evidence yields `unverified`.
+For `not_observed`, supply `examined_source_ids` to record the
+scope of the observation. Read both sides in the report's `claims`
+section. Evidence relationships are asserted by the submitter, and
+the tool verifies archived passages, provenance and scope.
 
 Use `research_read` when the initial fetch exposes only the beginning of a
 source. Start at zero or a known offset in the retained text. Continue with
@@ -8964,7 +8978,7 @@ tool scope.
 
 ```toml
 [wairu.subagents]
-research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page"]
+research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page", "research_claim"]
 ```
 
 ### goal

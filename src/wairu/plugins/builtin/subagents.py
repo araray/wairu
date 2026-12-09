@@ -639,10 +639,11 @@ class SubagentsPlugin(WairuPlugin):
             except Exception as exc:
                 raise ValueError("The Swarm host research policy could not be bound") from exc
             bounds = {"host_research": fingerprint}
-            if "research_read" in self._research_tools:
+            if {"research_read", "research_claim"}.intersection(self._research_tools):
                 bounds["research_page_max_chars"] = web.research_page_max_chars
-            if "research_report_page" in self._research_tools:
+            if {"research_report_page", "research_claim"}.intersection(self._research_tools):
                 bounds["research_max_report_items"] = web.research_max_report_items
+            if "research_report_page" in self._research_tools:
                 bounds["research_report_page_bytes"] = web.research_report_page_bytes
             if len(bounds) > 1:
                 fingerprint = contract_digest(bounds)

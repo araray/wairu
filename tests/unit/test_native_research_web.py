@@ -40,6 +40,77 @@ async def test_quote_uses_one_bounded_verification_batch():
         await web.shutdown()
 
 
+async def test_research_claim_uses_compact_references_and_preserves_opposing_sources(tmp_path):
+    from llmcore.research import ResearchClient
+    from llmcore.research.transport import TransportResponse
+
+    class TwoSources:
+        def __init__(self):
+            self.requests: list[str] = []
+
+        async def resolve(self, hostname, port):
+            assert (hostname, port) == ("fixture.example", 443)
+            return ("93.184.216.34",)
+
+        async def request(self, request):
+            path = request.url.path
+            self.requests.append(path)
+            if path == "/robots.txt":
+                return TransportResponse(404, ())
+            sentence = {"/guide": "supports branching", "/release-notes": "disables branching"}[path]
+            return TransportResponse(200, (("content-type", "text/markdown"),), f"# Fixture\nIt {sentence}.\n".encode())
+
+    site = TwoSources()
+    client = ResearchClient.from_config(tmp_path, {}, transport=site)
+    web = WebPlugin({})
+    await web.initialize()
+    web.set_host_research(client)
+    try:
+        assert "research_claim" not in {tool.name for tool in web.get_tools()}
+        refused = await web.research_claim(JOB_A, "fixture", "branching", "Branching enabled")
+        assert refused["status"] == "error"
+        web.set_host_research(client, owns_store=True)
+        tool = next(item for item in web.get_tools() if item.name == "research_claim")
+        assert {"job_id", "evidence", "status"} <= tool.parameters.keys()
+        site_urls = ["https://fixture.example/guide", "https://fixture.example/release-notes"]
+        collected = await web.research_collect(seeds=site_urls)
+        assert collected["status"] == "success"
+        job = collected["job_id"]
+        archived = {row["url"]: row for row in collected["report"]["sources"]}
+
+        async def reference(url, text):
+            source = archived[url]
+            result = await web.research_quote(source["snapshot_id"], source["extraction_id"], text)
+            [citation] = result["citations"]
+            return {
+                name: citation[name]
+                for name in ("snapshot_id", "extraction_id", "text_start", "text_end", "quote_sha256")
+            }
+
+        mentions = [await reference(url, "Fixture") for url in site_urls]
+        evidence = [
+            {**await reference(site_urls[0], "supports branching"), "stance": "supports"},
+            {**await reference(site_urls[1], "disables branching"), "stance": "contradicts"},
+        ]
+        saved = await web.research_claim(job, "fixture", "branching", "Branching enabled", evidence, mentions)
+        assert saved["claim_status"] == "contested"
+        assert saved["entailment"] == "not_checked" and not saved["issues"]
+        page = await web.research_report_page(job, "claims")
+        [found] = page["items"]
+        assert found["claim_id"] == saved["claim_id"] and found["status"] == "contested"
+        assert [(entry["stance"], entry["anchor"]["exact"]) for entry in found["evidence"]] == [
+            ("supports", "supports branching"), ("contradicts", "disables branching"),
+        ]
+
+        bad_evidence = [{**evidence[0], "quote_sha256": "0" * 64}]
+        invalid = await web.research_claim(job, "fixture", "branching", "Invented", bad_evidence, mentions)
+        assert invalid["status"] == "error" and "digest or offsets" in invalid["error"]
+        assert (await web.research_report_page(job, "claims"))["total_items"] == 1
+        assert set(site.requests) == {"/robots.txt", "/guide", "/release-notes"}
+    finally:
+        await web.shutdown()
+
+
 async def test_research_read_requires_owned_store_and_bounds_the_verified_page():
     web = WebPlugin({"research_page_max_chars": 3})
     await web.initialize()

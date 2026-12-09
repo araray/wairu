@@ -65,6 +65,7 @@ _HOST_ROUTE: str = "host_research"
 _OWNED_STORE_METHODS = {
     "research_read": ("read_verified_passage",),
     "research_report_page": ("read_report_page",),
+    "research_claim": ("reopen_citation", "propose_claim"),
     "research_revalidate": ("revalidate_source",),
     "research_recheck_citation": ("recheck_citation",),
     "research_admit_source": ("admit_revalidated_source",),
@@ -736,6 +737,88 @@ class WebPlugin(WairuPlugin):
         return {
             "status": "success", "citations": [asdict(anchor) for anchor in anchors], "untrusted_content": True,
             "content_trust": _UNTRUSTED_NOTE,
+        }
+
+    @tool(
+        description=(
+            "Record a checked finding in this session's research job. For evidence and entity_anchors copy "
+            "snapshot_id, extraction_id, text_start, text_end and quote_sha256 from research_quote. "
+            "Evidence also needs stance: supports, contradicts or context. Entity anchors quote the named "
+            "entity in each cited source. For not_observed supply examined_source_ids. "
+            "Read the saved claim with research_report_page in the claims section."
+        ),
+        risk_level="low",
+    )
+    async def research_claim(
+        self,
+        job_id: str,
+        entity_id: str,
+        feature_key: str,
+        statement: str,
+        evidence: list[dict[str, str | int]] | None = None,
+        entity_anchors: list[dict[str, str | int]] | None = None,
+        status: Literal["supported", "contested", "not_observed", "unverified"] = "supported",
+        examined_source_ids: list[str] | None = None,
+        entity_aliases: list[str] | None = None,
+    ) -> dict[str, Any]:
+        client = self._host_research
+        if not self._owns_research_store or not all(
+            callable(getattr(client, name, None)) for name in _OWNED_STORE_METHODS["research_claim"]
+        ):
+            return {"status": "error", "error": "Checked claim submission is unavailable in this session"}
+        if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
+            return {"status": "error", "error": "Supply a valid research job id"}
+        limits = self.research_max_report_items
+        collections = (evidence, entity_anchors, examined_source_ids, entity_aliases)
+        if any(values is not None and not isinstance(values, list) for values in collections):
+            return {"status": "error", "error": "Supply citation references, source IDs and aliases as lists"}
+        if sum(len(values or ()) for values in collections) > limits:
+            return {"status": "error", "error": f"Supply at most {limits} references, source IDs and aliases in total"}
+        if not all(
+            isinstance(text, str) and 0 < len(text) <= self.research_page_max_chars
+            for text in (entity_id, feature_key, statement, *(entity_aliases or ()))
+        ):
+            return {"status": "error", "error": "Supply bounded text for the entity, feature, statement and aliases"}
+        if not all(isinstance(sid, str) and _ARTIFACT_ID_RE.fullmatch(sid) for sid in examined_source_ids or ()):
+            return {"status": "error", "error": "Supply valid snapshot IDs for examined sources"}
+        if entity_aliases and not entity_anchors:
+            return {"status": "error", "error": "Entity aliases require at least one entity anchor"}
+
+        from llmcore.research import ClaimDraft, ClaimEvidence, EntityBinding
+
+        anchors: dict[tuple, Any] = {}
+
+        async def resolve(reference: dict[str, str | int]) -> Any:
+            if not isinstance(reference, dict):
+                raise ValueError("Supply citation references as objects")
+            snapshot, extraction, digest = (
+                reference.get(field) for field in ("snapshot_id", "extraction_id", "quote_sha256")
+            )
+            start, end = reference.get("text_start"), reference.get("text_end")
+            if (not all(isinstance(value, str) and _ARTIFACT_ID_RE.fullmatch(value)
+                        for value in (snapshot, extraction, digest))
+                    or type(start) is not int or type(end) is not int
+                    or start < 0 or not 0 < end - start <= self.research_page_max_chars):
+                raise ValueError("Supply the digests and bounded offsets from a verified citation")
+            key = snapshot, extraction, start, end, digest
+            if key not in anchors:
+                anchors[key] = await client.reopen_citation(
+                    snapshot, extraction, start=start, end=end, quote_sha256=digest,
+                )
+            return anchors[key]
+
+        try:
+            cited = [ClaimEvidence(await resolve(row), row.get("stance")) for row in evidence or ()]
+            names = [await resolve(row) for row in entity_anchors or ()]
+            draft = ClaimDraft(entity_id, feature_key, statement, tuple(cited), status, tuple(examined_source_ids or ()))
+            binding = EntityBinding(entity_id, tuple(names), tuple(entity_aliases or ())) if names else None
+            claim_id, check = await client.propose_claim(job_id, draft, binding)
+        except Exception as exc:
+            return {"status": "error", "error": _safe_research_error(exc)}
+        return {
+            "status": "success", "job_id": job_id, "claim_id": claim_id,
+            "claim_status": check.status, "issues": [asdict(issue) for issue in check.issues],
+            "entailment": check.entailment,
         }
 
     @tool(

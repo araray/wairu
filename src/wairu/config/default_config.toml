@@ -398,7 +398,7 @@ warn_usd = 0.0
 # Opt in separately for recorded swarm workers. A model summary uses one
 # pinned native destination and the explicitly selected workspace budget.
 # [wairu.subagents]
-# research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page"]
+# research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page", "research_claim"]
 # max_tool_rounds_per_iteration = 6
 # required_edit_retry_turns = 1  # focus Lite writers after stalled edits or output cutoffs, zero disables
 # opening_source_max_bytes = 8192  # rendered Git excerpts per managed writer
@@ -944,7 +944,7 @@ enabled = true
 # Deep-research preset (wairu research / [wairu.research])
 # [wairu.plugins.web]
 # research_page_max_chars = 4000  # limit a page read from retained research evidence
-# research_max_report_items = 50  # limit items per section of a research report or page
+# research_max_report_items = 50  # limit items per report section, page, or claim submission
 # research_report_page_bytes = 16000  # cap model-facing UTF-8 bytes per report page
 # -----------------------------------------------------------------------------
 # The research preset accumulates a deduped citations ledger and (opt-in) can

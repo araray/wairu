@@ -67,28 +67,36 @@ async def test_swarm_host_research_policy_is_opt_in_and_tracks_drift(tmp_path):
         await web.shutdown()
 
 
-async def test_report_page_limits_only_change_grants_using_the_tool(tmp_path):
+async def test_research_claim_and_report_limits_only_change_grants_using_the_tools(tmp_path):
     web = WebPlugin({})
     await web.initialize()
     config = {"wairu": {"research": {"host_store_dir": str(tmp_path)}}}
     assert configure_host_research(web, config, "session-a")
-    names = {"research_read", "research_report_page"}
+    names = {"research_read", "research_report_page", "research_claim"}
     parent = SimpleNamespace(list_tool_entries=lambda: [(tool, None) for tool in web.get_tools()], tool_allowlist=names)
     page_reader = SubagentsPlugin({"research_tools": ["research_read", "research_report_page"]})
     source_reader = SubagentsPlugin({"research_tools": ["research_read"]})
+    claim_writer = SubagentsPlugin({"research_tools": ["research_claim"]})
     try:
-        for plugin in (page_reader, source_reader):
+        for plugin in (page_reader, source_reader, claim_writer):
             await plugin.initialize()
             plugin.configure_parent(dispatcher=parent)
         scoped, initial = page_reader.review_scope()
         _, existing = source_reader.review_scope()
-        assert {tool.name for tool, _ in scoped} == names
+        _, claim_original = claim_writer.review_scope()
+        assert {tool.name for tool, _ in scoped} == {"research_read", "research_report_page"}
         web.research_report_page_bytes = 512
         _, updated = page_reader.review_scope()
         assert updated["research"]["fingerprint"] != initial["research"]["fingerprint"]
+        assert claim_writer.review_scope()[1] == claim_original
         web.research_max_report_items = 1
         _, updated_items = page_reader.review_scope()
         assert updated_items["research"]["fingerprint"] != updated["research"]["fingerprint"]
         assert source_reader.review_scope()[1] == existing
+        _, claim_items = claim_writer.review_scope()
+        assert claim_items["research"]["fingerprint"] != claim_original["research"]["fingerprint"]
+        web.research_page_max_chars = 128
+        _, changed_claim = claim_writer.review_scope()
+        assert changed_claim["research"]["fingerprint"] != claim_items["research"]["fingerprint"]
     finally:
         await web.shutdown()
