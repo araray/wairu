@@ -176,20 +176,21 @@ class Trial:
 
         first = vote(options, traces[0])
         council = first["council_id"]
-        boundary = first["boundary"]
-
-        def review(action, seal):
+        def review(action, receipt):
+            seal = receipt.get("boundary")
+            if not seal or receipt.get("status") != "awaiting_owner":
+                raise ValueError("Council ended before the expected owner review")
             return ["council", "review", council, action, "--seal", str(seal["seal_seq"]),
                     "--revision", str(seal["brief_revision"])]
 
-        second = vote(review("pass", boundary), traces[1])
+        second = vote(review("pass", first), traces[1])
         original, = (key for key, source in old_entries.items() if source == CRITERION)
         comparison = ["--against", self.revisions[1], "--replace", f"{original}=1-1"]
         for path in order:
             comparison.extend(("--allow-source", path))
         sources = self.call("council", "sources", council, *comparison)
         entries = {row["successor_id"]: row["source"] for row in sources["entries"] if "successor_id" in row}
-        third = vote([*review("refresh", second["boundary"]), *comparison,
+        third = vote([*review("refresh", second), *comparison,
                       "--comparison", sources["comparison_sha256"]], traces[2])
         usage = self.call("council", "usage", council, "--attempts")
         write_json(directory / "usage.json", usage)
@@ -216,9 +217,10 @@ class Trial:
 
 def grade_ballot(row, entries, expected):
     def bound_claim(field, source, text):
-        expected_hash = sha256(text.encode()).hexdigest()
+        expected_bytes = text.encode()
+        expected_hash = sha256(expected_bytes).hexdigest()
         return any(item["field"] == field and entries.get(item["entry_id"]) == source
-                   and item["start"] == 0 and item["end"] == len(text)
+                   and item["start"] == 0 and item["end"] == len(expected_bytes)
                    and item["quote_sha256"] == expected_hash
                    for item in row.get("source_citations", ()))
 
