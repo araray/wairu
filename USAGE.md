@@ -10804,6 +10804,12 @@ the same path. The patch still requires a fresh, complete proposal with
 the exact revision for each source. Set `focused_revision_read_retry = false`
 under `[wairu.protocol]` to disable this recovery for new turns.
 
+With the native batch reader enabled, Wairu can refresh two to four rejected
+patch sources in one `read_file_ranges` call. The call must read exactly one
+range per rejected source. The corrected patch still goes through ordinary
+approval and applies as a batch. Set `focused_batch_revision_read_retry = false`
+under `[wairu.protocol]` to keep single-source recovery for new turns.
+
 If a named draft check fails and the writer ends its turn with work
 remaining, Wairu carries that exact failure into the next focused repair
 turn. A repair that makes no new edit leaves the failed draft available

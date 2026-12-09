@@ -60,6 +60,14 @@ class PatchRevisionRequired(ValueError):
         self.read_path = read_path
 
 
+class PatchSourceRevisions(ValueError):
+    """Several existing patch sources need fresh revisions before approval."""
+
+    def __init__(self, paths: tuple[str, ...]):
+        super().__init__("Several patch sources require their current revisions")
+        self.paths = paths
+
+
 class PatchDirectoryBusy(ValueError):
     """Another writer holds a required directory before file installation."""
 
@@ -495,12 +503,15 @@ def _edit_bytes(before, edits, path, read_path):
     return content.encode("utf-8")
 
 
-def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Path | None = None) -> tuple[PreparedFile, ...]:
+def prepare_files(
+    files: list[dict], resolve, *, legacy: bool = False, root: Path | None = None, revision_read_limit: int = 1,
+) -> tuple[PreparedFile, ...]:
     """Resolve every revision and edit before publishing a preview."""
     if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
         raise ValueError(f"Provide between 1 and {MAX_FILES} files")
     prepared = []
     seen: set[Path] = set()
+    revision_errors: list[StaleProposalRevision | PatchRevisionRequired] = []
     size = 0
     existing_actions = ({"edits"},) if legacy else ({"edits"}, {"delete"}, {"move_to"}, {"move_to", "edits"})
     for spec in files:
@@ -517,8 +528,16 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
         if fields not in allowed:
             raise ValueError("Patch entry requires a creation, replacements, a deletion, or a move with optional replacements")
         create_parents = revision == "absent"
-        path, before, mode = _read_operand(spec.get("path"), revision, resolve, seen, root,
-                                           allow_missing_parent=create_parents)
+        try:
+            path, before, mode = _read_operand(spec.get("path"), revision, resolve, seen, root,
+                                               allow_missing_parent=create_parents)
+        except (StaleProposalRevision, PatchRevisionRequired) as exc:
+            if revision_read_limit < 2 or exc.read_path is None:
+                raise
+            revision_errors.append(exc)
+            if len(revision_errors) > revision_read_limit:
+                raise revision_errors[0] from None
+            continue
         move_to = None
         if "move_to" in spec:
             move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen, root, reread_source=False)
@@ -552,6 +571,10 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
         if size > MAX_BYTES:
             raise ValueError("Patch exceeds the combined 4 MiB byte limit")
         prepared.append(PreparedFile(path, before, after, mode, move_to=move_to, create_parents=create_parents))
+    if len(revision_errors) == 1:
+        raise revision_errors[0]
+    if revision_errors:
+        raise PatchSourceRevisions(tuple(error.read_path for error in revision_errors))
     return tuple(prepared)
 
 

@@ -373,6 +373,21 @@ def test_invalid_revision_identifies_only_an_existing_patch_source(tmp_path, res
     assert first.read_text() == "before" and not absent.exists()
 
 
+def test_batch_preflight_collects_missing_and_stale_source_revisions_within_limit(tmp_path, resolve):
+    first, second, third = (tmp_path / name for name in ("first", "second", "third"))
+    for path in (first, second, third):
+        path.write_text("before")
+    missing = {key: value for key, value in observed(first, "before", "after").items() if key != "expected_revision"}
+    stale = {**observed(second, "before", "after"), "expected_revision": byte_revision(b"outdated")}
+    with pytest.raises(patch_files.PatchSourceRevisions) as collected:
+        patch_files.prepare_files([missing, stale], resolve, revision_read_limit=2)
+    assert collected.value.paths == (str(first), str(second))
+    with pytest.raises(patch_files.PatchRevisionRequired) as limited:
+        patch_files.prepare_files([missing, stale, {**missing, "path": str(third)}], resolve, revision_read_limit=2)
+    assert limited.value.read_path == str(first)
+    assert all(path.read_text() == "before" for path in (first, second, third))
+
+
 async def test_unbound_native_handler_does_not_accept_a_patch():
     with pytest.raises(ValueError, match="requires the recorded workspace approval"):
         await BatchPatch(None, None).definition().handler(files=[])

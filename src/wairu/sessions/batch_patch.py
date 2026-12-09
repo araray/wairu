@@ -86,8 +86,9 @@ class BatchPatch:
     async def unbound(self, files):
         raise ValueError("Patch execution requires the recorded workspace approval")
 
-    def prepare(self, arguments):
-        plan = prepare_files(arguments.get("files"), self.resolve, legacy=self.legacy, root=self.workspace)
+    def prepare(self, arguments, *, revision_read_limit=1):
+        plan = prepare_files(arguments.get("files"), self.resolve, legacy=self.legacy, root=self.workspace,
+                             revision_read_limit=revision_read_limit)
         diff = workspace_patch_diff(plan, self.workspace)
         if len(diff.encode("utf-8")) > MAX_DIFF_BYTES:
             raise ValueError("Patch preview exceeds 64 KiB. Split the edits into smaller patches.")

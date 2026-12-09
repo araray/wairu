@@ -72,7 +72,9 @@ from wairu.sessions.private_council import council_effect, recorded_council_resu
 from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
-from wairu.plugins.patch_files import PatchAnchorMismatch, PatchRevisionRequired, guard_directory_retry, observe_write_images
+from wairu.plugins.patch_files import (
+    PatchAnchorMismatch, PatchRevisionRequired, PatchSourceRevisions, guard_directory_retry, observe_write_images,
+)
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, StaleProposalRevision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
 from wairu.sessions import correlation
@@ -241,7 +243,8 @@ from wairu.sessions.tool_outcomes import (
     FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     FOCUSED_ANCHOR_READ,
-    FOCUSED_PATCH_REVISION_POLICY,
+    BATCH_PATCH_REVISION_POLICY,
+    FOCUSED_PATCH_REVISION_POLICIES,
     FOCUSED_REVISION_READ,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
@@ -1572,6 +1575,7 @@ def _validate_exclusive_group(calls, exclusive):
 def _validate_coding_group(
     calls: list[dict[str, Any]], catalog: dict[str, Any], *, schema_limits: bool = False,
     schema_fields: bool = False, verifier_opening: dict | None = None, patch_revision_preflight: bool = False,
+    patch_read_paths: tuple[str, ...] = (),
 ) -> None:
     """Validate every invocation against the advertised schema before permitting effects."""
     for position, call in enumerate(calls, 1):
@@ -1600,6 +1604,10 @@ def _validate_coding_group(
                 if valid_tool_proposal_issue(detail):
                     error.issue = detail
             raise error from exc
+        if len(patch_read_paths) > 1 and call["name"] == "read_file_ranges":
+            ranges = arguments["ranges"]
+            if len(ranges) != len(patch_read_paths) or {row["path"] for row in ranges} != set(patch_read_paths):
+                raise _ToolProposalError("read one range for each rejected patch source", "argument_schema", position)
         if verifier_opening is not None and call["name"] == "run_command":
             from wairu.sessions.required_check import matches_scoped_verifier_call
 
@@ -1620,12 +1628,14 @@ def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _valid_retained_proposal(
     calls, *, catalog, exclusive, typed=False, schema_limits=False, schema_fields=False, verifier_opening=None,
     patch_revision_preflight=False,
+    patch_read_paths=(),
 ):
     try:
         group = extract_tool_calls({"message": {"tool_calls": calls}}, strict=True)
         _validate_exclusive_group(group, exclusive)
         _validate_coding_group(group, catalog, schema_limits=schema_limits, schema_fields=schema_fields,
-                               verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight)
+                               verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight,
+                               patch_read_paths=patch_read_paths)
     except _ToolProposalError as exc:
         if typed and valid_tool_proposal_issue(exc.issue):
             from llmcore.context.tool_feedback import ToolProposalIssue, ToolProposalIssueCode
@@ -3781,6 +3791,8 @@ class ToolDispatcher:
             focused_tools = WORKTREE_EDITS | {PATCH_FILES}
             if focus_reads or focused_read_recovery:
                 focused_tools |= {"read_file_lines"}
+            if host_validation_policy == BATCH_PATCH_REVISION_POLICY:
+                focused_tools |= {"read_file_ranges"}
             tool_entries = [(td, source) for td, source in tool_entries if td.name in focused_tools]
         schema_budget = 0 if planning or advice_turn else (
             receipts.opened.get("tool_schema_budget", 0) if receipts else self.tool_schema_budget
@@ -4173,8 +4185,11 @@ class ToolDispatcher:
         focused_reader = next(
             (tool for tool in llmcore_tools or () if tool.name == "read_file_lines"), None,
         ) if focused_read_recovery else None
+        focused_range_reader = next(
+            (tool for tool in llmcore_tools or () if tool.name == "read_file_ranges"), None,
+        ) if focus_reads is not None and host_validation_policy == BATCH_PATCH_REVISION_POLICY else None
         focused_patch = False
-        if focused_reader is not None and host_validation_policy == FOCUSED_PATCH_REVISION_POLICY:
+        if focused_reader is not None and host_validation_policy in FOCUSED_PATCH_REVISION_POLICIES:
             definition, source = self._resolve_tool(PATCH_FILES, tool_entries)
             patch = bound_patch(definition) if source is None else None
             focused_patch = (
@@ -4230,6 +4245,8 @@ class ToolDispatcher:
         saved_worker_step = max(receipts.steps, default=-1) if worker_turn else -1
         for _round in range(start, round_limit):
             input_changed = False
+            if focused_range_reader is not None and llmcore_tools:
+                llmcore_tools = [tool for tool in llmcore_tools if tool.name != "read_file_ranges"]
             if focus_reads is not None and _round >= focus_reads and llmcore_tools:
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name != "read_file_lines"] or None
             checkpoint_round = check_reminder_enabled and _round in receipts.checkpoints
@@ -4278,7 +4295,8 @@ class ToolDispatcher:
                             )
                         except (OSError, ValueError) as exc:
                             raise UnsettledTurn("draft_check_changed", str(exc)) from exc
-            focused_read_path = None
+            focused_read_paths = ()
+            round_exclusive = exclusive
             patch_revision_preflight = False
             if (
                 focused_reader is not None and llmcore_tools and not verifier_round and not tool_stall
@@ -4287,14 +4305,24 @@ class ToolDispatcher:
                 patch_revision_preflight = focused_patch and worker_turn.may_offer_focused_edit_read(
                     _round, reason=FOCUSED_REVISION_READ,
                 )
-                focused_read_path = worker_turn.focused_edit_read_path(_round)
-                if focused_read_path:
+                focused_read_paths = worker_turn.focused_edit_read_paths(_round)
+                if len(focused_read_paths) == 1:
                     schema = focused_reader.parameters
-                    path = {**schema["properties"]["path"], "enum": [focused_read_path]}
+                    path = {**schema["properties"]["path"], "enum": list(focused_read_paths)}
                     scoped = focused_reader.model_copy(update={"parameters": {
                         **schema, "properties": {**schema["properties"], "path": path},
                     }})
                     llmcore_tools = [*llmcore_tools, scoped]
+                    round_exclusive = {*exclusive, "read_file_lines"}
+                elif focused_read_paths:
+                    if focused_range_reader is None or not self._focused_patch_range_reader(tool_entries, worker_turn):
+                        raise UnsettledTurn("contract_changed", "Restore the admitted native reader for the rejected patch sources")
+                    schema = deepcopy(focused_range_reader.parameters)
+                    ranges = schema["properties"]["ranges"]
+                    ranges["items"]["properties"]["path"]["enum"] = list(focused_read_paths)
+                    ranges.update(minItems=len(focused_read_paths), maxItems=len(focused_read_paths))
+                    llmcore_tools = [*llmcore_tools, focused_range_reader.model_copy(update={"parameters": schema})]
+                    round_exclusive = {*exclusive, "read_file_ranges"}
             peer_input = worker_turn.peer_input(_round) if guarded_peers else None
             if peers and llmcore_tools:
                 current = (
@@ -4380,9 +4408,11 @@ class ToolDispatcher:
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
-                        exclusive=exclusive, typed=sdk_proposal_issues, schema_limits=schema_limits,
+                        exclusive=round_exclusive if len(focused_read_paths) > 1 else exclusive,
+                        typed=sdk_proposal_issues, schema_limits=schema_limits,
                         schema_fields=schema_fields, verifier_opening=verifier_opening,
                         patch_revision_preflight=patch_revision_preflight,
+                        patch_read_paths=focused_read_paths,
                     )
                 try:
                     if self._worker_spend is not None:
@@ -4593,17 +4623,18 @@ class ToolDispatcher:
                     elif observe_reads and not cached and any(c["name"] in observe_reads for c in tool_calls):
                         # A native reader in the single-round profile can also prove its request.
                         request_id = await self._native_request_id(tool_calls, raw_response, session=saved_session)
-                    _validate_exclusive_group(tool_calls, {*exclusive, "read_file_lines"} if focused_read_path else exclusive)
-                    if focused_read_path:
+                    _validate_exclusive_group(tool_calls, round_exclusive)
+                    if len(focused_read_paths) == 1:
                         for position, call in enumerate(tool_calls, 1):
-                            if call["name"] == "read_file_lines" and call["arguments"].get("path") != focused_read_path:
+                            if call["name"] == "read_file_lines" and call["arguments"].get("path") != focused_read_paths[0]:
                                 raise _ToolProposalError(
                                     "the focused read requires the rejected edit's file", "argument_schema", position,
                                 )
                     if strict and tool_calls:
                         _validate_coding_group(tool_calls, {t.name: t.parameters for t in llmcore_tools or []},
                                                schema_limits=schema_limits, schema_fields=schema_fields,
-                                               verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight)
+                                               verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight,
+                                               patch_read_paths=focused_read_paths)
                 except ValueError as exc:
                     if cached:
                         raise UnsettledTurn(
@@ -6477,6 +6508,15 @@ class ToolDispatcher:
             and (self._tool_catalog_permission is None or self._tool_catalog_permission(reader))
         )
 
+    def _focused_patch_range_reader(self, entries, receipts):
+        reader, source = self._resolve_tool("read_file_ranges", entries)
+        return (
+            self._is_tool_allowed("read_file_ranges") and _is_builtin_range_reader(reader)
+            and self._local_read_eligible(reader, source, receipts)
+            and getattr(reader.handler.__self__, "worker_checkout", None) is receipts.worker.checkout
+            and (self._tool_catalog_permission is None or self._tool_catalog_permission(reader))
+        )
+
     @staticmethod
     def _focused_anchor_message(message, locations):
         message += (
@@ -6492,8 +6532,19 @@ class ToolDispatcher:
         if not isinstance(receipts, RecordedWorkerTurn):
             return None
         if (isinstance(error, PatchRevisionRequired)
-                and receipts.opened.get("host_tool_validation") != FOCUSED_PATCH_REVISION_POLICY):
+                and receipts.opened.get("host_tool_validation") not in FOCUSED_PATCH_REVISION_POLICIES):
             return None
+        if isinstance(error, PatchSourceRevisions):
+            if (not self._focused_patch_range_reader(entries, receipts) or not all(
+                receipts.focused_edit_read_candidate(step, call, path, reason=FOCUSED_REVISION_READ) for path in error.paths
+            )):
+                return None
+            message = (
+                "Several patch sources require their current revisions. No edit was applied. "
+                f"Use one standalone read_file_ranges call with one range per source: {json.dumps(error.paths)}. "
+                "Then submit the complete patch with the refreshed revisions."
+            )
+            return {**tool_failure(FOCUSED_REVISION_READ, message), "focused_read_paths": list(error.paths)}
         if isinstance(error, (StaleProposalRevision, PatchRevisionRequired)):
             reason = FOCUSED_REVISION_READ
         elif isinstance(error, PatchAnchorMismatch):
@@ -7786,7 +7837,17 @@ class ToolDispatcher:
                         checkout = receipts.worker.checkout if isinstance(receipts, RecordedWorkerTurn) else None
                         if not receipts or not receipts.step_scoped or batch.worker_checkout is not checkout:
                             raise ValueError("The patch requires its recorded workspace binding")
-                        plan, review = await asyncio.to_thread(batch.prepare, execution_arguments)
+                        if (isinstance(receipts, RecordedWorkerTurn)
+                                and receipts.opened.get("host_tool_validation") == BATCH_PATCH_REVISION_POLICY
+                                and receipts.may_offer_focused_edit_read(step, reason=FOCUSED_REVISION_READ)
+                                and self._focused_edit_reader(tool_entries, receipts)
+                                and self._focused_patch_range_reader(tool_entries, receipts)):
+                            from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+
+                            plan, review = await asyncio.to_thread(batch.prepare, execution_arguments,
+                                                                  revision_read_limit=READ_FILE_RANGES_LIMIT)
+                        else:
+                            plan, review = await asyncio.to_thread(batch.prepare, execution_arguments)
                         if not receipts.allows_patch_targets(review.files):
                             raise ValueError("Patch targets are outside the admitted workspace scope")
                     except (OSError, ValueError, RuntimeError) as exc:

@@ -970,6 +970,7 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
     "zero-anchor", "zero-stale-restart", "zero-disabled", "zero-different-path",
     "zero-missing-restart", "zero-missing-disabled", "zero-missing-different-path", "zero-missing-unowned",
     "zero-blob-revision",
+    "zero-multi-revision-restart", "zero-multi-revision-duplicate", "zero-multi-revision-different-path",
 ])
 def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -986,13 +987,15 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     (origin / "other.txt").write_text(other_text)
     zero_opening = case.startswith("zero-")
     phase_offset = 2 if zero_opening else 0
-    different_path = case.endswith("different-path")
+    multi_revision = case.startswith("zero-multi-revision-")
+    duplicate = case.endswith("duplicate")
+    different_path = case.endswith("different-path") or duplicate
     missing = case.startswith("zero-missing-")
     blob_revision = case == "zero-blob-revision"
     unowned = case == "zero-missing-unowned"
-    stale = missing or blob_revision or case.startswith("stale-") or case == "zero-stale-restart"
+    stale = missing or multi_revision or blob_revision or case.startswith("stale-") or case == "zero-stale-restart"
     batch_anchor = case.startswith("batch-anchor")
-    batch_edit = missing or blob_revision or batch_anchor or case in {"stale-batch", "stale-restart", "stale-disabled"}
+    batch_edit = missing or multi_revision or blob_revision or batch_anchor or case in {"stale-batch", "stale-restart", "stale-disabled"}
     disabled = case.endswith("disabled")
     other_edit = {
         "path": "other.txt", "expected_revision": byte_revision(other_text.encode()),
@@ -1032,6 +1035,11 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 assert "read_file_lines" not in catalog
                 if zero_opening:
                     assert set(catalog) == {"edit_file", "patch_file", "patch_files"}
+                if multi_revision:
+                    first = {**other_edit, "expected_revision": "sha256:" + "f" * 64}
+                    second = assigned_edit(None)
+                    del second["expected_revision"]
+                    return "stale", "patch_files", {"files": [first, second]}
                 if missing:
                     target = assigned_edit(None)
                     if disabled:
@@ -1057,6 +1065,15 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 pair = fixture.native_feedback(messages, "stale")
                 assert (checkout / "other.txt").read_text() == other_text
                 assert (checkout / "assigned.txt").read_text().splitlines()[1] == "Exact existing anchor."
+                if multi_revision:
+                    assert "One read_file_lines call" not in pair[-1][1] and "read_file_lines" not in catalog
+                    ranges = catalog["read_file_ranges"]["properties"]["ranges"]
+                    assert ranges["minItems"] == ranges["maxItems"] == 2
+                    assert ranges["items"]["properties"]["path"]["enum"] == ["other.txt", "assigned.txt"]
+                    path = "other.txt" if duplicate else "reference.txt" if different_path else "assigned.txt"
+                    return "reopened", "read_file_ranges", {"ranges": [
+                        {"path": "other.txt", "offset": 1, "limit": 1}, {"path": path, "offset": 2, "limit": 1},
+                    ]}
                 if unowned:
                     assert "outside the admitted worktree scope" in pair[-1][1]
                     assert "read_file_lines" not in catalog
@@ -1078,13 +1095,20 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 assert catalog["read_file_lines"]["properties"]["path"]["enum"] == ["assigned.txt"]
                 path = "other.txt" if different_path else "assigned.txt"
                 return "reopened", "read_file_lines", {"path": path, "offset": 2, "limit": 1}
-            assert "read_file_lines" not in catalog
+            assert "read_file_lines" not in catalog and "read_file_ranges" not in catalog
             if different_path:
                 assert not fixture.native_feedback(messages, "reopened")
                 return "NEEDS_ESCALATION: The attempt to read a different file was rejected."
             if step == 5:
                 pair = fixture.native_feedback(messages, "reopened")
                 read = json.loads(pair[-1][1])
+                if multi_revision:
+                    first, second = read["results"]
+                    assert first["lines"] == ["1|Another file in the ordinary workspace."]
+                    assert second["lines"] == ["2|Exact existing anchor."]
+                    return "fixed", "patch_files", {"files": [
+                        {**other_edit, "expected_revision": first["revision"]}, assigned_edit(second["revision"]),
+                    ]}
                 assert read["lines"] == ["2|Exact existing anchor."]
                 if stale:
                     return revision_edit("fixed", read["revision"])
@@ -1110,7 +1134,9 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                            + f"focused_anchor_read_retry={str(case not in {'disabled', 'zero-disabled'}).lower()}\n"
                            f"focused_revision_read_retry={str(not (stale and disabled)).lower()}\n"
                            f"focused_batch_anchor_read_retry={str(case != 'batch-anchor-disabled').lower()}\n"
-                           "[wairu.subagents]\nrequired_edit_retry_turns=1\nmax_tool_rounds_per_iteration=5\n")
+                           "focused_batch_revision_read_retry=true\n"
+                           "[wairu.subagents]\nrequired_edit_retry_turns=1\nmax_tool_rounds_per_iteration=5\n"
+                           + ("[wairu.plugins.files]\nbatch_reads=true\n" if multi_revision else ""))
         checkout = tmp_path / "writer"
 
         def cli(*args, cut=False):
@@ -1118,7 +1144,11 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 host, [*flags[:2], *args], {**env, **({"CUT_FOCUSED_READ": cut} if cut else {})}, origin, 60,
             )
             assert not expired and not script.failures, (error.decode(), script.failures, output.decode())
-            return code, json.loads(output) if output else None, error.decode()
+            try:
+                result = json.loads(output) if output else None
+            except json.JSONDecodeError as exc:
+                raise AssertionError((args, output.decode(), error.decode())) from exc
+            return code, result, error.decode()
 
         code, assignment, error = cli("worktree", "create", str(checkout), "--target", "main",
                                       "--owns", "other.txt", *([] if unowned else ["--owns", "assigned.txt"]))
@@ -1130,7 +1160,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                                   "--require-edit", "1", cut=repair if restart else False)
         if restart:
             assert code == -signal.SIGKILL and len(script.requests) == 3 - phase_offset
-            option = "focused_batch_anchor_read_retry" if batch_anchor else f"{repair}_retry"
+            option = ("focused_batch_revision_read_retry" if multi_revision else
+                      "focused_batch_anchor_read_retry" if batch_anchor else f"{repair}_retry")
             profile.write_text(profile.read_text().replace(f"{option}=true", f"{option}=false"))
             _, [batch], _ = cli("swarm", "list")
             _, recovery, _ = cli("swarm", "recovery", batch["id"])

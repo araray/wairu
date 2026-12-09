@@ -1190,6 +1190,7 @@ class SubagentRunner:
                     focused_anchor_read_retry=(protocol or {}).get("focused_anchor_read_retry", True),
                     focused_batch_anchor_read_retry=(protocol or {}).get("focused_batch_anchor_read_retry", True),
                     focused_revision_read_retry=(protocol or {}).get("focused_revision_read_retry", True),
+                    focused_batch_revision_read_retry=(protocol or {}).get("focused_batch_revision_read_retry", True),
                     retry_buffered_once=retry_buffered,
                     retry_argument_at_boundary=(False if retrying_boundary_argument else
                                                 (protocol or {}).get("worker_retry_argument_at_boundary", True)))

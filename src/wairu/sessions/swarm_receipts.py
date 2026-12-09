@@ -632,7 +632,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
                         return {"dispatch_state": SAVED_DRAFT_FEEDBACK}
                 except (KeyError, TypeError, ValueError):
                     return None
-                if turn.focused_edit_read_path(step + 1):
+                if turn.focused_edit_read_paths(step + 1):
                     return {"dispatch_state": SAVED_TOOL_REQUEST}
             if (turn.checked_summary and turn.checked_summary[0] == step + 1
                     and turn.inflight is None and not (turn.cancelled or turn.pending_provider_retry

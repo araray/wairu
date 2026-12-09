@@ -47,10 +47,12 @@ from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WorkerCheckout, required_edit_members
 from wairu.sessions.tool_outcomes import (
+    BATCH_PATCH_REVISION_POLICY,
     FOCUSED_ANCHOR_READ,
     FOCUSED_REVISION_READ,
     FAILED_DRAFT_CUTOFF_REPAIR_POLICIES,
     FOCUSED_PATCH_REVISION_POLICY,
+    FOCUSED_PATCH_REVISION_POLICIES,
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
@@ -454,7 +456,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 or body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds")) is None
             ):
                 raise ValueError("A focused revision read requires an admitted Lite read allowance")
-            if body.get("host_tool_validation") == FOCUSED_PATCH_REVISION_POLICY and (
+            if body.get("host_tool_validation") in FOCUSED_PATCH_REVISION_POLICIES and (
                 body.get("focused_revision_read_retry") is not True or self.worker.engine is not None
                 or self.worker.checkout is None
             ):
@@ -791,22 +793,33 @@ class RecordedWorkerTurn(CodingReceipts):
             return False
         return any(isinstance(row, dict) and row.get("path") == path for row in arguments["files"])
 
-    def focused_edit_read_path(self, step: int) -> str | None:
+    def focused_edit_read_paths(self, step: int) -> tuple[str, ...]:
         if not step:
-            return None
+            return ()
         calls = self.steps.get(step - 1, {}).get("calls", [])
         if len(calls) != 1:
-            return None
+            return ()
         call = calls[0]
         key = self.call_key(step - 1, call["id"])
         result = self.results.get(key, {}).get("result", {})
         code = result.get("error_code")
         if result.get("success") is not False or code not in {FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ}:
-            return None
+            return ()
+        if "focused_read_paths" in result:
+            from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+
+            paths = result["focused_read_paths"]
+            if (self.opened.get("host_tool_validation") != BATCH_PATCH_REVISION_POLICY
+                    or call["name"] != PATCH_FILES or code != FOCUSED_REVISION_READ or not isinstance(paths, list)
+                    or not 2 <= len(paths) <= READ_FILE_RANGES_LIMIT
+                    or not all(self.focused_edit_read_candidate(step - 1, call, path, reason=code) for path in paths)
+                    or len(set(paths)) != len(paths)):
+                raise ValueError("Invalid recorded scope for batched patch revision recovery")
+            return tuple(paths)
         path = result.get("focused_read_path")
         if code == FOCUSED_ANCHOR_READ and call["name"] in {"patch_file", "edit_file"}:
             path = call["arguments"].get("path")
-        return path if self.focused_edit_read_candidate(step - 1, call, path, reason=code) else None
+        return (path,) if self.focused_edit_read_candidate(step - 1, call, path, reason=code) else ()
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
@@ -816,6 +829,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    native_argument_repair_scope="selected", retry_buffered_once=False,
                    retry_argument_at_boundary=False, focused_anchor_read_retry=True, focused_revision_read_retry=True,
                    focused_batch_anchor_read_retry=True,
+                   focused_batch_revision_read_retry=True,
                    required_edit_opening_read_rounds=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
@@ -839,6 +853,11 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.focused_batch_anchor_read_retry must be a boolean")
         if type(focused_revision_read_retry) is not bool:
             raise ValueError("wairu.protocol.focused_revision_read_retry must be a boolean")
+        if type(focused_batch_revision_read_retry) is not bool:
+            raise ValueError("wairu.protocol.focused_batch_revision_read_retry must be a boolean")
+        validation_policy = HOST_TOOL_VALIDATION_POLICY
+        if focused_revision_read_retry and focused_edits and self.worker.engine is None and self.worker.checkout is not None:
+            validation_policy = BATCH_PATCH_REVISION_POLICY if focused_batch_revision_read_retry else FOCUSED_PATCH_REVISION_POLICY
         context = {}
         if self.worker.compaction:
             from wairu.sessions.coding_handoff import handoff_pin
@@ -864,9 +883,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 context["history_handoff"] = pin
         await self.add(
             "turn.opened", "", version=self._receipt_version(),
-            host_tool_validation=(FOCUSED_PATCH_REVISION_POLICY if (
-                focused_revision_read_retry and focused_edits and self.worker.engine is None and self.worker.checkout is not None
-            ) else HOST_TOOL_VALIDATION_POLICY),
+            host_tool_validation=validation_policy,
             **({
                 "repeated_tool_failure": REPEATED_TOOL_FAILURE_POLICY,
                 "record_buffered_finish_reason": True,
