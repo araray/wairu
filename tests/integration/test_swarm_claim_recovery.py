@@ -235,7 +235,7 @@ def test_swarm_research_inventory_groups_exact_findings_across_workers(tmp_path)
         assert b"Unknown member in this swarm" in run(*command, "--member", "3", expect=2)
         receipt = report["findings"][0]["observations"][0]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        with journal.transaction() as db:
+        with journal.transaction(write=True) as db:
             db.execute("UPDATE events SET digest=? WHERE stream=? AND seq=?",
                        ("0" * 64, receipt["turn_id"], receipt["receipt"]))
         assert b"tool result receipt failed verification" in run(*command, expect=2)
