@@ -8923,6 +8923,25 @@ Set `research_max_report_items` and `research_report_page_bytes` under
 `[wairu.plugins.web]` to bound the count and UTF-8 size. Pages keep items
 whole. If one is too large, the reply says how many bytes it needs.
 
+To keep a checked copy of a completed job, use llmcore's operator CLI.
+Set `STORE` to the job's private session directory under
+`wairu.research.host_store_dir`. Wairu names that directory with the
+SHA-256 of the full session ID. Set `CONFIG` to the TOML with the
+research profile used for the job.
+
+```bash
+/av/venvs/wairu/bin/python -m llmcore.research --store "$STORE" --config "$CONFIG" report "$JOB"
+/av/venvs/wairu/bin/python -m llmcore.research --store "$STORE" --config "$CONFIG" validate-report "$JOB" --draft-sha256 "$DIGEST"
+/av/venvs/wairu/bin/python -m llmcore.research --store "$STORE" --config "$CONFIG" read-validated-report "$JOB" "$DIGEST"
+```
+
+Review the draft and copy its `report_sha256` into `DIGEST`.
+Validation checks the archived evidence and saves that exact draft with
+a receipt. If the draft changed, review the fresh report and use its
+digest. Reopening the saved copy checks its hash and works offline.
+Claims marked `unverified` keep their label, and `not_observed` claims
+retain the list of examined sources.
+
 Grant the host tools explicitly to Swarm reviewers through
 `[wairu.subagents]`. When `allow_tools` is set, it must include the
 research tools you grant. A recorded batch pins the web policy with its
