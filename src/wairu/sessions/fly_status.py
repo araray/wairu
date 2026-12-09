@@ -14,6 +14,7 @@ from wairu.sessions.fly_checkpoint import (
     read_fly_checkpoint,
     select_fly_checkpoint,
 )
+from wairu.sessions.research_context import RESEARCH_CONTEXT_LIMIT
 from wairu.sessions.research_delivery import RESEARCH_DELIVERY_PHASE
 from wairu.sessions.research_run import describe_lite_planning_context, read_lite_research_plan
 from wairu.sessions.usage import format_estimated_cost, format_reported_fees, nonnegative_usd
@@ -97,6 +98,11 @@ def _checkpoint_summary(state: dict, workspace: str, owner: str) -> dict:
         }
     if (plan := read_lite_research_plan(extra, session_id)) is not None and "context" in plan:
         summary["research_planning_context"] = plan["context"]
+    if summary["stop_reason"] == RESEARCH_CONTEXT_LIMIT:
+        limit = extra.get(RESEARCH_CONTEXT_LIMIT)
+        if not isinstance(limit, dict) or limit.keys() != {"input_tokens", "input_limit"}:
+            raise ValueError("Invalid research context limit")
+        summary[RESEARCH_CONTEXT_LIMIT] = {key: _counter(value) for key, value in limit.items()}
     return summary
 
 
@@ -162,6 +168,9 @@ def fly_checkpoint_rows(report: dict) -> list[tuple[str, str]]:
         rows.append(("Saved budget usage", f"${cost:.9f} USD"))
     if context := report.get("research_planning_context"):
         rows.append(("Research planning", describe_lite_planning_context(context)))
+    if limit := report.get(RESEARCH_CONTEXT_LIMIT):
+        rows.append(("Required research prompt", f"{limit['input_tokens']:,} estimated input tokens · "
+                      f"{limit['input_limit']:,} available"))
     if attempts := report.get("model_attempts"):
         counts = f"{attempts['started']:,} started · {attempts['without_usage']:,} without usage"
         rows.append(("Model attempts", counts))

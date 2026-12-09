@@ -41,6 +41,7 @@ from wairu.sessions.fly_checkpoint import (
     MAX_FLY_CHECKPOINT_BYTES, fly_checkpoint_workspace, read_fly_checkpoint, select_fly_checkpoint,
 )
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.research_context import RESEARCH_CONTEXT_LIMIT, ResearchContextLimit
 from wairu.sessions.research_delivery import RESEARCH_DELIVERY_PHASE
 from wairu.tui.components import display_error
 
@@ -164,7 +165,7 @@ def fly_command(
         )
     except KeyboardInterrupt:
         console.print("\n[yellow]Autonomous operation interrupted by user[/yellow]")
-    except AutonomousStartupError as exc:
+    except (AutonomousStartupError, ResearchContextLimit) as exc:
         console.print(Text(str(exc), style="red"))
         raise SystemExit(2) from None
     except Exception as e:
@@ -477,6 +478,7 @@ async def _run_autonomous(
         provider, model = _apply_persona_tier(persona, provider, model, cfg, explicit_pin=explicit_pin)
 
         research_brief = ""
+        recovered_passages = []
         research_checkpoint_extra = None
         if research and not dry_run:
             if state_mgr is None:
@@ -499,9 +501,12 @@ async def _run_autonomous(
                 excerpt_chars = research_config.get("recovered_evidence_excerpt_chars", 600)
                 if any(type(value) is not int or value < 0 for value in (max_passages, excerpt_chars)):
                     raise ValueError("Recovered evidence limits must be nonnegative integers.")
-                research_brief = research_evidence.resume_brief(
+                from wairu.sessions.research_receipt import render_recovered_passages
+
+                recovered_passages = research_evidence.resume_passages(
                     max_passages=max_passages, excerpt_chars=excerpt_chars,
                 )
+                research_brief = render_recovered_passages(recovered_passages)
 
         def require_darwin_admission(candidate):
             if state_mgr is None:
@@ -658,7 +663,7 @@ async def _run_autonomous(
         iteration_results: list[dict] = []  # collected for transcript export
         # Augmentation injected after tool approval — tells the LLM to
         # retry the tool that was previously pending.  Consumed once.
-        _tool_retry_augmentation = research_brief if use_wairu_solver else ""
+        _tool_retry_augmentation = ""
         stop_reason: str | None = None
 
         if state_mgr is not None:
@@ -796,9 +801,25 @@ async def _run_autonomous(
                             _tool_retry_augmentation = ""
 
                         # Run one iteration
-                        result = await session.run_iteration(
-                            prompt_augmentation=prompt_augmentation,
-                        )
+                        try:
+                            result = await session.run_iteration(
+                                prompt_augmentation=prompt_augmentation,
+                                **({"recovered_passages": recovered_passages} if recovered_passages else {}),
+                            )
+                        except ResearchContextLimit as exc:
+                            await state_mgr.checkpoint(
+                                session_id=session.session_id, iteration=iteration, phase="stopped",
+                                extra={"checkpoint_phase": "stopped", "stop_reason": RESEARCH_CONTEXT_LIMIT,
+                                       RESEARCH_CONTEXT_LIMIT: exc.checkpoint()},
+                            )
+                            raise
+                        recovered_passages = []
+                        if context := result.get("research_iteration_context"):
+                            if context["recovered_passages"] < context["available_passages"]:
+                                progress.print(
+                                    f"Recovered study context includes {context['recovered_passages']} of "
+                                    f"{context['available_passages']} passages. The saved evidence is intact."
+                                )
 
                         iteration += 1
                         total_cost += result.get("cost", 0.0)

@@ -113,10 +113,12 @@ def test_over_context_plan_is_skipped_without_an_attempt_and_recovers_as_skipped
         report = root / "report.md"
         result = subprocess.run([*command, "--depth", "medium", "--max-iterations", "1", "--output", str(report)],
                                 cwd=root, env=env, capture_output=True, text=True, timeout=35)
-        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.returncode == 2 and not provider.requests and not report.exists(), result.stdout + result.stderr
         assert "Research planning skipped. Prompt exceeds the configured input cap" in result.stdout
-        assert len(provider.requests) == 1 and not provider.failures
-        extra = checkpoint(env)["extra"]
+        assert "required research prompt" in result.stdout
+        blocked = checkpoint(env)
+        assert blocked["iteration"] == 0 and blocked["phase"] == "stopped"
+        extra = blocked["extra"]
         assert "darwin_model_attempts" not in extra
         skipped = extra["research_lite_plan"]
         assert skipped["steps"] == [] and skipped["context"]["decision"] == "input_cap"
@@ -125,14 +127,17 @@ def test_over_context_plan_is_skipped_without_an_attempt_and_recovers_as_skipped
         status = subprocess.run([*CLI, "--config", str(profile), "status", "--fly", "--json"], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=25)
         assert status.returncode == 0, status.stdout + status.stderr
-        assert json.loads(status.stdout)["research_planning_context"] == skipped["context"]
-        assert TOPIC not in status.stdout
+        status = json.loads(status.stdout)
+        assert status["research_planning_context"] == skipped["context"]
+        assert status["stop_reason"] == "research_context_limit"
+        assert status["research_context_limit"]["input_limit"] == 32
+        assert TOPIC not in json.dumps(status)
 
         profile.write_text(original)
-        resumed = subprocess.run([*command, "--resume", "--max-iterations", "2"], cwd=root, env=env,
+        resumed = subprocess.run([*command, "--resume"], cwd=root, env=env,
                                  capture_output=True, text=True, timeout=35)
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
-        assert len(provider.requests) == 2 and checkpoint(env)["extra"]["research_lite_plan"] == skipped
+        assert len(provider.requests) == 1 and checkpoint(env)["extra"]["research_lite_plan"] == skipped
         assert all("Current plan:" not in prompts(request) for request in provider.requests)
 
 

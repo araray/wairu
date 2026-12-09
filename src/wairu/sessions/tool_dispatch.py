@@ -3377,6 +3377,7 @@ class ToolDispatcher:
         response_repair_instruction: str = "",
         request_guidance: str | None = None,
         spec_workflow_scope: dict | None = None,
+        research_response_reserve: int | None = None,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -3501,6 +3502,8 @@ class ToolDispatcher:
             if any(output_options.get(key) != value for key, value in retry_options.items()):
                 raise UnsettledTurn("reasoning_limit_unavailable", "The context retry route requires different output-limit parameters")
         route_options.update(output_options)
+        if research_response_reserve is not None:
+            route_options["response_token_reserve"] = research_response_reserve
         if worker_turn:
             from wairu.sessions.swarm_compaction import worker_context_reserves
 

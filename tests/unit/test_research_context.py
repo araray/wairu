@@ -6,7 +6,11 @@ from llmcore.context.budgeting import ContextReserves, ContextWindowEvidence
 from llmcore.exceptions import RequiredContextOverflow
 from llmcore.models import Message, Role
 
-from wairu.sessions.research_context import prepare_research_planning_context
+from wairu.sessions.research_context import (
+    ResearchContextLimit,
+    fit_research_iteration_prompt,
+    prepare_research_planning_context,
+)
 from wairu.sessions.research_run import LITE_RESEARCH_PLAN, read_lite_research_plan, seal_lite_research_plan
 
 
@@ -49,3 +53,31 @@ def test_lite_plan_reads_older_versions_and_validates_private_context():
                                                      "model_window": 2048, "wairu_input_limit": 32,
                                                      "output_tokens": 0, "safety_margin_tokens": 0,
                                                      "window_source": "configured_fallback", "private_text": "goal input"})
+
+
+async def test_research_iteration_fits_complete_passages_after_removing_optional_background():
+    async def preview(query, *, system_message, **options):
+        assert options["local_only"] and options["response_token_reserve"] == 30
+        return {
+            "final_token_count": len(system_message) + len(query),
+            "available_context_tokens": 100,
+            "prepared_messages": [{"role": "system", "content": system_message}, {"role": "user", "content": query}],
+        }
+
+    def render_system(background):
+        return "Keep the primary constraints." + (" Previous research context." if background else "")
+
+    passages = ["A much larger older passage. " * 5, "A current exact passage."]
+
+    async def render(count, background):
+        return render_system(background), "Find the result. " + (" ".join(passages[-count:]) if count else "")
+
+    llm = SimpleNamespace(preview_context_for_chat=preview, default_context_reserves=ContextReserves(30, 5))
+    result = await fit_research_iteration_prompt(llm, "fixture", "model", input_limit=75, passages=2, render=render)
+    assert result.system == render_system(False) and result.query == "Find the result. " + passages[1]
+    assert result.passages == 1 and not result.includes_background
+
+    with pytest.raises(ResearchContextLimit) as blocked:
+        await fit_research_iteration_prompt(llm, "fixture", "model", input_limit=10, passages=2, render=render)
+    assert blocked.value.checkpoint() == {"input_tokens": len(render_system(False)) + len("Find the result. "),
+                                         "input_limit": 10}

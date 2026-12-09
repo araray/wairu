@@ -341,7 +341,8 @@ main()
             assert json.loads(checkpoint.read_bytes())["phase"] == "stopped"
 
 
-def test_installed_research_resumes_with_evidence_captured_before_iteration_commit(tmp_path):
+@pytest.mark.parametrize("trim", [False, True], ids=["full-brief", "budgeted-brief"])
+def test_installed_research_resumes_with_evidence_captured_before_iteration_commit(tmp_path, trim):
     from threading import Event
 
     root = tmp_path / "workspace"
@@ -349,6 +350,8 @@ def test_installed_research_resumes_with_evidence_captured_before_iteration_comm
     source = root / "edition.pdf"
     source.write_bytes(b"Imported edition fixture")
     excerpt = "The measured yield was 317 kilograms."
+    archive_marker = "Archived results outside the new measurement."
+    old_excerpt = archive_marker + " unrelated" * 4200 if trim else ""
     topic = "Report the figure in the imported edition."
     held, release = Event(), Event()
     script = Script()
@@ -356,7 +359,7 @@ def test_installed_research_resumes_with_evidence_captured_before_iteration_comm
     def answer(body):
         if len(script.requests) == 1:
             assert any(tool["function"]["name"] == "research_search" for tool in body["tools"])
-            return "study-search", "research_search", {"query": "measured yield", "top_k": 1}
+            return "study-search", "research_search", {"query": "measured yield", "top_k": 2 if trim else 1}
         if len(script.requests) == 2:
             assert any(
                 message["role"] == "tool" and excerpt in message["content"] for message in body["messages"]
@@ -370,6 +373,7 @@ def test_installed_research_resumes_with_evidence_captured_before_iteration_comm
             return block
         wire = json.dumps(body)
         assert "Recovered research passages" in wire and excerpt in wire
+        assert archive_marker not in wire
         return f"Final Answer: {excerpt}"
 
     script.answer = answer
@@ -381,6 +385,7 @@ from wairu.plugins.builtin.research import ResearchPlugin
 
 path = Path(sys.argv.pop(1))
 excerpt = sys.argv.pop(1)
+old_excerpt = sys.argv.pop(1)
 original = ResearchPlugin.initialize
 
 class Corpus:
@@ -399,7 +404,7 @@ async def ensure(self):
     return self._corpus_override
 
 def project(self, hits):
-    return [{
+    recent = {
         "source_id": "src-edition",
         "url": str(path),
         "chunk_id": "edition:p3:1",
@@ -410,7 +415,13 @@ def project(self, hits):
             "format": "pdf", "observed_at": "2026-11-24T12:00:00+00:00", "pages": [3, 3],
             "excerpt_sha256": sha256(excerpt.encode()).hexdigest(), "retrieval_method": "hybrid",
         },
-    }], 0
+    }
+    if not old_excerpt:
+        return [recent], 0
+    older = dict(recent, chunk_id="edition:p2:1", content=old_excerpt,
+                 provenance=dict(recent["provenance"], pages=[2, 2],
+                                 excerpt_sha256=sha256(old_excerpt.encode()).hexdigest()))
+    return [older, recent], 0
 
 ResearchPlugin.initialize = initialize
 ResearchPlugin._ensure_corpus = ensure
@@ -422,7 +433,7 @@ main()
         env, _ = replacement.configure("wairu", tmp_path, base)
         env["NO_PROXY"] = "127.0.0.1"
         profile = tmp_path / "wairu.toml"
-        profile.write_text(profile.read_text() + "\n[wairu.research]\ningest=true\n")
+        profile.write_text(profile.read_text() + "\n[wairu.research]\ningest=true\nrecovered_evidence_excerpt_chars=50000\n")
         evidence, report = root / "evidence.json", root / "report.md"
         options = ["--config", str(profile), "research"]
 
@@ -432,7 +443,7 @@ main()
             )
 
         with subprocess.Popen(
-            [sys.executable, "-c", corpus_fixture, str(source), excerpt, *options, topic,
+            [sys.executable, "-c", corpus_fixture, str(source), excerpt, old_excerpt, *options, topic,
              "--depth", "shallow", "--engine", "lite", "--max-iterations", "1",
              "--evidence-output", str(evidence), "--output", str(report)],
             cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -450,7 +461,9 @@ main()
         before = state.read_bytes()
         checkpoint = json.loads(before)
         assert checkpoint["iteration"] == 0
-        [passage] = checkpoint["extra"]["research_evidence"]["passages"]
+        passages = checkpoint["extra"]["research_evidence"]["passages"]
+        assert len(passages) == (2 if trim else 1)
+        passage = passages[-1]
         assert passage["excerpt"] == excerpt and passage["pages"] == [3, 3]
         assert not report.exists() and not evidence.exists()
         refused = invoke("A different topic", "--resume")
@@ -461,11 +474,15 @@ main()
         assert limited.returncode == 0 and "Cost limit reached" in limited.stdout
         assert len(script.requests) == 2 and state.read_bytes() == before
         source.unlink()
+        if trim:
+            profile.write_text(profile.read_text() + "\n[wairu.context]\nmax_context_tokens=3500\n")
         result = invoke(topic, "--resume")
         assert result.returncode == 0, result.stdout + result.stderr
         assert len(script.requests) == 3 and not script.failures
         receipt = verify_research_receipt(evidence)
-        assert receipt["passages"] == [passage]
+        assert receipt["passages"] == passages
+        if trim:
+            assert "includes 1 of 2 passages" in result.stdout
         assert excerpt in report.read_text() and receipt["sha256"] in report.read_text()
         assert json.loads(state.read_bytes())["phase"] == "stopped"
         earlier_receipt = evidence.read_bytes()

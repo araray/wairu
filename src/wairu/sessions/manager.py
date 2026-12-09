@@ -2082,7 +2082,7 @@ class AutonomousSession:
     # Iteration loop
     # ------------------------------------------------------------------
 
-    async def run_iteration(self, prompt_augmentation: str = "") -> dict:
+    async def run_iteration(self, prompt_augmentation: str = "", *, recovered_passages: list[dict] | None = None) -> dict:
         """
         Run one iteration of the cognitive cycle.
 
@@ -2120,9 +2120,16 @@ class AutonomousSession:
                     prompt_augmentation=prompt_augmentation,
                 )
             elif self._llmcore is not None:
-                result = await self._run_llmcore_iteration(
-                    prompt_augmentation=prompt_augmentation,
-                )
+                from wairu.sessions.research_context import ResearchContextLimit
+
+                try:
+                    result = await self._run_llmcore_iteration(
+                        prompt_augmentation=prompt_augmentation,
+                        **({"recovered_passages": recovered_passages} if recovered_passages else {}),
+                    )
+                except ResearchContextLimit:
+                    self._iteration -= 1
+                    raise
             else:
                 # No LLM configured at all — do not emit silent empty
                 # iterations that look like progress.  Surface it loudly and
@@ -3021,7 +3028,9 @@ class AutonomousSession:
         except (TypeError, ValueError):
             return 0.0
 
-    async def _run_llmcore_iteration(self, prompt_augmentation: str = "") -> dict:
+    async def _run_llmcore_iteration(
+        self, prompt_augmentation: str = "", *, recovered_passages: list[dict] | None = None,
+    ) -> dict:
         """Run a real cognitive iteration using LLMCore.chat().
 
         If ContextSynthesizer is available, uses it to build a rich
@@ -3036,28 +3045,37 @@ class AutonomousSession:
             prompt_augmentation: Optional solver-provided text to prepend
                 to the iteration prompt.
         """
-        # Build system prompt — use synthesizer if available
-        system_prompt = await self._build_system_prompt()
+        turn_options = {}
+        if self._research_flag:
+            from wairu.sessions.research_context import fit_research_iteration_prompt
+            from wairu.sessions.research_receipt import render_recovered_passages
 
-        # W2: per-iteration prompt from the "wairu/fly/iteration" spell.
-        # The conditional sections are computed EXACTLY as the historical
-        # f-string composition (grimoire has no conditionals): the solver
-        # augmentation block and the plan block carry their own trailing
-        # blank lines when present and are empty strings otherwise.
-        augmentation_section = f"{prompt_augmentation}\n\n" if prompt_augmentation else ""
-        if self._plan:
-            plan_text = "\n".join(f"  {i + 1}. {s}" for i, s in enumerate(self._plan))
-            plan_block = f"Current plan:\n{plan_text}\n\n"
+            passages = recovered_passages or []
+            system_prompts: dict[bool, str] = {}
+
+            async def render(count: int, include_background: bool):
+                if include_background not in system_prompts:
+                    system_prompts[include_background] = await self._build_system_prompt(
+                        include_synthesized=include_background,
+                    )
+                brief = render_recovered_passages(passages[-count:]) if count else ""
+                augmentation = "\n\n".join(filter(None, (brief, prompt_augmentation)))
+                return system_prompts[include_background], self._render_iteration_prompt(
+                    augmentation, include_plan=include_background,
+                )
+
+            fitted = await fit_research_iteration_prompt(
+                self._llmcore, self.provider, self.model,
+                input_limit=self._max_context_tokens(), passages=len(passages), render=render,
+            )
+            system_prompt, iteration_prompt = fitted.system, fitted.query
+            turn_options["research_response_reserve"] = fitted.response_reserve
+            context = {"recovered_passages": fitted.passages, "available_passages": len(passages),
+                       "background_included": fitted.includes_background}
         else:
-            plan_block = ""
-        iteration_prompt = self._require_grimoire_runtime().render(
-            "wairu/fly/iteration",
-            augmentation_section=augmentation_section,
-            goal=self.goal,
-            iteration=str(self._iteration),
-            max_iterations=str(self.max_iterations),
-            plan_block=plan_block,
-        )
+            system_prompt = await self._build_system_prompt()
+            iteration_prompt = self._render_iteration_prompt(prompt_augmentation)
+            context = None
 
         # ── Run the chat + tool-dispatch loop via the shared dispatcher ──
         # The dispatcher owns the chat → tool_calls → execute → feed-back loop
@@ -3074,7 +3092,7 @@ class AutonomousSession:
                 except Exception as e:
                     logger.debug("Tool refresh failed (non-fatal): %s", e)
 
-            turn = await self._tool_dispatcher.run_turn(iteration_prompt, system_prompt)
+            turn = await self._tool_dispatcher.run_turn(iteration_prompt, system_prompt, **turn_options)
             response_text = turn.response_text
             tools_executed = turn.tools_executed
             pending_approvals = turn.pending_approvals
@@ -3148,6 +3166,8 @@ class AutonomousSession:
             }
             if pending_approvals:
                 result_dict["pending_tool_approval"] = pending_approvals
+            if context is not None:
+                result_dict["research_iteration_context"] = context
             return result_dict
 
         except Exception as e:
@@ -3250,7 +3270,21 @@ class AutonomousSession:
         # ``pending_tool_approval`` so the UI layer can prompt.
         return False
 
-    async def _build_system_prompt(self) -> str:
+    def _render_iteration_prompt(self, augmentation: str, *, include_plan: bool = True) -> str:
+        plan_block = ""
+        if include_plan and self._plan:
+            plan_text = "\n".join(f"  {i + 1}. {step}" for i, step in enumerate(self._plan))
+            plan_block = f"Current plan:\n{plan_text}\n\n"
+        return self._require_grimoire_runtime().render(
+            "wairu/fly/iteration",
+            augmentation_section=f"{augmentation}\n\n" if augmentation else "",
+            goal=self.goal,
+            iteration=str(self._iteration),
+            max_iterations=str(self.max_iterations),
+            plan_block=plan_block,
+        )
+
+    async def _build_system_prompt(self, *, include_synthesized: bool = True) -> str:
         """Build the system prompt, using ContextSynthesizer if available.
 
         The static base text is the ``wairu/fly/system`` spell rendered
@@ -3269,7 +3303,7 @@ class AutonomousSession:
         prompt = static_prompt
 
         # Context synthesis
-        if self._context_synthesizer is not None:
+        if include_synthesized and self._context_synthesizer is not None:
             try:
                 ctx = await self._context_synthesizer.synthesize(
                     current_task=self.goal,
