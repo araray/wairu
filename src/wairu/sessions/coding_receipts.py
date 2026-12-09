@@ -649,6 +649,7 @@ class CodingReceipts(JournalWriter):
         self.offloaded_feedback: dict[int, dict[str, Any]] = {}
         self.last_preflight: dict[str, Any] | None = None
         self.last_preflight_sequence: int | None = None
+        self.tool_schema_recovery: dict[str, Any] | None = None
         self.session_hook: str | None = None
         self.tool_stall: dict[str, Any] | None = None
         self.closed: dict[str, Any] | None = None
@@ -1018,6 +1019,10 @@ class CodingReceipts(JournalWriter):
                     or not (body.get("history_handoff") or body.get("compaction"))
                 ):
                     raise ValueError("Historical tool output requires an interactive handoff profile")
+            if "compact_tool_annotations" in body and (
+                version not in _INTERACTIVE_VERSIONS or body["compact_tool_annotations"] is not False
+            ):
+                raise ValueError("Invalid recorded tool annotation setting")
             if "shell_output_excerpt" in body and (
                 self.stream_category != "coding" or version == 1 or "output_reader" not in body
                 or type(body["shell_output_excerpt"]) is not int
@@ -1420,6 +1425,8 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded required-check reminder")
             self.check_reminder_step = step
         elif kind == "attempt.started":
+            if body.get("tool_schema_sequence") != (self.tool_schema_recovery or {}).get("sequence"):
+                raise ValueError("The model request changed its tool schema recovery binding")
             if self.check_checkpoint_candidate(body["step"]) is not None:
                 raise ValueError("The model request requires its early verification checkpoint")
             if self.check_finish_candidate(body["step"]) is not None:
@@ -1910,6 +1917,15 @@ class CodingReceipts(JournalWriter):
             self.compact_feedback[step] = projected
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
+        elif kind == "feedback.tool_schemas_compacted":
+            step = body.get("step")
+            if (
+                body.keys() != {"step", "preflight_sequence"} or type(step) is not int
+                or not self.can_compact_tool_annotations(step)
+                or body["preflight_sequence"] != self.last_preflight_sequence
+            ):
+                raise ValueError("Tool schema recovery requires a proved no-send after compacted feedback")
+            self.tool_schema_recovery = {**body, "sequence": sequence}
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.opened.get("verifier_only_run_command") and any(
                 call["name"] == "run_command" and not matches_scoped_verifier_call(self.opened, call)
@@ -3917,6 +3933,18 @@ class CodingReceipts(JournalWriter):
                 return False
         return True
 
+    def can_compact_tool_annotations(self, step: int) -> bool:
+        preflight = self.last_preflight or {}
+        return (
+            self.interactive and not self.planning and not self.budget_id and not self.reactive_context
+            and self.opened.get("compact_tool_annotations") is not False and self.tool_schema_recovery is None
+            and self.inflight is None and preflight.get("step") == step and not preflight.get("context_source")
+            and step in self.compact_feedback and preflight.get("compacted_feedback") is True
+            and (self.last_preflight_sequence or 0) > self.compact_sequences[step]
+            and self.pending_provider_retry is None and not (self.provider_attempt or {}).get("owner_retry_sequence")
+            and step not in self.steps
+        )
+
     def _has_complete_shell_output(self, step, call_id, *, all_streams=False):
         result = self.results[self.call_key(step, call_id)]["result"]
         artifacts = result.get("output_artifacts", {})
@@ -4714,6 +4742,7 @@ class CodingReceipts(JournalWriter):
             "session_hook": self.session_hook,
             "last_recovery_block": self.blocked,
             **({"last_context_preflight": self.last_preflight} if self.last_preflight else {}),
+            **({"tool_schema_recovery": self.tool_schema_recovery} if self.tool_schema_recovery else {}),
             **({"history_handoff": self.active_handoff} if self.active_handoff else {}),
             **({"context_pressure": self.context_pressure} if self.context_pressure else {}),
             **({"context_retry_target": self.opened["context_retry_target"]}

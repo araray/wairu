@@ -1561,6 +1561,14 @@ their saved `next_read` arguments. A later edit causes that continuation to fail
 resume after a second refusal reuses the saved compact feedback and the
 settled tool result.
 
+Recorded interactive Lite turns can also shorten the tool catalog when the
+compacted feedback still fails local preflight. Wairu keeps the tool names,
+the first sentence of each description, and every argument constraint. It
+omits top-level parameter descriptions and uses the shorter catalog for the
+rest of the turn, including after a restart. `wairu turn show TURN` reports
+the change under `tool_schema_recovery`. Set `compact_tool_annotations = false`
+under `[wairu.protocol]` to keep the full descriptions in new turns.
+
 In a new recording, `turn show` includes a zero-based `step` beside each
 provider call `id`. For example, a read at step 0 and an edit at step 1 may
 both be named `call_0` by the provider. Each has its own result, and the edit

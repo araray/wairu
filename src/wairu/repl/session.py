@@ -67,7 +67,7 @@ from wairu.sessions.coding_receipts import (
     verify_settled_history,
 )
 from wairu.sessions.correlation import correlation_scope
-from wairu.sessions.deferred_tools import tool_schema_budget_from_config
+from wairu.sessions.deferred_tools import compact_tool_annotations_from_config, tool_schema_budget_from_config
 from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
@@ -1646,7 +1646,8 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", *RESERVED_CHECK_FIELDS}
+            frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback",
+                           "compact_tool_annotations", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
@@ -2107,10 +2108,13 @@ class REPLSession:
             private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
-            offload = not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol"))
+            protocol = self._wairu_config_section("protocol")
+            if not planning and not compact_tool_annotations_from_config(protocol):
+                context_options["compact_tool_annotations"] = False
+            offload = not planning and offload_shell_feedback_from_config(protocol)
             if offload:
                 context_options["offload_shell_feedback"] = offload
-            file_offload = not planning and offload_file_feedback_from_config(self._wairu_config_section("protocol"))
+            file_offload = not planning and offload_file_feedback_from_config(protocol)
             if file_offload:
                 context_options["offload_file_feedback"] = file_offload
             if compaction and compaction.get("reactive"):

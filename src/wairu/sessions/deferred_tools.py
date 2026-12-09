@@ -24,6 +24,34 @@ def tool_schema_budget_from_config(section: object, *, override: int | None = No
     return budget
 
 
+def compact_tool_annotations_from_config(section: dict) -> bool:
+    enabled = section.get("compact_tool_annotations", True)
+    if type(enabled) is not bool:
+        raise ValueError("wairu.protocol.compact_tool_annotations must be a boolean")
+    return enabled
+
+
+def compact_tool_descriptions(tools):
+    """Keep each tool's opening sentence and all argument validation rules."""
+    compact = []
+    for tool in tools:
+        description, separator, _ = tool.description.partition(". ")
+        description += separator.rstrip()
+        fields = tool.parameters.get("properties")
+        parameters = tool.parameters
+        if isinstance(fields, dict) and fields:
+            properties = {
+                name: {key: value for key, value in schema.items() if key != "description"}
+                if isinstance(schema, dict) else schema
+                for name, schema in fields.items()
+            }
+            if properties != fields:
+                parameters = {**parameters, "properties": properties}
+        compact.append(tool.model_copy(update={"description": description, "parameters": parameters})
+                       if description != tool.description or parameters is not tool.parameters else tool)
+    return compact
+
+
 class DeferredTools:
     def __init__(
         self, definitions: list[ToolDefinition], allowed: Callable[[str], bool], *,

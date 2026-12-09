@@ -851,6 +851,9 @@ def test_history_handoff_and_scoped_output_replay_together(
     overflow.touch()
     assert "context_feedback_overflow" in _complete(workspace, [*profile, "--resume-turn", turn_id])
     assert len((workspace / "normalized.jsonl").read_text().splitlines()) == 1
+    replay.load()
+    recovery = replay.status()["tool_schema_recovery"]
+    assert recovery["step"] == 1 and recovery["preflight_sequence"] < recovery["sequence"]
     overflow.unlink()
     [locator] = replay.status()["tool_output"]
     expected = "Verified the retained bytes."
@@ -862,6 +865,9 @@ def test_history_handoff_and_scoped_output_replay_together(
     assert expected in _complete(workspace, [*profile, "--resume-turn", turn_id])
     assert (workspace / "checks").read_text() == "verifier ran\n"
     assert (workspace / "handlers").read_text().splitlines() == ["run_command", "read_tool_output"]
+    events = closed.journal.events(closed.workspace, "coding", turn_id, after=recovery["sequence"])
+    assert all(event["body"]["tool_schema_sequence"] == recovery["sequence"]
+               for event in events if event["kind"] == "attempt.started")
     wire = [json.loads(line) for line in (workspace / "normalized.jsonl").read_text().splitlines()]
     assert len(wire) == 3
     for messages in wire:
@@ -871,6 +877,8 @@ def test_history_handoff_and_scoped_output_replay_together(
         assert any(row["content"] == preview["text"] for row in messages)
         image = next(row for row in messages if row["id"] == "mixed-image")
         assert image["metadata"] == source.messages[-3].metadata
+    assert [row["tool_call_id"] for row in wire[1] if row["role"] == "tool"] == ["shell"]
+    assert [row["tool_call_id"] for row in wire[2] if row["role"] == "tool"] == ["shell", "range"]
 
     [second] = set(captures.glob("*.jsonl")) - previous_captures
     reopened = inspect_trace(second, include_context=True)
@@ -885,6 +893,7 @@ def test_history_handoff_and_scoped_output_replay_together(
         assert cut["cause"] == "watermark" and cut["projection"] == "model"
         assert cut["sequence"] == status["history_handoff"]["sequence"]
     assert reopened["counts"]["feedback.compacted"] == 1
+    assert reopened["counts"]["feedback.tool_schemas_compacted"] == 2
     first_reply, final_reply = reopened["provider_attempts"]
     assert first_reply["context"]["native_pairs_observed"] == 1
     assert final_reply["context"]["native_pairs_observed"] == 2

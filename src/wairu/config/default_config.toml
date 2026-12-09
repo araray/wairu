@@ -295,6 +295,10 @@ tool_loop = "coding"
 # additional tools through find_tools.
 # tool_schema_budget = 2304
 
+# Shorten tool and parameter descriptions after a recorded interactive turn's
+# local preflight proves that shortened tool feedback still cannot fit.
+# compact_tool_annotations = true
+
 # Keep excerpts of large recorded whole-file reads in the model context.
 # Use read_saved_text to reopen the original result from the turn journal.
 # offload_file_feedback = true

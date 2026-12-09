@@ -104,7 +104,9 @@ from wairu.sessions.context_window import (
     count_text_tokens,
     elision_marker,
 )
-from wairu.sessions.deferred_tools import EAGER_CODING_TOOLS, FIND_TOOLS, DeferredTools, tool_schema_budget_from_config
+from wairu.sessions.deferred_tools import (
+    EAGER_CODING_TOOLS, FIND_TOOLS, DeferredTools, compact_tool_descriptions, tool_schema_budget_from_config,
+)
 from wairu.sessions.saved_commands import (
     SAVED_COMMAND_TOOL, SavedCommandReader, saved_commands_enabled, shell_evidence_allowed, shell_receipt_allowed,
 )
@@ -5294,6 +5296,11 @@ class ToolDispatcher:
                     self._recorder.receipt("feedback.compacted", receipts.compact_sequences[step])
             elif refusal is not None:
                 raise UnsettledTurn("context_feedback_overflow", str(refusal)) from refusal
+            schema_recovery = receipts.tool_schema_recovery
+            if schema_recovery and options.get("tools"):
+                options = {**options, "tools": compact_tool_descriptions(options["tools"])}
+                if self._recorder:
+                    self._recorder.receipt("feedback.tool_schemas_compacted", schema_recovery["sequence"])
             prepared_options = options
             attempt_text = request_text
             guarded_input = None
@@ -5537,6 +5544,7 @@ class ToolDispatcher:
             try:
                 await receipts.add(
                     "attempt.started", attempt, step=step,
+                    **({"tool_schema_sequence": schema_recovery["sequence"]} if schema_recovery else {}),
                     **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
                     **({"headless_prompt_sequence": receipts.headless_prompt_sequence}
                        if receipts.headless_prompt_sequence is not None else {}),
@@ -5685,6 +5693,14 @@ class ToolDispatcher:
                     }.get(source, "context_handoff_overflow")
                     raise UnsettledTurn(state, str(exc)) from exc
                 if projection:
+                    tools = prepared_options.get("tools")
+                    if (tools and receipts.can_compact_tool_annotations(step)
+                            and compact_tool_descriptions(tools) != tools):
+                        await receipts.add(
+                            "feedback.tool_schemas_compacted", str(step), step=step,
+                            preflight_sequence=receipts.last_preflight_sequence,
+                        )
+                        continue
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
             except Exception as exc:
