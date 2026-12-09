@@ -319,7 +319,8 @@ from wairu.tui.avui_app import WairuAvui
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
     env = {**os.environ, "HOME": str(tmp_path), "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
-           "XDG_DATA_HOME": str(tmp_path / "data"), "XDG_CONFIG_HOME": str(tmp_path / "config")}
+           "XDG_DATA_HOME": str(tmp_path / "data"), "XDG_CONFIG_HOME": str(tmp_path / "config"),
+           "TERM": "xterm-256color"}
     run_terminal_case([sys.executable, "-B", "-c", script], env, [
         (b"Enter sends", b"/trace browse recovery.jsonl\r"),
         ((b"OpenRouter accounting", b"original journal request #3", b"HTTP 404", b"HTTP 200"), b"\x1b"),
