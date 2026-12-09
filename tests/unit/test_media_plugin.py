@@ -10,6 +10,7 @@ files beyond tiny byte fixtures written to ``tmp_path``.
 from __future__ import annotations
 
 import base64
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -371,6 +372,40 @@ class TestOcrTranscribe:
         unavailable = await _make_plugin(llm, {"transcription_route": "missing:owner/whisper"})
         assert (await unavailable.transcribe(str(audio)))["status"] == "error"
         assert calls == [(str(audio), "owner/whisper")]
+
+    async def test_dictation_uploads_only_a_private_audio_snapshot(self, tmp_path):
+        recording = tmp_path / "spoken note.wav"
+        payload = b"RIFF\x10\x00\x00\x00WAVEdata"
+        recording.write_bytes(payload)
+        sent = []
+
+        class SpeechProvider(FakeProvider):
+            async def transcribe_audio(self, path, *, model):
+                recording.write_bytes(b"changed after snapshot")
+                local = Path(path)
+                assert local.name == "recording.wav" and local.read_bytes() == payload
+                assert model == "mini"
+                sent.append(local)
+                return SimpleNamespace(text="Review the build.")
+
+        class Client(FakeLLMCore):
+            def get_available_providers(self):
+                return ["speech"]
+
+        llm = Client(SpeechProvider())
+        unconfigured = await _make_plugin(llm)
+        with pytest.raises(ValueError, match="transcription_route"):
+            await unconfigured.transcribe_draft(recording)
+        limited = await _make_plugin(llm, {"transcription_route": "speech:mini", "max_bytes": 12})
+        with pytest.raises(ValueError, match="media limit"):
+            await limited.transcribe_draft(recording)
+        plugin = await _make_plugin(llm, {"transcription_route": "speech:mini"})
+        assert await plugin.transcribe_draft(recording) == "Review the build."
+        [snapshot] = sent
+        assert not snapshot.parent.exists()
+        with pytest.raises(ValueError, match="recording"):
+            await plugin.transcribe_draft(recording)
+        assert len(sent) == 1
 
 
 # ---------------------------------------------------------------------------

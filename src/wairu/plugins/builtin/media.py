@@ -42,12 +42,16 @@ import asyncio
 import base64
 import logging
 import mimetypes
+import os
 import sqlite3
+import stat
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
+from wairu.plugins.workspace import open_canonical_file, write_new_private_file
 from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
 from wairu.sessions.tool_routes import (
     ToolRoute,
@@ -107,6 +111,29 @@ def _write_bytes(out_path: str | Path, data: bytes) -> str:
     if out.write_bytes(data) != len(data):
         raise OSError("Short media write")
     return str(out)
+
+
+def _snapshot_dictation(path: Path, max_bytes: int) -> tuple[bytes, str]:
+    with open_canonical_file(path) as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Choose a regular workspace audio file")
+        if max_bytes and before.st_size > max_bytes:
+            raise ValueError(f"The recording exceeds the configured {max_bytes:,}-byte media limit")
+        data = stream.read(before.st_size + 1)
+        after = os.fstat(stream.fileno())
+        if len(data) != before.st_size or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns,
+        ):
+            raise ValueError("The recording changed while it was being read")
+    suffix = {
+        "audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/flac": ".flac", "audio/ogg": ".ogg",
+    }.get(speech_output_type(data, "mp3"))
+    if suffix is None and path.suffix.casefold() == ".m4a" and data[4:8] == b"ftyp":
+        suffix = ".m4a"
+    if suffix is None:
+        raise ValueError("Choose a WAV, MP3, FLAC, Ogg, or M4A recording")
+    return data, suffix
 
 
 def load_inline_image(
@@ -452,6 +479,24 @@ class MediaPlugin(WairuPlugin):
         if isinstance(result, TranscriptionResult) and result.segments:
             report["segments"] = [segment.model_dump(mode="json", exclude_none=True) for segment in result.segments]
         return report
+
+    async def transcribe_draft(self, source: Path) -> str:
+        """Send a stable workspace recording through the explicit speech route."""
+        if not self._enabled:
+            raise ValueError("Enable the Wairu media plugin to transcribe a draft")
+        if self.config.get("transcription_route") is None:
+            raise ValueError("Set wairu.plugins.media.transcription_route to INSTANCE:MODEL before dictating")
+        data, suffix = await asyncio.to_thread(_snapshot_dictation, source, self._max_bytes)
+        with TemporaryDirectory(prefix="wairu-dictation-") as temporary:
+            recording = Path(temporary) / f"recording{suffix}"
+            await asyncio.to_thread(write_new_private_file, recording, data)
+            result = await self.transcribe(str(recording))
+        if result["status"] == "success":
+            return result["text"]
+        reason = result.get("reason") or result.get("error") or ""
+        if not reason or reason.startswith("transcription failed:"):
+            reason = "The configured speech route could not transcribe this recording"
+        raise ValueError(reason)
 
     # ------------------------------------------------------------------
     # Generation (write — approval-gated)

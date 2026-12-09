@@ -4064,6 +4064,21 @@ class REPLSession:
             raise ValueError("File roots must be a list of directories in the Wairu configuration")
         return tuple(roots)
 
+    async def transcribe_draft_audio(self, source: Path) -> str:
+        from wairu.plugins.builtin.media import MediaPlugin
+        from wairu.repl.source_quotes import resolve_draft_path
+        from wairu.workspace_instructions import instruction_scope
+
+        registry = self._plugin_registry
+        plugin = registry.get("media") if registry and registry.is_enabled("media") else None
+        if not isinstance(plugin, MediaPlugin):
+            raise ValueError("The media plugin is unavailable in this session")
+        directory = Path.cwd().resolve()
+        workspace, _ = instruction_scope(directory)
+        allowed = tuple(directory / Path(root).expanduser() for root in self.draft_file_roots())
+        path, _ = await asyncio.to_thread(resolve_draft_path, workspace, directory, allowed, source)
+        return await plugin.transcribe_draft(path)
+
     def _build_budget_watcher(self) -> Optional[Any]:
         """Build the ``[wairu.budget]`` watcher (F12); ``None`` = disabled.
 

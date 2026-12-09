@@ -35,6 +35,52 @@ async def wait_for(check):
         while not check():
             await asyncio.sleep(0.01)
 
+async def test_dictation_keeps_the_previous_draft_and_never_submits_it():
+    requests = asyncio.Queue()
+    chat = []
+
+    class Session(ReviewSession):
+        async def transcribe_draft_audio(self, source):
+            reply = asyncio.get_running_loop().create_future()
+            requests.put_nowait((source, reply))
+            return await reply
+
+        async def _chat(self, prompt):
+            chat.append(prompt)
+
+    backend = HeadlessBackend(HeadlessConfig(Size(100, 30)))
+    host = WairuAvui(Session(), backend)
+    run = asyncio.create_task(host.run())
+
+    async def submit(text):
+        host.composer.set_text(text)
+        assert host.composer.submit()
+        return await asyncio.wait_for(requests.get(), 4)
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        path, reply = await submit('/dictate "spoken note.wav"\nExisting draft')
+        assert path == Path("spoken note.wav")
+        reply.set_result("\x1b[32mReview the build.\x1b[0m")
+        await wait_for(lambda: not host.composer.submission_pending)
+        assert host.composer.value == "Existing draft\n\nReview the build."
+        assert chat == []
+
+        _, reply = await submit('/dictate "spoken note.wav"')
+        reply.set_result("\x1b[32m/quit\x1b[0m")
+        await wait_for(lambda: not host.composer.submission_pending)
+        assert host.composer.value == "Transcript\n\n/quit"
+        assert chat == []
+
+        command = '/dictate "spoken note.wav"\nDo not lose this'
+        _, reply = await submit(command)
+        assert host.composer.cancel_or_clear()
+        await wait_for(reply.cancelled)
+        assert host.composer.value == command and chat == []
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
 
 async def test_theme_preview_escape_and_save_keep_the_pending_approval(tmp_path):
     from avui.backend.capabilities import CapabilityProfile, ColorCapabilities, ColorLevel

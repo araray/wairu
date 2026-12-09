@@ -2454,6 +2454,11 @@ class REPLCommandHandler:
         console.print("Use /quote PATH FIRST [LAST] in the owning AVUI terminal.")
         return True
 
+    @command("dictate", help="Transcribe a workspace recording into an unsent AVUI draft. /dictate PATH")
+    def _cmd_dictate(self, args: str) -> bool:
+        console.print("Use /dictate PATH in the owning AVUI terminal.")
+        return True
+
     @command("steer", help="Guide the next model step of the active recorded Lite turn. /steer TEXT or Ctrl+S in AVUI")
     def _cmd_steer(self, args: str) -> bool:
         console.print("Use /steer TEXT in the owning or attached AVUI terminal while a recorded Lite turn runs.")

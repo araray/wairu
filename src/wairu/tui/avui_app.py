@@ -658,7 +658,7 @@ class WairuAvui:
             if self.side_chat:
                 self.side_chat.attention.set_text("")
 
-    def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
+    def submit(self, draft: str, done: Callable[[bool, str], None]) -> Callable[[], bool] | None:
         from wairu.repl.participants import live_participant_command
 
         self._cancel_prediction()
@@ -763,6 +763,12 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             self.inspection = asyncio.create_task(self._quote_file(draft, parts[1] if len(parts) == 2 else "", done))
             return
+        elif token == "dictate":
+            if (self.inspection is not None and not self.inspection.done()) or self._inspection_open():
+                done(False, "Finish the current inspection before dictating")
+                return
+            self.inspection = asyncio.create_task(self._dictate_file(draft, done))
+            return self.inspection.cancel
         elif token == "context" and command.casefold().split()[1:3] == ["preset", "use"]:
             if (self.inspection is not None and not self.inspection.done()) or self._inspection_open():
                 done(False, "Finish the current inspection before staging context")
@@ -1997,6 +2003,31 @@ class WairuAvui:
         else:
             done(True, "")
             self.notices.announce("Quote added to draft · Enter sends")
+
+    async def _dictate_file(self, draft, done):
+        try:
+            header, _, existing = draft.lstrip(" \t").partition("\n")
+            _, *args = header.split(maxsplit=1)
+            path, extra = split_path_argument(args[0] if args else "")
+            if not path or extra or not path.isprintable():
+                raise ValueError("Use /dictate PATH. Quote a path containing spaces")
+            transcribe = getattr(self.session, "transcribe_draft_audio", None)
+            if not callable(transcribe):
+                raise ValueError("Dictation is unavailable in this session")
+            self.notices.waiting("Transcribing recording into the draft")
+            text = plain_output(await transcribe(Path(path))).strip()
+            if not text:
+                raise ValueError("The recording produced no transcript")
+            prepared = f"{existing}\n\n{text}" if existing else text
+            if prepared.lstrip().startswith("/"):
+                prepared = f"Transcript\n\n{prepared}"
+            self._replace_submitted_draft(draft, prepared)
+        except (OSError, ValueError) as exc:
+            self.notices.waiting(str(exc))
+            done(False, str(exc))
+        else:
+            done(True, "")
+            self.notices.announce("Transcript added to draft · Enter sends")
 
     async def _open_workspace_source(self, args):
         from wairu.tui.draft_editor import source_open_args
