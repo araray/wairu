@@ -192,22 +192,25 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
     text = (final.content or "").strip()
     stall = result.get("error")
     saved = result.get("transcript")
-    failed_delivery = result.get("failed_draft") or result.get("incomplete_draft") or stall in MISSING_REQUIRED_EDIT
+    missing_edit = stall in MISSING_REQUIRED_EDIT
+    failed_delivery = result.get("failed_draft") or result.get("incomplete_draft") or missing_edit
     cutoff = result.get("output_truncated") is True
-    if not result["ok"] and (cutoff or (isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS)):
+    tool_stop = isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS
+    if not result["ok"] and (cutoff or tool_stop or missing_edit):
         if output_pin is not None:
             from llmcore.sessions.input_pin import SessionInputPin
 
             if asdict(SessionInputPin.from_session(session_id, session)) != output_pin:
-                boundary = "output cutoff" if cutoff else "tool stop"
+                boundary = "output cutoff" if cutoff else "tool stop" if tool_stop else "required edit check"
                 raise ValueError(f"The recorded worker conversation changed after its {boundary}")
         elif not saved:
             raise ValueError("The worker result has no verified saved conversation")
+    if not result["ok"] and (cutoff or tool_stop):
         text = strip_worker_control_tokens(text) if cutoff else stalled_tool_response(stall, text)
     elif not text:
         raise ValueError("The saved worker answer is empty")
-    elif result["ok"] or (saved and failed_delivery and text != result.get("summary")):
-        # A host delivery check can reject the model's completion after its transcript is sealed.
+    elif result["ok"] or ((missing_edit or (saved and failed_delivery)) and text != result.get("summary")):
+        # A host delivery check can reject the model's completion while retaining its transcript.
         completed = worker_completion(text)
         text = completed if completed == result.get("summary") else token_regex(GOAL_COMPLETE).sub("", text).strip()
     if text != result.get("summary", ""):

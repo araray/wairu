@@ -569,6 +569,13 @@ class RecordedWorkerTurn(CodingReceipts):
             not self.worker.required_reads or not valid_read_evidence(body["read_evidence"], self.worker.required_reads)
         ):
             raise ValueError("Invalid required read evidence in the worker turn")
+        if kind == "turn.closed" and "required_edit_reverted" in body and (
+            body["required_edit_reverted"] is not True or not self.worker.required_edit_retry_turns
+            or self.worker.engine is not None or self.worker.checkout is None
+            or any(field in body for field in ("tool_stop", "output_truncated", "draft_repair"))
+            or finding_completion(body["response"], self.worker.finding_policy) is None
+        ):
+            raise ValueError("An unchanged checkout needs a settled required Lite edit completion")
         if kind == "turn.closed":
             if self.worker.engine is not None:
                 validate_darwin_close(self, body)

@@ -394,6 +394,12 @@ class WorkerCheckout:
         self.root = Path(binding["path"])
         self.owned = [Path(path) for path in binding["owned_paths"]]
 
+    def matches_required_edit_baseline(self):
+        baseline = self.edit_baseline or self.binding.get("checkpoint")
+        if baseline is None:
+            raise ValueError("The required writer has no admitted checkout")
+        return self.worktrees.worker_checkpoint(self.binding) == baseline
+
     def require_tool_scope(self, catalog, ordinal: int) -> None:
         """Reject a checkout whose owned paths are unreachable under the pinned tools."""
         owned_paths = [self.root / path for path in self.owned]

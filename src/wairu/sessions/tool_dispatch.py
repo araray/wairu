@@ -2219,6 +2219,7 @@ class ToolTurnResult:
     finding_evidence: dict[str, Any] | None = None
     draft_repair: dict[str, Any] | None = None
     focus_draft_repair: bool = False
+    required_edit_reverted: bool = False
     checked_summary_finish: str | None = None
     darwin_host_handoff: bool = False
     tool_rejection_code: str | None = None

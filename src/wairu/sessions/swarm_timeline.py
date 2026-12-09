@@ -338,6 +338,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     deliveries = {}
     draft_checks = {}
     draft_repairs = {}
+    reverted_edits = []
     findings = {}
     draft_source = admitted_draft_check(manifest, worker.member)
     phases = {}
@@ -380,6 +381,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                     "issues": [{"id": item["id"], "issue": item["issue"]}
                                for item in report["findings"] if "issue" in item],
                 }
+            if row["kind"] == "turn.closed" and row["body"].get("required_edit_reverted") is True:
+                reverted_edits.append(row["seq"])
             try:
                 evidence = _handoff_evidence(db, worker, manifest, turn, row["kind"], row["body"])
             except (KeyError, TypeError, ValueError, sqlite3.Error):
@@ -503,6 +506,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entries[sequence]["output_truncated"] = True
     for sequence, report in findings.items():
         entries[sequence]["required_findings"] = report
+    for sequence in reverted_edits:
+        entries[sequence]["required_edit_reverted"] = True
     fresh = manifest.get("fresh_draft_checks", {}).get(str(worker.member), {})
     if worker_turn.iteration == 0 and fresh.get("check_base"):
         if base := base_check_at(db, owner.workspace, turn, fresh, timing=True):
@@ -1048,6 +1053,8 @@ def format_swarm_worker_entry(entry):
         if entry.get("output_truncated"):
             action = "Output cutoff · " + action
         details += ("\n" if details else "") + f"  {action} · failed {repair['check']} · edit #{repair['edit_receipt']}"
+    if entry.get("required_edit_reverted"):
+        details += ("\n" if details else "") + "  Required edit missing · worktree matches its admitted checkout"
     if report := entry.get("required_findings"):
         details += ("\n" if details else "") + (
             f"  Required findings {report['verified']}/{report['required']} verified · {report['cited']} cited"

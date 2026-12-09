@@ -729,6 +729,7 @@ class SubagentRunner:
         )
         edit_retries = 0
         edit_recorded = False
+        require_unchanged_checkout = False
         read_limit = self._recorded_worker.required_edit_read_limit_turns if edit_retry_limit else 0
         count_uncapped_turns = read_limit and self._recorded_worker.required_edit_count_uncapped_turns
         read_limit_hits = 0
@@ -765,6 +766,8 @@ class SubagentRunner:
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
                         protocol=protocol, iteration_limit=iteration_limit,
                         retrying_boundary_argument=retrying_boundary_argument,
+                        previous_edit=edit_recorded if edit_retries < edit_retry_limit else None,
+                        require_unchanged_checkout=require_unchanged_checkout,
                         edit_focus_read_rounds=(
                             focus_reads if focused_repair_turn or (edit_retries and not edit_recorded) else None
                         ),
@@ -772,6 +775,7 @@ class SubagentRunner:
                     repair_input = None
                     repair_focus = False
                     retrying_boundary_argument = False
+                    require_unchanged_checkout = False
                 else:
                     turn = await dispatcher.run_turn(
                         message, instruction,
@@ -832,7 +836,7 @@ class SubagentRunner:
                     result.tools_used.append(str(name))
                 if name in WORKTREE_EDITS | {PATCH_FILES} and tool_outcome_ok(name, executed):
                     native_edit = True
-            edit_recorded |= native_edit
+            edit_recorded = (edit_recorded or native_edit) and not turn.required_edit_reverted
 
             retry_cutoff = (
                 turn.output_truncated and not turn.tool_stop and not edit_recorded
@@ -952,12 +956,17 @@ class SubagentRunner:
             stalled_repair = focused_repair_turn and not native_edit and not escalate
             if stalled_edit and edit_retries < edit_retry_limit and turns < iteration_limit:
                 edit_retries += 1
+                require_unchanged_checkout = turn.required_edit_reverted
                 cutoff_guidance = (
                     "The previous reply reached the model's output limit. Keep the next tool call small. "
                     if retry_cutoff else ""
                 )
+                progress_guidance = (
+                    "The worktree matches its admitted checkout after the earlier edits. "
+                    if require_unchanged_checkout else "Wairu has recorded no successful edit for this required-change assignment. "
+                )
                 message = (
-                    "Wairu has recorded no successful edit for this required-change assignment. "
+                    f"{progress_guidance}"
                     f"{cutoff_guidance}"
                     "Make the next small authorized change with a native edit tool in this turn. "
                     f"Use the full worktree-relative path under {self._checkout.binding['owned_paths']!r}. "
@@ -1066,7 +1075,8 @@ class SubagentRunner:
 
     async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix,
                                         iteration_limit, repair_input=None, protocol=None, edit_focus_read_rounds=None,
-                                        retrying_boundary_argument=False):
+                                        retrying_boundary_argument=False, previous_edit: bool | None = None,
+                                        require_unchanged_checkout: bool = False):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -1137,9 +1147,13 @@ class SubagentRunner:
                         finding_evidence=receipts.closed.get("finding_evidence"),
                         draft_repair=repair,
                         focus_draft_repair=bool(repair and receipts.opened.get("focus_failed_draft")),
+                        required_edit_reverted=receipts.closed.get("required_edit_reverted", False),
                         checked_summary_finish=receipts.checked_summary_finish,
                         darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
                     ), receipts.closed["output_pin"], receipts.opened)
+            if require_unchanged_checkout and not receipts.effects:
+                if not await asyncio.to_thread(self._checkout.matches_required_edit_baseline):
+                    raise UnsettledTurn("worktree_changed", "The required edit checkout changed before its focused retry")
             if repair_input is not None and not receipts.effects:
                 await asyncio.to_thread(require_repair_checkpoint, self._recorded_worker, repair_input)
             if not exists:
@@ -1229,6 +1243,17 @@ class SubagentRunner:
                              or self._recorded_worker.engine is not None)):
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                     result.focus_draft_repair = bool(result.draft_repair and receipts.opened.get("focus_failed_draft"))
+                if (previous_edit is not None and complete and not result.draft_repair
+                        and iteration + 1 < iteration_limit and (previous_edit or any(
+                            tool_outcome_ok(edit["tool_name"], edit) for edit in result.tools_executed
+                            if edit.get("tool_name") in WORKTREE_EDITS | {PATCH_FILES}
+                        ))):
+                    try:
+                        result.required_edit_reverted = await asyncio.to_thread(
+                            self._checkout.matches_required_edit_baseline,
+                        )
+                    except (OSError, sqlite3.Error, ValueError) as exc:
+                        logger.debug("Required edit checkpoint unavailable (%s)", type(exc).__name__)
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
                                    **({"output_truncated": True} if result.output_truncated else {}),
@@ -1236,6 +1261,7 @@ class SubagentRunner:
                                    **({"finding_evidence": result.finding_evidence} if result.finding_evidence else {}),
                                    **({"darwin_host_handoff": True} if result.darwin_host_handoff else {}),
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
+                                   **({"required_edit_reverted": True} if result.required_edit_reverted else {}),
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))
                 result.boundary_argument_issue = receipts.boundary_argument_issue()
