@@ -441,7 +441,7 @@ class RecordedWorkerTurn(CodingReceipts):
                     raise ValueError("The focused opening requires a fresh Lite writer with a required edit")
             if "focused_anchor_read_retry" in body and (
                 body["focused_anchor_read_retry"] is not True
-                or not body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds"))
+                or body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds")) is None
             ):
                 raise ValueError("A focused anchor read requires an admitted Lite read allowance")
             if "focused_batch_anchor_read_retry" in body and (
@@ -450,7 +450,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("A focused batch anchor read requires admitted anchor recovery")
             if "focused_revision_read_retry" in body and (
                 body["focused_revision_read_retry"] is not True
-                or not body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds"))
+                or body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds")) is None
             ):
                 raise ValueError("A focused revision read requires an admitted Lite read allowance")
             if "focus_failed_draft" in body and (
@@ -812,6 +812,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    focused_batch_anchor_read_retry=True,
                    required_edit_opening_read_rounds=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
+        focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
         if type(retry_checked_summary) is not bool:
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
         if type(repair_failed_draft_after_cutoff) is not bool:
@@ -892,14 +893,14 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"required_edit_opening_read_rounds": required_edit_opening_read_rounds}
                if required_edit_opening_read_rounds is not None else {}),
             **({"focused_anchor_read_retry": True} if (
-                focused_anchor_read_retry and (edit_focus_read_rounds or required_edit_opening_read_rounds)
+                focused_anchor_read_retry and focused_edits
             ) else {}),
             **({"focused_batch_anchor_read_retry": True} if (
                 focused_anchor_read_retry and focused_batch_anchor_read_retry
-                and (edit_focus_read_rounds or required_edit_opening_read_rounds)
+                and focused_edits
             ) else {}),
             **({"focused_revision_read_retry": True} if (
-                focused_revision_read_retry and (edit_focus_read_rounds or required_edit_opening_read_rounds)
+                focused_revision_read_retry and focused_edits
             ) else {}),
             **({"focus_failed_draft": True} if (
                 self.worker.engine is None and self.worker.checkout is not None and self.worker.draft_check is not None

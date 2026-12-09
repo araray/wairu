@@ -3760,11 +3760,14 @@ class ToolDispatcher:
                 tool_entries.extend((definition, None) for definition in ParticipantConsult(selection["consult"]).definitions())
             plan_tool = None
         focus_reads = worker_turn.focused_edit_read_rounds if worker_turn else None
+        focused_read_recovery = worker_turn is not None and (
+            worker_turn.opened.get("focused_anchor_read_retry") or worker_turn.opened.get("focused_revision_read_retry")
+        )
         if focus_reads is not None:
             from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
             focused_tools = WORKTREE_EDITS | {PATCH_FILES}
-            if focus_reads:
+            if focus_reads or focused_read_recovery:
                 focused_tools |= {"read_file_lines"}
             tool_entries = [(td, source) for td, source in tool_entries if td.name in focused_tools]
         schema_budget = 0 if planning or advice_turn else (
@@ -4157,9 +4160,7 @@ class ToolDispatcher:
         previous_failure = None
         focused_reader = next(
             (tool for tool in llmcore_tools or () if tool.name == "read_file_lines"), None,
-        ) if worker_turn and (
-            worker_turn.opened.get("focused_anchor_read_retry") or worker_turn.opened.get("focused_revision_read_retry")
-        ) else None
+        ) if focused_read_recovery else None
         tool_inventory = (
             self._tool_inventory_rows(tool_entries, deferred.definitions if deferred else ())
             if receipts and receipts.stream_category == "coding" else None
