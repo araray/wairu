@@ -34,7 +34,9 @@ def create(
     target: Annotated[str, typer.Option(help="Local target branch to pin.")],
     owns: Annotated[list[str] | None, typer.Option(help="Owned repository-relative path.")] = None,
     require_verification: Annotated[bool, typer.Option(help="Require a passing verifier receipt for approval.")] = False,
-    verifier_profile: Annotated[Path | None, typer.Option(help="Pin required verifier checks from this TOML file.")] = None,
+    verifier_profile: Annotated[
+        Path | None, typer.Option(help="Pin verifier checks and optional writer defaults from this TOML file."),
+    ] = None,
     reviewer_preset: Annotated[str | None, typer.Option(help="Pin a configured council preset to required review.")] = None,
     review_budget: Annotated[str | None, typer.Option(help="Bind the review to this workspace spending budget.")] = None,
     review_diff_bytes: Annotated[int | None, typer.Option(min=1, help="Maximum complete Git diff bytes for council review.")] = None,

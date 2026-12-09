@@ -4660,7 +4660,8 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert len(script.council_packets) == 2
 
 
-def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path):
+@pytest.mark.parametrize("profile_default", [False, True], ids=["explicit", "profile-default"])
+def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, profile_default):
     from benchmarks import replacement as fixture
 
     origin = tmp_path / "origin"
@@ -4679,6 +4680,8 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
         ),
     }
     entries = ["version=1"]
+    if profile_default:
+        entries.extend(('writer_check="@all"', "writer_check_base=true"))
     for name, body in checks.items():
         script = (
             "from pathlib import Path\n"
@@ -4732,11 +4735,13 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
         assignment = run("worktree", "create", str(tmp_path / "writer"), "--target", "main",
                          "--owns", "source.txt", "--require-verification",
                          "--verifier-profile", str(profile))["assignment"]
+        if profile_default:
+            profile.write_text(profile.read_text().replace('writer_check="@all"', 'writer_check="smoke"'))
 
         def launch(assignment):
+            selection = () if profile_default else ("--draft-check", "1=@all", "--check-base")
             return run("swarm", "run", "--task", "Write the verified text.", "--model", f"deepseek:{fixture.MODEL}",
-                       "--worktree", f"1={assignment}", "--require-edit", "1",
-                       "--draft-check", "1=@all", "--check-base")
+                       "--worktree", f"1={assignment}", "--require-edit", "1", *selection)
 
         first = launch(assignment)
         [member] = first["members"]

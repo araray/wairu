@@ -2546,6 +2546,7 @@ class REPLCommandHandler:
             '/swarm launch --template "Review {{item}}" [--item ITEM ...] [--draft]\n'
             "In AVUI, omit the items to enter them in a draft. F2 then F8 previews the assigned prompt.\n"
             "Use --worktree POSITION=ASSIGNMENT_ID to give a fresh assignment its own managed checkout. Positions start at 1.\n"
+            "A verifier profile can select a writer check by default. --draft-check POSITION=CHECK overrides it.\n"
             "Use --member-role POSITION=ROLE_ID or POSITION=persona:ID for individual workers. Coding roles require a managed worktree.\n"
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
             "/swarm launch --reuse BATCH [--budget ID]    Open a fresh AVUI draft from a settled swarm\n"

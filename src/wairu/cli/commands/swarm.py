@@ -351,7 +351,7 @@ def run_swarm(
                                             help="Select a managed writer's opening evidence from --code-index."),
     draft_check: list[str] = typer.Option(
         [], "--draft-check", metavar="POSITION=CHECK",
-        help="Run a pinned verifier check after edits, or use POSITION=@all for the full profile.",
+        help="Select a pinned check or POSITION=@all. Omit to use the profile's writer check.",
     ),
     require_edit: list[str] = typer.Option([], "--require-edit", metavar="POSITION",
                                            help="Require a native edit and changed draft from this fresh writer. Repeat for others."),

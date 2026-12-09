@@ -101,7 +101,9 @@ def _valid_diagnostic_bytes(value):
 
 
 def _profile_payload(document):
-    if set(document) != {"version", "checks"} or type(document["version"]) is not int or document["version"] != 1:
+    required = {"version", "checks"}
+    if (not required <= document.keys() <= required | {"writer_check", "writer_check_base"}
+            or type(document["version"]) is not int or document["version"] != 1):
         raise ValueError("A verifier profile requires version = 1 and an ordered checks array")
     checks = document["checks"]
     if not isinstance(checks, list) or not 1 <= len(checks) <= 8:
@@ -146,6 +148,14 @@ def _profile_payload(document):
             raise ValueError("Verifier check timeout must be 1 to 3600 seconds")
     if sum(check["timeout_seconds"] for check in checks) > 3600:
         raise ValueError("The total verifier profile timeout cannot exceed 3600 seconds")
+    if "writer_check" in document:
+        selection = document["writer_check"]
+        if not valid_draft_check_name(selection) or not profile_has_draft_check(document, selection):
+            raise ValueError("Verifier writer_check must name a check in the profile or use @all")
+    if "writer_check_base" in document and (
+        "writer_check" not in document or type(document["writer_check_base"]) is not bool
+    ):
+        raise ValueError("Verifier writer_check_base must be a boolean and requires writer_check")
     return document
 
 
@@ -365,8 +375,13 @@ def pin_profile_draft_check(manager, binding, check, *, check_base=False):
     with manager.coordinator.claim(wait_seconds=10):
         manifest = manager._events(binding["assignment"])[0]["body"]
         recovery = manifest.get("recovered_draft")
-        if check is None and recovery is None:
-            return None
+        if recovery is None:
+            profile = manifest.get("verification_profile", {})
+            if check is None:
+                check = profile.get("writer_check")
+                if check is None:
+                    return None
+            check_base = check_base or profile.get("writer_check_base", False)
         manager.check_worker_checkout(binding)
         base = binding["base"]
         if recovery is not None:
