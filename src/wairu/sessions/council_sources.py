@@ -233,6 +233,18 @@ def _scan_blob(source, revision, size, windows, comparisons=(), *, stop=None, ex
     return passages, observed
 
 
+def read_committed_passage(commit, source, lines, *, config_path=None, stop=None):
+    """Read one bounded text passage at a literal Git commit in this workspace."""
+    if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", commit) or _commit(commit) != commit:
+        raise ValueError("Supply the full Git commit ID.")
+    _relative_source(source)
+    size, revision = _blob(commit, source, max_mib=_source_max_mib(config_path))
+    if size is None:
+        raise ValueError(f"Missing committed source {source}")
+    (passage,), _ = _scan_blob(source, revision, size, [lines], stop=stop)
+    return passage
+
+
 def _scan_resident_blob(source, revision, size, windows, comparisons, stop, expected_revision):
     """Older Semantiscan installations keep the bounded resident-blob behavior."""
     with git_blob_blocks(Path.cwd(), revision, size, stop=stop) as blocks:

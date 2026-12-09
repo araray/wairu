@@ -1767,11 +1767,13 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
     assert settled["workloads"]["participant"]["attempts"] == 8 and settled["held"] == 0
 
 
-def test_avui_erases_exact_persona_lessons_and_their_derivatives(tmp_path, council_http, monkeypatch):
+def test_avui_reviews_then_erases_exact_committed_persona_lessons(tmp_path, council_http, monkeypatch):
     pytest.importorskip("avui")
     producer = pytest.importorskip("semantiscan.memory.persona")
     if not hasattr(producer.PersonaMemory, "erase"):
         pytest.skip("Semantiscan build predates persona erasure")
+    if not hasattr(producer, "PersonaGitSource"):
+        pytest.skip("Semantiscan build predates committed persona lesson sources")
 
     from grimoire import Grimoire
     from grimoire.models import MessageBlock, MessageRole, Spell
@@ -1784,6 +1786,22 @@ def test_avui_erases_exact_persona_lessons_and_their_derivatives(tmp_path, counc
     from wairu.sessions.participants import ADVICE, ConversationParticipants
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    repo_path = tmp_path / "Cutover Guide.md"
+    exact_excerpt = "Cutover needs the AZURE-BELL fixture."
+    repo_path.write_text(f"# Cutover\n{exact_excerpt}\nExclude this maintainer note.\n")
+    (tmp_path / "local-link").symlink_to(repo_path)
+
+    def git(*arguments):
+        return subprocess.check_output(["git", *arguments], cwd=tmp_path, env=council_http.env, text=True).strip()
+
+    git("init", "-q")
+    git("add", "--", repo_path.name, "local-link")
+    git("-c", "user.email=test@fixture.invalid", "-c", "user.name=Fixture", "-c", "commit.gpgsign=false",
+        "commit", "-qm", "Record synthetic guide")
+    commit = git("rev-parse", "HEAD")
+    blob = git("rev-parse", f"HEAD:{repo_path.name}")
+    repo_path.write_text("# Cutover\nWorking copy uses a different rule.\n")
+
     pack = tmp_path / "persona-pack"
     pack.mkdir()
     GrimoireRepo.load(pack).write_spell(Spell(
@@ -1805,54 +1823,79 @@ def test_avui_erases_exact_persona_lessons_and_their_derivatives(tmp_path, counc
     query = "What is the cutover gate?"
     operation = "e" * 32
     participants = ConversationParticipants(journal, workspace, "owner")
-    space, taught, derived = None, None, None
+    space, proposal, derived = None, None, None
 
-    def seed_and_invite():
-        nonlocal space, taught, derived
-        with journal.transaction(write=True) as db:
+    def invite():
+        nonlocal space
+        with journal.transaction() as db:
             space, = db.execute("SELECT id FROM semantiscan_persona_spaces").fetchone()
-            memory = owner_participant_memory(db, workspace, space)
-            taught = memory.change("teach", operation="teach", text="Cutover needs the AZURE-BELL fixture.")
-            candidate = memory.propose(
-                operation="propose", text="Keep the cutover paired check.", conversation="synthetic",
-                reply_id="a" * 32, reply_sha256="b" * 64, first_line=1, last_line=1,
-                audience="owner", lesson_pins=[taught.receipt()],
-            )
-            derived = memory.change("approve", operation="approve", lesson=candidate.id, expected_revision=1)
         return (f"/participants invite trained {selector} --route aa-kimi:moonshot-v1-8k"
                 f" --budget {budget} --memory {space}").encode()
 
+    def propose(path, ref=commit):
+        return f'/participants memory propose-git {space} "{path}" --commit {ref} --lines 2:2'.encode()
+
+    def approve():
+        nonlocal proposal
+        with journal.transaction() as db:
+            (proposal,) = owner_participant_memory(db, workspace, space).current()
+        assert proposal.text.rstrip() == exact_excerpt
+        assert proposal.source.commit == commit and proposal.source.blob == blob
+        assert proposal.source.first_line == proposal.source.last_line == 2
+        return f"/participants memory approve {space} {proposal.id}@1".encode()
+
+    def derive_and_ask():
+        nonlocal derived
+        with journal.transaction(write=True) as db:
+            memory = owner_participant_memory(db, workspace, space)
+            (approved,) = memory.current()
+            assert approved.id == proposal.id and approved.revision == 2
+            candidate = memory.propose(
+                operation="propose", text="Keep the cutover paired check.", conversation="synthetic",
+                reply_id="a" * 32, reply_sha256="b" * 64, first_line=1, last_line=1,
+                audience="owner", lesson_pins=[approved.receipt()],
+            )
+            derived = memory.change("approve", operation="approve", lesson=candidate.id, expected_revision=1)
+        return f"@trained {query}".encode()
+
     def erase_lessons():
-        return (f"/participants memory erase {space} {taught.id}@1"
+        return (f"/participants memory erase {space} {proposal.id}@2"
                 f" --op {operation} --include-derived").encode()
 
-    def replies_settled():
+    def replies_settled(count):
         replies = participants.snapshot().outcomes.values()
-        return len(replies) == 2 and all(row["status"] == "returned" for row in replies)
+        return len(replies) == count and all(row["status"] == "returned" for row in replies)
 
     run_terminal_case(
         [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--session", "owner"],
         council_http.env, [
             (b"Enter sends", f"/participants memory create {selector}".encode()),
-            (b"Created memory space", seed_and_invite),
-            (b"Invited @trained", f"@trained {query}".encode()),
-            (b"Use incremental changes.", erase_lessons),
+            (b"Created memory space", invite),
+            (b"Invited @trained", lambda: propose(repo_path.name, "HEAD")),
+            (b"Supply the full Git commit ID", lambda: propose("local-link")),
+            (b"Expected a regular Git file", lambda: propose(repo_path.name)),
+            ((b"proposed", b"AZURE-BELL"), f"@trained {query}".encode()),
+            (lambda: replies_settled(1), approve),
+            ((b"accepted", b"AZURE-BELL"), derive_and_ask),
+            (lambda: replies_settled(2), erase_lessons),
             ((b"Erased lesson storage", b"2 lessons"), f"@trained {query}".encode()),
-            (replies_settled, b"/quit"),
+            (lambda: replies_settled(3), b"/quit"),
         ],
         cwd=tmp_path, dimensions=(30, 140),
     )
-    first, second = [wire["messages"][-1]["content"] for _, wire in council_http.calls]
-    lessons = json.loads(first)["private_owner_taught_lessons"]
-    assert {item["id"]: item["text"] for item in lessons} == {taught.id: taught.text, derived.id: derived.text}
-    assert second == query
-    first_outcome, second_outcome = participants.snapshot().outcomes.values()
-    assert {item["id"] for item in first_outcome["memory_admitted"]} == {taught.id, derived.id}
-    assert second_outcome["memory_admitted"] == []
+    before, admitted, after = [wire["messages"][-1]["content"] for _, wire in council_http.calls]
+    assert before == after == query
+    lessons = {item["id"]: item for item in json.loads(admitted)["private_owner_taught_lessons"]}
+    assert lessons[proposal.id] == {"id": proposal.id, "revision": 2, "text": proposal.text, "origin": "git_excerpt"}
+    assert lessons[derived.id]["text"] == derived.text
+    assert repo_path.name not in admitted and commit not in admitted and blob not in admitted
+    first, second, third = participants.snapshot().outcomes.values()
+    assert first["memory_admitted"] == third["memory_admitted"] == []
+    assert {item["id"] for item in second["memory_admitted"]} == {proposal.id, derived.id}
     with journal.transaction() as db:
         rows = db.execute("SELECT lesson, revision, state, text FROM semantiscan_persona_lessons WHERE space=?",
                           (space,)).fetchall()
-        assert {tuple(row) for row in rows} == {(taught.id, 2, "erased", ""), (derived.id, 3, "erased", "")}
+        assert {tuple(row) for row in rows} == {(proposal.id, 3, "erased", ""), (derived.id, 3, "erased", "")}
         assert db.execute("SELECT count(*) FROM semantiscan_persona_proposal_sources").fetchone()[0] == 0
         assert db.execute("SELECT operation FROM semantiscan_persona_erasures").fetchone()[0] == operation
 

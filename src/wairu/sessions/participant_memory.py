@@ -115,9 +115,28 @@ def lesson_prompt_rows(lessons):
     """Label approved persona excerpts while keeping source coordinates local."""
     return [
         {"id": row.id, "revision": row.revision, "text": row.text,
-         **({"origin": "persona_reply"} if getattr(row, "source", None) else {})}
+         **({"origin": getattr(row.source, "kind", "persona_reply")} if getattr(row, "source", None) else {})}
         for row in lessons
     ]
+
+
+def propose_participant_git_lesson(db, participants, space, passage, *, operation, commit, lines, max_bytes):
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    try:
+        from semantiscan.memory.persona import PersonaGitSource
+    except ImportError:
+        raise ValueError("Install a Semantiscan build with Git lesson provenance.") from None
+
+    if (len(passage.text.encode()) > max_bytes or redact_known_secrets(passage.text) != passage.text
+            or redact_known_secrets(passage.source) != passage.source):
+        raise ValueError(f"Choose at most {max_bytes} UTF-8 bytes of committed text without credentials.")
+    memory = owner_participant_memory(db, participants.workspace, space)
+    source = PersonaGitSource(
+        path=passage.source, commit=commit, blob=passage.revision, first_line=lines[0], last_line=lines[1],
+        start=passage.start, end=passage.end, excerpt_sha256=passage.content_sha256,
+    )
+    return memory.change("propose", operation=operation, text=passage.text, source=source)
 
 
 def propose_participant_lesson(db, participants, space, reply_id, *, operation, lines=None, max_bytes):

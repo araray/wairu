@@ -57,6 +57,7 @@ _MEMORY_HELP = (
     "/participants memory preview @NAME QUESTION\n"
     "/participants memory teach SPACE_ID [--op ID] TEXT\n"
     "/participants memory propose SPACE_ID REPLY_ID [--lines FIRST:LAST] [--op ID]\n"
+    "/participants memory propose-git SPACE_ID PATH --commit COMMIT --lines FIRST:LAST [--op ID]\n"
     "/participants memory approve SPACE_ID LESSON_ID@REV [--op ID]\n"
     "/participants memory decline SPACE_ID LESSON_ID@REV [--op ID]\n"
     "/participants memory correct SPACE_ID LESSON_ID@REV [--op ID] TEXT\n"
@@ -235,6 +236,7 @@ async def _memory_command(session, participants, arguments):
         create_participant_memory,
         owner_participant_memory,
         preview_participant_memory,
+        propose_participant_git_lesson,
         propose_participant_lesson,
     )
     from wairu.sessions.session_redaction import redact_known_secrets
@@ -272,7 +274,7 @@ async def _memory_command(session, participants, arguments):
             return f"Created memory space {space} for {persona.draft.display_name} in this workspace."
 
         return await asyncio.to_thread(create)
-    if (verb not in {"teach", "list", "correct", "withdraw", "erase", "propose", "approve", "decline"}
+    if (verb not in {"teach", "list", "correct", "withdraw", "erase", "propose", "propose-git", "approve", "decline"}
             or not _MEMORY_ID.fullmatch(scope)):
         raise ValueError(_MEMORY_HELP)
     if verb == "list" and not detail:
@@ -285,8 +287,31 @@ async def _memory_command(session, participants, arguments):
         return "\n".join(_memory_lesson_line(row) for row in rows) or "No lessons in this space yet."
     if verb == "list":
         raise ValueError(_MEMORY_HELP)
+    if verb == "propose-git":
+        from wairu.sessions.council_sources import read_committed_passage, scan_evidence_in_thread
+
+        path, options, operation, lines = _memory_proposal_options(detail, git=True)
+        commit, maximum = options["--commit"], _limits(session)["memory_lesson_max_bytes"]
+
+        def check_space():
+            with journal.transaction() as db:
+                owner_participant_memory(db, workspace, scope)
+
+        await asyncio.to_thread(check_space)
+        passage = await scan_evidence_in_thread(read_committed_passage, commit, path, lines,
+                                                config_path=session.config_path)
+
+        def propose_git():
+            with journal.transaction(write=True) as db:
+                return propose_participant_git_lesson(
+                    db, participants, scope, passage, operation=operation, commit=commit,
+                    lines=lines, max_bytes=maximum,
+                )
+
+        row = await asyncio.to_thread(propose_git)
+        return f"{_memory_lesson_line(row)}\nOperation {operation}"
     if verb == "propose":
-        reply, operation, lines = _memory_proposal_options(detail)
+        reply, _, operation, lines = _memory_proposal_options(detail)
         maximum = _limits(session)["memory_lesson_max_bytes"]
 
         def propose():
@@ -343,11 +368,14 @@ async def _memory_command(session, participants, arguments):
 def _memory_lesson_line(row):
     line = f"{row.id}@{row.revision} · {row.state}"
     if source := getattr(row, "source", None):
-        line += f" · persona reply {source.reply_id} lines {source.first_line}–{source.last_line}"
-        if getattr(source, "audience", "conversation") == "owner":
-            line += f" · private · {len(source.lesson_pins)} source lessons"
-        elif getattr(source, "lesson_pins", ()):
-            line += f" · shared · {len(source.lesson_pins)} source lessons"
+        if getattr(source, "kind", None) == "git_excerpt":
+            line += f" · Git {source.path}@{source.commit} lines {source.first_line}–{source.last_line}"
+        else:
+            line += f" · persona reply {source.reply_id} lines {source.first_line}–{source.last_line}"
+            if getattr(source, "audience", "conversation") == "owner":
+                line += f" · private · {len(source.lesson_pins)} source lessons"
+            elif getattr(source, "lesson_pins", ()):
+                line += f" · shared · {len(source.lesson_pins)} source lessons"
     return line + (f" · {row.text}" if row.text else "")
 
 
@@ -382,12 +410,14 @@ def _memory_preview_text(member, report):
     return "\n".join(lines)
 
 
-def _memory_proposal_options(detail):
-    fields = detail.split()
-    if not fields or len(fields) % 2 == 0 or not _MEMORY_ID.fullmatch(fields[0]):
+def _memory_proposal_options(detail, *, git=False):
+    fields = shlex.split(detail) if git else detail.split()
+    if not fields or len(fields) % 2 == 0 or (not git and not _MEMORY_ID.fullmatch(fields[0])):
         raise ValueError(_MEMORY_HELP)
     options = dict(zip(fields[1::2], fields[2::2], strict=True))
-    if len(options) * 2 != len(fields) - 1 or options.keys() - {"--lines", "--op"}:
+    required = {"--commit", "--lines"} if git else set()
+    if (len(options) * 2 != len(fields) - 1 or not required <= options.keys()
+            or options.keys() - (required | {"--lines", "--op"})):
         raise ValueError(_MEMORY_HELP)
     operation = options.get("--op") or uuid4().hex
     if not _MEMORY_ID.fullmatch(operation):
@@ -395,9 +425,9 @@ def _memory_proposal_options(detail):
     lines = None
     if "--lines" in options:
         if not (match := _REPLY_LINES.fullmatch(options["--lines"])):
-            raise ValueError("Supply the saved reply's one-based line range as FIRST:LAST.")
+            raise ValueError("Supply a one-based line range as FIRST:LAST.")
         lines = int(match[1]), int(match[2])
-    return fields[0], operation, lines
+    return fields[0], options, operation, lines
 
 
 def _discussion_text(opening, report, *, include_replies=True):

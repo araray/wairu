@@ -7112,6 +7112,22 @@ record. The proposal and each decision accept a final `--op ID`
 for retry. An owner can decide a pending proposal in a later session
 within the same workspace.
 
+You can also stage exact lines from a tracked project file at a full Git
+commit ID. Quote paths that contain spaces. The proposal reads the
+committed UTF-8 bytes and records the path, commit, blob and line range
+for local review. The working copy can change while the proposal waits.
+
+```text
+/participants memory propose-git SPACE_ID "docs/Run Book.md" --commit COMMIT_ID --lines 2:3
+/participants memory list SPACE_ID
+/participants memory approve SPACE_ID LESSON_ID@1
+```
+
+Only the approved lesson text and its source type enter persona
+context. The file coordinates stay local. The proposal and the
+decision make zero model requests. Use `--op ID` to retry the same
+proposal while its selected commit is available.
+
 Lessons derived from replies informed by persona memory retain the exact source revisions
 admitted to the reply, including inherited sources. Correcting, expiring,
 or withdrawing any source prevents future recall of the derived lesson.
