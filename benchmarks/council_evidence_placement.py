@@ -267,6 +267,8 @@ def main():
     transport.add_argument("--usd", help="Managed OpenRouter budget for each placement and repeat.")
     transport.add_argument("--direct", action="store_true", help="Use a recorded route with token usage but no dollar ledger.")
     parser.add_argument("--key-env", help="Pass only this configured credential from the caller's environment.")
+    parser.add_argument("--placement", choices=tuple(ORDERS), action="append",
+                        help="Select a placement for a paired check. Defaults to all placements.")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--seed", type=int, default=742)
     parser.add_argument("--distractor-lines", type=int, default=54)
@@ -279,6 +281,8 @@ def main():
     if not (1 <= args.repeats <= 12 and 1 <= args.distractor_lines <= 150 and 1 <= args.output_tokens
             and 1 <= args.seat_timeout < args.timeout):
         parser.error("Choose positive limits and a process timeout greater than the seat timeout.")
+    if args.placement and len(args.placement) != len(set(args.placement)):
+        parser.error("Select each placement once per repeat.")
     if args.config:
         if not (args.direct or args.usd):
             parser.error("Choose the direct route or a managed route with a per-placement budget.")
@@ -309,7 +313,7 @@ def main():
         rng = random.Random(args.seed)
         plans = []
         for repeat in range(1, args.repeats + 1):
-            placements = list(ORDERS)
+            placements = list(args.placement or ORDERS)
             rng.shuffle(placements)
             plans.extend(trial.plan(f"{repeat:02d}-{placement}", placement) for placement in placements)
         report = {"mode": "scripted" if fixture else "hosted", "route": args.route, "revisions": trial.revisions,
