@@ -387,7 +387,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 address = ["--member", "2", "--generation", "1", "--parent", "owner"]
                 first = cli("swarm", "steer", ident, first_instruction, *address, "--message-id", "first")
                 release_read.set()
-                wait_for_cut(worker, deadline)
+                wait_for_cut(worker, time.monotonic() + 25)
                 late = cli("swarm", "steer", ident, late_instruction, *address, "--message-id", "late")
             finally:
                 release_read.set()
@@ -608,6 +608,18 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 and request not in candidate_failures
             ]
             assert original == retried
+
+        def parent_answer_saved():
+            parents = journal.streams(workspace, "coding", limit=1)
+            if not parents or not parents[0]["tail"]:
+                return False
+            [turn] = parents
+            [event] = journal.events(workspace, "coding", turn["id"], after=turn["tail"] - 1, limit=1)
+            if event["kind"] != "turn.closed":
+                return False
+            assert event["body"]["response"] == "Comparison complete."
+            return True
+
         if compact:
             monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
             from replacement_interactive import Peer
@@ -656,7 +668,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 instructions.write_text(saved_instructions)
             run_terminal_case(reopen_parent, env, [
                 (b"swarm_pending", f"/swarm recover {batch} --generation 1\r".encode()),
-                (b"Comparison complete.", b"/quit\r"),
+                (parent_answer_saved, b"/quit\r"),
             ], cwd=tmp_path, dimensions=(28, 105), line_input=False)
             [continued] = cli("swarm", "status", batch)["members"]
             assert continued["agent_id"] == resumed["agent_id"] and continued["requested_route"] == requested
@@ -701,7 +713,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 (b"Enter sends", f"{enable}\r".encode()),
                 (b"Local swarm on.", b"Continue the fixture review.\r"),
                 (b"/allow 1", b"/allow 1\r"),
-                (b"Comparison complete.", b"/quit\r"),
+                (parent_answer_saved, b"/quit\r"),
             ], cwd=tmp_path, dimensions=(28, 105), line_input=False)
             [new_batch, old_batch] = journal.streams(workspace, "swarm")
             assert old_batch["id"] == ident
