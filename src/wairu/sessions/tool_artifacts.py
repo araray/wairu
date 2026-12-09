@@ -549,11 +549,16 @@ def read_artifact_chunk(directory: Path, record: dict, offset: int, expected: by
     return data
 
 
-def recover_snapshot(directory: Path, record: dict) -> bool:
+def recover_snapshot(directory: Path, record: dict, *, renew_expiry: bool = False) -> bool:
     """Adopt an intact snapshot whose publication acknowledgement was lost."""
     try:
         read_artifact(directory, record, 0, 1)
     except FileNotFoundError:
         return False
+    if renew_expiry:
+        with _open_retained_artifact(directory, record) as stream:
+            published = record["expires_at"] - RETENTION_SECONDS
+            os.utime(stream.fileno(), (published, published))
+            os.fsync(stream.fileno())
     _sync_directory(directory)
     return True

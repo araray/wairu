@@ -5,7 +5,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal
 from wairu.sessions.tool_artifacts import (
@@ -14,6 +14,7 @@ from wairu.sessions.tool_artifacts import (
     WorkspaceOutputQuota,
     artifact_directory,
     publish_snapshot,
+    recover_snapshot,
 )
 
 PRODUCED_CATALOG_PAGE_SIZE = 20
@@ -29,32 +30,47 @@ class ProducedArtifact:
 
 def publish_artifact_batch(
     journal: SessionJournal, workspace: str, session_id: str, *,
-    kind: str, outputs: tuple[ProducedArtifact, ...],
+    kind: str, outputs: tuple[ProducedArtifact, ...], batch_id: str | None = None,
 ) -> tuple[str, list[dict]]:
     if kind not in PRODUCED_KINDS or not outputs:
         raise ValueError("Choose a recognized producer and at least one output")
-    writer = JournalWriter(journal, workspace, session_id, kind)
+    writer = JournalWriter(journal, workspace, session_id, kind, batch_id)
     scope = {"stream": writer.id, "workspace": workspace, "parent": session_id, "category": kind}
     directory = artifact_directory(journal.path, writer.id)
     quota = WorkspaceOutputQuota(journal, workspace)
-    expires_at = int(time.time()) + RETENTION_SECONDS
-    records = [
+    descriptors = [
         {
-            "artifact_id": uuid4().hex, "label": output.label, "media_type": output.media_type,
-            "expires_at": expires_at, "sha256": sha256(output.payload).hexdigest(), "retained_bytes": len(output.payload),
+            "artifact_id": uuid5(UUID(writer.id), str(index)).hex if batch_id is not None else uuid4().hex,
+            "label": output.label, "media_type": output.media_type,
+            "sha256": sha256(output.payload).hexdigest(), "retained_bytes": len(output.payload),
         }
-        for output in outputs
+        for index, output in enumerate(outputs)
     ]
     with writer.claim():
-        opened = journal.append(**scope, expected_tail=0, command="open", kind=f"{kind}.opened", body={})
+        plan = {"artifacts": descriptors} if batch_id is not None else {}
+        opened = journal.append(**scope, expected_tail=0, command="open", kind=f"{kind}.opened", body=plan)
+        if batch_id is not None:
+            settled = journal.events(workspace, kind, writer.id, after=opened, limit=2)
+            if settled:
+                [event] = settled
+                if event["kind"] != f"{kind}.artifacts_published":
+                    raise ValueError("Unexpected artifact publication receipt.")
+                return writer.id, event["body"]["artifacts"]
+        expires_at = int(time.time()) + RETENTION_SECONDS
+        records = [{**descriptor, "expires_at": expires_at} for descriptor in descriptors]
         try:
             for record, output in zip(records, outputs, strict=True):
+                if batch_id is not None and recover_snapshot(directory, record, renew_expiry=True):
+                    continue
                 publish_snapshot(directory, record, output.payload, quota)
         except (OSError, ValueError, sqlite3.Error):
-            for record in records:
-                with suppress(OSError):
-                    (directory / f"{record['artifact_id']}.bin").unlink(missing_ok=True)
+            if batch_id is None:
+                for record in records:
+                    with suppress(OSError):
+                        (directory / f"{record['artifact_id']}.bin").unlink(missing_ok=True)
             raise
+        if batch_id is not None:
+            quota.release(directory)
         # One committed event makes the whole batch visible.
         journal.append(**scope, expected_tail=opened, command="publish", kind=f"{kind}.artifacts_published",
                        body={"artifacts": records})
