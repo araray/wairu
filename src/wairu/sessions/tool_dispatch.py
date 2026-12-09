@@ -4351,6 +4351,9 @@ class ToolDispatcher:
             request_id = None
             rejected_round = bool(cached and cached.get("tool_round_rejected"))
             reply = saved or (self._stream_completion if not cached else None)
+            # Verify the stored completion once. Use the same head to bind
+            # the native call group and to record the settled history.
+            saved_session = await self._confirmed_completion_session(reply) if receipts and not cached and reply else None
             stream_finish = cached.get("stream_finish_reason") if cached else getattr(reply, "stream_finish_reason", None)
             buffered_finish = None
             if cached is not None:
@@ -4466,7 +4469,7 @@ class ToolDispatcher:
                             raise ValueError("duplicate tool call ID")
                         if verify_owner:
                             request_id = (cached.get("request_id") if cached
-                                          else await self._native_request_id(tool_calls, raw_response))
+                                          else await self._native_request_id(tool_calls, raw_response, session=saved_session))
                         # Windowed requests replay only the current native group.
                         # Earlier results are text and cannot share its wire IDs.
                         if receipts is not None or self._context_window is None:
@@ -4478,7 +4481,7 @@ class ToolDispatcher:
                                 call_owners.setdefault(wire_id, set()).add(request_id)
                     elif observe_reads and not cached and any(c["name"] in observe_reads for c in tool_calls):
                         # A native reader in the single-round profile can also prove its request.
-                        request_id = await self._native_request_id(tool_calls, raw_response)
+                        request_id = await self._native_request_id(tool_calls, raw_response, session=saved_session)
                     _validate_exclusive_group(tool_calls, {*exclusive, "read_file_lines"} if focused_read_path else exclusive)
                     if focused_read_path:
                         for position, call in enumerate(tool_calls, 1):
@@ -4564,10 +4567,8 @@ class ToolDispatcher:
                     )
                     binding[field] = observation
                 history = None
-                saved_session = None
                 usage_fields = {}
                 if reply:
-                    saved_session = await self._confirmed_completion_session(reply)
                     history = history_receipt(saved_session.messages)["digest"]
                     if receipts.stream_category == "coding" or worker_turn:
                         from wairu.sessions.turn_usage import capture_model_usage
@@ -9760,14 +9761,15 @@ class ToolDispatcher:
             del self._history[:dropped]
             self._dropped_turns += dropped
 
-    async def _native_request_id(self, tool_calls: list[dict[str, Any]], raw_response: dict | None) -> str | None:
+    async def _native_request_id(self, tool_calls: list[dict[str, Any]], raw_response: dict | None, *, session=None) -> str | None:
         """Identify the persisted assistant that owns this complete native call group."""
         if not self._assistant_message_id:
             return None
-        try:
-            session = await self._llmcore.get_session(self._session_id)
-        except Exception as exc:
-            raise ValueError("Cannot verify the saved native tool request") from exc
+        if session is None:
+            try:
+                session = await self._llmcore.get_session(self._session_id)
+            except Exception as exc:
+                raise ValueError("Cannot verify the saved native tool request") from exc
         message = session.messages[-1] if session.messages else None
         if not message or message.role != "assistant" or message.id != self._assistant_message_id:
             raise ValueError("Session no longer ends with the assistant message from this call")
