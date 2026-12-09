@@ -5926,7 +5926,7 @@ Add `--hold-read-timeouts` to a standalone concurrent Lite Council without
 a shared budget to keep the round open after a buffered provider read
 timeout. Wairu records the Council and keeps any completed votes. Use
 `wairu council show ID` to get `through_seq` and the affected request's
-`started_seq`, then run:
+`started_seq`. Pass those values to the retry command.
 
 ```sh
 wairu council resume ID --retry-unknown-at CURSOR --retry-request STARTED_SEQ

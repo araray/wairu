@@ -1570,14 +1570,14 @@ async def consult_options(
         include_prior_citation_feedback, include_prior_output_feedback, stop_on_transport_failure, enforce_output_budget,
     )):
         raise ValueError("The pinned worktree reviewer roster supplies its request limits")
+    else:
+        max_parallel = LEGACY_COUNCIL_PARALLEL
     required_rationale = (source_packet or {}).get("required_rationale")
     if require_citations:
         from wairu.sessions.council_sources import require_citation_sources
 
         require_citation_sources(source_packet, (seat.name for seat in seats),
                                  max_citations=(generation_policy or {}).get("ballot_max_citations"))
-    else:
-        max_parallel = LEGACY_COUNCIL_PARALLEL
     if preview_only:
         from wairu.cli.commands.print_cmd import _create_llmcore
 
