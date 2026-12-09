@@ -19,7 +19,9 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Optional
 
@@ -72,6 +74,7 @@ def research_command(
     early_config: Optional[dict[str, Any]] = None,
     evidence_output: Path | None = None,
     retain_artifacts: bool = False,
+    resume: bool = False,
 ) -> None:
     """Run an autonomous research session.
 
@@ -89,7 +92,16 @@ def research_command(
         early_config: Pre-loaded config dict.
         evidence_output: New private file for captured imported-document passages.
         retain_artifacts: Retain the report and evidence under workspace artifact quota.
+        resume: Deliver a sealed report from the original run.
     """
+    if resume:
+        try:
+            asyncio.run(_resume_research_delivery(topic, config, engine, output, evidence_output, retain_artifacts))
+        except Exception as exc:
+            console.print(str(exc), markup=False)
+            raise SystemExit(2) from exc
+        return
+
     depth_key = (depth or "medium").strip().lower()
     if depth_key not in _DEPTH_PRESETS:
         valid = ", ".join(_DEPTH_PRESETS)
@@ -106,7 +118,7 @@ def research_command(
             if output is not None and evidence_output.resolve() == output.expanduser().resolve():
                 raise ValueError("Choose different files for the report and the evidence receipt.")
             if evidence_output.exists() or evidence_output.is_symlink():
-                raise ValueError("Choose a new file for the evidence receipt.")
+                raise ValueError("Choose a new file for the evidence receipt, or resume its pending delivery.")
             evidence_output = evidence_output.parent.resolve(strict=True) / evidence_output.name
         except (OSError, RuntimeError, ValueError) as exc:
             console.print(str(exc), markup=False)
@@ -150,7 +162,28 @@ def research_command(
         research=True,
         evidence_output=evidence_output,
         retain_artifacts=retain_artifacts,
+        research_topic=topic,
     )
+
+
+async def _resume_research_delivery(
+    topic: str, config: Path | None, engine: str | None, output: Path | None,
+    evidence_output: Path | None, retain: bool,
+) -> None:
+    from wairu.cli.commands.fly import _create_state_manager, _finish_research_delivery
+    from wairu.sessions.research_delivery import load_research_delivery
+
+    with ExitStack() as leases:
+        manager = _create_state_manager(config_path=config, leases=leases)
+        if manager is None:
+            raise ValueError("Research delivery needs its checkpoint store.")
+        state = await manager.load()
+        delivery = load_research_delivery(state, topic, output=output, evidence_output=evidence_output, retain=retain)
+        if engine is not None and engine.strip().lower() not in ("auto", state.extra.get("execution_engine")):
+            raise ValueError("Resume this research delivery with its original engine.")
+        if state.extra.get("checkpoint_workspace") != str(Path.cwd().resolve()):
+            raise ValueError("Resume this research delivery in its original workspace.")
+        await _finish_research_delivery(manager, delivery, resumed=True)
 
 
 __all__ = ["research_command"]

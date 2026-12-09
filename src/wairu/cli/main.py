@@ -1338,6 +1338,9 @@ def research(
     retain_artifacts: bool = typer.Option(
         False, "--retain-artifacts", help="Retain the report and evidence receipt in this workspace for 24 hours.",
     ),
+    resume: bool = typer.Option(
+        False, "--resume", help="Finish delivering a saved report for the original topic.",
+    ),
     max_iterations: Optional[int] = typer.Option(
         None,
         "--max-iterations",
@@ -1386,6 +1389,7 @@ def research(
         early_config=early_config,
         evidence_output=evidence_output,
         retain_artifacts=retain_artifacts,
+        resume=resume,
     )
 
 

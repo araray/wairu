@@ -53,6 +53,7 @@ async def test_init_goal_manager_passes_auto_decompose(monkeypatch, tmp_path):
     session.auto_decompose = True
     session._llmcore = MagicMock()
     session._goal_manager = None
+    session._goal_store_path = None
     session._manager = MagicMock()
     session._manager._data_dir = tmp_path
 
@@ -76,6 +77,7 @@ async def test_init_goal_manager_default_no_decompose(monkeypatch, tmp_path):
     session.auto_decompose = False
     session._llmcore = MagicMock()
     session._goal_manager = None
+    session._goal_store_path = None
     session._manager = MagicMock()
     session._manager._data_dir = tmp_path
 

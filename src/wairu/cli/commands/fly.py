@@ -36,8 +36,11 @@ from wairu.config import fly_checkpoint_paths, read_fly_config
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FLY_ATTEMPTS, FlyDarwinAttempts
 from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
-from wairu.sessions.fly_checkpoint import fly_checkpoint_workspace, read_fly_checkpoint, select_fly_checkpoint
+from wairu.sessions.fly_checkpoint import (
+    MAX_FLY_CHECKPOINT_BYTES, fly_checkpoint_workspace, read_fly_checkpoint, select_fly_checkpoint,
+)
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.research_delivery import RESEARCH_DELIVERY_PHASE
 from wairu.tui.components import display_error
 
 logger = logging.getLogger(__name__)
@@ -91,6 +94,7 @@ def fly_command(
     research: bool = False,
     evidence_output: Path | None = None,
     retain_artifacts: bool = False,
+    research_topic: str | None = None,
     skip_unknown_effect: str | None = None,
 ) -> None:
     """
@@ -149,6 +153,7 @@ def fly_command(
                 research=research,
                 evidence_output=evidence_output,
                 retain_artifacts=retain_artifacts,
+                research_topic=research_topic,
                 **({"skip_unknown_effect": skip_unknown_effect} if skip_unknown_effect is not None else {}),
             )
         )
@@ -332,6 +337,7 @@ async def _run_autonomous(
     research: bool = False,
     evidence_output: Path | None = None,
     retain_artifacts: bool = False,
+    research_topic: str | None = None,
     skip_unknown_effect: str | None = None,
 ) -> None:
     """
@@ -376,7 +382,10 @@ async def _run_autonomous(
             prev_state = await state_mgr.load()
             if not prev_state.is_empty:
                 previous_extra = getattr(prev_state, "extra", {}) or {}
-                completion_ready = getattr(prev_state, "phase", None) == "completion_ready"
+                saved_phase = getattr(prev_state, "phase", None)
+                completion_ready = saved_phase == "completion_ready"
+                if saved_phase == RESEARCH_DELIVERY_PHASE and (resume or not dry_run):
+                    raise ValueError("A research delivery is pending. Run wairu research TOPIC --resume.")
                 if resume or not dry_run:
                     saved_workspace = fly_checkpoint_workspace(previous_extra)
                     if saved_workspace is not None and saved_workspace != str(Path.cwd().resolve()):
@@ -875,6 +884,36 @@ async def _run_autonomous(
             signal.signal(signal.SIGINT, original_sigint)
             signal.signal(signal.SIGTERM, original_sigterm)
 
+        delivery = None
+        if research:
+            if stop_reason in EFFECT_STOP_REASONS or stop_reason == ATTEMPT_CHECKPOINT_FAILED:
+                raise ValueError("Research stopped with an unresolved effect or model checkpoint.")
+            if state_mgr is None:
+                raise ValueError("Research delivery needs its checkpoint store.")
+            from wairu.sessions.research_delivery import seal_research_delivery
+
+            evidence, receipt = (research_evidence.encode(session.session_id)
+                                 if research_evidence is not None else (None, None))
+            report = None
+            if final_output_path is not None or retain_artifacts:
+                report = _write_output(None, research=True, session=session, last_response=last_response,
+                                       iteration_results=iteration_results, evidence_receipt=receipt)
+            if report is None and final_output_path is not None and not retain_artifacts:
+                report = _final_output_text(last_response, iteration_results).encode("utf-8")
+            delivery = seal_research_delivery(
+                topic=research_topic if research_topic is not None else goal,
+                report_path=final_output_path, report=report, evidence_path=evidence_output, evidence=evidence,
+                evidence_summary=receipt, retain=retain_artifacts, answer=last_response, stop_reason=stop_reason,
+                workspace=str(Path.cwd().resolve()), session_id=session.session_id,
+            )
+            if str(state_mgr.path) in (delivery["report_path"], delivery["evidence_path"]):
+                raise ValueError("Choose research outputs outside the checkpoint file.")
+            await state_mgr.checkpoint(
+                phase=RESEARCH_DELIVERY_PHASE, session_id=session.session_id, iteration=iteration,
+                extra={"checkpoint_phase": RESEARCH_DELIVERY_PHASE, "research_delivery": delivery,
+                       "stop_reason": stop_reason, "execution_engine": session.execution_engine},
+            )
+
         # Display final status
         goal_status = session.get_goal_status() if session else None
         usage_tally = None
@@ -906,46 +945,18 @@ async def _run_autonomous(
             start_time,
         )
 
-        # Optionally write the final agent response to a dedicated file.
-        # Used by `wairu research --output`. Under the research preset this is a
-        # structured, cited report; otherwise the plain final response.
-        evidence = receipt = None
-        if research_evidence is not None:
-            evidence, receipt = await asyncio.to_thread(research_evidence.encode, session.session_id)
-            if evidence_output is not None:
-                from wairu.plugins.workspace import write_new_private_file
+        if delivery is not None:
+            await _finish_research_delivery(state_mgr, delivery)
+            return
 
-                await asyncio.to_thread(write_new_private_file, evidence_output, evidence)
-                console.print(
-                    f"Research evidence saved to {evidence_output} ({receipt['count']} passages, "
-                    f"{receipt['omitted']} omitted).\nSHA-256 {receipt['sha256']}",
-                    markup=False,
-                )
-        report = None
-        if final_output_path is not None or retain_artifacts:
-            report = _write_output(
+        if final_output_path is not None:
+            _write_output(
                 final_output_path,
-                research=research,
+                research=False,
                 session=session,
                 last_response=last_response,
                 iteration_results=iteration_results,
-                evidence_receipt=receipt,
             )
-        if retain_artifacts:
-            from wairu.sessions.journal import default_journal
-            from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
-
-            if report is None or evidence is None:
-                raise ValueError("Could not prepare the research report and evidence receipt for retention")
-            retained, _ = await asyncio.to_thread(
-                publish_artifact_batch, default_journal(), str(Path.cwd().resolve()), session.session_id,
-                kind="research", outputs=(
-                    ProducedArtifact("Cited research report", "text/markdown", report),
-                    ProducedArtifact("Research evidence receipt", "application/json", evidence),
-                ),
-            )
-            console.print(f"Retained research artifacts · {retained}\n"
-                          f"wairu artifact list research {retained} --tui", markup=False)
         if state_mgr is not None and stop_reason == "goal_complete":
             await state_mgr.reset()
 
@@ -1155,6 +1166,29 @@ async def _publish_saved_darwin_completion(
         last_response=saved["answer"], pricing_available=saved.get("pricing_available") is True,
     )
     await state_mgr.reset()
+
+
+async def _finish_research_delivery(state_mgr: Any, delivery: dict, *, resumed: bool = False) -> None:
+    from wairu.sessions.research_delivery import clear_research_delivery, publish_research_delivery
+
+    await publish_research_delivery(delivery, workspace=str(Path.cwd().resolve()), session_id=state_mgr.state.session_id)
+    if resumed:
+        console.print("[green]✓ Recovered the saved research delivery.[/green]")
+        if delivery["answer"]:
+            console.print(Text(delivery["answer"]))
+    if delivery["evidence_path"]:
+        summary = delivery["evidence_summary"]
+        console.print(
+            f"Research evidence saved to {delivery['evidence_path']} ({summary['count']} passages, "
+            f"{summary['omitted']} omitted).\nSHA-256 {summary['sha256']}", markup=False,
+        )
+    if delivery["report_path"]:
+        console.print(f"Cited research report written to: {delivery['report_path']}", markup=False)
+    if delivery["catalog"]:
+        retained = delivery["catalog"]
+        console.print(f"Retained research artifacts · {retained}\n"
+                      f"wairu artifact list research {retained} --tui", markup=False)
+    await clear_research_delivery(state_mgr, delivery)
 
 
 def _checkpoint_extra(result: dict[str, Any], session: Any) -> dict[str, Any]:
@@ -1795,7 +1829,7 @@ def _create_state_manager(
             self.state.extra["checkpoint_workspace"] = workspace
             if goal_digest is not None and self.state.extra.setdefault(_GOAL_DIGEST, goal_digest) != goal_digest:
                 raise ValueError("Resume this Fly checkpoint with its original goal.")
-            save_fly_checkpoint(self.path, self.state.to_dict())
+            save_fly_checkpoint(self.path, self.state.to_dict(), max_bytes=MAX_FLY_CHECKPOINT_BYTES)
 
     return FlyStateManager(state_path=path)
 
@@ -1907,12 +1941,7 @@ def _write_final_output(
     response text when ``last_response`` is empty (e.g. when the loop ended
     via escalation before a final answer). Non-fatal.
     """
-    content = last_response
-    if not content and iteration_results:
-        content = iteration_results[-1].get("response") or ""
-    if not content:
-        content = "(No final response was produced.)"
-
+    content = _final_output_text(last_response, iteration_results)
     try:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(content, encoding="utf-8")
@@ -1920,6 +1949,13 @@ def _write_final_output(
     except Exception as exc:
         logger.warning("Failed to write final output to %s: %s", output_path, exc)
         console.print(f"[yellow]Could not write report to {output_path}: {exc}[/yellow]")
+
+
+def _final_output_text(last_response: str, iteration_results: list[dict]) -> str:
+    content = last_response
+    if not content and iteration_results:
+        content = iteration_results[-1].get("response") or ""
+    return content or "(No final response was produced.)"
 
 
 async def _export_transcript(

@@ -38,7 +38,7 @@ def fly_checkpoint_lease(path: Path) -> JournalWriter:
     return JournalWriter(SessionJournal(path.parent), str(path.parent), path.name, "fly-state", owner)
 
 
-def save_fly_checkpoint(path: Path, data: dict) -> None:
+def save_fly_checkpoint(path: Path, data: dict, *, max_bytes: int | None = None) -> None:
     """Commit the private checkpoint while the Fly state lease is held."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = None
@@ -49,6 +49,8 @@ def save_fly_checkpoint(path: Path, data: dict) -> None:
             temporary = Path(stream.name)
             json.dump(data, stream, default=str)
             stream.flush()
+            if max_bytes is not None and os.fstat(stream.fileno()).st_size > max_bytes:
+                raise ValueError("Fly checkpoint exceeds the reader's size limit.")
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         os.fsync(directory)

@@ -224,6 +224,121 @@ async def test_research_command_retains_exact_exports_for_cli_and_companion(tmp_
             )
 
 
+@pytest.mark.parametrize("boundary", ["evidence", "artifact", "catalog"])
+def test_installed_research_resumes_exact_delivery_after_process_loss(tmp_path, boundary):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    topic = "Check publication recovery"
+    answer = "The recovered research conclusion."
+    fixture = Script()
+    fixture.answer = lambda _body: f"Final Answer: {answer}"
+    report_path, evidence_path = root / "report.md", root / "evidence.json"
+    original = b"An earlier report.\n"
+    report_path.write_bytes(original)
+    cut = """
+import os
+import sys
+from wairu.plugins import workspace
+from wairu.sessions import produced_artifacts
+
+boundary = sys.argv.pop(1)
+def stop_after(function):
+    def run(*args, **kwargs):
+        function(*args, **kwargs)
+        os._exit(86)
+    return run
+
+if boundary == "evidence":
+    workspace.write_new_private_file = stop_after(workspace.write_new_private_file)
+elif boundary == "artifact":
+    produced_artifacts.publish_snapshot = stop_after(produced_artifacts.publish_snapshot)
+else:
+    produced_artifacts.publish_artifact_batch = stop_after(produced_artifacts.publish_artifact_batch)
+
+from wairu.cli.main import main
+main()
+"""
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env["NO_PROXY"] = "127.0.0.1"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(
+            replacement.MODEL, "gpt-4.1-mini",
+        ).replace(
+            'default_provider="deepseek"', 'default_provider="openai"',
+        ).replace(
+            '[providers.deepseek]', '[providers.openai]\ntransport="httpx"',
+        ).replace('thinking="disabled"', 'responses_api="never"'))
+        global_options = ["--config", str(profile)]
+        engine = "darwin" if boundary == "catalog" else "lite"
+        options = [
+            *global_options, "research", topic, "--depth", "shallow", "--engine", engine,
+            "--max-iterations", "1", "--output", str(report_path), "--evidence-output", str(evidence_path),
+            "--retain-artifacts",
+        ]
+
+        def invoke(*args):
+            return subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=35)
+
+        crashed = invoke(sys.executable, "-c", cut, boundary, *options)
+        assert crashed.returncode == 86, crashed.stdout + crashed.stderr
+        requests = len(fixture.requests)
+        assert requests > 0 and not fixture.failures
+        data_home = Path(env["XDG_DATA_HOME"], "wairu")
+        checkpoints = list((data_home / "state").rglob("*.json"))
+        [checkpoint] = checkpoints
+        before = checkpoint.read_bytes()
+        saved = json.loads(before)
+        assert saved["phase"] == "research_delivery_ready"
+        delivery = saved["extra"]["research_delivery"]
+        assert evidence_path.read_bytes() == delivery["evidence"].encode()
+        assert stat.S_IMODE(checkpoint.stat().st_mode) == 0o600
+        delivered_evidence = evidence_path.stat()
+        journal = SessionJournal(data_home / "journal")
+        catalog = delivery["catalog"]
+        snapshots = artifact_directory(journal.path, catalog)
+        previous = {item.name: item.stat().st_ino for item in snapshots.glob("*.bin")}
+        assert len(previous) == {"evidence": 0, "artifact": 1, "catalog": 2}[boundary]
+
+        resume = [*CLI, *global_options, "research", topic, "--resume"]
+        if boundary == "evidence":
+            assert report_path.read_bytes() == original
+            changed = invoke(*CLI, *global_options, "research", "A different subject", "--resume")
+            assert changed.returncode != 0 and "original topic" in changed.stdout
+            different = invoke(*resume, "--output", str(root / "different.md"))
+            assert different.returncode != 0 and "original output choices" in different.stdout
+            report_path.write_bytes(b"Operator changed the report.")
+            conflict = invoke(*resume)
+            assert conflict.returncode != 0 and "Stale file revision" in conflict.stdout
+            assert report_path.read_bytes() == b"Operator changed the report."
+            assert checkpoint.read_bytes() == before and not snapshots.exists()
+            assert len(fixture.requests) == requests
+            report_path.write_bytes(original)
+        else:
+            assert report_path.read_bytes() == delivery["report"].encode()
+
+        profile.write_text(profile.read_text().replace("api_key=", "unused_key="))
+        recovered = invoke(*resume)
+        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+        assert "Recovered the saved research delivery" in recovered.stdout
+        assert f"Retained research artifacts · {catalog}" in recovered.stdout
+        assert len(fixture.requests) == requests
+        assert evidence_path.stat().st_ino == delivered_evidence.st_ino
+        assert report_path.read_bytes() == delivery["report"].encode()
+        assert verify_research_receipt(evidence_path)["sha256"].encode() in report_path.read_bytes()
+        assert [row["id"] for row in journal.streams(str(root), "research")] == [catalog]
+        opened, published = journal.events(str(root), "research", catalog)
+        assert opened["kind"] == "research.opened" and published["kind"] == "research.artifacts_published"
+        records = published["body"]["artifacts"]
+        assert {item.name: item.stat().st_ino for item in snapshots.glob("*.bin")}.items() >= previous.items()
+        for record, local in zip(records, (report_path, evidence_path), strict=True):
+            assert (snapshots / f"{record['artifact_id']}.bin").read_bytes() == local.read_bytes()
+        if delivery["stop_reason"] == "goal_complete":
+            assert not checkpoint.exists()
+        else:
+            assert json.loads(checkpoint.read_bytes())["phase"] == "stopped"
+
+
 def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeypatch):
     from wairu.host.service import HostService
     from wairu.sessions import tool_artifacts

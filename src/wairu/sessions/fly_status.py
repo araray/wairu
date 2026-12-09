@@ -14,6 +14,7 @@ from wairu.sessions.fly_checkpoint import (
     read_fly_checkpoint,
     select_fly_checkpoint,
 )
+from wairu.sessions.research_delivery import RESEARCH_DELIVERY_PHASE
 from wairu.sessions.usage import format_estimated_cost, format_reported_fees, nonnegative_usd
 
 
@@ -77,7 +78,8 @@ def _checkpoint_summary(state: dict, workspace: str, owner: str) -> dict:
         "iteration": iteration,
         "phase": phase,
         "updated_at": _timestamp(state.get("updated_at")),
-        "stop_reason": _label(extra.get("stop_reason")) if phase in ("stopped", "completion_ready") else None,
+        "stop_reason": _label(extra.get("stop_reason"))
+        if phase in ("stopped", "completion_ready", RESEARCH_DELIVERY_PHASE) else None,
         "total_tokens_used": _counter(state.get("total_tokens_used", 0)),
         "budget_cost_usd": nonnegative_usd(state.get("total_cost_usd", 0)),
         "effects": {
