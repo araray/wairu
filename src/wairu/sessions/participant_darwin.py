@@ -30,6 +30,7 @@ async def run_managed_darwin(host, client, member, call, *, check_persona, allow
     budget, key = member["budget"], call["request_id"]
     ledger = BudgetLedger(host.journal, host.workspace)
     consumed = []
+    active_phase = None
 
     def read_current(db):
         state = host._read(db)
@@ -85,8 +86,10 @@ async def run_managed_darwin(host, client, member, call, *, check_persona, allow
             return ledger.has_owner_attempts(db, budget, owner)
 
     async def request_model(prompt, instructions, started):
+        nonlocal active_phase
         sequence, phase = started
         owner = phase["budget_owner"]
+        active_phase = (owner, sequence)
 
         def admit(db):
             read_current(db)
@@ -135,6 +138,7 @@ async def run_managed_darwin(host, client, member, call, *, check_persona, allow
                 consumed.append(await asyncio.to_thread(settle_phase, phase, reply))
             except sqlite3.Error as exc:
                 raise AdviceModelRefused("reply_unconfirmed") from exc
+            active_phase = None
         return reply
 
     try:
@@ -144,6 +148,13 @@ async def run_managed_darwin(host, client, member, call, *, check_persona, allow
                 limits, request_model, phase_event,
             )
     except TimeoutError:
+        if active_phase:
+            try:
+                saved = await asyncio.to_thread(ledger.managed_text_completion, budget, *active_phase)
+            except sqlite3.Error:
+                saved = None
+            if saved and saved[0]["state"] == "unknown":
+                return {"status": "accounting_pending"}
         return {"status": "reply_unconfirmed"}
     usage = {
         name: sum(row["usage"][name] for row in consumed)

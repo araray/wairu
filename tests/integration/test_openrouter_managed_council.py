@@ -192,8 +192,10 @@ def managed_council(tmp_path, monkeypatch):
     return invoke, command, budget, calls, prices, billing, completion
 
 
-@pytest.mark.parametrize("cut", ["accounting_pending", "settled_before_publication"])
-@pytest.mark.parametrize("engine", ["lite", "darwin"])
+@pytest.mark.parametrize(("engine", "cut"), [
+    ("lite", "accounting_pending"), ("lite", "settled_before_publication"),
+    ("darwin", "accounting_pending"), ("darwin", "settled_before_publication"), ("darwin", "host_deadline"),
+])
 async def test_managed_participant_recovers_original_training_reply(tmp_path, managed_council, monkeypatch, cut, engine):
     import sqlite3
     import subprocess
@@ -241,6 +243,9 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
     with profile.open("a") as config:
         config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
         config.write('\n[wairu.coordination.participants]\ndarwin_planning_mode="first"\ndarwin_max_model_attempts=2\n')
+        if cut == "host_deadline":
+            config.write("timeout_seconds=4\n")
+            monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (6.0,))
 
     def check_brief(brief):
         assert set(brief) == {"task", "artifact_excerpt"}
@@ -262,6 +267,7 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
     workspace = str(tmp_path.resolve())
     host = ConversationParticipants(journal, workspace, "managed-training")
     session = REPLSession(config_path=profile, session_id=host.conversation, engine="lite")
+    pending_accounting = cut in {"accounting_pending", "host_deadline"}
     try:
         await session.initialize()
         await participants_command(session, f"memory create persona:{persona.persona_id}")
@@ -272,8 +278,8 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
         assert "managed OpenRouter" in invited
         operation = "d" * 32
         command = f"memory extract-git {space} @reviewer guide.md --commit {commit} --lines 2:2 --op {operation}"
-        if cut == "accounting_pending":
-            completion["account_statuses"] = [401]
+        if pending_accounting:
+            completion["account_statuses"] = [404 if cut == "host_deadline" else 401]
             result = await participants_command(session, command)
             assert "accounting pending" in result
         else:
@@ -296,7 +302,7 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
     try:
         await reopened.initialize()
         recovery = await participants_command(reopened, f"recover {request_id}")
-        if engine == "darwin" and cut == "accounting_pending":
+        if engine == "darwin" and pending_accounting:
             assert "phase ready" in recovery
             assert calls.count(("POST", "/api/v1/chat/completions")) == 1
             assert "/participants recover " + request_id + " --continue" in recovery
@@ -310,7 +316,7 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
         await reopened.cleanup()
     phases = 2 if engine == "darwin" else 1
     assert calls.count(("POST", "/api/v1/chat/completions")) == phases
-    assert calls.count(("GET", "/api/v1/generation")) == phases + int(cut == "accounting_pending")
+    assert calls.count(("GET", "/api/v1/generation")) == phases + int(pending_accounting)
     reply = host.snapshot().outcomes[request_id]
     assert reply["completion_recovered"] and reply["charged_nusd"] == expected_nusd
     if engine == "darwin":
