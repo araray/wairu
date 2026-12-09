@@ -1975,6 +1975,13 @@ and `reasoning_tokens`. The separate allowance requires a provider that
 supports `thinking_token_budget`. `swarm status` exposes the saved budget
 that resumed workers use. Both flags are also available in `/swarm launch`.
 
+For a budgeted swarm, set the output cap with `wairu budget create
+--max-output-tokens`. This budget applies to Lite and Darwin workers as
+well as mixed rosters. The profile's direct Lite reasoning allowance does
+not apply to these runs. For OpenRouter, use `wairu model endpoint-profile`
+to save an exact upstream for budgeted dispatch. The budget must cover
+one input and output reservation for every request that can run at once.
+
 For a reusable roster, save a manifest as `reviews.json` using configured
 routes and workspace paths. A manifest can contain a single assignment.
 
