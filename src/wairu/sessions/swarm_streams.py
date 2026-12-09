@@ -794,7 +794,7 @@ class RecordedWorkerTurn(CodingReceipts):
         return any(isinstance(row, dict) and row.get("path") == path for row in arguments["files"])
 
     def focused_edit_read_paths(self, step: int) -> tuple[str, ...]:
-        if not step:
+        if step <= 0:
             return ()
         calls = self.steps.get(step - 1, {}).get("calls", [])
         if len(calls) != 1:
@@ -820,6 +820,23 @@ class RecordedWorkerTurn(CodingReceipts):
         if code == FOCUSED_ANCHOR_READ and call["name"] in {"patch_file", "edit_file"}:
             path = call["arguments"].get("path")
         return (path,) if self.focused_edit_read_candidate(step - 1, call, path, reason=code) else ()
+
+    def settled_focused_patch_read(self, step: int) -> tuple[str, ...]:
+        """Return the saved scope of a completed batched revision read."""
+        paths = self.focused_edit_read_paths(step)
+        if len(paths) < 2:
+            return ()
+        calls = self.steps.get(step, {}).get("calls", ())
+        if len(calls) != 1 or calls[0]["name"] != "read_file_ranges":
+            return ()
+        key = self.call_key(step, calls[0]["id"])
+        saved = self.results.get(key, {})
+        if (
+            saved.get("executed") and saved.get("result", {}).get("success") is True
+            and self.effects.get(key, {}).get("proof") == {"local_read": True}
+        ):
+            return paths
+        return ()
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,

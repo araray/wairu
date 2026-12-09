@@ -5179,6 +5179,21 @@ class ToolDispatcher:
                     continuation += f"\n\n{check_hint}"
             if check_after_rejection:
                 continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
+            if worker_turn and not tool_stall and not limit_reached:
+                if worker_turn.settled_focused_patch_read(_round):
+                    continuation += (
+                        "\n\nThe one-time read is complete and its tool is no longer available. "
+                        "Use the revisions in the read result to submit the complete corrected patch."
+                    )
+                elif (sources := worker_turn.settled_focused_patch_read(_round - 1)) and len(tool_calls) == 1:
+                    call = tool_calls[0]
+                    if (call["name"] == PATCH_FILES and tool_outcome_ok(PATCH_FILES, round_results[0])
+                            and set(sources) <= {operand["path"] for operand in call["arguments"]["files"]}):
+                        continuation += (
+                            "\n\nThe corrected patch was applied to all refreshed sources. "
+                            "Use the patch receipt as evidence for your report. The one-time read is no longer "
+                            "available. If the original assignment is complete, answer now without another tool call."
+                        )
             flat_output_references = paired_flat_feedback and reader_callable
             if paired_flat_feedback and len(tool_calls) > 1:
                 results_text = _format_paired_flat_feedback(

@@ -47,7 +47,10 @@ async def add(self, kind, key, **body):
     if os.getenv("CUT_TOOL_CORRECTION") and (body.get("tool_rejection") or {}).get("repair"):
         os.killpg(os.getpid(), signal.SIGKILL)
     if (os.getenv("CUT_FOCUSED_READ") and kind == "tool.result"
-        and body["result"].get("error_code") == os.getenv("CUT_FOCUSED_READ")):
+        and (body["result"].get("error_code") == os.getenv("CUT_FOCUSED_READ") or (
+            os.getenv("CUT_FOCUSED_READ") == "read_file_ranges"
+            and body["result"]["tool_name"] == "read_file_ranges" and body["result"].get("success") is True
+        ))):
         os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_FOCUSED_OPENING") and kind == "turn.opened" and "required_edit_opening_read_rounds" in body:
         os.killpg(os.getpid(), signal.SIGKILL)
@@ -970,7 +973,8 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
     "zero-anchor", "zero-stale-restart", "zero-disabled", "zero-different-path",
     "zero-missing-restart", "zero-missing-disabled", "zero-missing-different-path", "zero-missing-unowned",
     "zero-blob-revision",
-    "zero-multi-revision-restart", "zero-multi-revision-duplicate", "zero-multi-revision-different-path",
+    "zero-multi-revision-restart", "zero-multi-revision-read-restart",
+    "zero-multi-revision-duplicate", "zero-multi-revision-different-path",
 ])
 def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -988,6 +992,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     zero_opening = case.startswith("zero-")
     phase_offset = 2 if zero_opening else 0
     multi_revision = case.startswith("zero-multi-revision-")
+    read_restart = case == "zero-multi-revision-read-restart"
     duplicate = case.endswith("duplicate")
     different_path = case.endswith("different-path") or duplicate
     missing = case.startswith("zero-missing-")
@@ -1103,6 +1108,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 pair = fixture.native_feedback(messages, "reopened")
                 read = json.loads(pair[-1][1])
                 if multi_revision:
+                    assert "The one-time read is complete" in json.dumps(messages[-2:])
                     first, second = read["results"]
                     assert first["lines"] == ["1|Another file in the ordinary workspace."]
                     assert second["lines"] == ["2|Exact existing anchor."]
@@ -1121,6 +1127,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 return "fixed", "patch_file", {"path": "assigned.txt", "old_string": "Exact existing anchor.",
                                                "new_string": "Updated anchor.", "expected_revision": read["revision"]}
             assert step == 6
+            if multi_revision:
+                assert "The corrected patch was applied to all refreshed sources" in json.dumps(messages[-2:])
             return "Updated the intended line. GOAL_COMPLETE"
 
     host = tmp_path / "host"
@@ -1155,11 +1163,12 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
         assert code == 0, error
         repair = "focused_revision_read" if stale else "focused_anchor_read"
         restart = case.endswith("restart")
+        cut = "read_file_ranges" if read_restart else repair
         code, result, error = cli("swarm", "run", "--task", "Update the second line of assigned.txt.",
                                   "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
-                                  "--require-edit", "1", cut=repair if restart else False)
+                                  "--require-edit", "1", cut=cut if restart else False)
         if restart:
-            assert code == -signal.SIGKILL and len(script.requests) == 3 - phase_offset
+            assert code == -signal.SIGKILL and len(script.requests) == (4 if read_restart else 3) - phase_offset
             option = ("focused_batch_revision_read_retry" if multi_revision else
                       "focused_batch_anchor_read_retry" if batch_anchor else f"{repair}_retry")
             profile.write_text(profile.read_text().replace(f"{option}=true", f"{option}=false"))
