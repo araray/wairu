@@ -17,6 +17,7 @@ MIXED_RESEARCH_PROTOCOL = 18
 RESEARCH_SELECTOR = "SEAT=research:BATCH/TURN/RESULT"
 CONVERSATION_RESEARCH_SELECTOR = "SEAT=research:session/TURN/RESULT"
 _HASH = re.compile(r"[0-9a-f]{64}")
+_JOB = re.compile(r"[0-9a-f]{32}")
 _LIMIT = 65_536
 
 
@@ -51,6 +52,8 @@ def research_passage_reference(entry):
         "coordinate_basis": proof["coordinate_basis"],
         "extraction_text_start": proof["text_start"],
         "extraction_text_end": proof["text_end"],
+        **({"claim_id": claim["claim_id"], "claim_status": claim["status"], "stance": claim["stance"]}
+           if (claim := proof.get("claim")) else {}),
         **({"receipt_scope": "conversation"} if "conversation_sha256" in proof else {}),
     }
 
@@ -70,7 +73,10 @@ def conversation_research_digest(conversation):
 def _recorded_page(workspace, batch, turn_id, sequence):
     from wairu.sessions.journal import UninitializedJournal
     from wairu.sessions.swarm_submissions import operator_parent
-    from wairu.sessions.swarm_timeline import require_worker_result_admission, resolve_worker_tool_turn_in
+    from wairu.sessions.swarm_timeline import (
+        require_worker_result_admission,
+        resolve_worker_tool_turn_in,
+    )
     from wairu.sessions.tool_inventory_receipts import verified_tool_result_in
 
     try:
@@ -113,41 +119,40 @@ def _recorded_conversation_page(workspace, conversation, turn_id, sequence):
 
 def _research_result(metadata, call, result):
     page = result.get("result")
-    if (call["name"] != "research_read" or metadata["state"] != "succeeded" or not isinstance(page, dict)
+    if (call["name"] not in {"research_read", "research_read_claim"} or metadata["state"] != "succeeded"
+            or not isinstance(page, dict)
             or page.get("status") != "success" or page.get("feedback_format") != RESEARCH_EVIDENCE_FEEDBACK):
-        raise ValueError("Select a successful native research_read result receipt.")
+        raise ValueError("Select a successful native research_read or research_read_claim result receipt.")
+    if call["name"] == "research_read_claim":
+        claim, args = page.get("claim"), call["arguments"]
+        if (not isinstance(claim, dict) or args.get("job_id") != page.get("job_id")
+                or args.get("claim_id") != claim.get("claim_id")):
+            raise ValueError("The recorded research finding differs from its tool call.")
+        return page
     citation, args = page.get("citation"), call["arguments"]
-    if not isinstance(citation, dict) or any(args.get(key) != citation.get(key) for key in ("snapshot_id", "extraction_id")):
+    if ("claim" in page or not isinstance(citation, dict)
+            or any(args.get(key) != citation.get(key) for key in ("snapshot_id", "extraction_id"))):
         raise ValueError("The recorded research result differs from its tool call.")
     if args.get("start", 0) != citation.get("text_start"):
         raise ValueError("The recorded research result differs from its tool call.")
     return page
 
 
-async def _verify_archive(directory, page):
-    from llmcore.research import ResearchClient
-
-    reference = page["citation"]
+async def _confirm_passage(client, reference, text):
     start, end = reference.get("text_start"), reference.get("text_end")
-    text = page.get("content")
     if (not _range(start, end) or not isinstance(text, str) or len(text) != end - start
             or not text.strip() or len(text.encode()) > _LIMIT
             or not all(_digest(reference.get(key)) for key in ("snapshot_id", "extraction_id", "quote_sha256"))):
         raise ValueError("The recorded research passage has invalid coordinates or size.")
-    client = ResearchClient(directory, passage_limit=end - start)
     try:
         confirmed = await client.read_verified_passage(
             reference["snapshot_id"], reference["extraction_id"], start=start, limit=end - start,
         )
     except Exception as exc:
         raise ValueError("The recorded research passage could not be verified in its local archive.") from exc
-    finally:
-        await client.aclose()
     anchor = confirmed.anchor
     if (anchor.exact != text or anchor.text_end != end or anchor.quote_sha256 != reference["quote_sha256"]
-            or [list(span) for span in anchor.byte_spans] != reference.get("byte_spans")
-            or any(page.get(field) != getattr(confirmed, field)
-                   for field in ("body_sha256", "text_sha256", "source_truncated"))):
+            or [list(span) for span in anchor.byte_spans] != reference.get("byte_spans")):
         raise ValueError("The recorded research passage differs from its verified archive.")
     return {
         "snapshot_id": anchor.snapshot_id, "extraction_id": anchor.extraction_id,
@@ -157,13 +162,68 @@ async def _verify_archive(directory, page):
     }
 
 
+async def _verify_archive(directory, page, research_config):
+    from llmcore.research import ResearchClient
+
+    if "claim" not in page:
+        reference = page["citation"]
+        start, end = reference.get("text_start"), reference.get("text_end")
+        if not _range(start, end):
+            raise ValueError("The recorded research passage has invalid coordinates or size.")
+        client = ResearchClient(directory, passage_limit=end - start)
+        try:
+            text = page.get("content")
+            anchor = await _confirm_passage(client, reference, text)
+            if any(page.get(field) != anchor[field] for field in ("body_sha256", "text_sha256", "source_truncated")):
+                raise ValueError("The recorded research passage differs from its verified archive.")
+            return [(text, anchor)]
+        finally:
+            await client.aclose()
+
+    claim, job_id = page["claim"], page.get("job_id")
+    if (not isinstance(job_id, str) or not _JOB.fullmatch(job_id)
+            or not isinstance(claim, dict) or not _digest(claim.get("claim_id"))):
+        raise ValueError("The recorded research finding has an invalid job or claim id.")
+    if not isinstance(research_config, dict):
+        raise ValueError("Research verification settings must be a TOML table.")
+    settings = {key: research_config[key] for key in ("max_quote_chars", "max_source_age_s", "passage_limit")
+                if key in research_config}
+    client = ResearchClient.from_config(directory, {"research": settings})
+    try:
+        try:
+            current = await client.read_claim(job_id, claim["claim_id"])
+        except Exception as exc:
+            raise ValueError("The recorded research finding could not be verified in its local archive.") from exc
+        if current["claim"]["status"] not in {"supported", "contested"}:
+            raise ValueError("Select a research finding with currently verified evidence.")
+        if contract_digest(current["claim"]) != contract_digest(claim):
+            raise ValueError("The recorded research finding changed. Read it again before citing it.")
+        evidence = claim["evidence"]
+        findings = []
+        for position, item in enumerate(evidence):
+            reference = item.get("anchor", item)
+            text = reference["exact"]
+            anchor = await _confirm_passage(client, reference, text)
+            metadata = {
+                **{key: claim[key] for key in ("claim_id", "status", "entity_id", "feature_key", "statement", "entailment")},
+                "job_id": job_id, "stance": item.get("stance", "supports"),
+                "position": position, "count": len(evidence),
+            }
+            findings.append((text, {**anchor, "claim": metadata}))
+        return findings
+    finally:
+        await client.aclose()
+
+
 def research_entries(specs, seats, config_path, *, stop=None, conversation=None):
     from wairu.config.resolver import resolve_config
     from wairu.sessions.council_sources import passage_type
     from wairu.sessions.swarm_submissions import operator_parent
 
     workspace = str(Path.cwd().resolve())
-    _, store_dir = resolve_config(config_path).lookup(("wairu", "research", "host_store_dir"))
+    config = resolve_config(config_path)
+    _, store_dir = config.lookup(("wairu", "research", "host_store_dir"))
+    research_config = config.values.get("research", {})
     if not isinstance(store_dir, str) or not store_dir:
         raise ValueError("Configure wairu.research.host_store_dir for the original research archive.")
     span_type = passage_type()
@@ -196,22 +256,22 @@ def research_entries(specs, seats, config_path, *, stop=None, conversation=None)
             directory = Path(store_dir).expanduser() / namespace
             if not (directory / "snapshots.sqlite3").is_file():
                 raise ValueError("The original research archive is unavailable.")
-            anchor = asyncio.run(_verify_archive(directory, page))
-            text = page["content"]
-            span = span_type("research:" + anchor["snapshot_id"], anchor["extraction_id"], 0, len(text.encode()), text)
-            proof = {**anchor, **proof_scope, "turn": turn, "result": result,
-                     "coordinate_basis": "passage-utf8"}
-            entry_id = contract_digest({"passage": span.entry_id, "research": proof})
-            entries[entry_id] = {
-                "source": span.source, "revision": span.revision, "start": span.start, "end": span.end,
-                "text": span.text, "entry_id": entry_id, "content_sha256": span.content_sha256,
-                "origin": "research", "research": proof, "untrusted_content": True,
-            }
-            receipts[coordinate] = entry_id
-        entry_id = receipts[coordinate]
-        if entry_id in grants[seat]:
+            entry_ids = []
+            for text, anchor in asyncio.run(_verify_archive(directory, page, research_config)):
+                span = span_type("research:" + anchor["snapshot_id"], anchor["extraction_id"], 0, len(text.encode()), text)
+                proof = {**anchor, **proof_scope, "turn": turn, "result": result,
+                         "coordinate_basis": "passage-utf8"}
+                entry_id = contract_digest({"passage": span.entry_id, "research": proof})
+                entries[entry_id] = {
+                    "source": span.source, "revision": span.revision, "start": span.start, "end": span.end,
+                    "text": span.text, "entry_id": entry_id, "content_sha256": span.content_sha256,
+                    "origin": "research", "research": proof, "untrusted_content": True,
+                }
+                entry_ids.append(entry_id)
+            receipts[coordinate] = entry_ids
+        if set(receipts[coordinate]).intersection(grants[seat]):
             raise ValueError("Duplicate research receipt for the same seat.")
-        grants[seat].append(entry_id)
+        grants[seat].extend(receipts[coordinate])
     return entries, grants
 
 
@@ -221,6 +281,9 @@ def verify_research_entry(entry, span):
         "snapshot_id", "extraction_id", "text_start", "text_end", "byte_spans", "body_sha256", "text_sha256",
         "source_truncated", "turn", "result", "coordinate_basis",
     }
+    if isinstance(proof, dict) and "claim" in proof:
+        fields.add("claim")
+        _verify_claim_metadata(proof["claim"])
     if not isinstance(proof, dict) or proof.keys() not in (fields | {"batch"}, fields | {"conversation_sha256"}):
         raise ValueError("Invalid recorded research provenance.")
     if "conversation_sha256" in proof:
@@ -246,3 +309,41 @@ def verify_research_entry(entry, span):
             or entry.get("untrusted_content") is not True or entry.get("content_sha256") != span.content_sha256
             or entry.get("entry_id") != contract_digest({"passage": span.entry_id, "research": proof})):
         raise ValueError("Invalid recorded research provenance.")
+
+
+def _verify_claim_metadata(claim):
+    fields = {
+        "job_id", "claim_id", "status", "entity_id", "feature_key", "statement", "entailment",
+        "stance", "position", "count",
+    }
+    if (not isinstance(claim, dict) or claim.keys() != fields
+            or not isinstance(claim["job_id"], str) or not _JOB.fullmatch(claim["job_id"])
+            or not _digest(claim["claim_id"]) or claim["status"] not in ("supported", "contested")
+            or claim["entailment"] != "not_checked" or claim["stance"] not in ("supports", "contradicts", "context")
+            or type(claim["position"]) is not int or type(claim["count"]) is not int
+            or not 0 <= claim["position"] < claim["count"] <= _LIMIT
+            or any(not isinstance(claim[key], str) or not claim[key].strip()
+                   or len(claim[key].encode()) > _LIMIT for key in ("entity_id", "feature_key", "statement"))):
+        raise ValueError("Invalid recorded research finding provenance.")
+
+
+def verify_claim_grants(entries, grants):
+    """A seat receiving one passage from a finding must receive its whole set."""
+    for ids in grants.values():
+        receipts = {}
+        for entry_id in ids:
+            proof = entries[entry_id].get("research", {})
+            if claim := proof.get("claim"):
+                scope = proof.get("batch", proof.get("conversation_sha256"))
+                receipts.setdefault((scope, proof["turn"], proof["result"]), []).append(claim)
+        for claims in receipts.values():
+            first = claims[0]
+            metadata = {key: value for key, value in first.items() if key not in ("stance", "position")}
+            stances = {claim["stance"] for claim in claims}
+            if (len(claims) != first["count"]
+                    or {claim["position"] for claim in claims} != set(range(len(claims)))
+                    or any({key: value for key, value in claim.items() if key not in ("stance", "position")}
+                           != metadata for claim in claims)
+                    or "supports" not in stances
+                    or ("contradicts" in stances) != (first["status"] == "contested")):
+                raise ValueError("A Council research finding requires its complete evidence grant.")

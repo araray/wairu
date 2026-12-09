@@ -5,28 +5,50 @@ import hashlib
 import json
 import subprocess
 import tomllib
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from llmcore.research import FetchRequest, ResearchClient
+from llmcore.research import (
+    ClaimDraft,
+    ClaimEvidence,
+    EntityBinding,
+    FetchRequest,
+    ResearchClient,
+    TaskSpec,
+)
 from llmcore.research.transport import TransportResponse
 
 from wairu.sessions import council_research
 from wairu.sessions.council_consultation import (
-    consultation_contract, consultation_source_coverage, parse_findings, require_consultation_packet,
+    consultation_contract,
+    consultation_source_coverage,
+    parse_findings,
+    require_consultation_packet,
 )
 from wairu.sessions.council_sources import (
-    bind_citations, freeze_evidence, packet_at, prepare_comparison, scoped_material, select_packet_voters,
+    bind_citations,
+    freeze_evidence,
+    packet_at,
+    prepare_comparison,
+    scoped_material,
+    select_packet_voters,
+    verify_research_packet,
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.private_council import freeze_private_council_sources, private_council_limits
 from wairu.sessions.swarm_submissions import operator_parent
+from wairu.sessions.tool_outcomes import RESEARCH_EVIDENCE_FEEDBACK
 
 SOURCE = "Context: λ café. A new fact follows."
 BATCH, TURN = "a" * 32, "b" * 32
 SELECTOR = f"reader=research:{BATCH}/{TURN}/21"
+CLAIM_QUOTES = {
+    "supports": "Fixture Product enables SSO.",
+    "contradicts": "Fixture Product disables SSO.",
+}
 
 
 class ArchiveOrigin:
@@ -54,6 +76,39 @@ async def archive_page(directory):
         del reference["prefix"], reference["suffix"]
         payload["citation"] = reference
         return json.loads(json.dumps(payload))
+    finally:
+        await client.aclose()
+
+
+class FindingOrigin(ArchiveOrigin):
+    async def request(self, request):
+        path = request.url.path
+        if path == "/robots.txt":
+            return TransportResponse(404, ())
+        text = CLAIM_QUOTES[path.removeprefix("/")]
+        return TransportResponse(200, (("Content-Type", "text/plain; charset=utf-8"),), text.encode())
+
+
+async def archive_finding(directory):
+    client = ResearchClient(directory, transport=FindingOrigin())
+    try:
+        jobs = tuple(TaskSpec("fetch", "https://archive.example/" + stance) for stance in CLAIM_QUOTES)
+        job = client.create_job(jobs)
+        assert await client.run(job) == "completed"
+        report = await client.report(job)
+        evidence, names = [], []
+        for source in report["sources"]:
+            stance = source["url"].rsplit("/", 1)[1]
+            ids = source["snapshot_id"], source["extraction_id"]
+            [quote] = await client.find_in_snapshot(*ids, CLAIM_QUOTES[stance])
+            [name] = await client.find_in_snapshot(*ids, "Fixture Product")
+            evidence.append(ClaimEvidence(quote, stance))
+            names.append(name)
+        evidence.sort(key=lambda item: item.stance != "supports")
+        draft = ClaimDraft("fixture-product", "sso", "Fixture Product enables SSO", tuple(evidence))
+        claim_id, check = await client.propose_claim(job, draft, EntityBinding(draft.entity_id, tuple(names)))
+        assert check.status == "contested"
+        return json.loads(json.dumps(await client.read_claim(job, claim_id)))
     finally:
         await client.aclose()
 
@@ -114,6 +169,53 @@ def test_receipt_refuses_modified_archive_claim_and_ambiguous_grants(saved_archi
         freeze(config, SELECTOR.replace("reader", "missing", 1))
     page["citation"]["quote_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="differs from its verified archive"):
+        freeze(config, SELECTOR)
+
+
+def test_finding_receipt_freezes_both_stances_and_rejects_a_partial_seat_grant(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    namespace = hashlib.sha256(operator_parent(str(tmp_path)).encode()).hexdigest()
+    directory = tmp_path / "archive" / namespace
+    result = asyncio.run(archive_finding(directory))
+    receipt = {
+        **result, "status": "success", "feedback_format": RESEARCH_EVIDENCE_FEEDBACK,
+    }
+    call = {"name": "research_read_claim", "arguments": {
+        "job_id": result["job_id"], "claim_id": result["claim"]["claim_id"],
+    }}
+    metadata = {"state": "succeeded"}
+    monkeypatch.setattr(council_research, "_recorded_page", lambda *args: council_research._research_result(
+        metadata, call, {"result": receipt},
+    ))
+    config = tmp_path / "wairu.toml"
+    config.write_text(f"[wairu.research]\nhost_store_dir = {json.dumps(str(directory.parent))}\n")
+
+    packet = freeze(config, SELECTOR)
+    assert verify_research_packet(packet, council_research.RESEARCH_PROTOCOL) == packet
+    scoped = scoped_material({}, packet, packet["seats"]["reader"], line_citations=True)
+    assert [(entry["research"]["claim"]["stance"], entry["lines"][0]["text"])
+            for entry in scoped["source_passages"]] == list(CLAIM_QUOTES.items())
+    assert scoped_material({}, packet, packet["seats"]["observer"]) == {"source_passages": []}
+
+    first, second = packet["order"]
+    partial = deepcopy(packet)
+    partial["seats"]["observer"] = [second]
+    partial["seats"]["reader"] = [first]
+    partial["sha256"] = contract_digest({key: value for key, value in partial.items() if key != "sha256"})
+    with pytest.raises(ValueError, match="complete evidence grant"):
+        verify_research_packet(partial, council_research.RESEARCH_PROTOCOL)
+
+    call["arguments"]["claim_id"] = "0" * 64
+    with pytest.raises(ValueError, match="finding differs from its tool call"):
+        freeze(config, SELECTOR)
+    call["arguments"]["claim_id"] = receipt["claim"]["claim_id"]
+    receipt["claim"]["evidence"][1]["stance"] = "supports"
+    with pytest.raises(ValueError, match="finding changed"):
+        freeze(config, SELECTOR)
+    receipt["claim"]["evidence"][1]["stance"] = "contradicts"
+    with config.open("a") as profile:
+        profile.write("\n[research]\nmax_source_age_s = 0.001\n")
+    with pytest.raises(ValueError, match="currently verified evidence"):
         freeze(config, SELECTOR)
 
 

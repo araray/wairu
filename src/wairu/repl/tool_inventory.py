@@ -251,7 +251,7 @@ def _receipt_report(session, query):
         limit=options.limit if options.limit is not None else TOOL_OUTPUT_PAGE,
     )
     text = format_tool_receipt(report)
-    if report["tool"] == "research_read" and report["state"] == "succeeded":
+    if report["tool"] in {"research_read", "research_read_claim"} and report["state"] == "succeeded":
         selector = f"SEAT=research:session/{report['turn_id']}/{report['receipt']}"
         text += f"\nPrivate Council · use --cite-receipt {selector} in this conversation."
     return text

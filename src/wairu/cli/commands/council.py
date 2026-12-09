@@ -913,7 +913,8 @@ def poll(
     cite_index: list[str] = typer.Option([], "--cite-index", help="Grant SEAT=INDEX_ID/CHUNK_ID from a registered index."),
     cite_search: list[str] = typer.Option([], "--cite-search", help="Grant SEAT=SEARCH_ID/RANK from a ranked search."),
     cite_receipt: list[str] = typer.Option([], "--cite-receipt",
-        help=f"Grant an exact code hit (SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK) or web passage ({RESEARCH_SELECTOR})."),
+        help=f"Grant an exact code hit (SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK) "
+             f"or a research passage or finding ({RESEARCH_SELECTOR})."),
     source_ref: str | None = typer.Option(None, "--source-ref", help="Require one Git revision. Otherwise use recorded commits or HEAD."),
     source_workspace: bool = typer.Option(False, "--source-workspace", help="Cite exact bytes from the working copy."),
     budget: str | None = typer.Option(None, "--budget", help="Use this budget. Defaults to the parent's shared budget."),
@@ -2344,7 +2345,8 @@ def run(
         [], "--cite-search", help="Send SEAT=SEARCH_ID/RANK from an active ranked search receipt."
     ),
     cite_receipt: list[str] = typer.Option([], "--cite-receipt",
-        help=f"Grant an exact code hit (SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK) or web passage ({RESEARCH_SELECTOR})."),
+        help=f"Grant an exact code hit (SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK) "
+             f"or a research passage or finding ({RESEARCH_SELECTOR})."),
     source_ref: str | None = typer.Option(
         None, "--source-ref", help="Require one Git revision. Otherwise use recorded commits or HEAD."
     ),

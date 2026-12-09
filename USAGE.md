@@ -5948,8 +5948,9 @@ scope for the grant. Wairu verifies the selected workspace revisions and
 pins the ranked passages before the assistant calls Council. The result
 reports each seat's granted ranks and the file revision for each cited range.
 
-To give a private seat an archived web passage, copy the batch, worker turn
-and successful `research_read` result sequence from `wairu swarm timeline`.
+To give a private seat an archived web passage or finding, copy the batch,
+worker turn and successful `research_read` or `research_read_claim`
+result sequence from `wairu swarm timeline`.
 Select the seat and receipt when you enable the consultation.
 
 ```text
@@ -5965,8 +5966,9 @@ findings using the granted sources. The owner chooses the actual receipts.
 Web citations refer to a numbered line and UTF-8 bytes within the admitted
 passage. The memo identifies the original snapshot and extraction.
 
-For a `research_read` that the assistant ran directly in the recorded
-Lite conversation, use `/tools receipt RESULT --turn TURN` to copy the
+For a `research_read` or `research_read_claim` that the assistant ran
+directly in the recorded Lite conversation, use
+`/tools receipt RESULT --turn TURN` to copy the
 conversation selector. Grant it within that conversation.
 
 ```text
@@ -7604,11 +7606,12 @@ From the original workspace, use
 the equivalent private portable receipt. The direct grant uses the saved
 ranking and verifies the current source bytes.
 
-### Cite an archived web passage from a Swarm
+### Cite an archived web passage or finding from a Swarm
 
 Open `wairu swarm timeline BATCH --member N` in the original workspace and
 copy the worker turn ID and result sequence of a successful `research_read`.
-Grant that exact passage to a Council seat.
+To grant a finding, first read it by job and claim ID with
+`research_read_claim`, then use that read's receipt.
 
 ```sh
 wairu council run --question 'What does the retained guide support?' \
@@ -7625,6 +7628,10 @@ selector with `wairu council poll` and its `--preview` and `--expect-plan` flags
 
 The original `wairu.research.host_store_dir` must be available during
 admission. Wairu uses llmcore to verify the snapshot and extraction locally.
+A finding must still have checked evidence when the Council freezes it.
+The selected seat receives the whole finding, including both supporting
+and contradicting passages for a contested claim. Frozen citations
+identify the original claim and each passage's stance.
 The sealed Council keeps the granted text and uses passage-relative UTF-8 bytes
 for ballot citations. Research grants use an operator Swarm. Add a repository
 grant such as `--cite 'reviewer=docs/migration.md:1-20' --source-ref HEAD`

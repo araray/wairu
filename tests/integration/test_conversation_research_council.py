@@ -11,7 +11,7 @@ import pytest
 from llmcore.research import FetchRequest, ResearchClient
 
 from benchmarks import replacement as fixture
-from tests.unit.test_council_research import ArchiveOrigin
+from tests.unit.test_council_research import CLAIM_QUOTES, ArchiveOrigin, archive_finding
 from wairu.repl.council_tool import council_tool_command
 from wairu.repl.session import REPLSession
 from wairu.repl.tool_inventory import inventory_report
@@ -24,12 +24,13 @@ from wairu.sessions.spending import BudgetLedger
 
 
 class ConversationModel:
-    def __init__(self):
+    def __init__(self, finding=False):
         self.lock = Lock()
         self.failures, self.requests = [], []
         self.reader_args = {}
         self.vote_sources = []
         self.consultation = None
+        self.finding = finding
 
     def answer(self, body):
         messages = body["messages"]
@@ -44,15 +45,23 @@ class ConversationModel:
         except (TypeError, ValueError):
             brief = {}
         if isinstance(brief, dict) and "source_passages" in brief:
-            [entry] = brief["source_passages"]
+            entry, *other = brief["source_passages"]
             [line] = entry["lines"]
             self.vote_sources.append(entry["origin"])
             if entry["origin"] == "research":
-                assert entry["untrusted_content"] and line["text"] == "λ café."
+                assert entry["untrusted_content"]
+                if self.finding:
+                    assert [(row["research"]["claim"]["stance"], row["lines"][0]["text"])
+                            for row in (entry, *other)] == list(CLAIM_QUOTES.items())
+                    assert "Evaluate each stance" in brief["research_source_policy"]
+                else:
+                    assert not other and line["text"] == "λ café."
                 assert "Local migration check" not in json.dumps(brief, ensure_ascii=False)
             else:
+                assert not other
                 assert entry["origin"] == "git" and line["text"] == "Local migration check."
                 assert "λ café." not in json.dumps(brief, ensure_ascii=False)
+                assert not any(text in json.dumps(brief) for text in CLAIM_QUOTES.values())
             return json.dumps({"findings": {"Check": {
                 "finding": "The cited line records a migration detail.",
                 "uncertainty": "The excerpt is limited.", "objection": "Other requirements may apply.",
@@ -64,12 +73,14 @@ class ConversationModel:
             return "consult", "agent_council", {"question": "Which details support the migration?", "deliverables": ["Check"]}
         if fixture.native_feedback(messages, "page"):
             return "I read the archived source."
-        assert "research_read" in tools
-        return "page", "research_read", self.reader_args
+        tool = "research_read_claim" if self.finding else "research_read"
+        assert tool in tools
+        return "page", tool, self.reader_args
 
 
 @pytest.mark.asyncio
-async def test_same_conversation_research_is_available_to_private_council(tmp_path, monkeypatch):
+@pytest.mark.parametrize("finding", [False, True])
+async def test_same_conversation_research_is_available_to_private_council(tmp_path, monkeypatch, finding):
     workspace = tmp_path / "repo"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
@@ -79,7 +90,7 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
     fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "commit", "-qm", "Record local migration check")
     host_store = tmp_path / "host-store"
-    model = ConversationModel()
+    model = ConversationModel(finding)
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         for key, value in env.items():
@@ -104,15 +115,19 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
         session = REPLSession(config_path=config, provider="deepseek", model=fixture.MODEL,
                               engine="lite", enable_tui=False, record_turns=True)
         namespace = hashlib.sha256(session.session_id.encode()).hexdigest()
-        archive = ResearchClient(host_store / namespace, transport=ArchiveOrigin())
-        try:
-            source = await archive.fetch(FetchRequest("https://archive.example/evidence"))
-            model.reader_args = {
-                "snapshot_id": source.snapshot.snapshot_id, "extraction_id": source.extraction.extraction.extraction_id,
-                "start": 9, "max_chars": 7,
-            }
-        finally:
-            await archive.aclose()
+        if finding:
+            archived = await archive_finding(host_store / namespace)
+            model.reader_args = {"job_id": archived["job_id"], "claim_id": archived["claim"]["claim_id"]}
+        else:
+            archive = ResearchClient(host_store / namespace, transport=ArchiveOrigin())
+            try:
+                source = await archive.fetch(FetchRequest("https://archive.example/evidence"))
+                model.reader_args = {
+                    "snapshot_id": source.snapshot.snapshot_id, "extraction_id": source.extraction.extraction.extraction_id,
+                    "start": 9, "max_chars": 7,
+                }
+            finally:
+                await archive.aclose()
         await session.initialize()
         try:
             assert session._wairu_config_section("research").get("host_store_dir") == str(host_store)
@@ -148,8 +163,11 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
             approval = session._agent_council.review_arguments(
                 {"question": "Which details support the migration?", "deliverables": ["Check"]},
             )
-            [source_review] = approval["source_grants"]["reader"]
-            assert source_review["receipt_scope"] == "conversation" and "text" not in source_review
+            reviews = approval["source_grants"]["reader"]
+            assert len(reviews) == (2 if finding else 1)
+            assert all(review["receipt_scope"] == "conversation" and "text" not in review for review in reviews)
+            if finding:
+                assert [review["stance"] for review in reviews] == list(CLAIM_QUOTES)
             saved = session._agent_council.recorded_scope()["launch"]["source_packet"]
             with pytest.raises(ValueError, match="different private Council conversation"):
                 require_consultation_packet(saved, saved["sha256"], conversation=uuid4().hex)
@@ -165,8 +183,12 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
             findings = {row["seat"]: row for row in memo["rounds"][0]["role_findings"]}
             citation = findings["reader"]["source_citation"]
             assert citation["receipt_scope"] == "conversation"
-            assert citation["quote_sha256"] == hashlib.sha256("λ café.".encode()).hexdigest()
-            assert citation["extraction_text_start"] == 9
+            quote = CLAIM_QUOTES["supports"] if finding else "λ café."
+            assert citation["quote_sha256"] == hashlib.sha256(quote.encode()).hexdigest()
+            assert citation["extraction_text_start"] == (0 if finding else 9)
+            if finding:
+                assert citation["claim_id"] == archived["claim"]["claim_id"]
+                assert citation["stance"] == "supports"
             with pytest.raises(ValueError, match="stays in its private Council"):
                 prepare_poll(journal, str(workspace), child, "recheck", "Confirm the result?", ["A", "B"],
                              [], reuse_evidence=True)
