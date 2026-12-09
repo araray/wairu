@@ -10730,6 +10730,13 @@ worker transcript. Preview the exact checkout with `wairu swarm commit BATCH 2`.
 Add `--draft-check 2=CHECK` to require the assignment's named verifier before
 delivery. Use `--check-base` to include a check of the starting revision.
 
+When a Darwin writer needs another turn, it keeps the original assignment
+and reuses bounded evidence from the preceding turn. That evidence can
+include numbered reads, tool results and attributed steering. Set
+`turn_history_bytes` in `[wairu.swarm_darwin]` to adjust the default 16 KiB
+of previous-turn evidence, or set it to `0` to disable this behavior for
+new workers. A resumed worker keeps the settings it started with.
+
 A managed Darwin writer can share `--budget BUDGET_ID` with Lite workers on
 supported direct routes, including configured managed OpenRouter endpoints.
 To give that writer a guarded provider pool, set its model to
