@@ -15,6 +15,8 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import quote, urlencode
+from uuid import uuid4
 
 import pytest
 
@@ -599,11 +601,57 @@ main()
         assert verify_research_receipt(second_receipt)["passages"] == receipt["passages"]
 
 
-@pytest.mark.parametrize("boundary", ["sealed", "deleted", "keep"])
-def test_research_retires_only_its_completed_corpus_without_a_provider(tmp_path, boundary):
-    chromadb = pytest.importorskip("chromadb")
+@pytest.fixture
+def research_pgvector():
+    dsn_file = os.environ.get("WAIRU_TEST_PGVECTOR_DSN_FILE")
+    if not dsn_file:
+        pytest.skip("Set WAIRU_TEST_PGVECTOR_DSN_FILE for the disposable PostgreSQL fixture")
+    psycopg = pytest.importorskip("psycopg")
+    pytest.importorskip("pgvector")
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
+
+    namespace = "wairu_" + uuid4().hex
+    ident = sql.Identifier(namespace)
+    initial_password = uuid4().hex
+    admin_url = Path(dsn_file).read_text().strip()
+    route = conninfo_to_dict(admin_url)
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        admin.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        admin.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(ident, sql.Literal(initial_password)))
+        try:
+            admin.execute(sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(ident, ident))
+
+            def url(password):
+                options = urlencode({"options": f"-c search_path={namespace},public"}, quote_via=quote)
+                return (f"postgresql://{namespace}:{password}@{route['host']}:{route['port']}/"
+                        f"{quote(route['dbname'], safe='')}?{options}")
+
+            def names():
+                return {row[0] for row in admin.execute(sql.SQL("SELECT name FROM {}.vector_collections").format(ident))}
+
+            def count(collection):
+                cursor = admin.execute(sql.SQL("SELECT count(*) FROM {}.vectors WHERE collection_name = %s").format(ident),
+                                       (collection,))
+                return cursor.fetchone()[0]
+
+            def rotate():
+                password = uuid4().hex
+                admin.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(ident, sql.Literal(password)))
+                with pytest.raises(psycopg.OperationalError):
+                    psycopg.connect(url(initial_password))
+                return url(password)
+
+            yield url(initial_password), names, count, rotate
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(ident))
+            admin.execute(sql.SQL("DROP ROLE {}").format(ident))
+
+
+@pytest.mark.parametrize("boundary", ["sealed", "deleted", "keep", "pgvector"])
+def test_research_retires_only_its_completed_corpus_without_a_provider(tmp_path, boundary, request):
     pytest.importorskip("bs4")
-    from chromadb.config import Settings
 
     root = tmp_path / "workspace"
     root.mkdir()
@@ -611,9 +659,28 @@ def test_research_retires_only_its_completed_corpus_without_a_provider(tmp_path,
     source.write_text("<html><body><article><h1>Station notes</h1>"
                       "<p>The coastal station recorded a reading of eight bars of pressure.</p>"
                       "</article></body></html>")
-    storage = root / "vectors"
-    client = chromadb.PersistentClient(str(storage), settings=Settings(anonymized_telemetry=False))
-    client.create_collection("unrelated-study")
+    if boundary == "pgvector":
+        dsn, collection_names, document_count, rotate = request.getfixturevalue("research_pgvector")
+        vector_config = ('type="pgvector"\ndefault_vector_dimension=32\nmin_pool_size=1\nmax_pool_size=2\n'
+                         f'default_collection="unrelated-study"\ndb_url={json.dumps(dsn)}')
+    else:
+        chromadb = pytest.importorskip("chromadb")
+        from chromadb.config import Settings
+
+        storage = root / "vectors"
+        client = chromadb.PersistentClient(str(storage), settings=Settings(anonymized_telemetry=False))
+        client.create_collection("unrelated-study")
+        vector_config = f'type="chromadb"\npath={json.dumps(str(storage))}'
+
+        def names(store):
+            return {getattr(item, "name", str(item)) for item in store.list_collections()}
+
+        def collection_names():
+            return names(client)
+
+        def document_count(collection):
+            return client.get_collection(collection).count()
+
     provider = Script()
     ingest_calls = 0
 
@@ -661,6 +728,7 @@ main()
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         env["NO_PROXY"] = "127.0.0.1"
         profile = tmp_path / "wairu.toml"
+        profile.chmod(0o600)
         profile.write_text(profile.read_text().replace(
             replacement.MODEL, "gpt-4.1-mini",
         ).replace(
@@ -668,7 +736,7 @@ main()
         ).replace(
             '[providers.deepseek]', '[providers.openai]\ntransport="httpx"',
         ).replace('thinking="disabled"', 'responses_api="never"').replace(
-            '[storage.vector]\ntype=""', f'[storage.vector]\ntype="chromadb"\npath={json.dumps(str(storage))}',
+            '[storage.vector]\ntype=""', f'[storage.vector]\n{vector_config}',
         ) + f"\n[wairu.research]\ningest = true\nkeep_collection = {str(boundary == 'keep').lower()}\n")
         base = ["--config", str(profile), "research", topic]
 
@@ -677,21 +745,22 @@ main()
 
         killed = invoke(sys.executable, "-c", launcher, boundary, *base,
                         "--depth", "shallow", "--engine", "darwin", "--max-iterations", "4", "--output", str(report))
-        assert killed.returncode == 86, (provider.failures, killed.stdout + killed.stderr)
+        assert killed.returncode == 86, "\n".join([*provider.failures, killed.stdout, killed.stderr])
         requests = len(provider.requests)
         assert ingest_calls == 1 and requests >= 2 and not provider.failures, killed.stdout + killed.stderr
         [checkpoint] = Path(env["XDG_DATA_HOME"], "wairu", "state", "fly").glob("*.json")
-        extra = json.loads(checkpoint.read_bytes())["extra"]
+        checkpoint_bytes = checkpoint.read_bytes()
+        extra = json.loads(checkpoint_bytes)["extra"]
         delivery = extra["research_delivery"]
         assert delivery["stop_reason"] == "goal_complete"
         collection = extra["research_corpus"]["collection"]
         assert (delivery.get("corpus_retirement") is None) == (boundary == "keep")
         assert delivery["version"] == (1 if boundary == "keep" else 2)
 
-        def names(store):
-            return {getattr(item, "name", str(item)) for item in store.list_collections()}
-
-        assert (collection in names(client)) == (boundary != "deleted")
+        if boundary == "deleted":
+            assert collection not in collection_names()
+        else:
+            assert document_count(collection) > 0
         profile_text = profile.read_text().replace("api_key=", "unused_key=")
         resume = [*CLI, *base, "--resume"]
         if boundary == "sealed":
@@ -701,15 +770,20 @@ main()
             profile.write_text(profile_text.replace(json.dumps(str(storage)), json.dumps(str(alternate_path))))
             pending = invoke(*resume)
             assert pending.returncode == 0 and "Corpus cleanup is pending" in pending.stdout
-            assert names(alternate) == {collection} and collection in names(client)
+            assert names(alternate) == {collection} and collection in collection_names()
             assert checkpoint.exists() and "eight bars" in report.read_text()
+        if boundary == "pgvector":
+            from psycopg.conninfo import conninfo_to_dict
+
+            assert conninfo_to_dict(dsn)["password"].encode() not in checkpoint_bytes
+            profile_text = profile_text.replace(json.dumps(dsn), json.dumps(rotate()))
         profile.write_text(profile_text)
         recovered = invoke(*resume)
         assert recovered.returncode == 0, recovered.stdout + recovered.stderr
         assert "Recovered the saved research delivery" in recovered.stdout
         assert not checkpoint.exists() and "eight bars" in report.read_text()
         assert len(provider.requests) == requests and not provider.failures
-        assert names(client) == ({"unrelated-study", collection} if boundary == "keep" else {"unrelated-study"})
+        assert collection_names() == ({"unrelated-study", collection} if boundary == "keep" else {"unrelated-study"})
 
 
 def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeypatch):
