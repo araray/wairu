@@ -195,6 +195,11 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
         manifest = json.loads(opening["body"]) if opening else None
         if manifest is None or (manifest.get("parent_effect") or {}).get("goal") != (effect or {}).get("goal"):
             raise JournalConflict("Continue this writer through its original goal runner")
+        earlier = continuation_records(manifest)
+        inherited = (earlier[member - 1]["authority"] == "inherited" if member <= len(earlier)
+                     else bool(manifest.get("inherited_worker_route")))
+        if inherited != (source["authority"] == "inherited"):
+            raise JournalConflict("The original worker route authority changed")
         if engines and (binding := engines[position - 1]) is not None:
             original = member_engine(manifest, member)
             replaceable = {"follow_history", "draft_check_feedback", "apply_edit_tool_reserve"}
@@ -241,7 +246,7 @@ def continuation_records(opened: dict[str, Any]) -> list[dict]:
         history = source.get("history")
         if (
             source["agent_id"] in agents
-            or source.get("authority") not in {"grant", "session", "parent"}
+            or source.get("authority") not in {"grant", "session", "parent", "inherited"}
             or type(source.get("generation")) is not int
             or source["generation"] < 1
             or type(source.get("through_seq")) is not int

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from llmcore.usage import ChatUsage
 from typer.testing import CliRunner
 
 from wairu.plugins.builtin.files import FilesPlugin
@@ -60,6 +61,14 @@ class ReviewProvider:
         self.children = {}
         self.both_started = asyncio.Event()
         self.slow = slow
+
+    def preview_chat_target(self, target, *, guarded_output_tokens):
+        assert target == "fixture:example#fixture"
+        return SimpleNamespace(provider="fixture", instance="fixture")
+
+    async def chat_with_usage(self, *, extra_messages=None, **kwargs):
+        text = await self.chat(extra_messages=extra_messages, **kwargs)
+        return text, ChatUsage(provider="fixture", model="example", configured_instance="fixture")
 
     async def chat(self, message, *, session_id, tools=None, extra_messages=None, **kwargs):
         self.raw[session_id] = {}

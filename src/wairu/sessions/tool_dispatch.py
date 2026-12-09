@@ -7312,7 +7312,8 @@ class ToolDispatcher:
             if any(name.startswith("_") for name in arguments):
                 return {"success": False, "result": None, "error": "Internal swarm arguments are unavailable to the model"}
             outcome = await _run_tool_invocation(
-                lambda: source.run(**arguments, _parent_effect=effect), call["name"],
+                lambda: source.run(**arguments, _parent_effect=effect, _parent_tool_step=receipts.steps[effect["step"]]),
+                call["name"],
             )
             admitted, sealed = await observe()
             if not admitted:

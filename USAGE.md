@@ -1853,9 +1853,13 @@ Inline and guided `/swarm launch` use the same preference for fresh assignments.
 A swarm preset supplies its own default. An explicit route allowlist takes precedence
 when it excludes the session preference. `/swarm status` shows the active grant.
 
-Forked workers inherit the parent route. Continued workers keep their admitted route
-under the current grants. The recorded turn saves the worker selection before approval,
-and a guarded turn also binds the destination and uses the original workspace budget.
+For a new `agent_swarm` call on an unguarded parent turn, fresh workers without a
+separate model choice use the provider instance and model that served the parent
+request. After `/model`, this can differ from the profile's startup route.
+The parent's serving route must be confirmed and allowed by any active route
+list. Forked workers also inherit their parent's history. Continued workers keep
+their admitted routes under the current grants, even in a batch with fresh
+workers. Guarded workers use their admitted route, destination and workspace budget.
 
 ### Let a reviewer delegate a nested review
 

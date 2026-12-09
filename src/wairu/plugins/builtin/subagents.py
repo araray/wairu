@@ -51,7 +51,7 @@ from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS, WORKTREE_SEARCHES, WORKTREE_TOOLS
-from wairu.sessions.tool_routes import current_tool_route
+from wairu.sessions.tool_routes import ToolRoute, current_tool_route
 from wairu.sessions.usage import nonnegative_usd
 from wairu.subagents import (
     DEFAULT_CHILD_TOOL_ROUNDS,
@@ -367,15 +367,7 @@ class SubagentsPlugin(WairuPlugin):
         member_route = None
         try:
             if parent_route := current_tool_route():
-                grant = worker_grant(parent_route.instance, parent_route.model, None)
-                member_route = self.preview_member_route(grant, None)
-                if not isinstance(member_route, MemberRoute) or member_route.instance != parent_route.instance:
-                    raise ValueError("The delegated task requires the parent turn's configured provider")
-                preview = getattr(self._llmcore, "preview_chat_destination", None)
-                if callable(preview):
-                    destination = preview(member_route.target)
-                    if destination.status == "resolved":
-                        member_route = replace(member_route, destination_revision=destination.revision)
+                member_route = self.preview_parent_worker_route(parent_route)
         except (ConfigError, ValueError) as exc:
             return {"error": str(exc), "ok": False, "summary": "", "iterations": 0, "tools_used": []}
 
@@ -442,6 +434,18 @@ class SubagentsPlugin(WairuPlugin):
             return None
         route = self.preview_member_route(worker_grant(self._provider, self._model, None), None)
         return route if isinstance(route, MemberRoute) and route.instance == self._provider else None
+
+    def preview_parent_worker_route(self, parent: ToolRoute) -> MemberRoute:
+        grant = worker_grant(parent.instance, parent.model, None)
+        route = self.preview_member_route(grant, None)
+        if not isinstance(route, MemberRoute) or route.instance != parent.instance:
+            raise ValueError("Delegation requires the parent turn's configured provider")
+        preview = getattr(self._llmcore, "preview_chat_destination", None)
+        if callable(preview):
+            destination = preview(route.target)
+            if destination.status == "resolved" and destination.revision:
+                route = replace(route, destination_revision=destination.revision)
+        return route
 
     def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> WorkerRoute:
         from llmcore.exceptions import ConfigError

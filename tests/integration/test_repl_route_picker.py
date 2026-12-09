@@ -194,6 +194,102 @@ async def test_startup_with_a_missing_key_names_the_provider_and_environment_var
         await session.cleanup()
 
 
+@pytest.mark.parametrize("record", [False, True], ids=["interactive", "recorded"])
+async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_path, monkeypatch, record):
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    selected_model = "deepseek-chat"
+    kickoff = "Ask the swarm to inspect two parts of the workspace."
+    follow = "Ask the first reviewer to check again, with a fresh reviewer."
+    findings = {"first", "second", "confirm first", "third"}
+    launches = {
+        kickoff: {"description": "Inspect the repo", "prompt_template": "{{item}}", "items": ["first", "second"]},
+        follow: {"description": "Verify the findings", "prompt_template": "{{item}}", "items": ["third"]},
+    }
+
+    class Gateway(Script):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+            self.worker_tasks = []
+
+        def answer(self, body):
+            assert body["model"] == self.model
+            messages = body["messages"]
+            latest_user = next(row["content"] for row in reversed(messages) if row["role"] == "user")
+            worker = latest_user.rsplit("Task: ", 1)[-1].strip()
+            if worker in findings:
+                self.worker_tasks.append(worker)
+                return f"Verified {worker}. GOAL_COMPLETE"
+            request = next((row["content"] for row in reversed(messages)
+                            if row["role"] == "user" and row["content"] in launches), None)
+            if request is not None:
+                call_id = "initial-swarm" if request == kickoff else "mixed-swarm"
+                if feedback := replacement.native_feedback(messages, call_id):
+                    report = json.loads(feedback[-1][1])
+                    assert report["ok"] and len(report["members"]) == 2, report
+                    if request == kickoff:
+                        launches[follow]["resume_agent_ids"] = {report["members"][0]["agent_id"]: "confirm first"}
+                    return "Swarm verified."
+                return call_id, "agent_swarm", launches[request]
+            return super().answer(body)
+
+    primary, selected = Gateway(replacement.MODEL), Gateway(selected_model)
+    with replacement.serve(primary) as base, replacement.serve(selected) as next_base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="deepseek", name="deepseek",
+                                 adapter="deepseek", model=replacement.MODEL)
+        with config.open("a") as stream:
+            stream.write(
+                '[providers.review-gateway]\ntype="deepseek"\n'
+                f'base_url="{next_base}/v1"\ndefault_model="{selected_model}"\n'
+                'api_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\nthinking="disabled"\n'
+                '[wairu.subagents]\nenabled=true\nmax_parallel=2\nallow_tools=["read_file_lines"]\n'
+            )
+        session = REPLSession(config_path=config, provider="deepseek", enable_tui=False, record_turns=record)
+        await session.initialize()
+        try:
+            monkeypatch.setattr(session._tool_dispatcher, "_approval_callback", AsyncMock(return_value=True))
+            assert await session._run_cognitive_cycle("Establish the initial conversation route.") == "Wairu route verified."
+            await session.process_input(f"/model review-gateway:{selected_model}")
+            await session.process_input("/swarm on")
+            assert await session._run_cognitive_cycle(kickoff) == "Swarm verified."
+            assert not primary.worker_tasks
+            assert sorted(selected.worker_tasks) == ["first", "second"]
+
+            if record:
+                saved_session = session.session_id
+                await session.cleanup()
+                session = REPLSession(
+                    config_path=config, provider="review-gateway", session_id=saved_session,
+                    enable_tui=False, record_turns=True, startup_route_is_explicit=True,
+                )
+                await session.initialize()
+                monkeypatch.setattr(session._tool_dispatcher, "_approval_callback", AsyncMock(return_value=True))
+                await session.process_input("/swarm on")
+            await session.process_input(f"/model deepseek:{replacement.MODEL}")
+            assert await session._run_cognitive_cycle(follow) == "Swarm verified."
+        finally:
+            await session.cleanup()
+
+    assert primary.worker_tasks == ["third"]
+    assert sorted(selected.worker_tasks) == ["confirm first", "first", "second"]
+    assert not primary.failures and not selected.failures
+    journal = default_journal()
+    manifests = [
+        journal.events(str(tmp_path), "swarm", row["id"], limit=1)[0]["body"]
+        for row in journal.streams(str(tmp_path), "swarm")
+    ]
+    assert len(manifests) == 2
+    initial, mixed = sorted(manifests, key=lambda row: len(row.get("continuations", ())))
+    assert initial["inherited_worker_route"] == {"instance": "review-gateway", "model": selected_model}
+    assert mixed["inherited_worker_route"] == {"instance": "deepseek", "model": replacement.MODEL}
+    assert mixed["continuations"][0]["authority"] == "inherited"
+    if record:
+        assert (initial["policy"]["provider"], mixed["policy"]["provider"]) == ("deepseek", "review-gateway")
+    result = read_swarm(journal, str(tmp_path), mixed["continuations"][0]["source_id"].split("/")[0])
+    assert [row["result"]["last_service"]["configured_instance"] for row in result["members"]] == ["review-gateway"] * 2
+
+
 @pytest.mark.parametrize("use_draft", [False, True])
 async def test_failed_route_activation_preserves_startup_state(tmp_path, monkeypatch, use_draft):
     from wairu.sessions import moderation

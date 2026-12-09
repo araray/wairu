@@ -210,7 +210,7 @@ def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
         raise ValueError("Swarm pool binding requires a pool-capable roster")
     pooled = version == SWARM_POOL_VERSION or "pool_binding" in opened
     if (not pooled and (version == 1 or (version in SWARM_ROLE_VERSIONS and "continuations" not in opened))
-            and "member_routes" not in opened):
+            and "member_routes" not in opened and "inherited_worker_route" not in opened):
         return []
     records = opened.get("member_routes")
     if (
@@ -256,6 +256,18 @@ def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
             first.model,
         ):
             raise ValueError("Forked worker route differs from its admitted parent")
+    if "inherited_worker_route" in opened:
+        from wairu.sessions.tool_routes import ToolRoute
+
+        inherited = ToolRoute.from_receipt(opened["inherited_worker_route"])
+        fresh = routes[continuing:]
+        if (
+            not inherited or not fresh
+            or {"fork", "worker_preset", "operator_submission", "worker_transport"} & opened.keys()
+            or any(not isinstance(route, MemberRoute) or route.instance != inherited.instance
+                   or route.grant != worker_grant(inherited.instance, inherited.model, None) for route in fresh)
+        ):
+            raise ValueError("Fresh workers differ from the inherited parent route")
     return routes
 
 

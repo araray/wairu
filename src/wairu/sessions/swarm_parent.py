@@ -17,7 +17,7 @@ from wairu.sessions.swarm_nested import (
     validate_nested_limit,
 )
 from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
-from wairu.sessions.swarm_routes import MemberRoute, pinned_route, read_member_route
+from wairu.sessions.swarm_routes import MemberRoute, pinned_route, read_member_route, worker_grant
 from wairu.sessions.swarm_worktrees import (
     ASSIGNMENT_ID, member_worktrees, required_worktree_positions, validate_required_edit_worktrees,
 )
@@ -301,6 +301,22 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
         raise ValueError("Swarm batch is outside the recorded parent call")
     if opened is not None:
         scope = parent_scope["swarm_scope"]
+        if inherited := opened.get("inherited_worker_route"):
+            step = effect["step"]
+            settled = db.execute(
+                "SELECT body FROM events WHERE stream=? AND seq<? AND command IN (?,?)",
+                (effect["turn"], started["seq"], f"attempt.settled/{step}", f"attempt.reconciled/{step}"),
+            ).fetchone()
+            attempt = json.loads(settled["body"]) if settled else {}
+            call = next((c for c in attempt.get("calls", ()) if (c["name"], c["id"]) == (
+                "agent_swarm", effect["call_id"],
+            )), None)
+            route = worker_grant(inherited["instance"], inherited["model"], None)
+            if (attempt.get("tool_route") != inherited or call is None
+                    or {"model", "member_models"} & call["arguments"].keys() or call["arguments"].get("fork")
+                    or parent_scope.get("budget_id") or (scope["routes"] and route not in scope["routes"])
+                    or "worker_default" in scope or "worker_preset" in scope or scope["guarded_streams"]):
+                raise ValueError("Inherited worker route differs from the recorded parent request or grant")
         if opened.get("member_timeout_seconds") != scope.get("member_timeout_seconds"):
             raise ValueError("Reviewer time limit differs from the recorded parent grant")
         if "required_edit_worktrees" in scope or "foreground_required_edits" in opened:

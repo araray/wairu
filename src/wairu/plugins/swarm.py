@@ -18,6 +18,8 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from llmcore.exceptions import ConfigError
+
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_digest, default_journal
@@ -107,11 +109,13 @@ from wairu.sessions.swarm_routes import (
     MemberRoute,
     WorkerRoute,
     canonical_worker_route,
+    manifest_routes,
     pinned_route,
     pool_grant,
     read_member_route,
     split_worker_route,
     verify_worker_efforts,
+    worker_grant,
 )
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
@@ -151,6 +155,7 @@ from wairu.sessions.swarm_worktrees import (
     worker_settlement,
     worktree_binding_digest,
 )
+from wairu.sessions.tool_routes import ToolRoute, current_tool_route, provider_tool_active, provider_tool_budgeted
 from wairu.sessions.verified_goals import GoalConversationBusy, GoalRevisionChanged
 from wairu.sessions.worktrees import Worktrees
 
@@ -227,6 +232,33 @@ def _review_inputs(description, template, items, resume_agent_ids, *, minimum=2,
             raise ValueError("prompt_template must contain {{item}}")
         prompts = []
     return items, prompts, instructions
+
+
+def _same_review_policy(opening, current) -> bool:
+    saved = opening.get("policy")
+    if saved == current:
+        return True
+    if not isinstance(saved, dict):
+        return False
+    inherited = opening.get("inherited_worker_route") or (
+        any(source["authority"] == "inherited" for source in continuation_records(opening))
+        and all(map(pinned_route, manifest_routes(opening)))
+    )
+    if not inherited:
+        return False
+    # The worker's verified route replaces the startup provider and model.
+    fallback = {"provider", "model"}
+    return {k: v for k, v in saved.items() if k not in fallback} == {
+        k: v for k, v in current.items() if k not in fallback
+    }
+
+
+def _fresh_route_authority(route, fork, inherited) -> str:
+    if fork:
+        return "parent"
+    if inherited:
+        return "inherited"
+    return "grant" if route else "session"
 
 
 class LocalSwarm:
@@ -1149,8 +1181,6 @@ class LocalSwarm:
         return pinned
 
     def _inherited_tokenizer_route(self) -> MemberRoute | None:
-        from llmcore.exceptions import ConfigError
-
         try:
             route = self.plugin.preview_inherited_worker_route()
             [pinned] = self._pin_direct_worker_destinations([route])
@@ -1189,6 +1219,8 @@ class LocalSwarm:
             raise ValueError(
                 "Enable /swarm on --fork to continue a worker with inherited parent history"
             )
+        if authority == "inherited" and self.route_grants and route.grant not in self.route_grants:
+            raise ValueError("The saved worker route is outside the current Swarm grant")
         (resolved,) = self._resolve_routes(
             [route.grant], budget_id, inherited=authority != "grant", guarded_stream=guarded_stream,
             output_cap=output_cap,
@@ -1234,7 +1266,8 @@ class LocalSwarm:
                 (opened,) = await asyncio.to_thread(
                     self.journal.events, receipt.workspace, "swarm", batch, limit=1
                 )
-                if roster["session_id"] != receipt.parent or opened["body"]["policy"] != policy:
+                manifest = opened["body"]
+                if roster["session_id"] != receipt.parent or not _same_review_policy(manifest, policy):
                     raise ValueError(
                         "Source worker belongs to another parent session or reader policy"
                     )
@@ -1242,7 +1275,6 @@ class LocalSwarm:
                     raise ValueError("Continue this worker under its original spending budget")
                 if roster.get("worker_transport") and not self.guarded_streams:
                     raise ValueError("Enable --guarded-stream to continue a guarded worker")
-                manifest = opened["body"]
                 catalog = (manifest.get("wake_ancestry") or {}).get("readers") or manifest.get(
                     "nested_reader_catalog", manifest.get("reader_catalog"),
                 )
@@ -1297,7 +1329,7 @@ class LocalSwarm:
             if ordinal <= len(ancestry):
                 authority = ancestry[ordinal - 1]["authority"]
             else:
-                authority = "parent" if "fork" in roster else "grant" if requested else "session"
+                authority = _fresh_route_authority(requested, "fork" in roster, manifest.get("inherited_worker_route"))
             resolved = await asyncio.to_thread(
                 self._check_source_route, route, authority, budget_id, guarded_stream=self.guarded_streams,
             )
@@ -1442,6 +1474,7 @@ class LocalSwarm:
         _operator_submission: OperatorSubmission | None = None,
         _operator_route_pins: dict[str, MemberRoute] | None = None,
         _tower_completed=None,
+        _parent_tool_step: dict | None = None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -1595,6 +1628,7 @@ class LocalSwarm:
                 return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}
             choices = [self.route_grants[0]] * len(items)
         self._running = True
+        inherited_route = None
         try:
             try:
                 routes = []
@@ -1636,7 +1670,25 @@ class LocalSwarm:
                         ):
                             raise ValueError("The workflow review route changed")
                         routes = [bound] * len(routes)
-            except ValueError as exc:
+                elif items and (_parent_tool_step is not None or (
+                    _parent_effect is None and _operator_submission is None and not _wake_request
+                    and provider_tool_active()
+                )):
+                    if _parent_tool_step is None:
+                        inherited_route = current_tool_route()
+                    elif "tool_route" in _parent_tool_step:
+                        if provider_tool_budgeted():
+                            raise ValueError("Choose an independently admitted worker route for this budgeted turn")
+                        inherited_route = ToolRoute.from_receipt(_parent_tool_step["tool_route"])
+                        if inherited_route is None:
+                            raise ValueError("The parent provider and model for this swarm could not be confirmed")
+                    if inherited_route is not None:
+                        grant = worker_grant(inherited_route.instance, inherited_route.model, None)
+                        if self.route_grants and grant not in self.route_grants:
+                            raise ValueError("The parent route is outside the Swarm grant. Choose an allowed worker route.")
+                        route = await asyncio.to_thread(self.plugin.preview_parent_worker_route, inherited_route)
+                        routes = [route] * len(items)
+            except (ConfigError, ValueError) as exc:
                 return {"ok": False, "error": str(exc)}
             selected_roles = await asyncio.to_thread(
                 self._fresh_roles, role, member_roles, len(items), len(requests)
@@ -2100,6 +2152,7 @@ class LocalSwarm:
                 inboxes = self._worker_inboxes(
                     receipt, ordinals, policy, routes, sources, history, budget_id, peers, group,
                     wake=bool(_wake_request), native_wakes=bool(wake_tools), broadcast=bool(group), tree_wakes=tree_wakes,
+                    inherited=inherited_route is not None,
                 ) if steering else None
                 route_records = [route.record() if route else None for route in routes]
                 scoped_replay = bool(_operator_submission and not tower_launch and routes and all(map(pinned_route, routes)))
@@ -2167,6 +2220,7 @@ class LocalSwarm:
                             else {}
                         ),
                         **({"pool_binding": contract_digest({"member_routes": route_records})} if pooled else {}),
+                        **({"inherited_worker_route": inherited_route.receipt()} if inherited_route else {}),
                         "generation_deadline": deadline,
                         **({"member_timeout_seconds": member_timeout_seconds} if member_timeout_seconds is not None else {}),
                         **({"goal_deadline": _goal_deadline} if _goal_deadline is not None else {}),
@@ -2421,7 +2475,8 @@ class LocalSwarm:
                     scoped = freeze_readers(scoped)
                     if wake_scope["readers"] != reader_catalog(scoped) or wake_scope["policy"] != policy:
                         raise ValueError("Wake recovery requires the original nested reader catalog")
-                if manifest.get("policy") != policy:
+                inherited = bool(manifest.get("inherited_worker_route"))
+                if not _same_review_policy(manifest, policy):
                     raise ValueError(
                         "The original reader, route or budget policy differs from this session"
                     )
@@ -2529,12 +2584,8 @@ class LocalSwarm:
                 if manifest["version"] >= 2:
                     for member, source in zip(selected, selected_sources, strict=True):
                         requested = member.get("requested_route")
-                        authority = (
-                            source["authority"]
-                            if source
-                            else "parent"
-                            if manifest.get("fork")
-                            else "grant"
+                        authority = source["authority"] if source else _fresh_route_authority(
+                            requested, manifest.get("fork"), inherited,
                         )
                         route = (
                             await asyncio.to_thread(
@@ -2611,6 +2662,7 @@ class LocalSwarm:
                     inboxes = self._worker_inboxes(
                         receipt, ordinals, policy, routes, selected_sources, manifest.get("fork"), budget_id, peers, group,
                         wake=bool(wake), native_wakes=bool(wake_tools), broadcast=bool(broadcast), tree_wakes=tree_wakes,
+                        inherited=inherited,
                     )
                     if not (guarded or checkpoint or attached):
                         for inbox in inboxes:
@@ -2925,7 +2977,7 @@ class LocalSwarm:
 
     def _worker_inboxes(
         self, receipt, ordinals, policy, routes, sources, history, budget_id, peers=None, group=None,
-        *, wake=False, native_wakes=False, broadcast=False, tree_wakes=False,
+        *, wake=False, native_wakes=False, broadcast=False, tree_wakes=False, inherited=False,
     ):
         def active():
             return (self.enabled and self.dispatcher.session_id == receipt.parent
@@ -2935,12 +2987,7 @@ class LocalSwarm:
         for i, ordinal in enumerate(ordinals):
             source = sources[i] if sources and i < len(sources) else None
             route = routes[i] if routes else None
-            if source:
-                authority = source["authority"]
-            elif history:
-                authority = "parent"
-            else:
-                authority = "grant" if route else "session"
+            authority = source["authority"] if source else _fresh_route_authority(route, history, inherited)
             check = partial(self._steering_route, policy, authority, route, budget_id, self.budget_id)
             inbox = WorkerInbox(self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
                                 receipt.generation, check)
