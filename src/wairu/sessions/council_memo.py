@@ -573,6 +573,7 @@ def _project(memo, rounds, seals, *, shareable):
     if not shareable:
         report["question"] = memo["question"]
         if isinstance(evidence := memo.get("review_evidence"), dict):
+            from wairu.sessions.council_ballot_audit import SCHEMA as BALLOT_AUDIT_SCHEMA
             from wairu.sessions.council_spec_draft import SPEC_DRAFT_EVIDENCE, draft_metadata
             from wairu.sessions.council_swarm_edit import SWARM_EDIT_EVIDENCE, edit_metadata
 
@@ -580,6 +581,11 @@ def _project(memo, rounds, seals, *, shareable):
                 report["recorded_edit"] = {"batch_id": evidence["batch_id"], **edit_metadata(evidence["edit"])}
             elif evidence.get("schema") == SPEC_DRAFT_EVIDENCE:
                 report["recorded_spec_draft"] = {"batch_id": evidence["batch_id"], **draft_metadata(evidence["draft"])}
+            elif evidence.get("schema") == BALLOT_AUDIT_SCHEMA:
+                origin = evidence["origin"]
+                report["ballot_audit_origin"] = {key: origin[key] for key in (
+                    "council_id", "round", "seal_sequence", "seal_sha256", "ballot_sha256", "source_packet_sha256",
+                )}
         if rounds and "blind_swarm" in memo:
             report["blind_swarm"] = memo["blind_swarm"]
             report["blind_findings"] = memo["review_evidence"]["findings"]
@@ -742,6 +748,10 @@ def format_council_memo(report: dict) -> str:
         lines.extend((f"**Council** `{source['id']}` · memo #{source['memo_seq']}",
                       "", "## Decision question", "", _md(report["question"])))
     lines.extend(("", "## Options", "", *(f"{n}. {label}" for n, label in options.items())))
+    if origin := report.get("ballot_audit_origin"):
+        lines.extend(("", "## Audited ballot", "",
+                      f"Council `{_md(origin['council_id'])}` · round {origin['round']} · seal #{origin['seal_sequence']}",
+                      f"Ballot `{_md(origin['ballot_sha256'])}`"))
     if edit := report.get("recorded_edit"):
         lines.extend(("", "## Recorded worker edit", "",
                       f"Worker {edit['member']} · generation {edit['generation']} · result #{edit['receipt']} · "

@@ -2664,6 +2664,15 @@ def test_ballot_audit_uses_one_sealed_vote_and_reopens_without_a_new_request(tmp
     assert report["council_id"] == plan["council_id"] != identifier
     assert report["audit_of"] == plan["audit_of"]
     assert len(report["seats"][0]["source_citations"]) == 1
+    memo = ["council", "memo", report["council_id"], "--format", "json"]
+    private = runner.invoke(app, memo)
+    assert private.exit_code == 0, private.output
+    assert json.loads(private.stdout)["ballot_audit_origin"] == {
+        key: value for key, value in plan["audit_of"].items() if key != "seat"
+    }
+    shareable = runner.invoke(app, [*memo, "--shareable"])
+    assert shareable.exit_code == 0, shareable.output
+    assert "ballot_audit_origin" not in json.loads(shareable.stdout)
 
     reopened = runner.invoke(app, command)
     assert reopened.exit_code == 0, (reopened.output, reopened.exception)
