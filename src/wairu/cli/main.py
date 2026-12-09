@@ -1339,7 +1339,10 @@ def research(
         False, "--retain-artifacts", help="Retain the report and evidence receipt in this workspace for 24 hours.",
     ),
     resume: bool = typer.Option(
-        False, "--resume", help="Finish delivering a saved report for the original topic.",
+        False, "--resume", help="Continue a saved study or finish delivering its report.",
+    ),
+    skip_unknown_effect: str | None = typer.Option(
+        None, "--skip-unknown-effect", help="Skip an unresolved Darwin invocation after reviewing its effects.",
     ),
     max_iterations: Optional[int] = typer.Option(
         None,
@@ -1352,10 +1355,10 @@ def research(
         "--max-cost",
         help="Override the depth preset's cost ceiling (USD)",
     ),
-    max_hours: float = typer.Option(
-        2.0,
+    max_hours: float | None = typer.Option(
+        None,
         "--max-hours",
-        help="Maximum runtime in hours",
+        help="Maximum runtime in hours (2 for a new study)",
     ),
 ) -> None:
     """Run an autonomous research session on a topic.
@@ -1390,6 +1393,7 @@ def research(
         evidence_output=evidence_output,
         retain_artifacts=retain_artifacts,
         resume=resume,
+        skip_unknown_effect=skip_unknown_effect,
     )
 
 

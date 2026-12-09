@@ -991,6 +991,10 @@ ingest = false
 # the collection is deleted on completion so runs don't accumulate collections.
 keep_collection = false
 
+# Recovered passages shown to the model at the start of a resumed study.
+recovered_evidence_passages = 6
+recovered_evidence_excerpt_chars = 600
+
 # Per-document size ceiling (bytes) for research ingestion (default 10 MiB).
 # max_ingest_bytes = 10485760
 

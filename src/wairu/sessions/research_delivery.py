@@ -135,4 +135,6 @@ async def clear_research_delivery(state_manager, delivery: dict) -> None:
         await state_manager.reset()
     else:
         state_manager.state.extra.pop("research_delivery")
-        await state_manager.checkpoint(phase="stopped", extra={"checkpoint_phase": "stopped"})
+        await state_manager.checkpoint(
+            phase="stopped", extra={"checkpoint_phase": "stopped", "research_last_delivery": True},
+        )

@@ -339,6 +339,133 @@ main()
             assert json.loads(checkpoint.read_bytes())["phase"] == "stopped"
 
 
+def test_installed_research_resumes_with_evidence_captured_before_iteration_commit(tmp_path):
+    from threading import Event
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    source = root / "edition.pdf"
+    source.write_bytes(b"Imported edition fixture")
+    excerpt = "The measured yield was 317 kilograms."
+    topic = "Report the figure in the imported edition."
+    held, release = Event(), Event()
+    script = Script()
+
+    def answer(body):
+        if len(script.requests) == 1:
+            assert any(tool["function"]["name"] == "research_search" for tool in body["tools"])
+            return "study-search", "research_search", {"query": "measured yield", "top_k": 1}
+        if len(script.requests) == 2:
+            assert any(
+                message["role"] == "tool" and excerpt in message["content"] for message in body["messages"]
+            )
+
+            def block():
+                held.set()
+                release.wait(40)
+                return "The provider was interrupted."
+
+            return block
+        assert excerpt in json.dumps(body)
+        return f"Final Answer: {excerpt}"
+
+    script.answer = answer
+    corpus_fixture = """
+import sys
+from hashlib import sha256
+from pathlib import Path
+from wairu.plugins.builtin.research import ResearchPlugin
+
+path = Path(sys.argv.pop(1))
+excerpt = sys.argv.pop(1)
+original = ResearchPlugin.initialize
+
+class Corpus:
+    def __init__(self, collection):
+        self.collection = collection
+    async def create(self):
+        pass
+    async def retrieve(self, **kwargs):
+        return [object()]
+
+async def initialize(self):
+    await original(self)
+    self._corpus_override = Corpus("wairu-research-" + self.config.get("run_id", "fixture"))
+
+async def ensure(self):
+    return self._corpus_override
+
+def project(self, hits):
+    return [{
+        "source_id": "src-edition",
+        "url": str(path),
+        "chunk_id": "edition:p3:1",
+        "content": excerpt,
+        "provenance": {
+            "status": "current", "source_sha256": sha256(path.read_bytes()).hexdigest(),
+            "source_bytes": path.stat().st_size, "document_id": "pdf:edition",
+            "format": "pdf", "observed_at": "2026-11-24T12:00:00+00:00", "pages": [3, 3],
+            "excerpt_sha256": sha256(excerpt.encode()).hexdigest(), "retrieval_method": "hybrid",
+        },
+    }], 0
+
+ResearchPlugin.initialize = initialize
+ResearchPlugin._ensure_corpus = ensure
+ResearchPlugin._project_corpus_hits = project
+from wairu.cli.main import main
+main()
+"""
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env["NO_PROXY"] = "127.0.0.1"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text() + "\n[wairu.research]\ningest=true\n")
+        evidence, report = root / "evidence.json", root / "report.md"
+        options = ["--config", str(profile), "research"]
+
+        def invoke(*arguments):
+            return subprocess.run(
+                [*CLI, *options, *arguments], cwd=root, env=env, capture_output=True, text=True, timeout=35,
+            )
+
+        with subprocess.Popen(
+            [sys.executable, "-c", corpus_fixture, str(source), excerpt, *options, topic,
+             "--depth", "shallow", "--engine", "lite", "--max-iterations", "1",
+             "--evidence-output", str(evidence), "--output", str(report)],
+            cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                assert held.wait(20) and process.poll() is None
+                process.kill()
+                process.communicate(timeout=10)
+            finally:
+                release.set()
+                if process.poll() is None:
+                    process.kill()
+
+        [state] = Path(env["XDG_DATA_HOME"], "wairu", "state", "fly").glob("*.json")
+        before = state.read_bytes()
+        checkpoint = json.loads(before)
+        assert checkpoint["iteration"] == 0
+        [passage] = checkpoint["extra"]["research_evidence"]["passages"]
+        assert passage["excerpt"] == excerpt and passage["pages"] == [3, 3]
+        assert not report.exists() and not evidence.exists()
+        refused = invoke("A different topic", "--resume")
+        assert refused.returncode != 0 and "original topic" in refused.stdout
+        refused = invoke(topic, "--resume", "--evidence-output", str(root / "different.json"))
+        assert refused.returncode != 0 and "original evidence destination" in refused.stdout
+        limited = invoke(topic, "--resume", "--max-cost", "0")
+        assert limited.returncode == 0 and "Cost limit reached" in limited.stdout
+        assert len(script.requests) == 2 and state.read_bytes() == before
+        source.unlink()
+        result = invoke(topic, "--resume")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert len(script.requests) == 3 and not script.failures
+        receipt = verify_research_receipt(evidence)
+        assert receipt["passages"] == [passage]
+        assert excerpt in report.read_text() and receipt["sha256"] in report.read_text()
+
+
 def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeypatch):
     from wairu.host.service import HostService
     from wairu.sessions import tool_artifacts

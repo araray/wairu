@@ -25,6 +25,7 @@ from contextlib import ExitStack, aclosing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+from uuid import uuid4
 
 from rich.console import Console
 from rich.panel import Panel
@@ -339,6 +340,7 @@ async def _run_autonomous(
     retain_artifacts: bool = False,
     research_topic: str | None = None,
     skip_unknown_effect: str | None = None,
+    research_state_manager: Any = None,
 ) -> None:
     """
     Run autonomous operation.
@@ -375,9 +377,11 @@ async def _run_autonomous(
         attempts = None
         recovery_context = ""
         previous_extra = {}
-        state_mgr = _create_state_manager(
-            config_path=config, goal_digest=goal_digest, leases=None if dry_run else checkpoint,
-        )
+        state_mgr = research_state_manager
+        if state_mgr is None:
+            state_mgr = _create_state_manager(
+                config_path=config, goal_digest=goal_digest, leases=None if dry_run else checkpoint,
+            )
         if state_mgr is not None:
             prev_state = await state_mgr.load()
             if not prev_state.is_empty:
@@ -386,6 +390,11 @@ async def _run_autonomous(
                 completion_ready = saved_phase == "completion_ready"
                 if saved_phase == RESEARCH_DELIVERY_PHASE and (resume or not dry_run):
                     raise ValueError("A research delivery is pending. Run wairu research TOPIC --resume.")
+                if "research_run" in previous_extra and (
+                    (resume and not research)
+                    or (not resume and not dry_run and not previous_extra.get("research_last_delivery"))
+                ):
+                    raise ValueError("A research study is pending. Run wairu research TOPIC --resume.")
                 if resume or not dry_run:
                     saved_workspace = fly_checkpoint_workspace(previous_extra)
                     if saved_workspace is not None and saved_workspace != str(Path.cwd().resolve()):
@@ -413,6 +422,20 @@ async def _run_autonomous(
         if resume and resume_state is None:
             raise ValueError("No Fly checkpoint is available for --resume.")
         resume_session_id = (getattr(resume_state, "session_id", "") or None) if resume_state else None
+        research_evidence = None
+        if research or evidence_output is not None or retain_artifacts:
+            from wairu.sessions.research_receipt import ResearchEvidence
+
+            saved_evidence = previous_extra.get("research_evidence") if resume_state is not None else None
+            research_evidence = (ResearchEvidence.from_snapshot(saved_evidence)
+                                 if saved_evidence is not None else ResearchEvidence())
+        if research and resume_state is not None:
+            if resume_state.iteration >= max_iterations:
+                console.print("[yellow]Iteration limit reached. Raise --max-iterations to continue.[/yellow]")
+                return
+            if resume_state.total_cost_usd >= max_cost:
+                console.print("[yellow]Cost limit reached. Raise --max-cost to continue.[/yellow]")
+                return
         if resume_state is not None and FLY_ATTEMPTS in previous_extra:
             if execution_engine != "darwin" or not resume_session_id:
                 raise ValueError("Resume Darwin usage with its original engine and session.")
@@ -446,6 +469,35 @@ async def _run_autonomous(
             console.print(f"[dim]{route_decision.note}[/dim]")
         provider, model = _apply_persona_tier(persona, provider, model, cfg, explicit_pin=explicit_pin)
 
+        research_brief = ""
+        if research and not dry_run:
+            if state_mgr is None:
+                raise ValueError("Research needs its checkpoint store.")
+            from wairu.sessions.research_run import research_plan
+
+            resume_session_id = resume_session_id or uuid4().hex[:8]
+            plan = research_plan(
+                topic=research_topic if research_topic is not None else goal, goal=goal,
+                provider=provider, model=model, auto_decompose=auto_decompose, max_iterations=max_iterations,
+                max_cost=max_cost, max_hours=max_hours,
+                output=final_output_path, evidence_output=evidence_output, retain_artifacts=retain_artifacts,
+            )
+            final_output_path = Path(plan["output"]) if plan["output"] is not None else None
+            evidence_output = Path(plan["evidence_output"]) if plan["evidence_output"] is not None else None
+            await state_mgr.checkpoint(
+                session_id=resume_session_id, phase="research_started" if resume_state is None else None,
+                extra={"research_run": plan, "research_last_delivery": False, "execution_engine": execution_engine},
+            )
+            if resume_state is not None:
+                research_config = cfg.get("wairu", {}).get("research", {})
+                max_passages = research_config.get("recovered_evidence_passages", 6)
+                excerpt_chars = research_config.get("recovered_evidence_excerpt_chars", 600)
+                if any(type(value) is not int or value < 0 for value in (max_passages, excerpt_chars)):
+                    raise ValueError("Recovered evidence limits must be nonnegative integers.")
+                research_brief = research_evidence.resume_brief(
+                    max_passages=max_passages, excerpt_chars=excerpt_chars,
+                )
+
         session_manager = SessionManager(config_path=config)
         session = await session_manager.create_autonomous_session(
             goal=goal,
@@ -462,12 +514,15 @@ async def _run_autonomous(
             research=research,
             isolate_goals=True,
         )
-        research_evidence = None
-        if evidence_output is not None or retain_artifacts:
-            from wairu.sessions.research_receipt import ResearchEvidence
+        if research_evidence is not None:
+            async def observe_evidence(kind, query, hits):
+                research_evidence.observe(kind, query, hits)
+                if state_mgr is not None and not dry_run:
+                    snapshot = research_evidence.snapshot()
+                    if snapshot != state_mgr.state.extra.get("research_evidence"):
+                        await state_mgr.checkpoint(extra={"research_evidence": snapshot})
 
-            research_evidence = ResearchEvidence()
-            session.set_research_evidence_observer(research_evidence.observe)
+            session.set_research_evidence_observer(observe_evidence)
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)
         if (effects is not None or attempts is not None) and session.execution_engine != "darwin":
@@ -481,7 +536,7 @@ async def _run_autonomous(
                 effects = DarwinEffectCheckpoint(state_mgr, Path.cwd(), session.session_id)
                 await effects.initialize()
             session._darwin_effects = effects
-            session._darwin_recovery_context = recovery_context
+            session._darwin_recovery_context = "\n\n".join(filter(None, (recovery_context, research_brief)))
             if attempts is None:
                 attempts = FlyDarwinAttempts(state_mgr, Path.cwd(), session.session_id)
             session._darwin_attempts = attempts
@@ -566,12 +621,12 @@ async def _run_autonomous(
             if resume_state
             else 0.0
         )
-        last_response = ""
+        last_response = (previous_extra.get("research_last_response") or "") if research and resume else ""
         pricing_available = True  # assume true until proven otherwise
         iteration_results: list[dict] = []  # collected for transcript export
         # Augmentation injected after tool approval — tells the LLM to
         # retry the tool that was previously pending.  Consumed once.
-        _tool_retry_augmentation = ""
+        _tool_retry_augmentation = research_brief if use_wairu_solver else ""
         stop_reason: str | None = None
 
         if state_mgr is not None:
@@ -606,6 +661,7 @@ async def _run_autonomous(
                     handle_signal=handle_signal,
                     start_iteration=iteration,
                     start_cost=total_cost,
+                    start_response=last_response,
                     recover_completion=recover_completion,
                 )
                 iteration = outcome["iteration"]
@@ -893,7 +949,7 @@ async def _run_autonomous(
             from wairu.sessions.research_delivery import seal_research_delivery
 
             evidence, receipt = (research_evidence.encode(session.session_id)
-                                 if research_evidence is not None else (None, None))
+                                 if evidence_output is not None or retain_artifacts else (None, None))
             report = None
             if final_output_path is not None or retain_artifacts:
                 report = _write_output(None, research=True, session=session, last_response=last_response,
@@ -906,6 +962,9 @@ async def _run_autonomous(
                 evidence_summary=receipt, retain=retain_artifacts, answer=last_response, stop_reason=stop_reason,
                 workspace=str(Path.cwd().resolve()), session_id=session.session_id,
             )
+            saved_paths = state_mgr.state.extra["research_run"]
+            if (delivery["report_path"], delivery["evidence_path"]) != (saved_paths["output"], saved_paths["evidence_output"]):
+                raise ValueError("A research output path changed since the study started.")
             if str(state_mgr.path) in (delivery["report_path"], delivery["evidence_path"]):
                 raise ValueError("Choose research outputs outside the checkpoint file.")
             await state_mgr.checkpoint(
@@ -1100,6 +1159,8 @@ async def _checkpoint_autonomous_state(
             extra["stop_reason"] = stop_reason
         if completion is not None:
             extra["darwin_completion"] = completion
+        if getattr(session, "_research_flag", False) is True and (answer := result_data.get("response")):
+            extra["research_last_response"] = _strip_think_blocks(answer)
 
         await state_mgr.checkpoint(
             session_id=getattr(session, "session_id", None),
@@ -1364,6 +1425,7 @@ async def _run_darwin_streaming_loop(
     handle_signal: Any,
     start_iteration: int = 0,
     start_cost: float = 0.0,
+    start_response: str = "",
     recover_completion: bool = False,
 ) -> dict[str, Any]:
     """Drive the goal via the F4 streaming Darwin path with live rendering.
@@ -1381,7 +1443,7 @@ async def _run_darwin_streaming_loop(
     """
     iteration = start_iteration
     total_cost = start_cost
-    last_response = ""
+    last_response = start_response
     pricing_available = True
     iteration_results: list[dict] = []
     stop_reason: str | None = None
