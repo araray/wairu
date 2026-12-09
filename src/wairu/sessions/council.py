@@ -2190,7 +2190,7 @@ async def deliberate(
         retry_target = await previous.authorize_retry(writer, intent, retry_unknown_at, retry_request)
         if trace and writer.tail != tail:
             trace.council_event(
-                "owner.retry_authorized",
+                previous.events[-1]["kind"],
                 number=first_round,
                 revision=revision,
                 journal_seq=writer.tail,
@@ -2260,8 +2260,11 @@ async def deliberate(
                 proof = phase.get("managed_charge")
                 if proof is None and phase["status"] != "returned":
                     continue
-                owner = council_phase_owner(record["budget_owner"], number)
                 try:
+                    phase_attempt = phase.get("phase_attempt", 1)
+                    if type(phase_attempt) is not int or phase_attempt < 1:
+                        raise ValueError("Invalid Darwin phase attempt")
+                    owner = council_phase_owner(record["budget_owner"], number, phase_attempt)
                     if phase["model_call"] != number or phase["usage"] != proof["usage"]:
                         raise ValueError("The phase receipt does not match the reply")
                     check_managed_text_charge(ledger, db, budget_id, owner, seat.record(), proof)
@@ -2733,67 +2736,88 @@ async def deliberate(
                     if schedule is not None and type(started) is int:
                         schedule = replace(schedule, request_start_seq=started, track_dispatch=True)
                     phase_owners = {}
+                    phase_history, phase_retry = [], None
+                    if hosted_managed and previous:
+                        from wairu.sessions.openrouter_recovery import council_phase_history
+
+                        events = previous.eligible_events()
+                        root = next((event for event in events if event["seq"] == started), None)
+                        if root is not None:
+                            phase_history, phase_retry = council_phase_history(events, root)
 
                     async def request(prompt, instructions, source, schema):
                         start_kind = "seat.phase_started" if hosted else "seat.started"
                         request_guard, request_schedule = guard, schedule
+                        reply = None
                         if hosted_managed:
                             from wairu.sessions.openrouter_recovery import recover_managed_council_phase
 
-                            owner, operation = phase_owners[source]
+                            owner, operation, phase_attempt = phase_owners[source]
                             reply = await recover_managed_council_phase(
                                 llm, ledger, budget_id, owner, source, seat,
                                 min(seat_seconds, guard.accounting_wait_seconds),
                             )
-                            if reply is not None:
-                                if operation != "council.ballot" and reply.get("finish_reason") == "length":
-                                    return {**reply, "status": "phase_output_limit"}
-                                return reply
+                            if reply is None:
+                                def admit_phase(db):
+                                    (admit_memory if memory else admit_darwin)(db)
+                                    if ledger.has_owner_attempts(db, budget_id, owner):
+                                        raise ValueError("This Darwin Council phase already has a spending attempt")
 
-                            def admit_phase(db):
-                                (admit_memory if memory else admit_darwin)(db)
-                                if ledger.has_owner_attempts(db, budget_id, owner):
-                                    raise ValueError("This Darwin Council phase already has a spending attempt")
-
-                            request_guard = await asyncio.to_thread(
-                                ledger.bind, budget_id, owner, output_limit=budget_limit, attempt_limit=1,
-                                check_admission=admit_phase,
+                                request_guard = await asyncio.to_thread(
+                                    ledger.bind, budget_id, owner, output_limit=budget_limit, attempt_limit=1,
+                                    check_admission=admit_phase,
+                                )
+                                if schedule is not None:
+                                    request_schedule = replace(schedule, request_start_seq=source)
+                        if reply is None:
+                            reply = await _ask(
+                                llm, seat, prompt, instructions, seat_seconds, request_guard, trace=None if memory else trace,
+                                guarded_stream=guarded_stream, output_limit=output_limit or _LEGACY_OUTPUT_TOKENS,
+                                generation_policy=generation_policy, schedule=request_schedule,
+                                trace_inputs=None if hosted else trace_inputs,
+                                provider_capture=(record_provider_outcomes(
+                                    writer, number - 1, source, start_kind=start_kind,
+                                ) if writer else None),
+                                started_at=source if writer else None, response_format=schema,
+                                trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
+                                             "attempt": attempt, "seat": ordinals[seat.name],
+                                             **({"phase_sequence": source} if hosted else {})},
                             )
-                            if schedule is not None:
-                                request_schedule = replace(schedule, request_start_seq=source)
-                        reply = await _ask(
-                            llm, seat, prompt, instructions, seat_seconds, request_guard, trace=None if memory else trace,
-                            guarded_stream=guarded_stream, output_limit=output_limit or _LEGACY_OUTPUT_TOKENS,
-                            generation_policy=generation_policy, schedule=request_schedule,
-                            trace_inputs=None if hosted else trace_inputs,
-                            provider_capture=(record_provider_outcomes(writer, number - 1, source, start_kind=start_kind)
-                                              if writer else None),
-                            started_at=source if writer else None, response_format=schema,
-                            trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
-                                         "attempt": attempt, "seat": ordinals[seat.name],
-                                         **({"phase_sequence": source} if hosted else {})},
-                        )
-                        if hosted_managed:
-                            if reply["status"] == "budget_unconfirmed" or (
+                            if hosted_managed and (reply["status"] == "budget_unconfirmed" or (
                                 reply["status"] == "returned" and not request_guard.openrouter_completion_staged
-                            ):
-                                return {**reply, "status": "reply_unconfirmed"}
+                            )):
+                                reply = {**reply, "status": "reply_unconfirmed"}
+                        if hosted_managed:
+                            if phase_attempt > 1:
+                                reply = {**reply, "phase_attempt": phase_attempt}
                             if operation != "council.ballot" and reply.get("finish_reason") == "length":
                                 return {**reply, "status": "phase_output_limit"}
                         return reply
 
                     async def phase_event(kind, body):
+                        command = f"phase:{number}:{seat.name}:{body['model_call']}:{kind}"
                         if hosted_managed:
                             from wairu.sessions.openrouter_recovery import council_phase_owner
 
-                            owner = council_phase_owner(guard.owner, body["model_call"])
+                            ordinal = body["model_call"]
+                            prior = phase_history[ordinal - 1]["body"] if ordinal <= len(phase_history) else {}
+                            if prior and any(body[key] != prior[key] for key in ("phase", "input_sha256")):
+                                raise ValueError("The managed Darwin phase input changed before replay")
+                            selected = prior
+                            if phase_retry and phase_retry["body"]["model_call"] == ordinal:
+                                selected = phase_retry["body"]
+                            phase_attempt = selected.get("phase_attempt", 1)
+                            owner = council_phase_owner(guard.owner, ordinal, phase_attempt)
                             body = {**body, "budget_owner": owner}
+                            if phase_attempt > 1:
+                                body.update(phase_attempt=phase_attempt, retry_of=selected["retry_of"])
+                                command += f":phase-attempt-{phase_attempt}"
                         source = await publish(
-                            f"phase:{number}:{seat.name}:{body['model_call']}:{kind}", f"seat.phase_{kind}",
+                            command, f"seat.phase_{kind}",
                             {**body, "round": number, "seat": seat.name, "started_seq": started},
                         )
                         if hosted_managed and kind == "started" and type(source) is int:
-                            phase_owners[source] = (owner, body["phase"])
+                            phase_owners[source] = (owner, body["phase"], phase_attempt)
                         return source
 
                     reply = (await darwin_ballot(llm, seat, question, brief, seat_system, seat_seconds,

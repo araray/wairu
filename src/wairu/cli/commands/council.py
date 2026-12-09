@@ -2096,7 +2096,7 @@ def resume(
     ),
     retry_request: int | None = typer.Option(
         None, "--retry-request", min=1, metavar="STARTED_SEQ",
-        help="Retry only the unconfirmed request with this start sequence from council show.",
+        help="Retry the unconfirmed seat or managed Darwin phase with this start sequence.",
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
@@ -2703,6 +2703,9 @@ def format_memo(report: dict) -> str:
         for (_, number, _), (label, started_seq) in pending.items():
             status = "saved completion" if started_seq in saved_replies else "outcome unconfirmed"
             lines.append(f"Round {number} · {label} · {status} · request #{started_seq}")
+        for row in report.get("unconfirmed", []):
+            if phase := row.get("phase"):
+                lines.append(f"{row['seat']} · {phase['name']} · phase request #{phase['started_seq']}")
         for charge in report.get("pending_round_charges", []):
             route = charge["quote"]
             lines.append(f"{charge['owner']} · {route.get('configured_instance') or route['provider']}/{route['model']} · {charge['state']}")
@@ -2732,9 +2735,20 @@ def format_memo(report: dict) -> str:
                                 "--retry-request", str(selected)))
                 lines.append(f"Request #{selected} · retry authorized, dispatch pending")
             elif report.get("unconfirmed") and not saved_replies:
-                command.extend(("--retry-unknown-at", str(report["through_seq"])))
-                lines.append("Another attempt for each unconfirmed request requires owner consent.")
-                lines.append("Add --retry-request STARTED_SEQ to retry one request by its number.")
+                pending = report["unconfirmed"]
+                phase = pending[0].get("phase") if len(pending) == 1 else None
+                if phase and (authorized := phase.get("retry_authorized_at")):
+                    lines.append(f"Phase retry authorized at #{authorized} · dispatch pending")
+                elif phase and phase["accounting"] == "unreserved":
+                    lines.append("The phase is ready to start under the original admission.")
+                else:
+                    command.extend(("--retry-unknown-at", str(report["through_seq"])))
+                    if phase:
+                        command.extend(("--retry-request", str(phase["started_seq"])))
+                        lines.append("Retry this phase using the saved replies from earlier phases.")
+                    else:
+                        lines.append("Another attempt for each unconfirmed request requires owner consent.")
+                        lines.append("Add --retry-request STARTED_SEQ to retry one request by its number.")
             lines.append(shlex.join(command))
         return "\n".join(lines)
     lines = [*heading, report["question"]]

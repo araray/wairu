@@ -388,7 +388,9 @@ def test_managed_roster_rejects_a_repriced_endpoint_then_publishes_its_exact_cha
     assert "gen-council-fixture" not in json.dumps(memo)
 
 
-@pytest.mark.parametrize("cut", ["none", "pending-plan", "lost-think", "before-ballot-publication"])
+@pytest.mark.parametrize("cut", [
+    "none", "pending-plan", "lost-think", "before-ballot-publication", "retry-think", "retry-ballot",
+])
 def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path, monkeypatch, cut):
     from wairu.sessions.council_decision import model_identity
     from wairu.sessions.journal import default_journal
@@ -399,6 +401,7 @@ def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path,
     completion.update(stream=True, canonical={MODEL: CANONICAL},
                       supported_parameters=["max_tokens", "response_format", "structured_outputs"])
     observed = []
+    payloads = {}
     advice = "Compare the byte projection against the admitted source."
     ballot = json.dumps({"choice": "A", "rationale": "Check the receipt.", "strongest_objection": "Cost.",
                          "verification": "Independently verify the receipt."})
@@ -414,6 +417,13 @@ def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path,
             observed.append("ballot")
             assert json.loads(prompt)["darwin_advice"] == advice
             assert body["response_format"]["type"] == "json_schema"
+            if cut == "retry-ballot" and observed.count("ballot") == 1:
+                payloads["ballot"] = body
+                completion["stream_mode"] = "missing_done"
+            elif cut == "retry-ballot":
+                assert body == payloads["ballot"]
+                completion.pop("stream_mode")
+                completion["account_statuses"] = [401]
             if cut == "before-ballot-publication":
                 with journal.transaction(write=True) as db:
                     db.execute("""CREATE TRIGGER cut_council_ballot BEFORE INSERT ON events
@@ -423,8 +433,12 @@ def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path,
         assert "response_format" not in body and "tools" not in body
         if "This hosted run has no tools" in body["messages"][0]["content"]:
             observed.append("think")
-            if cut == "lost-think":
+            if cut in {"lost-think", "retry-think"} and observed.count("think") == 1:
+                payloads["think"] = body
                 completion["stream_mode"] = "missing_done"
+            elif cut == "retry-think":
+                assert body == payloads["think"]
+                completion.pop("stream_mode")
             return f"Final Answer: {advice}"
         observed.append("plan")
         if cut == "pending-plan":
@@ -458,18 +472,60 @@ def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path,
             [pending] = json.loads(status.stdout)["unconfirmed"]
             assert pending["phase"]["name"] == "cognitive.plan"
             assert pending["phase"]["accounting"] == "unknown" and pending["completion_saved"]
-        else:
-            assert observed == ["lite", "plan", "think"]
+        elif cut in {"lost-think", "retry-think", "retry-ballot"}:
+            expected = ["lite", "plan", "think"] + (["ballot"] if cut == "retry-ballot" else [])
+            assert observed == expected
             held = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
             assert [row["state"] for row in held["attempts"]].count("unknown") == 1
+        else:
+            raise AssertionError(cut)
         result = invoke("council", "resume", council_id)
         if cut == "lost-think":
             assert result.exit_code == 2 and "unconfirmed outcome" in result.output
             assert observed == ["lite", "plan", "think"]
             return
+        if cut in {"retry-think", "retry-ballot"}:
+            assert result.exit_code == 2 and "unconfirmed outcome" in result.output
+            assert observed == expected
+            pending = json.loads(invoke("council", "show", council_id).stdout)
+            [interrupted] = pending["unconfirmed"]
+            phase = interrupted["phase"]["started_seq"]
+            previous_plan = next(row["seq"] for row in journal.replay(str(tmp_path), "council", council_id)
+                                 if row["kind"] == "seat.phase_started")
+            command = ("council", "resume", council_id, "--retry-unknown-at", str(pending["through_seq"]),
+                       "--retry-request")
+            stale = invoke(*command, str(previous_plan))
+            assert stale.exit_code == 2
+            assert observed == expected
+            if cut == "retry-ballot":
+                with journal.transaction(write=True) as db:
+                    db.execute("""CREATE TRIGGER cut_phase_retry BEFORE INSERT ON events
+                        WHEN NEW.kind='seat.phase_started' AND json_extract(NEW.body,'$.phase_attempt')=2
+                        BEGIN SELECT RAISE(ABORT,'retry dispatch interrupted'); END""")
+            result = invoke(*command, str(phase))
+            if cut == "retry-ballot":
+                assert result.exit_code != 0 and observed == expected
+                rows = list(journal.replay(str(tmp_path), "council", council_id))
+                assert rows[-1]["kind"] == "owner.phase_retry_authorized"
+                assert rows[-1]["body"]["retry_of"] == phase
+                with journal.transaction(write=True) as db:
+                    db.execute("DROP TRIGGER cut_phase_retry")
+                result = invoke("council", "resume", council_id)
+                assert result.exit_code == 1, result.output
+                [still_pending] = json.loads(result.stdout)["unconfirmed"]
+                assert still_pending["phase"]["phase_attempt"] == 2 and still_pending["completion_saved"]
+                assert observed == [*expected, "ballot"]
+                result = invoke("council", "resume", council_id)
+            trace = json.loads(invoke("council", "timeline", council_id).stdout)["events"]
+            [replacement] = [row for row in trace if row["kind"] == "seat.phase_started" and row.get("phase_attempt") == 2]
+            assert replacement["retry_of"] == phase and replacement["return_sequence"] > replacement["sequence"]
     assert result.exit_code == 0, result.output
     memo = json.loads(result.stdout)
-    assert observed == ["lite", "plan", "think", "ballot"]
+    expected_phases = ["lite", "plan", "think", "ballot"]
+    if cut.startswith("retry-"):
+        duplicated = cut.removeprefix("retry-")
+        expected_phases.insert(expected_phases.index(duplicated), duplicated)
+    assert observed == expected_phases
     assert memo["recommendation"] == "A"
     lite, darwin = memo["seats"]
     assert lite["status"] == darwin["status"] == "voted"
@@ -479,9 +535,18 @@ def test_managed_darwin_council_recovers_exact_phases(managed_council, tmp_path,
     stats = invoke("council", "usage", memo["council_id"], "--round", "1", "--attempts")
     assert stats.exit_code == 0, stats.output
     attempts = json.loads(stats.stdout)["attempts"]
-    assert sorted(row["model_call"] for row in attempts if row["seat"] == "engine") == [1, 2, 3]
+    engine = [row for row in attempts if row["seat"] == "engine"]
+    assert sorted(row["model_call"] for row in engine if row["state"] == "settled") == [1, 2, 3]
     charged = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
-    assert charged["settled"] == 1428 and charged["held"] == 0 and len(charged["attempts"]) == 4
+    assert charged["settled"] == 1428
+    if cut.startswith("retry-"):
+        [retry] = [row for row in engine if row.get("phase_attempt") == 2]
+        [interrupted] = [row for row in engine if row["state"] == "unknown"]
+        assert retry["model_call"] == interrupted["model_call"]
+        assert interrupted["held"] == charged["held"] == held["held"] > 0
+        assert len(charged["attempts"]) == 5
+    else:
+        assert charged["held"] == 0 and len(charged["attempts"]) == 4
     with journal.transaction() as db:
         assert db.execute("SELECT count(*) FROM openrouter_council_completions").fetchone()[0] == 0
 

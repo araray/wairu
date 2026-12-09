@@ -65,7 +65,8 @@ def _participant_activity(entries, providers, times, number, revision, active):
                     else "in_progress" if active else "unconfirmed"
                 )
                 current["model_phase"] = {"phase": entry["phase"], "model_call": entry["model_call"],
-                                          "outcome": entry.get("outcome", state)}
+                                          "outcome": entry.get("outcome", state),
+                                          **({"attempt": entry["phase_attempt"]} if "phase_attempt" in entry else {})}
                 if kind == "seat.phase_started" and (observed := providers.get(sequence)):
                     current.update(provider_activity_fields(observed))
             continue
@@ -337,7 +338,8 @@ def format_council_watch(snapshot):
             details.append(f"attempt {row['attempt']}")
         if phase := row.get("model_phase"):
             outcome = phase["outcome"].replace("_", " ")
-            details.append(f"model call {phase['model_call']} · {phase['phase']} · {outcome}")
+            phase_attempt = f" · phase attempt {phase['attempt']}" if "attempt" in phase else ""
+            details.append(f"model call {phase['model_call']} · {phase['phase']}{phase_attempt} · {outcome}")
         if "sequence" in row:
             details.append(f"journal #{row['sequence']}")
         if recovery := row.get("queue_recovery_sequence"):

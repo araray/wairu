@@ -55,6 +55,8 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
                         "reported_model", "openrouter_spend",
                     )
                 }, "response_sha256": contract_digest(latest["response"])}
+            if managed and "phase_attempt" in latest:
+                body = {**body, "phase_attempt": latest["phase_attempt"]}
             phases.append(body)
         return await phase_event(kind, body)
 
@@ -92,6 +94,7 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
         latest.pop("response", None)
     if managed:
         latest.pop("openrouter_spend", None)
+        latest.pop("phase_attempt", None)
         latest["budget_owner"] = guard.owner
     return {**latest, "status": status, "usage": _model_usage([row["usage"] for row in phases]),
             "engine": "darwin", "engine_phases": phases}

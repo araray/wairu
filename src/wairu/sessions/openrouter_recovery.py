@@ -196,8 +196,52 @@ async def read_managed_text_reply(ledger, budget, owner, started, requested, sea
     }
 
 
-def council_phase_owner(owner: str, number: int) -> str:
-    return f"{owner}/phase/{number}/"
+COUNCIL_PHASE_RETRY = "owner.phase_retry_authorized"
+
+
+def council_phase_owner(owner: str, number: int, attempt: int = 1) -> str:
+    suffix = f"/retry/{attempt}" if attempt > 1 else ""
+    return f"{owner}/phase/{number}{suffix}/"
+
+
+def council_phase_history(events, root):
+    """Project the active start for each phase and any authorized replacement."""
+    phases = []
+    retry = None
+    for event in events:
+        kind, body = event["kind"], event["body"]
+        if kind not in {"seat.phase_started", COUNCIL_PHASE_RETRY} or body.get("started_seq") != root["seq"]:
+            continue
+        number = body.get("model_call")
+        root_body = root["body"]
+        if (type(number) is not int or number < 1 or event["seq"] <= root["seq"]
+                or any(body.get(key) != root_body.get(key) for key in ("round", "brief_revision", "seat", "attempt"))):
+            raise ValueError("The managed Darwin phase differs from its original Council seat")
+        if kind == COUNCIL_PHASE_RETRY:
+            previous = phases[-1] if phases else None
+            if (retry or previous is None or number != len(phases) or body.get("retry_of") != previous["seq"]
+                    or body.get("phase_attempt") != previous["body"].get("phase_attempt", 1) + 1):
+                raise ValueError("The managed Darwin retry differs from its failed phase")
+            retry = event
+            continue
+        attempt = body.get("phase_attempt", 1)
+        if (type(attempt) is not int or attempt < 1
+                or body.get("budget_owner") != council_phase_owner(root_body["budget_owner"], number, attempt)):
+            raise ValueError("The managed Darwin phase has a different budget owner")
+        if retry:
+            authorization = retry["body"]
+            prior = phases[-1]["body"]
+            if (number != len(phases) or attempt != authorization["phase_attempt"]
+                    or body.get("retry_of") != authorization["retry_of"]
+                    or any(body.get(key) != prior.get(key) for key in ("phase", "input_sha256"))):
+                raise ValueError("The managed Darwin replacement differs from its authorized input")
+            phases[-1] = event
+            retry = None
+        else:
+            if number != len(phases) + 1 or attempt != 1 or "retry_of" in body:
+                raise ValueError("The managed Darwin phase has no matching retry authorization")
+            phases.append(event)
+    return phases, retry
 
 
 def _phase_has_attempt(ledger, budget, owner):
@@ -205,16 +249,14 @@ def _phase_has_attempt(ledger, budget, owner):
         return ledger.has_owner_attempts(db, budget, owner)
 
 
-def _replayable_council_phases(ledger, budget, root, phases, seat):
-    for number, event in enumerate(phases, 1):
-        body = event["body"]
-        owner = council_phase_owner(root["body"]["budget_owner"], number)
-        if (body.get("budget_owner") != owner or body.get("model_call") != number
-                or event["seq"] <= root["seq"] or body.get("seat") != root["body"]["seat"]):
-            raise ValueError("The managed Darwin phase differs from its original Council seat")
+def _replayable_council_phases(ledger, budget, phases, seat, replacement=None):
+    for event in phases:
+        owner = event["body"]["budget_owner"]
         saved = ledger.managed_text_completion(budget, owner, event["seq"])
+        if event["seq"] == replacement:
+            return saved is None and _phase_has_attempt(ledger, budget, owner)
         if saved is None:
-            if _phase_has_attempt(ledger, budget, owner):
+            if replacement is not None or _phase_has_attempt(ledger, budget, owner):
                 return False
             continue
         charge, completion = saved
@@ -224,10 +266,38 @@ def _replayable_council_phases(ledger, budget, root, phases, seat):
         if (charge["state"] not in {"unknown", "settled", "overrun"}
                 or (charge.get("receipt") or {}).get("openrouter_cancelled")):
             return False
-    return True
+    return replacement is None
 
 
-async def recover_managed_council_phase(client, ledger, budget, owner, source, seat, timeout):
+def council_phase_retry(review, pending, request, cursor):
+    """Authorize a replacement for the current unsaved phase of a pending seat."""
+    events = review.eligible_events()
+    selected = next((row for row in events if row["seq"] == request and row["kind"] == "seat.phase_started"), None)
+    if not selected or not selected["body"].get("budget_owner"):
+        return None
+    root_seq = selected["body"]["started_seq"]
+    root = next((event for event in events if event["seq"] == root_seq and event["kind"] == "seat.started"), None)
+    if not root or not any(item["started_seq"] == root_seq for item in pending):
+        raise ValueError(f"Phase #{request} is not unconfirmed at this cursor")
+    seat = next((row for row in review.opened["pinned_seats"] if row["name"] == root["body"]["seat"]), None)
+    if not seat or seat.get("engine") != "darwin" or not seat.get("openrouter_quote"):
+        raise ValueError("Select a phase from a recorded managed Darwin seat")
+    phases, authorization = council_phase_history(events, root)
+    if authorization or not phases or phases[-1]["seq"] != request:
+        raise ValueError(f"Phase #{request} is not the current managed Darwin phase")
+    writer = review.writer
+    budget = review.opened["budget_id"]
+    ledger = BudgetLedger(writer.journal, writer.workspace)
+    if not _replayable_council_phases(ledger, budget, phases, seat, request):
+        raise ValueError("This phase cannot be retried. Its reply is saved or an earlier phase is unavailable.")
+    body = selected["body"]
+    return {
+        **{key: body[key] for key in ("round", "brief_revision", "seat", "attempt", "model_call", "started_seq")},
+        "through_seq": cursor, "retry_of": request, "phase_attempt": body.get("phase_attempt", 1) + 1,
+    }
+
+
+async def recover_managed_council_phase(client, ledger, budget, owner, source, seat, wait_seconds):
     saved = await asyncio.to_thread(ledger.managed_text_completion, budget, owner, source)
     if saved is None:
         if await asyncio.to_thread(_phase_has_attempt, ledger, budget, owner):
@@ -240,7 +310,7 @@ async def recover_managed_council_phase(client, ledger, budget, owner, source, s
     try:
         reply = await read_managed_text_reply(
             ledger, budget, owner, source, seat.target, seat.record(),
-            provider=provider, wait_seconds=timeout, read_accounting=provider is not None,
+            provider=provider, wait_seconds=wait_seconds, read_accounting=provider is not None,
         )
     except OpenRouterReconciliationError:
         return {"status": "accounting_pending"}
@@ -273,9 +343,9 @@ async def recover_openrouter_council(review, *, config_path=None, session_keys=N
                 or body.get("brief_revision") != boundary["brief_revision"]):
             return
         if seat.get("engine") == "darwin":
-            phases = [event for event in starts.values() if event["kind"] == "seat.phase_started"
-                      and event["body"].get("started_seq") == start["seq"]]
-            if await asyncio.to_thread(_replayable_council_phases, ledger, budget, start, phases, seat):
+            phases, retry = council_phase_history(starts.values(), start)
+            replacement = retry["body"]["retry_of"] if retry else None
+            if await asyncio.to_thread(_replayable_council_phases, ledger, budget, phases, seat, replacement):
                 review.replayable_phase_roots.add(start["seq"])
             return
         owner = body["budget_owner"]

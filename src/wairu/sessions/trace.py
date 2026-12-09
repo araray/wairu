@@ -112,6 +112,7 @@ _COUNCIL_KINDS = frozenset(
         "owner.paused",
         "owner.pause_resolved",
         "owner.retry_authorized",
+        "owner.phase_retry_authorized",
         "seat.carried",
         "seat.started",
         "seat.returned",

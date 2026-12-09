@@ -18,7 +18,7 @@ from wairu.sessions.usage import TokenDetails, UsageRoute, format_token_sources
 _OWNER = re.compile(
     r"(?:revision/(?P<revision>[1-9][0-9]*)/)?round/(?P<round>[1-9][0-9]*)/"
     r"(?:seat/(?P<seat>[^/]+)|facilitator)(?:/attempt/(?P<attempt>[1-9][0-9]*))?"
-    r"(?:/phase/(?P<phase>[1-9][0-9]*)/)?"
+    r"(?:/phase/(?P<phase>[1-9][0-9]*)(?:/retry/(?P<phase_attempt>[1-9][0-9]*))?/)?"
 )
 _HELD = frozenset({"reserved", "started", "unknown"})
 _UNCONFIRMED = frozenset({"started", "unknown"})
@@ -90,6 +90,7 @@ def _activity(row: dict, owner_prefix: str) -> dict:
             "seat": seat, "role": "facilitator" if seat is None else "seat",
             "request_attempt": int(match["attempt"] or 1),
             **({"model_call": int(match["phase"])} if match["phase"] else {}),
+            **({"phase_attempt": int(match["phase_attempt"])} if match["phase_attempt"] else {}),
         }
     quote, state = row["quote"], row["state"]
     return {

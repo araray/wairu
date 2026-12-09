@@ -18,6 +18,7 @@ COUNCIL_LABELS = {
     "owner.paused": "Council paused",
     "owner.pause_resolved": "Owner resolved pause",
     "owner.retry_authorized": "Owner authorized retry",
+    "owner.phase_retry_authorized": "Owner authorized phase retry",
     "owner.queue_recovered": "Recovered queued requests",
     "seat.started": "Seat request started",
     "seat.returned": "Seat result recorded",
@@ -96,7 +97,9 @@ class CouncilTimeline:
         elif kind in _PHASE_EVENTS:
             entry.update(participant="seat", ordinal=self.roster.get(body["seat"]),
                          attempt=body.get("attempt", 1), phase=body["phase"], model_call=body["model_call"])
-            key = (body["started_seq"], body["model_call"])
+            if "phase_attempt" in body:
+                entry.update(phase_attempt=body["phase_attempt"], retry_of=body["retry_of"])
+            key = (body["started_seq"], body["model_call"], body.get("phase_attempt", 1))
             if kind == "seat.phase_started":
                 entry["phase_sequence"] = sequence
                 self.phase_starts[key] = entry
@@ -107,6 +110,9 @@ class CouncilTimeline:
                 entry["outcome"] = body["status"]
             if "late_at" in body:
                 entry["late_at"] = body["late_at"]
+        elif kind == "owner.phase_retry_authorized":
+            entry.update(ordinal=self.roster.get(body["seat"]), model_call=body["model_call"],
+                         phase_attempt=body["phase_attempt"], retry_of=body["retry_of"])
         elif kind in {"owner.decided", "owner.paused", "owner.pause_resolved", "owner.retry_authorized",
                       "owner.queue_recovered", "council.closed"}:
             self._control(entry, body)

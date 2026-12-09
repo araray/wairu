@@ -1000,18 +1000,23 @@ class CouncilReview:
         if (self.pooled or self.managed_openrouter or (
             self.opened.get("budget_id") and (self.opened.get("generation_policy") or {}).get("verified_reply_max_bytes")
         )) and self.writer:
+            from wairu.sessions.openrouter_recovery import COUNCIL_PHASE_RETRY
+
             report["pending_round_charges"] = self._pending_charges()
             charges = {charge["owner"]: charge for charge in report["pending_round_charges"]}
             saved_owners = {owner for owner, charge in charges.items() if charge.get("completion_saved")}
+            eligible = self.eligible_events()
             saved_starts = {
-                event["seq"] for event in self.eligible_events()
+                event["seq"] for event in eligible
                 if event["kind"] in {"seat.started", "facilitator.started"}
                 and event["body"].get("budget_owner") in saved_owners
             }
             phases = {
-                event["body"]["started_seq"]: event for event in self.eligible_events()
+                event["body"]["started_seq"]: event for event in eligible
                 if event["kind"] == "seat.phase_started" and event["body"].get("budget_owner")
             }
+            phase_retries = {event["body"]["retry_of"]: event["seq"] for event in eligible
+                             if event["kind"] == COUNCIL_PHASE_RETRY}
             for item in report["unconfirmed"]:
                 original = item["started_seq"]
                 if original in saved_starts:
@@ -1021,7 +1026,10 @@ class CouncilReview:
                     charge = charges.get(body["budget_owner"])
                     item["phase"] = {"started_seq": phase["seq"], "name": body["phase"],
                                      "model_call": body["model_call"],
-                                     "accounting": charge["state"] if charge else "unreserved"}
+                                     "accounting": charge["state"] if charge else "unreserved",
+                                     **({"phase_attempt": body["phase_attempt"]} if "phase_attempt" in body else {})}
+                    if phase["seq"] in phase_retries:
+                        item["phase"]["retry_authorized_at"] = phase_retries[phase["seq"]]
                     if charge and charge.get("completion_saved"):
                         item["completion_saved"] = True
         if pause:
@@ -1243,6 +1251,8 @@ class CouncilReview:
     async def authorize_retry(
         self, writer: JournalWriter, intent: dict | None, cursor: int | None, request: int | None = None,
     ) -> tuple[str, str | None] | None:
+        from wairu.sessions.openrouter_recovery import COUNCIL_PHASE_RETRY, council_phase_retry
+
         pending = self.unconfirmed()
         if cursor is None:
             if request is not None:
@@ -1257,6 +1267,10 @@ class CouncilReview:
             if not accepted or accepted["kind"] != "owner.decided":
                 raise ValueError("Retry requires the original accepted pass or redirect command")
         for event in self.pending_events():
+            if event["kind"] == COUNCIL_PHASE_RETRY and event["body"]["through_seq"] == cursor:
+                if event["body"]["retry_of"] != request or event["seq"] != writer.tail:
+                    raise ValueError("Stale phase retry cursor. Inspect the current outcome before retrying.")
+                return "seat", event["body"]["seat"]
             if event["kind"] == "owner.retry_authorized" and event["body"]["through_seq"] == cursor:
                 if event["body"].get("selected_request") != request:
                     raise ValueError("Retry selection changed. Inspect the new cursor.")
@@ -1273,6 +1287,12 @@ class CouncilReview:
         if cursor != writer.tail or not pending:
             raise ValueError("Stale retry cursor or no unconfirmed requests")
         if request is not None:
+            phase = await asyncio.to_thread(council_phase_retry, self, pending, request, cursor)
+            if phase:
+                at = await writer.record(f"retry-phase-{cursor}", COUNCIL_PHASE_RETRY, phase)
+                self.events.append({"kind": COUNCIL_PHASE_RETRY, "body": phase, "seq": at})
+                self.replayable_phase_roots.add(phase["started_seq"])
+                return "seat", phase["seat"]
             pending = [item for item in pending if item["started_seq"] == request]
             if not pending:
                 raise ValueError(f"Request #{request} is not unconfirmed at this cursor")
