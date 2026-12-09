@@ -3839,6 +3839,13 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
         if restart:
             [turn] = cli("turn", "list")
             [batch] = cli("swarm", "list")
+            if checked:
+                reader, writer = cli("swarm", "status", batch["id"])["members"]
+                assert reader["state"] == "completed"
+                assert writer["dispatch_state"] == "saved_draft_feedback"
+                [recovery] = [row for row in cli("swarm", "recovery", batch["id"])["workers"] if row["ordinal"] == 2]
+                assert recovery["retry_unknown"] is False and "draft check settled" in recovery["reason"]
+                assert invocations.read_text().splitlines() == ["checked"]
             with Peer([*launch, "--resume-turn", turn["id"]], env, origin, 60, tmp_path / "resume.log") as peer:
                 peer.terminal(b"swarm_pending")
                 peer.send(f"/swarm recover {batch['id']} --generation 1 --member 2\r".encode())

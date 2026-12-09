@@ -25,6 +25,7 @@ SAVED_ARGUMENT_REPAIR = "saved_argument_repair"
 SAVED_READ_CHECK = "saved_read_check"
 SAVED_FINDING_CHECK = "saved_finding_check"
 SAVED_DRAFT_CHECK = "saved_draft_check"
+SAVED_DRAFT_FEEDBACK = "saved_draft_feedback"
 SAVED_DRAFT_REPAIR = "saved_draft_repair"
 SAVED_WORKER_COMPACTION = "saved_worker_compaction"
 SAVED_WORKER_OPENING = "saved_worker_opening"
@@ -126,7 +127,7 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 
 def needs_replay_authority(member):
     boundary = member.get("dispatch_state")
-    if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_REPAIR}:
+    if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
         return False
     if (member.get("result") or {}).get("timed_out") is True and boundary not in {
         SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY,

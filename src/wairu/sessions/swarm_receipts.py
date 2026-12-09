@@ -46,6 +46,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_CAPACITY_REQUEST,
     SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
+    SAVED_DRAFT_FEEDBACK,
     SAVED_DRAFT_REPAIR,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
@@ -559,7 +560,7 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
 
 
 def _saved_worker_boundary(db, worker):
-    from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin
+    from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
 
     pending = None
     for iteration in count():
@@ -617,11 +618,17 @@ def _saved_worker_boundary(db, worker):
             if pending == SAVED_ARGUMENT_REPAIR or worker.checkout:
                 return SAVED_WORKER_OPENING
         if worker.checkout:
+            step = max(turn.steps, default=-1)
             if (last["kind"] == "tool.result" and turn.inflight is None
-                    and not (turn.cancelled or turn.pending_provider_retry or turn.archive_request or turn.context_retry_stop)
-                    and turn.focused_edit_read_path(max(turn.steps, default=-1) + 1)):
-                return SAVED_TOOL_REQUEST
-            if (turn.checked_summary and turn.checked_summary[0] == max(turn.steps, default=-1) + 1
+                    and not (turn.cancelled or turn.pending_provider_retry or turn.archive_request or turn.context_retry_stop)):
+                try:
+                    if settled_draft_feedback_in(db, turn, step):
+                        return SAVED_DRAFT_FEEDBACK
+                except (KeyError, TypeError, ValueError):
+                    return None
+                if turn.focused_edit_read_path(step + 1):
+                    return SAVED_TOOL_REQUEST
+            if (turn.checked_summary and turn.checked_summary[0] == step + 1
                     and turn.inflight is None and not (turn.cancelled or turn.pending_provider_retry
                                                        or turn.archive_request or turn.context_retry_stop)):
                 return SAVED_SYNTHESIS
@@ -703,7 +710,7 @@ def _mark_saved_worker_requests(
                 ),
             )
             if boundary := _saved_worker_boundary(db, worker):
-                if guarded_writer_repair_only and boundary != SAVED_DRAFT_REPAIR:
+                if guarded_writer_repair_only and boundary not in {SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
                     continue
                 if member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,

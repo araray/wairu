@@ -10541,6 +10541,11 @@ current edited checkout. When continuing a checked writer, keep a
 draft-check grant for that worktree. The check can also use `@all` to
 run every entry in the pinned profile.
 
+If a recorded chat stops after the verifier saves its verdict, reopen
+the original turn and use `/swarm recover BATCH --generation N --member N`.
+When status shows `draft feedback pending`, recovery delivers the saved
+verdict without running the verifier again or requiring `--retry-unknown`.
+
 By default, a Lite writer that finishes two tool-using iterations
 without a required edit receives a focused retry. Set
 `required_edit_read_limit_turns` in `[wairu.subagents]` to change that

@@ -113,7 +113,8 @@ def format_verified_draft(check):
     return "\n".join(lines)
 
 
-def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=False, timing=False):
+def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=False, timing=False,
+                   expected_calls=None):
     """Join a check to its exact tool result and optionally read its saved text."""
     run_id = _run_id(turn_id, step)
     row = db.execute("""SELECT admitted.body, admitted.digest, json_extract(settled.body,'$.state') AS state,
@@ -132,7 +133,8 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
             calls == [] and call_id is None and source.get("check_base") is True and admitted["head"] == source["base"]
             if step == _BASE_STEP else bool(calls and calls[-1] == call_id)
         )
-        if matches and (admitted["turn"], admitted["step"], admitted["source"]) == (turn_id, step, source):
+        if (matches and (expected_calls is None or calls == expected_calls)
+                and (admitted["turn"], admitted["step"], admitted["source"]) == (turn_id, step, source)):
             state = row["state"] if row["settlement_digest"] is not None else "unconfirmed"
             check = {"run": run_id, "check": source["check"], "draft_commit": admitted["head"], "state": state}
             if not valid_draft_check_summary(check):
@@ -473,11 +475,34 @@ def inherited_incomplete_draft(checkout, workspace, source):
     return seal
 
 
+def _is_draft_edit(result):
+    return (result["tool_name"] in _EDITS and result["success"]
+            and isinstance(result.get("result"), dict) and not result["result"].get("error"))
+
+
+def settled_draft_feedback_in(db, turn, step):
+    """Check that the settled verdict covers the complete saved edit round."""
+    source = turn.worker.draft_check
+    if source is None or step not in turn.steps:
+        return False
+    edits = []
+    for call in turn.steps[step]["calls"]:
+        saved = turn.results.get(turn.call_key(step, call["id"]))
+        if saved is None or saved.get("pending") is not None:
+            return False
+        if saved.get("executed") and _is_draft_edit(saved["result"]):
+            edits.append(call["id"])
+    if not edits:
+        return False
+    check = draft_check_at(
+        db, turn.worker.workspace, turn.id, step, edits[-1], source, output=True, expected_calls=edits,
+    )
+    return check is not None and "diagnostics" in check and check["state"] != "unconfirmed"
+
+
 def with_draft_check(turn, step, calls, results, *, historical=False):
     """Append bounded feedback to the last successful edit in this tool round."""
-    edited = [index for index, result in enumerate(results)
-              if result["tool_name"] in _EDITS and result["success"]
-              and isinstance(result.get("result"), dict) and not result["result"].get("error")]
+    edited = [index for index, result in enumerate(results) if _is_draft_edit(result)]
     if not edited:
         return results
     from wairu.sessions.swarm_reads import verify_worktree_feedback

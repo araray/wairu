@@ -15,6 +15,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_CAPACITY_REQUEST,
     SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
+    SAVED_DRAFT_FEEDBACK,
     SAVED_DRAFT_REPAIR,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
@@ -135,6 +136,9 @@ def _worker_action(roster, member):
     elif member.get("dispatch_state") == SAVED_DRAFT_CHECK:
         action = "resume"
         reason = "The model reply is settled. Resume the isolated draft check and deliver its feedback."
+    elif member.get("dispatch_state") == SAVED_DRAFT_FEEDBACK:
+        action = "resume"
+        reason = "The draft check settled before the worker sent its feedback to the provider."
     elif member.get("dispatch_state") == SAVED_DRAFT_REPAIR:
         action = "resume"
         reason = "The failed check is saved. Continue with the next admitted repair iteration."
