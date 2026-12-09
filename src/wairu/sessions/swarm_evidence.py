@@ -273,8 +273,11 @@ def verify_member_read_result(db, receipt, body):
     if opening["engine"] and (transcript := result.get("transcript")):
         from wairu.sessions.swarm_darwin_archive import darwin_transcript_id
 
-        session_id = darwin_transcript_id(worker.session)
-        if transcript.get("session_id") != session_id:
+        destinations = {darwin_transcript_id(worker.session)}
+        if result["iterations"] > 1:
+            destinations.add(darwin_transcript_id(worker.session, turn))
+        session_id = transcript.get("session_id")
+        if session_id not in destinations:
             raise ValueError("The Darwin transcript differs from its recorded worker")
     if result.get("session_id") != session_id or not closing or closing.get("read_evidence") != evidence:
         raise ValueError("The worker result differs from its sealed read evidence")

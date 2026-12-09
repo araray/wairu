@@ -16,8 +16,11 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _FOLLOW_HISTORY_SPELL = "wairu/subagents/follow_history"
 
 
-def darwin_transcript_id(source_session: str) -> str:
-    return str(uuid5(NAMESPACE_URL, f"{_SCHEMA}:{source_session}"))
+def darwin_transcript_id(source_session: str, terminal_turn: str | None = None) -> str:
+    key = f"{_SCHEMA}:{source_session}"
+    if terminal_turn is not None:
+        key += f":{terminal_turn}"
+    return str(uuid5(NAMESPACE_URL, key))
 
 
 async def darwin_follow_history(client, source, max_bytes, runtime=None):
@@ -173,7 +176,9 @@ async def publish_darwin_transcript(client, worker, result, *, source=None):
     rows, turns = await asyncio.to_thread(_public_rows, worker, result.iterations, prefix)
     if not rows:
         raise ValueError("Darwin transcript has no settled turns")
-    ident = darwin_transcript_id(worker.session)
+    # Single-turn transcripts keep their existing ID. A resumed worker with a
+    # longer settled prefix gets its own immutable destination.
+    ident = darwin_transcript_id(worker.session, turns[-1]["id"] if len(turns) > 1 else None)
     metadata = {"schema": _SCHEMA, "source": worker.session, "turns": turns, "sha256": contract_digest({"rows": rows})}
     if source is not None:
         metadata["continued_from"] = source

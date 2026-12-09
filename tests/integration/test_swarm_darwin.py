@@ -10,6 +10,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -904,6 +905,43 @@ main()
     assert [(row["iteration"], row["tool"]) for row in timeline["worker_events"] if row["kind"] == "tool.result"] == [
         (0, "read_file_ranges"), (1, "patch_file"),
     ]
+
+
+async def test_darwin_can_publish_a_longer_transcript_after_interrupted_delivery(monkeypatch):
+    from llmcore.exceptions import SessionNotFoundError
+    from llmcore.models import Message
+
+    from wairu.sessions import swarm_darwin_archive as archive
+
+    rows = [{"role": "assistant", "content": text, "timestamp": "1970-01-01T00:00:00+00:00"}
+            for text in ("Inspected the source.", "Edited and verified both files. GOAL_COMPLETE")]
+    turns = [{"id": key, "through_seq": 6} for key in ("inspection", "completion")]
+    monkeypatch.setattr(archive, "_public_rows", lambda worker, count, prefix: (rows[:count], turns[:count]))
+    sessions = {}
+
+    class Store:
+        async def get_session(self, ident):
+            if ident not in sessions:
+                raise SessionNotFoundError(ident)
+            return sessions[ident]
+
+        async def import_session(self, body, *, format, destination_id, destination_metadata, new_name):
+            assert destination_id not in sessions and new_name == "worker-session" and format == "dict"
+            sessions[destination_id] = SimpleNamespace(
+                metadata=destination_metadata, context_items=[],
+                messages=[Message.model_validate(row) for row in body["messages"]],
+            )
+
+    worker = SimpleNamespace(session="worker-session")
+    client = Store()
+    partial = await archive.publish_darwin_transcript(client, worker, SimpleNamespace(iterations=1))
+    final = await archive.publish_darwin_transcript(client, worker, SimpleNamespace(iterations=2))
+    assert partial == archive.darwin_transcript_id(worker.session) and final != partial
+    assert sessions[partial].metadata["turns"] == turns[:1]
+    assert sessions[final].metadata["turns"] == turns
+    assert [message.content for message in sessions[final].messages] == [row["content"] for row in rows]
+    assert await archive.publish_darwin_transcript(client, worker, SimpleNamespace(iterations=2)) == final
+    assert len(sessions) == 2
 
 
 _CUT_DRAFT_WRITER = """
