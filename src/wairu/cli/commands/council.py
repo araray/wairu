@@ -1796,7 +1796,7 @@ async def _close_council(
             ledger = BudgetLedger(writer.journal, writer.workspace)
 
             def before_insert(db):
-                ledger.discard_council_completions(db, completion_budget, council_owner_prefix(writer.id), by_prefix=True)
+                ledger.discard_text_completions(db, completion_budget, council_owner_prefix(writer.id), by_prefix=True)
         if private_call:
             await private_call.seal(writer, report, before_insert=before_insert, deliver=deliver)
         else:

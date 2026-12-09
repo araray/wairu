@@ -105,6 +105,8 @@ def managed_council(tmp_path, monkeypatch):
                     message["metadata"] = {"limit_source": source}
                 return completion["http_status"], {"error": message}, completion.get("headers")
             brief = json.loads(body["messages"][-1]["content"])
+            if check := completion.get("check_brief"):
+                check(brief)
             if completion.get("require_citation_instruction"):
                 assert any(
                     message["role"] == "system" and "For a non-null choice, include a nonempty" in message["content"]
@@ -187,6 +189,122 @@ def managed_council(tmp_path, monkeypatch):
     command = ("council", "run", "--method", "single", "--budget", budget, "--seat", f"voter=router-fixture:{MODEL}",
                "--question", "How should we migrate?", "--option", "A", "--option", "B")
     return invoke, command, budget, calls, prices, billing, completion
+
+
+@pytest.mark.parametrize("cut", ["accounting_pending", "settled_before_publication"])
+async def test_managed_participant_recovers_original_training_reply(tmp_path, managed_council, monkeypatch, cut):
+    import sqlite3
+    import subprocess
+
+    from grimoire import Grimoire
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+
+    from wairu.repl.participants import participants_command
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.participant_memory import owner_participant_memory
+    from wairu.sessions.participants import ADVICE, ConversationParticipants
+
+    producer = pytest.importorskip("semantiscan.memory.persona")
+    if not hasattr(producer.PersonaProposalSource, "artifact"):
+        pytest.skip("Semantiscan build predates model extraction")
+    invoke, _, budget, calls, _, _, completion = managed_council
+    excerpt = "Verify the rollback fixture before the schema cutover."
+    lesson = "Require a verified rollback fixture before a schema cutover."
+    (tmp_path / "guide.md").write_text(f"# Operations\n{excerpt}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    git("add", "--", "guide.md")
+    git("-c", "commit.gpgsign=false", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+        "commit", "-qm", "Pin a synthetic guide")
+    commit = git("rev-parse", "HEAD")
+    pack = tmp_path / "personas"
+    pack.mkdir()
+    GrimoireRepo.load(pack).write_spell(Spell(
+        id="review/managed", name="Release reviewer", version="1.0.0",
+        attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": ADVICE, "effects": []}},
+        raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Review the exact source.")],
+    ))
+    persona = Grimoire(pack).persona_catalog().publish_persona(PersonaDraft.model_validate({
+        "display_name": "Release reviewer",
+        "modes": [{"purpose": "conversation", "role_id": "review/managed", "output": ADVICE}],
+    }), operation_id="publish")
+    profile = tmp_path / "council.toml"
+    with profile.open("a") as config:
+        config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+
+    def check_brief(brief):
+        assert set(brief) == {"task", "artifact_excerpt"}
+        assert brief["artifact_excerpt"].rstrip() == excerpt
+
+    completion.update(output=json.dumps({"lesson": lesson, "quote": "Verify the rollback fixture"}),
+                      check_brief=check_brief, canonical={MODEL: CANONICAL})
+    journal = default_journal()
+    workspace = str(tmp_path.resolve())
+    host = ConversationParticipants(journal, workspace, "managed-training")
+    session = REPLSession(config_path=profile, session_id=host.conversation, engine="lite")
+    try:
+        await session.initialize()
+        await participants_command(session, f"memory create persona:{persona.persona_id}")
+        with journal.transaction() as db:
+            space, = db.execute("SELECT id FROM semantiscan_persona_spaces").fetchone()
+        invitation = f"invite reviewer persona:{persona.persona_id} --route router-fixture:{MODEL} --budget {budget}"
+        with pytest.raises(ValueError, match="require the Lite engine"):
+            await participants_command(session, f"{invitation} --engine darwin --memory {space}")
+        invited = await participants_command(session, f"{invitation} --memory {space}")
+        assert "managed OpenRouter" in invited
+        operation = "d" * 32
+        command = f"memory extract-git {space} @reviewer guide.md --commit {commit} --lines 2:2 --op {operation}"
+        if cut == "accounting_pending":
+            completion["account_statuses"] = [401]
+            result = await participants_command(session, command)
+            assert "accounting pending" in result
+        else:
+            with journal.transaction(write=True) as db:
+                db.execute("""CREATE TRIGGER block_participant_publish BEFORE INSERT ON events
+                    WHEN NEW.kind='participant.replied' BEGIN SELECT RAISE(ABORT,'publication interrupted'); END""")
+            with pytest.raises(sqlite3.IntegrityError, match="publication interrupted"):
+                await participants_command(session, command)
+            with journal.transaction(write=True) as db:
+                db.execute("DROP TRIGGER block_participant_publish")
+        saved = host.snapshot()
+        request_id, = saved.requests
+        assert not saved.outcomes
+        with journal.transaction() as db:
+            assert owner_participant_memory(db, workspace, space).current() == []
+    finally:
+        await session.cleanup()
+
+    reopened = REPLSession(config_path=profile, session_id=host.conversation, engine="lite")
+    try:
+        await reopened.initialize()
+        recovery = await participants_command(reopened, f"recover {request_id}")
+        assert "Created proposal" in recovery and "USD 0.000000357" in recovery
+        count = len(calls)
+        assert await participants_command(reopened, f"recover {request_id}") == recovery
+        assert len(calls) == count
+    finally:
+        await reopened.cleanup()
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    assert calls.count(("GET", "/api/v1/generation")) == (2 if cut == "accounting_pending" else 1)
+    reply = host.snapshot().outcomes[request_id]
+    assert reply["completion_recovered"] and reply["charged_nusd"] == 357
+    assert reply["openrouter_spend"]["billed_model"] == CANONICAL
+    with journal.transaction() as db:
+        pending, = owner_participant_memory(db, workspace, space).current()
+        assert pending.state == "proposed" and pending.text == lesson
+        assert db.execute("SELECT count(*) FROM openrouter_council_completions").fetchone()[0] == 0
+    spend = invoke("budget", "show", budget, "--attempts", "--by-workload")
+    assert spend.exit_code == 0, spend.output
+    report = json.loads(spend.output)
+    assert report["settled"] == 357 and report["held"] == 0
+    assert report["workloads"]["participant"]["attempts"] == 1
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])

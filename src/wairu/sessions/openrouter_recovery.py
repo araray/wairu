@@ -1,4 +1,4 @@
-"""Recover a bound OpenRouter charge and reuse its verified council completion."""
+"""Recover a bound OpenRouter charge and reuse its verified text completion."""
 
 import asyncio
 from dataclasses import dataclass
@@ -140,8 +140,28 @@ class RecoveredCouncilReply:
         return self.reply
 
 
-async def read_council_reply(ledger, budget, owner, started, requested, seat, *, read_accounting=True, **lookup):
-    saved = await asyncio.to_thread(ledger.council_completion, budget, owner, started)
+def check_managed_text_charge(ledger, db, budget, owner, seat, record):
+    quote, model = seat["openrouter_quote"], seat["model"]
+    proof = record.get("openrouter_spend")
+    billed = quote.get("canonical_model") or model
+    if (not isinstance(proof, dict) or proof.get("charge_basis") != quote["charge_basis"]
+            or proof.get("billed_model", model) != billed or record.get("reported_model") not in (model, billed)
+            or record.get("configured_instance") != seat["instance"] or record.get("budget_owner") != owner
+            or record.get("resolved") != f"{seat['adapter']}:{model}"
+            or record.get("destination_revision") != seat["destination_revision"]):
+        raise ValueError("The saved reply lacks its managed OpenRouter charge")
+    fee = proof["reported_fee_usd"]
+    if not isinstance(fee, str):
+        raise ValueError("The saved reply lacks its exact OpenRouter fee")
+    return ledger.check_settled(
+        db, budget, owner, proof["attempt"], model,
+        {key: record["usage"][key] for key in ("prompt_tokens", "completion_tokens")},
+        quote=quote, generation_sha256=proof["openrouter_generation_sha256"], reported_fee_usd=fee,
+    )
+
+
+async def read_managed_text_reply(ledger, budget, owner, started, requested, seat, *, read_accounting=True, **lookup):
+    saved = await asyncio.to_thread(ledger.managed_text_completion, budget, owner, started)
     if saved is None:
         return None
     charge, completion = saved
@@ -149,6 +169,9 @@ async def read_council_reply(ledger, budget, owner, started, requested, seat, *,
     if charge["quote"] != quote or completion["destination_revision"] != seat["destination_revision"]:
         raise ValueError("The saved OpenRouter completion differs from its admitted destination or quote")
     if charge["state"] == "unknown" and read_accounting:
+        if (provider := lookup.get("provider")) is not None:
+            if provider.chat_destination_revision() != seat["destination_revision"]:
+                raise ValueError("The admitted OpenRouter destination changed during accounting")
         charge = await reconcile_openrouter_charge(ledger, budget, charge["id"], **lookup)
     if charge["state"] != "settled":
         return None
@@ -193,7 +216,7 @@ async def recover_openrouter_council(review, *, config_path=None, session_keys=N
             return
         owner = body["budget_owner"]
         guard = await asyncio.to_thread(ledger.bind, budget, owner)
-        reply = await read_council_reply(
+        reply = await read_managed_text_reply(
             ledger, budget, owner, start["seq"], body["requested"], seat, read_accounting=read_accounting,
             config_path=config_path, session_keys=session_keys,
             wait_seconds=min(review.opened["seat_seconds"], guard.accounting_wait_seconds),

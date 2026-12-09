@@ -766,7 +766,7 @@ class BudgetLedger:
 
     def stage_openrouter_completion(self, budget, owner, attempt, generation_id, response, reported_model,
                                     destination_revision, *, finish_reason=None):
-        """Bind a verified completion to its original council opening before accounting."""
+        """Bind a verified text completion to its original request before accounting."""
         completion = {"response": response, "reported_model": reported_model, "destination_revision": destination_revision}
         if finish_reason is not None:
             if finish_reason not in ("stop", "length"):
@@ -814,7 +814,7 @@ class BudgetLedger:
                 db.execute("""INSERT INTO openrouter_pending_charges VALUES (?, ?, ?)
                     ON CONFLICT(budget, attempt) DO NOTHING""", (budget, attempt, generation_id))
                 if completion is not None:
-                    staged = self._stage_council_completion(db, budget, owner, attempt, generation, completion)
+                    staged = self._stage_managed_text_completion(db, budget, owner, attempt, generation, completion)
                 elif native_completion is not None:
                     staged = self._stage_openrouter_native(db, row, generation, native_completion)
         return generation, staged
@@ -897,24 +897,38 @@ class BudgetLedger:
             return self.openrouter_native_completion_state_in(db, budget, owner, key)
         return None
 
-    def _stage_council_completion(self, db, budget, owner, attempt, generation, completion) -> bool:
+    def _stage_managed_text_completion(self, db, budget, owner, attempt, generation, completion) -> bool:
         parts = owner.split("/", 2)
-        if (len(parts) != 3 or parts[0] != "council"
-                or len(completion["response"].encode(errors="surrogatepass")) > 256 * 1024):
+        if len(parts) != 3 or len(completion["response"].encode(errors="surrogatepass")) > 256 * 1024:
             return False
-        council = parts[1]
-        opening = db.execute(
-            """SELECT e.seq FROM events e JOIN streams s ON s.id=e.stream
-            WHERE e.stream=? AND s.workspace=? AND s.category='council'
-            AND e.kind IN ('seat.started','facilitator.started')
-            AND json_extract(e.body,'$.budget_owner')=?
-            ORDER BY e.seq DESC LIMIT 1""", (council, self.workspace, owner),
-        ).fetchone()
-        fence = db.execute(
-            """SELECT kind FROM events WHERE stream=? AND kind IN ('owner.paused','owner.pause_resolved')
-            ORDER BY seq DESC LIMIT 1""", (council,),
-        ).fetchone()
-        if opening is None or (fence is not None and fence["kind"] == "owner.paused"):
+        kind, stream, request = parts
+        if kind == "council":
+            fence = db.execute(
+                """SELECT kind FROM events WHERE stream=? AND kind IN ('owner.paused','owner.pause_resolved')
+                ORDER BY seq DESC LIMIT 1""", (stream,),
+            ).fetchone()
+            if fence is not None and fence["kind"] == "owner.paused":
+                return False
+            opening = db.execute(
+                """SELECT e.seq FROM events e JOIN streams s ON s.id=e.stream
+                WHERE e.stream=? AND s.workspace=? AND s.category='council'
+                AND e.kind IN ('seat.started','facilitator.started')
+                AND json_extract(e.body,'$.budget_owner')=?
+                ORDER BY e.seq DESC LIMIT 1""", (stream, self.workspace, owner),
+            ).fetchone()
+        elif kind == "participant":
+            opening = db.execute(
+                """SELECT e.seq FROM events e JOIN streams s ON s.id=e.stream
+                WHERE e.stream=? AND s.workspace=? AND s.category='conversation-participants'
+                AND e.kind='participant.asked' AND e.command=?
+                AND json_extract(e.body,'$.budget_owner')=?
+                AND NOT EXISTS (SELECT 1 FROM events f WHERE f.stream=e.stream AND f.command IN (
+                    'reply/' || e.command, 'leave/' || json_extract(e.body,'$.membership_id')))""",
+                (stream, self.workspace, request, owner),
+            ).fetchone()
+        else:
+            return False
+        if opening is None:
             return False
         encoded = json.dumps(completion, separators=(",", ":"), sort_keys=True)
         digest = contract_digest([generation, opening["seq"], completion])
@@ -934,7 +948,7 @@ class BudgetLedger:
             raise ValueError("The OpenRouter attempt already has a different saved completion")
         return True
 
-    def council_completion(self, budget: str, owner: str, start_seq: int) -> tuple[dict, dict] | None:
+    def managed_text_completion(self, budget: str, owner: str, start_seq: int) -> tuple[dict, dict] | None:
         with self.journal.transaction() as db:
             db.execute("BEGIN")
             self._budget(db, budget)
@@ -947,7 +961,7 @@ class BudgetLedger:
                 (budget, owner, start_seq),
             ).fetchall()
             if len(rows) > 1:
-                raise ValueError("Multiple OpenRouter completions match this council request")
+                raise ValueError("Multiple OpenRouter completions match this request")
             if rows:
                 attempt = _attempt_record(rows[0])
                 completion = json.loads(rows[0]["completion"])
@@ -957,7 +971,7 @@ class BudgetLedger:
                 return attempt, completion
         return None
 
-    def discard_council_completions(self, db, budget: str, owner: str, *, by_prefix: bool = False) -> None:
+    def discard_text_completions(self, db, budget: str, owner: str, *, by_prefix: bool = False) -> None:
         self._budget(db, budget)
         expression = "substr(owner,1,?)=?" if by_prefix else "owner=?"
         params = (len(owner), owner) if by_prefix else (owner,)

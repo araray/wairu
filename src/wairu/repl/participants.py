@@ -16,7 +16,7 @@ from wairu.sessions.coordination_roles import (
     persona_catalog,
     persona_receipt,
 )
-from wairu.sessions.council import Seat
+from wairu.sessions.council import Seat, prepare_managed_council
 from wairu.sessions.journal import default_journal
 from wairu.sessions.participant_discussion import (
     freeze_discussion_evidence,
@@ -40,6 +40,7 @@ _HELP = (
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]\n"
     "Add --share-lesson LESSON_ID@REV for each reviewed lesson to share with this conversation.\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION\n"
+    "/participants recover REQUEST_ID\n"
     "/participants suspend @NAME | resume @NAME | leave @NAME\n"
     "/participants review @NAME [--veto]\n"
     "/participants use [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION\n"
@@ -138,6 +139,12 @@ async def _invite(session, participants, arguments):
     ledger = BudgetLedger(participants.journal, participants.workspace)
     balance = await asyncio.to_thread(ledger.status, budget)
     limits["output_tokens"] = min(limits["output_tokens"], balance["output_token_limit"])
+    seats, _, _ = await prepare_managed_council(
+        client, [seat], None, balance["output_token_limit"], requested_limit=limits["output_tokens"],
+    )
+    (seat,) = seats
+    if seat.openrouter_quote and engine != "lite":
+        raise ValueError("Managed OpenRouter participant invitations require the Lite engine.")
     seat = await asyncio.to_thread(seat.pin, client, limits["output_tokens"], bind_destinations=True)
     system = runtime.render_system("wairu/participants/advice") + "\n\n" + bound.instructions
     persona = persona_receipt(bound)["persona"]
@@ -150,8 +157,9 @@ async def _invite(session, participants, arguments):
         allowance = f"Read-only conversation advice · {len(shared_lessons)} shared lessons"
     else:
         allowance = f"Private owner advice · memory space {space}" if space else "Read-only conversation advice"
+    route_label = f"{seat.target} · managed OpenRouter" if seat.openrouter_quote else seat.target
     return (f"Invited @{alias} · {persona['name']} · persona revision {persona['revision']}\n"
-            f"Model {seat.target} · {engine.capitalize()} · budget {budget} · up to {limits['output_tokens']} tokens per model request\n"
+            f"Model {route_label} · {engine.capitalize()} · budget {budget} · up to {limits['output_tokens']} tokens per model request\n"
             f"{allowance}. Ask @{member['alias']} QUESTION.")
 
 
@@ -162,8 +170,14 @@ def _reply_text(result):
     if result["audience"] == "owner":
         label += " · private"
     if result["status"] != "returned":
-        return f"{label} · {result['status'].replace('_', ' ')} · {result['request_id']}"
+        detail = f"{label} · {result['status'].replace('_', ' ')} · {result['request_id']}"
+        if result.get("recoverable"):
+            detail += f"\nUse /participants recover {result['request_id']} to check the original reply."
+        return detail
     suffix = "\n[Reply clipped at the admitted limit]" if result["truncated"] else ""
+    if (amount := result.get("charged_nusd")) is not None:
+        dollars, nanos = divmod(amount, 1_000_000_000)
+        suffix += f"\nManaged OpenRouter charge · USD {dollars}.{nanos:09d}"
     if result.get("delivery_state") == "queued":
         suffix += "\nAdvice queued for the main assistant's next request."
     elif result.get("delivery_state") == "saved":
@@ -392,17 +406,18 @@ async def _extract_git_lesson(session, host, space, detail):
                 if (saved["alias"], source.get("path"), source.get("commit"),
                     source.get("first_line"), source.get("last_line")) != (alias, path, commit, *lines):
                     raise ValueError("This operation ID belongs to a different training request.")
-                return None, state.outcomes.get(key)
+                return None, state.outcomes.get(key), bool(saved.get("budget_owner"))
             member = state.active(alias, host.clock())
             if member is None:
                 raise ValueError(f"@{alias} has no active invitation.")
             require_training_space(db, host, member, space)
-            return member, None
+            return member, None, False
 
-    member, outcome = await asyncio.to_thread(current)
+    member, outcome, managed = await asyncio.to_thread(current)
     if member is None:
         if outcome is None:
-            return f"Extraction {operation} · request {key} has no confirmed reply. Inspect /participants history."
+            hint = f"Use /participants recover {key}." if managed else "Inspect /participants history."
+            return f"Extraction {operation} · request {key} has no confirmed reply. {hint}"
         return f"{_reply_text(outcome)}\nOperation {operation}"
 
     maximum = min(_limits(session)["memory_lesson_max_bytes"], member["limits"]["memory_lesson_max_bytes"])
@@ -652,6 +667,14 @@ async def participants_command(session, arguments):
 
         count = await asyncio.to_thread(deliver)
         return f"Queued {count} participant replies." if count else "Those replies are already queued or delivered."
+    if verb == "recover":
+        if not _MEMORY_ID.fullmatch(rest.strip()):
+            raise ValueError("Use /participants recover REQUEST_ID from /participants history.")
+        catalog = persona_catalog(_runtime(session))
+        reply = await participants.recover_managed(
+            session._llmcore, rest.strip(), check_persona=lambda member: check_participant_persona(catalog, member),
+        )
+        return _reply_text(reply)
 
     state = await asyncio.to_thread(participants.snapshot)
     if verb in {"", "list"} and not rest:
@@ -668,7 +691,10 @@ async def participants_command(session, arguments):
         alias = participant_alias(rest.strip()) if rest.strip() else None
         limit = _limits(session)["history_entries"]
         rows = [
-            _reply_text(state.outcomes[key]) if key in state.outcomes else f"@{call['alias']} · unsettled · {key}"
+            _reply_text(state.outcomes[key]) if key in state.outcomes else (
+                f"@{call['alias']} · unsettled · {key}"
+                + (f" · /participants recover {key}" if call.get("budget_owner") else "")
+            )
             for key, call in state.requests.items() if alias is None or call["alias"] == alias
         ]
         return "\n\n".join(rows[-limit:]) or "No participant replies recorded."

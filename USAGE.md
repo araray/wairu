@@ -7146,6 +7146,16 @@ conversation reopens the recorded outcome without a fresh model call.
 When its status is unconfirmed, inspect the original request under
 `/participants history`.
 
+To use OpenRouter for a Lite participant, configure an exact
+`guarded_endpoint` on the provider instance and invite with
+`--route INSTANCE:MODEL`. The invitation pins the endpoint quote and
+the output allowance from its budget. Wairu publishes a reply or
+candidate only after matching its original managed charge. If a reply
+waits for accounting or the terminal closes before publication, run
+`/participants recover REQUEST_ID` in the original conversation.
+This checks the saved completion and charge without sending another
+inference request. The history view shows request IDs.
+
 Lessons derived from replies informed by persona memory retain the exact source revisions
 admitted to the reply, including inherited sources. Correcting, expiring,
 or withdrawing any source prevents future recall of the derived lesson.

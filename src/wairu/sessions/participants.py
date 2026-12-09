@@ -71,6 +71,7 @@ class ParticipantState:
     closed: set = field(default_factory=set)
     suspended: set = field(default_factory=set)
     requests: dict = field(default_factory=dict)
+    request_sequences: dict = field(default_factory=dict)
     outcomes: dict = field(default_factory=dict)
     memory_admissions: dict = field(default_factory=dict)
     calls: Counter = field(default_factory=Counter)
@@ -131,6 +132,7 @@ class ConversationParticipants:
                     state.suspended.discard(identity)
             elif event["kind"] == "participant.asked":
                 state.requests[body["request_id"]] = body
+                state.request_sequences[body["request_id"]] = event["seq"]
                 state.calls[body["membership_id"]] += 1
             elif event["kind"] in {"participant.replied", "participant.discussion_slot_skipped"}:
                 state.outcomes[body["request_id"]] = body
@@ -161,6 +163,9 @@ class ConversationParticipants:
         alias = participant_alias(alias)
         if engine not in ("lite", "darwin") or (engine == "darwin") != (engine_descriptor is not None):
             raise ValueError("A Darwin participant needs its hosted engine descriptor.")
+        if seat.openrouter_quote and (engine != "lite" or not seat.destination_revision
+                                     or seat.openrouter_quote["output_limit"] != limits["output_tokens"]):
+            raise ValueError("Managed OpenRouter participants need a pinned Lite route and output allowance.")
         if shared_lessons and memory_space is None:
             raise ValueError("Choose a persona memory space for the lessons you share.")
         with self.journal.transaction(write=True) as db:
@@ -303,6 +308,8 @@ class ConversationParticipants:
                 if depth > member["limits"]["max_reply_depth"]:
                     raise ValueError("This reply chain reached the participant's admitted depth.")
                 call.update(reply_to=reply_to, reply_depth=depth, reply_sha256=contract_digest(earlier))
+            if member["seat"].get("openrouter_quote"):
+                call["budget_owner"] = f"participant/{self.stream}/{call['request_id']}"
             self._append(db, state, call["request_id"], "participant.asked", call)
             return call
 
@@ -394,7 +401,12 @@ class ConversationParticipants:
         with self.journal.transaction(write=True) as db:
             state = self._read(db)
             key = call["request_id"]
-            if state.requests.get(key) != call or call["membership_id"] != member["membership_id"] or key in state.outcomes:
+            owner = call.get("budget_owner")
+            if state.requests.get(key) != call or call["membership_id"] != member["membership_id"]:
+                raise ValueError("The participant request already settled or was replaced.")
+            if key in state.outcomes:
+                if owner:
+                    return state.outcomes[key]
                 raise ValueError("The participant request already settled or was replaced.")
             status = record.get("status", "failed")
             reply, clipped = None, False
@@ -419,6 +431,25 @@ class ConversationParticipants:
                     current_shared_lesson_pins(db, self.workspace, member)
                 except ValueError:
                     status = "memory_changed"
+            if status == "returned" and owner and call.get("memory_selection") and "memory_space" in member:
+                from wairu.sessions.participant_memory import member_memory
+
+                try:
+                    member_memory(db, self.workspace, member).resolve_current(call["memory_selection"])
+                except ValueError:
+                    status = "memory_changed"
+            charge = {}
+            if status == "returned" and owner:
+                from wairu.sessions.openrouter_recovery import check_managed_text_charge
+
+                try:
+                    amount = check_managed_text_charge(
+                        BudgetLedger(self.journal, self.workspace), db, member["budget"], owner, member["seat"], record,
+                    )
+                    charge = {"openrouter_spend": record["openrouter_spend"], "charged_nusd": amount,
+                              "budget_owner": owner, "completion_recovered": record.get("completion_recovered", False)}
+                except (KeyError, TypeError, ValueError):
+                    status = "budget_unconfirmed"
             if status == "returned":
                 text = record.get("response")
                 if not isinstance(text, str) or not text.strip():
@@ -438,6 +469,7 @@ class ConversationParticipants:
                 **({"patch_review": call["patch_review"]} if "patch_review" in call else {}),
                 **({key: call[key] for key in ("reply_to", "reply_depth", "reply_sha256")} if "reply_to" in call else {}),
                 **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
+                **charge,
             }
             if "delivery_turn" in call:
                 message["delivery_turn"] = call["delivery_turn"]
@@ -447,6 +479,8 @@ class ConversationParticipants:
             if "training" in call:
                 message = stage_training_reply(db, self, member, call, message)
             self._append(db, state, f"reply/{key}", "participant.replied", message)
+            if owner:
+                BudgetLedger(self.journal, self.workspace).discard_text_completions(db, member["budget"], owner)
             if status == "returned" and (turn := call.get("delivery_turn")):
                 from wairu.sessions.participant_inbox import enqueue_participant_input
 
@@ -524,6 +558,9 @@ class ConversationParticipants:
 
                 request = partial(ask_darwin, client, member, call, seat, brief, system, guard, options, phase_event)
             else:
+                if seat.openrouter_quote:
+                    saved = await asyncio.to_thread(self.snapshot)
+                    options["started_at"] = saved.request_sequences[call["request_id"]]
                 request = partial(_ask, client, seat, brief, system, limits["timeout_seconds"], guard, **options)
             if discussion is not None:
                 record = await request()
@@ -545,7 +582,58 @@ class ConversationParticipants:
             if interrupted is not None:
                 raise interrupted
             raise
+        if (call.get("budget_owner") and guard.openrouter_completion_staged
+                and record["status"] in {"accounting_pending", "budget_unconfirmed"}):
+            return _managed_pending(member, call)
         reply, interrupted = await drain_write(asyncio.to_thread(self.finish, member, call, record))
         if interrupted is not None:
             raise interrupted
         return reply
+
+    async def recover_managed(self, client, request_id, *, check_persona):
+        """Look up and publish the original managed reply without resending inference."""
+        from wairu.sessions.openrouter_recovery import OpenRouterReconciliationError, read_managed_text_reply
+
+        state = await asyncio.to_thread(self.snapshot)
+        call = state.requests.get(request_id)
+        if not call or not (owner := call.get("budget_owner")):
+            raise ValueError("Choose the ID of a managed participant request from this conversation.")
+        if reply := state.outcomes.get(request_id):
+            return reply
+        member = state.invitations[call["membership_id"]]
+        if state.active(member["alias"], self.clock()) != member:
+            return await asyncio.to_thread(self.finish, member, call, {"status": "invitation_closed"})
+        await asyncio.to_thread(check_persona, member)
+        seat = Seat.from_record(member["seat"])
+        ledger = BudgetLedger(self.journal, self.workspace)
+        start = state.request_sequences[request_id]
+        saved = await asyncio.to_thread(ledger.managed_text_completion, member["budget"], owner, start)
+        if saved is None:
+            return _managed_pending(member, call, status="reply_unconfirmed")
+        charge, _ = saved
+        lookup = {}
+        if charge["state"] == "unknown" and client is not None:
+            guard = await asyncio.to_thread(ledger.bind, member["budget"], owner)
+            lookup = {"provider": client.get_provider(seat.instance),
+                      "wait_seconds": min(member["limits"]["timeout_seconds"], guard.accounting_wait_seconds)}
+        try:
+            reply = await read_managed_text_reply(
+                ledger, member["budget"], owner, start, seat.target, member["seat"],
+                read_accounting=bool(lookup), **lookup,
+            )
+        except OpenRouterReconciliationError as exc:
+            if exc.outcome != "pending":
+                raise
+            return _managed_pending(member, call)
+        if reply is None:
+            current, _ = await asyncio.to_thread(ledger.openrouter_attempt, member["budget"], charge["id"])
+            if current["state"] == "overrun":
+                return await asyncio.to_thread(self.finish, member, call, {"status": "budget_overrun"})
+            return _managed_pending(member, call)
+        await asyncio.to_thread(check_persona, member)
+        return await asyncio.to_thread(self.finish, member, call, reply)
+
+
+def _managed_pending(member, call, *, status="accounting_pending"):
+    return {"request_id": call["request_id"], "alias": member["alias"], "persona": member["persona"],
+            "audience": call["audience"], "status": status, "recoverable": True}

@@ -1095,10 +1095,10 @@ def _record_provider_failure(record, error, *, observed_failure, timeout_scope=N
         record["provider_diagnostics"] = {**summary, "failure": failure}
 
 
-async def _ask_managed_council_request(llm, seat, guard, started_at, request, observe):
+async def _ask_managed_text_request(llm, seat, guard, started_at, request, observe):
     from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
 
-    from wairu.sessions.openrouter_recovery import read_council_reply
+    from wairu.sessions.openrouter_recovery import read_managed_text_reply
 
     with openrouter_accounting_scope(guard, partial(observe, source="dispatch") if observe else None, defer=True):
         try:
@@ -1112,9 +1112,7 @@ async def _ask_managed_council_request(llm, seat, guard, started_at, request, ob
 
     try:
         provider = llm.get_provider(seat.instance)
-        if provider.chat_destination_revision() != seat.destination_revision:
-            raise ValueError("The admitted OpenRouter destination changed during accounting")
-        reply = await read_council_reply(
+        reply = await read_managed_text_reply(
             guard.ledger, guard.budget, guard.owner, started_at, seat.target, seat.record(),
             provider=provider, wait_seconds=guard.accounting_wait_seconds, initial_pending=initial_pending,
             lookup_observer=partial(observe, source="recovery") if observe else None,
@@ -1237,7 +1235,7 @@ async def _ask(
                     and getattr(llm, "supports_deferred_openrouter_text_accounting", False) is True):
                 observe = (partial(trace.accounting_lookup, step=trace_scope["round"] - 1, journal_seq=started_at)
                            if trace and trace_scope else None)
-                request = partial(_ask_managed_council_request, llm, seat, guard, started_at, request, observe)
+                request = partial(_ask_managed_text_request, llm, seat, guard, started_at, request, observe)
             try:
                 answer = await request()
             finally:
@@ -2240,27 +2238,17 @@ async def deliberate(
             "voted", "abstained", "published", "invalid_ballot", "invalid_challenges", "returned",
         }:
             return
+        from wairu.sessions.openrouter_recovery import check_managed_text_charge
+
         try:
-            billed = seat.openrouter_quote.get("canonical_model") or seat.model
-            if (not isinstance(proof, dict) or proof.get("charge_basis") != seat.openrouter_quote["charge_basis"]
-                    or proof.get("billed_model", seat.model) != billed
-                    or record["reported_model"] not in (seat.model, billed) or record["configured_instance"] != seat.instance
-                    or record["resolved"] != f"{seat.adapter}:{seat.model}"
-                    or record["destination_revision"] != seat.destination_revision):
-                raise ValueError("The recorded council reply lacks its managed charge")
-            ledger.check_settled(
-                db, budget_id, record["budget_owner"], proof["attempt"], seat.model,
-                {key: record["usage"][key] for key in ("prompt_tokens", "completion_tokens")},
-                quote=seat.openrouter_quote, generation_sha256=proof["openrouter_generation_sha256"],
-                reported_fee_usd=proof["reported_fee_usd"],
-            )
+            check_managed_text_charge(ledger, db, budget_id, record["budget_owner"], seat.record(), record)
         except (KeyError, TypeError, ValueError) as exc:
             raise CouncilChargeChanged("The recorded managed charge no longer confirms this council reply") from exc
 
     def record_managed_return(db, record, seat):
         check_managed_charge(db, record, seat)
         if seat and seat.openrouter_quote:
-            ledger.discard_council_completions(db, budget_id, record["budget_owner"])
+            ledger.discard_text_completions(db, budget_id, record["budget_owner"])
 
     retain_verified_reply = (generation_policy or {}).get("verified_reply_max_bytes", 0) if budget_id and writer else 0
 
@@ -2321,12 +2309,12 @@ async def deliberate(
                 def cleanup_verified_reply(db):
                     if previous_check:
                         previous_check(db)
-                    ledger.discard_council_completions(db, budget_id, owner)
+                    ledger.discard_text_completions(db, budget_id, owner)
 
                 before_insert = cleanup_verified_reply
             if (managed or retain_verified_reply) and kind == "council.closed":
                 before_insert = partial(
-                    ledger.discard_council_completions, budget=budget_id, owner=council_owner_prefix(council_id), by_prefix=True,
+                    ledger.discard_text_completions, budget=budget_id, owner=council_owner_prefix(council_id), by_prefix=True,
                 )
             if (pooled or managed) and kind == "round.sealed":
                 def check_seal(db):
