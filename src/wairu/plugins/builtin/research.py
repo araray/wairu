@@ -37,6 +37,7 @@ import asyncio
 import logging
 import os
 import tempfile
+from inspect import isawaitable
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
@@ -92,7 +93,7 @@ class ResearchPlugin(WairuPlugin):
         # Live accessor to the full research working memory (synthesis_draft /
         # findings), used by research_verify to auto-extract claims.
         self._memory_getter: Optional[Callable[[], dict[str, Any]]] = None
-        self._evidence_observer: Callable[[str, str, list[dict]], None] | None = None
+        self._evidence_observer: Callable[[str, str, list[dict]], None | Awaitable[None]] | None = None
         self._claim_judge: Callable[[str], Awaitable[str]] | None = None
         self._web_evidence = WebEvidence()
         self._imported_sources: dict[str, dict] = {}
@@ -150,9 +151,15 @@ class ResearchPlugin(WairuPlugin):
         """Inject the shared LLMCore instance (used to build the corpus backend)."""
         self._llmcore = llmcore
 
-    def set_evidence_observer(self, observe: Callable[[str, str, list[dict]], None]) -> None:
+    def set_evidence_observer(self, observe: Callable[[str, str, list[dict]], None | Awaitable[None]]) -> None:
         """Capture passages at the tool boundary before a model sees the result."""
         self._evidence_observer = observe
+
+    async def _observe_evidence(self, kind: str, query: str, hits: list[dict]) -> None:
+        if self._evidence_observer is not None:
+            observed = self._evidence_observer(kind, query, hits)
+            if isawaitable(observed):
+                await observed
 
     def set_claim_judge(self, judge: Callable[[str], Awaitable[str]]) -> None:
         self._claim_judge = judge
@@ -225,8 +232,7 @@ class ResearchPlugin(WairuPlugin):
             logger.debug("research_verify corpus retrieval failed: %s", exc)
             return [], False
         hits, withheld = await asyncio.to_thread(self._project_corpus_hits, results or [])
-        if self._evidence_observer is not None:
-            self._evidence_observer("claim", query, hits)
+        await self._observe_evidence("claim", query, hits)
         return hits, not withheld
 
     # ------------------------------------------------------------------
@@ -475,8 +481,7 @@ class ResearchPlugin(WairuPlugin):
             return {"status": "error", "error": str(exc), "query": query}
 
         items, withheld = await asyncio.to_thread(self._project_corpus_hits, results or [])
-        if self._evidence_observer is not None:
-            self._evidence_observer("search", query, items)
+        await self._observe_evidence("search", query, items)
         return {
             "status": "success",
             "query": query,
