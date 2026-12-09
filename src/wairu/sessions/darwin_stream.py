@@ -614,6 +614,11 @@ def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
             for key in ("cached_tokens", "cache_write_tokens"):
                 if count := _tokens(getattr(usage, key, None)):
                     record[key] = count
+            write_scope = getattr(usage, "cache_write_in_prompt", False)
+            if write_scope is not False and record.get("cache_write_tokens"):
+                record["cache_write_in_prompt"] = write_scope
+            if (retention := getattr(usage, "cache_write_12h_tokens", None)) is not None:
+                record["cache_write_12h_tokens"] = retention
             if isinstance(timestamp, datetime):
                 record["timestamp"] = timestamp.isoformat()
             records.append(record)

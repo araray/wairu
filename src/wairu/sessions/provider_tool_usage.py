@@ -13,7 +13,8 @@ from wairu.sessions.usage import nonnegative_usd
 PROVIDER_TOOLS = frozenset({"read_image", "describe_image", "ocr", "transcribe",
                            "generate_image", "generate_speech", "web_search", "search_code", "get_context"})
 _ROUTE_FIELDS = ("provider", "configured_instance", "model", "reported_model")
-_COUNT_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
+_COUNT_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens",
+                 "cache_write_12h_tokens", "reasoning_tokens")
 _ROUTE_LABEL = re.compile(r"[\w./:@+-]{1,240}")
 _UPSTREAM_PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,79}")
 

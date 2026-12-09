@@ -330,7 +330,7 @@ from wairu.sessions.turn_steering import (
     queued_steering,
     with_steering_guidance,
 )
-from wairu.sessions.usage import UsageRoute, UsageTally, WorkerSpendLimit, WorkerSpendStopped, estimate_route_cost
+from wairu.sessions.usage import UsageRoute, UsageTally, WorkerSpendLimit, WorkerSpendStopped, estimate_usage_cost
 from wairu.sessions.user_questions import (
     BACKGROUND_QUESTION_TOOL,
     QUESTION_FORM_TOOL,
@@ -4734,10 +4734,8 @@ class ToolDispatcher:
                             route = UsageRoute.observed(
                                 usage_fields.get("provider"), usage_fields.get("model"), usage_fields.get("configured_instance"),
                             )
-                            prompt, output = usage_fields.get("prompt_tokens"), usage_fields.get("completion_tokens")
                             binding["worker_estimated_cost_usd"] = (
-                                estimate_route_cost(self._llmcore, route, prompt, output)
-                                if route and prompt is not None and output is not None else None
+                                estimate_usage_cost(self._llmcore, route, usage_fields) if route else None
                             )
                     if stream_finish is not None:
                         binding["stream_finish_reason"] = stream_finish
@@ -9758,6 +9756,7 @@ class ToolDispatcher:
 
             if observed := normalize_provider_usage(getattr(usage, "provider_usage", None)):
                 sample = {"source": "provider-reported", "fields": {**service, "provider": provider, **observed}}
+        fields = {}
         if provider_tool is not None:
             from wairu.sessions.provider_tool_usage import provider_tool_sample
 
@@ -9790,7 +9789,9 @@ class ToolDispatcher:
         prompt_tokens = prompt if has_prompt else 0
         completion_tokens = completion if has_completion else 0
         cost = estimated_cost if estimated_cost != "current-card" else (
-            estimate_route_cost(self._llmcore, route, prompt_tokens, completion_tokens) if route and complete else None
+            estimate_usage_cost(self._llmcore, route, {
+                **fields, "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+            }) if route and complete else None
         )
         if self._worker_spend is not None:
             self._worker_spend.record(fee, cost)

@@ -41,9 +41,12 @@ def _attempt_fields(record: dict) -> dict:
         fields["outcome"] = outcome
     if valid_provider_failure(failure := record.get("failure")):
         fields["failure"] = failure
-    for key in ("elapsed_ns", "prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens"):
+    for key in ("elapsed_ns", "prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens",
+                "cache_write_12h_tokens", "reasoning_tokens"):
         if type(value := record.get(key)) is int and 0 <= value < 2**63:
             fields[key] = value
+    if "cache_write_in_prompt" in record and ((scope := record["cache_write_in_prompt"]) is None or type(scope) is bool):
+        fields["cache_write_in_prompt"] = scope
     if (cost := nonnegative_usd(record.get("cost"))) is not None:
         fields["cost"] = cost
     if (fee := nonnegative_usd(record.get("reported_cost_usd"))) is not None:

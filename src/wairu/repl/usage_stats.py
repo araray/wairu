@@ -19,7 +19,7 @@ from wairu.sessions.context_observation import read_live_context, read_prepared_
 from wairu.sessions.provider_tool_usage import saved_provider_usage
 from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.usage import (
-    TokenDetails, UsageRoute, UsageTally, estimate_route_cost, format_estimated_cost, format_reported_fees,
+    TokenDetails, UsageRoute, UsageTally, estimate_usage_cost, format_estimated_cost, format_reported_fees,
     format_token_sources, nonnegative_usd,
 )
 
@@ -1020,6 +1020,7 @@ class _Call:
     cache_read: int | None
     cache_write: int | None
     cache_write_in_prompt: bool | None
+    cache_write_12h: int | None
     reasoning: int | None
     reported_usd: float | None
     timestamp: datetime | None
@@ -1034,7 +1035,9 @@ class _Call:
         cached = _nonnegative_int(usage.get("cached_tokens"))
         if cached is not None and (prompt is None or cached > prompt):
             cached = None
-        write_included = usage.get("cache_write_in_prompt") if observed is not None else False
+        write_included = usage.get("cache_write_in_prompt", False if observed is None else None)
+        writes = _nonnegative_int(usage.get("cache_write_tokens"))
+        extended = _nonnegative_int(usage.get("cache_write_12h_tokens"))
         reasoning = _nonnegative_int(usage.get("reasoning_tokens"))
         if reasoning is not None and (completion is None or reasoning > completion):
             reasoning = None
@@ -1042,7 +1045,7 @@ class _Call:
             _text(data.get("adapter_provider")) or _text(data.get("provider")),
             _text(data.get("model")), _text(data.get("configured_instance")),
             prompt, completion, cached,
-            _nonnegative_int(usage.get("cache_write_tokens")), write_included if type(write_included) is bool else None,
+            writes, write_included if type(write_included) is bool else None, extended,
             reasoning,
             nonnegative_usd(usage.get("reported_cost_usd")) if observed is not None else None,
             _timestamp(timestamp), source,
@@ -1105,6 +1108,8 @@ class _SavedUsage:
     cache_read_coverage: int = 0
     cache_write: int = 0
     cache_write_coverage: int = 0
+    cache_write_12h: int = 0
+    cache_write_12h_coverage: int = 0
     reasoning: int = 0
     reasoning_coverage: int = 0
     prices: list[float] = field(default_factory=list)
@@ -1127,6 +1132,9 @@ class _SavedUsage:
         if call.cache_write is not None:
             self.cache_write += call.cache_write
             self.cache_write_coverage += 1
+            if call.cache_write_12h is not None and call.cache_write_12h <= call.cache_write:
+                self.cache_write_12h += call.cache_write_12h
+                self.cache_write_12h_coverage += 1
         if call.reasoning is not None:
             self.reasoning += call.reasoning
             self.reasoning_coverage += 1
@@ -1169,19 +1177,11 @@ def _estimate(client, call: _Call) -> float | None:
     route = call.route
     if not call.counted or route is None:
         return None
-    inputs = call.prompt
-    if call.cache_write:
-        if call.cache_write_in_prompt is None:
-            return None
-        if call.cache_write_in_prompt is True:
-            inputs -= call.cache_write
-            if inputs < (call.cache_read or 0):
-                return None
-    return estimate_route_cost(
-        client, route, inputs, call.completion, cached_tokens=call.cache_read or 0,
-        cache_write_tokens=call.cache_write or 0,
-        **({"reasoning_tokens": call.reasoning} if call.reasoning is not None else {}),
-    )
+    return estimate_usage_cost(client, route, {
+        "prompt_tokens": call.prompt, "completion_tokens": call.completion, "cached_tokens": call.cache_read,
+        "cache_write_tokens": call.cache_write, "cache_write_in_prompt": call.cache_write_in_prompt,
+        "cache_write_12h_tokens": call.cache_write_12h, "reasoning_tokens": call.reasoning,
+    })
 
 
 def _cost(prices: list[float], calls: int) -> str:
@@ -1237,6 +1237,9 @@ def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
     if total.reasoning_coverage:
         rows.append(("Recorded reasoning output", f"{total.reasoning:,} tokens within output · "
                      f"{total.reasoning_coverage:,}/{total.calls:,} records"))
+    if total.cache_write_12h:
+        rows.append(("Recorded 12-hour cache writes", f"{total.cache_write_12h:,} tokens · "
+                     f"{total.cache_write_12h_coverage:,}/{total.calls:,} records"))
     price_note = " · cache adjustment where recorded" if total.prices else ""
     rows.append(("Model-card estimate", _cost(total.prices, total.calls) + price_note))
     if fees := total.fee_summary():
@@ -1945,6 +1948,8 @@ def _usage_metrics_json(usage: _SavedUsage) -> dict:
         "cache_read_known_input_tokens": usage.cache_read_prompt if usage.cache_read_coverage else None,
         "cache_write_tokens": usage.cache_write if usage.cache_write_coverage else None,
         "cache_write_coverage": usage.cache_write_coverage,
+        **({"cache_write_12h_tokens": usage.cache_write_12h, "cache_write_12h_coverage": usage.cache_write_12h_coverage}
+           if usage.cache_write_12h_coverage else {}),
         "reasoning_tokens": usage.reasoning if usage.reasoning_coverage else None,
         "reasoning_coverage": usage.reasoning_coverage,
         "reported_fees_usd": math.fsum(usage.reported_fees) if usage.reported_fees else None,
@@ -1983,8 +1988,9 @@ def format_attached_conversation_usage(report) -> str:
         provenance.append(f"{incomplete:,} incomplete")
     lines.append(" · ".join((f"Model steps · {steps:,}", *provenance)))
     for key, label in (("input", "Input"), ("output", "Output"), ("cache_read", "Cache read"),
-                       ("cache_write", "Cache write"), ("reasoning", "Reasoning")):
-        coverage = totals[f"{key}_coverage"]
+                       ("cache_write", "Cache write"), ("cache_write_12h", "12-hour cache write"),
+                       ("reasoning", "Reasoning")):
+        coverage = totals.get(f"{key}_coverage", 0)
         if coverage or key in {"input", "output"}:
             lines.append(f"{label} tokens · {_tokens(totals[f'{key}_tokens'])} · {coverage:,}/{steps:,} steps")
     if fees := format_reported_fees(totals["reported_fees_usd"], totals["fee_coverage"], steps):
@@ -2251,10 +2257,13 @@ def _provider_tool_counts(counts: Mapping[str, int]) -> str:
 def _live_token_detail_rows(label: str, details: TokenDetails, calls: int) -> Rows:
     rows = []
     for token_key, metric in (
-        ("cached_tokens", "cache read"), ("cache_write_tokens", "cache write"), ("reasoning_tokens", "reasoning output"),
+        ("cached_tokens", "cache read"), ("cache_write_tokens", "cache write"),
+        ("cache_write_12h_tokens", "12-hour cache write"), ("reasoning_tokens", "reasoning output"),
     ):
         if coverage := details.samples[token_key]:
             count = details.tokens[token_key]
+            if token_key == "cache_write_12h_tokens" and not count:
+                continue
             value = f"{count:,} tokens"
             if token_key == "reasoning_tokens":
                 value += " within output"

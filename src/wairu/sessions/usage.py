@@ -124,6 +124,28 @@ def estimate_route_cost(client, route: UsageRoute, prompt_tokens, completion_tok
     return None
 
 
+def estimate_usage_cost(client, route: UsageRoute, usage: Mapping) -> float | None:
+    """Price one complete usage sample with confirmed cache-write semantics."""
+    prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    if any(type(count) is not int or count < 0 for count in (prompt, completion)):
+        return None
+    reads = usage.get("cached_tokens") or 0
+    writes = usage.get("cache_write_tokens") or 0
+    extended = usage.get("cache_write_12h_tokens") or 0
+    write_in_prompt = usage.get("cache_write_in_prompt")
+    if not 0 <= extended <= writes or (writes and type(write_in_prompt) is not bool):
+        return None
+    prompt -= writes if write_in_prompt else 0
+    if not 0 <= reads <= prompt:
+        return None
+    reasoning = usage.get("reasoning_tokens")
+    return estimate_route_cost(
+        client, route, prompt, completion, cached_tokens=reads, cache_write_tokens=writes,
+        **({"cache_write_12h_tokens": extended} if extended else {}),
+        **({"reasoning_tokens": reasoning} if type(reasoning) is int and 0 <= reasoning <= completion else {}),
+    )
+
+
 def nonnegative_usd(value) -> float | None:
     if type(value) in (int, float) and value >= 0:
         try:
@@ -161,6 +183,7 @@ class TokenDetails:
         for key, total in (
             ("cached_tokens", "prompt_tokens"),
             ("cache_write_tokens", None),
+            ("cache_write_12h_tokens", "cache_write_tokens"),
             ("reasoning_tokens", "completion_tokens"),
         ):
             value = usage.get(key)

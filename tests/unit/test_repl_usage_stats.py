@@ -416,6 +416,22 @@ async def test_provider_receipt_overrides_estimates_and_distinguishes_reported_f
     assert client.price_checks[0]["cache_write_tokens"] == 10
 
 
+async def test_saved_and_live_cache_write_samples_use_the_same_pricing_inputs():
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    measured = {"version": 1, "prompt_tokens": 120, "completion_tokens": 20, "cached_tokens": 80,
+                "cache_write_tokens": 30, "cache_write_12h_tokens": 24, "cache_write_in_prompt": True}
+    chat = SimpleNamespace(messages=[assistant(provider="alpha", model="cache", llmcore_provider_usage=measured)])
+    client = StoredUsage(chat)
+    dispatcher = ToolDispatcher(client, "attached", provider="alpha", model="cache")
+    dispatcher._record_usage(SimpleNamespace(provider="alpha", model="cache", provider_usage=measured))
+    rows = dict(await usage_rows(session(client, tally=dispatcher.usage_tally), "session"))
+    assert rows["Recorded 12-hour cache writes"] == "24 tokens · 1/1 records"
+    assert client.price_checks == [dict(provider_name="alpha", model_name="cache", prompt_tokens=90,
+                                        completion_tokens=20, cached_tokens=80, cache_write_tokens=30,
+                                        cache_write_12h_tokens=24)] * 2
+
+
 async def test_saved_tool_costs_are_attributed_by_tool_and_serving_route(tmp_path, monkeypatch):
     from wairu.sessions.journal import default_journal
 
