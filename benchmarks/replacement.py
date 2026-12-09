@@ -346,7 +346,7 @@ class HttpFailure:
 
 
 @contextlib.contextmanager
-def serve(script, *, responses=None, messages=None, tokenize=None):
+def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -365,7 +365,9 @@ def serve(script, *, responses=None, messages=None, tokenize=None):
         def do_GET(self):
             if self.path.endswith("/models"):
                 self.send(200, "application/json", json.dumps({
-                    "object": "list", "data": [{"id": MODEL, "object": "model", "owned_by": "fixture"}],
+                    "object": "list", "data": catalog if catalog is not None else [
+                        {"id": MODEL, "object": "model", "owned_by": "fixture"},
+                    ],
                 }))
             else:
                 self.send(404, "text/plain", "Unknown fixture route")

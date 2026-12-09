@@ -6214,13 +6214,14 @@ class ToolDispatcher:
         if recovery is not None and (recovery.target is not None or recovery.image_limits is not None):
             return False
         provider = options.get("provider") or self._provider
+        model = options.get("model") or self._model
         target = route.get("target")
         if target is not None and _accepts_kwarg(preview, "target") and _accepts_kwarg(preview, "model_name"):
-            model = options.get("model") or self._model
             return preview(provider, target=target, model_name=model) is True
+        model_option = {"model_name": model} if _accepts_kwarg(preview, "model_name") else {}
         return (
             route.get("effort") is None and route.get("reasoning_effort") is None
-            and preview(provider) is True
+            and preview(provider, **model_option) is True
         )
 
     async def _initial_provider_input(self, receipts):
