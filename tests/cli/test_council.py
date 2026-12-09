@@ -2068,7 +2068,7 @@ def _run_until_interrupted(tmp_path, reached, when):
 
     os.chdir(tmp_path)
     os.environ["HOME"] = str(tmp_path)
-    base = Provider({"p:a": ("A", "a"), "q:b": ("B", "b")})
+    base = Provider({"p:a#p": ("A", "a"), "q:b#q": ("B", "b")})
 
     async def dispatch(brief, *, target, **kwargs):
         material = json.loads(brief)
@@ -2083,14 +2083,18 @@ def _run_until_interrupted(tmp_path, reached, when):
         return await base.chat_with_usage(brief, target=target, **kwargs)
 
     async def connect(*args):
-        return SimpleNamespace(chat=base.chat, chat_with_usage=dispatch, close=base.close)
+        return SimpleNamespace(
+            chat=base.chat, chat_with_usage=dispatch, close=base.close,
+            preview_chat_target=base.preview_chat_target,
+        )
 
     print_cmd._create_llmcore = connect
-    CliRunner().invoke(app, [
+    result = CliRunner().invoke(app, [
         "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
         "--seat", SEATS[0], "--seat", SEATS[1], "--max-rounds", "2",
         "--facilitator", "p/mod", "--record", "--trace-file", "partial.jsonl",
     ])
+    raise AssertionError(f"Council exited before interruption: {result.output}") from result.exception
 
 
 @pytest.mark.parametrize("when", ["facilitator", "seat"])
