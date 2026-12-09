@@ -2380,6 +2380,19 @@ class CodingReceipts(JournalWriter):
                                for call in self.steps.get(step, {}).get("calls", ()))
                 ):
                     raise ValueError("Invalid recorded local read binding")
+            if isinstance(proof, dict) and "local_code_search" in proof:
+                binding = proof["local_code_search"]
+                call = next((row for row in self.steps.get(body.get("step"), {}).get("calls", ())
+                             if row["id"] == body["call_id"] and row["name"] == "search_code"), None)
+                if (
+                    self.stream_category != "coding" or not self.repeatable_file_reads
+                    or key in self.effects or key in self.results or call is None
+                    or set(proof) != {"local_code_search"} or not isinstance(binding, dict)
+                    or set(binding) != {"scope_sha256", "arguments_sha256"}
+                    or not _valid_digest(binding["scope_sha256"])
+                    or binding["arguments_sha256"] != contract_digest(call["arguments"])
+                ):
+                    raise ValueError("Invalid recorded local code search binding")
             if isinstance(proof, dict) and MOUNTED_SEARCH_PROOF in proof:
                 if (
                     self.stream_category != "swarm-turn" or not self.step_scoped or key in self.effects

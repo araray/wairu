@@ -985,6 +985,7 @@ class WorkspaceCodeIndex:
     async def search_live(
         self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
         navigator: WorkspaceNavigator | None = None, path: str = "", regex: bool = False,
+        scope: tuple[Path, list[Path], list[Path]] | None = None,
     ) -> dict:
         from wairu.plugins.builtin.files import FilesPlugin
 
@@ -1000,7 +1001,7 @@ class WorkspaceCodeIndex:
         pattern = name if regex else re.escape(name)
         if identifier:
             pattern = rf"(?<![\p{{XID_Continue}}$]){pattern}(?![\p{{XID_Continue}}$])"
-        source, roots, grants = await self._live_scope(collection, target_path, path)
+        source, roots, grants = scope if scope is not None else await self._live_scope(collection, target_path, path)
         files = FilesPlugin({
             **files_config, "allowed_dirs": [str(root) for root in grants], "_canonical_search": True,
         })

@@ -4964,6 +4964,64 @@ def test_search_feedback_trace_matches_an_unmodified_excerpt(workspace):
     assert all(secret not in json.dumps(timeline) for secret in ("fixtureMarker payload", "private_fixture.py"))
 
 
+@pytest.mark.parametrize("strategy", ["lexical", "regex", "auto", "changed-scope", "hybrid"])
+def test_resume_interrupted_native_code_search(workspace, strategy):
+    from wairu.sessions.turn_recovery import read_turn_recovery
+
+    pytest.importorskip("semantiscan")
+    config = workspace / "fixture.toml"
+    effective = "lexical" if strategy == "changed-scope" else strategy
+    original = config.read_text() + (
+        f'\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="{effective}"\ntarget_path="code"\n'
+    )
+    config.write_text(original)
+    (workspace / "search-feedback").touch()
+    (workspace / "search-feedback-full").touch()
+    source = workspace / "code"
+    source.mkdir()
+    (source / "fixture.py").write_text("fixtureMarker payload before\n")
+
+    turn = interrupted(workspace, "search_code")
+    assert not turn.results
+    key = turn.call_key(0, "search")
+    effect = turn.effect_sequences[key]
+    assert (workspace / "handlers").read_text().splitlines() == ["search_code"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"]
+    command = ["--resume-turn", turn.id]
+    if strategy == "changed-scope":
+        other = workspace / "other"
+        saved = workspace / "original-code"
+        other.mkdir()
+        source.rename(saved)
+        source.symlink_to(other, target_is_directory=True)
+        code, result, _ = run_host(workspace, command)
+        assert (code, result["state"]) == (1, "code_search_scope_changed")
+        assert (workspace / "handlers").read_text().splitlines() == ["search_code"]
+        assert (workspace / "requests").read_text().splitlines() == ["request"]
+        source.unlink()
+        saved.rename(source)
+
+    # The initial scan has no saved result. Read current bytes under the same scope.
+    (source / "fixture.py").write_text("fixtureMarker payload after\n")
+    recovery = read_turn_recovery(turn.journal, turn.workspace, turn.id)
+    [pending] = recovery["effects"]
+    code, result, stderr = run_host(workspace, command)
+    turn.load()
+    assert turn.effect_sequences[key] == effect
+    if strategy == "hybrid":
+        assert (code, result["state"]) == (1, "outcome_unknown")
+        assert not pending.get("repeatable_local_search") and not turn.results
+        assert (workspace / "handlers").read_text().splitlines() == ["search_code"]
+        assert (workspace / "requests").read_text().splitlines() == ["request"]
+        return
+    assert code == 0 and result["response"] == "Read the exact search excerpt.", (result, stderr)
+    assert pending["repeatable_local_search"] is True and pending["sequence"] == effect
+    [hit] = turn.results[key]["result"]["result"]["results"]
+    assert hit["content"] == "fixtureMarker payload after"
+    assert (workspace / "handlers").read_text().splitlines() == ["search_code", "search_code"]
+    assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
+
+
 def test_resume_context_refusal_reuses_completed_patch_without_another_provider_send(workspace):
     from llmcore.api import LLMCore
 

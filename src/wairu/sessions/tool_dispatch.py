@@ -6993,12 +6993,14 @@ class ToolDispatcher:
                 else:
                     executed.append(result)
         elif (read_proof := (receipts.effects.get(key) or {}).get("proof") or {}) and (
-            read_proof.get("local_read") is True or "job_wait_until" in read_proof
+            read_proof.get("local_read") is True or "job_wait_until" in read_proof or "local_code_search" in read_proof
         ):
-            trusted_read = (
-                self._job_wait_eligible(definition, source, receipts) if "job_wait_until" in read_proof
-                else self._local_read_eligible(definition, source, receipts)
-            )
+            if "local_code_search" in read_proof:
+                trusted_read = source is None and definition is not None and _is_builtin_code_tool(definition, "search_code")
+            elif "job_wait_until" in read_proof:
+                trusted_read = self._job_wait_eligible(definition, source, receipts)
+            else:
+                trusted_read = self._local_read_eligible(definition, source, receipts)
             if (
                 moderation_reason is not None or not self._is_tool_allowed(call["name"])
                 or call["name"] not in (advertised_names or ()) or not trusted_read
@@ -8217,6 +8219,24 @@ class ToolDispatcher:
                 receipts and self.coding_loop and receipts.repeatable_local_read(tool_def.name)
                 and self._local_read_eligible(tool_def, tool_source, receipts)
             )
+            code_search = None
+            if (
+                receipts and receipts.stream_category == "coding" and receipts.repeatable_file_reads
+                and tool_source is None and not has_tool_hooks and call["name"] == "search_code"
+                and tool_def.execution_target != "remote" and not tool_def.requires_approval
+                and execution_arguments == call["arguments"] and _is_builtin_code_tool(tool_def, "search_code")
+            ):
+                try:
+                    code_search = await tool_def.handler.__self__.prepare_workspace_text_search(
+                        receipts.workspace, **execution_arguments,
+                    )
+                except (TypeError, ValueError, OSError, sqlite3.Error):
+                    pass  # Ordinary dispatch owns the tool's input and source diagnostics.
+            code_search_proof = {"local_code_search": {
+                "scope_sha256": code_search.digest, "arguments_sha256": contract_digest(execution_arguments),
+            }} if code_search is not None else None
+            if repeat_read and "local_code_search" in repeat_read and repeat_read != code_search_proof:
+                raise UnsettledTurn("code_search_scope_changed", "Restore the recorded local search scope before resuming")
             if (isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded
                     and not has_tool_hooks and not repeatable_file_read):
                 from wairu.plugins.builtin.files import FilesPlugin
@@ -8269,6 +8289,8 @@ class ToolDispatcher:
 
                     if is_mounted_index_reader(tool_def, receipts.worker.checkout):
                         proof = {MOUNTED_SEARCH_PROOF: True}
+                if code_search_proof is not None:
+                    proof = code_search_proof
                 if call["name"] in JOB_WAIT_TOOLS and self._job_wait_eligible(tool_def, tool_source, receipts):
                     wait_seconds = execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS)
                     if valid_job_wait_seconds(wait_seconds):
@@ -8534,6 +8556,11 @@ class ToolDispatcher:
                     observer = partial(self._emit_mcp_progress, call["name"], step, call["id"], effect_at, publish)
                     with observe_mcp_progress(observer) if publish or self._on_tool_activity else nullcontext():
                         exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
+            elif code_search is not None:
+                from wairu.plugins.builtin.semantiscan import bound_workspace_text_search
+
+                with bound_workspace_text_search(code_search):
+                    exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif (tool_source is None and receipts and call["name"] == "read_file"
                   and retains_whole_file_source(receipts) and _is_builtin_whole_file_reader(tool_def)):
                 from wairu.plugins.builtin.shell import observe_text_read_source

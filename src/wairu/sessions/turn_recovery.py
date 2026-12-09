@@ -103,11 +103,13 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
     unresolved = turn.effects.keys() - turn.results.keys()
     effects = [
         {"tool": call["name"], "step": step["step"], "sequence": turn.effect_sequences[key],
-         "editor": "editor_handoff" in (turn.effects[key].get("proof") or {}),
+         "editor": "editor_handoff" in proof,
+         **({"repeatable_local_search": True} if "local_code_search" in proof else {}),
          **({"mcp_result_allowed": True} if resolvable_mcp_effect(turn, step["step"], key) else {}),
          **({"shell_result_allowed": True} if resolvable_shell_effect(turn, step["step"], key) else {})}
         for step in turn.steps.values() for call in step["calls"]
         if (key := turn.call_key(step["step"], call["id"])) in unresolved
+        for proof in (turn.effects[key].get("proof") or {},)
     ] if unresolved else []
     context = None
     if stop := turn.context_retry_stop:
@@ -443,6 +445,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     for row in snapshot.get("effects", [])[:4]:
         state = "Editor acknowledgement pending" if row["editor"] else "Tool result pending"
         lines.append(f"{state} · #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
+        if row.get("repeatable_local_search") and not live:
+            lines.append("Resume checks the original scope before repeating this local search.")
         if (kind := observation_kind(row)) and not live and phase == "effects":
             command = f"resolve-{kind.casefold()}"
             if surface == "cli":

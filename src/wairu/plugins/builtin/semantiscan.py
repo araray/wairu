@@ -34,6 +34,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from inspect import signature
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -42,6 +43,7 @@ from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.code_dependencies import parse_dependency_query
 from wairu.plugins.code_index import WorkspaceCodeIndex, is_code_identifier
 from wairu.plugins.code_synthesis import EVIDENCE_HEADER, PreparedCodeQuery
+from wairu.sessions.journal import contract_digest
 from wairu.sessions.tool_routes import (
     provider_tool_active,
     provider_tool_budgeted,
@@ -73,6 +75,48 @@ _CONFIG_STRATEGY_ALIASES: dict[str, str] = {
     "vector": "dense",
     "multi_query": "multiquery",
 }
+
+
+@dataclass(frozen=True)
+class WorkspaceTextSearch:
+    index: WorkspaceCodeIndex
+    collection: str
+    requested: str
+    strategy: str
+    top_k: int
+    scope: tuple[Path, list[Path], list[Path]]
+    files_config: dict
+
+    @property
+    def digest(self):
+        source, roots, grants = self.scope
+        return contract_digest({
+            "workspace": str(self.index.root), "collection": self.collection, "source": str(source),
+            "roots": list(map(str, roots)), "grants": list(map(str, grants)),
+            "requested": self.requested, "strategy": self.strategy, "top_k": self.top_k,
+            "files": self.files_config,
+        })
+
+    async def search(self, query):
+        result = await self.index.search_live(
+            query, self.collection, top_k=self.top_k, target_path=".", files_config=self.files_config,
+            regex=self.strategy == "regex", scope=self.scope,
+        )
+        if self.requested in _AUTOMATIC_SEARCH_STRATEGIES:
+            result.update(strategy_requested=self.requested, strategy_selected=self.strategy)
+        return result
+
+
+_workspace_text_search: ContextVar[WorkspaceTextSearch | None] = ContextVar("workspace_text_search", default=None)
+
+
+@contextmanager
+def bound_workspace_text_search(search):
+    token = _workspace_text_search.set(search)
+    try:
+        yield
+    finally:
+        _workspace_text_search.reset(token)
 
 
 def _to_config_strategy(strategy: str) -> str | None:
@@ -211,6 +255,25 @@ class SemantiscanPlugin(WairuPlugin):
                     return "dependency"
             return "sparse" if requested == "local" else "hybrid"
         return requested
+
+    async def prepare_workspace_text_search(
+        self, workspace: str, query: str, top_k: int = 0, collection: str = "", strategy: str = "", path: str = "",
+    ) -> WorkspaceTextSearch | None:
+        index = self._workspace_index
+        if index is None or str(index.cwd) != workspace:
+            return None
+        requested = strategy or ("lexical" if path else self.strategy)
+        selected = self.search_strategy(query, requested)
+        if selected not in _TEXT_SEARCH_STRATEGIES or (path and requested not in _TEXT_SEARCH_STRATEGIES):
+            return None
+        if requested in _AUTOMATIC_SEARCH_STRATEGIES and self._navigator and (navigator := self._navigator()):
+            if navigator.profiles:
+                return None
+        collection = collection or self.collection
+        limit = top_k if top_k > 0 else self.top_k
+        scope = await index._live_scope(collection, self.target_path, path)
+        return WorkspaceTextSearch(index, collection, requested, selected, limit, scope,
+                                   dict(self.config.get("_files_search", {})))
 
     def _get_config_dict(self) -> dict[str, Any]:
         """Build a semantiscan-compatible config dict from plugin config.
@@ -450,6 +513,10 @@ class SemantiscanPlugin(WairuPlugin):
         if use_keyword_index:
             strategy = "sparse"
         try:
+            if (search := _workspace_text_search.get()) is not None:
+                if search.index is not self._workspace_index:
+                    raise ValueError("The prepared search has a different checkout")
+                return await search.search(query)
             if self._workspace_index is not None:
                 files = self.config.get("_files_search", {})
                 live_options = {"top_k": limit, "target_path": self.target_path, "files_config": files}
