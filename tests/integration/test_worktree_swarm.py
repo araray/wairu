@@ -3679,6 +3679,160 @@ def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, mon
         ]
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["continue-unchanged-writer", "recover-focused-turn"])
+def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkeypatch, restart):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.swarm_parent import coding_parent_start
+    from wairu.sessions.swarm_worktrees import worktree_binding_digest
+
+    origin, checkout = tmp_path / "origin", tmp_path / "assignment"
+    origin.mkdir()
+    (origin / "answer.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    first = "Delegate the required update of answer.txt."
+    follow = "Ask the same writer to finish its assigned update."
+    instruction = "Continue your unchanged assignment and update the answer now."
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.assignment = None
+            self.first_batch = None
+            self.writer_calls = 0
+            self.observer_calls = 0
+
+        def answer(self, body):
+            messages = body["messages"]
+            users = [row["content"] for row in messages if row["role"] == "user"]
+            names = {tool["function"]["name"] for tool in body.get("tools") or ()}
+            if any(fixture.TITLE in user for user in users):
+                return "Foreground required edit"
+            parent = next((user for user in reversed(users) if user in (first, follow)), None)
+            if parent:
+                initial = parent == first
+                call = "foreground-first" if initial else "foreground-follow"
+                if pair := fixture.native_feedback(messages, call):
+                    result = json.loads(pair[-1][1])
+                    expected_success = restart if initial else True
+                    assert result["ok"] is expected_success
+                    if initial:
+                        self.first_batch = result["batch_id"]
+                    return "FOREGROUND_DELIVERED" if expected_success else "FOREGROUND_UNCHANGED"
+                [tool] = [tool["function"] for tool in body["tools"] if tool["function"]["name"] == "agent_swarm"]
+                assert "require a verified native edit" in tool["description"]
+                args = {"description": "Update the answer in the assigned worktree"}
+                if initial:
+                    args.update(prompt_template="Work as {{item}}.", items=["observer", "writer"],
+                                member_worktrees=[None, self.assignment])
+                else:
+                    args["resume_agent_ids"] = {f"{self.first_batch}/2": instruction}
+                return call, "agent_swarm", args
+            if not any("Work as writer." in user or instruction in user for user in users):
+                self.observer_calls += 1
+                assert "patch_file" not in names
+                return "Observer finished. GOAL_COMPLETE"
+            self.writer_calls += 1
+            if fixture.native_feedback(messages, "foreground-edit"):
+                return "Updated the exact file. GOAL_COMPLETE"
+            if (restart or any(instruction in user for user in users)) and "Wairu has recorded no successful edit" in users[-1]:
+                assert "patch_file" in names
+                return "foreground-edit", "patch_file", {
+                    "path": "answer.txt", "old_string": "original", "new_string": "confirmed update",
+                }
+            return "I say the update is complete. GOAL_COMPLETE"
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                          '\n[wairu.subagents]\nmax_parallel=1\nrequired_edit_retry_turns=1\n')
+        launch = [str(host), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
+                  "--model", fixture.MODEL]
+
+        def cli(*args):
+            code, expired, output, error = fixture.invoke(host, [*flags[:2], *args], env, origin, 45)
+            assert not expired and code == 0, (output, error)
+            return json.loads(output)
+
+        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt")
+        script.assignment = assignment["assignment"]
+        grant = f"/swarm on --worktree {script.assignment} --require-edit {script.assignment}"
+        cut = {"CUT_REQUIRED_EDIT_RETRY": "1"} if restart else {}
+        with Peer([*launch, "--record-turns", "--session", "owner"], {**env, **cut}, origin, 60,
+                  tmp_path / "foreground-terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/swarm on --require-edit {script.assignment}\r".encode())
+            peer.terminal(b"once per selected --worktree")
+            peer.send(grant.encode() + b"\r")
+            peer.terminal(b"Local swarm on.")
+            peer.send(first.encode() + b"\r")
+            peer.terminal(b"/deny 1")
+            peer.send(b"/allow 1\r")
+            if restart:
+                assert peer.process.wait(timeout=45) == -signal.SIGKILL
+                assert script.writer_calls == 1 and script.observer_calls == 1
+            else:
+                peer.terminal(b"FOREGROUND_UNCHANGED")
+                initial = cli("swarm", "status", script.first_batch)
+                reader, writer = initial["members"]
+                assert reader["state"] == "completed" and not reader.get("required_edit")
+                assert writer["required_edit"] is True and writer["state"] == "failed"
+                assert writer["result"]["worktree_writes"] == 0
+                assert "required an edit" in writer["result"]["error"]
+                assert (checkout / "answer.txt").read_text() == "original\n"
+                peer.send(follow.encode() + b"\r")
+                peer.terminal(b"/deny 2")
+                peer.send(b"/allow 2\r")
+                peer.terminal(b"FOREGROUND_DELIVERED")
+
+        if restart:
+            [turn] = cli("turn", "list")
+            [batch] = cli("swarm", "list")
+            with Peer([*launch, "--resume-turn", turn["id"]], env, origin, 60, tmp_path / "resume.log") as peer:
+                peer.terminal(b"swarm_pending")
+                peer.send(f"/swarm recover {batch['id']} --generation 1 --member 2\r".encode())
+                peer.terminal(b"FOREGROUND_DELIVERED")
+
+        assert not script.failures and script.observer_calls == 1
+        assert script.writer_calls == (3 if restart else 5)
+        assert (checkout / "answer.txt").read_text() == "confirmed update\n"
+        assert (origin / "answer.txt").read_text() == "original\n"
+        latest = cli("swarm", "status", cli("swarm", "list")[0]["id"])
+        [writer] = [member for member in latest["members"] if member.get("required_edit")]
+        assert writer["result"]["worktree_writes"] == 1 and writer["state"] == "completed"
+        assert writer["agent_id"] == f"{script.first_batch}/2"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        opened = journal.events(str(origin), "swarm", latest["batch_id"], limit=1)[0]["body"]
+        assert opened["foreground_required_edits"] == ([2] if restart else [1])
+        assert ("required_edit_baselines" in opened) is restart
+        effect = opened["parent_effect"]
+        parent = journal.events(str(origin), "coding", effect["turn"], limit=1)[0]["body"]
+        assert parent["swarm_scope"]["required_edit_worktrees"] == [script.assignment]
+        weakened = {key: value for key, value in opened.items()
+                    if key != "foreground_required_edits" and not key.startswith("required_edit_")}
+        weakened["worktree_binding"] = worktree_binding_digest(weakened)
+        owner = JournalWriter(journal, str(origin), opened["session_id"], "swarm", latest["batch_id"])
+        with journal.transaction() as db, pytest.raises(ValueError, match="differ from the recorded parent grant"):
+            coding_parent_start(db, owner, effect, opened=weakened)
+        if restart:
+            assert latest["generation"] == 2 and opened["required_edit_retry_turns"] == 1
+        else:
+            assert opened["member_worktrees"][0]["checkpoint"] == initial["members"][1]["result"]["worktree_checkpoint"]
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered-dirty", "guarded-committed"])
 def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path, monkeypatch, guarded):
     pytest.importorskip("avui")

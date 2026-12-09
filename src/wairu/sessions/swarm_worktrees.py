@@ -70,7 +70,20 @@ def _valid_checkpoint(checkpoint):
 
 def required_edit_members(opened):
     marker = opened.get("operator_submission", {})
-    return (1,) if marker.get("require_edit") is True else tuple(marker.get("member_required_edits", ()))
+    return (1,) if marker.get("require_edit") is True else tuple(
+        marker.get("member_required_edits", opened.get("foreground_required_edits", ()))
+    )
+
+
+def validate_required_edit_worktrees(required, granted):
+    if (not isinstance(required, list) or not required
+            or any(not isinstance(assignment, str) or assignment not in granted for assignment in required)
+            or len(set(required)) != len(required)):
+        raise ValueError("Give --require-edit once per selected --worktree assignment ID.")
+
+
+def required_worktree_positions(assignments, required):
+    return tuple(ordinal for ordinal, assignment in enumerate(assignments, 1) if assignment in required)
 
 
 def required_edit_baseline(opened, ordinal, binding):
@@ -86,6 +99,26 @@ def validate_required_edit_baselines(baselines, positions, bindings):
                or checkpoint["head"] != bindings[ordinal - 1]["base"] for ordinal in positions)
     ):
         raise ValueError("A fresh required edit needs its admitted worktree baseline")
+
+
+def validate_required_edit_policy(opened, *, has_required_edits):
+    if "required_edit_retry_turns" in opened:
+        retries = opened["required_edit_retry_turns"]
+        if type(retries) is not int or not 0 < retries < opened["policy"]["iterations"] or not has_required_edits:
+            raise ValueError("Invalid saved required-edit continuation allowance")
+    if "required_edit_read_limit_turns" in opened:
+        limit = opened["required_edit_read_limit_turns"]
+        if (type(limit) is not int or not 0 < limit < opened["policy"]["iterations"]
+                or "required_edit_retry_turns" not in opened):
+            raise ValueError("Invalid saved required-edit read ceiling")
+    if "required_edit_count_uncapped_turns" in opened and (
+        opened["required_edit_count_uncapped_turns"] is not True or "required_edit_read_limit_turns" not in opened
+    ):
+        raise ValueError("Invalid saved policy for turns under the required-edit read ceiling")
+    if "required_edit_focus_read_rounds" in opened:
+        focus_reads = opened["required_edit_focus_read_rounds"]
+        if type(focus_reads) is not int or focus_reads < 0 or "required_edit_retry_turns" not in opened:
+            raise ValueError("Invalid saved read allowance for a focused required edit")
 
 
 def validate_required_edit_result(opened, ordinal, binding, result):
@@ -104,8 +137,9 @@ def validate_required_edit_result(opened, ordinal, binding, result):
         raise ValueError("The retained failed draft differs from the unchanged edit baseline")
 
 
-def requires_exact_continuation(result):
-    return "incomplete_draft" in result or result.get("error") == TOOL_REJECTED
+def requires_exact_continuation(result, manifest):
+    return ("incomplete_draft" in result or result.get("error") == TOOL_REJECTED
+            or ("foreground_required_edits" in manifest and result.get("error") in MISSING_REQUIRED_EDIT))
 
 
 def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=False, edit_baseline=None):
@@ -180,12 +214,22 @@ def goal_handoff_source(handoff) -> bool:
     )
 
 
+def worktree_binding_digest(manifest):
+    packet = {"members": manifest["member_worktrees"], "catalog": manifest["worktree_catalog"],
+              "system": manifest["worktree_system"]}
+    if "foreground_required_edits" in manifest:
+        packet.update(foreground_required_edits=manifest["foreground_required_edits"],
+                      required_edit_baselines=manifest.get("required_edit_baselines", {}))
+    return contract_digest(packet)
+
+
 def member_worktrees(manifest):
     bindings = manifest.get("member_worktrees")
     handoff = manifest.get("goal_worktree_handoff")
     baseline = manifest.get("goal_worktree_baseline")
     if bindings is None:
-        if any(key in manifest for key in ("worktree_binding", "goal_worktree_handoff", "goal_worktree_baseline")):
+        if any(key in manifest for key in ("worktree_binding", "goal_worktree_handoff", "goal_worktree_baseline",
+                                           "foreground_required_edits")):
             raise ValueError("Missing worktree assignments")
         return []
     if (
@@ -193,9 +237,7 @@ def member_worktrees(manifest):
         or not any(bindings)
         or not isinstance(manifest.get("worktree_system"), str) or not manifest["worktree_system"]
         or not isinstance(manifest.get("worktree_catalog"), list) or not manifest["worktree_catalog"]
-        or manifest.get("worktree_binding") != contract_digest({
-            "members": bindings, "catalog": manifest["worktree_catalog"], "system": manifest["worktree_system"],
-        })
+        or manifest.get("worktree_binding") != worktree_binding_digest(manifest)
         or not (manifest.get("worker_transport") or manifest.get("worker_checkpoint"))
     ):
         raise ValueError("Invalid recorded swarm worktree binding")
@@ -231,7 +273,23 @@ def member_worktrees(manifest):
         ):
             raise ValueError("Invalid or repeated worktree assignment")
         seen.add(binding["assignment"])
+    if "foreground_required_edits" in manifest:
+        _validate_foreground_required_edits(manifest, bindings)
     return bindings
+
+
+def _validate_foreground_required_edits(manifest, bindings):
+    positions, effect = manifest["foreground_required_edits"], manifest.get("parent_effect")
+    if ("operator_submission" in manifest or not isinstance(effect, dict) or "turn" not in effect
+            or {"goal", "workflow", "root_batch"} & effect.keys()
+            or not isinstance(positions, list) or not positions
+            or any(type(position) is not int or not 1 <= position <= len(bindings) or bindings[position - 1] is None
+                   for position in positions)
+            or sorted(set(positions)) != positions):
+        raise ValueError("Required foreground edits must bind to recorded coding worktree members.")
+    fresh = [position for position in positions if "checkpoint" not in bindings[position - 1]]
+    validate_required_edit_baselines(manifest.get("required_edit_baselines", {}), fresh, bindings)
+    validate_required_edit_policy(manifest, has_required_edits=True)
 
 
 def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifications=None, operator=False):
@@ -276,9 +334,10 @@ def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False)
     result = json.loads(settled["body"])["result"]
     checkpoint = worker_settlement(
         previous, result, draft_failure=draft_failure, allow_incomplete=allow_incomplete,
-        edit_baseline=required_edit_baseline(manifest, prior_member, previous) if allow_incomplete else None,
+        edit_baseline=required_edit_baseline(manifest, prior_member, previous)
+        if allow_incomplete or "foreground_required_edits" in manifest else None,
     )
-    return previous, checkpoint, manifest, requires_exact_continuation(result)
+    return previous, checkpoint, manifest, requires_exact_continuation(result, manifest)
 
 
 def bind_goal_handoff(manager, workspace, parent, assignment, source, catalog):

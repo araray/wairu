@@ -18,7 +18,9 @@ from wairu.sessions.swarm_nested import (
 )
 from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
 from wairu.sessions.swarm_routes import MemberRoute, pinned_route, read_member_route
-from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID
+from wairu.sessions.swarm_worktrees import (
+    ASSIGNMENT_ID, member_worktrees, required_worktree_positions, validate_required_edit_worktrees,
+)
 from wairu.sessions.workflow_parent import (
     require_workflow_effect,
     workflow_effect,
@@ -51,7 +53,7 @@ def validate_swarm_scope(scope, session):
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
-                "board_draft_checks"}
+                "board_draft_checks", "required_edit_worktrees"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
@@ -68,6 +70,8 @@ def validate_swarm_scope(scope, session):
             or len(set(assignments)) != len(assignments)
         ):
             raise ValueError("Invalid recorded worktree grants")
+    if "required_edit_worktrees" in scope:
+        validate_required_edit_worktrees(scope["required_edit_worktrees"], scope.get("worktree_grants", ()))
     if any(type(scope[key]) is not bool for key in flags):
         raise ValueError("Invalid recorded swarm switches")
     if "code_index" in scope:
@@ -259,6 +263,13 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
         scope = parent_scope["swarm_scope"]
         if opened.get("member_timeout_seconds") != scope.get("member_timeout_seconds"):
             raise ValueError("Reviewer time limit differs from the recorded parent grant")
+        if "required_edit_worktrees" in scope or "foreground_required_edits" in opened:
+            positions = required_worktree_positions(
+                (binding["assignment"] if binding else None for binding in member_worktrees(opened)),
+                scope.get("required_edit_worktrees", ()),
+            )
+            if list(positions) != opened.get("foreground_required_edits", []):
+                raise ValueError("Required writer positions differ from the recorded parent grant")
         index = reviewed_index(opened)
         selection = scope.get("code_index")
         collection, generation = parse_review_index(selection) if selection is not None else (None, None)
@@ -293,7 +304,6 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             raise ValueError("Task board differs from the recorded parent grant")
         if "board_tasks" in effect or "spec_board" in opened:
             from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
-            from wairu.sessions.swarm_worktrees import member_worktrees
             from wairu.spec_board import board_task_selection, validate_board_launch
 
             binding = opened.get("spec_board")

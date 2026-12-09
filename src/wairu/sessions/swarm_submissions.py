@@ -33,7 +33,9 @@ from wairu.sessions.swarm_routes import (
     split_worker_route,
 )
 from wairu.sessions.swarm_source import reviewed_commits, valid_review_commits
-from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees, validate_required_edit_baselines
+from wairu.sessions.swarm_worktrees import (
+    ASSIGNMENT_ID, member_worktrees, validate_required_edit_baselines, validate_required_edit_policy,
+)
 from wairu.sessions.tool_outcomes import max_output_tokens_from_config
 from wairu.sessions.worktree_verifiers import valid_draft_check_name, valid_failure_pin, valid_profile_draft_pin
 
@@ -628,16 +630,21 @@ def operator_admission(body, workspace):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
-                          "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
-                          "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
-                          "required_edit_count_uncapped_turns",
-                          "worker_generation_budget", "opening_sources"}:
+                          "continued_draft_checks", "worker_generation_budget", "opening_sources"}:
             raise ValueError("This checked roster requires an operator swarm admission")
+        if "foreground_required_edits" in body:
+            member_worktrees(body)
+        elif body.keys() & {"required_edit_baselines", "required_edit_guidance",
+                          "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
+                          "required_edit_count_uncapped_turns"}:
+            raise ValueError("A saved required edit needs an operator submission or a recorded foreground grant")
         if "fresh_draft_checks" in body:
             if "spec_board" not in body or "board_tasks" not in body.get("parent_effect", {}):
                 raise ValueError("Draft checks require an approved board writer or operator submission")
             _validate_fresh_draft_checks(body)
         return None
+    if "foreground_required_edits" in body:
+        raise ValueError("Operator and foreground required edits use separate admission records")
     marker = body["operator_submission"]
     if isinstance(marker, dict) and marker.get("version") == 2:
         from wairu.sessions.tower_missions import validate_launch
@@ -704,24 +711,7 @@ def operator_admission(body, workspace):
         assignments = [binding["assignment"] for binding in member_worktrees(body) if binding]
         if not assignments or assignments != marker["worktrees"]:
             raise ValueError("The writable swarm differs from its admitted worktree assignments")
-    if "required_edit_retry_turns" in body:
-        retries = body["required_edit_retry_turns"]
-        if (type(retries) is not int or not 0 < retries < body["policy"]["iterations"]
-                or not (marker.get("require_edit") or marker.get("member_required_edits"))):
-            raise ValueError("Invalid saved required-edit continuation allowance")
-    if "required_edit_read_limit_turns" in body:
-        limit = body["required_edit_read_limit_turns"]
-        if (type(limit) is not int or not 0 < limit < body["policy"]["iterations"]
-                or "required_edit_retry_turns" not in body):
-            raise ValueError("Invalid saved required-edit read ceiling")
-    if "required_edit_count_uncapped_turns" in body and (
-        body["required_edit_count_uncapped_turns"] is not True or "required_edit_read_limit_turns" not in body
-    ):
-        raise ValueError("Invalid saved policy for turns under the required-edit read ceiling")
-    if "required_edit_focus_read_rounds" in body:
-        focus_reads = body["required_edit_focus_read_rounds"]
-        if type(focus_reads) is not int or focus_reads < 0 or "required_edit_retry_turns" not in body:
-            raise ValueError("Invalid saved read allowance for a focused required edit")
+    validate_required_edit_policy(body, has_required_edits=bool(marker.get("require_edit") or marker.get("member_required_edits")))
     if "require_edit" in marker:
         bindings = member_worktrees(body)
         if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1

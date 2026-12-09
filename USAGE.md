@@ -10515,6 +10515,19 @@ the original contents becomes an incomplete delivery, with the saved
 checkout available for `swarm follow`. Pair the flag with
 `--draft-check 2=CHECK` when delivery also depends on a passing verifier.
 
+For a Swarm the assistant launches during chat, start recorded Lite and
+grant the worktree and the required edit together.
+
+```text
+/swarm on --worktree ASSIGNMENT_ID --require-edit ASSIGNMENT_ID
+```
+
+Repeat the pair for additional required writers. The requirement follows
+that worktree when the assistant continues its writer under the same
+grant. Reviewers can still complete without changes. Wairu records the
+starting checkout and the edit requirement in the approved batch and
+reuses them after a restart.
+
 By default, a Lite writer that finishes two tool-using iterations
 without a required edit receives a focused retry. Set
 `required_edit_read_limit_turns` in `[wairu.subagents]` to change that

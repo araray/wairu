@@ -2567,7 +2567,7 @@ class REPLCommandHandler:
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
-            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] "
+            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--require-edit ASSIGNMENT] "
             "[--draft-check ASSIGNMENT=CHECK] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm pick [ON_OPTIONS]    Choose a foreground worker preset or review role\n"
             "/swarm presets [NAME] | roles [ID]\n"
@@ -2838,7 +2838,7 @@ class REPLCommandHandler:
                 preset_selector = code_index = None
                 nested_reviewers = nested_depth = None
                 member_timeout = None
-                routes, roles, worktrees = [], [], []
+                routes, roles, worktrees, required_edits = [], [], [], []
                 draft_checks = {}
                 try:
                     while tokens:
@@ -2875,6 +2875,8 @@ class REPLCommandHandler:
                             roles.append(tokens.pop(0))
                         elif option == "--worktree" and tokens and not tokens[0].startswith("-"):
                             worktrees.append(tokens.pop(0))
+                        elif option == "--require-edit" and tokens and not tokens[0].startswith("-"):
+                            required_edits.append(tokens.pop(0))
                         elif option == "--draft-check" and tokens and not tokens[0].startswith("-"):
                             assignment, _, check = tokens.pop(0).partition("=")
                             if not assignment or not check or assignment in draft_checks:
@@ -2882,6 +2884,8 @@ class REPLCommandHandler:
                             draft_checks[assignment] = check
                         else:
                             raise ValueError("Unknown or incomplete /swarm on option. See /help swarm.")
+                    if required_edits and not self.session._record_coding_turns:
+                        raise ValueError("Use wairu run --record-turns --engine lite for required worktree edits.")
                     preset = None
                     if preset_selector is not None:
                         from wairu.sessions.swarm_presets import resolve_swarm_preset
@@ -2913,6 +2917,7 @@ class REPLCommandHandler:
                         **({"routes": routes} if routes else {}),
                         **({"roles": roles} if roles else {}),
                         **({"worktree_grants": worktrees} if worktrees else {}),
+                        **({"required_edit_worktrees": required_edits} if required_edits else {}),
                         **({"board_draft_checks": check_pins} if check_pins else {}),
                         **({"allow_peers": True} if allow_peers else {}),
                         **({"peer_group": peer_group} if peer_group else {}),
