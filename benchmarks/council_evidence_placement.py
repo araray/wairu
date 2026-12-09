@@ -124,7 +124,7 @@ class Trial:
             "--source-ref", self.revisions[0], "--max-output-tokens", str(self.args.output_tokens),
             "--seat-timeout", str(self.args.seat_timeout),
         ]
-        if self.args.config:
+        if self.args.usd:
             budget = self.call("budget", "create", "--usd", self.args.usd, "--max-output-tokens",
                                str(self.args.output_tokens))
             if not budget.get("budget_id"):
@@ -140,7 +140,7 @@ class Trial:
                 options.extend(("--cite", f"{seat}={path}:1-{self.files[path]}"))
         preview = self.call(*options, "--preview-roster")
         roster, evidence = preview["roster_preview"], preview["evidence_preview"]
-        if self.args.config:
+        if self.args.usd:
             ceiling = roster["one_attempt_total_nusd"]
             if ceiling is None or ceiling > roster["available_nusd"]:
                 raise ValueError("The guarded budget cannot admit all three rounds at their quoted ceilings")
@@ -260,9 +260,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--wairu", type=Path, default=Path(sys.executable).with_name("wairu"))
-    parser.add_argument("--config", type=Path, help="Explicit profile for an exact managed OpenRouter route.")
+    parser.add_argument("--config", type=Path, help="Explicit profile for a hosted route.")
     parser.add_argument("--route", help="Explicit instance:model with optional effort.")
-    parser.add_argument("--usd", help="Budget for each placement and repeat.")
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument("--usd", help="Managed OpenRouter budget for each placement and repeat.")
+    transport.add_argument("--direct", action="store_true", help="Use a recorded route with token usage but no dollar ledger.")
     parser.add_argument("--key-env", help="Pass only this configured credential from the caller's environment.")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--seed", type=int, default=742)
@@ -275,15 +277,19 @@ def main():
             and 1 <= args.seat_timeout < args.timeout):
         parser.error("Choose positive limits and a process timeout greater than the seat timeout.")
     if args.config:
-        try:
-            limit = Decimal(args.usd or "")
-        except InvalidOperation:
-            parser.error("A hosted run requires a positive --usd for each placement.")
-        if (not args.route or not limit.is_finite() or limit <= 0
-                or not args.key_env or not os.environ.get(args.key_env)):
-            parser.error("Supply the explicit managed route, per-placement budget and exported credential name.")
+        if not (args.direct or args.usd):
+            parser.error("Choose the direct route or a managed route with a per-placement budget.")
+        if args.usd:
+            try:
+                limit = Decimal(args.usd)
+            except InvalidOperation:
+                parser.error("Supply a positive --usd for each placement.")
+            if not limit.is_finite() or limit <= 0:
+                parser.error("Supply a positive --usd for each placement.")
+        if not args.route or not args.key_env or not os.environ.get(args.key_env):
+            parser.error("Supply the explicit route and exported credential name.")
         args.config = args.config.resolve(strict=True)
-    elif any((args.route, args.usd, args.key_env)):
+    elif any((args.route, args.usd, args.key_env, args.direct)):
         parser.error("Provider options require an explicit --config.")
     else:
         args.route = f"deepseek:{replacement.MODEL}"
@@ -304,6 +310,8 @@ def main():
             rng.shuffle(placements)
             plans.extend(trial.plan(f"{repeat:02d}-{placement}", placement) for placement in placements)
         report = {"mode": "scripted" if fixture else "hosted", "route": args.route, "revisions": trial.revisions,
+                  "transport": "guarded_stream" if args.usd else "direct",
+                  "output_token_cap": args.output_tokens, "usd_per_arm": args.usd,
                   "arm_order": [plan[0] for plan in plans], "arms": []}
         for index, plan in enumerate(plans):
             print(f"Running placement {plan[0]}", file=sys.stderr, flush=True)
