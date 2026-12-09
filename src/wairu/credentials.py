@@ -414,7 +414,8 @@ def _load_provider_config(session: Any, *, load_dotenv_file: bool = True) -> Any
     path = llmcore_config_path(getattr(session, "config_path", None))
     loader = getattr(LLMCore, "load_config", None)
     keys = getattr(session, "_session_provider_keys", None)
-    if isinstance(keys, SessionProviderKeys) and keys.isolated_launch:
+    if (isinstance(keys, SessionProviderKeys) and keys.isolated_launch
+            or getattr(session, "_staging_profile_reload", False) is True):
         load_dotenv_file = False
     options = {}
     if not load_dotenv_file:

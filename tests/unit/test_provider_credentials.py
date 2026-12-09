@@ -204,6 +204,43 @@ async def test_terminal_key_store_is_shared_until_the_launcher_exits(monkeypatch
     assert len(seen) == 2 and not seen[0].has(binding)
 
 
+async def test_cancelled_profile_reload_discards_only_the_candidate(monkeypatch):
+    import asyncio
+
+    from wairu.cli.commands import run
+    from wairu.repl import config_reload
+
+    checking = asyncio.Event()
+    live = SimpleNamespace(cleanup=AsyncMock())
+    candidate = SimpleNamespace(cleanup=AsyncMock())
+    selection = SimpleNamespace(target_session="owner", persona=None)
+
+    async def check(active, staged, persona):
+        assert active is live and staged is candidate and persona is None
+        checking.set()
+        await asyncio.Future()
+
+    async def terminal(*, prepare_reload, **options):
+        assert options["prepared"] is None
+        reload = asyncio.create_task(prepare_reload(live, selection))
+        try:
+            await asyncio.wait_for(checking.wait(), timeout=5)
+        finally:
+            reload.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reload
+        live.cleanup.assert_not_awaited()
+
+    monkeypatch.setattr(run, "_run_interactive", terminal)
+    monkeypatch.setattr(run, "_prepare_interactive", AsyncMock(return_value=SimpleNamespace(session=candidate)))
+    monkeypatch.setattr(run, "_load_config_early", lambda _: {})
+    monkeypatch.setattr(config_reload, "check_prepared_reload", check)
+
+    await run._run_conversations(config=None)
+
+    candidate.cleanup.assert_awaited_once_with(discard=True)
+
+
 @pytest.mark.asyncio
 async def test_session_key_is_destination_bound_and_visible_without_vault_access(vault, session, monkeypatch):
     session._session_provider_keys = credentials.SessionProviderKeys()

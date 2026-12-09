@@ -9285,9 +9285,11 @@ origin when it can be displayed safely. Inspection uses local configuration
 and keeps the session as it is.
 
 Use `/reload` between turns to apply profile edits in the current terminal.
-It reopens the same saved conversation and starts a new runtime tally. The
-conversation must keep its existing session store. `/config reload` applies
-MCP server edits in place.
+Wairu prepares the model client and any changed MCP servers before reopening
+the same conversation. A rejected reload keeps the current conversation and
+its runtime tally active. A successful reload starts a new runtime tally and
+keeps the existing session store. `/config reload` applies MCP server edits
+in place.
 
 ```bash
 wairu config [show|edit|validate|path]

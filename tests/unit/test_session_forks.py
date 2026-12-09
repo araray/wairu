@@ -71,7 +71,7 @@ async def test_cold_rewind_launch_uses_its_recorded_spending_guard(tmp_path, mon
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(journal_module, "default_journal", lambda: journal)
     session = SimpleNamespace(initialize=AsyncMock(), run=AsyncMock(), cleanup=AsyncMock(),
-                              fresh_conversation=None, session_selection=None)
+                              fresh_conversation=None, session_selection=None, startup_route_notice="")
     captured = []
     monkeypatch.setattr(run, "REPLSession", lambda **kwargs: captured.append(kwargs) or session)
     options = {"config": None, "provider": None, "model": None, "session_id": parent,

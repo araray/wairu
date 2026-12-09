@@ -454,6 +454,8 @@ class REPLSession:
         self._initialized = False
         self._running = False
         self.fresh_conversation: FreshConversation | None = None
+        self._prepare_profile_reload = None
+        self._staging_profile_reload = False
         self.session_selection: SessionSelection | None = None
         self._turn_count = 0
         self._turn_sequence = 0
@@ -1172,7 +1174,7 @@ class REPLSession:
                 pending = await self._pending_recorded_turn()
         if not await self._save_session():
             raise ValueError("Could not save the current conversation. It is still open.")
-        self.fresh_conversation = FreshConversation(
+        selection = FreshConversation(
             provider=self.provider,
             model=self.model,
             engine=self.active_engine,
@@ -1193,6 +1195,9 @@ class REPLSession:
             required_check_override=self._required_check_override,
             tool_schema_budget_override=self._tool_schema_budget_override,
         )
+        if reloading and self._prepare_profile_reload is not None:
+            await self._prepare_profile_reload(selection)
+        self.fresh_conversation = selection
         return pending
 
     @property
@@ -3006,6 +3011,7 @@ class REPLSession:
         from wairu.sessions.moderation import build_moderation_guard
 
         moderation = build_moderation_guard(self._wairu_config_section("moderation"))
+        registry = None
         try:
             from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
 
@@ -3157,6 +3163,11 @@ class REPLSession:
             logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
         except Exception as e:
             logger.warning(f"REPL plugin/dispatcher init skipped (plain chat): {e}")
+            if registry is not None:
+                with suppress(Exception):
+                    await registry.notify_session_end(self.session_id)
+                with suppress(Exception):
+                    await registry.shutdown()
             self._plugin_registry = None
             self._tool_dispatcher = None
         else:
@@ -4136,7 +4147,7 @@ class REPLSession:
         try:
             self.use_persona(name)
         except Exception as e:
-            if explicit:
+            if explicit and not self._staging_profile_reload:
                 console.print(f"[yellow]Persona '{name}' unavailable: {e}[/yellow]")
             else:
                 logger.debug(f"Default persona '{name}' unavailable: {e}")
@@ -4334,7 +4345,7 @@ class REPLSession:
             "Use /auth to check available key sources."
         )
 
-    async def cleanup(self) -> None:
+    async def cleanup(self, *, discard=False) -> None:
         """
         Clean up session resources.
 
@@ -4352,14 +4363,12 @@ class REPLSession:
         if self._swarm is not None:
             await self._swarm.stop_peer_wakes()
 
-        # Save session state
-        await self._save_session()
-
-        # F6: store one episodic long-term memory for this session (no-op
-        # unless [wairu.memory] long_term is enabled and >= 1 real turn ran).
-        # Must run before plugin shutdown — the memory plugin owns the service.
-        if not (self.fresh_conversation and self.fresh_conversation.reloading) and not plan_pin(await self._session_plan()):
-            await self._capture_episode()
+        if not discard:
+            await self._save_session()
+            # Capture episode before shutting down the memory plugin.
+            if (not (self.fresh_conversation and self.fresh_conversation.reloading)
+                    and not plan_pin(await self._session_plan())):
+                await self._capture_episode()
 
         # Disconnect MCP servers (F1) and release Grimoire rune sources (F8)
         for source in (*self._mcp_sources, *getattr(self, "_grimoire_sources", [])):
@@ -4746,6 +4755,8 @@ class REPLSession:
         if self._session_provider_keys.isolated_launch:
             dotenv_options = isolated_launch_options(LLMCore.create)
             overrides["llmcore.provider_warm_up_enabled"] = False
+        elif self._staging_profile_reload:
+            dotenv_options = {"load_dotenv_file": False}
         bindings = {}
         credentials = llmcore_credential_options(
             LLMCore.create, session_keys=self._session_provider_keys, resolved_bindings=bindings,

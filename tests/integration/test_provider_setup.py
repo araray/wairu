@@ -608,7 +608,11 @@ def test_installed_provider_changes_apply_and_keep_the_conversation(tmp_path, mo
 
     class GatewayScript(Script):
         def answer(self, body):
-            return "Reloaded gateway verified." if len(self.requests) == 2 else super().answer(body)
+            if len(self.requests) == 2:
+                return "Original gateway still works."
+            if len(self.requests) == 3:
+                return "Reloaded gateway verified."
+            return super().answer(body)
 
     monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
     with replacement.serve(script := GatewayScript()) as base:
@@ -621,7 +625,7 @@ def test_installed_provider_changes_apply_and_keep_the_conversation(tmp_path, mo
         _write_provider(profile, parse_provider_setup(["temp-gateway", f"{base}/temp/v1", route, "--no-key"]), [])
         command = [str(entry), "--config", str(profile), "--model", f"lab:{route}"]
         transcript = tmp_path / "terminal.log"
-        with Peer(command, env, tmp_path, 50, transcript) as peer:
+        with Peer(command, env, tmp_path, 115, transcript) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Remember the original gateway conversation.\r")
             peer.terminal(b"Wairu route verified.")
@@ -643,6 +647,19 @@ def test_installed_provider_changes_apply_and_keep_the_conversation(tmp_path, mo
             peer.terminal(b"The conversation store changed.")
             assert len(received) == 1
             assert profile.read_text() == different_store
+            profile.write_text(original.replace("FIRST_GATEWAY_KEY", "UNCONFIGURED_RELOAD_FIXTURE_KEY"))
+            (tmp_path / ".env").write_text("UNCONFIGURED_RELOAD_FIXTURE_KEY=fixture-implicit-dotenv-key\n")
+            peer.send(b"/reload\r")
+            peer.terminal(b"Reload rejected.")
+            peer.terminal(b"The current conversation is still active.")
+            profile.write_text(original + '\n[wairu.mcp.servers.unavailable]\ncommand="/nonexistent/wairu-reload-fixture"\n')
+            peer.send(b"/reload\r")
+            peer.terminal(b"Reload rejected.")
+            peer.terminal(b"Could not discover MCP server")
+            assert len(received) == 1
+            peer.send(b"Use the still active gateway.\r")
+            peer.terminal(b"Original gateway still works.")
+            peer.terminal(b"turn 2")
             profile.write_text(original)
             peer.send(edit.encode())
             peer.terminal(b"Reloaded profile for this conversation.")
@@ -653,15 +670,16 @@ def test_installed_provider_changes_apply_and_keep_the_conversation(tmp_path, mo
             assert "temp-gateway" not in tomllib.loads(profile.read_text())["providers"]
             peer.send(b"Use the conversation after reload.\r")
             peer.terminal(b"Reloaded gateway verified.")
-            peer.terminal(b"turn 2")
+            peer.terminal(b"turn 3")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
     assert received == [("/first/v1/chat/completions", f"Bearer {first_key}"),
+                        ("/first/v1/chat/completions", f"Bearer {first_key}"),
                         ("/second/v1/chat/completions", f"Bearer {second_key}")]
-    first, second = script.requests
-    assert first["body"]["model"] == second["body"]["model"] == route
-    assert "Remember the original gateway conversation." in json.dumps(second["body"]["messages"])
+    assert all(request["body"]["model"] == route for request in script.requests)
+    assert "Remember the original gateway conversation." in json.dumps(script.requests[-1]["body"]["messages"])
+    assert "Use the still active gateway." in json.dumps(script.requests[-1]["body"]["messages"])
     assert not script.failures and all(key.encode() not in transcript.read_bytes() for key in (first_key, second_key))
 
 

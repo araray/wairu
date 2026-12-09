@@ -20,6 +20,8 @@ import importlib.util
 import logging
 import sqlite3
 import sys
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -42,6 +44,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 console = Console()
+
+
+@dataclass(frozen=True)
+class _ReadyConversation:
+    session: REPLSession
+    notices: list[str]
+    backend: str
+    draft: str
+    fresh: FreshConversation | None
+    welcome: bool
+    remember_reloaded_route: bool
+
+
+async def _discard_conversation(session: REPLSession) -> None:
+    try:
+        await session.cleanup(discard=True)
+    except Exception as exc:
+        logger.warning("Unpublished conversation cleanup failed (%s)", type(exc).__name__)
 
 
 def _load_config_early(config_path: Optional[Path]) -> dict[str, Any]:
@@ -369,14 +389,43 @@ async def _run_conversations(**options) -> None:
     if options.get("resume_route_override"):
         launch_route.clear()
     provider_keys = SessionProviderKeys(isolated_launch=options.get("key_from_dotenv") is not None)
+    prepared = None
+
+    async def prepare_reload(active, selection):
+        nonlocal prepared
+        from wairu.repl.config_reload import ProfileReloadRejected, check_prepared_reload
+
+        next_options = {key: value for key, value in options.items()
+                        if key not in ("key_from_dotenv", "resume_route_override", "resume_draft")}
+        next_options.update(session_id=selection.target_session, resume_turn=None, fresh=selection)
+        candidate = None
+        try:
+            next_options["early_config"] = await asyncio.to_thread(_load_config_early, options["config"])
+            candidate = await _prepare_interactive(**next_options, provider_keys=provider_keys, staging=True)
+            await check_prepared_reload(active, candidate.session, selection.persona)
+        except ProfileReloadRejected as exc:
+            raise ValueError(f"Reload rejected. The current conversation is still active. {exc}") from None
+        except Exception as exc:
+            logger.warning("Profile reload preparation failed (%s)", type(exc).__name__)
+            raise ValueError("Reload rejected during startup. The current conversation is still active. "
+                             "Use /settings --diff to inspect the profile.") from None
+        else:
+            prepared, candidate = candidate, None
+            options["early_config"] = next_options["early_config"]
+        finally:
+            if candidate is not None:
+                await _discard_conversation(candidate.session)
+
     try:
         while True:
-            selection = await _run_interactive(**options, provider_keys=provider_keys)
+            ready, prepared = prepared, None
+            selection = await _run_interactive(**options, provider_keys=provider_keys,
+                                               prepared=ready, prepare_reload=prepare_reload)
             options.pop("key_from_dotenv", None)
             options.pop("resume_draft", None)
             options.pop("resume_route_override", None)
             if isinstance(selection, FreshConversation):
-                if selection.reloading:
+                if selection.reloading and prepared is None:
                     options["early_config"] = await asyncio.to_thread(_load_config_early, options["config"])
                 options.update(session_id=selection.target_session, resume_turn=None, fresh=selection)
                 continue
@@ -393,10 +442,14 @@ async def _run_conversations(**options) -> None:
             if selection.turn_id is None:
                 options.update(launch_route)
     finally:
-        provider_keys.clear()
+        try:
+            if prepared is not None:
+                await _discard_conversation(prepared.session)
+        finally:
+            provider_keys.clear()
 
 
-async def _run_interactive(
+async def _prepare_interactive(
     config: Optional[Path],
     provider: Optional[str],
     model: Optional[str],
@@ -431,15 +484,9 @@ async def _run_interactive(
     tool_round_limit: int | None = None,
     tool_schema_budget_override: int | None = None,
     required_check: RequiredCheckOverride = None,
-) -> SessionSelection | FreshConversation | None:
-    """
-    Run the interactive session.
-
-    This is the main async entry point for interactive mode.
-    It initializes all components and starts the REPL loop — or, when
-    ``launch_textual`` is set and the optional ``textual`` package is
-    importable, the full-screen Textual app (F2 "Full") instead.
-    """
+    staging: bool = False,
+) -> _ReadyConversation:
+    """Build an interactive session before it takes over the terminal."""
     from wairu import __version__
     from wairu.repl.session import VALID_ENGINES
     from wairu.router import is_auto_model
@@ -664,7 +711,7 @@ async def _run_interactive(
         startup_route is not None or restore_session_route or launch_effort is not None or provider_default_model
         or (not pool and effective_provider != "default" and effective_model == "default")
     )
-    if not display_after_initialize and not (launch_textual or launch_avui):
+    if not staging and not display_after_initialize and not (launch_textual or launch_avui):
         display_welcome(
             version=__version__,
             provider="pool" if pool else effective_provider,
@@ -711,6 +758,8 @@ async def _run_interactive(
     )
 
     try:
+        if staging:
+            repl_session._staging_profile_reload = True
         if fresh is not None and fresh.reloading:
             repl_session._session_start_hook_fired = True
         # Initialize session (loads config, creates agent)
@@ -720,12 +769,6 @@ async def _run_interactive(
         if fresh is not None and not fresh.reloading and fresh.worker_route is not None:
             await repl_session.restore_worker_route(fresh.worker_route)
         startup_notice = repl_session.startup_route_notice or startup_notice
-        if display_after_initialize:
-            if not (launch_textual or launch_avui):
-                info = repl_session.get_session_info()
-                display_welcome(
-                    version=__version__, provider=escape(info["provider"]), model=escape(info["model"]), session_id=session_id,
-                )
         notices = [startup_notice] if startup_notice else []
         if record_turns and session_id is None and fresh is None and not launch_textual:
             from wairu.sessions.journal import default_journal
@@ -742,11 +785,6 @@ async def _run_interactive(
                     notices.append("This workspace has unfinished turns. Use /resume --pending to reopen one.")
         if getattr(repl_session, "needs_model_selection", False) is True:
             notices.append("No active model. Use /model to choose a route or /provider to set up a key.")
-        if not launch_avui:
-            for notice in notices:
-                console.print(Text(notice, style="yellow"))
-            if fresh is not None and fresh.reloading:
-                console.print("Reloaded profile for this conversation.")
         if fresh is not None:
             repl_session.manual_route = fresh.manual_route
             if not fresh.reloading or launch_effort is None:
@@ -754,16 +792,46 @@ async def _run_interactive(
                 repl_session.listed_effort_required = fresh.listed_effort_required
             if fresh.persona is None and repl_session.active_persona is not None:
                 repl_session.clear_persona()
-            if fresh.reloading and launch_effort is not None and not repl_session.needs_model_selection:
-                from wairu.repl.route_picker import current_route
+        return _ReadyConversation(
+            repl_session, notices, "avui" if launch_avui else "textual" if launch_textual else "classic",
+            resume_draft, fresh, display_after_initialize or staging,
+            bool(fresh and fresh.reloading and launch_effort is not None and not repl_session.needs_model_selection),
+        )
+    except BaseException:
+        await _discard_conversation(repl_session)
+        raise
 
-                await repl_session.remember_route(current_route(repl_session))
 
-        if launch_avui:
+async def _run_interactive(*, prepared=None, prepare_reload=None, **options) -> SessionSelection | FreshConversation | None:
+    from wairu import __version__
+
+    ready = prepared or await _prepare_interactive(**options)
+    session = ready.session
+    if prepared is not None:
+        session._staging_profile_reload = False
+    if prepare_reload is not None:
+        session._prepare_profile_reload = partial(prepare_reload, session)
+    fresh = ready.fresh
+    try:
+        if ready.welcome and ready.backend == "classic":
+            info = session.get_session_info()
+            display_welcome(version=__version__, provider=escape(info["provider"]), model=escape(info["model"]),
+                            session_id=options["session_id"])
+        if ready.backend != "avui":
+            for notice in ready.notices:
+                console.print(Text(notice, style="yellow"))
+            if fresh is not None and fresh.reloading:
+                console.print("Reloaded profile for this conversation.")
+        if ready.remember_reloaded_route:
+            from wairu.repl.route_picker import current_route
+
+            await session.remember_route(current_route(session))
+        draft = {"draft": ready.draft} if ready.draft else {}
+        if ready.backend == "avui":
             from wairu.tui.avui_app import WairuAvui
 
-            av = WairuAvui(repl_session)
-            for notice in notices:
+            av = WairuAvui(session)
+            for notice in ready.notices:
                 av.system(escape(notice))
             if fresh is not None:
                 if fresh.reloading:
@@ -774,27 +842,23 @@ async def _run_interactive(
                     if fresh.pending_turn is not None:
                         report += f" Pending turn {fresh.pending_turn} remains with that session."
                 av.system(escape(report))
-            await av.run(**({"draft": resume_draft} if resume_draft else {}))
-        elif launch_textual:
-            # F2 "Full": hand the initialized session to the Textual app.
-            # Imported here (not at module top) so textual stays optional.
+            await av.run(**draft)
+        elif ready.backend == "textual":
             from wairu.tui.textual_app import run_textual_app
 
-            await run_textual_app(repl_session)
+            await run_textual_app(session)
         else:
-            # Run the main REPL loop
-            await repl_session.run(**({"draft": resume_draft} if resume_draft else {}))
-        return repl_session.fresh_conversation or repl_session.session_selection
-
-    except ConfigurationError as e:
-        display_error(f"Configuration error: {e}")
+            await session.run(**draft)
+        return session.fresh_conversation or session.session_selection
+    except ConfigurationError as exc:
+        display_error(f"Configuration error: {exc}")
         raise
-    except SessionError as e:
-        display_error(f"Session error: {e}")
+    except SessionError as exc:
+        display_error(f"Session error: {exc}")
         raise
     finally:
-        # Save session state
-        await repl_session.cleanup()
+        session._prepare_profile_reload = None
+        await session.cleanup()
 
 
 async def _simple_repl(session: REPLSession) -> None:

@@ -14,6 +14,10 @@ from wairu.plugins.mcp_bridge import MCPToolSource, load_mcp_server_configs
 _LIVE_PATH = ("wairu", "mcp", "servers")
 
 
+class ProfileReloadRejected(ValueError):
+    """A safe operator diagnostic for a candidate that cannot take over."""
+
+
 def _validate_layers(snapshot) -> None:
     for layer in snapshot.layers:
         if layer.state == "loaded" or (layer.state == "missing" and layer.source in {"user", "workspace"}):
@@ -25,15 +29,61 @@ def check_conversation_reload(session) -> None:
     """Verify the edited profile before closing the active conversation."""
     from wairu.credentials import _load_provider_config
 
-    _validate_layers(resolve_config(session.config_path, scope="runtime"))
+    snapshot = resolve_config(session.config_path, scope="runtime", include_mcp=True)
+    _validate_layers(snapshot)
+    load_mcp_server_configs(snapshot.mcp, strict=True)
     try:
-        proposed = _load_provider_config(session).get("storage.session", {})
+        proposed = _load_provider_config(session, load_dotenv_file=False).get("storage.session", {})
     except Exception:
         raise ValueError("Could not read the edited llmcore profile.") from None
     client = session._llmcore
     if client is None:
         return
     require_same_session_store(client.config.get("storage.session", {}), proposed)
+
+
+async def check_prepared_reload(active, candidate, persona: str | None) -> None:
+    """Fence the handoff to a replacement model and tool runtime."""
+    if candidate._llmcore is None or candidate.needs_model_selection:
+        raise ProfileReloadRejected(candidate.startup_route_notice or "The edited profile has no usable model route.")
+    if active._llmcore is not None:
+        try:
+            require_same_session_store(active._llmcore.config.get("storage.session", {}),
+                                       candidate._llmcore.config.get("storage.session", {}))
+        except ValueError as exc:
+            raise ProfileReloadRejected(str(exc)) from None
+    if active._tool_dispatcher is not None and candidate._tool_dispatcher is None:
+        raise ProfileReloadRejected("The edited profile could not load the tool dispatcher.")
+    if persona is not None and getattr(candidate.active_persona, "name", None) != persona:
+        raise ProfileReloadRejected("The edited profile could not restore the current persona.")
+    if candidate.recorded_pool_name:
+        await asyncio.to_thread(_check_reload_pool, candidate)
+
+    previous = {source.server.name: source.server for source in active._mcp_sources}
+    changed = [source for source in candidate._mcp_sources if source.server != previous.get(source.server.name)]
+    await asyncio.gather(*(asyncio.to_thread(source.get_tool_definitions) for source in changed))
+    for source in changed:
+        if not source.catalog_ready:
+            reason = (source.health()["reason"] or "catalog unavailable").replace("_", " ")
+            raise ProfileReloadRejected(f"Could not discover MCP server {source.server.name!r} ({reason}).")
+    if active._record_coding_turns and await active._pending_recorded_turn():
+        raise ProfileReloadRejected("A recorded turn is now pending. Settle it with /recovery before reloading.")
+
+
+def _check_reload_pool(candidate):
+    from pathlib import Path
+
+    from wairu.sessions.coding_pool import CodingPool
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+
+    try:
+        client = candidate._llmcore
+        require_guarded_chat(client, stream=True)
+        budget = BudgetLedger(default_journal(), str(Path.cwd().resolve())).status(candidate._recorded_budget)
+        CodingPool.preview(client, candidate.recorded_pool_name, budget["output_token_limit"])
+    except Exception:
+        raise ProfileReloadRejected("The edited profile could not prepare the current guarded pool.") from None
 
 
 def require_same_session_store(active, proposed) -> None:
