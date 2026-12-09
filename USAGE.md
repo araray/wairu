@@ -6770,10 +6770,18 @@ owner.
 ### Give council voters different roles
 
 Use `wairu council roles` to list eligible roles from your effective Grimoire
-packs. The bundled choices are **Skeptic**, **Verifier** and **Maintainer**.
+packs. The bundled choices include **Skeptic**, **Verifier**, **Maintainer**
+and **Failure Attribution**.
 Each supplements the common independent ballot instructions. You can put two
 different roles on the same model. They still count as one model identity when
 Wairu assesses agreement.
+
+Use `--seat-role reviewer=wairu/council/roles/failure_attribution` when
+the question asks whether a recorded action or handoff failed. Give the
+seat the relevant tool, verification or decision receipts. The role asks
+for separate citations for the action and its consequence and for an
+insufficient-evidence verdict when a required receipt is missing. Add an
+explicit `--option insufficient` if you want that verdict counted.
 
 ```sh
 wairu council roles wairu/council/roles/verifier

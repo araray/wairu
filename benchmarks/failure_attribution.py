@@ -103,6 +103,8 @@ def run_case(args, shared_env, root, identifier, case, rubric):
         "--cite", f"reviewer=evidence.txt:1-{len(case.rows)}", "--question-file", str(directory / "question.txt"),
         "--max-output-tokens", str(args.output_tokens),
     ]
+    if args.role:
+        options.extend(("--seat-role", f"reviewer={args.role}"))
     for option in OPTIONS:
         options.extend(("--option", option))
     preview = invoke("preview", *options, "--preview-roster")
@@ -140,6 +142,7 @@ def main():
     parser.add_argument("--wairu", type=Path, default=Path(sys.executable).with_name("wairu"))
     parser.add_argument("--config", type=Path, help="Explicit profile for the guarded reviewer route.")
     parser.add_argument("--route", help="Reviewer INSTANCE:MODEL with optional reasoning effort.")
+    parser.add_argument("--role", help="Bind a Grimoire role to the reviewer at admission.")
     parser.add_argument("--env-file", type=Path, help="Load only the --credential name from this dotenv file.")
     parser.add_argument("--credential", help="Name of the environment variable used by the provider profile.")
     parser.add_argument("--usd", default="0.005", help="Managed ledger ceiling per case in USD.")
@@ -150,6 +153,7 @@ def main():
     parser.add_argument("--seed", type=int, default=567)
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--expect-pack", help="Refuse a changed case pack before making provider calls.")
+    parser.add_argument("--case", action="append", help="Run only the given opaque case ID. Repeat for multiple cases.")
     parser.add_argument("--rubric-file", type=Path, help="Replace the grading instructions sent to the reviewer.")
     args = parser.parse_args()
     if bool(args.config) != bool(args.route) or (args.dispatch and not args.config):
@@ -168,6 +172,11 @@ def main():
     random.Random(args.seed).shuffle(cases)
     indexed = [(f"case-{index:02d}", case) for index, case in enumerate(cases, 1)]
     packed = [{"id": identifier, **asdict(case)} for identifier, case in indexed]
+    if args.case:
+        selected = set(args.case)
+        if selected - {identifier for identifier, _ in indexed}:
+            parser.error("Select case IDs from the frozen pack.")
+        indexed = [(identifier, case) for identifier, case in indexed if identifier in selected]
     rubric = args.rubric_file.read_text(encoding="utf-8").strip() if args.rubric_file else RUBRIC
     if not rubric:
         parser.error("The review rubric must be nonempty.")
@@ -201,8 +210,9 @@ def main():
     metrics = [row["grade"] for row in reports if "grade" in row]
     result = {
         "schema": "wairu.failure-attribution-benchmark.v1", "pack_sha256": digest, "route": args.route,
+        "role": args.role,
         "cases_sha256": contract_digest(packed), "rubric_sha256": sha256(rubric.encode()).hexdigest(),
-        "budget_limit_usd": str(usd * len(cases)) if args.config else None, "cases": reports,
+        "budget_limit_usd": str(usd * len(indexed)) if args.config else None, "cases": reports,
         "returned_verdicts": sum(row["verdict"] is not None for row in metrics),
         "verdicts_correct": sum(row["verdict_correct"] for row in metrics),
         "grounded_verdicts": sum(row["verdict_correct"] and row["grounded"] for row in metrics),
