@@ -1105,17 +1105,13 @@ def _ballot_response_format(options, source_ids, *, with_requests, can_assess, l
 
 def _output_cap_parameter(llm, seat: Seat) -> str:
     """Use the direct model's declared output cap spelling."""
+    from wairu.sessions.context_window import declared_output_token_parameter
+
     get_provider = getattr(llm, "get_provider", None)
     if seat.pool or not callable(get_provider):
         return "max_tokens"
     instance = get_provider(seat.instance or seat.provider)
-    supported = getattr(instance, "get_supported_parameters", None)
-    if callable(supported):
-        parameters = supported(seat.model)
-        for parameter in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
-            if parameter in parameters:
-                return parameter
-    return "max_tokens"
+    return declared_output_token_parameter(instance, seat.model) or "max_tokens"
 
 
 def _check_direct_destination(llm: Any, target: str, revision: str) -> None:

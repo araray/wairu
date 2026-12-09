@@ -1055,22 +1055,31 @@ class AutonomousSession:
         except Exception as e:
             logger.info(f"GoalManager init skipped: {e}")
 
-    async def plan_lite_research(self, attempts) -> tuple[list[str], dict]:
+    async def plan_lite_research(self, attempts) -> tuple[list[str], dict, dict | None]:
         """Generate one tool-free research plan through the admitted model route."""
         from llmcore.models import Message, Role
 
         from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, _MeteredDarwinProvider
+        from wairu.sessions.research_context import prepare_research_planning_context
         from wairu.sessions.research_run import LITE_RESEARCH_PLAN, seal_lite_research_plan
 
         usage = DarwinUsage(tally=self.get_usage_tally(), admission=lambda: self._admit_darwin(usage.summary()),
                             max_model_attempts=1, fly_attempts=attempts)
         steps: list[str] = []
         try:
-            remaining = usage.admit()
+            usage.admit()
             goals = self._goal_manager
             provider = self._llmcore.get_provider(self.provider)
             model = self.model or provider.default_model
             instance = self._llmcore._provider_manager.configured_name(provider, preferred=self.provider)
+            messages = [Message(role=Role(row["role"]), content=row["content"])
+                        for row in goals.decomposition_messages(self.goal)]
+            async with asyncio.timeout(usage.admit()):
+                context, output_options = await prepare_research_planning_context(
+                    self._llmcore, provider, instance or self.provider, model, messages, self._max_context_tokens(),
+                )
+            if not output_options:
+                return steps, usage.summary(), context
 
             def checkpoint_plan(response):
                 nonlocal steps
@@ -1079,15 +1088,13 @@ class AutonomousSession:
                     steps = [goal.description for goal in goals.parse_decomposition(content)]
                 except Exception as exc:
                     logger.warning("Research planning returned an invalid plan (%s)", type(exc).__name__)
-                return {LITE_RESEARCH_PLAN: seal_lite_research_plan(self.session_id, steps)}
+                return {LITE_RESEARCH_PLAN: seal_lite_research_plan(self.session_id, steps, context=context)}
 
             transport = _MeteredDarwinProvider(
                 provider, usage, instance, None, "goal_decomposition", checkpoint_result=checkpoint_plan,
             )
-            messages = [Message(role=Role(row["role"]), content=row["content"])
-                        for row in goals.decomposition_messages(self.goal)]
-            async with asyncio.timeout(remaining):
-                await transport.chat_completion(model=model, context=messages, stream=False)
+            async with asyncio.timeout(usage.admit()):
+                await transport.chat_completion(model=model, context=messages, stream=False, **output_options)
         except DarwinStop as stop:
             if stop.reason not in ("cost_limit", "deadline"):
                 raise
@@ -1096,7 +1103,7 @@ class AutonomousSession:
 
         summary = usage.summary()
         self._total_cost += summary["budget_cost_usd"] or 0.0
-        return steps, summary
+        return steps, summary, None
 
     def use_research_plan(self, steps: list[str]) -> None:
         """Carry a saved plan into the Lite iteration prompt."""

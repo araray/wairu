@@ -15,6 +15,7 @@ from wairu.sessions.fly_checkpoint import (
     select_fly_checkpoint,
 )
 from wairu.sessions.research_delivery import RESEARCH_DELIVERY_PHASE
+from wairu.sessions.research_run import describe_lite_planning_context, read_lite_research_plan
 from wairu.sessions.usage import format_estimated_cost, format_reported_fees, nonnegative_usd
 
 
@@ -94,6 +95,8 @@ def _checkpoint_summary(state: dict, workspace: str, owner: str) -> dict:
             "without_usage": saved_attempts["unmetered"],
             "recent": [_attempt_summary(row, owner) for row in saved_attempts["recent"]],
         }
+    if (plan := read_lite_research_plan(extra, session_id)) is not None and "context" in plan:
+        summary["research_planning_context"] = plan["context"]
     return summary
 
 
@@ -157,6 +160,8 @@ def fly_checkpoint_rows(report: dict) -> list[tuple[str, str]]:
     rows += [("Iteration", str(report["iteration"])), ("Saved tokens", f"{report['total_tokens_used']:,}")]
     if (cost := report["budget_cost_usd"]) is not None:
         rows.append(("Saved budget usage", f"${cost:.9f} USD"))
+    if context := report.get("research_planning_context"):
+        rows.append(("Research planning", describe_lite_planning_context(context)))
     if attempts := report.get("model_attempts"):
         counts = f"{attempts['started']:,} started · {attempts['without_usage']:,} without usage"
         rows.append(("Model attempts", counts))

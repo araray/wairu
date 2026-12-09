@@ -22,7 +22,8 @@ def study(tmp_path, endpoint):
     root = tmp_path / "workspace"
     root.mkdir()
     profile = tmp_path / "wairu.toml"
-    profile.write_text(profile.read_text() + '\n[wairu.solver]\ndefault_strategy="reactive"\n')
+    profile.write_text(profile.read_text() + '\n[wairu.solver]\ndefault_strategy="reactive"\n'
+                       '\n[context_management]\nreserved_response_tokens=192\n')
     command = [*CLI, "--config", str(profile), "research", TOPIC, "--engine", "lite"]
     return root, env, command
 
@@ -86,6 +87,7 @@ def test_lite_plan_is_visible_and_uses_the_research_budget(tmp_path, constrained
         assert len(provider.requests) == (1 if constrained else 2)
         first = provider.requests[0]["body"]
         assert not first.get("tools") and TOPIC in prompts(provider.requests[0])
+        assert first["max_tokens"] == 192
         if constrained:
             saved = checkpoint(env)
             extra = saved["extra"]
@@ -93,9 +95,45 @@ def test_lite_plan_is_visible_and_uses_the_research_budget(tmp_path, constrained
             assert row["phase"] == "goal_decomposition" and saved["total_tokens_used"] == 25
             assert saved["total_cost_usd"] == row["cost"] and saved["total_cost_usd"] > 0
             assert extra["research_lite_plan"]["steps"] == [STEP]
+            context = extra["research_lite_plan"]["context"]
+            assert context["decision"] == "admitted" and context["output_tokens"] == first["max_tokens"]
         else:
             assert f"Current plan:\n  1. {STEP}" in prompts(provider.requests[1])
             assert "observations were compared" in report.read_text()
+
+
+def test_over_context_plan_is_skipped_without_an_attempt_and_recovers_as_skipped(tmp_path):
+    provider = Script()
+    provider.answer = lambda _body: "Recorded the observed values."
+    with replacement.serve(provider) as endpoint:
+        root, env, command = study(tmp_path, endpoint)
+        profile = tmp_path / "wairu.toml"
+        original = profile.read_text()
+        profile.write_text(original + "\n[wairu.context]\nmax_context_tokens=32\n")
+        report = root / "report.md"
+        result = subprocess.run([*command, "--depth", "medium", "--max-iterations", "1", "--output", str(report)],
+                                cwd=root, env=env, capture_output=True, text=True, timeout=35)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Research planning skipped. Prompt exceeds the configured input cap" in result.stdout
+        assert len(provider.requests) == 1 and not provider.failures
+        extra = checkpoint(env)["extra"]
+        assert "darwin_model_attempts" not in extra
+        skipped = extra["research_lite_plan"]
+        assert skipped["steps"] == [] and skipped["context"]["decision"] == "input_cap"
+        assert skipped["context"]["input_tokens"] > 32 and skipped["context"]["output_tokens"] == 0
+
+        status = subprocess.run([*CLI, "--config", str(profile), "status", "--fly", "--json"], cwd=root, env=env,
+                                capture_output=True, text=True, timeout=25)
+        assert status.returncode == 0, status.stdout + status.stderr
+        assert json.loads(status.stdout)["research_planning_context"] == skipped["context"]
+        assert TOPIC not in status.stdout
+
+        profile.write_text(original)
+        resumed = subprocess.run([*command, "--resume", "--max-iterations", "2"], cwd=root, env=env,
+                                 capture_output=True, text=True, timeout=35)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert len(provider.requests) == 2 and checkpoint(env)["extra"]["research_lite_plan"] == skipped
+        assert all("Current plan:" not in prompts(request) for request in provider.requests)
 
 
 def test_lite_does_not_resend_an_interrupted_planning_request(tmp_path):

@@ -674,15 +674,22 @@ async def _run_autonomous(
 
         try:
             if research and auto_decompose and use_wairu_solver:
-                from wairu.sessions.research_run import read_lite_research_plan
+                from wairu.sessions.research_run import (
+                    LITE_RESEARCH_PLAN, describe_lite_planning_context, read_lite_research_plan, seal_lite_research_plan,
+                )
 
-                if (steps := read_lite_research_plan(previous_extra, session.session_id)) is not None:
-                    session.use_research_plan(steps)
+                if (plan := read_lite_research_plan(previous_extra, session.session_id)) is not None:
+                    session.use_research_plan(plan["steps"])
                 elif attempts is not None and attempts.started:
                     console.print("[yellow]Previous research planning attempt has no saved plan. Continuing the study.[/yellow]")
                 elif iteration == 0 and max_iterations > 0:
                     attempts = FlyDarwinAttempts(state_mgr, Path.cwd(), session.session_id, engine="lite")
-                    steps, planning_usage = await session.plan_lite_research(attempts)
+                    steps, planning_usage, skipped_context = await session.plan_lite_research(attempts)
+                    if skipped_context is not None:
+                        await state_mgr.checkpoint(extra={
+                            LITE_RESEARCH_PLAN: seal_lite_research_plan(session.session_id, [], context=skipped_context),
+                        })
+                        console.print(f"Research planning skipped. {describe_lite_planning_context(skipped_context)}", markup=False)
                     session.use_research_plan(steps)
                     total_cost += planning_usage["budget_cost_usd"] or 0.0
                     if planning_usage["model_attempts"]:

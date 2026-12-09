@@ -102,9 +102,13 @@ An interrupted study continues with its saved evidence and remaining limits.
 If a new study fails during runtime startup, fix the profile and repeat its
 original launch command. Wairu records the study and its effective engine
 before goal planning and session hooks.
-Medium and deep studies in Lite use one planning request on the selected
-model under the study budget. Resume reuses a saved plan and continues past
-an unconfirmed planning attempt without repeating it.
+Medium and deep studies in Lite can make one planning request on the selected
+model under the study budget. The local context check uses
+`[wairu.context].max_context_tokens` and the model's known window. The planning
+output cap uses `[context_management].reserved_response_tokens` when positive.
+`wairu status --fly` shows the recorded context decision and token limits
+without revealing the prompt. Resume reuses a saved plan or skip decision and
+continues past an unconfirmed planning attempt without repeating it.
 When `wairu status --fly` shows `research_delivery_ready`, the same command
 finishes delivery offline. To continue after exporting a partial receipt,
 pass a fresh path with `--evidence-output`.
