@@ -170,12 +170,14 @@ class DarwinStop(BaseException):
 
 
 class _MeteredDarwinProvider:
-    def __init__(self, provider: Any, usage: DarwinUsage, instance: str | None, request: Any, phase: str):
+    def __init__(self, provider: Any, usage: DarwinUsage, instance: str | None, request: Any, phase: str,
+                 *, checkpoint_result: Callable[[Any], dict] | None = None):
         self._provider = provider
         self._usage = usage
         self._instance = instance
         self._request = request
         self._phase = phase
+        self._checkpoint_result = checkpoint_result
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
@@ -208,7 +210,10 @@ class _MeteredDarwinProvider:
                                              phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure,
                                              usage_currency=getattr(self._provider, "usage_cost_currency", None))
                 if checkpoint is not None:
-                    await checkpoint.finish(number, record)
+                    if response is not None and failure is None and self._checkpoint_result is not None:
+                        await checkpoint.finish(number, record, extra=self._checkpoint_result(response))
+                    else:
+                        await checkpoint.finish(number, record)
                     self._usage.checkpointed = len(self._usage.records)
                 await self._usage.save_attempts()
             except Exception as exc:

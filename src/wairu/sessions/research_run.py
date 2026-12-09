@@ -4,6 +4,27 @@ from pathlib import Path
 
 from wairu.sessions.journal import contract_digest
 
+LITE_RESEARCH_PLAN = "research_lite_plan"
+
+
+def seal_lite_research_plan(session_id: str, steps: list[str]) -> dict:
+    record = {"version": 1, "session": session_id, "steps": steps}
+    return {**record, "digest": contract_digest(record)}
+
+
+def read_lite_research_plan(extra: dict, session_id: str) -> list[str] | None:
+    saved = extra.get(LITE_RESEARCH_PLAN)
+    if saved is None:
+        return None
+    if not isinstance(saved, dict) or set(saved) != {"version", "session", "steps", "digest"}:
+        raise ValueError("Invalid saved Lite research plan.")
+    steps = saved["steps"]
+    if ((saved["version"], saved["session"]) != (1, session_id)
+            or not isinstance(steps, list) or not all(isinstance(step, str) and step for step in steps)
+            or saved != seal_lite_research_plan(session_id, steps)):
+        raise ValueError("Invalid saved Lite research plan.")
+    return steps
+
 
 def research_plan(
     *, topic: str, goal: str, provider: str | None, model: str | None, auto_decompose: bool,

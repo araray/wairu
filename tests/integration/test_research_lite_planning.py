@@ -1,0 +1,143 @@
+"""Qualify the Lite study planner through the installed CLI."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from threading import Event
+
+import pytest
+
+from benchmarks import replacement
+from tests.integration.test_repl_route_picker import Script
+
+CLI = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+TOPIC = "Compare the recorded measurements"
+STEP = "Verify the figures against the primary source"
+
+
+def study(tmp_path, endpoint):
+    env, _ = replacement.configure("wairu", tmp_path, endpoint)
+    env["NO_PROXY"] = "127.0.0.1"
+    root = tmp_path / "workspace"
+    root.mkdir()
+    profile = tmp_path / "wairu.toml"
+    profile.write_text(profile.read_text() + '\n[wairu.solver]\nstrategy="reactive"\n')
+    command = [*CLI, "--config", str(profile), "research", TOPIC, "--engine", "lite"]
+    return root, env, command
+
+
+def checkpoint(env):
+    [saved] = Path(env["XDG_DATA_HOME"], "wairu", "state", "fly").glob("*.json")
+    return json.loads(saved.read_bytes())
+
+
+def prompts(request):
+    return "\n".join(row["content"] for row in request["body"]["messages"] if isinstance(row.get("content"), str))
+
+
+@pytest.mark.parametrize("constrained", [False, True])
+def test_lite_plan_is_visible_and_uses_the_research_budget(tmp_path, constrained):
+    provider = Script()
+    provider.answer = lambda _body: (
+        json.dumps([{"description": STEP}]) if len(provider.requests) == 1
+        else "The observations were compared. GOAL_COMPLETE"
+    )
+    with replacement.serve(provider) as endpoint:
+        root, env, command = study(tmp_path, endpoint)
+        report = root / "report.md"
+        result = subprocess.run(
+            [*command, "--depth", "medium", "--output", str(report), "--max-cost", "0.000000001" if constrained else "1"],
+            cwd=root, env=env, capture_output=True, text=True, timeout=40,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not provider.failures
+        assert len(provider.requests) == (1 if constrained else 2)
+        first = provider.requests[0]["body"]
+        assert not first.get("tools") and TOPIC in prompts(provider.requests[0])
+        if constrained:
+            saved = checkpoint(env)
+            extra = saved["extra"]
+            row, = extra["darwin_model_attempts"]["recent"]
+            assert row["phase"] == "goal_decomposition" and row["total_tokens"] == 25
+            assert saved["total_cost_usd"] == row["cost"] and saved["total_cost_usd"] > 0
+            assert extra["research_lite_plan"]["steps"] == [STEP]
+        else:
+            assert f"Current plan:\n  1. {STEP}" in prompts(provider.requests[1])
+            assert "observations were compared" in report.read_text()
+
+
+def test_lite_does_not_resend_an_interrupted_planning_request(tmp_path):
+    provider = Script()
+    waiting, release = Event(), Event()
+
+    def answer(_body):
+        if len(provider.requests) != 1:
+            return "Continued from the recorded checkpoint. GOAL_COMPLETE"
+
+        def hold():
+            waiting.set()
+            release.wait(25)
+            return json.dumps([{"description": STEP}])
+
+        return hold
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        root, env, command = study(tmp_path, endpoint)
+        report = root / "report.md"
+        with subprocess.Popen([*command, "--depth", "medium", "--output", str(report)], cwd=root, env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                assert waiting.wait(20) and process.poll() is None
+                saved = checkpoint(env)
+                extra = saved["extra"]
+                row, = extra["darwin_model_attempts"]["recent"]
+                assert extra["execution_engine"] == "lite"
+                assert row["phase"] == "goal_decomposition" and row["outcome"] == "started"
+                assert "research_lite_plan" not in extra
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                release.set()
+                process.communicate(timeout=5)
+        resumed = subprocess.run([*command, "--resume"], cwd=root, env=env, capture_output=True, text=True, timeout=35)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert "Previous research planning attempt has no saved plan" in resumed.stdout
+        assert len(provider.requests) == 2 and not provider.failures
+        assert "Current plan" not in prompts(provider.requests[1])
+        assert "Continued from the recorded checkpoint" in report.read_text()
+
+
+def test_lite_recovers_the_plan_committed_with_its_provider_usage(tmp_path):
+    provider = Script()
+    provider.answer = lambda _body: (
+        json.dumps([{"description": STEP}]) if len(provider.requests) == 1
+        else "Used the recovered plan. GOAL_COMPLETE"
+    )
+    launcher = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+
+finish = FlyDarwinAttempts.finish
+async def cut(*args, **kwargs):
+    await finish(*args, **kwargs)
+    os._exit(86)
+FlyDarwinAttempts.finish = cut
+main()
+"""
+    with replacement.serve(provider) as endpoint:
+        root, env, command = study(tmp_path, endpoint)
+        report = root / "report.md"
+        killed = subprocess.run([sys.executable, "-c", launcher, *command[3:], "--depth", "medium", "--output", str(report)],
+                                cwd=root, env=env, capture_output=True, text=True, timeout=35)
+        assert killed.returncode == 86, killed.stdout + killed.stderr
+        saved = checkpoint(env)
+        assert saved["extra"]["research_lite_plan"]["steps"] == [STEP] and saved["total_tokens_used"] == 25
+        assert not report.exists() and len(provider.requests) == 1
+        resumed = subprocess.run([*command, "--resume"], cwd=root, env=env, capture_output=True, text=True, timeout=35)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert len(provider.requests) == 2 and not provider.failures
+        assert f"Current plan:\n  1. {STEP}" in prompts(provider.requests[1])
+        assert "Used the recovered plan" in report.read_text()

@@ -93,8 +93,9 @@ def read_fly_attempts(extra: dict, workspace: str, session_id: str) -> dict | No
 class FlyDarwinAttempts:
     """Checkpoint each adapter start and its observed usage under the Fly lease."""
 
-    def __init__(self, manager, workspace, session_id, extra=None):
+    def __init__(self, manager, workspace, session_id, extra=None, *, engine="darwin"):
         self._manager = manager
+        self._engine = engine
         self._lock = asyncio.Lock()
         self._identity = {"version": 1, "workspace": str(workspace.resolve()), "session": session_id}
         self._snapshot = {**self._identity, "started": 0, "unmetered": 0, "recent": []}
@@ -129,7 +130,7 @@ class FlyDarwinAttempts:
             await self._save({**self._snapshot, "started": number, "unmetered": self.unmetered + 1, "recent": recent})
             return number
 
-    async def finish(self, number, record):
+    async def finish(self, number, record, *, extra=None):
         from wairu.sessions.darwin_stream import DarwinStop
 
         async with self._lock:
@@ -142,14 +143,15 @@ class FlyDarwinAttempts:
             row = {**recent[-1], "outcome": "unconfirmed", **fields}
             unmetered = self.unmetered - (tokens > 0 or cost is not None)
             snapshot = {**self._snapshot, "unmetered": unmetered, "recent": [*recent[:-1], row]}
-            await self._save(snapshot, tokens=tokens, cost=cost or 0.0)
+            await self._save(snapshot, tokens=tokens, cost=cost or 0.0, extra=extra)
 
-    async def _save(self, snapshot, *, tokens=0, cost=0.0):
+    async def _save(self, snapshot, *, tokens=0, cost=0.0, extra=None):
         from wairu.sessions.darwin_stream import DarwinStop
 
         try:
             await self._manager.checkpoint(
-                session_id=self._identity["session"], extra={"execution_engine": "darwin", FLY_ATTEMPTS: snapshot},
+                session_id=self._identity["session"],
+                extra={**(extra or {}), "execution_engine": self._engine, FLY_ATTEMPTS: snapshot},
                 tokens_used=tokens, cost_usd=cost,
             )
         except Exception as exc:

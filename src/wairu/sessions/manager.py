@@ -1023,29 +1023,25 @@ class AutonomousSession:
             if self._goal_store_path is not None:
                 goal_store_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             store = GoalStore(str(goal_store_path))
-            # Pass LLMCore as llm_provider so goal decomposition can work
-            self._goal_manager = GoalManager(
-                storage=store,
-                llm_provider=self._llmcore,
-            )
+            settings = self._load_runtime_config().get("autonomous", {}).get("goals")
+            options = {"storage": store, "prompt_registry": self._grimoire_prompt_registry}
+            if settings:
+                from llmcore.config.autonomous_config import GoalsAutonomousConfig
+
+                self._goal_manager = GoalManager.from_config(GoalsAutonomousConfig.model_validate(settings), **options)
+            else:
+                self._goal_manager = GoalManager(**options)
             await self._goal_manager.initialize()
             if self._goal_store_path is not None:
                 stored_goals = await self._goal_manager.get_all_goals()
                 if any(goal.parent_id is None and goal.description == self.goal for goal in stored_goals):
                     return
 
-            # Set the primary goal.  Auto-decomposition (an LLM call per
-            # sub-goal) is off by default for fly, and enabled by `wairu
-            # research` for medium/deep depths via self.auto_decompose.
+            # Fly admits its planning calls against the study checkpoint and
+            # budget. Goal initialization only records the primary goal.
             try:
-                await self._goal_manager.set_primary_goal(
-                    self.goal,
-                    auto_decompose=self.auto_decompose,
-                )
-                logger.info(
-                    "GoalManager: primary goal set (auto_decompose=%s)",
-                    self.auto_decompose,
-                )
+                await self._goal_manager.set_primary_goal(self.goal, auto_decompose=False)
+                logger.info("GoalManager: primary goal set")
             except TypeError:
                 # Older GoalManager.set_primary_goal() may not accept
                 # auto_decompose kwarg — fall back to basic set
@@ -1058,6 +1054,53 @@ class AutonomousSession:
             logger.debug("GoalManager not available (llmcore.autonomous not installed)")
         except Exception as e:
             logger.info(f"GoalManager init skipped: {e}")
+
+    async def plan_lite_research(self, attempts) -> tuple[list[str], dict]:
+        """Generate one tool-free research plan through the admitted model route."""
+        from llmcore.models import Message, Role
+
+        from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, _MeteredDarwinProvider
+        from wairu.sessions.research_run import LITE_RESEARCH_PLAN, seal_lite_research_plan
+
+        usage = DarwinUsage(tally=self.get_usage_tally(), admission=lambda: self._admit_darwin(usage.summary()),
+                            max_model_attempts=1, fly_attempts=attempts)
+        steps: list[str] = []
+        try:
+            remaining = usage.admit()
+            goals = self._goal_manager
+            provider = self._llmcore.get_provider(self.provider)
+            model = self.model or provider.default_model
+            instance = self._llmcore._provider_manager.configured_name(provider, preferred=self.provider)
+
+            def checkpoint_plan(response):
+                nonlocal steps
+                try:
+                    content = provider.extract_response_content(response)
+                    steps = [goal.description for goal in goals.parse_decomposition(content)]
+                except Exception as exc:
+                    logger.warning("Research planning returned an invalid plan (%s)", type(exc).__name__)
+                return {LITE_RESEARCH_PLAN: seal_lite_research_plan(self.session_id, steps)}
+
+            transport = _MeteredDarwinProvider(
+                provider, usage, instance, None, "goal_decomposition", checkpoint_result=checkpoint_plan,
+            )
+            messages = [Message(role=Role(row["role"]), content=row["content"])
+                        for row in goals.decomposition_messages(self.goal)]
+            async with asyncio.timeout(remaining):
+                await transport.chat_completion(model=model, context=messages, stream=False)
+        except DarwinStop as stop:
+            if stop.reason not in ("cost_limit", "deadline"):
+                raise
+        except Exception as exc:
+            logger.warning("Research planning could not produce a plan (%s)", type(exc).__name__)
+
+        summary = usage.summary()
+        self._total_cost += summary["budget_cost_usd"] or 0.0
+        return steps, summary
+
+    def use_research_plan(self, steps: list[str]) -> None:
+        """Carry a saved plan into the Lite iteration prompt."""
+        self._plan = steps.copy()
 
     async def _init_context_synthesizer(self) -> None:
         """Initialize ContextSynthesizer with goal, recent and semantic sources.

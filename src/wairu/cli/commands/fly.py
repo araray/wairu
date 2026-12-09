@@ -444,10 +444,10 @@ async def _run_autonomous(
                 console.print("[yellow]Cost limit reached. Raise --max-cost to continue.[/yellow]")
                 return
         if resume_state is not None and FLY_ATTEMPTS in previous_extra:
-            if execution_engine != "darwin" or not resume_session_id:
-                raise ValueError("Resume Darwin usage with its original engine and session.")
-            attempts = FlyDarwinAttempts(state_mgr, Path.cwd(), resume_session_id, previous_extra)
-            console.print(f"[dim]Restored Darwin usage · {attempts.started} prior attempts · "
+            if (execution_engine != "darwin" and not (execution_engine == "lite" and research)) or not resume_session_id:
+                raise ValueError("Resume model usage with its original engine and session.")
+            attempts = FlyDarwinAttempts(state_mgr, Path.cwd(), resume_session_id, previous_extra, engine=execution_engine)
+            console.print(f"[dim]Restored {execution_engine.capitalize()} usage · {attempts.started} prior attempts · "
                           f"{attempts.unmetered} without usage[/dim]")
             if resume_state.total_cost_usd >= max_cost:
                 console.print("[yellow]Cost limit reached[/yellow]")
@@ -673,6 +673,20 @@ async def _run_autonomous(
             )
 
         try:
+            if research and auto_decompose and use_wairu_solver:
+                from wairu.sessions.research_run import read_lite_research_plan
+
+                if (steps := read_lite_research_plan(previous_extra, session.session_id)) is not None:
+                    session.use_research_plan(steps)
+                elif attempts is not None and attempts.started:
+                    console.print("[yellow]Previous research planning attempt has no saved plan. Continuing the study.[/yellow]")
+                elif iteration == 0 and max_iterations > 0:
+                    attempts = FlyDarwinAttempts(state_mgr, Path.cwd(), session.session_id, engine="lite")
+                    steps, planning_usage = await session.plan_lite_research(attempts)
+                    session.use_research_plan(steps)
+                    total_cost += planning_usage["budget_cost_usd"] or 0.0
+                    if planning_usage["model_attempts"]:
+                        pricing_available = planning_usage["budget_cost_usd"] is not None
             if _use_darwin_streaming(session):
                 # F4: live streaming cognitive loop ([wairu.darwin]
                 # streaming=true, the default for the opt-in darwin engine).
