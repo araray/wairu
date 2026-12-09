@@ -91,9 +91,10 @@ Flags that imply recording: `--require-check`, `--swarm`,
 | `goal ACTION` | Legacy goals, or verified conversation goals with `--session`. | `run AT --session S --rounds N --route R --budget B`, `watch --session S [--json]` |
 | `daemon ACTION` | Background service: `start`, `stop`, `pause`, `resume`, `status`, `logs`, `systemd`. | `--goal`, `--worktree-handoffs`, `--workflow-schedules` |
 
-If `wairu status --fly` shows `completion_ready`, run `wairu fly GOAL --resume`
-with the original goal and profile in the same workspace. Darwin displays the
-saved answer offline and clears the checkpoint.
+Resume Fly with `wairu fly GOAL --resume` using the original goal, profile and
+workspace. Omitting `--engine` or passing `--engine auto` reuses the saved engine.
+When `wairu status --fly` shows `completion_ready`, resume displays the saved
+Darwin answer offline and clears the checkpoint.
 
 ### Inspect and recover recorded work
 
