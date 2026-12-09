@@ -191,6 +191,32 @@ class TestFlyCheckpointHelpers:
         assert kwargs["extra"]["stop_reason"] == "max_iterations"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("goal", "engine", "error"),
+    [("Write a different report", None, "original goal"), ("Finish the report", "darwin", "original engine")],
+)
+async def test_fly_resume_validates_a_legacy_checkpoint_before_runtime(tmp_path, monkeypatch, goal, engine, error):
+    from wairu.cli.commands.fly import _create_state_manager, _run_autonomous
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    manager = _create_state_manager()
+    await manager.checkpoint(
+        session_id="legacy-fly", iteration=2, phase="stopped",
+        goal_snapshot={"description": "Finish the report"},
+        extra={"execution_engine": "lite"},
+    )
+    before = manager.path.read_bytes()
+    with patch("wairu.sessions.manager.SessionManager") as sessions, pytest.raises(ValueError, match=error):
+        await _run_autonomous(
+            goal=goal, config=None, provider=None, model=None, engine=engine, resume=True,
+            max_iterations=3, max_hours=1, max_cost=1, dry_run=False,
+        )
+    sessions.assert_not_called()
+    assert manager.path.read_bytes() == before
+
+
 class TestSessionStateRestore:
     """Tests shared autonomous state restoration used by fly and daemon."""
 

@@ -1225,7 +1225,7 @@ def fly(
     resume: bool = typer.Option(
         False,
         "--resume",
-        help="Resume the previous autonomous checkpoint or display a saved completed Darwin answer.",
+        help="Resume the checkpoint for the original goal or display its saved completed Darwin answer.",
     ),
     skip_unknown_effect: str | None = typer.Option(
         None, "--skip-unknown-effect", help="Skip this unresolved Darwin invocation after reviewing its effects.",

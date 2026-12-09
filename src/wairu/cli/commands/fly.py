@@ -41,6 +41,8 @@ from wairu.tui.components import display_error
 
 logger = logging.getLogger(__name__)
 console = Console()
+_GOAL_DIGEST = "checkpoint_goal_digest"
+_GOAL_PREVIEW_CHARS = 200
 
 # ── Think-block stripping ─────────────────────────────────────
 # Reasoning models (Qwen, DeepSeek-R1, etc.) wrap internal
@@ -353,7 +355,8 @@ async def _run_autonomous(
     session_manager = None
     session = None
     heartbeat = None
-    state_mgr = _create_state_manager(config_path=config)
+    goal_digest = contract_digest({"goal": goal})
+    state_mgr = _create_state_manager(config_path=config, goal_digest=goal_digest)
     resume_state = None
     execution_engine = _resolve_execution_engine(engine, early_config, config)
     warm_up_enabled = _resolve_warm_up(warm_up, early_config, config)
@@ -377,9 +380,14 @@ async def _run_autonomous(
                     saved_workspace = previous_extra.get("checkpoint_workspace")
                     if saved_workspace is not None and saved_workspace != str(Path.cwd().resolve()):
                         raise ValueError("Resume this Fly checkpoint in its original workspace.")
+                    _validate_resume_goal(prev_state, previous_extra, goal, goal_digest)
                     resume_state = prev_state
-                    if not engine:
-                        execution_engine = previous_extra.get("execution_engine") or execution_engine
+                    saved_engine = previous_extra.get("execution_engine")
+                    if saved_engine and saved_engine != "auto":
+                        explicit_engine = (engine.strip().lower() or "lite") if engine else "auto"
+                        if explicit_engine not in ("auto", saved_engine):
+                            raise ValueError("Resume this Fly checkpoint with its original engine.")
+                        execution_engine = saved_engine
                     if completion_ready:
                         await _publish_saved_darwin_completion(
                             state_mgr, prev_state, goal, execution_engine, dry_run, skip_unknown_effect,
@@ -1034,6 +1042,21 @@ def _string_or_none(value: Any) -> str | None:
     return str(value)
 
 
+def _validate_resume_goal(state: Any, extra: dict[str, Any], goal: str, digest: str) -> None:
+    if _GOAL_DIGEST in extra:
+        if extra[_GOAL_DIGEST] != digest:
+            raise ValueError("Resume this Fly checkpoint with its original goal.")
+        return
+
+    # Older checkpoints only saved the display preview, and early Darwin
+    # effect checkpoints could be written before that preview existed.
+    snapshot = getattr(state, "goal_snapshot", None)
+    if isinstance(snapshot, dict):
+        preview = snapshot.get("description")
+        if isinstance(preview, str) and preview and goal[:_GOAL_PREVIEW_CHARS] != preview:
+            raise ValueError("Resume this Fly checkpoint with its original goal.")
+
+
 async def _checkpoint_autonomous_state(
     state_mgr: Any,
     *,
@@ -1070,7 +1093,7 @@ async def _checkpoint_autonomous_state(
             phase=phase,
             solver=solver.mode.value if solver else None,
             goal_snapshot={
-                "description": goal[:200],
+                "description": goal[:_GOAL_PREVIEW_CHARS],
                 "status": result_data.get("goal_status", "in_progress"),
             },
             extra=extra,
@@ -1719,6 +1742,8 @@ def _create_heartbeat(
 
 def _create_state_manager(
     config_path: Optional[Path] = None,
+    *,
+    goal_digest: str | None = None,
 ) -> Any:
     """Create a StateManager for checkpoint/recovery.
 
@@ -1730,6 +1755,7 @@ def _create_state_manager(
 
     Args:
         config_path: Optional path to TOML config file.
+        goal_digest: Full goal identity to pin on each Fly save.
 
     Returns:
         Configured StateManager, or None.
@@ -1747,6 +1773,8 @@ def _create_state_manager(
 
             async def save(self) -> None:
                 self.state.extra["checkpoint_workspace"] = workspace
+                if goal_digest is not None and self.state.extra.setdefault(_GOAL_DIGEST, goal_digest) != goal_digest:
+                    raise ValueError("Resume this Fly checkpoint with its original goal.")
                 save_fly_checkpoint(self.path, self.state.to_dict())
 
         return FlyStateManager(state_path=fly_checkpoint_path(config_path))

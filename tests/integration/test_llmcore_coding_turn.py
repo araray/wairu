@@ -1297,9 +1297,10 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
             .replace('thinking="disabled"', 'responses_api="never"') + (
             f'\n[autonomous.state]\npath={json.dumps(str(state))}\n'
         ))
-        command = [str(entry), "--config", str(profile), "fly", "Private fixture prompt. Inspect the source.",
-                   "--engine", "darwin", "--provider", provider, "--model", model,
-                   "--max-iterations", "3", "--no-warm-up"]
+        goal = "Private fixture prompt. " + "Inspect the fixture source. " * 8 + "Include the lavender ledger."
+        launch = [str(entry), "--config", str(profile), "fly"]
+        options = ["--provider", provider, "--model", model, "--max-iterations", "3", "--no-warm-up"]
+        command = [*launch, goal, "--engine", "darwin", *options]
 
         def inspect_checkpoint(workspace=tmp_path):
             before = state.read_bytes()
@@ -1356,16 +1357,31 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
         assert refused.returncode != 0 and "original workspace" in refused.stdout + refused.stderr
         assert len(script.requests) == 2 and state.read_text() == saved_text
 
-        def resume(limit):
-            result = subprocess.run([*command, "--resume", "--max-cost", str(limit)], cwd=tmp_path, env=env,
+        if fee is None:
+            changed = goal.replace("Include", "Discard")
+            assert goal[:200] == changed[:200]
+            refused = subprocess.run(
+                [*launch, changed, "--engine", "darwin", *options, "--resume", "--max-cost", str(observed_cost)],
+                cwd=tmp_path, env=env,
+                capture_output=True, text=True, timeout=12,
+            )
+            assert refused.returncode != 0 and "original goal" in refused.stdout + refused.stderr
+            assert len(script.requests) == 2 and state.read_text() == saved_text
+        digest = saved["extra"]["checkpoint_goal_digest"]
+        assert digest not in json.dumps(stopped)
+
+        def resume(limit, engine="darwin"):
+            selected = [*launch, goal, "--engine", engine, *options]
+            result = subprocess.run([*selected, "--resume", "--max-cost", str(limit)], cwd=tmp_path, env=env,
                                     capture_output=True, text=True, timeout=25)
             assert result.returncode == 0, (result.stdout, result.stderr)
             assert "Restored Darwin usage" in result.stdout and "Cost limit reached" in result.stdout
 
-        resume(observed_cost)
+        resume(observed_cost, engine="auto")
         assert len(script.requests) == 2
         resume(observed_cost * 1.5)
         assert len(script.requests) == 3
+        assert goal in json.dumps(script.requests[-1]["body"])
 
     resumed = json.loads(state.read_text())
     checkpoint = resumed["extra"]["darwin_model_attempts"]
@@ -1373,6 +1389,7 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
     assert resumed["total_cost_usd"] == pytest.approx(2 * observed_cost)
     assert resumed["total_tokens_used"] == 2 * tokens
     assert (checkpoint["started"], checkpoint["unmetered"]) == (3, 1)
+    assert resumed["extra"]["checkpoint_goal_digest"] == digest
     assert [row["outcome"] for row in checkpoint["recent"]] == ["completed", "unconfirmed", "completed"]
     assert not script.failures
 
@@ -1474,8 +1491,12 @@ def test_fly_darwin_recovers_effect_checkpoint_after_process_death(tmp_path, mon
 
     from wairu.cli.main import app
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+    from wairu.sessions.journal import contract_digest
 
     provider, config = darwin_provider
+    goal = "Recover the local report."
+    # Preserve coverage for an effect checkpoint written by an older Fly.
+    goal_digest = contract_digest({"goal": goal}) if crash_point != "after" else ""
     state = tmp_path / "fly.json"
     config.write_text(config.read_text() + f"\n[autonomous.state]\npath={json.dumps(str(state))}\n")
     tool_name = "write_file"
@@ -1507,7 +1528,7 @@ from wairu.sessions.darwin_stream import DarwinUsage, build_darwin_tool_handler
 from wairu.sessions.mutation_preview import compute_mutation_preview
 
 async def main():
-    state = _create_state_manager(Path(sys.argv[1]))
+    state = _create_state_manager(Path(sys.argv[1]), goal_digest=sys.argv[6] or None)
     effects = DarwinEffectCheckpoint(state, Path.cwd(), "recovered-fly")
     async def write(path, content):
         with Path(path).open("a") as file:
@@ -1552,11 +1573,13 @@ async def main():
 asyncio.run(main())
 """
     process = subprocess.run(
-        [sys.executable, "-c", script, str(config), crash_point, tool_name, json.dumps(arguments), json.dumps(earlier)],
+        [sys.executable, "-c", script, str(config), crash_point, tool_name,
+         json.dumps(arguments), json.dumps(earlier), goal_digest],
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, cwd=tmp_path, capture_output=True, timeout=35,
     )
     assert process.returncode == 86, process.stderr.decode()
     saved = json.loads(state.read_text())
+    assert saved["extra"].get("checkpoint_goal_digest", "") == goal_digest
     marker = saved["extra"]["darwin_effect"]
     assert marker["state"] == {"after": "succeeded", "shell-exit": "failed"}.get(crash_point, "started")
     archived = saved["extra"]["darwin_effect_history"]
@@ -1569,7 +1592,7 @@ asyncio.run(main())
     assert "private fixture argument" not in state.read_text()
     assert "private earlier fixture" not in state.read_text()
 
-    command = ["--config", str(config), "fly", "Recover the local report.", "--engine", "darwin",
+    command = ["--config", str(config), "fly", goal, "--engine", "darwin",
                "--provider", "fixture", "--model", "review-model", "--max-iterations", "6" if earlier else "3",
                "--no-warm-up"]
     unresolved = crash_point in {"during", "earlier-effects"}
@@ -1582,6 +1605,13 @@ asyncio.run(main())
     assert marker["signature"] not in status.output and "file_edit" not in status.output
     assert state.read_bytes() == before
     provider.chat_completion.assert_not_awaited()
+    if crash_point in {"during", "post-image"}:
+        changed = [*command[:3], "Write a different report.", *command[4:]]
+        flags = ["--skip-unknown-effect", marker["id"]] if unresolved else []
+        refused = CliRunner().invoke(app, [*changed, "--resume", *flags])
+        assert refused.exit_code != 0 and "original goal" in refused.output
+        assert state.read_bytes() == before
+        provider.chat_completion.assert_not_awaited()
     if unresolved:
         for flags in ([], ["--resume"], ["--resume", "--skip-unknown-effect", "e" * 32]):
             refused = CliRunner().invoke(app, [*command, *flags])
