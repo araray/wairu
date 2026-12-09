@@ -48,7 +48,7 @@ import stat
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.plugins.workspace import open_canonical_file, write_new_private_file
@@ -61,6 +61,9 @@ from wairu.sessions.tool_routes import (
     record_media_provider_call,
     tool_model_card,
 )
+
+if TYPE_CHECKING:
+    from wairu.sessions.journal import JournalWriter
 
 logger = logging.getLogger(__name__)
 
@@ -425,6 +428,11 @@ class MediaPlugin(WairuPlugin):
     )
     async def transcribe(self, path: str) -> dict[str, Any]:
         """Transcribe a local audio file via the provider STT API."""
+        return await self._transcribe(path)
+
+    async def _transcribe(self, path: str, dictation: JournalWriter | None = None) -> dict[str, Any]:
+        from wairu.sessions.speech_usage import begin_dictation, finish_dictation
+
         configured_route = None
         if (value := self.config.get("transcription_route")) is not None:
             instance, _, model = value.partition(":") if isinstance(value, str) else (None, None, None)
@@ -448,6 +456,13 @@ class MediaPlugin(WairuPlugin):
         except (FileNotFoundError, ValueError) as exc:
             return {"status": "error", "error": str(exc)}
 
+        if dictation is not None and configured_route is not None:
+            try:
+                await begin_dictation(dictation, configured_route)
+            except (OSError, sqlite3.Error):
+                logger.warning("Could not record the dictation dispatch")
+                dictation = None
+
         try:
             result = await provider.transcribe_audio(
                 audio_path, **({"model": model} if configured_route is not None else {}),
@@ -460,6 +475,11 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"transcription failed: {exc}"}
 
+        if dictation is not None:
+            try:
+                await finish_dictation(dictation, getattr(result, "usage", None))
+            except (OSError, sqlite3.Error):
+                logger.warning("Could not record the dictation completion")
         record_media_provider_call("transcribe", pname, result, configured_route=configured_route)
         report = {
             "status": "success",
@@ -480,7 +500,7 @@ class MediaPlugin(WairuPlugin):
             report["segments"] = [segment.model_dump(mode="json", exclude_none=True) for segment in result.segments]
         return report
 
-    async def transcribe_draft(self, source: Path) -> str:
+    async def transcribe_draft(self, source: Path, *, usage: JournalWriter | None = None) -> str:
         """Send a stable workspace recording through the explicit speech route."""
         if not self._enabled:
             raise ValueError("Enable the Wairu media plugin to transcribe a draft")
@@ -490,7 +510,7 @@ class MediaPlugin(WairuPlugin):
         with TemporaryDirectory(prefix="wairu-dictation-") as temporary:
             recording = Path(temporary) / f"recording{suffix}"
             await asyncio.to_thread(write_new_private_file, recording, data)
-            result = await self.transcribe(str(recording))
+            result = await self._transcribe(str(recording), usage)
         if result["status"] == "success":
             return result["text"]
         reason = result.get("reason") or result.get("error") or ""

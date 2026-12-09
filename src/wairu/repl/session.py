@@ -4067,6 +4067,8 @@ class REPLSession:
     async def transcribe_draft_audio(self, source: Path) -> str:
         from wairu.plugins.builtin.media import MediaPlugin
         from wairu.repl.source_quotes import resolve_draft_path
+        from wairu.sessions.journal import JournalWriter, default_journal
+        from wairu.sessions.speech_usage import DICTATION_USAGE
         from wairu.workspace_instructions import instruction_scope
 
         registry = self._plugin_registry
@@ -4077,7 +4079,8 @@ class REPLSession:
         workspace, _ = instruction_scope(directory)
         allowed = tuple(directory / Path(root).expanduser() for root in self.draft_file_roots())
         path, _ = await asyncio.to_thread(resolve_draft_path, workspace, directory, allowed, source)
-        return await plugin.transcribe_draft(path)
+        usage = JournalWriter(default_journal(), str(directory), self.session_id, DICTATION_USAGE)
+        return await plugin.transcribe_draft(path, usage=usage)
 
     def _build_budget_watcher(self) -> Optional[Any]:
         """Build the ``[wairu.budget]`` watcher (F12); ``None`` = disabled.

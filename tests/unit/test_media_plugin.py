@@ -407,6 +407,66 @@ class TestOcrTranscribe:
             await plugin.transcribe_draft(recording)
         assert len(sent) == 1
 
+    async def test_dictation_usage_keeps_native_counts_and_unconfirmed_calls(self, monkeypatch, tmp_path):
+        import asyncio
+
+        from llmcore.media import MediaUsage
+
+        from wairu.repl.usage_stats import usage_rows
+        from wairu.sessions import speech_usage
+        from wairu.sessions.journal import JournalWriter, SessionJournal
+
+        recording = tmp_path / "personal recording.wav"
+        recording.write_bytes(b"RIFF\x10\x00\x00\x00WAVEdata")
+        journal = SessionJournal(tmp_path / "journal")
+        monkeypatch.setattr(speech_usage, "default_journal", lambda: journal)
+        monkeypatch.chdir(tmp_path)
+        parent = "test-dictation"
+        scopes = (str(tmp_path.resolve()), parent, speech_usage.DICTATION_USAGE)
+
+        reports = iter((
+            MediaUsage("fakeprov", "mini", basis="tokens", input_tokens=58, output_tokens=17,
+                       input_audio_tokens=58, input_text_tokens=0, raw={"raw": "PRIVATE"}),
+            MediaUsage("fakeprov", "mini", basis="per_second", seconds=1.5),
+            None,
+        ))
+
+        class SpeechProvider(FakeProvider):
+            async def transcribe_audio(self, path, *, model):
+                usage = next(reports, False)
+                if usage is False:
+                    raise asyncio.CancelledError
+                return SimpleNamespace(text="PRIVATE", model=model, duration_seconds=0.5, usage=usage)
+
+        class Client(FakeLLMCore):
+            def get_available_providers(self):
+                return ["speech"]
+
+        plugin = await _make_plugin(Client(SpeechProvider()), {"transcription_route": "speech:mini"})
+        for _ in range(3):
+            assert await plugin.transcribe_draft(recording, usage=JournalWriter(journal, *scopes)) == "PRIVATE"
+        with pytest.raises(asyncio.CancelledError):
+            await plugin.transcribe_draft(recording, usage=JournalWriter(journal, *scopes))
+        with pytest.raises((ValueError, FileNotFoundError)):
+            await plugin.transcribe_draft(tmp_path / "missing.wav", usage=JournalWriter(journal, *scopes))
+
+        reopened = SessionJournal(tmp_path / "journal")
+        monkeypatch.setattr(speech_usage, "default_journal", lambda: reopened)
+        monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: reopened)
+        report = dict(await usage_rows(SimpleNamespace(get_session_info=lambda: {"session_id": parent}), "recorded"))
+        assert report["Dictation speech"] == "speech:mini · 3/4 completed · 2/4 with provider usage"
+        assert report["Dictation audio input"] == "58 tokens · 1/4 reports"
+        assert report["Dictation text input"] == "0 tokens · 1/4 reports"
+        assert report["Dictation output"] == "17 tokens · 1/4 reports"
+        assert report["Dictation billed audio"] == "1.5 s · 1/4 reports"
+        assert "Dictation total" not in report
+        assert not speech_usage.dictation_usage_rows(scopes[0], "another-conversation")
+        assert not speech_usage.dictation_usage_rows("/another-workspace", parent)
+        streams = reopened.streams(scopes[0], scopes[2])
+        assert sorted(stream["tail"] for stream in streams) == [1, 2, 2, 2]
+        stored = str([reopened.events(scopes[0], scopes[2], stream["id"]) for stream in streams])
+        assert "PRIVATE" not in stored and recording.name not in stored
+
 
 # ---------------------------------------------------------------------------
 # Generation (write, approval-gated)

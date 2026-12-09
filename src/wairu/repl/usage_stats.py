@@ -41,6 +41,8 @@ class TerminalActivity:
 
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Load independent saved-history and live dispatch counters."""
+    from wairu.sessions.speech_usage import dictation_usage_rows
+
     fields = args.split()
     if fields and fields[0].casefold() == "workspace":
         from wairu.sessions.journal import default_journal
@@ -143,7 +145,12 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     if scope == "recorded":
         client = getattr(session, "_llmcore", None)
         parent = _text(session.get_session_info().get("session_id"))
-        return await _recorded_conversation_rows(str(Path.cwd().resolve()), parent, client, include_related_usage=True) or [
+        workspace = str(Path.cwd().resolve())
+        coding, speech = await asyncio.gather(
+            _recorded_conversation_rows(workspace, parent, client, include_related_usage=True),
+            asyncio.to_thread(dictation_usage_rows, workspace, parent),
+        )
+        return (coding or []) + speech or [
             ("Journaled conversation", "No recorded coding turns in this workspace conversation"),
         ]
 
@@ -167,13 +174,14 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         saved_id = _saved_session_id(session)
         darwin_id = f"repl-darwin-{parent}" if isinstance(parent, str) and parent else None
         workspace = str(Path.cwd().resolve())
-        lite, darwin, coding, swarm, provider_tools, councils = await asyncio.gather(
+        lite, darwin, coding, swarm, provider_tools, councils, speech = await asyncio.gather(
             _read_session(client, saved_id),
             _read_session(client, darwin_id if darwin_id != saved_id else None),
             asyncio.to_thread(_saved_coding_rows, workspace, _text(parent)),
             asyncio.to_thread(_saved_swarm_rows, workspace, _text(parent)),
             _saved_provider_tool_rows(workspace, _text(parent), client),
             asyncio.to_thread(_saved_council_rows, workspace, _text(parent)),
+            asyncio.to_thread(dictation_usage_rows, workspace, _text(parent)),
         )
         if lite_calls := _conversation_calls(lite):
             rows.extend(_saved_usage_rows("Saved conversation", lite_calls, client))
@@ -190,6 +198,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         rows.extend(swarm)
         rows.extend(provider_tools)
         rows.extend(councils)
+        rows.extend(speech)
     rows.extend(live)
     if budget:
         rows.extend(await _workspace_budget_rows(budget))
