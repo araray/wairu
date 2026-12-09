@@ -104,7 +104,8 @@ def managed_council(tmp_path, monkeypatch):
                 if source := completion.get("limit_source"):
                     message["metadata"] = {"limit_source": source}
                 return completion["http_status"], {"error": message}, completion.get("headers")
-            brief = json.loads(body["messages"][-1]["content"])
+            engine_reply = completion.get("engine_reply")
+            brief = {} if engine_reply else json.loads(body["messages"][-1]["content"])
             if check := completion.get("check_brief"):
                 check(brief)
             if completion.get("require_citation_instruction"):
@@ -130,7 +131,7 @@ def managed_council(tmp_path, monkeypatch):
             output = json.dumps(ballot)
             if model == CRITIC and completion.get("source_ballots"):
                 output = f"```json\n{output}\n```"
-            output = completion.get("output", output)
+            output = engine_reply(body) if engine_reply else completion.get("output", output)
             finish_reason = completion.get("finish_reason", "stop")
             generation = f"gen-council-fixture-{len(generations) + 1}"
             generations[generation] = model
@@ -192,7 +193,8 @@ def managed_council(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("cut", ["accounting_pending", "settled_before_publication"])
-async def test_managed_participant_recovers_original_training_reply(tmp_path, managed_council, monkeypatch, cut):
+@pytest.mark.parametrize("engine", ["lite", "darwin"])
+async def test_managed_participant_recovers_original_training_reply(tmp_path, managed_council, monkeypatch, cut, engine):
     import sqlite3
     import subprocess
 
@@ -238,13 +240,24 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
     profile = tmp_path / "council.toml"
     with profile.open("a") as config:
         config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+        config.write('\n[wairu.coordination.participants]\ndarwin_planning_mode="first"\ndarwin_max_model_attempts=2\n')
 
     def check_brief(brief):
         assert set(brief) == {"task", "artifact_excerpt"}
         assert brief["artifact_excerpt"].rstrip() == excerpt
 
-    completion.update(output=json.dumps({"lesson": lesson, "quote": "Verify the rollback fixture"}),
-                      check_brief=check_brief, canonical={MODEL: CANONICAL})
+    answer = json.dumps({"lesson": lesson, "quote": "Verify the rollback fixture"})
+    completion["canonical"] = {MODEL: CANONICAL}
+    if engine == "darwin":
+        def engine_reply(wire):
+            assert excerpt in wire["messages"][-1]["content"] and not wire.get("tools")
+            if any("This hosted run has no tools" in row["content"] for row in wire["messages"][:-1]):
+                return f"Final Answer: {answer}"
+            return "Plan:\n1. Check the original rollback requirement."
+
+        completion["engine_reply"] = engine_reply
+    else:
+        completion.update(output=answer, check_brief=check_brief)
     journal = default_journal()
     workspace = str(tmp_path.resolve())
     host = ConversationParticipants(journal, workspace, "managed-training")
@@ -255,9 +268,7 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
         with journal.transaction() as db:
             space, = db.execute("SELECT id FROM semantiscan_persona_spaces").fetchone()
         invitation = f"invite reviewer persona:{persona.persona_id} --route router-fixture:{MODEL} --budget {budget}"
-        with pytest.raises(ValueError, match="require the Lite engine"):
-            await participants_command(session, f"{invitation} --engine darwin --memory {space}")
-        invited = await participants_command(session, f"{invitation} --memory {space}")
+        invited = await participants_command(session, f"{invitation} --engine {engine} --memory {space}")
         assert "managed OpenRouter" in invited
         operation = "d" * 32
         command = f"memory extract-git {space} @reviewer guide.md --commit {commit} --lines 2:2 --op {operation}"
@@ -285,17 +296,30 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
     try:
         await reopened.initialize()
         recovery = await participants_command(reopened, f"recover {request_id}")
-        assert "Created proposal" in recovery and "USD 0.000000357" in recovery
+        if engine == "darwin" and cut == "accounting_pending":
+            assert "phase ready" in recovery
+            assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+            assert "/participants recover " + request_id + " --continue" in recovery
+            recovery = await participants_command(reopened, f"recover {request_id} --continue")
+        expected_nusd = 714 if engine == "darwin" else 357
+        assert "Created proposal" in recovery and f"USD 0.{expected_nusd:09d}" in recovery
         count = len(calls)
         assert await participants_command(reopened, f"recover {request_id}") == recovery
         assert len(calls) == count
     finally:
         await reopened.cleanup()
-    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
-    assert calls.count(("GET", "/api/v1/generation")) == (2 if cut == "accounting_pending" else 1)
+    phases = 2 if engine == "darwin" else 1
+    assert calls.count(("POST", "/api/v1/chat/completions")) == phases
+    assert calls.count(("GET", "/api/v1/generation")) == phases + int(cut == "accounting_pending")
     reply = host.snapshot().outcomes[request_id]
-    assert reply["completion_recovered"] and reply["charged_nusd"] == 357
-    assert reply["openrouter_spend"]["billed_model"] == CANONICAL
+    assert reply["completion_recovered"] and reply["charged_nusd"] == expected_nusd
+    if engine == "darwin":
+        assert [charge["phase"] for charge in reply["managed_phase_charges"]] == ["cognitive.plan", "cognitive.think"]
+        assert len({charge["attempt"] for charge in reply["managed_phase_charges"]}) == 2
+        assert reply["usage"] == {"prompt_tokens": 180, "completion_tokens": 40, "total_tokens": 220,
+                                  "token_source": "provider"}
+    else:
+        assert reply["openrouter_spend"]["billed_model"] == CANONICAL
     with journal.transaction() as db:
         pending, = owner_participant_memory(db, workspace, space).current()
         assert pending.state == "proposed" and pending.text == lesson
@@ -303,8 +327,8 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
     spend = invoke("budget", "show", budget, "--attempts", "--by-workload")
     assert spend.exit_code == 0, spend.output
     report = json.loads(spend.output)
-    assert report["settled"] == 357 and report["held"] == 0
-    assert report["workloads"]["participant"]["attempts"] == 1
+    assert report["settled"] == expected_nusd and report["held"] == 0
+    assert report["workloads"]["participant"]["attempts"] == phases
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])

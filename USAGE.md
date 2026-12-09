@@ -7146,7 +7146,7 @@ conversation reopens the recorded outcome without a fresh model call.
 When its status is unconfirmed, inspect the original request under
 `/participants history`.
 
-To use OpenRouter for a Lite participant, configure an exact
+To use OpenRouter for a participant, configure an exact
 `guarded_endpoint` on the provider instance and invite with
 `--route INSTANCE:MODEL`. The invitation pins the endpoint quote and
 the output allowance from its budget. Wairu publishes a reply or
@@ -7155,6 +7155,14 @@ waits for accounting or the terminal closes before publication, run
 `/participants recover REQUEST_ID` in the original conversation.
 This checks the saved completion and charge without sending another
 inference request. The history view shows request IDs.
+
+Use `--engine darwin` on the invitation to request Darwin advice. Wairu
+uses the invitation's Darwin phase limit and confirms each phase's
+charge independently. A recovery can inspect accounting and replay
+saved phases. When it reports `phase ready`, add `--continue` to
+authorize the next untouched phase under the original cap. If a phase
+already has a charge but its reply is unconfirmed, the original charge
+stays visible and recovery leaves the phase unresolved.
 
 Lessons derived from replies informed by persona memory retain the exact source revisions
 admitted to the reply, including inherited sources. Correcting, expiring,

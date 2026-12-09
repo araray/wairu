@@ -72,6 +72,8 @@ class ParticipantState:
     suspended: set = field(default_factory=set)
     requests: dict = field(default_factory=dict)
     request_sequences: dict = field(default_factory=dict)
+    managed_phase_starts: dict = field(default_factory=dict)
+    managed_phase_returns: dict = field(default_factory=dict)
     outcomes: dict = field(default_factory=dict)
     memory_admissions: dict = field(default_factory=dict)
     calls: Counter = field(default_factory=Counter)
@@ -134,6 +136,10 @@ class ConversationParticipants:
                 state.requests[body["request_id"]] = body
                 state.request_sequences[body["request_id"]] = event["seq"]
                 state.calls[body["membership_id"]] += 1
+            elif event["kind"] == "participant.phase_started" and "budget_owner" in body:
+                state.managed_phase_starts[(body["request_id"], body["model_call"])] = (event["seq"], body)
+            elif event["kind"] == "participant.phase_returned" and "budget_owner" in body:
+                state.managed_phase_returns[(body["request_id"], body["model_call"])] = body
             elif event["kind"] in {"participant.replied", "participant.discussion_slot_skipped"}:
                 state.outcomes[body["request_id"]] = body
             elif event["kind"] == "participant.memory_admitted":
@@ -163,9 +169,11 @@ class ConversationParticipants:
         alias = participant_alias(alias)
         if engine not in ("lite", "darwin") or (engine == "darwin") != (engine_descriptor is not None):
             raise ValueError("A Darwin participant needs its hosted engine descriptor.")
-        if seat.openrouter_quote and (engine != "lite" or not seat.destination_revision
-                                     or seat.openrouter_quote["output_limit"] != limits["output_tokens"]):
-            raise ValueError("Managed OpenRouter participants need a pinned Lite route and output allowance.")
+        if seat.openrouter_quote:
+            if not seat.destination_revision or seat.openrouter_quote["output_limit"] != limits["output_tokens"]:
+                raise ValueError("Managed OpenRouter participants need a pinned route and output allowance.")
+            if engine == "darwin" and engine_descriptor.get("recovery") != "phase_prefix":
+                raise ValueError("Managed OpenRouter Darwin requires a replayable advice engine.")
         if shared_lessons and memory_space is None:
             raise ValueError("Choose a persona memory space for the lessons you share.")
         with self.journal.transaction(write=True) as db:
@@ -360,6 +368,25 @@ class ConversationParticipants:
         if state.active(member["alias"], self.clock()) != member:
             raise ValueError(f"The invitation for @{member['alias']} has closed.")
 
+    @staticmethod
+    def _instructions(member, call):
+        system = member["system"]
+        if "training" in call:
+            system += "\n\n" + TRAINING_INSTRUCTIONS
+        if call.get("assistant_call"):
+            system += "\n\nThe main assistant asked this question under the owner's consultation grant. Answer as an adviser."
+        if "patch_review" in call:
+            from wairu.sessions.participant_review import REVIEW_INSTRUCTIONS
+
+            system += "\n\n" + REVIEW_INSTRUCTIONS
+        if "discussion_id" in call:
+            from wairu.sessions.participant_discussion import DISCUSSION_INSTRUCTIONS, DISCUSSION_SOURCE_INSTRUCTIONS
+
+            system += "\n\n" + DISCUSSION_INSTRUCTIONS
+            if call.get("source_evidence_sha256"):
+                system += "\n\n" + DISCUSSION_SOURCE_INSTRUCTIONS
+        return system
+
     def permit(self, db, member, call):
         """Fence spend admission using the same SQLite transaction as reservation."""
         state = self._read(db)
@@ -443,11 +470,16 @@ class ConversationParticipants:
                 from wairu.sessions.openrouter_recovery import check_managed_text_charge
 
                 try:
-                    amount = check_managed_text_charge(
-                        BudgetLedger(self.journal, self.workspace), db, member["budget"], owner, member["seat"], record,
-                    )
-                    charge = {"openrouter_spend": record["openrouter_spend"], "charged_nusd": amount,
-                              "budget_owner": owner, "completion_recovered": record.get("completion_recovered", False)}
+                    if call.get("engine") == "darwin":
+                        from wairu.sessions.participant_darwin import verify_darwin_charges
+
+                        charge = verify_darwin_charges(self, db, state, member, call, record)
+                    else:
+                        amount = check_managed_text_charge(
+                            BudgetLedger(self.journal, self.workspace), db, member["budget"], owner, member["seat"], record,
+                        )
+                        charge = {"openrouter_spend": record["openrouter_spend"], "charged_nusd": amount,
+                                  "budget_owner": owner, "completion_recovered": record.get("completion_recovered", False)}
                 except (KeyError, TypeError, ValueError):
                     status = "budget_unconfirmed"
             if status == "returned":
@@ -480,7 +512,11 @@ class ConversationParticipants:
                 message = stage_training_reply(db, self, member, call, message)
             self._append(db, state, f"reply/{key}", "participant.replied", message)
             if owner:
-                BudgetLedger(self.journal, self.workspace).discard_text_completions(db, member["budget"], owner)
+                ledger = BudgetLedger(self.journal, self.workspace)
+                if call.get("engine") == "darwin":
+                    ledger.discard_text_completions(db, member["budget"], f"{owner}/phase/", by_prefix=True)
+                else:
+                    ledger.discard_text_completions(db, member["budget"], owner)
             if status == "returned" and (turn := call.get("delivery_turn")):
                 from wairu.sessions.participant_inbox import enqueue_participant_input
 
@@ -505,6 +541,14 @@ class ConversationParticipants:
             **({"training": training} if training is not None else {}),
         ))
 
+        if darwin and call.get("budget_owner"):
+            if interrupted is not None:
+                await drain_write(asyncio.to_thread(self.finish, member, call, {"status": "cancelled"}))
+                raise interrupted
+            return await self._execute_managed_darwin(
+                client, member, call, check_persona=check_persona, allow_new=True, recovering=False,
+            )
+
         def admit(db):
             self.permit(db, member, call)
             check_persona()
@@ -528,24 +572,7 @@ class ConversationParticipants:
                 attempt_limit=limits["darwin_max_model_attempts"] if darwin else 1, check_admission=admit,
             )
             brief = await asyncio.to_thread(self._brief, call, member)
-            system = member["system"]
-            if training is not None:
-                system += "\n\n" + TRAINING_INSTRUCTIONS
-            if call.get("assistant_call"):
-                system += "\n\nThe main assistant asked this question under the owner's consultation grant. Answer as an adviser."
-            if patch_review is not None:
-                from wairu.sessions.participant_review import REVIEW_INSTRUCTIONS
-
-                system += "\n\n" + REVIEW_INSTRUCTIONS
-            if discussion is not None:
-                from wairu.sessions.participant_discussion import (
-                    DISCUSSION_INSTRUCTIONS,
-                    DISCUSSION_SOURCE_INSTRUCTIONS,
-                )
-
-                system += "\n\n" + DISCUSSION_INSTRUCTIONS
-                if call.get("source_evidence_sha256"):
-                    system += "\n\n" + DISCUSSION_SOURCE_INSTRUCTIONS
+            system = self._instructions(member, call)
             seat = Seat.from_record(member["seat"])
             options = {
                 "output_limit": min(limits["output_tokens"], guard.output_limit),
@@ -590,7 +617,36 @@ class ConversationParticipants:
             raise interrupted
         return reply
 
-    async def recover_managed(self, client, request_id, *, check_persona):
+    async def _execute_managed_darwin(self, client, member, call, *, check_persona, allow_new, recovering):
+        from wairu.sessions.participant_darwin import WAITING, run_managed_darwin
+
+        work = partial(run_managed_darwin, self, client, member, call, check_persona=check_persona, allow_new=allow_new)
+        commands = [f"leave/{member['membership_id']}"]
+        if discussion := call.get("discussion_id"):
+            commands.append(f"stop/{discussion}")
+        try:
+            record = await run_participant_work(self, commands, member["limits"].get("discussion_stop_poll_ms"), work)
+            if record is None:
+                record = {"status": "invitation_closed"}
+            if record["status"] in WAITING:
+                return _managed_pending(member, call, status=record["status"])
+            if record["status"] == "returned":
+                await asyncio.to_thread(check_persona)
+                record["completion_recovered"] = recovering
+        except asyncio.CancelledError:
+            if not recovering:
+                await drain_write(asyncio.to_thread(self.finish, member, call, {"status": "cancelled"}))
+            raise
+        except (ValueError, OSError, sqlite3.Error):
+            if recovering:
+                raise
+            record = {"status": "failed"}
+        reply, interrupted = await drain_write(asyncio.to_thread(self.finish, member, call, record))
+        if interrupted is not None:
+            raise interrupted
+        return reply
+
+    async def recover_managed(self, client, request_id, *, check_persona, allow_new=False):
         """Look up and publish the original managed reply without resending inference."""
         from wairu.sessions.openrouter_recovery import OpenRouterReconciliationError, read_managed_text_reply
 
@@ -598,11 +654,18 @@ class ConversationParticipants:
         call = state.requests.get(request_id)
         if not call or not (owner := call.get("budget_owner")):
             raise ValueError("Choose the ID of a managed participant request from this conversation.")
+        if allow_new and call.get("engine") != "darwin":
+            raise ValueError("--continue applies to managed Darwin participant requests.")
         if reply := state.outcomes.get(request_id):
             return reply
         member = state.invitations[call["membership_id"]]
         if state.active(member["alias"], self.clock()) != member:
             return await asyncio.to_thread(self.finish, member, call, {"status": "invitation_closed"})
+        if call.get("engine") == "darwin":
+            return await self._execute_managed_darwin(
+                client, member, call, check_persona=partial(check_persona, member),
+                allow_new=allow_new, recovering=True,
+            )
         await asyncio.to_thread(check_persona, member)
         seat = Seat.from_record(member["seat"])
         ledger = BudgetLedger(self.journal, self.workspace)

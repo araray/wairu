@@ -1,11 +1,12 @@
 """Host-mediated Darwin execution for isolated coordination advice."""
 
 import asyncio
+import inspect
 
 from wairu.sessions.journal import contract_digest
 
 
-def participant_engine(client, name):
+def participant_engine(client, name, *, replayable=False):
     if name == "lite":
         return None
     if name != "darwin":
@@ -13,13 +14,17 @@ def participant_engine(client, name):
     describe = getattr(client, "describe_hosted_advice_engine", None)
     if not callable(describe) or not callable(getattr(client, "run_hosted_advice_engine", None)):
         raise ValueError("The installed llmcore does not support host-governed Darwin advice.")
+    if replayable:
+        if "replayable" not in inspect.signature(describe).parameters:
+            raise ValueError("Install an llmcore build with replayable Darwin advice.")
+        return describe(name, replayable=True)
     return describe(name)
 
 
 async def run_darwin_advice(client, descriptor, question, seat, brief, system, limits, request, phase_event):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused, AdviceModelReply
 
-    if participant_engine(client, "darwin") != descriptor:
+    if participant_engine(client, "darwin", replayable=descriptor.get("recovery") == "phase_prefix") != descriptor:
         return "engine_changed", ""
     attempts = 0
 

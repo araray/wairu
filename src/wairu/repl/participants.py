@@ -40,7 +40,7 @@ _HELP = (
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]\n"
     "Add --share-lesson LESSON_ID@REV for each reviewed lesson to share with this conversation.\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION\n"
-    "/participants recover REQUEST_ID\n"
+    "/participants recover REQUEST_ID [--continue]\n"
     "/participants suspend @NAME | resume @NAME | leave @NAME\n"
     "/participants review @NAME [--veto]\n"
     "/participants use [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION\n"
@@ -126,7 +126,6 @@ async def _invite(session, participants, arguments):
     client = _client(session)
     limits = _limits(session)
     engine = selections.get("--engine", limits["engine"])
-    descriptor = await asyncio.to_thread(participant_engine, client, engine)
     runtime = _runtime(session)
     bound = await asyncio.to_thread(bind_coordination_role, runtime, runtime.grimoire, selector, "conversation")
     role = bound.descriptor
@@ -143,8 +142,9 @@ async def _invite(session, participants, arguments):
         client, [seat], None, balance["output_token_limit"], requested_limit=limits["output_tokens"],
     )
     (seat,) = seats
-    if seat.openrouter_quote and engine != "lite":
-        raise ValueError("Managed OpenRouter participant invitations require the Lite engine.")
+    descriptor = await asyncio.to_thread(
+        participant_engine, client, engine, replayable=engine == "darwin" and bool(seat.openrouter_quote),
+    )
     seat = await asyncio.to_thread(seat.pin, client, limits["output_tokens"], bind_destinations=True)
     system = runtime.render_system("wairu/participants/advice") + "\n\n" + bound.instructions
     persona = persona_receipt(bound)["persona"]
@@ -173,11 +173,15 @@ def _reply_text(result):
         detail = f"{label} · {result['status'].replace('_', ' ')} · {result['request_id']}"
         if result.get("recoverable"):
             detail += f"\nUse /participants recover {result['request_id']} to check the original reply."
+        if result["status"] == "phase_ready":
+            detail += f"\nUse /participants recover {result['request_id']} --continue to run the next phase."
         return detail
     suffix = "\n[Reply clipped at the admitted limit]" if result["truncated"] else ""
     if (amount := result.get("charged_nusd")) is not None:
         dollars, nanos = divmod(amount, 1_000_000_000)
         suffix += f"\nManaged OpenRouter charge · USD {dollars}.{nanos:09d}"
+    if phases := result.get("managed_phase_charges"):
+        suffix += "\nSettled phases · " + " · ".join(row["phase"].removeprefix("cognitive.") for row in phases)
     if result.get("delivery_state") == "queued":
         suffix += "\nAdvice queued for the main assistant's next request."
     elif result.get("delivery_state") == "saved":
@@ -668,11 +672,13 @@ async def participants_command(session, arguments):
         count = await asyncio.to_thread(deliver)
         return f"Queued {count} participant replies." if count else "Those replies are already queued or delivered."
     if verb == "recover":
-        if not _MEMORY_ID.fullmatch(rest.strip()):
-            raise ValueError("Use /participants recover REQUEST_ID from /participants history.")
+        fields = rest.split()
+        if not fields or not _MEMORY_ID.fullmatch(fields[0]) or fields[1:] not in ([], ["--continue"]):
+            raise ValueError("Use /participants recover REQUEST_ID [--continue] from /participants history.")
         catalog = persona_catalog(_runtime(session))
         reply = await participants.recover_managed(
-            session._llmcore, rest.strip(), check_persona=lambda member: check_participant_persona(catalog, member),
+            session._llmcore, fields[0], allow_new=len(fields) == 2,
+            check_persona=lambda member: check_participant_persona(catalog, member),
         )
         return _reply_text(reply)
 

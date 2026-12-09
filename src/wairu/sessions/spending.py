@@ -917,14 +917,20 @@ class BudgetLedger:
                 ORDER BY e.seq DESC LIMIT 1""", (stream, self.workspace, owner),
             ).fetchone()
         elif kind == "participant":
+            parent, phase_marker, ordinal = request.partition("/phase/")
+            if phase_marker:
+                ordinal = ordinal.removesuffix("/")
+                command, event_kind = f"phase/{parent}/{ordinal}/started", "participant.phase_started"
+            else:
+                command, event_kind = request, "participant.asked"
             opening = db.execute(
                 """SELECT e.seq FROM events e JOIN streams s ON s.id=e.stream
                 WHERE e.stream=? AND s.workspace=? AND s.category='conversation-participants'
-                AND e.kind='participant.asked' AND e.command=?
+                AND e.kind=? AND e.command=?
                 AND json_extract(e.body,'$.budget_owner')=?
                 AND NOT EXISTS (SELECT 1 FROM events f WHERE f.stream=e.stream AND f.command IN (
-                    'reply/' || e.command, 'leave/' || json_extract(e.body,'$.membership_id')))""",
-                (stream, self.workspace, request, owner),
+                    'reply/' || ?, 'leave/' || json_extract(e.body,'$.membership_id')))""",
+                (stream, self.workspace, event_kind, command, owner, parent),
             ).fetchone()
         else:
             return False
