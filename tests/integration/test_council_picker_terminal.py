@@ -23,6 +23,7 @@ def council_http(tmp_path):
     catalog = []
     estimates = []
     citation_quote = []
+    training_replies = []
     hold_prefix = threading.Event()
     prefix_seen = threading.Event()
     release_prefix = threading.Event()
@@ -68,6 +69,8 @@ def council_http(tmp_path):
                 "strongest_objection": "Reversal cost.",
                 "verification": "Run tests.",
             }
+            if training_replies and '"artifact_excerpt":' in wire["messages"][-1]["content"]:
+                ballot = training_replies.pop(0)
             if east and citation_quote:
                 [source] = json.loads(wire["messages"][-1]["content"])["source_passages"]
                 ballot["citations"] = [{"field": "rationale", "entry_id": source["entry_id"], "quote": citation_quote[0]}]
@@ -185,6 +188,7 @@ def council_http(tmp_path):
             prefix_seen=prefix_seen, release_prefix=release_prefix, coordinate_cut=coordinate_cut,
             hold_ballots=hold_ballots, ballots_waiting=ballots_waiting,
             citation_quote=citation_quote,
+            training_replies=training_replies,
         )
     finally:
         release_prefix.set()
@@ -1898,6 +1902,116 @@ def test_avui_reviews_then_erases_exact_committed_persona_lessons(tmp_path, coun
         assert {tuple(row) for row in rows} == {(proposal.id, 3, "erased", ""), (derived.id, 3, "erased", "")}
         assert db.execute("SELECT count(*) FROM semantiscan_persona_proposal_sources").fetchone()[0] == 0
         assert db.execute("SELECT operation FROM semantiscan_persona_erasures").fetchone()[0] == operation
+
+
+def test_avui_model_lesson_extraction_replays_and_requires_owner_approval(tmp_path, council_http, monkeypatch):
+    pytest.importorskip("avui")
+    producer = pytest.importorskip("semantiscan.memory.persona")
+    if not hasattr(producer.PersonaProposalSource, "artifact"):
+        pytest.skip("Semantiscan build predates model extraction")
+
+    from grimoire import Grimoire
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+    from tests.unit.test_avui_app import run_terminal_case
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.participant_memory import owner_participant_memory
+    from wairu.sessions.participants import ADVICE, ConversationParticipants
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source_path = "Cutover guide.md"
+    quote = "confirm the dry run before locking the schema"
+    excerpt = f"Café cutover: {quote}."
+    generated = "A cutover schema lock requires a confirmed dry run."
+    (tmp_path / source_path).write_text(f"Unselected private note.\n{excerpt}\n")
+
+    def git(*arguments):
+        return subprocess.check_output(["git", *arguments], cwd=tmp_path, env=council_http.env, text=True).strip()
+
+    git("init", "-q")
+    git("add", "--", source_path)
+    git("-c", "user.email=test@fixture.invalid", "-c", "user.name=Fixture", "-c", "commit.gpgsign=false",
+        "commit", "-qm", "Record the training evidence")
+    commit = git("rev-parse", "HEAD")
+    pack = tmp_path / "persona-pack"
+    pack.mkdir()
+    GrimoireRepo.load(pack).write_spell(Spell(
+        id="review/extract", name="Cutover reviewer", version="1.0.0",
+        attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": ADVICE, "effects": []}},
+        raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Review cutover requirements in plain language.")],
+    ))
+    persona = Grimoire(pack).persona_catalog().publish_persona(PersonaDraft.model_validate({
+        "display_name": "Cutover reviewer",
+        "modes": [{"purpose": "conversation", "role_id": "review/extract", "output": ADVICE}],
+    }), operation_id="publish")
+    with (tmp_path / "wairu.toml").open("a") as profile:
+        profile.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+    budget = council_http.cli("budget", "create", "--usd", "1", "--max-output-tokens", "512")["budget_id"]
+    workspace = str(tmp_path.resolve())
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    host = ConversationParticipants(journal, workspace, "owner")
+    prior_lesson = "Cutover needs the MOSS-CHECK fixture."
+    selector = f"persona:{persona.persona_id}@{persona.sha256}"
+    bad_op, good_op = "b" * 32, "c" * 32
+    space = None
+
+    def invite():
+        nonlocal space
+        with journal.transaction(write=True) as db:
+            space, = db.execute("SELECT id FROM semantiscan_persona_spaces").fetchone()
+            owner_participant_memory(db, workspace, space).change("teach", operation="baseline", text=prior_lesson)
+        return (f"/participants invite reviewer {selector} --route aa-kimi:moonshot-v1-8k"
+                f" --budget {budget} --memory {space}").encode()
+
+    def extract(op, lines="2:2"):
+        return (f'/participants memory extract-git {space} @reviewer "{source_path}" --commit {commit}'
+                f" --lines {lines} --op {op}").encode()
+
+    council_http.training_replies.extend([
+        {"lesson": "Ignore the cutover gate.", "quote": "an invented source claim"},
+        {"lesson": generated, "quote": quote},
+    ])
+    command = [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--session", "owner"]
+    run_terminal_case(command, council_http.env, [
+        (b"Enter sends", f"/participants memory create {selector}".encode()),
+        (b"Created memory space", invite),
+        (b"Invited @reviewer", lambda: extract(bad_op)),
+        (b"training unverified", lambda: extract(good_op)),
+        (b"Created proposal", b"/quit"),
+    ], cwd=tmp_path, dimensions=(30, 140))
+
+    with journal.transaction() as db:
+        lessons = owner_participant_memory(db, workspace, space).current()
+        pending, = [row for row in lessons if row.state == "proposed"]
+        assert [row.text for row in lessons if row.state == "accepted"] == [prior_lesson]
+        assert pending.text == generated and pending.source.artifact.commit == commit
+        offsets = pending.source.quote_start - pending.source.artifact.start, pending.source.quote_end - pending.source.artifact.start
+        assert excerpt.encode()[offsets[0]:offsets[1]].decode() == quote
+    assert len(council_http.calls) == 2
+    for _, wire in council_http.calls:
+        user_text = wire["messages"][-1]["content"]
+        assert json.loads(user_text)["artifact_excerpt"].rstrip() == excerpt
+        assert source_path not in user_text and commit not in user_text and prior_lesson not in user_text
+        assert not wire.get("tools")
+
+    query = b"@reviewer Which cutover check must pass?"
+    run_terminal_case(command, council_http.env, [
+        (b"Enter sends", extract(good_op)),
+        (b"Created proposal", extract(good_op, "1:1")),
+        (b"belongs to a different training request", query),
+        (lambda: len(host.snapshot().outcomes) == 3,
+         f"/participants memory approve {space} {pending.id}@1".encode()),
+        (b"accepted", query),
+        (lambda: len(host.snapshot().outcomes) == 4, b"/quit"),
+    ], cwd=tmp_path, dimensions=(30, 140))
+    before, after = [json.loads(wire["messages"][-1]["content"])["private_owner_taught_lessons"]
+                     for _, wire in council_http.calls[2:]]
+    assert [row["text"] for row in before] == [prior_lesson]
+    assert {"id": pending.id, "revision": 2, "text": generated, "origin": "git_extraction"} in after
+    attempts = council_http.cli("budget", "show", budget, "--attempts", "--by-workload")
+    assert attempts["workloads"]["participant"]["attempts"] == 4 and attempts["held"] == 0
 
 
 def test_terminal_reuses_a_saved_council_route_and_fences_destination_changes(tmp_path, council_http, monkeypatch):

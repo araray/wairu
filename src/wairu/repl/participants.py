@@ -58,6 +58,7 @@ _MEMORY_HELP = (
     "/participants memory teach SPACE_ID [--op ID] TEXT\n"
     "/participants memory propose SPACE_ID REPLY_ID [--lines FIRST:LAST] [--op ID]\n"
     "/participants memory propose-git SPACE_ID PATH --commit COMMIT --lines FIRST:LAST [--op ID]\n"
+    "/participants memory extract-git SPACE_ID @NAME PATH --commit COMMIT --lines FIRST:LAST [--op ID]\n"
     "/participants memory approve SPACE_ID LESSON_ID@REV [--op ID]\n"
     "/participants memory decline SPACE_ID LESSON_ID@REV [--op ID]\n"
     "/participants memory correct SPACE_ID LESSON_ID@REV [--op ID] TEXT\n"
@@ -167,6 +168,8 @@ def _reply_text(result):
         suffix += "\nAdvice queued for the main assistant's next request."
     elif result.get("delivery_state") == "saved":
         suffix += "\nAdvice saved. " + result["delivery_detail"]
+    if candidate := result.get("lesson_proposal"):
+        suffix += f"\nCreated proposal {candidate['id']}@{candidate['revision']} · review in /participants memory list."
     if lessons := result.get("memory_admitted"):
         label = "Shared lessons" if result["audience"] == "conversation" else "Recalled lessons"
         suffix += f"\n{label} · " + ", ".join(f"{item['id']}@{item['revision']}" for item in lessons)
@@ -274,7 +277,8 @@ async def _memory_command(session, participants, arguments):
             return f"Created memory space {space} for {persona.draft.display_name} in this workspace."
 
         return await asyncio.to_thread(create)
-    if (verb not in {"teach", "list", "correct", "withdraw", "erase", "propose", "propose-git", "approve", "decline"}
+    if (verb not in {"teach", "list", "correct", "withdraw", "erase", "propose", "propose-git", "extract-git",
+                     "approve", "decline"}
             or not _MEMORY_ID.fullmatch(scope)):
         raise ValueError(_MEMORY_HELP)
     if verb == "list" and not detail:
@@ -287,6 +291,8 @@ async def _memory_command(session, participants, arguments):
         return "\n".join(_memory_lesson_line(row) for row in rows) or "No lessons in this space yet."
     if verb == "list":
         raise ValueError(_MEMORY_HELP)
+    if verb == "extract-git":
+        return await _extract_git_lesson(session, participants, scope, detail)
     if verb == "propose-git":
         from wairu.sessions.council_sources import read_committed_passage, scan_evidence_in_thread
 
@@ -365,6 +371,55 @@ async def _memory_command(session, participants, arguments):
     return f"Lesson {changed.id}@{changed.revision} · {changed.state} · operation {operation}"
 
 
+async def _extract_git_lesson(session, host, space, detail):
+    from wairu.sessions.council_sources import read_committed_passage, scan_evidence_in_thread
+    from wairu.sessions.participant_memory import owner_participant_memory, persona_git_source
+    from wairu.sessions.participant_training import TRAINING_QUESTION, require_training_space, training_request_id
+
+    target, arguments = (detail.split(maxsplit=1) + ["", ""])[:2]
+    alias = participant_alias(target)
+    path, options, operation, lines = _memory_proposal_options(arguments, git=True)
+    commit = options["--commit"]
+    key = training_request_id(host, space, operation)
+
+    def current():
+        with host.journal.transaction() as db:
+            db.execute("BEGIN")
+            owner_participant_memory(db, host.workspace, space)
+            state = host._read(db)
+            if saved := state.requests.get(key):
+                source = saved.get("training", {}).get("source", {})
+                if (saved["alias"], source.get("path"), source.get("commit"),
+                    source.get("first_line"), source.get("last_line")) != (alias, path, commit, *lines):
+                    raise ValueError("This operation ID belongs to a different training request.")
+                return None, state.outcomes.get(key)
+            member = state.active(alias, host.clock())
+            if member is None:
+                raise ValueError(f"@{alias} has no active invitation.")
+            require_training_space(db, host, member, space)
+            return member, None
+
+    member, outcome = await asyncio.to_thread(current)
+    if member is None:
+        if outcome is None:
+            return f"Extraction {operation} · request {key} has no confirmed reply. Inspect /participants history."
+        return f"{_reply_text(outcome)}\nOperation {operation}"
+
+    maximum = min(_limits(session)["memory_lesson_max_bytes"], member["limits"]["memory_lesson_max_bytes"])
+    passage = await scan_evidence_in_thread(read_committed_passage, commit, path, lines,
+                                            config_path=session.config_path)
+    artifact = persona_git_source(passage, commit=commit, lines=lines, max_bytes=maximum)
+    training = {
+        "space": space, "operation": operation, "source": artifact.record(),
+        "excerpt": passage.text, "lesson_bytes": maximum,
+    }
+    catalog = persona_catalog(_runtime(session))
+    session._recorded_notice(f"Extracting a lesson with @{alias} · operation {operation}")
+    outcome = await host.ask(_client(session), member, TRAINING_QUESTION, training=training,
+                             check_persona=lambda: check_participant_persona(catalog, member))
+    return f"{_reply_text(outcome)}\nOperation {operation}"
+
+
 def _memory_lesson_line(row):
     line = f"{row.id}@{row.revision} · {row.state}"
     if source := getattr(row, "source", None):
@@ -376,6 +431,8 @@ def _memory_lesson_line(row):
                 line += f" · private · {len(source.lesson_pins)} source lessons"
             elif getattr(source, "lesson_pins", ()):
                 line += f" · shared · {len(source.lesson_pins)} source lessons"
+            if artifact := getattr(source, "artifact", None):
+                line += f" · Git {artifact.path}@{artifact.commit} lines {artifact.first_line}–{artifact.last_line}"
     return line + (f" · {row.text}" if row.text else "")
 
 

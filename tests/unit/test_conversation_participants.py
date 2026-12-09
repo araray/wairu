@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
@@ -613,6 +614,59 @@ def test_persona_proposal_uses_only_the_selected_visible_reply_and_owner_space(t
         assert staged.text == "Keep acceptance receipts.\n"
         assert staged.source.reply_sha256 == contract_digest(source)
         assert owner_participant_memory(db, workspace, space).rank("acceptance receipts", limit=2, max_bytes=160) == []
+
+
+def test_lesson_extraction_commits_with_the_reply_and_fences_an_invitation_revoked_in_flight(tmp_path):
+    producer = pytest.importorskip("semantiscan.memory.persona")
+    if not hasattr(producer.PersonaProposalSource, "artifact"):
+        pytest.skip("Semantiscan build predates model extraction")
+    from wairu.sessions.participant_training import TRAINING_QUESTION
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    host = ConversationParticipants(journal, workspace, "owner")
+    identity = {"id": "reviewer", "origin": "catalog", "revision": 1}
+    seat = Seat.from_spec("reviewer=fixture:model")
+    limits = {"max_members": 2, "ttl_seconds": 60, "calls": 2, "question_chars": 180, "response_chars": 200,
+              "memory_lesson_max_bytes": 200}
+    with journal.transaction(write=True) as db:
+        space = create_participant_memory(db, workspace, identity)
+    ordinary = host.invite("ordinary", identity, seat, "budget", "Advice.", limits)
+    member = host.invite("reader", identity, seat, "budget", "Advice.", limits, memory_space=space)
+    excerpt = "The gate is a vérified dry run."
+    payload = excerpt.encode()
+    artifact = producer.PersonaGitSource("guide.md", "a" * 40, "b" * 40, 1, 1, 0, len(payload), sha256(payload).hexdigest())
+    training = {"space": space, "operation": "e" * 32, "source": artifact.record(), "excerpt": excerpt, "lesson_bytes": 150}
+    with pytest.raises(ValueError, match="private invitation"):
+        host.start(ordinary, TRAINING_QUESTION, training=training)
+    call = host.start(member, TRAINING_QUESTION, training=training)
+    with pytest.raises(ValueError, match="unsettled"):
+        host.start(member, TRAINING_QUESTION, training=training)
+
+    record = {"status": "returned", "response": json.dumps({"lesson": "Verify the dry run.", "quote": "vérified dry run"})}
+    with journal.transaction(write=True) as db:
+        host.permit(db, member, call)
+        db.execute("""CREATE TRIGGER fail_training_commit BEFORE INSERT ON events
+            WHEN NEW.kind='participant.replied' BEGIN SELECT RAISE(ABORT,'injected reply failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="injected reply failure"):
+        host.finish(member, call, record)
+    assert host.snapshot().outcomes == {}
+    with journal.transaction(write=True) as db:
+        assert owner_participant_memory(db, workspace, space).current() == []
+        db.execute("DROP TRIGGER fail_training_commit")
+    reply = host.finish(member, call, record)
+    with journal.transaction() as db:
+        [pending] = owner_participant_memory(db, workspace, space).current()
+        assert pending.receipt() == reply["lesson_proposal"]
+        assert pending.source.reply_sha256 == contract_digest({k: v for k, v in reply.items() if k != "lesson_proposal"})
+        assert payload[pending.source.quote_start:pending.source.quote_end].decode() == "vérified dry run"
+
+    other_call = host.start(member, TRAINING_QUESTION, training={**training, "operation": "f" * 32})
+    host.leave("reader")
+    late = host.finish(member, other_call, record)
+    assert late["status"] == "invitation_closed" and "lesson_proposal" not in late
+    with journal.transaction() as db:
+        assert owner_participant_memory(db, workspace, space).current() == [pending]
 
 
 @pytest.mark.parametrize("audience", ["owner", "conversation"])

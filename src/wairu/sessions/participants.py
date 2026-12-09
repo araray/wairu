@@ -21,6 +21,14 @@ from wairu.sessions.journal import (
     drain_write,
 )
 from wairu.sessions.participant_control import run_participant_work
+from wairu.sessions.participant_training import (
+    TRAINING_INSTRUCTIONS,
+    TRAINING_QUESTION,
+    require_training_space,
+    stage_training_reply,
+    training_request_id,
+    validate_training,
+)
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
@@ -217,7 +225,7 @@ class ConversationParticipants:
             return resumed
 
     def start(self, member, question, *, reply_to=None, delivery_turn=None, discussion=None, assistant_call=None,
-              patch_review=None):
+              patch_review=None, training=None):
         question = question.strip()
         validate_participant_question(member, question)
         with self.journal.transaction(write=True) as db:
@@ -232,6 +240,16 @@ class ConversationParticipants:
             call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
                     "actor": "owner", "question": question, "audience": member["audience"],
                     **({"engine": member["engine"]} if member.get("engine", "lite") != "lite" else {})}
+            if training is not None:
+                if any(value is not None for value in (reply_to, delivery_turn, discussion, assistant_call, patch_review)):
+                    raise ValueError("Model lesson extraction uses a private owner request.")
+                if question != TRAINING_QUESTION:
+                    raise ValueError("The persona training question changed.")
+                validate_training(db, self, member, training)
+                key = training_request_id(self, training["space"], training["operation"])
+                if key in state.requests:
+                    raise ValueError("This extraction already started. Reopen the original operation.")
+                call.update(request_id=key, training=training, memory_selection=[])
             if patch_review is not None:
                 from wairu.sessions.participant_review import require_patch_review
 
@@ -262,11 +280,11 @@ class ConversationParticipants:
                     call.update(actor="assistant", assistant_call=origin)
                 if call["request_id"] in state.requests:
                     raise ValueError("This discussion slot already has a recorded request.")
-            if "shared_memory" in member:
+            if training is None and "shared_memory" in member:
                 from wairu.sessions.participant_memory import current_shared_lesson_pins
 
                 call["memory_selection"] = current_shared_lesson_pins(db, self.workspace, member)
-            elif "memory_space" in member:
+            elif training is None and "memory_space" in member:
                 from wairu.sessions.participant_memory import recalled_lessons
 
                 if delivery_turn is not None:
@@ -289,6 +307,8 @@ class ConversationParticipants:
             return call
 
     def _brief(self, call, member=None):
+        if training := call.get("training"):
+            return json.dumps({"task": call["question"], "artifact_excerpt": training["excerpt"]}, ensure_ascii=False)
         pins = call.get("memory_selection")
         if "discussion_id" in call:
             material = {
@@ -340,6 +360,8 @@ class ConversationParticipants:
         key = call["request_id"]
         if state.requests.get(key) != call or call["membership_id"] != member["membership_id"] or key in state.outcomes:
             raise ValueError("The participant request is no longer current.")
+        if training := call.get("training"):
+            require_training_space(db, self, member, training["space"])
         if review := call.get("patch_review"):
             from wairu.sessions.participant_review import require_patch_review
 
@@ -405,6 +427,8 @@ class ConversationParticipants:
                     safe = redact_known_secrets(text).strip()
                     maximum = member["limits"]["response_chars"]
                     reply, clipped = safe[:maximum], len(safe) > maximum
+                    if "training" in call and safe != text.strip():
+                        status, reply = "training_invalid", None
             message = {
                 "request_id": key, "actor": "persona", "membership_id": member["membership_id"],
                 "persona": member["persona"], "alias": member["alias"], "audience": call["audience"],
@@ -420,6 +444,8 @@ class ConversationParticipants:
             if "memory_selection" in call:
                 message["memory_selection"] = call["memory_selection"]
                 message["memory_admitted"] = state.memory_admissions.get(key, [])
+            if "training" in call:
+                message = stage_training_reply(db, self, member, call, message)
             self._append(db, state, f"reply/{key}", "participant.replied", message)
             if status == "returned" and (turn := call.get("delivery_turn")):
                 from wairu.sessions.participant_inbox import enqueue_participant_input
@@ -432,7 +458,7 @@ class ConversationParticipants:
             return message
 
     async def ask(self, client, member, question, *, check_persona, reply_to=None, delivery_turn=None, discussion=None,
-                  assistant_call=None, patch_review=None):
+                  assistant_call=None, patch_review=None, training=None):
         require_guarded_chat(client)
         darwin = member.get("engine", "lite") == "darwin"
         ledger = BudgetLedger(self.journal, self.workspace)
@@ -442,6 +468,7 @@ class ConversationParticipants:
             **({"discussion": discussion} if discussion is not None else {}),
             **({"assistant_call": assistant_call} if assistant_call is not None else {}),
             **({"patch_review": patch_review} if patch_review is not None else {}),
+            **({"training": training} if training is not None else {}),
         ))
 
         def admit(db):
@@ -468,6 +495,8 @@ class ConversationParticipants:
             )
             brief = await asyncio.to_thread(self._brief, call, member)
             system = member["system"]
+            if training is not None:
+                system += "\n\n" + TRAINING_INSTRUCTIONS
             if call.get("assistant_call"):
                 system += "\n\nThe main assistant asked this question under the owner's consultation grant. Answer as an adviser."
             if patch_review is not None:

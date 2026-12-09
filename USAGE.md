@@ -7128,6 +7128,24 @@ context. The file coordinates stay local. The proposal and the
 decision make zero model requests. Use `--op ID` to retry the same
 proposal while its selected commit is available.
 
+Use `extract-git` to ask a privately invited persona to draft a lesson
+from the selected lines.
+
+```text
+/participants memory extract-git SPACE_ID @reviewer "docs/Run Book.md" --commit COMMIT_ID --lines 2:3 --op OPERATION_ID
+```
+
+The invitation must use `--memory SPACE_ID`. The call spends from that
+invitation's request and model budget. Wairu sends the selected excerpt
+and extraction instructions to its route. The model can abstain or
+return a proposed lesson with a supporting quote. Only proposals with
+a quote that occurs exactly once in the excerpt are saved. Use the
+memory list to review the candidate and its source, then approve or
+decline the exact revision. A matching operation ID in the same
+conversation reopens the recorded outcome without a fresh model call.
+When its status is unconfirmed, inspect the original request under
+`/participants history`.
+
 Lessons derived from replies informed by persona memory retain the exact source revisions
 admitted to the reply, including inherited sources. Correcting, expiring,
 or withdrawing any source prevents future recall of the derived lesson.

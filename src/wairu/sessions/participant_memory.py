@@ -120,7 +120,7 @@ def lesson_prompt_rows(lessons):
     ]
 
 
-def propose_participant_git_lesson(db, participants, space, passage, *, operation, commit, lines, max_bytes):
+def persona_git_source(passage, *, commit, lines, max_bytes):
     from wairu.sessions.session_redaction import redact_known_secrets
 
     try:
@@ -131,11 +131,15 @@ def propose_participant_git_lesson(db, participants, space, passage, *, operatio
     if (len(passage.text.encode()) > max_bytes or redact_known_secrets(passage.text) != passage.text
             or redact_known_secrets(passage.source) != passage.source):
         raise ValueError(f"Choose at most {max_bytes} UTF-8 bytes of committed text without credentials.")
-    memory = owner_participant_memory(db, participants.workspace, space)
-    source = PersonaGitSource(
+    return PersonaGitSource(
         path=passage.source, commit=commit, blob=passage.revision, first_line=lines[0], last_line=lines[1],
         start=passage.start, end=passage.end, excerpt_sha256=passage.content_sha256,
     )
+
+
+def propose_participant_git_lesson(db, participants, space, passage, *, operation, commit, lines, max_bytes):
+    memory = owner_participant_memory(db, participants.workspace, space)
+    source = persona_git_source(passage, commit=commit, lines=lines, max_bytes=max_bytes)
     return memory.change("propose", operation=operation, text=passage.text, source=source)
 
 
@@ -150,6 +154,8 @@ def propose_participant_lesson(db, participants, space, reply_id, *, operation, 
     if (not reply or reply["status"] != "returned" or reply["audience"] not in {"conversation", "owner"}
             or reply["persona"]["id"] != memory.scope.persona or reply["persona"]["origin"] != memory.scope.catalog):
         raise ValueError("Choose a saved reply from this persona and conversation.")
+    if "training" in reply:
+        raise ValueError("Review this extraction's original lesson proposal with /participants memory list.")
     source = {}
     invitation = state.invitations.get(reply["membership_id"], {})
     release = invitation.get("shared_memory")
