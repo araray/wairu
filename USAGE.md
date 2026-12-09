@@ -3560,6 +3560,22 @@ retry fails, `swarm recovery` shows the retained incomplete delivery.
 Set `checked_draft_summary_retry = false` in `[wairu.protocol]` to disable
 this for newly opened worker turns.
 
+### Keep the Lite worker's assignment with its tool results
+
+Set a byte allowance in the Wairu profile when a recorded Lite worker
+needs to refer back to exact inputs or acceptance criteria after using a
+tool.
+
+```toml
+[wairu.protocol]
+worker_feedback_assignment_bytes = 4096
+```
+
+The final user message accompanying native tool feedback repeats the
+admitted assignment verbatim if it fits the allowance. Zero disables
+the reminder and is the default. The allowance is captured when each
+worker turn opens, so changing the profile affects later openings.
+
 ### Compact recorded swarm worker history
 
 Set a separate policy in trusted Wairu configuration to compact saved history
