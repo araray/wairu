@@ -528,6 +528,7 @@ class HostClient:
                 raise HostConnectionError("Invalid tool result output range")
         if expected is not None and ((turn, receipt) != (expected["turn_id"], expected["receipt"])
                                      or report.get("worker") != expected.get("worker")
+                                     or report.get("research") != expected.get("research")
                                      or (output and "output" in expected and
                                          expected["output"]["text_sha256"] != report["output"]["text_sha256"])):
             raise HostConnectionError("Tool result differs from the original receipt")

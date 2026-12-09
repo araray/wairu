@@ -604,16 +604,31 @@ def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None
                 raise ValueError("The turn prefix matches multiple turns. Use a longer prefix.")
             stream = streams[0]
             turn = CodingReceipts(journal, workspace, stream["id"], parent=stream["parent"])
-            return read_tool_receipt_in(connection, turn, sequence, output=output, offset=offset, limit=limit)
+            return read_tool_receipt_in(connection, turn, sequence, output=output, offset=offset, limit=limit,
+                                        research_scope="session" if parent is not None else None)
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError(f"No matching recorded turn in this {scope}.") from None
 
 
-def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TOOL_OUTPUT_PAGE):
+def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TOOL_OUTPUT_PAGE, research_scope=None):
     """Verify and project a result inside the snapshot that resolved its turn."""
+    from wairu.sessions.council_research import (
+        RESEARCH_RECEIPT_TOOLS,
+        operator_research_batch,
+        research_receipt_reference,
+    )
+
     if type(offset) is not int or type(limit) is not int or not 0 <= offset < 2**63 or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX:
         raise ValueError(f"Use a nonnegative output offset and a limit between 1 and {TOOL_OUTPUT_PAGE_MAX:,}.")
     report, step, call, result = verified_tool_result_in(db, turn, sequence)
+    if call["name"] in RESEARCH_RECEIPT_TOOLS:
+        proof = turn.effects.get(turn.call_key(step, call["id"]), {}).get("proof")
+        if reference := research_receipt_reference(report, call, result, proof):
+            if (research_scope
+                    and (research_scope == "session" or operator_research_batch(db, turn.workspace, research_scope))
+                    and (reference["kind"] == "passage" or reference["claim_status"] in {"supported", "contested"})):
+                reference["council_selector"] = f"SEAT=research:{research_scope}/{turn.id}/{sequence}"
+            report["research"] = reference
     if report["executed"]:
         report.update(observed_test_output(call["name"], result))
     draft_output = None
@@ -712,6 +727,16 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
         lines.append("Shell · " + shell_exit_label(report))
     if ranges := report.get("source_ranges"):
         lines.append(format_source_range_summary(ranges))
+    if research := report.get("research"):
+        if research["kind"] == "finding":
+            lines.append(f"Research finding · {research['claim_id']} · {research['claim_status'].replace('_', ' ')}")
+            lines.append(f"Research job · {research['job_id']}")
+        else:
+            lines.append(f"Research passage · {research['snapshot_id']} · "
+                         f"characters {research['text_start']} to {research['text_end']}")
+        if selector := research.get("council_selector"):
+            label = "Private Council" if selector.startswith("SEAT=research:session/") else "Council"
+            lines.append(f"{label} · use --cite-receipt {selector}")
     lines.extend(format_test_output_rows(report))
     if error := report.get("error_code"):
         lines.append("Error · " + error.replace("_", " "))

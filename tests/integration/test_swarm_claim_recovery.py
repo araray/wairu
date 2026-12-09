@@ -111,7 +111,41 @@ next_main()
         assert model.feedback["claim_id"] == stored["claim_id"]
         if committed:
             assert stored == before[0]
-        [result] = [event["body"]["result"] for event in journal.events(str(workspace), "swarm-turn", worker["id"])
-                    if event["kind"] == "tool.result"]
+        [saved] = [event for event in journal.events(str(workspace), "swarm-turn", worker["id"])
+                   if event["kind"] == "tool.result"]
+        result = saved["body"]["result"]
         assert result["recovery"] == "research_claim_reconciled"
         assert result["result"] == model.feedback
+
+        receipt_command = ["swarm", "receipt", batch["id"], worker["id"], str(saved["seq"])]
+        status, expired, stdout, stderr = fixture.invoke(entry, [*config, *receipt_command, "--json"], env, workspace, 45)
+        assert status == 0 and not expired, stderr
+        report = json.loads(stdout)
+        reference = report["research"]
+        selector = f"SEAT=research:{batch['id']}/{worker['id']}/{saved['seq']}"
+        assert reference == {
+            "kind": "finding", "job_id": job, "claim_id": stored["claim_id"], "claim_status": "contested",
+            "council_selector": selector,
+        }
+        assert "output" not in report
+        if committed:
+            status, expired, stdout, stderr = fixture.invoke(entry, [*config, *receipt_command], env, workspace, 45)
+            assert status == 0 and not expired, stderr
+            assert f"use --cite-receipt {selector}".encode() in stdout
+            assert b"Fixture Product enables SSO." not in stdout
+
+        status, expired, stdout, stderr = fixture.invoke(
+            entry, [*config, "council", "run", "--question", "Which SSO claim is supported?", "--option", "A",
+                    "--option", "B", "--seat", f"reader=deepseek:{fixture.MODEL}",
+                    "--seat", f"other=deepseek:{fixture.MODEL}", "--cite-receipt",
+                    selector.replace("SEAT=", "reader=", 1), "--preview-roster"],
+            env, workspace, 45,
+        )
+        assert status == 0 and not expired and len(model.requests) == 2, (stdout, stderr)
+        preview = json.loads(stdout)["evidence_preview"]
+        packet = preview["sources"]
+        assert packet["seats"]["other"] == []
+        proofs = [packet["entries"][key]["research"]["claim"] for key in packet["seats"]["reader"]]
+        assert [proof["stance"] for proof in proofs] == ["supports", "contradicts"]
+        assert {proof["claim_id"] for proof in proofs} == {stored["claim_id"]}
+        (tmp_path / "council-preview.json").write_text(json.dumps(preview, indent=2))

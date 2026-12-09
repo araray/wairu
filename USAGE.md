@@ -5948,10 +5948,10 @@ scope for the grant. Wairu verifies the selected workspace revisions and
 pins the ranked passages before the assistant calls Council. The result
 reports each seat's granted ranks and the file revision for each cited range.
 
-To give a private seat an archived web passage or finding, copy the batch,
-worker turn and successful `research_read` or `research_read_claim`
-result sequence from `wairu swarm timeline`.
-Select the seat and receipt when you enable the consultation.
+To give a private seat an archived web passage or finding, open the result
+from `wairu swarm timeline` with `wairu swarm receipt BATCH TURN RESULT`.
+Use its Council selector and replace `SEAT` with the selected seat when
+you enable the consultation.
 
 ```text
 /council tool on release --budget ID --consultation --cite-receipt 'analyst=research:BATCH/TURN/RESULT' --cite 'verifier=tests/test_recovery.py:137-140'
@@ -7609,9 +7609,12 @@ ranking and verifies the current source bytes.
 ### Cite an archived web passage or finding from a Swarm
 
 Open `wairu swarm timeline BATCH --member N` in the original workspace and
-copy the worker turn ID and result sequence of a successful `research_read`.
-To grant a finding, first read it by job and claim ID with
-`research_read_claim`, then use that read's receipt.
+copy the worker turn ID and result sequence, then open
+`wairu swarm receipt BATCH TURN RESULT`. It shows a Council selector for
+a retained passage or checked finding. A finding can come from
+`research_read_claim` or a durably recorded `research_claim` submission,
+including a recovered submission. For an older claim without a durable
+submission receipt, reopen it with `research_read_claim` first.
 
 ```sh
 wairu council run --question 'What does the retained guide support?' \

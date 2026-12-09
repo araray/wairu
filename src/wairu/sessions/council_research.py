@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+from dataclasses import asdict
 from pathlib import Path
 from uuid import UUID
 
@@ -16,6 +17,7 @@ RESEARCH_PROTOCOL = 17
 MIXED_RESEARCH_PROTOCOL = 18
 RESEARCH_SELECTOR = "SEAT=research:BATCH/TURN/RESULT"
 CONVERSATION_RESEARCH_SELECTOR = "SEAT=research:session/TURN/RESULT"
+RESEARCH_RECEIPT_TOOLS = frozenset({"research_read", "research_read_claim", "research_claim"})
 _HASH = re.compile(r"[0-9a-f]{64}")
 _JOB = re.compile(r"[0-9a-f]{32}")
 _LIMIT = 65_536
@@ -72,7 +74,6 @@ def conversation_research_digest(conversation):
 
 def _recorded_page(workspace, batch, turn_id, sequence):
     from wairu.sessions.journal import UninitializedJournal
-    from wairu.sessions.swarm_submissions import operator_parent
     from wairu.sessions.swarm_timeline import (
         require_worker_result_admission,
         resolve_worker_tool_turn_in,
@@ -84,14 +85,20 @@ def _recorded_page(workspace, batch, turn_id, sequence):
         with journal.transaction() as db:
             db.execute("BEGIN")
             turn, starts = resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id)
-            metadata, _, call, result = verified_tool_result_in(db, turn, sequence)
+            metadata, step, call, result = verified_tool_result_in(db, turn, sequence)
             require_worker_result_admission(db, turn, starts, sequence)
-            owner = db.execute("SELECT parent FROM streams WHERE id=?", (batch,)).fetchone()
-            if not owner or owner["parent"] != operator_parent(workspace):
+            if not operator_research_batch(db, workspace, batch):
                 raise ValueError("Select a research result from an operator Swarm in this workspace.")
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded Swarm journal in this workspace.") from None
-    return _research_result(metadata, call, result)
+    return _research_result(metadata, call, result, proof=turn.effects.get(turn.call_key(step, call["id"]), {}).get("proof"))
+
+
+def operator_research_batch(db, workspace, batch):
+    from wairu.sessions.swarm_submissions import operator_parent
+
+    owner = db.execute("SELECT parent FROM streams WHERE id=?", (batch,)).fetchone()
+    return owner is not None and owner["parent"] == operator_parent(workspace)
 
 
 def _recorded_conversation_page(workspace, conversation, turn_id, sequence):
@@ -111,18 +118,36 @@ def _recorded_conversation_page(workspace, conversation, turn_id, sequence):
             if row is None:
                 raise ValueError("No matching recorded research turn in this conversation and workspace.")
             turn = CodingReceipts(journal, workspace, turn_id, parent=conversation)
-            metadata, _, call, result = verified_tool_result_in(db, turn, sequence)
+            metadata, step, call, result = verified_tool_result_in(db, turn, sequence)
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded journal for this conversation.") from None
-    return _research_result(metadata, call, result)
+    return _research_result(metadata, call, result, proof=turn.effects.get(turn.call_key(step, call["id"]), {}).get("proof"))
 
 
-def _research_result(metadata, call, result):
+def _research_result(metadata, call, result, *, proof=None):
     page = result.get("result")
-    if (call["name"] not in {"research_read", "research_read_claim"} or metadata["state"] != "succeeded"
+    if (call["name"] not in RESEARCH_RECEIPT_TOOLS or metadata["state"] != "succeeded"
             or not isinstance(page, dict)
             or page.get("status") != "success" or page.get("feedback_format") != RESEARCH_EVIDENCE_FEEDBACK):
-        raise ValueError("Select a successful native research_read or research_read_claim result receipt.")
+        raise ValueError("Select a successful native research passage, finding read, or recorded finding submission.")
+    if call["name"] == "research_claim":
+        job_id = page.get("job_id")
+        if (not isinstance(proof, dict) or not _digest(proof.get("research_job"))
+                or not _digest(page.get("claim_id")) or not isinstance(job_id, str) or not _JOB.fullmatch(job_id)
+                or call["arguments"].get("job_id") != job_id):
+            raise ValueError("Select a bound research submission receipt or reopen the finding with research_read_claim.")
+        from wairu.sessions.research_recovery import claim_request_id
+
+        try:
+            request_id = claim_request_id(**call["arguments"])
+        except (TypeError, ValueError):
+            raise ValueError("The recorded research submission differs from its tool call.") from None
+        return {
+            "job_id": job_id, "claim_id": page["claim_id"], "claim_request_id": request_id,
+            "recorded_check": {
+                "status": page.get("claim_status"), "issues": page.get("issues"), "entailment": page.get("entailment"),
+            },
+        }
     if call["name"] == "research_read_claim":
         claim, args = page.get("claim"), call["arguments"]
         if (not isinstance(claim, dict) or args.get("job_id") != page.get("job_id")
@@ -138,6 +163,29 @@ def _research_result(metadata, call, result):
     return page
 
 
+def research_receipt_reference(metadata, call, result, proof):
+    """Expose structured provenance without the source text or submission key."""
+    try:
+        page = _research_result(metadata, call, result, proof=proof)
+    except ValueError:
+        return None
+    if "claim_request_id" in page or "claim" in page:
+        claim = page.get("claim") or page
+        status = page["recorded_check"]["status"] if "claim_request_id" in page else claim.get("status")
+        if not _digest(claim.get("claim_id")) or not isinstance(page.get("job_id"), str) or not _JOB.fullmatch(page["job_id"]):
+            return None
+        if status not in ("supported", "contested", "unverified", "not_observed"):
+            return None
+        return {"kind": "finding", "job_id": page["job_id"], "claim_id": claim["claim_id"], "claim_status": status}
+    citation = page["citation"]
+    if (not all(_digest(citation.get(key)) for key in ("snapshot_id", "extraction_id", "quote_sha256"))
+            or not _range(citation.get("text_start"), citation.get("text_end"))):
+        return None
+    return {"kind": "passage", **{
+        key: citation[key] for key in ("snapshot_id", "extraction_id", "text_start", "text_end", "quote_sha256")
+    }}
+
+
 async def _confirm_passage(client, reference, text):
     start, end = reference.get("text_start"), reference.get("text_end")
     if (not _range(start, end) or not isinstance(text, str) or len(text) != end - start
@@ -151,8 +199,11 @@ async def _confirm_passage(client, reference, text):
     except Exception as exc:
         raise ValueError("The recorded research passage could not be verified in its local archive.") from exc
     anchor = confirmed.anchor
+    spans = reference.get("byte_spans")
     if (anchor.exact != text or anchor.text_end != end or anchor.quote_sha256 != reference["quote_sha256"]
-            or [list(span) for span in anchor.byte_spans] != reference.get("byte_spans")):
+            or not isinstance(spans, (list, tuple))
+            or any(not isinstance(span, (list, tuple)) or len(span) != 2 or not _range(*span) for span in spans)
+            or anchor.byte_spans != tuple(tuple(span) for span in spans)):
         raise ValueError("The recorded research passage differs from its verified archive.")
     return {
         "snapshot_id": anchor.snapshot_id, "extraction_id": anchor.extraction_id,
@@ -165,7 +216,8 @@ async def _confirm_passage(client, reference, text):
 async def _verify_archive(directory, page, research_config):
     from llmcore.research import ResearchClient
 
-    if "claim" not in page:
+    submitted = "claim_request_id" in page
+    if not submitted and "claim" not in page:
         reference = page["citation"]
         start, end = reference.get("text_start"), reference.get("text_end")
         if not _range(start, end):
@@ -180,7 +232,7 @@ async def _verify_archive(directory, page, research_config):
         finally:
             await client.aclose()
 
-    claim, job_id = page["claim"], page.get("job_id")
+    claim, job_id = page if submitted else page["claim"], page.get("job_id")
     if (not isinstance(job_id, str) or not _JOB.fullmatch(job_id)
             or not isinstance(claim, dict) or not _digest(claim.get("claim_id"))):
         raise ValueError("The recorded research finding has an invalid job or claim id.")
@@ -190,14 +242,25 @@ async def _verify_archive(directory, page, research_config):
                 if key in research_config}
     client = ResearchClient.from_config(directory, {"research": settings})
     try:
+        if submitted:
+            saved = await client.claim_submission(job_id, page["claim_request_id"])
+            if saved is None or saved[0] != claim["claim_id"]:
+                raise ValueError("The original research submission receipt is unavailable or belongs to another finding.")
+            check = asdict(saved[1])
+            expected = {key: check[key] for key in ("status", "issues", "entailment")}
+            if contract_digest(expected) != contract_digest(page["recorded_check"]):
+                raise ValueError("The recorded research result differs from the saved submission verdict.")
         try:
             current = await client.read_claim(job_id, claim["claim_id"])
         except Exception as exc:
             raise ValueError("The recorded research finding could not be verified in its local archive.") from exc
         if current["claim"]["status"] not in {"supported", "contested"}:
             raise ValueError("Select a research finding with currently verified evidence.")
-        if contract_digest(current["claim"]) != contract_digest(claim):
+        if not submitted and contract_digest(current["claim"]) != contract_digest(claim):
             raise ValueError("The recorded research finding changed. Read it again before citing it.")
+        if submitted and current["claim"]["status"] != page["recorded_check"]["status"]:
+            raise ValueError("The recorded research finding changed. Read it again before citing it.")
+        claim = current["claim"]
         evidence = claim["evidence"]
         findings = []
         for position, item in enumerate(evidence):

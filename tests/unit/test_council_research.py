@@ -219,6 +219,55 @@ def test_finding_receipt_freezes_both_stances_and_rejects_a_partial_seat_grant(t
         freeze(config, SELECTOR)
 
 
+def test_submission_receipt_cannot_grant_a_different_saved_finding(tmp_path, monkeypatch):
+    from wairu.plugins.builtin.web import WebPlugin
+    from wairu.sessions.research_recovery import bind_research_job
+
+    monkeypatch.chdir(tmp_path)
+    namespace = hashlib.sha256(operator_parent(str(tmp_path)).encode()).hexdigest()
+    directory = tmp_path / "archive" / namespace
+    original = asyncio.run(archive_finding(directory))
+
+    async def submit():
+        web = WebPlugin({})
+        await web.initialize()
+        client = ResearchClient(directory)
+        web.set_host_research(client, owns_store=True)
+        try:
+            references = [
+                {key: item["anchor"][key] for key in ("snapshot_id", "extraction_id", "text_start", "text_end", "quote_sha256")}
+                for item in original["claim"]["evidence"]
+            ]
+            args = {
+                "job_id": original["job_id"], "entity_id": "fixture-product", "feature_key": "direct",
+                "statement": "The fixture enables SSO", "entity_anchors": references,
+                "evidence": [
+                    {**reference, "stance": evidence["stance"]}
+                    for reference, evidence in zip(references, original["claim"]["evidence"], strict=True)
+                ],
+            }
+            call = {"name": "research_claim", "id": "saved", "arguments": args}
+            definition = next(tool for tool in web.get_tools() if tool.name == "research_claim")
+            _, proof = bind_research_job(definition, None, call)
+            result = await web.research_claim(**args)
+            assert result["claim_status"] == "contested"
+            return call, result, proof
+        finally:
+            await web.shutdown()
+
+    call, result, proof = asyncio.run(submit())
+    monkeypatch.setattr(council_research, "_recorded_page", lambda *args: council_research._research_result(
+        {"state": "succeeded"}, call, {"result": result}, proof=proof,
+    ))
+    config = tmp_path / "wairu.toml"
+    config.write_text(f"[wairu.research]\nhost_store_dir = {json.dumps(str(directory.parent))}\n")
+    packet = freeze(config, SELECTOR)
+    assert {entry["research"]["claim"]["claim_id"] for entry in packet["entries"].values()} == {result["claim_id"]}
+    result["claim_id"] = original["claim"]["claim_id"]
+    with pytest.raises(ValueError, match="belongs to another finding"):
+        freeze(config, SELECTOR)
+
+
 @pytest.mark.parametrize("workspace", [False, True])
 def test_research_and_file_passages_keep_disjoint_grants(saved_archive, workspace):
     config, page = saved_archive

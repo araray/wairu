@@ -311,7 +311,8 @@ def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, out
             db.execute("BEGIN")
             turn, starts = resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id)
             worker = turn.worker
-            result = read_tool_receipt_in(db, turn, sequence, output=output, offset=offset, limit=limit)
+            result = read_tool_receipt_in(db, turn, sequence, output=output, offset=offset, limit=limit,
+                                          research_scope=batch)
             require_worker_result_admission(db, turn, starts, sequence)
             return {**result, "worker": {
                 "batch": batch, "member": worker.member, "origin": worker.origin, "iteration": turn.iteration,
