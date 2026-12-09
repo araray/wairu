@@ -37,6 +37,7 @@ from wairu.sessions.swarm_retry import (
     needs_replay_authority,
     retry_candidate,
     settled_missing_edit,
+    settled_tool_rejection,
 )
 from wairu.sessions.swarm_worktrees import MISSING_REQUIRED_EDIT
 from wairu.sessions.usage import format_estimated_cost, format_reported_fees, nonnegative_usd
@@ -750,7 +751,8 @@ def swarm_batch_report(action: str, arguments: str) -> str:
             state = "result settlement pending" if member.get("result_settlement_pending") else member["state"]
             rows.append(f"Member {member['ordinal']} · {state}{detail}")
         rows.append(f"Use /swarm result {batch} MEMBER to read a saved result.")
-        if any(retry_candidate(member) or settled_missing_edit(member) for member in roster["members"]):
+        if any(retry_candidate(member) or settled_missing_edit(member) or settled_tool_rejection(member)
+               for member in roster["members"]):
             rows.append(f"Use /swarm recovery {batch} to inspect recovery options.")
         return clip_swarm_text("\n".join(rows), 16_384)
 
@@ -934,6 +936,8 @@ def project_swarm_view(batch, roster):
                     retry_hint += "\nResume to check for the saved reply. Add --retry-unknown to authorize another provider request."
             if state == "queued" and not member.get("result_settlement_pending"):
                 display = "queued for recovery"
+        elif settled_tool_rejection(member) and not member.get("continued_as"):
+            retry_hint = f"Use /swarm recovery {batch} --member {ordinal} to inspect the rejected proposal and recovery options."
         elif settled_missing_edit(member) and not member.get("continued_as"):
             retry_hint = f"Use /swarm recovery {batch} --member {ordinal} to inspect the saved writer's follow-up."
         detail = (

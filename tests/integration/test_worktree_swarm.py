@@ -1874,6 +1874,12 @@ main()
         assert result["transcript"]["session_id"] == result["session_id"] and result["worktree_writes"] == 0
         assert result["worktree_checkpoint"] and "verified_draft" not in result
         assert len(writer.requests) == 3 and (checkout / "source.txt").read_text() == "original\n"
+        recovery = command("swarm", "recovery", batch["id"])
+        [choice] = recovery["choices"]
+        assert choice["command"] == f"wairu swarm follow {failed['agent_id']} <instruction> --require-edit"
+        denied = command("swarm", "resume", batch["id"], "--generation", str(recovered["generation"]),
+                         "--member", "1", "--retry-unknown", code=2)
+        assert "settled after a rejected tool proposal" in denied and len(writer.requests) == 3
         command("swarm", "commit", batch["id"], "1", "--json", code=2)
         (checkout / "source.txt").write_text("external\n")
         command("swarm", "follow", failed["agent_id"], "Finish the original edit", "--require-edit", code=2)

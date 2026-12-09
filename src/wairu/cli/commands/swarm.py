@@ -597,7 +597,7 @@ def resume_swarm(
                 raise ValueError("Use --failed or select workers explicitly with --member")
             member = [row["ordinal"] for row in roster["members"] if row["state"] == "failed" and retry_candidate(row)]
             if not member:
-                raise ValueError("There are no failed members to resume")
+                raise ValueError("There are no failed members to resume. Use swarm recovery to inspect the recorded outcomes.")
         if opening["operator_submission"].get("tower"):
             from wairu.sessions.tower import Tower
             from wairu.sessions.tower_missions import resume

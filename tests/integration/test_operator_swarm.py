@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -2947,7 +2948,7 @@ main()
         ]
 
 
-@pytest.mark.parametrize("policy", ["restart-closed", "restart-opened", "disabled", "repeated"])
+@pytest.mark.parametrize("policy", ["restart-closed", "restart-opened", "disabled", "repeated", "no-archive"])
 def test_worker_repairs_settled_argument_rejection_at_iteration_boundary(tmp_path, policy):
     from benchmarks import replacement
     from wairu.sessions.swarm_usage import read_swarm_usage
@@ -2957,6 +2958,8 @@ def test_worker_repairs_settled_argument_rejection_at_iteration_boundary(tmp_pat
     workspace.mkdir()
     (workspace / "evidence.txt").write_text("Saved source.\nNew source.\n")
     (workspace / "guard.txt").write_text("Rejected group must never read this.\n")
+    isolated_restart = policy == "no-archive"
+    boundary_enabled = policy not in {"disabled", "no-archive"}
 
     class Review(DirectReviews):
         def answer(self, body):
@@ -2966,6 +2969,23 @@ def test_worker_repairs_settled_argument_rejection_at_iteration_boundary(tmp_pat
                 (f"discard-{step}", "read_file_lines", {"path": "guard.txt"}),
                 (f"invalid-{step}", "read_file_lines", {"path": "evidence.txt", "offset": "private-bad-value"}),
             ]
+            if policy == "repeated" and step == 4:
+                assert "Finish the original review with its saved evidence." in messages[-1]["content"]
+                for call, expected in (("before", "1|Saved source."), ("corrected", "2|New source.")):
+                    evidence = replacement.native_feedback(messages, call)
+                    assert json.loads(evidence[-1][1])["lines"] == [expected]
+                assert "private-bad-value" not in json.dumps(messages)
+                assert all(not replacement.native_feedback(messages, call) for call in ("discard-1", "discard-3"))
+                return "Verified both sources from their saved reads. GOAL_COMPLETE"
+            if isolated_restart and step >= 2:
+                assert not replacement.native_feedback(messages, "before")
+                if step == 2:
+                    assert "Review the two source lines." in messages[-1]["content"]
+                    return "fresh-read", "read_file_lines", {"path": "evidence.txt", "limit": 2}
+                assert step == 3
+                fresh_read = replacement.native_feedback(messages, "fresh-read")
+                assert json.loads(fresh_read[-1][1])["lines"] == ["1|Saved source.", "2|New source."]
+                return "Verified both source lines. GOAL_COMPLETE"
             if step == 0:
                 return "before", "read_file_lines", {"path": "evidence.txt", "limit": 1}
             saved = replacement.native_feedback(messages, "before")
@@ -3001,6 +3021,14 @@ async def stop_at_closed_rejection(self, kind, *args, **kwargs):
         os._exit(74)
 
 RecordedWorkerTurn.add = stop_at_closed_rejection
+
+if os.environ["BOUNDARY_CUT"] == "no-archive":
+    from wairu.sessions import swarm_rejected_proposal
+
+    async def cannot_publish(*args):
+        raise ValueError("Fixture disabled rejected transcript publication")
+
+    swarm_rejected_proposal.publish_rejected_transcript = cannot_publish
 main()
 """
     entry = Path(sys.executable).with_name("wairu")
@@ -3011,14 +3039,15 @@ main()
         profile = Path(flags[1])
         original = profile.read_text()
         profile.write_text(
-            original + f"worker_retry_argument_at_boundary={'false' if policy == 'disabled' else 'true'}\n"
+            original + f"worker_retry_argument_at_boundary={'true' if boundary_enabled else 'false'}\n"
             "[wairu.subagents]\nmax_iterations_per_child=3\nmax_tool_rounds_per_iteration=2\n"
         )
         common = [*flags[:2], "swarm"]
         launch = ["run", "--task", "Review the two source lines.", "--model", f"deepseek:{replacement.MODEL}"]
         restart = policy.startswith("restart")
+        wrapped = restart or isolated_restart
         code, expired, output, error = replacement.invoke(
-            sys.executable if restart else entry, [*(["-B", "-c", cutoff] if restart else []), *common, *launch],
+            sys.executable if wrapped else entry, [*(["-B", "-c", cutoff] if wrapped else []), *common, *launch],
             env, workspace, 40,
         )
         assert code == (74 if restart else 0) and not expired, (error, script.failures, output)
@@ -3042,14 +3071,14 @@ main()
             )
             assert code == 0 and not expired, (error.decode(), script.failures, output.decode())
 
-        assert len(script.requests) == (2 if policy == "disabled" else 4) and not script.failures
+        assert len(script.requests) == (4 if boundary_enabled else 2) and not script.failures
         report = json.loads(output)
         [member] = report["members"]
         assert member["state"] == ("completed" if restart else "failed")
-        assert member["result"]["iterations"] == (1 if policy == "disabled" else 2)
+        assert member["result"]["iterations"] == (2 if boundary_enabled else 1)
         events = [row for stream in journal.streams(str(workspace), "swarm-turn")
                   for row in journal.replay(str(workspace), "swarm-turn", stream["id"])]
-        assert sum(row["kind"] == "tool.result" for row in events) == (1 if policy == "disabled" else 2)
+        assert sum(row["kind"] == "tool.result" for row in events) == (2 if boundary_enabled else 1)
         usage = read_swarm_usage(journal, str(workspace), report["batch_id"])
         rejected_count = 2 if policy == "repeated" else 1
         assert usage["tool_proposal_rejections"] == {
@@ -3073,10 +3102,51 @@ main()
             assert "read_file_lines · invalid arguments" in text and "turn closed at journal" in text
             assert "private-bad-value" not in json.dumps(snapshot) and "evidence.txt" not in json.dumps(snapshot)
         openings = [row["body"] for row in events if row["kind"] == "turn.opened"]
-        assert sum(row.get("retry_argument_at_boundary") is True for row in openings) == int(policy != "disabled")
-        if policy != "disabled":
+        assert sum(row.get("retry_argument_at_boundary") is True for row in openings) == int(boundary_enabled)
+        if boundary_enabled:
             [correction] = [row for row in openings if "rejected before any of its calls ran" in row["prompt"]]
             assert "retry_argument_at_boundary" not in correction
+        if policy == "repeated":
+            batch_id = report["batch_id"]
+            code, expired, output, error = replacement.invoke(
+                entry, [*common, "resume", batch_id, "--generation", "1", "--member", "1"], env, workspace, 40,
+            )
+            saved = read_swarm(journal, str(workspace), batch_id)
+            state = (saved["generation"], saved["members"][0]["state"], len(script.requests), saved["through_seq"])
+            assert code == 2 and not expired and state == (1, "failed", 4, report["through_seq"]), (
+                code, state, error.decode(),
+            )
+
+            code, expired, output, error = replacement.invoke(entry, [*common, "recovery", batch_id], env, workspace, 40)
+            assert code == 0 and not expired, error.decode()
+            [choice] = json.loads(output)["choices"]
+            assert choice["action"] == "follow" and "--require-edit" not in choice["command"]
+            code, expired, output, error = replacement.invoke(
+                entry, [*common, "follow", member["agent_id"], "Finish the original review with its saved evidence."],
+                env, workspace, 40,
+            )
+            assert code == 0 and not expired, (error.decode(), script.failures, output.decode())
+            [successor] = json.loads(output)["members"]
+            assert successor["state"] == "completed" and successor["agent_id"] == member["agent_id"]
+            assert len(script.requests) == 5 and not script.failures
+        if isolated_restart:
+            assert "transcript" not in member["result"]
+            batch_id = report["batch_id"]
+            code, expired, output, error = replacement.invoke(entry, [*common, "recovery", batch_id], env, workspace, 40)
+            assert code == 0 and not expired, error.decode()
+            [choice] = json.loads(output)["choices"]
+            assert choice["action"] == "restart" and choice["command"].endswith(" --member 1 --restart")
+            command = shlex.split(choice["command"])
+            code, expired, output, error = replacement.invoke(
+                entry, [*flags[:2], *command[1:]], env, workspace, 40,
+            )
+            assert code == 0 and not expired, (error.decode(), script.failures, output.decode())
+            [replacement_member] = json.loads(output)["members"]
+            assert replacement_member["state"] == "completed" and replacement_member["stream_origin"] == 2
+            assert read_swarm_usage(journal, str(workspace), batch_id, generation=1)["tool_proposal_rejections"]["count"] == 1
+            restarted = read_swarm_usage(journal, str(workspace), batch_id, generation=2)
+            assert "tool_proposal_rejections" not in restarted and restarted["tool_results"]["outcomes"] == {"succeeded": 1}
+            assert len(script.requests) == 4 and not script.failures
 
 
 @pytest.mark.parametrize(("native", "interrupted", "with_reads"), [

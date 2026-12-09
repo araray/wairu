@@ -186,6 +186,11 @@ wairu-next swarm stop BATCH_ID --member 2     # or --all
 Add `--retry-unknown` only when you accept that an earlier request may
 already have run (and been billed).
 
+If a worker finished with a rejected tool proposal, use `swarm recovery`
+for its timeline and continuation command. Follow an available saved
+conversation with a new instruction. A read-only worker can restart
+under its original review grant when the report offers that option.
+
 Run extra tests in a separate snapshot or with `worktree verify` after
 committing the worker's draft. Test plugins can create files or empty
 directories that change the managed checkout's seal. If the checkout

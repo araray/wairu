@@ -8,16 +8,17 @@ from pathlib import Path
 from uuid import UUID
 
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.swarm_findings import member_finding_policy
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
-    SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
     SAVED_DRAFT_FEEDBACK,
     SAVED_DRAFT_REPAIR,
     SAVED_FINDING_CHECK,
+    SAVED_PROVIDER_RETRY,
     SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
@@ -28,13 +29,16 @@ from wairu.sessions.swarm_retry import (
     WORKER_OPENING_OVER_BUDGET,
     WORKER_REPLY_PENDING,
     batch_retries,
+    can_restart_rejected_reader,
     foreground_retry_mode,
     needs_fresh_reader,
     needs_replay_authority,
     retry_candidate,
     settled_missing_edit,
+    settled_tool_rejection,
     swarm_recovery_command,
 )
+from wairu.sessions.swarm_submissions import operator_manifest
 
 _BLOCKERS = {
     "dispatch_paused": "Release the dispatch hold before recovery.",
@@ -50,13 +54,18 @@ _BLOCKERS = {
 }
 
 
-def _worker_action(roster, member):
+def _worker_action(roster, member, *, findings_required=False):
     row = {"ordinal": member["ordinal"], "generation": member.get("generation", 1), "state": member["state"]}
     result = member.get("result") or {}
     seal = result.get("failed_draft")
     incomplete = result.get("incomplete_draft")
     missing = settled_missing_edit(member)
-    if roster.get("submission") == "operator" and (missing or seal or incomplete):
+    rejected = settled_tool_rejection(member)
+    if rejected:
+        batch = shlex.quote(roster["batch_id"])
+        row["inspect_rejection"] = f"wairu swarm timeline {batch} --member {row['ordinal']} --tree"
+    follow_rejected = rejected and not (member.get("required_reads") or findings_required)
+    if roster.get("submission") == "operator" and (missing or seal or incomplete or follow_rejected):
         from wairu.sessions.swarm_follow_up import can_follow_review
 
         if member.get("agent_id") and can_follow_review(member, allow_failed_draft=True):
@@ -64,9 +73,12 @@ def _worker_action(roster, member):
                 reason = "The worker settled without the required edit. Give its saved conversation a new instruction."
             elif seal:
                 reason = "The draft check failed. Follow the saved writer and recheck its next edit."
-            else:
+            elif incomplete:
                 reason = "The check passed on an incomplete draft. Follow the saved writer to finish the assignment."
+            else:
+                reason = "The worker stopped after a rejected tool proposal. Follow its saved conversation with a new instruction."
             return {**row, "action": "follow", "worker_id": member["agent_id"],
+                    "require_edit": bool(missing or seal or incomplete or member.get("required_edit")),
                     **({"verification_run": seal["failure"]["run"]} if seal else {}),
                     "reason": reason}
     if result.get("recovery_state") == WORKER_OPENING_OVER_BUDGET:
@@ -90,11 +102,16 @@ def _worker_action(roster, member):
                 ),
             } if result.get("worktree_writes") else {}),
         }
+    if can_restart_rejected_reader(roster, member):
+        return {**row, "action": "restart", "retry_unknown": needs_replay_authority(member),
+                "reason": "The worker stopped after a rejected tool proposal. Restart it under its original review grant."}
     if not retry_candidate(member):
         if member.get("continued_as"):
             reason = "The reviewer continued in another batch."
         elif member.get("stop_requested_at") is not None or member["state"] in {"cancelled", "stop_unconfirmed"}:
             reason = "The owner stopped this worker."
+        elif rejected:
+            reason = "The worker stopped after a rejected tool proposal. Inspect the saved failure before assigning new work."
         else:
             reason = "A result is already saved for this worker."
         return {**row, "action": None, "reason": reason}
@@ -224,8 +241,14 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
     selected = set(members)
     if len(selected) != len(members) or selected - {worker["ordinal"] for worker in roster["members"]}:
         raise ValueError("Select each existing worker ordinal at most once.")
-    workers = [_worker_action(roster, worker) for worker in roster["members"]
-               if not selected or worker["ordinal"] in selected]
+    positions = [worker for worker in roster["members"] if not selected or worker["ordinal"] in selected]
+    submission = roster.get("submission")
+    opening = (operator_manifest(journal, workspace, batch)
+               if submission == "operator" and any(settled_tool_rejection(worker) for worker in positions) else None)
+    workers = [
+        _worker_action(roster, worker, findings_required=member_finding_policy(opening or {}, worker["ordinal"]) is not None)
+        for worker in positions
+    ]
     blockers = []
     if "dispatch_paused_at" in roster:
         blockers.append("dispatch_paused")
@@ -237,7 +260,6 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
     blockers.extend(label for key, label in (
         ("coding_result_sealed", "parent_settled"), ("delegated_by", "delegated"), ("workflow", "workflow"), ("goal", "goal"),
     ) if roster.get(key))
-    submission = roster.get("submission")
     if submission == "tower":
         blockers.append("tower")
     parent_turn = None
@@ -297,7 +319,9 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                                 "command": command_for(ordinals, fresh, unknown)})
         for worker in workers:
             if worker["action"] == "follow":
-                command = f"wairu swarm follow {shlex.quote(worker['worker_id'])} <instruction> --require-edit"
+                command = f"wairu swarm follow {shlex.quote(worker['worker_id'])} <instruction>"
+                if worker["require_edit"]:
+                    command += " --require-edit"
                 if run := worker.get("verification_run"):
                     command += f" --verification {shlex.quote(run)} --recheck"
                 choices.append({"action": "follow", "members": [worker["ordinal"]], "retry_unknown": False,
@@ -336,6 +360,8 @@ def format_swarm_recovery(report: dict) -> str:
         unknown = " · another provider charge is possible" if worker.get("retry_unknown") else ""
         lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{pending}{unknown}")
         lines.append(f"  {worker['reason']}")
+        if command := worker.get("inspect_rejection"):
+            lines.append(f"  {command}")
         if command := worker.get("inspect_context"):
             if writes := worker.get("worktree_writes"):
                 lines.append(f"  Worktree edits recorded before the stop · {writes}")

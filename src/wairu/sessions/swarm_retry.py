@@ -16,6 +16,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.swarm_worktrees import MISSING_REQUIRED_EDIT
+from wairu.sessions.tool_outcomes import TOOL_REJECTED
 
 SAVED_TOOL_REQUEST = "saved_tool_request"
 SAVED_CAPACITY_REQUEST = "saved_capacity_request"
@@ -162,7 +163,15 @@ def settled_missing_edit(member: dict) -> bool:
     return member["state"] == "failed" and result.get("error") in MISSING_REQUIRED_EDIT
 
 
-def retry_candidate(member: dict) -> bool:
+def settled_tool_rejection(member: dict) -> bool:
+    result = member.get("result") or {}
+    return (
+        member["state"] == "failed" and "stream_origin" in member
+        and result.get("error") == TOOL_REJECTED and not result.get("recovery_state")
+    )
+
+
+def retry_candidate(member: dict, *, fresh_reader=False) -> bool:
     recovery = (member.get("result") or {}).get("recovery_state")
     return (
         member["state"] in {"queued", "failed", "started"}
@@ -171,6 +180,14 @@ def retry_candidate(member: dict) -> bool:
         and recovery != WORKER_OPENING_OVER_BUDGET
         and not (member.get("engine") == "darwin" and recovery == "context_recovery_stopped")
         and not settled_missing_edit(member)
+        and (fresh_reader or not settled_tool_rejection(member))
+    )
+
+
+def can_restart_rejected_reader(roster: dict, member: dict) -> bool:
+    return bool(
+        roster.get("worker_checkpoint") and not member.get("worktree")
+        and settled_tool_rejection(member) and retry_candidate(member, fresh_reader=True)
     )
 
 
@@ -184,7 +201,8 @@ def needs_fresh_reader(roster: dict, member: dict) -> bool:
 def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):
     selected = [
         member for member in roster["members"]
-        if retry_candidate(member)
+        if (retry_candidate(member)
+            or (member["ordinal"] in fresh_members and can_restart_rejected_reader(roster, member)))
         and (retry_unknown or roster.get("worker_transport") or roster.get("worker_stream")
              or member.get("pending_buffered_reply") or not needs_replay_authority(member))
     ]
@@ -201,12 +219,14 @@ def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):
             raise ValueError("A required edit settled without changes. Use swarm recovery to find its follow-up command.")
         ineligible = requested.difference(m["ordinal"] for m in selected)
         if ineligible:
+            if any(member["ordinal"] in ineligible and settled_tool_rejection(member) for member in roster["members"]):
+                raise ValueError("A selected worker settled after a rejected tool proposal. Use swarm recovery to continue.")
             raise ValueError(
                 f"Ineligible swarm members: {sorted(ineligible)}. Inspect the roster before retrying."
             )
         selected = [m for m in selected if m["ordinal"] in requested]
     if not selected:
-        raise ValueError("No eligible members. Inspect the roster for unconfirmed attempts.")
+        raise ValueError("No eligible members to resume. Use swarm recovery to inspect the recorded outcomes.")
     if not retry_unknown and any(
         row["ordinal"] in fresh_members and row.get("pending_buffered_reply") for row in selected
     ):
