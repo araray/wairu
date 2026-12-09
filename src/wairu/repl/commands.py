@@ -2115,7 +2115,7 @@ class REPLCommandHandler:
 
     @command(
         "council",
-        options=("ask", "audit", "ballots", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
+        options=("ask", "audit", "audits", "ballots", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
                  "list", "memo", "pause", "plan", "poll", "polls", "presets", "preview-memory", "rank",
                  "reads", "requests", "resume", "review", "roles", "roles --personas", "run", "show", "sources", "timeline",
                  "tool", "tool off", "tool on", "tool status", "usage", "watch",
@@ -2134,6 +2134,7 @@ class REPLCommandHandler:
               "/council history [--workspace]    Browse sealed decisions\n"
               "/council ballots ID [SEAT] [--round N]    Inspect a sealed round's ballots\n"
               "/council audit ID SEAT --reviewer INSTANCE:MODEL    Review one ballot against cited sources\n"
+              "/council audits ID [--round N] [--seat NAME]    Find saved ballot audits\n"
               "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions\n"
               "/council rank ID    Review and rank independent first-round ballots\n"
               "/council tool on PRESET --budget ID    Let the Lite assistant consult a named Council\n"

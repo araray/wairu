@@ -4851,6 +4851,7 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._open_council_history())
 
     async def _open_council_history(self, *, whole_workspace=False):
+        from wairu.sessions.council_ballot_audit import read_ballot_audits
         from wairu.sessions.council_comparison import read_council_comparison
         from wairu.sessions.council_history import read_council_decision_page
         from wairu.sessions.council_memo import read_council_memo
@@ -4869,6 +4870,9 @@ class WairuAvui:
 
         async def read_memo(identifier):
             return await asyncio.to_thread(read_council_memo, journal, workspace, identifier)
+
+        async def read_audits(identifier, *, round_number=None):
+            return await asyncio.to_thread(read_ballot_audits, journal, workspace, identifier, round_number=round_number)
 
         async def compare(selections):
             return await asyncio.to_thread(read_council_comparison, journal, workspace, selections)
@@ -4927,7 +4931,7 @@ class WairuAvui:
                     read_page=read_page, read_memo=read_memo, compare=compare, add_to_draft=close, close=close,
                     preview_plan=preview_plan if can_plan else None,
                     stage_plan=stage_plan if can_plan else None, accept_plan=accept_plan if can_plan else None,
-                    reuse_roster=reuse_roster, open_evidence=open_evidence,
+                    reuse_roster=reuse_roster, open_evidence=open_evidence, read_audits=read_audits,
                 )
                 self._mount_view(view, view.selection)
                 self.council_history = view

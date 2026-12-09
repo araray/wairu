@@ -6502,6 +6502,13 @@ stay in the original seal. Rerunning the same audit opens its saved
 result. If interrupted, use the returned audit Council ID with
 `council show` or `council resume`.
 
+Use `wairu council audits COUNCIL_ID [--round N] [--seat NAME] [--json]`
+or `/council audits` to find saved verdicts and unfinished audits. Open a
+closed result with `wairu council memo AUDIT_ID`. In AVUI, open the original
+decision via `/council history --workspace`, then select the audit from the
+memo or the inspected ballot. Use **Open audited ballot** in the audit memo
+to return to the exact sealed round and seat.
+
 Use `--budget ID --guarded-stream` for a supported, budgeted route.
 `--max-output-tokens`, `--seat-timeout`, `--structured-ballots` and
 `--trace-file` use the usual Council settings.

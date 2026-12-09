@@ -2678,5 +2678,28 @@ def test_ballot_audit_uses_one_sealed_vote_and_reopens_without_a_new_request(tmp
     assert reopened.exit_code == 0, (reopened.output, reopened.exception)
     assert json.loads(reopened.stdout) == report
     assert len(provider.calls) == 3
+    from wairu.sessions.journal import JournalWriter
+
+    journal = default_journal()
+    workspace = str(tmp_path)
+    opening = next(journal.replay(workspace, "council", report["council_id"]))["body"]
+    assert opening["ballot_audit_seat"] == "reviewed"
+    legacy = JournalWriter(journal, workspace, "local-cli", "council")
+    foreign = JournalWriter(journal, workspace, "session/unrelated", "council")
+    assert legacy.id != foreign.id
+    asyncio.run(legacy.record("open", "council.opened", {key: val for key, val in opening.items()
+                                                        if key != "ballot_audit_seat"}))
+    asyncio.run(foreign.record("open", "council.opened", {**opening, "owner_parent": "session/unrelated"}))
+    listing = ["council", "audits", identifier, "--round", "1", "--json"]
+    result = runner.invoke(app, listing)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout) == [
+        {"council_id": legacy.id, "round": 1, "seat": "reviewed", "status": "unsealed", "verdict": None},
+        {"council_id": report["council_id"], "round": 1, "seat": "reviewed", "status": "sealed",
+         "verdict": "contradicted"},
+    ]
+    assert json.loads(runner.invoke(app, [*listing, "--seat", "sibling"]).stdout) == []
+    assert runner.invoke(app, [*listing, "--round", "2"]).exit_code != 0
+    assert len(provider.calls) == 3
     original_again = runner.invoke(app, ["council", "show", identifier])
     assert json.loads(original_again.stdout) == original

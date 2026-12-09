@@ -21,7 +21,8 @@ from wairu.tui.trace_browser import TraceEntryList
 
 class CouncilHistory(Stack):
     def __init__(self, page, *, scope, read_page, read_memo, compare, add_to_draft, close,
-                 preview_plan=None, stage_plan=None, accept_plan=None, reuse_roster=None, open_evidence=None):
+                 preview_plan=None, stage_plan=None, accept_plan=None, reuse_roster=None,
+                 open_evidence=None, read_audits=None):
         self.read_page, self.read_memo = read_page, read_memo
         self.add_to_draft, self.close = add_to_draft, close
         self.scope = scope
@@ -29,6 +30,10 @@ class CouncilHistory(Stack):
         self.preview_plan, self.stage_plan, self.accept_plan = preview_plan, stage_plan, accept_plan
         self.reuse_roster = reuse_roster
         self.open_evidence = open_evidence
+        self.read_audits = read_audits
+        self.audits = []
+        self.audit_source = None
+        self.linked_from = []
         self.marked = {}
         self.comparing = False
         self.cursors = [None]
@@ -65,7 +70,7 @@ class CouncilHistory(Stack):
         if key in ("Esc", "Escape"):
             loop = asyncio.get_running_loop()
             if self.loading is not None and self.memo is not None:
-                self.hint.set_text("Wait for the current plan action")
+                self.hint.set_text("Wait for the current Council action")
             elif self.memo is None and not self.comparing:
                 loop.call_soon(self.close, self)
             else:
@@ -93,6 +98,7 @@ class CouncilHistory(Stack):
 
     def show_page(self, page, *, selected=None):
         self.page, self.memo = page, None
+        self.linked_from.clear()
         self.comparing = False
         self.plan = None
         self.ballot_round = self.ballot_seat = None
@@ -127,8 +133,16 @@ class CouncilHistory(Stack):
     def back(self):
         if self.plan is not None or self.choosing_option or self.ballot_round is not None:
             self._show_memo(self.memo, self.selected)
+        elif self.linked_from:
+            self._return_to_link()
         else:
             self.show_page(self.page, selected=self.selected)
+
+    def _return_to_link(self):
+        memo, identifier, self.memo_text, self.audits, self.audit_source, number, seat = self.linked_from.pop()
+        self._show_memo(memo, identifier)
+        if number is not None:
+            self._show_ballots(number, seat, select_first=seat is not None)
 
     def _toggle_comparison_mark(self, key):
         if self.loading is not None or self.memo is not None or self.comparing:
@@ -177,6 +191,11 @@ class CouncilHistory(Stack):
             self.reuse_roster(self, self.memo)
         elif key == "ballots":
             self._show_ballots(len(self.memo["rounds"]))
+        elif key == "audit-source":
+            council, number, seat = self.audit_source
+            self._follow_memo(council, ballot=(number, seat))
+        elif isinstance(key, str) and key.startswith("audit:"):
+            self._follow_memo(key.removeprefix("audit:"))
         elif isinstance(key, str) and key.startswith("ballot:") and self.ballot_round is not None:
             self._show_ballots(self.ballot_round, int(key.partition(":")[2]))
         elif isinstance(key, str) and key.startswith("sources:") and self.memo is not None and self.open_evidence:
@@ -214,11 +233,34 @@ class CouncilHistory(Stack):
         finally:
             self.loading = None
 
-    async def _open_memo(self, identifier):
+    def _follow_memo(self, identifier, *, ballot=None):
+        if self.linked_from and self.linked_from[-1][1] == identifier:
+            self._return_to_link()
+            if ballot is not None:
+                self._show_audited_ballot(*ballot)
+        else:
+            self.loading = asyncio.create_task(self._open_memo(identifier, linked=True, ballot=ballot))
+
+    async def _open_memo(self, identifier, *, linked=False, ballot=None):
         try:
             memo = await self.read_memo(identifier)
-            self.memo_text = await asyncio.to_thread(format_council_memo, memo)
+            memo_text = await asyncio.to_thread(format_council_memo, memo)
+            audits = await self.read_audits(identifier) if self.read_audits else []
+            audit_source = None
+            if self.read_audits and (origin := memo.get("ballot_audit_origin")):
+                try:
+                    matches = await self.read_audits(origin["council_id"], round_number=origin["round"])
+                except ValueError:
+                    matches = []
+                if match := next((row for row in matches if row["council_id"] == identifier), None):
+                    audit_source = origin["council_id"], origin["round"], match["seat"]
+            if linked:
+                self.linked_from.append((self.memo, self.selected, self.memo_text, self.audits, self.audit_source,
+                                         self.ballot_round, self.ballot_seat))
+            self.memo_text, self.audits, self.audit_source = memo_text, audits, audit_source
             self._show_memo(memo, identifier)
+            if ballot is not None:
+                self._show_audited_ballot(*ballot)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(plain_output(str(exc)))
         finally:
@@ -230,6 +272,8 @@ class CouncilHistory(Stack):
         self.ballot_round = self.ballot_seat = None
         self.choosing_option = False
         rows = [{"id": "attach", "label": "Add decision to draft"}]
+        if self.audit_source:
+            rows.insert(0, {"id": "audit-source", "label": "Open audited ballot"})
         if self.preview_plan is not None and memo["status"] in {"advisory", "unresolved"}:
             rows.append({"id": "preview-plan", "label": "Preview as session plan"})
         if self.reuse_roster is not None:
@@ -240,16 +284,26 @@ class CouncilHistory(Stack):
                 for record in reversed(memo["rounds"]) if any(seat["citations"] for seat in record["seats"])
             )
         if memo["rounds"]:
-            rows.append({"id": "ballots", "label": "Inspect sealed ballots"})
-        rows.append({"id": "back", "label": "Back to decisions"})
-        self._show_details("Council decision memo", self.memo_text, rows, "Tab to scroll memo · Esc goes back")
+            label = "Inspect sealed ballots"
+            if self.audits:
+                label += f" · {len(self.audits)} audits"
+            rows.append({"id": "ballots", "label": label})
+        audit_rows, summary = self._audit_entries(self.audits)
+        rows.extend(audit_rows)
+        rows.append({"id": "back", "label": "Back" if self.linked_from else "Back to decisions"})
+        self._show_details("Council decision memo", self.memo_text + summary, rows, "Tab to scroll memo · Esc goes back")
 
-    def _show_ballots(self, number, seat=None):
+    def _show_audited_ballot(self, number, name):
+        report = select_council_ballots(self.memo, round_number=number)
+        seat = next((row["seat"] for row in report["seats"] if row["label"] == name), None)
+        self._show_ballots(number, seat, select_first=False)
+
+    def _show_ballots(self, number, seat=None, *, select_first=True):
         report = select_council_ballots(self.memo, round_number=number)
         options = {option["number"]: option["label"] for option in report["options"]}
         seats = report["seats"]
         position = next((i for i, row in enumerate(seats) if row["seat"] == seat), 0)
-        vote = seats[position] if seats else None
+        vote = seats[position] if seats and (seat is not None or select_first) else None
         self.ballot_round, self.ballot_seat = number, vote["seat"] if vote else None
         rows = []
         for row in seats:
@@ -258,13 +312,30 @@ class CouncilHistory(Stack):
             rows.append({"id": f"ballot:{row['seat']}", "label": " ".join(plain_output(label).split())})
         if self.open_evidence is not None and any(row["citations"] for row in seats):
             rows.append({"id": f"sources:{number}", "label": f"Inspect round {number} sources"})
+        audit_rows, summary = self._audit_entries(
+            row for row in self.audits if row["round"] == number
+            and (vote is None or row["seat"] in (None, vote["label"]))
+        )
+        rows.extend(audit_rows)
         rows.append({"id": "back", "label": "Back to memo"})
-        detail = format_council_ballots({**report, "seats": [vote] if vote else []})
+        detail = format_council_ballots({**report, "seats": [vote] if vote else seats}) + summary
         rounds = len(self.memo["rounds"])
         shortcut = "[/] rounds · " if rounds > 1 else ""
         self._show_details(f"Council ballots · round {number}/{rounds}", detail, rows,
                            f"Enter inspects seat · {shortcut}Tab reads · Esc memo")
         self.selection.move_cursor(position)
+
+    @staticmethod
+    def _audit_entries(audits):
+        rows, lines = [], []
+        for audit in audits:
+            label = (f"Audit · round {audit['round']} · {audit['seat'] or 'seat unassigned'}"
+                     f" · {audit['verdict'] or audit['status']}")
+            label = " ".join(plain_output(label).split())
+            lines.append(f"{label} · {audit['council_id']}")
+            if audit["status"] != "unsealed":
+                rows.append({"id": f"audit:{audit['council_id']}", "label": label})
+        return rows, "\n\nBallot audits\n" + "\n".join(lines) if lines else ""
 
     def _show_plan_choices(self):
         self.choosing_option = True

@@ -694,6 +694,7 @@ async def audit_ballot(
                 trace_context=trace_file is not None, trace_http=trace_file is not None,
                 question=QUESTION, options=list(OPTIONS), rounds=1, seat_seconds=seat_seconds,
                 source_packet=sources, evidence=evidence, order="fixed", budget_id=budget,
+                ballot_audit_seat=origin["seat"],
                 guarded_stream=guarded_stream, max_output_tokens=max_output_tokens,
                 require_citations=True, line_citations=True, structured_ballots=structured_ballots,
                 quorum={"minimum_votes": 1, "minimum_model_identities": 1, "minimum_serving_routes": 1},
@@ -728,6 +729,32 @@ def audit(
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
     if not preview_only:
         raise typer.Exit(council_exit_code(report))
+
+
+def _audits_output(journal, workspace, council_id, round_number, seat, json_output):
+    from wairu.sessions.council_ballot_audit import read_ballot_audits
+
+    rows = read_ballot_audits(journal, workspace, council_id, round_number=round_number, seat=seat)
+    if json_output:
+        return json.dumps(rows, ensure_ascii=True, indent=2)
+    return "\n".join(
+        f"{row['council_id']} · round {row['round']} · {row['seat'] or 'seat unassigned'} · "
+        f"{row['verdict'] or row['status']}" for row in rows
+    ) or "No recorded ballot audits."
+
+
+@app.command("audits")
+def audits(
+    council_id: str,
+    round_number: int | None = typer.Option(None, "--round", min=1, help="Only show audits of this sealed round."),
+    seat: str | None = typer.Option(None, "--seat", help="Only show audits linked to this seat."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Find recorded audits of this Council's sealed ballots."""
+    try:
+        typer.echo(_audits_output(default_journal(), str(Path.cwd().resolve()), council_id, round_number, seat, json_output))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 def _discussion_text(journal, workspace, council_id, session, focus, *, owning_session=None):
@@ -3020,7 +3047,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, audit, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, preview-memory, list, show, diff, compare, rank, timeline, usage or watch")
+        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, audit, audits, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, preview-memory, list, show, diff, compare, rank, timeline, usage or watch")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -3039,6 +3066,12 @@ async def council_ballots_command(args, journal, workspace):
     _, context = _council_context(["ballots", *shlex.split(args)])
     with context:
         return await asyncio.to_thread(_ballots_output, journal, workspace, **context.params)
+
+
+async def council_audits_command(args, journal, workspace):
+    _, context = _council_context(["audits", *shlex.split(args)])
+    with context:
+        return await asyncio.to_thread(_audits_output, journal, workspace, **context.params)
 
 
 async def _memo_in_terminal(journal, workspace, parameters):
@@ -3147,6 +3180,7 @@ async def council_command(
             "Use /council memo ID [--shareable] [--retain-artifacts] to export a closed decision. "
             "Use /council ballots ID [SEAT] [--round N] to inspect a sealed round. "
             "Use /council audit ID SEAT --reviewer INSTANCE:MODEL to review one vote against its cited passages. "
+            "Use /council audits ID [--round N] [--seat NAME] to find the saved reviews. "
             "Use --cite-receipt SEAT=PATH#RANK on a council run or poll to grant a verified code search hit. "
             "Use /council rank ID to compare first-round ballots before revealing their authors. "
             "Use /council discuss [ID|latest] [--focus TEXT] to draft a follow-up in chat. "
@@ -3208,6 +3242,8 @@ async def council_command(
             return await _memo_in_terminal(default_journal(), str(Path.cwd().resolve()), context.params)
         if verb == "ballots":
             return await asyncio.to_thread(_ballots_output, default_journal(), str(Path.cwd().resolve()), **context.params)
+        if verb == "audits":
+            return await asyncio.to_thread(_audits_output, default_journal(), str(Path.cwd().resolve()), **context.params)
         if verb == "audit":
             report = await audit_ballot(session=session, config=session.config_path, **context.params)
             if context.params["preview_only"]:
