@@ -1957,7 +1957,7 @@ class LocalSwarm:
                             route.model, None,
                             reasoning_tokens=worker_generation_budget["reasoning_tokens"],
                         )
-                operator_worktree = bool(_operator_submission and checkout_mounts and worker_checkpoint)
+                operator_worktree = bool(_operator_submission and checkout_mounts and (guarded or worker_checkpoint))
                 if engine_names and all(name == "darwin" for name in engine_names):
                     compaction_policy = None
                 elif (native_stream or operator_worktree) and not self._worker_compaction_config:

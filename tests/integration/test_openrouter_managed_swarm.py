@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.integration.test_openrouter_managed_coding import ENDPOINT, MODEL, coding, router_script
+from tests.integration.test_openrouter_managed_coding import ENDPOINT, MODEL
+from tests.integration.test_openrouter_managed_coding import coding as coding
+from tests.integration.test_openrouter_managed_coding import router_script as router_script
 from wairu.sessions.journal import default_journal
 
 
@@ -165,6 +167,115 @@ def test_managed_openrouter_requires_the_charge_before_a_worktree_edit(
     assert all(row["phase_state"] == "observed" for row in phases)
     assert all(row["usage"] == {"input_tokens": 500, "output_tokens": 32} for row in phases)
     assert patch_generation not in json.dumps(usage)
+
+
+@pytest.mark.parametrize("compact", [True, False], ids=["default", "disabled"])
+def test_guarded_worktree_applies_opening_context_policy(coding, router_script, monkeypatch, compact):
+    from benchmarks.replacement import git
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.swarm_compaction import (
+        DEFAULT_CONTINUATION_TOKENS,
+        DEFAULT_WORKTREE_ROLLING_TOKENS,
+    )
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+
+    invoke, _, _, source, wire, accounting, _ = coding
+    scratch = source.parent
+    workspace, checkout = scratch / "origin", scratch / "writer"
+    workspace.mkdir()
+    source = source.rename(workspace / source.name)
+    monkeypatch.chdir(workspace)
+    historical = "answer = 0\n" + "".join(
+        f"# historical fixture line {line:04}: {line * 1234567} {line * 17863} {line * 767879} "
+        f"{line * 72437} {line * 42139}\n" for line in range(1, 441)
+    )
+    source.write_text(historical)
+    git(workspace, "init", "-qb", "main")
+    git(workspace, "add", source.name)
+    git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "origin")
+    assigned = checkout / source.name
+    with (scratch / "wairu.toml").open("a") as config:
+        config.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(scratch))}]\n")
+        if not compact:
+            config.write("\n[wairu.swarm_compaction]\nauto=false\n")
+    created = invoke("budget", "create", "--usd", "0.01", "--max-output-tokens", "64", "--accounting-wait-seconds", "0")
+    assert created.exit_code == 0, created.output
+    budget = json.loads(created.stdout)["budget_id"]
+    worktree = invoke("worktree", "create", str(checkout), "--target", "main", "--owns", source.name)
+    assert worktree.exit_code == 0, worktree.output
+    assignment = json.loads(worktree.stdout)["assignment"]
+    followup = "Change answer to one after reviewing the saved numbered reads."
+    pages = [(1, 12), (13, 143), (156, 143), (299, 143)]
+
+    def respond(body):
+        messages = body["messages"]
+        phase = len(wire)
+        if phase <= 5:
+            if phase > 1:
+                assert any(row.get("tool_call_id") == f"read-{phase - 1}" for row in messages)
+            if phase == 5:
+                return 200, [({"content": "Owned source reviewed. GOAL_COMPLETE"}, "stop")]
+            call_id, name = f"read-{phase}", "read_file_lines"
+            offset, limit = pages[phase - 1]
+            arguments = {"path": source.name, "offset": offset, "limit": limit}
+        elif phase == 6:
+            assert followup in messages[-1]["content"]
+            raw = next((row["content"] for row in messages if row.get("tool_call_id") == "read-1"), None)
+            if raw:
+                page = json.loads(raw)
+            else:
+                [page] = [json.loads(line)["numbered_read"]
+                          for row in messages for line in (row["content"] or "").splitlines()
+                          if line.startswith("{") and '"numbered_read":' in line]
+            assert page["lines"][0] == "1|answer = 0"
+            assert page["revision"] == byte_revision(historical.encode())
+            call_id, name = "edit", "patch_file"
+            arguments = {"path": source.name, "old_string": "answer = 0", "new_string": "answer = 1",
+                         "expected_revision": page["revision"]}
+        else:
+            assert phase == 7 and any(row.get("tool_call_id") == "edit" for row in messages)
+            assert assigned.read_text() == historical.replace("answer = 0", "answer = 1", 1)
+            return 200, [({"content": "Assigned source changed. GOAL_COMPLETE"}, "stop")]
+        return 200, [({"tool_calls": [{"index": 0, "id": call_id, "type": "function",
+                                      "function": {"name": name, "arguments": json.dumps(arguments)}}]}, "tool_calls")]
+
+    router_script["respond"] = respond
+    fresh = invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
+                   "--task", "Read the owned fixture in numbered pages.", "--worktree", f"1={assignment}")
+    assert fresh.exit_code == 0, fresh.output
+    original = json.loads(fresh.stdout)
+    assert original["state"] == "completed" and len(wire) == 5
+    agent = original["members"][0]["agent_id"]
+    resumed = invoke("swarm", "follow", agent, followup, "--require-edit")
+    assert resumed.exit_code == 0, resumed.output
+    continued = json.loads(resumed.stdout)
+    assert continued["state"] == "completed" and len(wire) == len(accounting) == 7
+    assert continued["members"][0]["agent_id"] == agent
+    assert source.read_text() == historical
+
+    journal, location = default_journal(), str(workspace)
+    events = inspect_swarm_timeline(journal, location, continued["batch_id"])["worker_events"]
+    pressure = [event for event in events if event["kind"] == "context.pressure"]
+    opened = next(journal.replay(location, "swarm", original["batch_id"]))["body"]
+    opening_bytes = len(json.dumps(wire[5]["messages"]).encode())
+    history_bytes = len(json.dumps(wire[4]["messages"]).encode())
+    if compact:
+        policy = opened["worker_compaction"]["policy"]
+        assert policy["rolling_threshold_tokens"] == DEFAULT_WORKTREE_ROLLING_TOKENS
+        assert policy["rolling_on_reported_pressure"] is True
+        [decision] = pressure
+        assert decision["outcome"] == "compacted"
+        assert decision["exact_read_pages"] == 1
+        assert decision["watermark_tokens"] == DEFAULT_CONTINUATION_TOKENS
+        assert decision["after_tokens"] < decision["before_tokens"]
+        assert opening_bytes < history_bytes
+    else:
+        assert not pressure and "worker_compaction" not in opened
+        assert opening_bytes > history_bytes
+    (scratch / "guarded-writer-context.json").write_text(json.dumps({
+        "history_bytes": history_bytes, "followup_bytes": opening_bytes,
+        "accounted_requests": len(accounting), "pressure": pressure,
+    }, indent=2) + "\n")
 
 
 def test_managed_openrouter_swarm_confirms_distinct_native_reads(coding, router_script):
