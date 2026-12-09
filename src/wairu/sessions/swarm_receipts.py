@@ -571,7 +571,9 @@ def _settled_worker_turn(db, turn):
     except (KeyError, TypeError, ValueError):
         return False
     return (
-        pin.session_id == turn.worker.session and pin.digest is not None
+        pin.session_id == turn.worker.session
+        # Hosted Darwin can keep the entire worker conversation in the journal.
+        and (pin.digest is not None or turn.worker.engine is not None)
         and isinstance(turn.closed.get("response"), str) and bool(turn.steps) and turn.inflight is None
         and not (turn.cancelled or turn.archive_request or turn.pending_provider_retry or turn.context_retry_stop)
         and all(
