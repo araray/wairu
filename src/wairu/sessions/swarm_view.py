@@ -916,7 +916,10 @@ def project_swarm_view(batch, roster):
             elif phase in (None, "request active"):
                 phase = worker_phase
         retry_hint = ""
+        buffered = member.get("pending_buffered_reply")
         pending = "Guarded provider reply unconfirmed." if member.get("pending_guarded_reply") else ""
+        if buffered:
+            pending = "Provider reply unconfirmed."
         if retry_available and retry_candidate(member):
             unknown = needs_replay_authority(member)
             if needs_fresh_reader(roster, member):
@@ -925,7 +928,9 @@ def project_swarm_view(batch, roster):
             else:
                 retryable[owner] = [ordinal, unknown]
                 retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}" + (" --retry-unknown" if unknown else "")
-                if pending and not unknown:
+                if buffered:
+                    retry_hint = f"Use /swarm recovery {batch} --member {ordinal} to check the saved reply or authorize another send."
+                elif pending and not unknown:
                     retry_hint += "\nResume to check for the saved reply. Add --retry-unknown to authorize another provider request."
             if state == "queued" and not member.get("result_settlement_pending"):
                 display = "queued for recovery"

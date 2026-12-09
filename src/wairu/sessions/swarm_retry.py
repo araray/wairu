@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import time
@@ -126,6 +127,8 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 
 
 def needs_replay_authority(member):
+    if member.get("pending_buffered_reply"):
+        return True
     boundary = member.get("dispatch_state")
     if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
         return False
@@ -178,12 +181,12 @@ def needs_fresh_reader(roster: dict, member: dict) -> bool:
     )
 
 
-def select_retry_members(roster, members, retry_unknown):
+def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):
     selected = [
         member for member in roster["members"]
         if retry_candidate(member)
         and (retry_unknown or roster.get("worker_transport") or roster.get("worker_stream")
-             or not needs_replay_authority(member))
+             or member.get("pending_buffered_reply") or not needs_replay_authority(member))
     ]
     if members is not None:
         if (
@@ -204,7 +207,38 @@ def select_retry_members(roster, members, retry_unknown):
         selected = [m for m in selected if m["ordinal"] in requested]
     if not selected:
         raise ValueError("No eligible members. Inspect the roster for unconfirmed attempts.")
+    if not retry_unknown and any(
+        row["ordinal"] in fresh_members and row.get("pending_buffered_reply") for row in selected
+    ):
+        raise ValueError("Use --retry-unknown to restart a worker with an unconfirmed provider request.")
     return selected
+
+
+async def require_saved_buffered_replies(client, receipt, members):
+    """Check saved-only recovery before admitting another worker generation."""
+    from wairu.sessions.coding_archive import read_bound_saved_completion
+
+    missing = []
+    for member in members:
+        if not (pending := member.get("pending_buffered_reply")):
+            continue
+        seq = pending["attempt_sequence"]
+        events = await asyncio.to_thread(
+            receipt.journal.events, receipt.workspace, "swarm-turn", pending["turn_id"], after=seq - 1, limit=1,
+        )
+        if not events or (event := events[0])["seq"] != seq or event["kind"] != "attempt.started":
+            raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
+        body = event["body"]
+        binding = body.get("completion")
+        if body.get("step") != pending["step"] or not binding:
+            raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
+        reply = await read_bound_saved_completion(client, binding, member["result"]["session_id"])
+        if reply is None:
+            missing.append(member["ordinal"])
+    if missing:
+        workers = ", ".join(map(str, missing))
+        label = "worker" if len(missing) == 1 else "workers"
+        raise ValueError(f"No saved provider reply for {label} {workers}. Use --retry-unknown to authorize a resend.")
 
 
 def worker_retry_timeout(resume, opening):

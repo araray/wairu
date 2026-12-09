@@ -559,7 +559,7 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
                 member["dispatch_state"] = "before_first_request"
 
 
-def _saved_worker_boundary(db, worker):
+def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
     from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
 
     pending = None
@@ -575,7 +575,7 @@ def _saved_worker_boundary(db, worker):
             (turn.id, worker.workspace, worker.parent),
         ).fetchone()
         if last is None:
-            return pending
+            return {"dispatch_state": pending} if pending else None
         if last["kind"] == "turn.closed":
             pending = SAVED_READ_CHECK if worker.required_reads and last["read_evidence_verified"] == 0 else None
             if worker.finding_policy is not None and last["finding_evidence"] is not None:
@@ -600,50 +600,56 @@ def _saved_worker_boundary(db, worker):
         except (KeyError, TypeError, ValueError):
             return None
         if worker.engine and turn.pending_openrouter_reply_in(db):
-            return SAVED_ACCOUNTING_REPLY
+            return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
         if (
             ((turn.provider_retry_eligible or (worker.engine and turn.inflight is not None))
              and turn.provider_no_send_source(db) == "capacity_queue")
             or (turn.pending_provider_retry or {}).get("source") == "capacity_queue"
         ):
-            return SAVED_CAPACITY_REQUEST
+            return {"dispatch_state": SAVED_CAPACITY_REQUEST}
         retry = turn.pending_provider_retry or {}
         if retry.get("source") in {"buffered_transport", "spend_ledger", "darwin_context"} or (
             worker.engine and retry.get("retry_generation")
         ):
-            return SAVED_PROVIDER_RETRY
+            return {"dispatch_state": SAVED_PROVIDER_RETRY}
+        if inspect_buffered_reply and turn.provider_retry_eligible and (attempt := turn.recoverable_provider_attempt):
+            binding = attempt["completion"]
+            if not any(binding.get(key) for key in ("spend", "stream", "tool_stream")):
+                return {"pending_buffered_reply": {
+                    "turn_id": turn.id, "step": attempt["step"], "attempt_sequence": attempt["sequence"],
+                }}
         if (last["kind"] == "turn.opened" and turn.tail == 1) or (
             last["kind"] == "turn.pool_admitted" and not turn.provider_attempt
         ):
             if pending == SAVED_ARGUMENT_REPAIR or worker.checkout:
-                return SAVED_WORKER_OPENING
+                return {"dispatch_state": SAVED_WORKER_OPENING}
         if worker.checkout:
             step = max(turn.steps, default=-1)
             if (last["kind"] == "tool.result" and turn.inflight is None
                     and not (turn.cancelled or turn.pending_provider_retry or turn.archive_request or turn.context_retry_stop)):
                 try:
                     if settled_draft_feedback_in(db, turn, step):
-                        return SAVED_DRAFT_FEEDBACK
+                        return {"dispatch_state": SAVED_DRAFT_FEEDBACK}
                 except (KeyError, TypeError, ValueError):
                     return None
                 if turn.focused_edit_read_path(step + 1):
-                    return SAVED_TOOL_REQUEST
+                    return {"dispatch_state": SAVED_TOOL_REQUEST}
             if (turn.checked_summary and turn.checked_summary[0] == step + 1
                     and turn.inflight is None and not (turn.cancelled or turn.pending_provider_retry
                                                        or turn.archive_request or turn.context_retry_stop)):
-                return SAVED_SYNTHESIS
+                return {"dispatch_state": SAVED_SYNTHESIS}
             # Replay validated that the prior feedback settled before this cut.
             # A later attempt can have reached the provider.
             if (turn.rolling_cut and turn.rolling_cut["sequence"] == turn.tail
                     and turn.inflight is None and not turn.pending_provider_retry):
-                return SAVED_WORKER_COMPACTION
+                return {"dispatch_state": SAVED_WORKER_COMPACTION}
             return None
         if (turn.closed or turn.inflight is not None or turn.pending_provider_retry
                 or turn.cancelled or turn.archive_request or turn.context_retry_stop or not turn.steps):
             return None
         step = max(turn.steps)
         if turn.synthesis_phase(step + 1) == "empty_reply_redraft":
-            return SAVED_SYNTHESIS
+            return {"dispatch_state": SAVED_SYNTHESIS}
         keys = [
             turn.call_key(step, call["id"]) for call in turn.steps[step]["calls"]
             if call["name"] in WORKER_REPEATABLE_READS
@@ -652,7 +658,7 @@ def _saved_worker_boundary(db, worker):
         if len(keys) == len(turn.steps[step]["calls"]) and started and all(
             proof == {"local_read": True} for proof in started
         ):
-            return SAVED_TOOL_REQUEST
+            return {"dispatch_state": SAVED_TOOL_REQUEST}
         return None
 
 
@@ -662,11 +668,13 @@ def _mark_saved_worker_requests(
     from wairu.sessions.tower_surveys import worker_context
 
     accounting_states = {WORKER_ACCOUNTING_PENDING, "budget_unconfirmed"}
+    checkpoint = opened.get("worker_checkpoint") or {}
+    buffered = bool(checkpoint and not (checkpoint.get("transport") or opened.get("budget_id")))
     candidates = [member for member in members if not member.get("dispatch_state")
                   and "stop_requested_at" not in member and (
                       member["state"] == "started" or (member["state"] == "failed"
                           and "stream_origin" in member and (
-                              member["result"].get("timed_out") is True
+                              buffered or member["result"].get("timed_out") is True
                               or (opened.get("budget_id") and member["result"].get("recovery_state") in accounting_states)
                           ))
                   )]
@@ -709,13 +717,17 @@ def _mark_saved_worker_requests(
                     opened.get("required_edit_focus_read_rounds") if member.get("required_edit") else None
                 ),
             )
-            if boundary := _saved_worker_boundary(db, worker):
+            result = member.get("result") or {}
+            inspect_buffered_reply = (buffered and not worker.engine and member["state"] == "failed"
+                                      and result.get("session_id") == worker.session and not result.get("timed_out"))
+            if projection := _saved_worker_boundary(db, worker, inspect_buffered_reply=inspect_buffered_reply):
+                boundary = projection.get("dispatch_state")
                 if guarded_writer_repair_only and boundary not in {SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
                     continue
-                if member["state"] == "started" or boundary in {
+                if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
                 }:
-                    member["dispatch_state"] = boundary
+                    member.update(projection)
 
 
 def _mark_saved_draft_checks(journal, workspace, batch, opened, members, source_count):

@@ -4072,6 +4072,14 @@ If the original request was admitted and its reply is missing, use
 `--retry-unknown` only to authorize another send at the original input. An
 earlier hold or charge remains in the ledger.
 
+For a failed buffered Lite worker with an unconfirmed request, use
+`wairu swarm recovery BATCH_ID --member N`. The ordinary resume command
+checks the original llmcore session store for that request's saved reply.
+If the reply is absent, the generation stays the same and no provider
+request is sent. The second command authorizes a resend and reuses the
+original input and settled tool results. A fresh restart also needs that
+authorization when the selection includes an unconfirmed request.
+
 For a recorded Lite worker that was still in the local route queue,
 `wairu swarm recovery BATCH_ID` can show that its saved request never got
 a slot. Use the displayed resume command to queue the same input and

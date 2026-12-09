@@ -81,6 +81,7 @@ from wairu.sessions.swarm_retry import (
     next_retry,
     parent_retry_admission,
     read_retry,
+    require_saved_buffered_replies,
     retry_candidate,
     select_retry_members,
 )
@@ -2473,7 +2474,9 @@ class LocalSwarm:
                     if not (guarded or checkpoint) and any(row["state"] == "started" for row in selected):
                         raise ValueError("Inspect the interrupted worker before authorizing another retry")
                 else:
-                    selected = select_retry_members(roster, members, retry_unknown)
+                    selected = select_retry_members(roster, members, retry_unknown, fresh_members=fresh_members)
+                    if not retry_unknown:
+                        await require_saved_buffered_replies(self.dispatcher._llmcore, receipt, selected)
                 prior_stops = any(
                     "stop_requested_at" in m or m["state"] == "cancelled"
                     for m in roster["members"]

@@ -617,9 +617,9 @@ def resume_swarm(
             return
         if restart and not member:
             raise ValueError("A fresh worker restart requires individual --member selections")
-        fresh_worker_selection(member, restart, restart_member)
+        fresh_members = fresh_worker_selection(member, restart, restart_member)
         recovering_preset = "worker_preset" in opening
-        selected = select_retry_members(roster, member or None, retry_unknown)
+        selected = select_retry_members(roster, member or None, retry_unknown, fresh_members=fresh_members)
         ordinals = [row["ordinal"] for row in selected]
         routes = operator_recovery_routes(opening, selected)
         if opening.get("worker_replay_scope") != OPERATOR_REPLAY_SCOPE and key_from_dotenv is None:

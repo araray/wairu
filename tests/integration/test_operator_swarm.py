@@ -826,8 +826,8 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
 
 
 @pytest.mark.parametrize(("failure", "automatic"), [
-    ("timeout", False), ("disconnect", False), ("timeout", True), ("disconnect", True), ("twice", True), ("restart", True),
-    ("saved", True),
+    ("timeout", False), ("disconnect", False), ("http_error", False), ("saved", False),
+    ("timeout", True), ("disconnect", True), ("twice", True), ("restart", True), ("saved", True),
 ])
 def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retry(tmp_path, failure, automatic):
     from benchmarks import replacement
@@ -847,7 +847,10 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
             call, feedback = replacement.native_feedback(body["messages"], "read")
             assert call == ("call", "read_file_lines")
             assert json.loads(feedback[1])["lines"] == ["1|Archived evidence."]
-            if not self.held.is_set() or failure == "twice":
+            if failure == "http_error" and request == 2:
+                self.held.set()
+                return replacement.HttpFailure(400, {"message": "The fixture rejected the submitted request"})
+            if (automatic or failure != "saved") and (not self.held.is_set() or failure == "twice"):
                 def hold():
                     self.held.set()
                     if failure != "timeout":
@@ -871,7 +874,7 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
         def run(*args, status=0, entry=cli):
             code, expired, output, error = replacement.invoke(entry, [*flags[:2], "swarm", *args], env, workspace, 45)
             assert code == status and not expired and not script.failures, (output, error, script.failures)
-            return json.loads(output)
+            return (output + error).decode() if status == 2 else json.loads(output)
 
         try:
             launch = ["run", "--task", "Read evidence.txt", "--model", f"deepseek:{replacement.MODEL}"]
@@ -918,7 +921,7 @@ async def lose_reply(*args, **kwargs):
     global requests
     requests += 1
     reply = await original(*args, **kwargs)
-    if requests == 3:
+    if requests == {3 if automatic else 2}:
         Path({str(marker)!r}).touch()
         raise httpx.RemoteProtocolError("fixture lost the reply after saving it")
     return reply
@@ -949,31 +952,47 @@ main()
                     assert member["state"] == "completed"
                     assert member["result"]["summary"] == "Recovered the archived evidence."
                 return
-            assert member["state"] == "failed" and member["result"]["recovery_state"] == "provider_outcome_unknown"
-            assert script.held.is_set() and len(script.requests) == 2
+            assert member["state"] == "failed" and len(script.requests) == 2
             batch = report["batch_id"]
             timeline = run("timeline", batch)
-            [blocked] = [row for row in timeline["worker_events"] if row["kind"] == "recovery.blocked"]
-            start = next(row for row in timeline["worker_events"]
-                         if row["sequence"] == blocked["original_attempt_sequence"])
-            assert start["kind"] == "attempt.started" and start["step"] == blocked["step"] == 1
-            if failure == "timeout":
-                assert blocked["provider_failure"] == {"kind": "transport_timeout", "timeout_scope": "read"}
-                detail = "Provider read timed out"
+            [start] = [row for row in timeline["worker_events"] if row["kind"] == "attempt.started" and row["step"] == 1]
+            if failure == "http_error":
+                assert "recovery_state" not in member["result"]
+                assert "fixture rejected the submitted request" in member["result"]["error"]
             else:
-                assert blocked["provider_failure"] == {"kind": "transport_connection"}
-                detail = "Provider connection failed"
-            assert detail in member["result"]["error"] and detail in format_swarm_worker_entry(blocked)
-            assert "Archived evidence" not in json.dumps(blocked)
-            [choice] = run("recovery", batch)["workers"]
-            assert choice["action"] == "resume" and "saved reply" in choice["reason"]
-            observed = run("resume", batch, "--generation", "1", "--member", "1", status=1)
-            assert observed["members"][0]["state"] == "failed" and len(script.requests) == 2
-            recovered = run("resume", batch, "--generation", str(observed["generation"]), "--member", "1",
-                            "--retry-unknown")
+                assert member["result"]["recovery_state"] == "provider_outcome_unknown"
+                [blocked] = [row for row in timeline["worker_events"] if row["kind"] == "recovery.blocked"]
+                assert start["sequence"] == blocked["original_attempt_sequence"] and blocked["step"] == 1
+                if failure == "timeout":
+                    assert blocked["provider_failure"] == {"kind": "transport_timeout", "timeout_scope": "read"}
+                    detail = "Provider read timed out"
+                else:
+                    assert blocked["provider_failure"] == {"kind": "transport_connection"}
+                    detail = "Provider connection failed"
+                assert detail in member["result"]["error"] and detail in format_swarm_worker_entry(blocked)
+                assert "Archived evidence" not in json.dumps(blocked)
+            recovery = run("recovery", batch)
+            [worker] = recovery["workers"]
+            assert worker["action"] == "resume" and "saved reply" in worker["reason"]
+            assert worker["buffered_attempt"]["attempt_sequence"] == start["sequence"]
+            lookup, resend = recovery["choices"]
+            assert lookup["members"] == resend["members"] == [1]
+            assert lookup["retry_unknown"] is False and resend["retry_unknown"] is True
+            resume = ("resume", batch, "--generation", "1", "--member", "1")
+            if failure == "saved":
+                recovered = run(*resume)
+                assert len(script.requests) == 2
+            else:
+                refusal = run(*resume, status=2)
+                assert "No saved provider reply for worker 1" in refusal and "--retry-unknown" in refusal
+                assert run("status", batch)["generation"] == 1 and len(script.requests) == 2
+                assert "--retry-unknown" in run(*resume, "--restart", status=2)
+                assert run("status", batch)["generation"] == 1 and len(script.requests) == 2
+                recovered = run(*resume, "--retry-unknown")
+                assert len(script.requests) == 3 and script.requests[1] == script.requests[2]
             [settled] = recovered["members"]
+            assert recovered["generation"] == 2
             assert settled["state"] == "completed" and settled["result"]["summary"] == "Recovered the archived evidence."
-            assert len(script.requests) == 3
         finally:
             script.release.set()
 

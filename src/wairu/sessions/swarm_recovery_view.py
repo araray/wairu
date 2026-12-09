@@ -99,6 +99,7 @@ def _worker_action(roster, member):
             reason = "A result is already saved for this worker."
         return {**row, "action": None, "reason": reason}
     pending = member.get("pending_guarded_reply")
+    buffered_attempt = member.get("pending_buffered_reply")
     pending_buffered = False
     if needs_fresh_reader(roster, member):
         action = "restart"
@@ -117,7 +118,7 @@ def _worker_action(roster, member):
     elif pending:
         action = "resume"
         reason = "The guarded attempt has a spending record and no verified reply."
-    elif (member.get("result") or {}).get("recovery_state") == "provider_outcome_unknown":
+    elif buffered_attempt or result.get("recovery_state") == "provider_outcome_unknown":
         action = "resume"
         pending_buffered = bool(roster.get("worker_checkpoint"))
         reason = "The provider reply is unconfirmed. Check for the saved reply before authorizing another send."
@@ -180,7 +181,8 @@ def _worker_action(roster, member):
         reason = "The original worker attempt can be recovered."
     return {**row, "action": action, "reason": reason, "retry_unknown": needs_replay_authority(member),
             **({"pending_guarded_reply": pending} if pending else {}),
-            **({"pending_buffered_reply": True} if pending_buffered else {})}
+            **({"pending_buffered_reply": True} if pending_buffered else {}),
+            **({"buffered_attempt": buffered_attempt} if buffered_attempt else {})}
 
 
 def _can_check_saved_reply(worker):
@@ -281,7 +283,9 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
 
         for action, unknown in (("resume", False), ("resume", True), ("restart", False), ("restart", True)):
             matches = [worker for worker in workers if worker["action"] == action and (
-                worker["retry_unknown"] == unknown or (action == "resume" and unknown and _can_check_saved_reply(worker))
+                worker["retry_unknown"] == unknown or (action == "resume" and (
+                    worker.get("buffered_attempt") or (unknown and _can_check_saved_reply(worker))
+                ))
             )]
             groups = [[worker["ordinal"] for worker in matches]]
             if action == "resume" and not unknown:
