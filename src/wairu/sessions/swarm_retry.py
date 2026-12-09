@@ -29,6 +29,7 @@ SAVED_FINDING_CHECK = "saved_finding_check"
 SAVED_DRAFT_CHECK = "saved_draft_check"
 SAVED_DRAFT_FEEDBACK = "saved_draft_feedback"
 SAVED_DRAFT_REPAIR = "saved_draft_repair"
+SAVED_DARWIN_PHASE = "saved_darwin_phase"
 SAVED_WORKER_COMPACTION = "saved_worker_compaction"
 SAVED_WORKER_OPENING = "saved_worker_opening"
 WORKER_ACCOUNTING_PENDING = "budget_accounting_pending"
@@ -143,6 +144,7 @@ def needs_replay_authority(member):
             and boundary not in {
                 "before_first_request", SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_TOOL_REQUEST, SAVED_SYNTHESIS,
                 SAVED_ARGUMENT_REPAIR, SAVED_READ_CHECK, SAVED_FINDING_CHECK, SAVED_WORKER_COMPACTION, SAVED_WORKER_OPENING,
+                SAVED_DARWIN_PHASE,
             }
             or member.get("sent_messages")):
         return True

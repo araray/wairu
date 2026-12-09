@@ -14,6 +14,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
+    SAVED_DARWIN_PHASE,
     SAVED_DRAFT_CHECK,
     SAVED_DRAFT_FEEDBACK,
     SAVED_DRAFT_REPAIR,
@@ -166,6 +167,9 @@ def _worker_action(roster, member, *, findings_required=False):
     elif member.get("dispatch_state") == SAVED_WORKER_OPENING:
         action = "resume"
         reason = "The worker saved this turn before starting its model request."
+    elif member.get("dispatch_state") == SAVED_DARWIN_PHASE:
+        action = "resume"
+        reason = "The Darwin phase is settled with no pending tool calls. Resume from the saved reply."
     elif member.get("dispatch_state") == SAVED_SYNTHESIS:
         action = "resume"
         reason = "The final reply is saved. Recover its pending tools-disabled summary retry."

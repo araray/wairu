@@ -889,7 +889,10 @@ main()
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [batch] = journal.streams(str(origin), "swarm")
         config.write_text(config.read_text().replace("turn_history_bytes=8192", "turn_history_bytes=0"))
-        report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+        assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
+        assert "phase is settled" in recovery["reason"] and len(writer.requests) == 4
+        report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         [member] = report["members"]
         assert member["engine_policy"]["turn_history_bytes"] == 8192
         assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
