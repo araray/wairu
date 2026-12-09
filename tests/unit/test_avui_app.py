@@ -4368,7 +4368,7 @@ async def test_council_finding_opens_and_grants_reads_from_its_exact_generation(
         records = prepare_reads(inbox, "session", "request", [result], [
             SimpleNamespace(id=filename, content=json.dumps(page)),
         ])
-        receipt = records[filename]
+        [receipt] = records[filename]
         if delivered:
             observed = SimpleNamespace(message_id=filename, request_id="request", call_id=filename,
                                        content_sha256=receipt["feedback_sha256"])
