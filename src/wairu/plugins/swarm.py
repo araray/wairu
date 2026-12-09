@@ -1949,7 +1949,7 @@ class LocalSwarm:
                             self.plugin.config, index_reader, worktree_manifest["worktree_catalog"],
                         )
                     opening_sources = await capture_opening_sources(
-                        selections, checkout_mounts, len(sources), self.plugin.config,
+                        selections, checkout_mounts, len(sources), self.plugin.config, worktree_manifest["worktree_catalog"],
                     )
                     for position, excerpts in opening_sources.items():
                         prompts[int(position) - 1] += opening_source_prompt(excerpts)

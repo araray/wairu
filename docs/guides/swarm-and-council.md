@@ -87,7 +87,10 @@ wairu swarm run --model INSTANCE:MODEL \
 Use one-based inclusive lines and repository-relative paths. Wairu
 reads the original Git base of the assigned worktree and sends those
 excerpts to the specified writer. Use `swarm assignment BATCH 1` to
-inspect its saved evidence. A resumed worker receives the same excerpts.
+inspect its saved evidence. If the worktree has a matching owned file,
+its opening excerpt includes the full-file `expected_revision` for a
+first edit. After a write or stale-revision rejection, read the current
+revision. A resumed worker receives the same evidence.
 Select only source that may go to the writer's provider.
 
 The same flag works with `/swarm launch`. Manifests use the

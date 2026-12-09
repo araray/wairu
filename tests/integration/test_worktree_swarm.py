@@ -765,6 +765,93 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                 assert len(script.requests) == requests
 
 
+@pytest.mark.parametrize("case", ["verified-restart", "converted-checkout", "disabled"])
+def test_opening_source_provides_revision_for_an_owned_checkout_file(tmp_path, case):
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    original = b"Keep this heading.\nBefore.\nKeep this tail.\n"
+    (origin / "assigned.txt").write_bytes(original)
+    (origin / "reference.txt").write_text("Read-only sample.\n")
+    if case == "converted-checkout":
+        (origin / ".gitattributes").write_text("*.txt text eol=crlf\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    can_pin = case == "verified-restart"
+    expected = byte_revision(original if case != "converted-checkout" else original.replace(b"\n", b"\r\n"))
+
+    class Writer:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            tools = {row["function"]["name"] for row in body.get("tools", [])}
+            step = len(self.requests) - 1
+            if step == 0:
+                lines = messages[-1]["content"].splitlines()
+                source = next(line for line in lines if line.startswith("assigned.txt:2-2"))
+                reference = next(line for line in lines if line.startswith("reference.txt:1-1"))
+                assert "expected_revision" not in reference
+                assert "Keep this tail." not in lines and "> 2|Before." in lines
+                if not can_pin:
+                    assert "expected_revision" not in source and "read_file_lines" in tools
+                    return "read", "read_file_lines", {"path": "assigned.txt", "offset": 2, "limit": 1}
+                assert f"expected_revision={expected}" in source and "read_file_lines" not in tools
+            if step == int(not can_pin):
+                if not can_pin:
+                    _, reply = fixture.native_feedback(messages, "read")
+                    assert json.loads(reply[1])["revision"] == expected
+                return "edit", "patch_file", {"path": "assigned.txt", "old_string": "Before.", "new_string": "After.",
+                                              "expected_revision": expected}
+            assert fixture.native_feedback(messages, "edit")
+            return "Updated the assigned line. GOAL_COMPLETE"
+
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    with fixture.serve(script := Writer()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + f"required_edit_opening_read_rounds={int(not can_pin)}\n"
+                           + f"[wairu.subagents]\nopening_source_edit_revisions={str(case != 'disabled').lower()}\n")
+
+        def cli(*args, cut=False):
+            code, expired, output, error = fixture.invoke(
+                host, [*flags[:2], *args], {**env, **({"CUT_FOCUSED_OPENING": "1"} if cut else {})}, origin, 50,
+            )
+            assert not expired and not script.failures, (error.decode(), script.failures, output.decode())
+            return code, json.loads(output) if output else None, error.decode()
+
+        code, assignment, error = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")
+        assert code == 0, error
+        assert byte_revision((checkout / "assigned.txt").read_bytes()) == expected
+        code, report, error = cli("swarm", "run", "--task", "Change Before to After in assigned.txt.",
+                                  "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
+                                  "--require-edit", "1", "--opening-source", "1=assigned.txt:2-2",
+                                  "--opening-source", "1=reference.txt:1-1", cut=can_pin)
+        if can_pin:
+            assert code == -signal.SIGKILL and not script.requests, error
+            profile.write_text(profile.read_text().replace("opening_source_edit_revisions=true",
+                                                           "opening_source_edit_revisions=false"))
+            _, [batch], _ = cli("swarm", "list")
+            code, report, error = cli("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        assert code == 0, error
+        [member] = report["members"]
+        assert member["state"] == "completed" and member["result"]["iterations"] == 1
+        assert len(script.requests) == 2 + int(not can_pin)
+        assert (checkout / "assigned.txt").read_bytes() == (
+            original if case != "converted-checkout" else original.replace(b"\n", b"\r\n")
+        ).replace(b"Before.", b"After.")
+        assert (origin / "assigned.txt").read_bytes() == original
+        _, saved, _ = cli("swarm", "assignment", report["batch_id"], "1", "--json")
+        assert (f"expected_revision={expected}" in saved["text"]) == can_pin
+
+
 @pytest.mark.parametrize("opening_reads", [0, 1], ids=["edit-only", "restart-read"])
 def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
     from benchmarks import replacement as fixture
