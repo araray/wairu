@@ -194,12 +194,17 @@ async def test_startup_with_a_missing_key_names_the_provider_and_environment_var
         await session.cleanup()
 
 
-@pytest.mark.parametrize(("record", "drift"), [(False, False), (True, False), (True, True)],
-                         ids=["interactive", "recorded", "changed-destination"])
-async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_path, monkeypatch, record, drift):
+@pytest.mark.parametrize(("record", "drift", "adapter"), [
+    (False, False, "deepseek"), (True, False, "deepseek"), (True, True, "deepseek"), (True, False, "gpuai"),
+], ids=["interactive", "recorded", "changed-destination", "gpuai-tariff"])
+async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_path, monkeypatch, record, drift, adapter):
     from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_usage import read_swarm_usage
 
-    selected_model = "deepseek-chat"
+    primary_model, selected_model = {
+        "deepseek": (replacement.MODEL, "deepseek-chat"),
+        "gpuai": ("gpuai/qwen3.8-flash", "gpuai/qwen3.8-flash"),
+    }[adapter]
     kickoff = "Ask the swarm to inspect two parts of the workspace."
     follow = "Ask the first reviewer to check again, with a fresh reviewer."
     findings = {"first", "second", "confirm first", "third"}
@@ -238,18 +243,18 @@ async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_p
                 return call_id, "agent_swarm", launches[request]
             return super().answer(body)
 
-    primary, selected = Gateway(replacement.MODEL), Gateway(selected_model)
+    primary, selected = Gateway(primary_model), Gateway(selected_model)
     with replacement.serve(primary) as base, replacement.serve(selected) as next_base:
-        config = setup_workspace(tmp_path, monkeypatch, base, startup="deepseek", name="deepseek",
-                                 adapter="deepseek", model=replacement.MODEL)
+        config = setup_workspace(tmp_path, monkeypatch, base, startup=adapter, name=adapter,
+                                 adapter=adapter, model=primary_model)
         with config.open("a") as stream:
             stream.write(
-                '[providers.review-gateway]\ntype="deepseek"\n'
+                f'[providers.review-gateway]\ntype="{adapter}"\n'
                 f'base_url="{next_base}/v1"\ndefault_model="{selected_model}"\n'
                 'api_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\nthinking="disabled"\n'
                 '[wairu.subagents]\nenabled=true\nmax_parallel=2\nallow_tools=["read_file_lines"]\n'
             )
-        session = REPLSession(config_path=config, provider="deepseek", enable_tui=False, record_turns=record)
+        session = REPLSession(config_path=config, provider=adapter, enable_tui=False, record_turns=record)
         await session.initialize()
         reviews = []
 
@@ -285,7 +290,7 @@ async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_p
                 await session.initialize()
                 monkeypatch.setattr(session._tool_dispatcher, "_approval_callback", approve)
                 await session.process_input("/swarm on")
-            await session.process_input(f"/model deepseek:{replacement.MODEL}")
+            await session.process_input(f"/model {adapter}:{primary_model}")
             assert await session._run_cognitive_cycle(follow) == "Swarm verified."
         finally:
             await session.cleanup()
@@ -294,23 +299,30 @@ async def test_swarm_inherits_serving_route_and_continues_its_saved_worker(tmp_p
     assert sorted(selected.worker_tasks) == ["confirm first", "first", "second"]
     assert not primary.failures and not selected.failures
     journal = default_journal()
-    manifests = [
-        journal.events(str(tmp_path), "swarm", row["id"], limit=1)[0]["body"]
+    batches = [
+        (row["id"], journal.events(str(tmp_path), "swarm", row["id"], limit=1)[0]["body"])
         for row in journal.streams(str(tmp_path), "swarm")
     ]
-    assert len(manifests) == 2
-    initial, mixed = sorted(manifests, key=lambda row: len(row.get("continuations", ())))
+    assert len(batches) == 2
+    (initial_id, initial), (mixed_id, mixed) = sorted(batches, key=lambda row: len(row[1].get("continuations", ())))
     assert initial["inherited_worker_route"] == {"instance": "review-gateway", "model": selected_model}
-    assert mixed["inherited_worker_route"] == {"instance": "deepseek", "model": replacement.MODEL}
+    assert mixed["inherited_worker_route"] == {"instance": adapter, "model": primary_model}
     assert mixed["continuations"][0]["authority"] == "inherited"
     assert reviews[1] == [
         {"position": 1, "route": f"review-gateway:{selected_model}", "continuing": mixed["continuations"][0]["agent_id"]},
-        {"position": 2, "route": f"deepseek:{replacement.MODEL}"},
+        {"position": 2, "route": f"{adapter}:{primary_model}"},
     ]
     if record:
-        assert (initial["policy"]["provider"], mixed["policy"]["provider"]) == ("deepseek", "review-gateway")
-    result = read_swarm(journal, str(tmp_path), mixed["continuations"][0]["source_id"].split("/")[0])
+        assert (initial["policy"]["provider"], mixed["policy"]["provider"]) == (adapter, "review-gateway")
+    assert mixed["continuations"][0]["source_id"].split("/")[0] == initial_id
+    result = read_swarm(journal, str(tmp_path), initial_id)
     assert [row["result"]["last_service"]["configured_instance"] for row in result["members"]] == ["review-gateway"] * 2
+    if adapter == "gpuai":
+        for batch in (initial_id, mixed_id):
+            summary = read_swarm_usage(journal, str(tmp_path), batch)
+            assert summary["priced_calls"] == summary["usage_entries"] == 2
+            assert summary["estimated_cost_usd"] > 0
+            assert "reported_fees_usd" not in summary
 
 
 @pytest.mark.parametrize("use_draft", [False, True])
