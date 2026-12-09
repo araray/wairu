@@ -850,6 +850,10 @@ def test_opening_source_provides_revision_for_an_owned_checkout_file(tmp_path, c
         assert (origin / "assigned.txt").read_bytes() == original
         _, saved, _ = cli("swarm", "assignment", report["batch_id"], "1", "--json")
         assert (f"expected_revision={expected}" in saved["text"]) == can_pin
+        [editable, reference] = saved["opening_sources"]
+        assert editable["path"] == "assigned.txt" and editable["first"] == editable["last"] == 2
+        assert editable.get("expected_revision") == (expected if can_pin else None)
+        assert reference["path"] == "reference.txt" and "expected_revision" not in reference
 
 
 @pytest.mark.parametrize("opening_reads", [0, 1], ids=["edit-only", "restart-read"])

@@ -108,6 +108,7 @@ class WorkerAssignment:
     ordinal: int
     digest: str
     pages: tuple[str, ...]
+    opening_sources: tuple[dict, ...] = ()
 
     def record(self, page):
         if not 1 <= page <= len(self.pages):
@@ -116,6 +117,7 @@ class WorkerAssignment:
             "schema": "wairu.swarm.assignment.page.v1", "batch_id": self.batch, "member": self.ordinal,
             "admission": 1, "sha256": self.digest, "page": page, "page_count": len(self.pages),
             "text": self.pages[page - 1],
+            **({"opening_sources": list(self.opening_sources)} if self.opening_sources else {}),
         }
 
     def display(self, page):
@@ -158,7 +160,11 @@ def read_worker_assignment(journal, workspace, batch, ordinal, *, digest=None):
         if sha256(item.encode("utf-8")).hexdigest() != digest:
             raise ValueError("The recorded assignment does not match that SHA-256.")
         return WorkerAssignment(batch, ordinal, digest, _split_pages(item))
-    return WorkerAssignment(batch, ordinal, observed, _split_pages(text))
+    opening_sources = tuple(
+        {key: entry[key] for key in ("path", "commit", "blob", "first", "last", "expected_revision") if key in entry}
+        for entry in opened.get("opening_sources", {}).get(str(ordinal), ())
+    )
+    return WorkerAssignment(batch, ordinal, observed, _split_pages(text), opening_sources)
 
 
 def workspace_worker_assignment(arguments):
