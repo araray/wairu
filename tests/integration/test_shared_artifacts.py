@@ -586,6 +586,7 @@ main()
         receipt = verify_research_receipt(evidence)
         assert len(receipt["passages"]) == 1 and excerpt in receipt["passages"][0]["excerpt"]
         assert receipt["passages"][0]["source_sha256"] == source_digest
+        assert "field-notes.html" in report.read_text()
         assert len(provider.requests) == 4 and not provider.failures
 
         source.write_text("<html><body>The operator replaced the source document.</body></html>")

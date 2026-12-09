@@ -719,7 +719,13 @@ class AutonomousSession:
         plugin = self._plugin_registry.get("research") if self._plugin_registry is not None else None
         setter = getattr(plugin, "set_corpus_checkpoint", None)
         if callable(setter):
-            setter(save, saved)
+            citations = setter(save, saved)
+            state = self._agent_state
+            if citations and state is not None and hasattr(state, "get_working_memory"):
+                from wairu.sessions.research_state import merge_sources
+
+                sources, _ = merge_sources(state.get_working_memory("sources", []) or [], citations)
+                state.set_working_memory("sources", sources)
         elif saved is not None:
             raise ValueError("The research plugin for this saved corpus is unavailable.")
 

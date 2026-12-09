@@ -169,12 +169,13 @@ class ResearchPlugin(WairuPlugin):
     def set_claim_judge(self, judge: Callable[[str], Awaitable[str]]) -> None:
         self._claim_judge = judge
 
-    def set_corpus_checkpoint(self, save: Callable[[dict], Awaitable[None]], saved: dict | None = None) -> None:
+    def set_corpus_checkpoint(self, save: Callable[[dict], Awaitable[None]], saved: dict | None = None) -> list[dict]:
         """Keep acknowledged imports available until the study finishes."""
         if saved is not None:
             self._restore_corpus_checkpoint(saved)
         self._corpus_observer = save
         self._retain_for_recovery = True
+        return [citation.copy() for citation in self._imported_sources.values()]
 
     def _restore_corpus_checkpoint(self, saved: dict) -> None:
         if not isinstance(saved, dict):

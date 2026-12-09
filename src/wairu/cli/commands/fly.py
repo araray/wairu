@@ -523,6 +523,8 @@ async def _run_autonomous(
                         await state_mgr.checkpoint(extra={"research_evidence": snapshot})
 
             session.set_research_evidence_observer(observe_evidence)
+        if resume_state is not None:
+            _restore_session_from_state(session, resume_state)
         if research and state_mgr is not None and not dry_run:
             async def checkpoint_corpus(manifest):
                 await state_mgr.checkpoint(extra={"research_corpus": manifest})
@@ -530,8 +532,6 @@ async def _run_autonomous(
             session.set_research_corpus_checkpoint(
                 checkpoint_corpus, previous_extra.get("research_corpus") if resume_state is not None else None,
             )
-        if resume_state is not None:
-            _restore_session_from_state(session, resume_state)
         if (effects is not None or attempts is not None) and session.execution_engine != "darwin":
             raise ValueError("Could not start the Darwin engine for this checkpoint.")
         if not dry_run and session.execution_engine == "darwin":
