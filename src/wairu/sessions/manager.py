@@ -714,6 +714,22 @@ class AutonomousSession:
         if callable(setter):
             setter(observe)
 
+    def set_research_corpus_checkpoint(self, save, saved=None) -> None:
+        """Bind this run's corpus lifecycle to its autonomous checkpoint."""
+        plugin = self._plugin_registry.get("research") if self._plugin_registry is not None else None
+        setter = getattr(plugin, "set_corpus_checkpoint", None)
+        if callable(setter):
+            setter(save, saved)
+        elif saved is not None:
+            raise ValueError("The research plugin for this saved corpus is unavailable.")
+
+    async def finish_research_corpus(self) -> None:
+        """Release the corpus of a conclusively finished study."""
+        plugin = self._plugin_registry.get("research") if self._plugin_registry is not None else None
+        finish = getattr(plugin, "finish_corpus", None)
+        if callable(finish):
+            await finish()
+
     def _log_budget_warnings(self) -> None:
         """Log each newly crossed ``[wairu.budget]`` threshold once (F12)."""
         if self._budget_watcher is None:

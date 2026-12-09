@@ -27,6 +27,7 @@ def mock_session():
     session.execution_engine = "lite"
     session._darwin_model_checkpoint_available = True
     session.close = AsyncMock()
+    session.finish_research_corpus = AsyncMock()
     session.get_plan = AsyncMock(return_value=[{"description": "Step 1"}])
     session.run_iteration = AsyncMock(
         return_value={

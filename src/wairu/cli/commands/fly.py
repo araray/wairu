@@ -523,6 +523,13 @@ async def _run_autonomous(
                         await state_mgr.checkpoint(extra={"research_evidence": snapshot})
 
             session.set_research_evidence_observer(observe_evidence)
+        if research and state_mgr is not None and not dry_run:
+            async def checkpoint_corpus(manifest):
+                await state_mgr.checkpoint(extra={"research_corpus": manifest})
+
+            session.set_research_corpus_checkpoint(
+                checkpoint_corpus, previous_extra.get("research_corpus") if resume_state is not None else None,
+            )
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)
         if (effects is not None or attempts is not None) and session.execution_engine != "darwin":
@@ -972,6 +979,8 @@ async def _run_autonomous(
                 extra={"checkpoint_phase": RESEARCH_DELIVERY_PHASE, "research_delivery": delivery,
                        "stop_reason": stop_reason, "execution_engine": session.execution_engine},
             )
+            if stop_reason == "goal_complete":
+                await session.finish_research_corpus()
 
         # Display final status
         goal_status = session.get_goal_status() if session else None

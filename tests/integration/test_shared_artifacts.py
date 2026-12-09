@@ -475,6 +475,129 @@ main()
         assert verify_research_receipt(continued_evidence)["passages"] == [passage]
 
 
+def test_installed_research_reopens_a_persistent_document_corpus(tmp_path):
+    pytest.importorskip("chromadb")
+    pytest.importorskip("bs4")
+    from threading import Event
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    source = root / "field-notes.html"
+    excerpt = "The coastal station recorded eight bars of pressure."
+    source.write_text(
+        "<html><body><article><h1>Coastal observations</h1>"
+        f"<p>{excerpt} Engineers checked the instrument every day of the survey.</p></article></body></html>"
+    )
+    source_digest = sha256(source.read_bytes()).hexdigest()
+    provider = Script()
+    held, released = Event(), Event()
+
+    def answer(body):
+        count = len(provider.requests)
+        if count == 1:
+            return "first-ingest", "research_ingest", {"source": str(source)}
+        if count == 2:
+            feedback = next(message for message in body["messages"] if message["role"] == "tool")
+            assert source_digest in feedback["content"]
+
+            def interruptible():
+                held.set()
+                released.wait(45)
+                return "Interrupted"
+
+            return interruptible
+        if count in (3, 5):
+            return f"study-search-{count}", "research_search", {"query": "coastal station pressure", "top_k": 1}
+        if count in (4, 6):
+            feedback = [message for message in body["messages"] if message["role"] == "tool"][-1]
+            if count == 4:
+                assert excerpt in feedback["content"] and source_digest in feedback["content"]
+            else:
+                assert '"stale"' in feedback["content"] and excerpt not in feedback["content"]
+            return "The station reading is documented in the archived evidence."
+        raise AssertionError("Unexpected research request")
+
+    provider.answer = answer
+    launcher = """
+import sys
+import chromadb
+from chromadb.config import Settings
+from semantiscan.adapters import llmcore_adapter
+from semantiscan.adapters._chromadb_store import ChromaDBVectorStore
+from semantiscan.adapters.standalone import SimpleEmbedder
+
+path, mode = sys.argv.pop(1), sys.argv.pop(1)
+def adapters(core):
+    return {
+        "storage": ChromaDBVectorStore(chromadb.PersistentClient(path, settings=Settings(anonymized_telemetry=False))),
+        "embedder": SimpleEmbedder(dim=32),
+    }
+llmcore_adapter.create_adapters_from_llmcore = adapters
+if mode == "resume":
+    from semantiscan.ingestion import RichDocumentIngestor
+
+    async def no_reindex(*args, **kwargs):
+        raise AssertionError("The original collection should be reopened without re-indexing")
+    RichDocumentIngestor.ingest = no_reindex
+
+from wairu.cli.main import main
+main()
+"""
+    topic = "Summarize the station pressure observations."
+    storage = root / "vectors"
+    evidence = root / "evidence.json"
+    second_receipt = root / "later-evidence.json"
+    report = root / "report.md"
+    with replacement.serve(provider) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["NO_PROXY"] = "127.0.0.1"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text() + "\n[wairu.research]\ningest = true\n")
+
+        def research(mode, *args):
+            return [sys.executable, "-c", launcher, str(storage), mode, "--config", str(profile),
+                    "research", topic, *args]
+
+        with subprocess.Popen(
+            research("start", "--depth", "shallow", "--engine", "lite", "--max-iterations", "1",
+                     "--evidence-output", str(evidence), "--output", str(report)),
+            cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                assert held.wait(26) and process.poll() is None
+                process.kill()
+                process.communicate(timeout=10)
+            finally:
+                released.set()
+                if process.poll() is None:
+                    process.kill()
+
+        [checkpoint] = Path(env["XDG_DATA_HOME"], "wairu", "state", "fly").glob("*.json")
+        state = json.loads(checkpoint.read_bytes())
+        assert state["iteration"] == 0
+        manifest = state["extra"]["research_corpus"]
+        [document] = manifest["documents"]
+        assert document["document"]["source_sha256"] == source_digest
+        assert not Path(document["document"]["indexed_path"]).exists()
+        reopened = subprocess.run(
+            research("resume", "--resume"), cwd=root, env=env, capture_output=True, text=True, timeout=45,
+        )
+        assert reopened.returncode == 0, reopened.stdout + reopened.stderr
+        receipt = verify_research_receipt(evidence)
+        assert len(receipt["passages"]) == 1 and excerpt in receipt["passages"][0]["excerpt"]
+        assert receipt["passages"][0]["source_sha256"] == source_digest
+        assert len(provider.requests) == 4 and not provider.failures
+
+        source.write_text("<html><body>The operator replaced the source document.</body></html>")
+        continued = subprocess.run(
+            research("resume", "--resume", "--max-iterations", "2", "--evidence-output", str(second_receipt)),
+            cwd=root, env=env, capture_output=True, text=True, timeout=45,
+        )
+        assert continued.returncode == 0, continued.stdout + continued.stderr
+        assert len(provider.requests) == 6 and not provider.failures
+        assert verify_research_receipt(second_receipt)["passages"] == receipt["passages"]
+
+
 def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeypatch):
     from wairu.host.service import HostService
     from wairu.sessions import tool_artifacts
