@@ -6481,6 +6481,31 @@ whose absence would change the outcome. The calculation keeps the remaining
 votes and original quorum fixed. JSON lists each scenario, the remaining
 counts, and the checks that fail.
 
+### Audit a sealed council ballot
+
+Use a fresh reviewer to check whether a seat's selection and rationale
+follow from its cited passages.
+
+```sh
+wairu council audit COUNCIL_ID SEAT --round 3 --reviewer INSTANCE:MODEL --preview
+wairu council audit COUNCIL_ID SEAT --round 3 --reviewer INSTANCE:MODEL
+```
+
+The preview lists the exact source grant and opens no model request.
+Omit `--round` to use the latest seal. In AVUI or the classic terminal,
+run the same subcommand as `/council audit` from the owning session.
+
+The audit creates a separate one-seat Council memo. Its verdict is
+`supported`, `contradicted` or `insufficient` and requires its own
+verified rationale citation. The original recommendation and tally
+stay in the original seal. Rerunning the same audit opens its saved
+result. If interrupted, use the returned audit Council ID with
+`council show` or `council resume`.
+
+Use `--budget ID --guarded-stream` for a supported, budgeted route.
+`--max-output-tokens`, `--seat-timeout`, `--structured-ballots` and
+`--trace-file` use the usual Council settings.
+
 ### Bring a council decision into chat
 
 Use `/council discuss` to draft a question about the latest sealed decision in
