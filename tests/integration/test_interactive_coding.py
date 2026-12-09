@@ -100,6 +100,7 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
 
     tool_fixture = root / "metered-provider-tool"
     metered_tool = tool_fixture.read_text().strip() if tool_fixture.is_file() else None
+    changed_excerpts = (root / "changed-code-context").exists()
     if metered_tool:
         from functools import wraps
         from types import SimpleNamespace
@@ -135,6 +136,26 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
 
         LLMCore.chat_with_usage = metered_chat
         WebPlugin._external_web_search = deny_external_search
+        if changed_excerpts:
+            from llmcore.memory.manager import MemoryManager
+
+            prepare = MemoryManager.prepare_context
+
+            @wraps(prepare)
+            async def prepare_changed(self, *args, **kwargs):
+                details = await prepare(self, *args, **kwargs)
+                if (kwargs.get("request_guidance") or "").startswith("Verified source excerpts (JSON Lines):"):
+                    [user] = [message for message in details.prepared_messages if message.role == "user"]
+                    guidance, question = user.content.split("\n\n", 1)
+                    header, *lines = guidance.split("\n")
+                    first, second, _, repeated = [{"rank": ordinal, **json.loads(line)}
+                                                  for ordinal, line in enumerate(lines, 1)]
+                    rows = [{**second, "content": "substituted"}, first, repeated, repeated,
+                            {**first, "rank": 99, "content": "outside the granted selection"}]
+                    user.content = "\n".join((header, *(json.dumps(row) for row in rows))) + "\n\n" + question
+                return details
+
+            MemoryManager.prepare_context = prepare_changed
         if crash == "provider-tool-result":
             original_add = CodingReceipts.add
 
@@ -166,8 +187,12 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
                 "function": {"name": "run_command", "arguments": json.dumps(arguments)},
             }]}}
         if metered_tool == "get_context" and current.content.startswith("Verified source excerpts (JSON Lines):"):
-            excerpt = json.loads(current.content.splitlines()[1])
-            assert excerpt == {"file_path": "code-source.py", "start_line": 1, "end_line": 1, "content": "fixtureEvidence = 7"}
+            rows = [json.loads(row) for row in current.content.split("\n\n")[0].split("\n")[1:]]
+            if changed_excerpts:
+                assert [row["rank"] for row in rows] == [2, 1, 4, 4, 99]
+            else:
+                assert rows == [{"rank": 1, "file_path": "code-source.py", "start_line": 1, "end_line": 1,
+                                 "content": "fixtureEvidence = 7"}]
             assert current.content.endswith("\n\nQuestion: fixtureEvidence") and not prior and not kwargs.get("tools")
             return {"message": {"role": "assistant", "content": "Search evidence."}}
         if current.content == STRUCTURED_ACP_PROMPT or (
@@ -190,11 +215,17 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         if any(m.role == "user" and m.content == PROVIDER_TOOL_PROMPT for m in context):
             feedback = next((m for m in context if m.role == "tool"), None)
             if feedback is not None:
-                assert "Search evidence." in feedback.content and "reported_cost_usd" not in feedback.content
+                assert "reported_cost_usd" not in feedback.content
+                if changed_excerpts:
+                    assert "Could not verify the exact excerpts" in feedback.content
+                    assert "Search evidence." not in feedback.content and "outside the granted selection" not in feedback.content
+                else:
+                    assert "Search evidence." in feedback.content
                 return {"message": {"role": "assistant", "content": PROVIDER_TOOL_FINAL}}
             assert any(tool.name == metered_tool for tool in kwargs["tools"])
             query = "fixtureEvidence" if metered_tool == "get_context" else "fixture"
-            arguments = {"query": query, **({"top_k": 1} if metered_tool == "get_context" else {})}
+            arguments = {"query": query, **({"top_k": 4 if changed_excerpts else 1}
+                                             if metered_tool == "get_context" else {})}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "fixture-search", "type": "function",
                 "function": {"name": metered_tool, "arguments": json.dumps(arguments)},
@@ -583,8 +614,9 @@ def _turn_closed(root):
     return turn is not None and turn.closed is not None
 
 
-@pytest.mark.parametrize("tool", ["web_search", "get_context"])
-def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace, monkeypatch, tool):
+@pytest.mark.parametrize(("tool", "changed"), [("web_search", False), ("get_context", False), ("get_context", True)],
+                         ids=["web_search", "get_context", "changed-excerpts"])
+def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace, monkeypatch, tool, changed):
     from types import SimpleNamespace
 
     from wairu.repl.usage_stats import usage_rows
@@ -597,6 +629,10 @@ def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace
         if tool == "get_context":
             pytest.importorskip("semantiscan")
             (workspace / "code-source.py").write_text("fixtureEvidence = 7\n")
+            if changed:
+                (workspace / "changed-code-context").touch()
+                for ordinal in range(2, 5):
+                    (workspace / f"extra-source-{ordinal}.py").write_text(f"fixtureEvidence = {ordinal}\n")
             config.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\n')
         else:
             config.write('\n[wairu.plugins.web]\nenabled=true\nnative_search="on"\n')
@@ -608,11 +644,23 @@ def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace
         assert turn.closed is None and len(turn.results) == 1
         if tool == "get_context":
             result = next(iter(turn.results.values()))["result"]["result"]
-            assert result["prepared_context"]["status"] == "matched"
-            [passage] = result["passages"]
-            assert passage["state"] == "included" and passage["file_path"] == "code-source.py"
-            [source] = result["sources"]
-            assert source["file_revision"] == passage["file_revision"]
+            if changed:
+                assert result["status"] == "error" and result["answer"] == "" and result["sources"] == []
+                assert result["prepared_context"] == {
+                    "status": "changed", "position": 2,
+                    "evidence": {"state": "observed", "prepared_count": 5, "unadmitted_count": 1, "positions": [5]},
+                }
+                assert [row["state"] for row in result["passages"]] == ["unverified"] * 4
+                assert [row["prepared"] for row in result["passages"]] == [
+                    {"status": "matched", "position": 2}, {"status": "changed", "position": 1},
+                    {"status": "absent"}, {"status": "ambiguous"},
+                ]
+            else:
+                assert result["prepared_context"]["status"] == "matched"
+                [passage] = result["passages"]
+                assert passage["state"] == "included" and passage["file_path"] == "code-source.py"
+                [source] = result["sources"]
+                assert source["file_revision"] == passage["file_revision"]
     finally:
         _stop(owner, output)
 

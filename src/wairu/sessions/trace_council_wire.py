@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 
+from wairu.sessions.evidence_probe import evidence_probe, unique_json_object
 from wairu.sessions.trace_council_inputs import MAX_BALLOTS, MAX_FINDINGS, MAX_PASSAGES
 
 WIRE_PASSAGES = "council_wire_passages"
@@ -20,13 +21,6 @@ MAX_WIRE_REQUEST = 1024 * 1024
 _UNAVAILABLE = ("unsupported_request", "unrecognized_brief", "incomplete_body")
 _POSITIONED = ("matched", "changed")
 _TEXT_BLOCK = {"chat_completions": "text", "messages": "text", "responses": "input_text"}
-
-
-def _unique_object(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate JSON key")
-    return result
 
 
 def _brief_identity(brief):
@@ -79,36 +73,12 @@ def _request_user_text(request, endpoint):
 def _evidence_probe(digest, rows, count, field, sample_limit):
     if not isinstance(rows, list) or len(rows) != count:
         raise ValueError("The wire probe does not match its admitted evidence")
-    admitted = [digest(_entry_id(row, field)) for row in rows]
-    admitted_set = set(admitted)
-    if len(admitted_set) != len(admitted):
-        raise ValueError("Duplicate admitted evidence")
-    expected = dict(zip(admitted[:sample_limit], map(digest, rows[:sample_limit]), strict=True))
+    probe = evidence_probe(digest, rows, lambda row: _entry_id(row, field), sample_limit)
 
     def compare(observed):
-        if not isinstance(observed, list):
-            raise ValueError("Unknown wire evidence layout")
-        positions = {}
-        outside = []
-        outside_count = 0
-        for position, row in enumerate(observed, 1):
-            identity = digest(_entry_id(row, field))
-            if identity in expected:
-                positions.setdefault(identity, []).append((position, row))
-            elif identity not in admitted_set:
-                outside_count += 1
-                if len(outside) < sample_limit:
-                    outside.append(position)
-        results = []
-        for entry, pin in expected.items():
-            found = positions.get(entry, ())
-            if len(found) == 1:
-                position, row = found[0]
-                matches = hmac.compare_digest(digest(row), pin)
-                results.append({"status": "matched" if matches else "changed", "position": position})
-            else:
-                results.append({"status": "ambiguous" if found else "absent"})
-        return results, {"wire_count": len(observed), "unadmitted_count": outside_count, "positions": outside}
+        results, coverage = probe(observed)
+        wire_count = coverage.pop("count")
+        return results, {"wire_count": wire_count, **coverage}
 
     return compare
 
@@ -134,7 +104,7 @@ def make_brief_probe(key, brief, admitted_count, *, finding_count=None, ballot_c
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         return hmac.digest(key, encoded, "sha256")
 
-    material = json.loads(brief, object_pairs_hook=_unique_object)
+    material = json.loads(brief, object_pairs_hook=unique_json_object)
     scope = digest(_brief_identity(material))
     passages = _evidence_probe(digest, material.get("source_passages", []), admitted_count, "entry_id", MAX_PASSAGES)
     findings = None
@@ -149,7 +119,7 @@ def make_brief_probe(key, brief, admitted_count, *, finding_count=None, ballot_c
 
     def compare(text):
         try:
-            actual = json.loads(text, object_pairs_hook=_unique_object)
+            actual = json.loads(text, object_pairs_hook=unique_json_object)
             if not hmac.compare_digest(digest(_brief_identity(actual)), scope):
                 return unavailable("unrecognized_brief")
         except (KeyError, TypeError, ValueError, RecursionError):
@@ -183,7 +153,7 @@ def make_brief_probe(key, brief, admitted_count, *, finding_count=None, ballot_c
 def make_wire_probe(brief_probe, *, finding_count=None, ballot_count=None):
     def compare(body, *, endpoint=None):
         try:
-            request = json.loads(body, object_pairs_hook=_unique_object)
+            request = json.loads(body, object_pairs_hook=unique_json_object)
             text = _request_user_text(request, endpoint)
         except (KeyError, TypeError, ValueError, RecursionError):
             return unavailable_evidence("unsupported_request", finding_count=finding_count, ballot_count=ballot_count)

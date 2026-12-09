@@ -1,6 +1,7 @@
 """Live index isolation and source receipts through the built-in tools."""
 
 import asyncio
+import json
 import subprocess
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
@@ -81,6 +82,57 @@ async def test_workspace_synthesis_withholds_unconfirmed_passages(repositories, 
     assert passage["file_path"] == "fixture.py" and passage["state"] == ("not_sent" if boundary == "not_sent" else "unverified")
     assert result["prepared_context"] == ({"status": "not_sent", "required_input_tokens": 60, "available_input_tokens": 35}
                                           if boundary == "not_sent" else {"status": "changed", "position": 2})
+
+
+@pytest.mark.parametrize("change", ["removed", "question", "duplicate-key", "failed-route"])
+async def test_workspace_synthesis_observes_only_the_returned_scoped_query(repositories, backend, monkeypatch, change):
+    from llmcore.context.guidance import prepend_request_guidance
+
+    workspace, _ = repositories
+    (workspace / "fixture.py").write_text("fixtureEvidence = 7\n")
+    plugin, _ = await plugin_for(workspace, backend, monkeypatch, strategy="lexical")
+
+    async def chat(message, *, request_guidance, attempt_context, attempt_observer, **kwargs):
+        from wairu.plugins.code_synthesis import EVIDENCE_HEADER
+
+        [line] = request_guidance.removeprefix(EVIDENCE_HEADER).split("\n")
+        excerpt = json.loads(line)
+        assert excerpt["rank"] == 1
+        request = {"request_id": "request"}
+
+        def adapter(attempt, text, *, status, outcome):
+            if text is not None:
+                attempt_context.prepared_query_observer(attempt, text)
+            manifest = SimpleNamespace(prepared_text=(SimpleNamespace(source="query", status=status, position=2),))
+            event = {**request, "attempt_id": attempt}
+            attempt_observer(SimpleNamespace(**event, phase="adapter_entered", context_manifest=manifest))
+            attempt_observer(SimpleNamespace(**event, phase="finished", outcome=outcome))
+
+        if change == "failed-route":
+            adapter("failed", message, status="changed", outcome="failed")
+            adapter("serving", None, status="changed", outcome="returned")
+        else:
+            prepared = {
+                "removed": message,
+                "question": prepend_request_guidance(message + "?", request_guidance),
+                "duplicate-key": prepend_request_guidance(message, EVIDENCE_HEADER + '{"rank":1,"rank":1}'),
+            }[change]
+            adapter("serving", prepared, status="changed", outcome="returned")
+        return "Discarded answer."
+
+    plugin.set_llmcore(SimpleNamespace(chat=chat))
+    result = await plugin.get_context("fixtureEvidence")
+    assert (result["status"], result["answer"], result["sources"]) == ("error", "", [])
+    prepared = result["prepared_context"]
+    [passage] = result["passages"]
+    if change == "removed":
+        assert passage["prepared"] == {"status": "absent"}
+        assert prepared["evidence"] == {"state": "observed", "prepared_count": 0, "unadmitted_count": 0, "positions": []}
+    elif change == "failed-route":
+        assert "evidence" not in prepared and "prepared" not in passage
+    else:
+        state = "unrecognized_query" if change == "question" else "unsupported_evidence"
+        assert prepared["evidence"] == {"state": state} and "prepared" not in passage
 
 
 @pytest.mark.asyncio
