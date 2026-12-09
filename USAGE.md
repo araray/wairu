@@ -10737,6 +10737,13 @@ include numbered reads, tool results and attributed steering. Set
 of previous-turn evidence, or set it to `0` to disable this behavior for
 new workers. A resumed worker keeps the settings it started with.
 
+If the hosted engine confirms an inner limit and the writer reports that
+limit, Wairu can continue the same assignment within its remaining Swarm
+turns. A report that needs an operator decision still stops the worker.
+The timeline shows the hosted finalization reason. Set
+`continue_after_limit = false` in `[wairu.swarm_darwin]` to require an
+operator follow-up for these reports from new workers.
+
 A managed Darwin writer can share `--budget BUDGET_ID` with Lite workers on
 supported direct routes, including configured managed OpenRouter endpoints.
 To give that writer a guarded provider pool, set its model to
