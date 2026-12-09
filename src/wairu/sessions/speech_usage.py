@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections import Counter
-from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
 from wairu.sessions.tool_routes import ToolRoute

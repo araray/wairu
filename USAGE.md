@@ -11768,6 +11768,13 @@ submitting. Wairu appends the transcript to that text and returns it to
 the composer. Review or edit it, then press Enter to send. Escape
 cancels an in-progress transcription and keeps the command draft.
 
+Use `/usage recorded` to see speech requests for the current conversation,
+including after reopening it. Wairu shows the speech route, how many attempts
+completed, and how many returned each billing unit. Speech units have their
+own rows. A request with no billing report contributes to coverage only.
+Usage receipts contain the route and measurement fields. Audio, file names
+and transcript text stay out of those receipts.
+
 ### Attach images in AVUI
 
 In the owning terminal, use `/image "screen detail.png"` to stage a local
