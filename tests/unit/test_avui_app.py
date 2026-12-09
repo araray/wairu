@@ -2948,18 +2948,18 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
     from avui.runtime import EventEmitter, VirtualClock
 
     SpendQuote = pytest.importorskip("llmcore.routing.reservations").SpendQuote
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.plugins.builtin.subagents import SubagentsPlugin
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.tool_dispatch import ToolDispatcher
     from wairu.subagents import SubagentResult
 
     monkeypatch.chdir(tmp_path)
     admitted = asyncio.Event()
     advance = asyncio.Event()
 
-    class Workers:
-        def review_scope(self):
-            return ["reader"], {}
-
+    class Workers(SubagentsPlugin):
         async def review_items(self, *args, observe_member, spend_guards, **kwargs):
             await observe_member(1, None)
             await spend_guards[0].admit(
@@ -2972,15 +2972,23 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
             await asyncio.Event().wait()
 
     class Session(ReviewSession):
+        result = None
+
         async def _chat(self, prompt):
-            await self._swarm.run("Review", "Check {{item}}", ["alpha", "beta"])
+            self.result = await self._swarm.run("Review", "Check {{item}}", ["alpha", "beta"])
 
     backend = HeadlessBackend(HeadlessConfig(Size(110, 28)))
     session = Session()
     journal = SessionJournal(tmp_path / "journal")
     ledger = BudgetLedger(journal, str(tmp_path))
     budget_id = ledger.create(20, 1)
-    session._swarm = LocalSwarm(SimpleNamespace(session_id="parent", _llmcore=None), Workers(), journal=journal)
+    files = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+    await files.initialize()
+    dispatcher = ToolDispatcher(None, "parent", tools=files.get_tools())
+    plugin = Workers({"max_parallel": 1})
+    await plugin.initialize()
+    plugin.configure_parent(dispatcher=dispatcher)
+    session._swarm = LocalSwarm(dispatcher, plugin, journal=journal)
     session._swarm.set_enabled(True, budget_id=budget_id)
     host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())
@@ -2994,7 +3002,7 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
         await wait_for(lambda: "Earlier message" in backend.plain_text())
         await submit("Review both")
         await wait_for(lambda: admitted.is_set() or (host.turn is not None and host.turn.done()))
-        assert admitted.is_set(), backend.plain_text()
+        assert admitted.is_set(), (session.result, [block.content for block in host.model.blocks])
         await wait_for(lambda: "Swarm · 0/2 completed · 1 running · 1 queued" in backend.plain_text())
         assert host.composer.tree.focused_widget is host.composer
         await submit("/swarm status")
