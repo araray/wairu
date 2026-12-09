@@ -128,7 +128,12 @@ from wairu.sessions.mcp_output import (
 )
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
-from wairu.sessions.research_recovery import RESEARCH_JOB_RECOVERED, RESEARCH_JOB_TOOLS, bind_research_job
+from wairu.sessions.research_recovery import (
+    RESEARCH_CLAIM_RECOVERED,
+    RESEARCH_JOB_RECOVERED,
+    RESEARCH_RECOVERABLE_TOOLS,
+    bind_research_job,
+)
 from wairu.sessions.live_response import (
     live_response_supported,
     publish_live_response,
@@ -6232,6 +6237,11 @@ class ToolDispatcher:
                     raise UnsettledTurn("contract_changed", "The saved research job's store or tool grant changed")
                 progress = result.get("result")
                 if result["success"] and isinstance(progress, dict) and progress.get("status") == "success":
+                    if name == "research_claim":
+                        saved = await bound[0].recorded_claim_feedback(call["arguments"])
+                        if contract_digest(saved) != contract_digest(progress):
+                            raise UnsettledTurn("worker_source_changed", "The saved research claim receipt differs")
+                        continue
                     job_id = progress.get("job_id")
                     if name != "research_start" and job_id != call["arguments"].get("job_id"):
                         raise UnsettledTurn("worker_source_changed", "The saved progress identifies a different research job")
@@ -6825,8 +6835,9 @@ class ToolDispatcher:
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
             progress = await web.recover_recorded_job(call["name"], call["arguments"])
+            recovery = RESEARCH_CLAIM_RECOVERED if call["name"] == "research_claim" else RESEARCH_JOB_RECOVERED
             result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": progress,
-                      "recovery": RESEARCH_JOB_RECOVERED}
+                      "recovery": recovery}
             executed.append(result)
         elif key in receipts.effects:
             from wairu.plugins.swarm import LocalSwarm
@@ -7076,7 +7087,7 @@ class ToolDispatcher:
             await self._emit_tool_activity(call["name"], details, status)
         reconciled = saved_result["result"].get("recovery") in (
             "post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, TERMINAL_CONTROL_ADOPTED,
-            MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED, RESEARCH_JOB_RECOVERED,
+            MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED, RESEARCH_JOB_RECOVERED, RESEARCH_CLAIM_RECOVERED,
         )
         hook = await self._run_tool_hook(
             receipts, step, call_id, "post_tool", observe_post_tool_hook, *post_tool[0],
@@ -8047,7 +8058,7 @@ class ToolDispatcher:
                     from wairu.sessions.swarm_job_control import steering_operation
 
                     proof = {"swarm_message": steering_operation(receipts.id, step, call["id"])}
-                if (call["name"] in RESEARCH_JOB_TOOLS and receipts.step_scoped and not has_tool_hooks
+                if (call["name"] in RESEARCH_RECOVERABLE_TOOLS and receipts.step_scoped and not has_tool_hooks
                         and execution_arguments == call["arguments"]
                         and (bound_research := bind_research_job(tool_def, tool_source, call)) is not None):
                     proof = bound_research[1]

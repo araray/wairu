@@ -2378,12 +2378,13 @@ class CodingReceipts(JournalWriter):
                 ):
                     raise ValueError("Invalid recorded job wait binding")
             if isinstance(proof, dict) and "research_job" in proof:
-                from wairu.sessions.research_recovery import RESEARCH_JOB_TOOLS
+                from wairu.sessions.research_recovery import RESEARCH_RECOVERABLE_TOOLS
 
                 calls = self.steps.get(body.get("step"), {}).get("calls", ())
                 if (not self.step_scoped or key in self.effects or key in self.results
                         or set(proof) != {"research_job"} or not _valid_digest(proof["research_job"])
-                        or not any(call["id"] == body["call_id"] and call["name"] in RESEARCH_JOB_TOOLS for call in calls)):
+                        or not any(call["id"] == body["call_id"]
+                                   and call["name"] in RESEARCH_RECOVERABLE_TOOLS for call in calls)):
                     raise ValueError("Invalid recorded research job binding")
             if isinstance(proof, dict) and "terminal_control" in proof:
                 step = body.get("step")

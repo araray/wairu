@@ -65,7 +65,7 @@ _HOST_ROUTE: str = "host_research"
 _OWNED_STORE_METHODS = {
     "research_read": ("read_verified_passage",),
     "research_report_page": ("read_report_page",),
-    "research_claim": ("reopen_citation", "propose_claim"),
+    "research_claim": ("reopen_citation", "propose_claim", "claim_submission"),
     "research_read_claim": ("read_claim",),
     "research_revalidate": ("revalidate_source",),
     "research_recheck_citation": ("recheck_citation",),
@@ -599,6 +599,8 @@ class WebPlugin(WairuPlugin):
     async def recover_recorded_job(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "research_start":
             return await self.research_start(**arguments)
+        if name == "research_claim":
+            return await self.research_claim(**arguments)
         progress = await self._research_job_progress(arguments.get("job_id"))
         if progress["status"] == "success" and name != "research_job_status":
             progress["interrupted_call"] = name
@@ -746,9 +748,10 @@ class WebPlugin(WairuPlugin):
             "snapshot_id, extraction_id, text_start, text_end and quote_sha256 from research_quote. "
             "Evidence also needs stance: supports, contradicts or context. Entity anchors quote the named "
             "entity in each cited source. For not_observed supply examined_source_ids. "
-            "Use research_read_claim with the returned job and claim IDs to reopen this finding."
+            "Repeat the same submission to recover its receipt. Use research_read_claim to check the current evidence."
         ),
         risk_level="low",
+        idempotent=True,
     )
     async def research_claim(
         self,
@@ -787,6 +790,8 @@ class WebPlugin(WairuPlugin):
 
         from llmcore.research import ClaimDraft, ClaimEvidence, EntityBinding
 
+        from wairu.sessions.research_recovery import claim_request_id
+
         anchors: dict[tuple, Any] = {}
 
         async def resolve(reference: dict[str, str | int]) -> Any:
@@ -809,13 +814,37 @@ class WebPlugin(WairuPlugin):
             return anchors[key]
 
         try:
+            request_id = claim_request_id(
+                job_id, entity_id, feature_key, statement, evidence, entity_anchors, status,
+                examined_source_ids, entity_aliases,
+            )
+            saved = await client.claim_submission(job_id, request_id)
+            if saved is not None:
+                return self._claim_feedback(job_id, *saved)
             cited = [ClaimEvidence(await resolve(row), row.get("stance")) for row in evidence or ()]
             names = [await resolve(row) for row in entity_anchors or ()]
             draft = ClaimDraft(entity_id, feature_key, statement, tuple(cited), status, tuple(examined_source_ids or ()))
             binding = EntityBinding(entity_id, tuple(names), tuple(entity_aliases or ())) if names else None
-            claim_id, check = await client.propose_claim(job_id, draft, binding)
+            claim_id, check = await client.propose_claim(job_id, draft, binding, request_id=request_id)
         except Exception as exc:
             return {"status": "error", "error": _safe_research_error(exc)}
+        return self._claim_feedback(job_id, claim_id, check)
+
+    async def recorded_claim_feedback(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Verify a settled claim result without creating or rechecking the claim."""
+        from wairu.sessions.research_recovery import claim_request_id
+
+        job_id = arguments.get("job_id")
+        try:
+            saved = await self._host_research.claim_submission(job_id, claim_request_id(**arguments))
+        except Exception as exc:
+            return {"status": "error", "error": _safe_research_error(exc)}
+        if saved is None:
+            return {"status": "error", "error": "No saved research claim submission"}
+        return self._claim_feedback(job_id, *saved)
+
+    @staticmethod
+    def _claim_feedback(job_id, claim_id, check):
         return {
             "status": "success", "job_id": job_id, "claim_id": claim_id,
             "feedback_format": RESEARCH_EVIDENCE_FEEDBACK,
