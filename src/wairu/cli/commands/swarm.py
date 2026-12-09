@@ -1154,6 +1154,22 @@ def tool_receipt(
                format_tool_receipt(report, command=command, coordinate=coordinate))
 
 
+@app.command("research-findings")
+def research_findings(
+    batch_id: str,
+    member: int | None = typer.Option(None, "--member", min=1, help="Filter by original member ordinal."),
+    json_output: bool = typer.Option(False, "--json", help="Output structured finding and receipt references."),
+) -> None:
+    """List archived findings recorded by this swarm and their Council selectors."""
+    from wairu.sessions.swarm_timeline import format_swarm_research_findings, read_swarm_research_findings
+
+    try:
+        report = read_swarm_research_findings(default_journal(), str(Path.cwd().resolve()), batch_id, member)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, indent=2) if json_output else format_swarm_research_findings(report))
+
+
 @app.command("recover-draft")
 def recover_draft(
     batch_id: str,

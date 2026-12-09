@@ -615,19 +615,16 @@ def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TO
     from wairu.sessions.council_research import (
         RESEARCH_RECEIPT_TOOLS,
         operator_research_batch,
-        research_receipt_reference,
     )
 
     if type(offset) is not int or type(limit) is not int or not 0 <= offset < 2**63 or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX:
         raise ValueError(f"Use a nonnegative output offset and a limit between 1 and {TOOL_OUTPUT_PAGE_MAX:,}.")
     report, step, call, result = verified_tool_result_in(db, turn, sequence)
     if call["name"] in RESEARCH_RECEIPT_TOOLS:
-        proof = turn.effects.get(turn.call_key(step, call["id"]), {}).get("proof")
-        if reference := research_receipt_reference(report, call, result, proof):
-            if (research_scope
-                    and (research_scope == "session" or operator_research_batch(db, turn.workspace, research_scope))
-                    and (reference["kind"] == "passage" or reference["claim_status"] in {"supported", "contested"})):
-                reference["council_selector"] = f"SEAT=research:{research_scope}/{turn.id}/{sequence}"
+        scope = research_scope if (
+            research_scope == "session" or research_scope and operator_research_batch(db, turn.workspace, research_scope)
+        ) else None
+        if reference := _research_result_reference(turn, sequence, report, step, call, result, scope):
             report["research"] = reference
     if report["executed"]:
         report.update(observed_test_output(call["name"], result))
@@ -643,6 +640,18 @@ def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TO
     if output:
         report["output"] = _tool_output_page(result, offset, limit, draft_check=draft_output)
     return report
+
+
+def _research_result_reference(turn, sequence, metadata, step, call, result, scope):
+    from wairu.sessions.council_research import research_receipt_reference
+
+    proof = turn.effects.get(turn.call_key(step, call["id"]), {}).get("proof")
+    reference = research_receipt_reference(metadata, call, result, proof)
+    if scope and reference and (
+        reference["kind"] == "passage" or reference["claim_status"] in {"supported", "contested"}
+    ):
+        reference["council_selector"] = f"SEAT=research:{scope}/{turn.id}/{sequence}"
+    return reference
 
 
 def verified_tool_result_in(db, turn, sequence):
@@ -662,8 +671,16 @@ def verified_tool_result_in(db, turn, sequence):
     if matched is None:
         raise ToolReceiptNotFound(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
     step, ordinal, call = matched
-    record = _call_record(turn, step, call, live=False, ended=_ended(turn))
+    record, result = _verified_projected_result(db, turn, step, call, sequence)
     record["tool"] = redact_known_secrets(record["tool"])
+    _add_tool_timings(db, turn.id, [record])
+    report = {"schema": "wairu.tool.result.v1", "turn_id": turn.id, "receipt": sequence,
+              "proposal_sequence": turn.step_sequences[step], "tool_call": ordinal, **record}
+    return report, step, call, result
+
+
+def _verified_projected_result(db, turn, step, call, sequence):
+    record = _call_record(turn, step, call, live=False, ended=_ended(turn))
     linked = {turn.step_sequences[step], *record["receipts"].values()} - {sequence}
     rows = db.execute(
         "SELECT kind, body, digest FROM events WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
@@ -673,11 +690,38 @@ def verified_tool_result_in(db, turn, sequence):
         raise ValueError("A linked tool receipt is missing.")
     for event in rows:
         _event_body(event, label="linked tool")
-    _add_tool_timings(db, turn.id, [record])
-    report = {"schema": "wairu.tool.result.v1", "turn_id": turn.id, "receipt": sequence,
-              "proposal_sequence": turn.step_sequences[step], "tool_call": ordinal, **record}
-    result = turn.results[turn.call_key(step, call["id"])]["result"]
-    return report, step, call, result
+    return record, turn.results[turn.call_key(step, call["id"])]["result"]
+
+
+def verified_research_findings_in(db, turn, scope):
+    """Verify research results after replaying the worker turn once."""
+    selected = db.execute(
+        """SELECT rowid AS position, seq, kind, body, digest FROM events
+           WHERE stream=? AND kind='tool.result'
+             AND json_extract(body,'$.result.tool_name') IN ('research_claim','research_read_claim')
+           ORDER BY seq""",
+        (turn.id,),
+    ).fetchall()
+    if not selected:
+        return []
+    turn.load_in(db, through=selected[-1]["seq"])
+    calls = {}
+    for step, proposal in turn.steps.items():
+        for call in proposal["calls"]:
+            if call["name"] in {"research_claim", "research_read_claim"}:
+                if sequence := turn.result_sequences.get(turn.call_key(step, call["id"])):
+                    calls[sequence] = step, call
+    findings = []
+    for event in selected:
+        sequence = event["seq"]
+        _event_body(event, label="tool result")
+        if (match := calls.get(sequence)) is None:
+            raise ValueError(f"Research finding receipt #{sequence} differs from its proposal.")
+        step, call = match
+        record, result = _verified_projected_result(db, turn, step, call, sequence)
+        if reference := _research_result_reference(turn, sequence, record, step, call, result, scope):
+            findings.append((event["position"], sequence, call["name"], reference))
+    return findings
 
 
 def _tool_result_call(turn, sequence):

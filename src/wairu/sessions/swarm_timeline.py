@@ -33,7 +33,12 @@ from wairu.sessions.swarm_streams import (
 from wairu.sessions.swarm_findings import finding_counts, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_submissions import admitted_draft_check, operator_admission
 from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees, required_edit_members
-from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, ToolReceiptNotFound, read_tool_receipt_in
+from wairu.sessions.tool_inventory_receipts import (
+    TOOL_OUTPUT_PAGE,
+    ToolReceiptNotFound,
+    read_tool_receipt_in,
+    verified_research_findings_in,
+)
 from wairu.sessions.trace_timeline import (
     format_timeline_capture,
     format_timeline_entry,
@@ -319,6 +324,63 @@ def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, out
             }}
     except (FileNotFoundError, UninitializedJournal):
         raise ToolReceiptNotFound("No recorded swarm journal in this workspace.") from None
+
+
+def read_swarm_research_findings(journal, workspace, batch, member=None):
+    """Discover recorded findings across an operator Swarm's admitted worker turns."""
+    from wairu.sessions.council_research import operator_research_batch
+
+    batch = UUID(batch).hex
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            owner = swarm_reader(journal, db, workspace, batch)
+            if not operator_research_batch(db, workspace, batch):
+                raise ValueError("Select an operator Swarm in this workspace.")
+            _, manifest, _, starts = swarm_batch_events(db, owner, member)
+            latest_generation = {
+                (ordinal, start["origin"]): generation for (ordinal, generation), start in starts.items()
+                if "origin" in start
+            }
+            observations = []
+            for ordinal, origin, iteration, stream, _, worker in swarm_worker_turns(
+                journal, db, owner, manifest, starts, member, {},
+            ):
+                turn = replay_worker_turn(worker, iteration, manifest, latest_generation[ordinal, origin])
+                recorded = verified_research_findings_in(db, turn, batch)
+                if recorded:
+                    require_worker_result_admission(db, turn, starts, recorded[-1][1])
+                for position, sequence, tool, reference in recorded:
+                    observation = {"member": ordinal, "origin": origin, "iteration": iteration, "turn_id": stream,
+                                   "receipt": sequence, "tool": tool, "claim_status": reference["claim_status"]}
+                    if selector := reference.get("council_selector"):
+                        observation["council_selector"] = selector
+                    observations.append((position, reference["job_id"], reference["claim_id"], observation))
+    except (FileNotFoundError, UninitializedJournal):
+        raise ToolReceiptNotFound("No recorded swarm journal in this workspace.") from None
+    findings = {}
+    for _, job, claim, observation in sorted(observations, key=lambda item: item[0], reverse=True):
+        findings.setdefault((job, claim), []).append(observation)
+    return {"schema": "wairu.swarm.research_findings.v1", "batch_id": batch, "member": member, "findings": [
+        {"job_id": job, "claim_id": claim, "observations": history}
+        for (job, claim), history in findings.items()
+    ]}
+
+
+def format_swarm_research_findings(report):
+    findings = report["findings"]
+    lines = [f"Recorded research findings · {len(findings)} · batch {report['batch_id']}"]
+    if report["member"] is not None:
+        lines.append(f"Member {report['member']}")
+    for finding in findings:
+        lines.extend(("", f"Finding {finding['claim_id']} · job {finding['job_id']}"))
+        for entry in finding["observations"]:
+            status = entry["claim_status"].replace("_", " ")
+            lines.append(f"  {status} · member {entry['member']} · {entry['tool']} · "
+                         f"turn {entry['turn_id']} · receipt #{entry['receipt']}")
+            if selector := entry.get("council_selector"):
+                lines.append(f"    --cite-receipt {selector}")
+    return "\n".join(lines)
 
 
 def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):

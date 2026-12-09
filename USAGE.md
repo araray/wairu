@@ -7608,10 +7608,17 @@ ranking and verifies the current source bytes.
 
 ### Cite an archived web passage or finding from a Swarm
 
-Open `wairu swarm timeline BATCH --member N` in the original workspace and
-copy the worker turn ID and result sequence, then open
-`wairu swarm receipt BATCH TURN RESULT`. It shows a Council selector for
-a retained passage or checked finding. A finding can come from
+Run `wairu swarm research-findings BATCH` from the original workspace to
+list the findings recorded by an operator Swarm. Use `--member N` to filter
+by the original member ordinal or `--json` to get structured references.
+Repeated observations of the same job and finding appear together, with
+their worker and receipt coordinates newest first. The listed status comes
+from each saved result. Supported and contested receipts show a Council
+selector.
+
+Open `wairu swarm receipt BATCH TURN RESULT --output` to read the saved
+content. For an individual web passage, start from `wairu swarm timeline
+BATCH --member N` and open its result receipt. Findings can come from
 `research_read_claim` or a durably recorded `research_claim` submission,
 including a recovered submission. For an older claim without a durable
 submission receipt, reopen it with `research_read_claim` first.

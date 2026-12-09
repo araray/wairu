@@ -128,6 +128,20 @@ next_main()
             "council_selector": selector,
         }
         assert "output" not in report
+        status, expired, stdout, stderr = fixture.invoke(
+            entry, [*config, "swarm", "research-findings", batch["id"], "--json"], env, workspace, 45,
+        )
+        assert status == 0 and not expired and len(model.requests) == 2, stderr
+        inventory = json.loads(stdout)
+        [finding] = inventory["findings"]
+        [observation] = finding["observations"]
+        assert (finding["job_id"], finding["claim_id"]) == (job, stored["claim_id"])
+        assert observation == {
+            "member": 1, "origin": 1, "iteration": report["worker"]["iteration"], "turn_id": worker["id"],
+            "receipt": saved["seq"], "tool": "research_claim", "claim_status": "contested",
+            "council_selector": selector,
+        }
+        (tmp_path / "finding-inventory.json").write_text(json.dumps(inventory, indent=2))
         if committed:
             status, expired, stdout, stderr = fixture.invoke(entry, [*config, *receipt_command], env, workspace, 45)
             assert status == 0 and not expired, stderr
@@ -138,7 +152,7 @@ next_main()
             entry, [*config, "council", "run", "--question", "Which SSO claim is supported?", "--option", "A",
                     "--option", "B", "--seat", f"reader=deepseek:{fixture.MODEL}",
                     "--seat", f"other=deepseek:{fixture.MODEL}", "--cite-receipt",
-                    selector.replace("SEAT=", "reader=", 1), "--preview-roster"],
+                    observation["council_selector"].replace("SEAT=", "reader=", 1), "--preview-roster"],
             env, workspace, 45,
         )
         assert status == 0 and not expired and len(model.requests) == 2, (stdout, stderr)
@@ -149,3 +163,80 @@ next_main()
         assert [proof["stance"] for proof in proofs] == ["supports", "contradicts"]
         assert {proof["claim_id"] for proof in proofs} == {stored["claim_id"]}
         (tmp_path / "council-preview.json").write_text(json.dumps(preview, indent=2))
+
+
+def test_swarm_research_inventory_groups_exact_findings_across_workers(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu CLI")
+    root = tmp_path / "archive"
+    namespace = hashlib.sha256(operator_parent(str(workspace)).encode()).hexdigest()
+    pages = [asyncio.run(archive_finding(root / namespace)) for _ in range(2)]
+    arguments = [(page["job_id"], page["claim"]["claim_id"]) for page in pages]
+    assert arguments[0][0] != arguments[1][0]
+
+    class FindingReader:
+        def __init__(self):
+            self.requests, self.failures = [], []
+            self.lock = Lock()
+
+        def answer(self, body):
+            for index, (job, claim) in enumerate(arguments):
+                call_id = f"finding-{index}"
+                feedback = fixture.native_feedback(body["messages"], call_id)
+                if not feedback:
+                    return call_id, "research_read_claim", {"job_id": job, "claim_id": claim}
+                page = json.loads(feedback[-1][1])
+                assert page["status"] == "success" and page["claim"]["status"] == "contested"
+            return "Reopened both archived findings. GOAL_COMPLETE"
+
+    with fixture.serve(model := FindingReader()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as file:
+            file.write(f"\n[wairu.research]\nhost_store_dir={json.dumps(str(root))}\n"
+                       "\n[wairu.subagents]\nresearch_tools=[\"research_read_claim\"]\n")
+
+        def run(*args, cwd=workspace, expect=0):
+            status, expired, stdout, stderr = fixture.invoke(entry, [*flags[:2], *args], env, cwd, 45)
+            assert status == expect and not expired and not model.failures, (stdout, stderr, model.failures)
+            return stdout if expect == 0 else stderr
+
+        batch = json.loads(run("swarm", "run", "--task", "Reopen both archived findings.",
+                               "--task", "Independently check both archived findings.",
+                               "--model", f"deepseek:{fixture.MODEL}"))
+        assert batch["state"] == "completed" and len(model.requests) == 6
+        command = ("swarm", "research-findings", batch["batch_id"])
+        report = json.loads(run(*command, "--json"))
+        (tmp_path / "finding-inventory.json").write_text(json.dumps(report, indent=2))
+        assert report["schema"] == "wairu.swarm.research_findings.v1" and report["member"] is None
+        assert {(finding["job_id"], finding["claim_id"]) for finding in report["findings"]} == set(arguments)
+        assert len(report["findings"]) == 2
+        for finding in report["findings"]:
+            assert len(finding["observations"]) == 2
+            assert {entry["member"] for entry in finding["observations"]} == {1, 2}
+            for receipt in finding["observations"]:
+                assert receipt["tool"] == "research_read_claim" and receipt["claim_status"] == "contested"
+                assert receipt["council_selector"] == (
+                    f"SEAT=research:{batch['batch_id']}/{receipt['turn_id']}/{receipt['receipt']}"
+                )
+        selected = json.loads(run(*command, "--member", "2", "--json"))
+        assert selected["member"] == 2 and len(selected["findings"]) == 2
+        assert [item["member"] for finding in selected["findings"] for item in finding["observations"]] == [2, 2]
+        rendered = run(*command)
+        assert b"Recorded research findings" in rendered and rendered.count(b"--cite-receipt") == 4
+        assert b"Fixture Product" not in rendered and b"Fixture Product" not in json.dumps(report).encode()
+
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        assert b"Unknown swarm in this workspace" in run(*command, cwd=foreign, expect=2)
+        assert b"Unknown member in this swarm" in run(*command, "--member", "3", expect=2)
+        receipt = report["findings"][0]["observations"][0]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        with journal.transaction() as db:
+            db.execute("UPDATE events SET digest=? WHERE stream=? AND seq=?",
+                       ("0" * 64, receipt["turn_id"], receipt["receipt"]))
+        assert b"tool result receipt failed verification" in run(*command, expect=2)
+        assert len(model.requests) == 6
