@@ -778,7 +778,9 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
     from llmcore.api import LLMCore
     from llmcore.context import ContextRecovery
     from llmcore.memory.manager import MemoryManager
+    from typer.testing import CliRunner
 
+    from wairu.cli.main import app
     from wairu.repl import session
     from wairu.sessions import reactive_compaction
     from wairu.sessions.journal import JournalWriter
@@ -786,15 +788,17 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
 
     if not hasattr(ContextRecovery, "image_limits"):
         pytest.skip("requires llmcore native image limits")
+    compaction = 'auto="literal"\nthreshold=0.99\nreactive=true\noffload_images=true\nmax_request_images=1\n'
+    if not responses:
+        compaction += 'retry_target="deepseek:deepseek-fixture"'
     profile, start, calls, source, transcript, _ = prepare(
-        routes, monkeypatch,
-        'auto="literal"\nthreshold=0.99\nreactive=true\noffload_images=true\nmax_request_images=1\n'
-        'retry_target="deepseek:deepseek-fixture"',
-        historical_image=True,
+        routes, monkeypatch, compaction, historical_image=True,
     )
     if responses:
         model = _register_openai_fixture(monkeypatch, responses=True)
-        start = [*profile, "--record-turns", "--session", "owner", "--provider", "openai", "--model", model]
+        monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture")
+        start = [*profile, "--record-turns", "--session", "owner", "--provider", "openai", "--model", model,
+                 "--effort", "low"]
         _add_buffered_responses_fixture(monkeypatch, calls)
 
         async def reply(wire, _message):
@@ -837,7 +841,8 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
     if mode == "retained-image":
         config = routes[0]
         config.write_text(config.read_text().replace("keep_recent=2", "keep_recent=6"))
-        assert "changing recent or unsupported attachments" in " ".join(run(start).split())
+        terminal = run(start)
+        assert "changing recent or unsupported attachments" in " ".join(terminal.split()), terminal
         assert calls == []
         [pending, _] = _command(["turn", "list"])
         status = _command(["turn", "show", pending["id"]])
@@ -880,6 +885,13 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
         status = _command(["turn", "show", turn])
         assert status["context_pressure"]["outcome"] == "below_watermark"
         assert "image_source_ids" not in status["last_context_rejection"]["rejection"]
+        watched = CliRunner().invoke(app, ["turn", "watch", turn, "--once", "--json"])
+        assert watched.exit_code == 0, watched.output
+        [projection] = [event for line in watched.stdout.splitlines() for event in json.loads(line).get("events", ())
+                        if event["type"] == "model.context_rejected"]
+        assert projection["image_count"] == 2 and projection["offload_count"] == 1
+        assert projection["image_encoded_bytes"] == status["last_context_rejection"]["rejection"]["image_encoded_bytes"]
+        assert projection["request_not_sent"] and "image_source_ids" not in projection
         entries, _, _ = project_coding_timeline(events)
         label, *details = format_timeline_entry(entries[refusal["seq"]]).splitlines()
         assert "Native image limit before send" in label
@@ -919,6 +931,7 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
         images = [part["image_url"] if responses else part["image_url"]["url"] for part in parts]
         assert images == ["data:image/png;base64,bmV3"]
     if responses:
+        assert first["reasoning"]["effort"] == feedback["reasoning"]["effort"] == "low"
         [call] = [item for item in feedback[inputs]
                   if item.get("type") == "function_call" and item.get("call_id") == "response-image-read"]
         result = _tool_feedback(feedback)[-1]

@@ -965,8 +965,9 @@ DeepSeek Chat Completions and unbudgeted OpenAI Responses requests over the
 SDK. The byte limit counts the full serialized inline data URLs. Wairu
 checks the limit before sending and can retry on the same route and API
 after offloading the selected older images. `turn show` reports the counts
-and whether the refusal happened before send. Current attachments and the
-retained suffix still need to fit.
+and whether the refusal happened before send. `turn watch TURN_ID --json`
+includes the image count, encoded bytes and number of images selected for
+offload. Current attachments and the retained suffix still need to fit.
 
 In the same recorded Lite session, enter `/image-ref REF [message]` on a
 direct vision route. A reference alone queues the image for your next prompt.
