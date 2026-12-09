@@ -1441,23 +1441,29 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
         profile = tmp_path / "wairu.toml"
         profile.write_text(profile.read_text().replace('default_model="deepseek-chat"', f'default_model="{deepseek_model}"'))
     persona = None
-    role_keys = down * 2
-    if with_role == "persona":
-        from grimoire.personas import PersonaDraft
-
+    role_keys = b""
+    role_id = "wairu/council/roles/failure_attribution"
+    if with_role:
         from wairu.integrations.grimoire_runtime import build_grimoire_runtime
         from wairu.sessions.council_roles import BALLOT, role_catalog
 
-        pack = tmp_path / "roles"
-        runtime = build_grimoire_runtime({"user_repo_path": str(pack)})
-        with (tmp_path / "wairu.toml").open("a") as profile:
-            profile.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
-        catalog = runtime.grimoire.persona_catalog(runtime.user_layer)
-        persona = catalog.publish_persona(PersonaDraft.model_validate({
-            "display_name": "Evidence auditor",
-            "modes": [{"purpose": "council_vote", "role_id": "wairu/council/roles/skeptic", "output": BALLOT}],
-        }), operation_id="auditor")
-        role_keys = down * (len(role_catalog(runtime)) + 1)
+        if with_role == "persona":
+            from grimoire.personas import PersonaDraft
+
+            pack = tmp_path / "roles"
+            runtime = build_grimoire_runtime({"user_repo_path": str(pack)})
+            with (tmp_path / "wairu.toml").open("a") as profile:
+                profile.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+            catalog = runtime.grimoire.persona_catalog(runtime.user_layer)
+            role_id = "wairu/council/roles/skeptic"
+            persona = catalog.publish_persona(PersonaDraft.model_validate({
+                "display_name": "Evidence auditor",
+                "modes": [{"purpose": "council_vote", "role_id": role_id, "output": BALLOT}],
+            }), operation_id="auditor")
+            role_keys = down * (len(role_catalog(runtime)) + 1)
+        else:
+            roles = [role["id"] for role in role_catalog(build_grimoire_runtime({}))]
+            role_keys = down * (roles.index(role_id) + 1)
 
     def vote():
         assert calls == [] and cli("council", "list") == []
@@ -1587,7 +1593,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
         assert wire["stream"] is guarded_stream
         if with_role:
             role = memo["voter_roles"]["reader"]
-            assert role["id"] == "wairu/council/roles/skeptic"
+            assert role["id"] == role_id
             if persona:
                 assert role["persona"]["id"] == persona.persona_id and role["persona"]["sha256"] == persona.sha256
             system = next(m["content"] for m in wire["messages"] if m["role"] == "system")
