@@ -960,11 +960,12 @@ recent attachments. Set `offload_images = true` under `[wairu.compaction]` to
 allow the same selection in automatic handoffs and enabled history retries.
 
 With `reactive = true` and `offload_images = true`, set either
-`max_request_images` or `max_encoded_image_bytes` to guard a native Kimi or
-DeepSeek Chat Completions request. The byte limit counts serialized inline
-data URLs. Wairu checks the limit before sending and can retry on that route
-after offloading the needed older images. `turn show` reports the counts and
-whether the refusal happened before send. Current attachments and the
+`max_request_images` or `max_encoded_image_bytes` to guard native Kimi and
+DeepSeek Chat Completions and unbudgeted OpenAI Responses requests over the
+SDK. The byte limit counts the full serialized inline data URLs. Wairu
+checks the limit before sending and can retry on the same route and API
+after offloading the selected older images. `turn show` reports the counts
+and whether the refusal happened before send. Current attachments and the
 retained suffix still need to fit.
 
 In the same recorded Lite session, enter `/image-ref REF [message]` on a

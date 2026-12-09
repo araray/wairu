@@ -772,8 +772,9 @@ def test_guarded_pool_context_retry_stays_with_the_rejecting_member(routes, monk
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 @pytest.mark.parametrize("mode", ["older-image", "retained-image", "current-attachment"])
+@pytest.mark.parametrize("responses", [False, True], ids=["chat-completions", "responses"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
-def test_serialized_image_limit_offloads_only_selected_older_history(routes, monkeypatch, mode):
+def test_serialized_image_limit_offloads_only_selected_older_history(routes, monkeypatch, mode, responses):
     from llmcore.api import LLMCore
     from llmcore.context import ContextRecovery
     from llmcore.memory.manager import MemoryManager
@@ -791,6 +792,21 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
         'retry_target="deepseek:deepseek-fixture"',
         historical_image=True,
     )
+    if responses:
+        model = _register_openai_fixture(monkeypatch, responses=True)
+        start = [*profile, "--record-turns", "--session", "owner", "--provider", "openai", "--model", model]
+        _add_buffered_responses_fixture(monkeypatch, calls)
+
+        async def reply(wire, _message):
+            if any(result["tool_call_id"] == "response-image-read" for result in _tool_feedback(wire)):
+                return {"role": "assistant", "content": "Checked."}
+            return {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "response-image-read", "type": "function", "function": {
+                    "name": "read_file_lines", "arguments": '{"path":"example.py"}',
+                }},
+            ]}
+
+        calls.scripted_reply = reply
     if mode == "current-attachment":
         image = routes[0].parent / "current.png"
         image.write_bytes(b"new")
@@ -827,6 +843,7 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
         status = _command(["turn", "show", pending["id"]])
         assert status["context_retry_stop"] and status["unsettled_model_step"] is None
         assert status["last_context_rejection"]["request_not_sent"] is True
+        assert status["last_context_rejection"]["rejection"].get("api") == ("responses" if responses else None)
         assert "context_retry" not in status
         report = inspect_context_recovery(source.journal, source.workspace, source.parent, source.parent, pending["id"])
         assert "Local image limit · request not sent" in report and "images 2" in report
@@ -855,6 +872,7 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
         refusal, retry = events[-2:]
         assert refusal["kind"] == "attempt.context_rejected" and refusal["body"]["request_not_sent"] is True
         assert refusal["body"]["rejection"]["image_source_ids"] == ["constraint"]
+        assert refusal["body"]["rejection"].get("api") == ("responses" if responses else None)
         assert retry["kind"] == "context.retry.prepared" and retry["body"]["rejection_sequence"] == refusal["seq"]
         cut = retry["body"]["handoff"]
         assert cut["source_ids"] == ["constraint"]
@@ -883,14 +901,30 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
     monkeypatch.setattr(JournalWriter, "record", record)
     monkeypatch.setattr(reactive_compaction, "_candidate", AsyncMock(side_effect=AssertionError("Repeated image cut")))
     assert "Checked." in run([*profile, "--resume-turn", turn])
-    first, feedback = [body for _, body in calls]
-    assert first["model"] == feedback["model"] == "kimi-fixture"
-    assert first["messages"][-1]["content"].endswith("Please request a file.")
-    assert any(message["content"] == cut["text"] for message in first["messages"])
+    [(first_path, first), (feedback_path, feedback)] = calls
+    assert first_path == feedback_path == ("/v1/responses" if responses else "/v1/chat/completions")
+    assert first["model"] == feedback["model"] == (_RESPONSES_MODEL if responses else "kimi-fixture")
+    inputs = "input" if responses else "messages"
+    query = first[inputs][-1]["content"]
+    if isinstance(query, list):
+        query = "".join(part["text"] for part in query if part.get("type") in {"input_text", "text"})
+    assert query.endswith("Please request a file.")
+    assert cut["text"] in first.get("instructions", "") or any(
+        message.get("content") == cut["text"] for message in first[inputs]
+    )
     for wire in (first, feedback):
-        images = [part["image_url"]["url"] for message in wire["messages"] if isinstance(message["content"], list)
-                  for part in message["content"] if part["type"] == "image_url"]
+        image_type = "input_image" if responses else "image_url"
+        parts = [part for message in wire[inputs] if isinstance(message.get("content"), list)
+                 for part in message["content"] if part["type"] == image_type]
+        images = [part["image_url"] if responses else part["image_url"]["url"] for part in parts]
         assert images == ["data:image/png;base64,bmV3"]
-    _tool_projection(feedback)
+    if responses:
+        [call] = [item for item in feedback[inputs]
+                  if item.get("type") == "function_call" and item.get("call_id") == "response-image-read"]
+        result = _tool_feedback(feedback)[-1]
+        assert call["call_id"] == result["tool_call_id"] == "response-image-read"
+        assert "value = 42" in result["content"]
+    else:
+        _tool_projection(feedback)
     stream, = source.journal.streams(source.workspace, CATEGORY)
     assert source.journal.events(source.workspace, CATEGORY, stream["id"])[0]["body"] == cut
