@@ -52,10 +52,29 @@ async def add(self, kind, key, **body):
             and body["result"]["tool_name"] == "read_file_ranges" and body["result"].get("success") is True
         ))):
         os.killpg(os.getpid(), signal.SIGKILL)
+    if (os.getenv("CUT_APPLIED_PATCH") and kind == "tool.result" and body["executed"]
+        and body["result"]["tool_name"] == "patch_files"
+        and (body["result"].get("result") or {}).get("status") == "applied"):
+        os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_FOCUSED_OPENING") and kind == "turn.opened" and "required_edit_opening_read_rounds" in body:
         os.killpg(os.getpid(), signal.SIGKILL)
 
 RecordedWorkerTurn.add = add
+
+if remaining_installs := os.getenv("CUT_NATIVE_PATCH_INSTALL"):
+    from wairu.plugins.patch_files import _Target
+
+    install = _Target.install
+    remaining_installs = int(remaining_installs)
+
+    def cut_install(self, staged, edit):
+        global remaining_installs
+        install(self, staged, edit)
+        remaining_installs -= 1
+        if remaining_installs == 0:
+            os.killpg(os.getpid(), signal.SIGKILL)
+
+    _Target.install = cut_install
 
 if os.getenv("CUT_FOREGROUND_FAILED_CHECK"):
     from wairu.sessions.journal import SessionJournal
@@ -974,6 +993,8 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
     "zero-missing-restart", "zero-missing-disabled", "zero-missing-different-path", "zero-missing-unowned",
     "zero-blob-revision",
     "zero-multi-revision-restart", "zero-multi-revision-read-restart",
+    "zero-multi-revision-applied-restart", "zero-multi-revision-applied-drift-restart",
+    "zero-multi-revision-installed-restart", "zero-multi-revision-partial-restart",
     "zero-multi-revision-duplicate", "zero-multi-revision-different-path",
 ])
 def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
@@ -993,6 +1014,10 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     phase_offset = 2 if zero_opening else 0
     multi_revision = case.startswith("zero-multi-revision-")
     read_restart = case == "zero-multi-revision-read-restart"
+    applied_restart = case.startswith("zero-multi-revision-applied-")
+    applied_drift = case == "zero-multi-revision-applied-drift-restart"
+    installed_restart = case == "zero-multi-revision-installed-restart"
+    partial_restart = case == "zero-multi-revision-partial-restart"
     duplicate = case.endswith("duplicate")
     different_path = case.endswith("different-path") or duplicate
     missing = case.startswith("zero-missing-")
@@ -1128,7 +1153,18 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                                                "new_string": "Updated anchor.", "expected_revision": read["revision"]}
             assert step == 6
             if multi_revision:
+                pair = fixture.native_feedback(messages, "fixed")
+                result = json.loads(pair[-1][1])
+                if partial_restart:
+                    assert "The corrected patch was applied" not in json.dumps(messages[-2:])
+                    assert result["status"] == "stopped" and result["recovery"] == "observed"
+                    assert [row["state"] for row in result["files"]] == ["after", "before"]
+                    return "NEEDS_ESCALATION: The interrupted patch applied only the first operand."
                 assert "The corrected patch was applied to all refreshed sources" in json.dumps(messages[-2:])
+                assert result["status"] == "applied" and len(result["files"]) == 2
+                assert all(row["state"] == "after" for row in result["files"])
+                if installed_restart:
+                    assert result["recovery"] == "observed"
             return "Updated the intended line. GOAL_COMPLETE"
 
     host = tmp_path / "host"
@@ -1148,8 +1184,13 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
         checkout = tmp_path / "writer"
 
         def cli(*args, cut=False):
+            cut_env = {"CUT_FOCUSED_READ": cut} if cut else {}
+            if cut == "applied":
+                cut_env = {"CUT_APPLIED_PATCH": "1"}
+            elif cut in {"partial", "installed"}:
+                cut_env = {"CUT_NATIVE_PATCH_INSTALL": "1" if cut == "partial" else "2"}
             code, expired, output, error = fixture.invoke(
-                host, [*flags[:2], *args], {**env, **({"CUT_FOCUSED_READ": cut} if cut else {})}, origin, 60,
+                host, [*flags[:2], *args], {**env, **cut_env}, origin, 60,
             )
             assert not expired and not script.failures, (error.decode(), script.failures, output.decode())
             try:
@@ -1163,21 +1204,44 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
         assert code == 0, error
         repair = "focused_revision_read" if stale else "focused_anchor_read"
         restart = case.endswith("restart")
-        cut = "read_file_ranges" if read_restart else repair
+        cut, cut_step = (repair, 3)
+        if read_restart:
+            cut, cut_step = "read_file_ranges", 4
+        elif applied_restart or installed_restart or partial_restart:
+            cut, cut_step = ("partial" if partial_restart else "installed" if installed_restart else "applied"), 5
         code, result, error = cli("swarm", "run", "--task", "Update the second line of assigned.txt.",
                                   "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
                                   "--require-edit", "1", cut=cut if restart else False)
         if restart:
-            assert code == -signal.SIGKILL and len(script.requests) == (4 if read_restart else 3) - phase_offset
+            assert code == -signal.SIGKILL and len(script.requests) == cut_step - phase_offset
             option = ("focused_batch_revision_read_retry" if multi_revision else
                       "focused_batch_anchor_read_retry" if batch_anchor else f"{repair}_retry")
             profile.write_text(profile.read_text().replace(f"{option}=true", f"{option}=false"))
             _, [batch], _ = cli("swarm", "list")
             _, recovery, _ = cli("swarm", "recovery", batch["id"])
             assert recovery["workers"][0]["retry_unknown"] is False
+            if applied_drift:
+                (checkout / "other.txt").write_text("Changed by the operator after the patch.\n")
             code, result, error = cli("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
-        assert code == 0, error
+        assert code == (1 if applied_drift or partial_restart else 0), error
         [member] = result["members"]
+        if applied_drift:
+            assert member["state"] == "failed"
+            assert member["result"]["recovery_state"] == "worker_source_changed"
+            assert len(script.requests) == cut_step - phase_offset
+            assert (checkout / "other.txt").read_text() == "Changed by the operator after the patch.\n"
+            assert (checkout / "assigned.txt").read_text().splitlines()[1] == "Updated anchor."
+            assert (origin / "other.txt").read_text() == other_text
+            return
+        if partial_restart:
+            assert member["state"] == "failed"
+            assert len(script.requests) == 6 - phase_offset
+            assert (checkout / "other.txt").read_text() == other_text.replace("Another file", "Updated file")
+            assert (checkout / "assigned.txt").read_text() == assigned_text
+            assert set(path.name for path in checkout.iterdir()) == {".git", "assigned.txt", "other.txt"}
+            assert (origin / "assigned.txt").read_text() == assigned_text
+            assert (origin / "other.txt").read_text() == other_text
+            return
         complete = not disabled and not different_path and not unowned
         assert member["state"] == ("completed" if complete else "failed")
         assert len(script.requests) == (6 if complete else 5 if different_path else 4) - phase_offset

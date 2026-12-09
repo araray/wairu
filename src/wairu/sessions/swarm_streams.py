@@ -838,6 +838,27 @@ class RecordedWorkerTurn(CodingReceipts):
             return paths
         return ()
 
+    def recoverable_worktree_patch(self, step: int) -> bool:
+        """Recognize a native patch at its effect or applied-result boundary."""
+        if self.worker.checkout is None or self.worker.engine is not None:
+            return False
+        calls = self.steps.get(step, {}).get("calls", ())
+        if len(calls) != 1 or calls[0]["name"] != PATCH_FILES:
+            return False
+        key = self.call_key(step, calls[0]["id"])
+        # Replay already bound this proof and outcome to the admitted checkout,
+        # exact approval, and every file in the manifest.
+        if "patch_files" not in (self.effects.get(key, {}).get("proof") or {}):
+            return False
+        saved = self.results.get(key)
+        if saved is None:
+            return self.effect_sequences.get(key) == self.tail
+        return (
+            self.result_sequences.get(key) == self.tail
+            and saved.get("executed") is True and saved.get("pending") is None
+            and saved["result"]["result"]["status"] == "applied"
+        )
+
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
                    reasoning_tokens=0, retry_checked_summary=True, repair_failed_draft_after_cutoff=True,

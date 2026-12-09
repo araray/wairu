@@ -625,15 +625,19 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
                 return {"dispatch_state": SAVED_WORKER_OPENING}
         if worker.checkout:
             step = max(turn.steps, default=-1)
-            if (last["kind"] == "tool.result" and turn.inflight is None
+            if (last["kind"] in {"effect.started", "tool.result"} and turn.inflight is None
                     and not (turn.cancelled or turn.pending_provider_retry or turn.archive_request or turn.context_retry_stop)):
                 try:
-                    if settled_draft_feedback_in(db, turn, step):
+                    if last["kind"] == "tool.result" and settled_draft_feedback_in(db, turn, step):
                         return {"dispatch_state": SAVED_DRAFT_FEEDBACK}
+                    if turn.recoverable_worktree_patch(step) or (
+                        last["kind"] == "tool.result" and (
+                            turn.focused_edit_read_paths(step + 1) or turn.settled_focused_patch_read(step)
+                        )
+                    ):
+                        return {"dispatch_state": SAVED_TOOL_REQUEST}
                 except (KeyError, TypeError, ValueError):
                     return None
-                if turn.focused_edit_read_paths(step + 1) or turn.settled_focused_patch_read(step):
-                    return {"dispatch_state": SAVED_TOOL_REQUEST}
             if (turn.checked_summary and turn.checked_summary[0] == step + 1
                     and turn.inflight is None and not (turn.cancelled or turn.pending_provider_retry
                                                        or turn.archive_request or turn.context_retry_stop)):

@@ -10810,6 +10810,14 @@ range per rejected source. The corrected patch still goes through ordinary
 approval and applies as a batch. Set `focused_batch_revision_read_retry = false`
 under `[wairu.protocol]` to keep single-source recovery for new turns.
 
+If a Lite Swarm writer stops during or just after a native `patch_files`
+write, inspect `swarm recovery` and use `swarm resume` for that worker.
+Wairu compares the affected files against the original approved states.
+The next reply uses the recorded or observed result. An incomplete
+installation reports which files changed, and the remaining edits need a
+fresh proposal. If a file has changed since a successful receipt, resume
+stops before contacting the provider.
+
 If a named draft check fails and the writer ends its turn with work
 remaining, Wairu carries that exact failure into the next focused repair
 turn. A repair that makes no new edit leaves the failed draft available
