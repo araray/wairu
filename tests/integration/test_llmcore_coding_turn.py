@@ -1609,7 +1609,8 @@ asyncio.run(main())
         changed = [*command[:3], "Write a different report.", *command[4:]]
         flags = ["--skip-unknown-effect", marker["id"]] if unresolved else []
         refused = CliRunner().invoke(app, [*changed, "--resume", *flags])
-        assert refused.exit_code != 0 and "original goal" in refused.output
+        assert refused.exit_code != 0
+        assert "original goal" in " ".join(refused.output.split())
         assert state.read_bytes() == before
         provider.chat_completion.assert_not_awaited()
     if unresolved:
