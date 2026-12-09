@@ -7073,6 +7073,19 @@ at the end of `withdraw`) to retry a write under the same identity. Set
 `[wairu.coordination.participants]` to tune recall and lesson limits.
 Persona memory requires a Semantiscan build with persona support.
 
+To remove the saved text and provenance of an exact lesson, run
+`/participants memory erase SPACE_ID LESSON_ID@REV`. Use the latest revision
+from `/participants memory list SPACE_ID`, including a withdrawal's revision.
+Add `--include-derived` to erase known lessons derived from it in the same
+space. With the default command, those derivatives stay in the store and
+are excluded from recall. Add `--op ID` before `--include-derived` to be able
+to replay the same erasure receipt.
+
+Erasure makes zero model requests. It replaces saved revisions with
+text-free tombstones and reports the storage it cleared. Prior prompts,
+session history and exports keep their original retention. SQLite pages,
+backups and provider copies are unverified.
+
 The preview ranks lessons locally using the invitation's result and
 text-byte allowances. It shows the selected revision IDs, text-byte
 total, and reasons for omissions. Use the memory list to inspect lesson

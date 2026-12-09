@@ -1767,6 +1767,96 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
     assert settled["workloads"]["participant"]["attempts"] == 8 and settled["held"] == 0
 
 
+def test_avui_erases_exact_persona_lessons_and_their_derivatives(tmp_path, council_http, monkeypatch):
+    pytest.importorskip("avui")
+    producer = pytest.importorskip("semantiscan.memory.persona")
+    if not hasattr(producer.PersonaMemory, "erase"):
+        pytest.skip("Semantiscan build predates persona erasure")
+
+    from grimoire import Grimoire
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+    from tests.unit.test_avui_app import run_terminal_case
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.participant_memory import owner_participant_memory
+    from wairu.sessions.participants import ADVICE, ConversationParticipants
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    pack = tmp_path / "persona-pack"
+    pack.mkdir()
+    GrimoireRepo.load(pack).write_spell(Spell(
+        id="review/erasure", name="Cutover adviser", version="1.0.0",
+        attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": ADVICE, "effects": []}},
+        raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Explain the cutover gate briefly.")],
+    ))
+    catalog = Grimoire(pack).persona_catalog()
+    persona = catalog.publish_persona(PersonaDraft.model_validate({
+        "display_name": "Cutover adviser",
+        "modes": [{"purpose": "conversation", "role_id": "review/erasure", "output": ADVICE}],
+    }), operation_id="publish")
+    with (tmp_path / "wairu.toml").open("a") as profile:
+        profile.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+    budget = council_http.cli("budget", "create", "--usd", "1", "--max-output-tokens", "512")["budget_id"]
+    workspace = str(tmp_path.resolve())
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    selector = f"persona:{persona.persona_id}@{persona.sha256}"
+    query = "What is the cutover gate?"
+    operation = "e" * 32
+    participants = ConversationParticipants(journal, workspace, "owner")
+    space, taught, derived = None, None, None
+
+    def seed_and_invite():
+        nonlocal space, taught, derived
+        with journal.transaction(write=True) as db:
+            space, = db.execute("SELECT id FROM semantiscan_persona_spaces").fetchone()
+            memory = owner_participant_memory(db, workspace, space)
+            taught = memory.change("teach", operation="teach", text="Cutover needs the AZURE-BELL fixture.")
+            candidate = memory.propose(
+                operation="propose", text="Keep the cutover paired check.", conversation="synthetic",
+                reply_id="a" * 32, reply_sha256="b" * 64, first_line=1, last_line=1,
+                audience="owner", lesson_pins=[taught.receipt()],
+            )
+            derived = memory.change("approve", operation="approve", lesson=candidate.id, expected_revision=1)
+        return (f"/participants invite trained {selector} --route aa-kimi:moonshot-v1-8k"
+                f" --budget {budget} --memory {space}").encode()
+
+    def erase_lessons():
+        return (f"/participants memory erase {space} {taught.id}@1"
+                f" --op {operation} --include-derived").encode()
+
+    def replies_settled():
+        replies = participants.snapshot().outcomes.values()
+        return len(replies) == 2 and all(row["status"] == "returned" for row in replies)
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--session", "owner"],
+        council_http.env, [
+            (b"Enter sends", f"/participants memory create {selector}".encode()),
+            (b"Created memory space", seed_and_invite),
+            (b"Invited @trained", f"@trained {query}".encode()),
+            (b"Use incremental changes.", erase_lessons),
+            ((b"Erased lesson storage", b"2 lessons"), f"@trained {query}".encode()),
+            (replies_settled, b"/quit"),
+        ],
+        cwd=tmp_path, dimensions=(30, 140),
+    )
+    first, second = [wire["messages"][-1]["content"] for _, wire in council_http.calls]
+    lessons = json.loads(first)["private_owner_taught_lessons"]
+    assert {item["id"]: item["text"] for item in lessons} == {taught.id: taught.text, derived.id: derived.text}
+    assert second == query
+    first_outcome, second_outcome = participants.snapshot().outcomes.values()
+    assert {item["id"] for item in first_outcome["memory_admitted"]} == {taught.id, derived.id}
+    assert second_outcome["memory_admitted"] == []
+    with journal.transaction() as db:
+        rows = db.execute("SELECT lesson, revision, state, text FROM semantiscan_persona_lessons WHERE space=?",
+                          (space,)).fetchall()
+        assert {tuple(row) for row in rows} == {(taught.id, 2, "erased", ""), (derived.id, 3, "erased", "")}
+        assert db.execute("SELECT count(*) FROM semantiscan_persona_proposal_sources").fetchone()[0] == 0
+        assert db.execute("SELECT operation FROM semantiscan_persona_erasures").fetchone()[0] == operation
+
+
 def test_terminal_reuses_a_saved_council_route_and_fences_destination_changes(tmp_path, council_http, monkeypatch):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

@@ -60,7 +60,8 @@ _MEMORY_HELP = (
     "/participants memory approve SPACE_ID LESSON_ID@REV [--op ID]\n"
     "/participants memory decline SPACE_ID LESSON_ID@REV [--op ID]\n"
     "/participants memory correct SPACE_ID LESSON_ID@REV [--op ID] TEXT\n"
-    "/participants memory withdraw SPACE_ID LESSON_ID@REV [--op ID]"
+    "/participants memory withdraw SPACE_ID LESSON_ID@REV [--op ID]\n"
+    "/participants memory erase SPACE_ID LESSON_ID@REV [--op ID] [--include-derived]"
 )
 _LESSON = re.compile(r"([a-f0-9]{32})@([1-9][0-9]{0,8})")
 _MEMORY_ID = re.compile(r"[a-f0-9]{32}")
@@ -271,7 +272,8 @@ async def _memory_command(session, participants, arguments):
             return f"Created memory space {space} for {persona.draft.display_name} in this workspace."
 
         return await asyncio.to_thread(create)
-    if verb not in {"teach", "list", "correct", "withdraw", "propose", "approve", "decline"} or not _MEMORY_ID.fullmatch(scope):
+    if (verb not in {"teach", "list", "correct", "withdraw", "erase", "propose", "approve", "decline"}
+            or not _MEMORY_ID.fullmatch(scope)):
         raise ValueError(_MEMORY_HELP)
     if verb == "list" and not detail:
         def list_lessons():
@@ -295,7 +297,7 @@ async def _memory_command(session, participants, arguments):
         row = await asyncio.to_thread(propose)
         return f"{_memory_lesson_line(row)}\nOperation {operation}"
     lesson, revision = None, None
-    if verb in {"correct", "withdraw", "approve", "decline"}:
+    if verb in {"correct", "withdraw", "erase", "approve", "decline"}:
         key, detail = (*detail.split(maxsplit=1), "", "")[:2]
         match = _LESSON.fullmatch(key)
         if not match:
@@ -306,6 +308,24 @@ async def _memory_command(session, participants, arguments):
         _, operation, detail = (*detail.split(maxsplit=2), "", "", "")[:3]
         if not _MEMORY_ID.fullmatch(operation):
             raise ValueError("Supply a 32-digit lowercase hexadecimal operation ID.")
+    if verb == "erase":
+        if detail not in {"", "--include-derived"}:
+            raise ValueError("Use /participants memory erase SPACE_ID LESSON_ID@REV [--op ID] [--include-derived].")
+        detail_limit = _limits(session)["history_entries"]
+
+        def erase():
+            with journal.transaction(write=True) as db:
+                memory = owner_participant_memory(db, workspace, scope)
+                erase_lesson = getattr(memory, "erase", None)
+                if not callable(erase_lesson):
+                    raise ValueError("Install a Semantiscan build with persona lesson erasure.")
+                return erase_lesson(
+                    operation=operation, lesson=lesson, expected_revision=revision,
+                    include_derived=detail == "--include-derived",
+                )
+
+        receipt = await asyncio.to_thread(erase)
+        return _memory_erasure_text(receipt, detail_limit=detail_limit)
     maximum = _limits(session)["memory_lesson_max_bytes"]
     if len(detail.encode()) > maximum or redact_known_secrets(detail) != detail:
         raise ValueError(f"Use at most {maximum} UTF-8 bytes of lesson text and remove credentials.")
@@ -329,6 +349,24 @@ def _memory_lesson_line(row):
         elif getattr(source, "lesson_pins", ()):
             line += f" · shared · {len(source.lesson_pins)} source lessons"
     return line + (f" · {row.text}" if row.text else "")
+
+
+def _memory_erasure_text(receipt, *, detail_limit):
+    removed, retained = receipt["removed"], receipt["retained_derived"]
+    revisions = sum(row["removed_revisions"] for row in removed)
+    lines = [f"Erased lesson storage · {len(removed)} lessons · {revisions} revisions · operation {receipt['operation']}"]
+    lines.extend(f"{row['id']}@{row['revision']} · erased" for row in removed[:detail_limit])
+    if len(removed) > detail_limit:
+        lines.append(f"{len(removed) - detail_limit} more erased lessons · see memory list")
+    if retained:
+        lines.append(f"Derived lessons retained · {len(retained)} · recall excluded")
+        lines.extend(f"{row['id']}@{row['revision']} · retained" for row in retained[:detail_limit])
+    lines.extend((
+        "Persona vector index · unconfigured",
+        "Prior prompts, session history and exports · original retention applies",
+        "SQLite pages, backups and provider copies · unverified",
+    ))
+    return "\n".join(lines)
 
 
 def _memory_preview_text(member, report):
