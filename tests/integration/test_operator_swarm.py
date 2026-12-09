@@ -2950,6 +2950,7 @@ main()
 @pytest.mark.parametrize("policy", ["restart-closed", "restart-opened", "disabled", "repeated"])
 def test_worker_repairs_settled_argument_rejection_at_iteration_boundary(tmp_path, policy):
     from benchmarks import replacement
+    from wairu.sessions.swarm_usage import read_swarm_usage
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -3035,12 +3036,19 @@ main()
             assert code == 0 and not expired, (error.decode(), script.failures, output.decode())
 
         assert len(script.requests) == (2 if policy == "disabled" else 4) and not script.failures
-        [member] = json.loads(output)["members"]
+        report = json.loads(output)
+        [member] = report["members"]
         assert member["state"] == ("completed" if restart else "failed")
         assert member["result"]["iterations"] == (1 if policy == "disabled" else 2)
         events = [row for stream in journal.streams(str(workspace), "swarm-turn")
                   for row in journal.replay(str(workspace), "swarm-turn", stream["id"])]
         assert sum(row["kind"] == "tool.result" for row in events) == (1 if policy == "disabled" else 2)
+        usage = read_swarm_usage(journal, str(workspace), report["batch_id"])
+        rejected_count = 2 if policy == "repeated" else 1
+        assert usage["tool_proposal_rejections"] == {
+            "count": rejected_count, "inline_repair_admissions": 0, "by_reason": {"argument_schema": rejected_count},
+            "by_tool": [{"tool": "read_file_lines", "reasons": {"argument_schema": rejected_count}}],
+        }
         openings = [row["body"] for row in events if row["kind"] == "turn.opened"]
         assert sum(row.get("retry_argument_at_boundary") is True for row in openings) == int(policy != "disabled")
         if policy != "disabled":

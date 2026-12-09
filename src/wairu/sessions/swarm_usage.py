@@ -31,7 +31,11 @@ from wairu.sessions.swarm_scheduling import worker_request_waited_without_dispat
 from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_worker_provider_usage
 from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
-from wairu.sessions.swarm_tool_activity import swarm_tool_result_lines, swarm_tool_results_in
+from wairu.sessions.swarm_tool_activity import (
+    swarm_proposal_rejection_lines,
+    swarm_tool_activity_in,
+    swarm_tool_result_lines,
+)
 from wairu.sessions.swarm_wake import recorded_wake_source
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.turn_usage import valid_model_usage
@@ -472,7 +476,7 @@ def _batch_usage_in(db, receipt, member=None, generation=None, *, provider_reque
     return {
         "through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget,
         "assignments": _assignment_outcomes(roster, member, generation),
-        **({"tool_results": swarm_tool_results_in(db, receipt.id, starts, turns, member=member, generation=generation)}
+        **(swarm_tool_activity_in(db, receipt.id, starts, turns, member=member, generation=generation)
            if include_tool_results else {}),
     }, rows
 
@@ -788,6 +792,8 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     tools = report.get("tool_results")
     if tools is not None:
         lines.extend(swarm_tool_result_lines(tools, row_limit))
+    if rejected := report.get("tool_proposal_rejections"):
+        lines.extend(swarm_proposal_rejection_lines(rejected, row_limit))
     lines.append(_summary(report) if report["usage_entries"] else "No recorded usage for this selection.")
     if pair := report.get("input_comparison"):
         lines.append(f"Input token comparison · {format_input_comparison(pair)}")

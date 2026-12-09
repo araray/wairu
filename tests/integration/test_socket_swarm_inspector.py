@@ -523,6 +523,10 @@ async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_
             "result": {"error": "PRIVATE_READ_ERROR"},
         },
     })
+    journal.append(**scope, expected_tail=2, command="reject", kind="attempt.settled", body={
+        "step": 1, "tool_round_rejected": True,
+        "tool_rejection": {"reason": "malformed", "repair": False, "detail": "PRIVATE_PROPOSAL_ERROR"},
+    })
 
     before = ledger.status(budget, attempts=True)
     with TemporaryDirectory(prefix="wairu-sock-") as directory:
@@ -540,12 +544,18 @@ async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_
                     "by_tool": [{"tool": "read_file_lines", "outcomes": {"failed": 1}}],
                 }
                 assert "PRIVATE_READ_ERROR" not in json.dumps(report)
+                assert report["tool_proposal_rejections"] == {
+                    "count": 1, "inline_repair_admissions": 0, "by_reason": {"malformed": 1},
+                    "by_tool": [{"tool": "unspecified", "reasons": {"malformed": 1}}],
+                }
+                assert "PRIVATE_PROPOSAL_ERROR" not in json.dumps(report)
                 selected = await client.read_swarm_usage(batch.id, member=2, generation=1, details=True)
                 [entry] = selected["attempts"]
                 assert entry["usage"] is None and entry["configured_instance"] == "review-account"
                 assert entry["state"] == "unknown" and entry["id"] == "review-attempt-2"
                 assert selected["tool_results"]["outcomes"] == {}
                 assert selected["tool_results"]["coverage"]["assignments_with_journals"] == 0
+                assert "tool_proposal_rejections" not in selected
                 with pytest.raises(HostError) as out_of_scope:
                     await client.read_swarm_usage(elsewhere.id)
                 assert out_of_scope.value.error["code"] == "not_found"

@@ -752,6 +752,7 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         assert report["state"] == "completed", report
         assert report["members"][0]["result"]["worktree_writes"] == 1
         timeline = command("swarm", "timeline", report["batch_id"], "--member", "1")
+        usage = command("swarm", "usage", report["batch_id"], "--member", "1")
 
     assert (checkout / "assigned.txt").read_text() == "done\n"
     assert len(model.requests) == final_phase and not model.failures
@@ -764,12 +765,17 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
     editors = ["edit_file", "patch_file", "patch_files"]
     if prescoped:
         assert not rejected and scopes == [editors]
+        assert "tool_proposal_rejections" not in usage
     else:
         [attempt] = rejected
         assert not scopes
         assert attempt["darwin_proposal_rejection"]["status"] == "tool_attempt_limit"
         assert attempt["darwin_proposal_rejection"].get("allowed_tools", []) == (editors if narrow else [])
         assert attempt["proposed_tools"] == 0
+        assert usage["tool_proposal_rejections"] == {
+            "count": 1, "inline_repair_admissions": 1, "by_reason": {"tool_attempt_limit": 1},
+            "by_tool": [{"tool": "unspecified", "reasons": {"tool_attempt_limit": 1}}],
+        }
     packets = [event["darwin_edit_correction_source"] for event in events if "darwin_edit_correction_source" in event]
     if expect_page:
         [packet] = packets

@@ -76,7 +76,10 @@ def test_swarm_usage_lists_assignments_without_model_receipts_across_recovery(tm
 
 
 def test_swarm_tool_results_follow_receipt_generations_and_report_partial_coverage(tmp_path):
-    from wairu.sessions.swarm_tool_activity import valid_swarm_tool_results
+    from wairu.sessions.swarm_tool_activity import (
+        valid_swarm_proposal_rejections,
+        valid_swarm_tool_results,
+    )
     from wairu.sessions.swarm_usage import format_swarm_usage, read_swarm_usage
 
     journal = SessionJournal(tmp_path / "journal")
@@ -106,11 +109,28 @@ def test_swarm_tool_results_follow_receipt_generations_and_report_partial_covera
     append(stream, "turn.opened", {"worker": worker.turn_identity(0, None), "llmcore_session_id": worker.session})
     result(0, "reused-wire-id", "read_file_lines", {"lines": ["1| PRIVATE_SOURCE_TEXT"]})
     result(1, "reused-wire-id", "read_file_lines", {"error": "PRIVATE_READ_ERROR"})
-    append(stream, "approval.decided", {"step": 2, "call_id": "held", "approved": False})
+    append(stream, "attempt.started", {"step": 2, "worker_generation": 1})
+    append(stream, "attempt.settled", {
+        "step": 2, "calls": [], "worker_usage": {"prompt_tokens": 18, "completion_tokens": 2},
+        "tool_round_rejected": True, "tool_rejection": {
+            "reason": "host_validation", "repair": True, "issue": {
+                "code": "argument_schema", "call": 1, "tool": "read_file_ranges",
+                "violations": [{"path": ["ranges", 0, "path"], "rule": "required"}],
+            },
+        },
+    })
+    before = read_swarm_usage(journal, workspace, batch, member=1, generation=1)
+    assert before["tool_proposal_rejections"]["inline_repair_admissions"] == 0
+    append(stream, "approval.decided", {"step": 4, "call_id": "held", "approved": False})
     append(batch, "batch.resumed", {"generation": 2, "ordinals": [1], "retry_unknown": True})
     append(batch, "member.started", {"generation": 2, "ordinal": 1, "stream_origin": 1})
-    result(2, "held", "run_command", None, executed=False)
-    result(3, "new-read", "read_file_lines", {"lines": ["1| another page"]})
+    append(stream, "attempt.started", {"step": 3, "worker_generation": 2})
+    append(stream, "attempt.reconciled", {
+        "step": 3, "calls": [], "worker_usage": {"prompt_tokens": 18, "completion_tokens": 2},
+        "tool_round_rejected": True, "tool_rejection": {"reason": "malformed", "repair": False},
+    })
+    result(4, "held", "run_command", None, executed=False)
+    result(5, "new-read", "read_file_lines", {"lines": ["1| another page"]})
 
     report = read_swarm_usage(journal, workspace, batch)
     tools = report["tool_results"]
@@ -124,6 +144,16 @@ def test_swarm_tool_results_follow_receipt_generations_and_report_partial_covera
     assert "PRIVATE_" not in json.dumps(tools)
     assert "Worker journals · 2/3 started assignments" in format_swarm_usage(report)
     assert "read_file_lines · 2 succeeded · 1 failed" in format_swarm_usage(report)
+    rejected = report["tool_proposal_rejections"]
+    assert valid_swarm_proposal_rejections(rejected)
+    assert rejected == {
+        "count": 2, "inline_repair_admissions": 1, "by_reason": {"argument_schema": 1, "malformed": 1},
+        "by_tool": [
+            {"tool": "read_file_ranges", "reasons": {"argument_schema": 1}},
+            {"tool": "unspecified", "reasons": {"malformed": 1}},
+        ],
+    }
+    assert "Worker tool proposals rejected · 2 · inline repair admissions 1" in format_swarm_usage(report)
     for generation, outcomes in [(1, {"succeeded": 1, "failed": 1}), (2, {"denied": 1, "succeeded": 1})]:
         selected = read_swarm_usage(journal, workspace, batch, member=1, generation=generation)["tool_results"]
         assert selected["coverage"] == {"started_assignments": 1, "assignments_with_journals": 1}
@@ -132,6 +162,12 @@ def test_swarm_tool_results_follow_receipt_generations_and_report_partial_covera
     assert legacy["coverage"] == {"started_assignments": 1, "assignments_with_journals": 0}
     assert legacy["outcomes"] == {}
     assert not valid_swarm_tool_results({**tools, "outcomes": {"succeeded": 1}})
+    first = read_swarm_usage(journal, workspace, batch, member=1, generation=1)["tool_proposal_rejections"]
+    second = read_swarm_usage(journal, workspace, batch, member=1, generation=2)["tool_proposal_rejections"]
+    assert (first["count"], first["inline_repair_admissions"]) == (1, 1)
+    assert (second["count"], second["inline_repair_admissions"]) == (1, 0)
+    assert "tool_proposal_rejections" not in read_swarm_usage(journal, workspace, batch, member=2)
+    assert not valid_swarm_proposal_rejections({**rejected, "inline_repair_admissions": 3})
 
 
 def test_mixed_swarm_route_totals_keep_ledger_and_token_coverage_separate():

@@ -163,8 +163,12 @@ wairu-next swarm watch BATCH_ID --json        # one JSON line per changed snapsh
 wairu-next swarm result BATCH_ID 1            # worker 1's saved report, paged
 wairu-next swarm reads BATCH_ID --help        # numbered file-read receipts
 wairu-next swarm brief BATCH_ID               # synthesis prompt with exact receipts
-wairu-next swarm usage BATCH_ID --text        # tokens, charges, holds
+wairu-next swarm usage BATCH_ID --text        # tokens, charges, worker tool activity
 ```
+
+Usage shows recorded tool results and any rejected native tool proposals.
+An inline repair admission means the worker opened a correction in the
+same turn. Read the worker timeline to see how that correction ended.
 
 From inside a conversation, `/swarm launch ...` takes the same arguments and
 runs as a background job; `--swarm` gives a headless Lite turn the
