@@ -5011,6 +5011,9 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             if not verification_round:
                 peer.terminal(f"Verifier receipts #{verification['seq']}".encode())
             peer.terminal(b"Prepared branch")
+            if guarded:
+                # The profile and metering details fill the compact initial viewport.
+                peer.send(b"\r" + b"\x1bOB" * 4)
             peer.terminal(b"Council advice")
             if guarded:
                 peer.terminal(b"release")
