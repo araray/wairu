@@ -102,6 +102,8 @@ An interrupted study continues with its saved evidence and remaining limits.
 When `wairu status --fly` shows `research_delivery_ready`, the same command
 finishes delivery offline. To continue after exporting a partial receipt,
 pass a fresh path with `--evidence-output`.
+With `[wairu.research].ingest = true`, a resumed study can query its saved
+document collection on the original persistent vector backend.
 
 ### Inspect and recover recorded work
 
