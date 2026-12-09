@@ -8882,6 +8882,11 @@ once. `[research.fetch].global_concurrency` also caps active operations
 within the client. A slot becomes available after its task settles,
 including when a search adds new source URLs.
 
+Concurrent public fetches with the same URL and byte limit can share
+one active transfer in a research client. Each job keeps its own
+archive receipt and deadline. Set `coalesce_fetches = false` under
+`[research]` to give each fetch its own transfer.
+
 | Tool | Result |
 | --- | --- |
 | `web_search(query, count)` | Discovery leads and a durable job ID. |
