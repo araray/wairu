@@ -185,6 +185,13 @@ def test_batch_history_is_workspace_scoped_and_paginates_equal_timestamps(tmp_pa
     assert read_swarm_batch_page(journal, "workspace", anchor["id"])[-1]["settled"] is None
     matches = read_swarm_batch_page(journal, "workspace", prefix=batches[-1][:-1])
     assert [row["id"] for row in matches] == batches[16:]
+    private_batch = "e" * 32
+    journal.append(stream=private_batch, workspace="workspace", parent="private-parent", category="swarm",
+                   expected_tail=0, command="open", kind="batch.opened", body={"items": ["Private"]})
+    assert [row["id"] for row in read_swarm_batch_page(journal, "workspace", parent="private-parent")] == [private_batch]
+    assert read_swarm_batch_page(journal, "workspace", parent="parent") == first
+    with pytest.raises(ValueError, match="unavailable in this workspace"):
+        read_swarm_batch_page(journal, "workspace", private_batch, parent="parent")
 
 
 def test_full_batch_keeps_selected_worker_across_generation_change_and_history_rollover(tmp_path):

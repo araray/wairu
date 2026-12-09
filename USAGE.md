@@ -7608,6 +7608,13 @@ ranking and verifies the current source bytes.
 
 ### Cite an archived web passage or finding from a Swarm
 
+In AVUI, open `/council`, choose a roster, and select **Research
+findings** in the brief. Browse operator swarms, open a finding's
+receipt, and review the verified excerpts. **Choose voting seats**
+grants the whole finding to each selected seat. Return to the brief
+and preview the Council before starting the vote. The archive and
+exact evidence are checked again before dispatch.
+
 Run `wairu swarm research-findings BATCH` from the original workspace to
 list the findings recorded by an operator Swarm. Use `--member N` to filter
 by the original member ordinal or `--json` to get structured references.

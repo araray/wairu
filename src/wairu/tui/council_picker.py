@@ -59,6 +59,8 @@ from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
 from wairu.sessions.swarm_routes import guarded_pool_names, worker_grant
+from wairu.sessions.swarm_submissions import operator_parent
+from wairu.sessions.swarm_timeline import read_swarm_research_findings
 from wairu.sessions.swarm_view import (
     SWARM_BATCH_PAGE_SIZE,
     parse_worker_result_selector,
@@ -129,6 +131,7 @@ class CouncilPicker:
         self.cite: tuple[str, ...] = ()
         self.cite_reads = []
         self.cite_findings: set[tuple[int | str, str, str]] = set()
+        self.research_grants: dict[str, tuple[str, ...]] = {}
         self.require_citations = False
         self.finding_batch = read_batch
         self.finding_budget = finding_budget
@@ -170,6 +173,7 @@ class CouncilPicker:
         self.cite = prior.cite
         self.cite_reads = list(prior.cite_reads)
         self.cite_findings = set(prior.cite_findings)
+        self.research_grants = dict(prior.research_grants)
         self.read_batch, self.source_ref = prior.read_batch, prior.source_ref
         self.source_workspace = prior.source_workspace
         self.require_citations = prior.require_citations
@@ -773,6 +777,8 @@ class CouncilPicker:
         citation_label = "required" if self.require_citations else "optional"
         choices.append((f"Rationale citations · {citation_label}", self.toggle_citations))
         choices.append((f"File passages · {len(self.cite)} selected", self.edit_file_passages))
+        if not self.worktree_evidence:
+            choices.append((f"Research findings · {len(self.research_grants)} selected", self.research_menu))
         title = "Council brief"
         if self.recorded_roster is not None:
             title += f" · roster from {self.recorded_roster.council_id[:8]}"
@@ -788,15 +794,17 @@ class CouncilPicker:
         details = "\n".join([*worktree_council_summary(packet), "", _escape_terminal_controls(packet["diff"])])
         self.menu("Committed worktree evidence", [("Back to brief", self.brief)], details=details)
 
-    def choose_swarm_batch(self, select, before=None):
+    def choose_swarm_batch(self, select, before=None, *, parent=None, back=None):
         self.menu("Loading recent swarms", [])
-        self.pending = asyncio.create_task(self.load_swarm_batches(select, before))
+        self.pending = asyncio.create_task(self.load_swarm_batches(select, before, parent=parent, back=back or self.brief))
 
-    async def load_swarm_batches(self, select, before):
+    async def load_swarm_batches(self, select, before, *, parent, back):
         try:
-            page = await asyncio.to_thread(read_swarm_batch_page, default_journal(), str(Path.cwd().resolve()), before)
+            page = await asyncio.to_thread(
+                read_swarm_batch_page, default_journal(), str(Path.cwd().resolve()), before, parent=parent,
+            )
         except (ValueError, OSError, sqlite3.Error) as exc:
-            self.brief()
+            back()
             self.hint.set_text(str(exc))
             return
         batches = page[:SWARM_BATCH_PAGE_SIZE]
@@ -805,10 +813,114 @@ class CouncilPicker:
         ]
         if len(page) > len(batches):
             next_page = batches[-1]["created"], batches[-1]["id"]
-            choices.append(("Older swarms", partial(self.choose_swarm_batch, select, next_page)))
+            choices.append(("Older swarms", partial(self.choose_swarm_batch, select, next_page, parent=parent, back=back)))
         if before is not None:
-            choices.append(("Newest swarms", partial(self.choose_swarm_batch, select)))
-        self.menu("Saved swarms" if batches else "No recorded swarms", [*choices, ("Back to brief", self.brief)])
+            choices.append(("Newest swarms", partial(self.choose_swarm_batch, select, parent=parent, back=back)))
+        back_label = "Back to research grants" if parent else "Back to brief"
+        self.menu("Saved swarms" if batches else "No recorded swarms", [*choices, (back_label, back)])
+
+    def research_menu(self):
+        choices = [("Browse operator swarms", self.browse_research_swarms)]
+        for grant in self.research_grants:
+            voter, address = grant.split("=", 1)
+            batch, _, receipt = address.removeprefix("research:").split("/")
+            choices.append((f"Remove grant to {voter} · batch {batch[:8]} · receipt #{receipt}",
+                            partial(self.remove_research_grant, grant)))
+        self.menu("Research grants", [*choices, ("Back to brief", self.brief)])
+
+    def remove_research_grant(self, grant):
+        self.research_grants.pop(grant)
+        self.research_menu()
+
+    def browse_research_swarms(self):
+        self.choose_swarm_batch(
+            self.select_research_batch, parent=operator_parent(str(Path.cwd().resolve())), back=self.research_menu,
+        )
+
+    def select_research_batch(self, batch):
+        self.menu("Loading recorded research findings", [])
+        self.pending = asyncio.create_task(self.load_research_batch(batch))
+
+    async def load_research_batch(self, batch):
+        try:
+            report = await asyncio.to_thread(
+                read_swarm_research_findings, default_journal(), str(Path.cwd().resolve()), batch,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.research_menu()
+            self.hint.set_text(str(exc))
+            return
+        choices = []
+        for finding in report["findings"]:
+            observations = finding["observations"]
+            status = observations[0]["claim_status"].replace("_", " ")
+            choices.append((f"{status.capitalize()} · finding {finding['claim_id'][:12]}"
+                            f" · job {finding['job_id'][:8]} · {len(observations)} receipts",
+                            partial(self.research_observations, batch, finding)))
+        title = "Recorded research findings" if choices else "No recorded research findings"
+        self.menu(title, [*choices, ("Change batch", self.browse_research_swarms),
+                          ("Back to research grants", self.research_menu)])
+
+    def research_observations(self, batch, finding):
+        choices = []
+        for observation in finding["observations"]:
+            selector = observation.get("council_selector")
+            if selector:
+                status = observation["claim_status"].replace("_", " ")
+                choices.append((f"Review receipt #{observation['receipt']} · member {observation['member']} · {status}",
+                                partial(self.open_research_receipt, selector, batch, finding)))
+        title = "Research finding receipts" if choices else "No checked receipts for this finding"
+        self.menu(title, [*choices, ("Back to findings", partial(self.select_research_batch, batch))])
+
+    def open_research_receipt(self, selector, batch, finding):
+        self.menu("Verifying the original research archive", [])
+        self.pending = asyncio.create_task(self.load_research_receipt(selector, batch, finding))
+
+    async def load_research_receipt(self, selector, batch, finding):
+        back = partial(self.research_observations, batch, finding)
+        address = selector.split("=", 1)[1]
+        try:
+            packet = await scan_evidence_in_thread(
+                freeze_evidence, (), (), None, ["review"], None, config_path=self.session.config_path,
+                cite_receipt=[f"review={address}"],
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            back()
+            self.hint.set_text(_escape_terminal_controls(str(exc)))
+            return
+        entry_ids = tuple(packet["seats"]["review"])
+        rows = [packet["entries"][key] for key in entry_ids]
+        claim = rows[0]["research"]["claim"]
+        details = [f"{claim['status'].capitalize()} · finding {claim['claim_id']} · job {claim['job_id']}",
+                   "", claim["statement"]]
+        for row in rows:
+            proof = row["research"]
+            details.extend(("", f"{proof['claim']['stance'].capitalize()} · snapshot {proof['snapshot_id']}", row["text"]))
+        review = partial(self.show_research_review, address, entry_ids, _escape_terminal_controls("\n".join(details)), back)
+        review()
+
+    def show_research_review(self, address, entry_ids, details, back):
+        review = partial(self.show_research_review, address, entry_ids, details, back)
+        self.menu("Review archived research finding", [
+            ("Choose voting seats", partial(self.research_recipients, address, entry_ids, review)),
+            ("Back to receipts", back),
+        ], details=details)
+
+    def research_recipients(self, address, entry_ids, review):
+        def toggle(grant):
+            if grant in self.research_grants:
+                del self.research_grants[grant]
+            else:
+                self.research_grants[grant] = entry_ids
+            self.research_recipients(address, entry_ids, review)
+
+        choices = []
+        for seat in self.selected.seats if self.selected else self.seats:
+            grant = f"{seat.name}={address}"
+            label = f"Remove grant from {seat.name}" if grant in self.research_grants else f"Grant to {seat.name}"
+            choices.append((label, partial(toggle, grant)))
+        self.menu("Research evidence recipients", [*choices, ("Back to research grants", self.research_menu),
+                                                  ("Back to finding review", review)])
 
     def select_read_batch(self, batch):
         self.read_batch = batch
@@ -1223,6 +1335,8 @@ class CouncilPicker:
             source_budget = None
             budget = self.source_budget or self.budget
             names = [seat.name for seat in seats]
+            if self.research_grants and self.findings:
+                raise ValueError("Use a separate Council for archived research and blind Swarm findings.")
             if self.findings:
                 selected_workers = sorted(self.findings)
                 selected, source_budget = await asyncio.to_thread(
@@ -1260,18 +1374,24 @@ class CouncilPicker:
                 if swarm != reviewed or expected_budget != source_budget:
                     raise CouncilEvidenceChanged("The recorded worker edit differs from the selection. Open the diff again.")
                 args.extend(("--swarm-edit", selector))
-            if self.cite or self.cite_reads or checked:
+            file_evidence = bool(self.cite or self.cite_reads or checked)
+            if file_evidence or self.research_grants:
                 packet = await scan_evidence_in_thread(
-                    freeze_evidence, self.cite, self.cite_reads, None, names, self.source_ref,
-                    config_path=self.session.config_path, workspace=self.source_workspace, checked_findings=checked,
+                    freeze_evidence, self.cite, self.cite_reads, None, names, self.source_ref if file_evidence else None,
+                    config_path=self.session.config_path, workspace=file_evidence and self.source_workspace,
+                    checked_findings=checked, cite_receipt=list(self.research_grants),
                 )
+                if self.research_grants:
+                    self.check_research_grants(packet)
+                for grant in self.research_grants:
+                    args.extend(("--cite-receipt", grant))
                 for grant in self.cite:
                     args.extend(("--cite", grant))
                 for grant in self.cite_reads:
                     args.extend(("--cite-read", grant))
-                if self.source_workspace:
+                if file_evidence and self.source_workspace:
                     args.append("--source-workspace")
-                elif self.source_ref:
+                elif file_evidence and self.source_ref:
                     args.extend(("--source-ref", self.source_ref))
             if self.require_citations:
                 require_citation_sources(packet, names)
@@ -1438,14 +1558,23 @@ class CouncilPicker:
                 lines.extend(("", *worktree_council_summary(self.worktree_evidence), "",
                               _escape_terminal_controls(self.worktree_evidence["diff"])))
             if packet:
-                label = "workspace snapshot" if self.source_workspace else (
-                    f"Git {packet['commit']}" if packet["commit"] else "recorded Git revisions"
-                )
-                label_kind = "Source passages" if self.cite else "Worker evidence"
-                lines.extend(("", f"{label_kind} · {label}"))
+                if file_evidence:
+                    label = "workspace snapshot" if self.source_workspace else (
+                        f"Git {packet['commit']}" if packet["commit"] else "recorded Git revisions"
+                    )
+                    label_kind = "Source passages" if self.cite else "Worker evidence"
+                    lines.extend(("", f"{label_kind} · {label}"))
+                if self.research_grants:
+                    lines.extend(("", "Research evidence · archived passages by seat"))
                 for seat, entries in packet["seats"].items():
                     for entry_id in entries:
                         row = packet["entries"][entry_id]
+                        if row.get("origin") == "research":
+                            proof = row["research"]
+                            claim = proof["claim"]
+                            lines.append(f"{seat} · {claim['stance']} · finding {claim['claim_id']}"
+                                         f" · receipt #{proof['result']}")
+                            continue
                         path = json.dumps(row["source"], ensure_ascii=True)
                         commit = f" · {row['commit']}" if "commit" in row else ""
                         lines.append(f"{seat} · {path}{commit} · bytes [{row['start']}, {row['end']})")
@@ -1466,6 +1595,15 @@ class CouncilPicker:
         except Exception as exc:
             self.brief()
             self.hint.set_text(str(exc))
+
+    def check_research_grants(self, packet):
+        reviewed = {}
+        for grant, entry_ids in self.research_grants.items():
+            reviewed.setdefault(grant.partition("=")[0], set()).update(entry_ids)
+        for seat, entries in packet["seats"].items():
+            research = {key for key in entries if packet["entries"][key].get("origin") == "research"}
+            if research != reviewed.get(seat, set()):
+                raise CouncilEvidenceChanged("A selected research finding changed. Review it again under Research findings.")
 
     def cancel(self):
         if self.pending and not self.pending.done():

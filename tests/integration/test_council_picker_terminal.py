@@ -713,6 +713,97 @@ def test_code_search_receipt_pins_the_exact_council_passage_and_its_seat(tmp_pat
     assert len(council_http.calls) == 2
 
 
+def test_terminal_grants_both_sides_of_a_swarm_research_finding_to_one_seat(tmp_path, council_http):
+    import hashlib
+
+    pytest.importorskip("avui")
+    from benchmarks import replacement as fixture
+    from tests.unit.test_avui_app import run_terminal_case
+    from tests.unit.test_council_research import CLAIM_QUOTES, archive_finding
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_submissions import operator_parent
+
+    root = tmp_path / "research-archive"
+    owner = operator_parent(str(tmp_path.resolve()))
+    archive = root / hashlib.sha256(owner.encode()).hexdigest()
+    saved = asyncio.run(archive_finding(archive))
+    claim = saved["claim"]["claim_id"]
+
+    class ResearchReader:
+        def __init__(self):
+            self.requests, self.failures = [], []
+            self.lock = threading.Lock()
+
+        def answer(self, body):
+            if feedback := fixture.native_feedback(body["messages"], "finding"):
+                assert json.loads(feedback[-1][1])["claim"]["status"] == "contested"
+                return "Checked both sources. GOAL_COMPLETE"
+            return "finding", "research_read_claim", {"job_id": saved["job_id"], "claim_id": claim}
+
+    with fixture.serve(model := ResearchReader()) as endpoint:
+        with (tmp_path / "wairu.toml").open("a") as profile:
+            profile.write(
+                f'\n[providers.research-fixture]\ntype="deepseek"\nbase_url="{endpoint}/v1"\n'
+                'api_key_env_var="WAIRU_TEST_LOCAL_KEY"\ndefault_model="deepseek-flash"\nthinking="disabled"\n'
+                f'\n[wairu.research]\nhost_store_dir={json.dumps(str(root))}\n'
+                '\n[wairu.subagents]\nresearch_tools=["research_read_claim"]\n'
+                '\n[wairu.council.presets.pair]\nrevision=1\n'
+                'seats=["reader=aa-kimi/moonshot-v1-8k","critic=ab-deep/deepseek-chat"]\n'
+            )
+        batch = council_http.cli("swarm", "run", "--task", "Open the archived evidence.",
+                                "--model", f"research-fixture:{fixture.MODEL}")
+        assert batch["state"] == "completed" and len(model.requests) == 2 and not model.failures
+    batch_id = batch["batch_id"]
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    journal.append(
+        workspace=str(tmp_path.resolve()), parent="another-conversation", category="swarm", stream="f" * 32,
+        expected_tail=0, command="open", kind="batch.opened",
+        body={"description": "Private conversation batch", "items": ["Unrelated"]},
+    )
+    down, enter = b"\x1b[B", b"\r"
+    detached = root.with_name("detached-archive")
+
+    def detach():
+        assert not council_http.calls and not council_http.estimates
+        root.rename(detached)
+        return down + enter
+
+    def restore():
+        assert not council_http.calls and not council_http.estimates
+        assert not journal.streams(str(tmp_path.resolve()), "council")
+        detached.rename(root)
+        return down * 5 + enter
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env, [
+            (b"Enter sends", b"/council\r"), (b"Preset", enter),
+            (b"enter question", enter), (b"Decision question", b"Which SSO path should we take?\r"),
+            (b"Council brief", down + enter), (b"Decision option", b"A\r"),
+            (b"Council brief", down * 2 + enter), (b"Decision option", b"B\r"),
+            (b"Research findings", down * 11 + enter), (b"Browse operator swarms", enter),
+            (batch_id.encode(), enter), (f"finding {claim[:12]}".encode(), enter),
+            (b"Review receipt", enter),
+            (tuple(quote.encode() for quote in CLAIM_QUOTES.values()), enter),
+            (b"Grant to reader", enter), (b"Remove grant from reader", down * 2 + enter),
+            (b"Remove grant to reader", down * 2 + enter), (b"1 selected", down * 5 + enter),
+            (b"Start recorded vote", detach), (b"The original research archive is unavailable", restore),
+            (b"Start recorded vote", down + enter), (b"Recommendation", b"/quit\r"),
+        ], cwd=tmp_path, dimensions=(30, 110), line_input=False,
+    )
+    assert len(council_http.calls) == 2
+    reader = next(wire for path, wire in council_http.calls if path.startswith("/east/"))
+    critic = next(wire for path, wire in council_http.calls if path.startswith("/west/"))
+    sources = json.loads(reader["messages"][-1]["content"])["source_passages"]
+    assert {row["text"] for row in sources} == set(CLAIM_QUOTES.values())
+    assert claim not in json.dumps(critic)
+    assert all(quote not in json.dumps(critic) for quote in CLAIM_QUOTES.values())
+    [stream] = journal.streams(str(tmp_path.resolve()), "council")
+    export = council_http.cli("council", "inspect", stream["id"], "--sealed-sources", "--json")
+    (tmp_path / "verified-research-grants.json").write_text(json.dumps(export, indent=2))
+
+
 def test_terminal_previews_a_changed_json_value_before_drafting_approval(tmp_path, council_http):
     pytest.importorskip("avui")
     pytest.importorskip("semantiscan.indexing.passage_stream")

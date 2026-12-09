@@ -61,20 +61,21 @@ SWARM_BATCH_PAGE_SIZE = 24
 
 
 def read_swarm_batch_page(
-    journal, workspace: str, before: tuple[str, str] | str | None = None, *, prefix: str = "",
+    journal, workspace: str, before: tuple[str, str] | str | None = None, *, prefix: str = "", parent: str | None = None,
 ) -> list[dict]:
     """List saved admissions in one checkout without replaying worker results."""
     try:
         with journal.transaction() as db:
             if isinstance(before, str):
                 anchor = db.execute(
-                    "SELECT created, id FROM streams WHERE id=? AND workspace=? AND category='swarm'",
-                    (before, workspace),
+                    "SELECT created, id FROM streams WHERE id=? AND workspace=? AND category='swarm' "
+                    "AND (? IS NULL OR parent=?)",
+                    (before, workspace, parent, parent),
                 ).fetchone()
                 if anchor is None:
                     raise ValueError("The batch after --before is unavailable in this workspace.")
                 before = (anchor["created"], anchor["id"])
-            params = [workspace]
+            params = [workspace, parent, parent]
             older = matching = ""
             if before is not None:
                 created, batch = before
@@ -95,7 +96,7 @@ def read_swarm_batch_page(
                         AND e.kind IN ('batch.opened','batch.resumed','batch.closed')
                     ORDER BY e.seq DESC LIMIT 1
                 )
-                WHERE s.workspace=? AND s.category='swarm' {older} {matching}
+                WHERE s.workspace=? AND s.category='swarm' AND (? IS NULL OR s.parent=?) {older} {matching}
                 ORDER BY s.created DESC,s.id LIMIT ?
             """, (*params, SWARM_BATCH_PAGE_SIZE + 1)).fetchall()
     except (FileNotFoundError, UninitializedJournal):
