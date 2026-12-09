@@ -1036,6 +1036,7 @@ async def preview_roster(
         workspace_limit = council_budget_output_limit(balance)
         seats, moderator, limit = await prepare_managed_council(
             llm, seats, moderator, workspace_limit, requested_limit=limit,
+            structured_ballots=(generation_policy or {}).get("structured_ballots", False),
         )
     base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                          require_citations=require_citations,

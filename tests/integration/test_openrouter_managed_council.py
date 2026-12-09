@@ -86,6 +86,9 @@ def managed_council(tmp_path, monkeypatch):
             assert request.method == "POST"
             body = json.loads(request.content)
             expected = {"model", "messages", "stream", "max_tokens", "provider", "transforms", "plugins"}
+            if check := completion.get("check_response_format"):
+                expected.add("response_format")
+                check(body["response_format"])
             if effort := completion.get("expected_effort"):
                 expected.add("reasoning")
                 assert body["reasoning"] == {"effort": effort}
@@ -502,6 +505,75 @@ def test_pause_during_catalog_recheck_fences_spend_admission(managed_council):
     assert not any(event["kind"] == "round.sealed" for event in memo["events"])
     assert len(calls) == 4 and all(method == "GET" for method, _ in calls)
     assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []
+
+
+@pytest.mark.parametrize(("stream", "change"), [
+    (False, "buffered"), (False, "auto"), (True, "streamed"), (True, "recovered"),
+    (True, "withdrawn"), (False, "unsupported"), (False, "disabled"),
+], ids=["buffered", "auto", "streamed", "recovered", "withdrawn", "unsupported", "disabled"])
+def test_managed_council_pins_structured_ballot_support(managed_council, monkeypatch, stream, change):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    structured = change != "disabled"
+    if change != "auto":
+        command += ("--structured-ballots" if structured else "--prompt-ballots",)
+    if stream:
+        command += ("--guarded-stream",)
+        completion["stream"] = True
+    completion["supported_parameters"] = ["max_tokens", "response_format"]
+    if change != "unsupported":
+        completion["supported_parameters"].append("structured_outputs")
+    preview = invoke(*command, "--preview-roster")
+    if change == "unsupported":
+        assert preview.exit_code == 2 and "advertises structured outputs" in preview.output
+        assert all(method == "GET" for method, _ in calls)
+        return
+
+    assert preview.exit_code == 0, preview.output
+    roster = json.loads(preview.stdout)["roster_preview"]
+    [seat] = roster["seats"]
+    assert seat["openrouter_quote"].get("structured_outputs", False) is structured
+    assert bool(roster["generation_policy"].get("structured_ballots")) is structured
+
+    def check_schema(value):
+        assert value["type"] == "json_schema"
+        schema = value["json_schema"]
+        assert schema["strict"] is True
+        assert set(schema["schema"]["required"]) == {"choice", "rationale", "strongest_objection", "verification"}
+        assert schema["schema"]["properties"]["choice"]["enum"] == ["A", "B", None]
+
+    if structured:
+        completion["check_response_format"] = check_schema
+    if change == "withdrawn":
+        first = len(calls)
+
+        def withdraw():
+            if len(calls) == first + 4:
+                completion["supported_parameters"].remove("structured_outputs")
+
+        completion["on_catalog"] = withdraw
+    if change == "recovered":
+        monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+        completion["account_statuses"] = [404] * 4
+
+    result = invoke(*command, "--expect-roster", roster["sha256"])
+    if change == "recovered":
+        assert result.exit_code == 1, result.output
+        memo = json.loads(result.stdout)
+        assert memo["unconfirmed"][0]["completion_saved"]
+        result = invoke("council", "resume", memo["council_id"])
+    if change == "withdrawn":
+        assert result.exit_code == 1, result.output
+        assert json.loads(result.stdout)["seats"][0]["status"] == "budget_denied"
+        assert all(method == "GET" for method, _ in calls)
+        assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []
+        return
+    assert result.exit_code == 0, result.output
+    memo = json.loads(result.stdout)
+    assert memo["recommendation"] == "A" and memo["seats"][0]["status"] == "voted"
+    assert memo["seats"][0].get("completion_recovered", False) is (change == "recovered")
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    charged = json.loads(invoke("budget", "show", budget).stdout)
+    assert charged["settled"] == 357 and charged["held"] == 0
 
 
 def test_endpoint_repricing_between_roster_and_dispatch_never_reserves(managed_council):

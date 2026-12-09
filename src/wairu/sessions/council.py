@@ -491,7 +491,10 @@ def _admit_ballot_routes(llm, seats, policy):
     if not mode:
         return policy
     if mode == "auto":
-        names = sorted(seat.name for seat in seats if _native_ballot_supported(_ballot_provider(llm, seat), seat))
+        names = sorted(seat.name for seat in seats if (
+            (seat.openrouter_quote or {}).get("structured_outputs") is True
+            or _native_ballot_supported(_ballot_provider(llm, seat), seat)
+        ))
         if names:
             return {**policy, "structured_ballots": names}
         schema_options = {
@@ -504,8 +507,12 @@ def _admit_ballot_routes(llm, seats, policy):
     for seat in seats:
         if not _structured_ballot_for(policy, seat.name):
             continue
-        if seat.pool_name or seat.openrouter_quote:
-            raise ValueError(f"Seat {seat.name!r} needs a direct route without a provider quote for structured ballots")
+        if seat.openrouter_quote:
+            if seat.openrouter_quote.get("structured_outputs") is not True:
+                raise ValueError(f"Seat {seat.name!r} needs a pinned OpenRouter endpoint that advertises structured outputs")
+            continue
+        if seat.pool_name:
+            raise ValueError(f"Seat {seat.name!r} needs a single pinned route for structured ballots")
         provider = _ballot_provider(llm, seat)
         if isinstance(mode, list):
             if not _native_ballot_supported(provider, seat):
@@ -706,7 +713,9 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
     return generation, evidence, rendered_window
 
 
-async def prepare_managed_council(llm, seats, facilitator, budget_limit, *, requested_limit=None):
+async def prepare_managed_council(
+    llm, seats, facilitator, budget_limit, *, requested_limit=None, structured_ballots=False,
+):
     """Choose the roster's output limit and read configured endpoint tariffs."""
     get_provider = getattr(llm, "get_provider", None)
     if budget_limit is None:
@@ -734,12 +743,18 @@ async def prepare_managed_council(llm, seats, facilitator, budget_limit, *, requ
     async def prepare(seat, operation):
         if operation is None:
             return seat
+        parameters = inspect.signature(operation).parameters
+        options = {}
         if seat.effort is not None:
-            if "reasoning_effort" not in inspect.signature(operation).parameters:
+            if "reasoning_effort" not in parameters:
                 raise ValueError("This llmcore build cannot quote a managed OpenRouter reasoning effort")
-            quote = await operation(seat.model, output_limit, reasoning_effort=seat.effort)
-        else:
-            quote = await operation(seat.model, output_limit)
+            options["reasoning_effort"] = seat.effort
+        wants_schema = structured_ballots is True or structured_ballots == "auto" or (
+            isinstance(structured_ballots, list) and seat.name in structured_ballots
+        )
+        if wants_schema and seat is not facilitator and "advertise_structured_outputs" in parameters:
+            options["advertise_structured_outputs"] = True
+        quote = await operation(seat.model, output_limit, **options)
         return replace(seat, openrouter_quote=quote.record())
 
     quotes = await asyncio.gather(*(prepare(seat, operation) for seat, operation in participants))
@@ -1214,8 +1229,8 @@ async def _ask(
                         output_options["rendered_context_window"] = rendered_window
                 if generation["reasoning"] == "separate":
                     output_options["thinking_token_budget"] = generation["reasoning_tokens"]
-                if response_format is not None:
-                    output_options["response_format"] = response_format
+            if response_format is not None:
+                output_options["response_format"] = response_format
             request = partial(
                 chat,
                 brief,
@@ -1986,6 +2001,7 @@ async def deliberate(
             scoped_budget_limit = balance.get("council_output_token_limit")
             seats, facilitator, output_limit = await prepare_managed_council(
                 llm, seats, facilitator, budget_limit, requested_limit=output_limit,
+                structured_ballots=(generation_policy or {}).get("structured_ballots", False),
             )
         else:
             budget_limit = previous.opened.get("council_output_token_limit", balance["output_token_limit"])
