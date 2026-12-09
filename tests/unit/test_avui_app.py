@@ -503,7 +503,7 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
         await wait_for(lambda: not host.composer.submission_pending)
         assert not host.pending.done()
         await submit("/new")
-        await wait_for(lambda: "Press Enter to retry." in backend.plain_text())
+        await wait_for(lambda: "Command kept" in backend.plain_text())
         assert host.composer.value == "/new"
         assert not host.pending.done()
         pending, caret = host.pending, host.composer.cursor
