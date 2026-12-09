@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -93,22 +94,34 @@ def test_worktree_focus_pins_literal_patches_as_advisory_only(tmp_path, monkeypa
 
     git(root, "init", "-q", "-b", "main")
     path = "option [x]=é.txt"
-    for name in (path, "other.txt"):
-        (root / name).write_text("base\n")
+    declarations = {path: "focused public default is false", "other.txt": "other untouched declaration"}
+    for name, declaration in declarations.items():
+        (root / name).write_text(f"{declaration}\n" + "nearby line\n" * 7 + "base\n")
     git(root, "add", ".")
     git(root, "commit", "-qm", "base")
     runner = CliRunner()
     candidate = tmp_path / "candidate"
+    profile = tmp_path / "check.toml"
+    checker = (f"from pathlib import Path; lines = Path({path!r}).read_text().splitlines(); "
+               f"assert lines[0] == {declarations[path]!r}; assert lines[-1] == 'focused bytes'; "
+               "print('PRIVATE_VERIFIER_OUTPUT')")
+    argv = [sys.executable, "-c", checker]
+    profile.write_text('version=1\n[[checks]]\nname="contracts"\ntimeout_seconds=10\n'
+                       f'argv={json.dumps(argv)}\nreview_purpose="Check the public default contract."\n')
     result = runner.invoke(app, ["worktree", "create", str(candidate), "--target", "main",
-                                 "--owns", path, "--owns", "other.txt"])
+                                 "--owns", path, "--owns", "other.txt", "--verifier-profile", str(profile)])
     assert result.exit_code == 0, result.output
     created = json.loads(result.stdout)
     for name, line in ((path, "focused bytes"), ("other.txt", "other bytes")):
-        (candidate / name).write_text(line + "\n")
+        (candidate / name).write_text(f"{declarations[name]}\n" + "nearby line\n" * 7 + line + "\n")
     git(candidate, "add", ".")
     git(candidate, "commit", "-qm", "candidate")
     head = git(candidate, "rev-parse", "HEAD")
     identity = [created["assignment"], "--base", created["base"], "--head", head]
+    run_check = runner.invoke(app, ["worktree", "verify-profile", *identity])
+    assert run_check.exit_code == 0, run_check.output
+    [receipt] = json.loads(run_check.stdout)["checks"]
+    (root / path).write_text("LIVE_CHECKOUT_ONLY\n")
     provider = Provider({"p:m1": ("approve", "m1", "m1"), "q:m2": ("approve", "m2", "m2")})
 
     async def create(*args, **kwargs):
@@ -116,13 +129,15 @@ def test_worktree_focus_pins_literal_patches_as_advisory_only(tmp_path, monkeypa
 
     monkeypatch.setattr(print_cmd, "_create_llmcore", create)
     run = ["council", "run", "--worktree", *identity, "--seat", "focused=p:m1",
-           "--seat", "complete=q:m2", "--record"]
+           "--seat", "complete=q:m2", "--record", "--verification", str(receipt["seq"])]
     focused = ["--worktree-focus", f"focused={path}"]
     preview = runner.invoke(app, [*run, *focused, "--preview-roster"])
     assert preview.exit_code == 0, preview.output
     packet = json.loads(preview.stdout)["evidence_preview"]
     assert packet["worktree"]["focus"]["seats"] == {"focused": [path]}
     assert "diff" not in packet["worktree"]
+    assert packet["worktree"]["context_lines"] == 12
+    assert packet["worktree"]["verifications"][0]["review_purpose"] == "Check the public default contract."
 
     for wrong in ("focused=other.txt", "unknown=other.txt", "focused=missing.txt"):
         changed = runner.invoke(app, [*run, "--worktree-focus", wrong, "--expect-evidence", packet["sha256"]])
@@ -137,12 +152,19 @@ def test_worktree_focus_pins_literal_patches_as_advisory_only(tmp_path, monkeypa
     assert reviewed["p:m1"]["focus"]["omitted_paths"] == ["other.txt"]
     assert "+focused bytes\n" in reviewed["p:m1"]["diff"]
     assert "+other bytes\n" not in reviewed["p:m1"]["diff"]
+    assert f" {declarations[path]}\n" in reviewed["p:m1"]["diff"]
+    assert declarations["other.txt"] not in reviewed["p:m1"]["diff"]
+    assert f" {declarations['other.txt']}\n" in reviewed["q:m2"]["diff"]
+    for sent in reviewed.values():
+        assert sent["verifications"] == packet["worktree"]["verifications"]
+        assert "LIVE_CHECKOUT_ONLY" not in json.dumps(sent) and "PRIVATE_VERIFIER_OUTPUT" not in json.dumps(sent)
     assert reviewed["q:m2"]["diff"] == report["review_evidence"]["diff"]
     assert "focus" not in reviewed["q:m2"]
     assert report["seats"][0]["worktree_delivery"]["focused_paths"] == [path]
     assert "focused_paths" not in report["seats"][1]["worktree_delivery"]
     refused = runner.invoke(app, ["worktree", "review", *identity, "--reviewer", "fixture",
-                                  "--decision", "approve", "--council", report["council_id"]])
+                                  "--decision", "approve", "--council", report["council_id"],
+                                  "--verification", str(receipt["seq"])])
     assert refused.exit_code == 2 and "Focused worktree councils provide advice" in refused.output
 
 

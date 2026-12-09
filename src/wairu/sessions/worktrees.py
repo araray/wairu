@@ -25,12 +25,16 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.worktree_advice import (
     DEFAULT_PIN_WAIT_SECONDS,
+    DEFAULT_REVIEW_CONTEXT_LINES,
+    MIN_REVIEW_CONTEXT_LINES,
+    WorktreeReviewSize,
     council_advice,
     focus_review_packet,
     pinned_council_id,
     review_packet,
     review_patch,
     with_recovered_draft,
+    worktree_review_context_lines,
     worktree_review_limits,
     worktree_review_pin_wait,
 )
@@ -538,7 +542,9 @@ class Worktrees:
         reservation: tuple[str, str] | None = None,
         review_limits: dict | None = None,
         review_pin_wait_seconds: int | float | None = None,
+        review_context_lines: int = DEFAULT_REVIEW_CONTEXT_LINES,
     ) -> dict[str, Any]:
+        review_context_lines = worktree_review_context_lines(review_context_lines)
         if review_limits is not None:
             review_limits = worktree_review_limits(review_limits)
         if review_pin_wait_seconds is not None:
@@ -572,6 +578,7 @@ class Worktrees:
                 **({"reviewer_profile": reviewer_profile} if reviewer_profile is not None else {}),
                 **({"review_limits": review_limits} if review_limits is not None else {}),
                 **({"review_pin_wait_seconds": review_pin_wait_seconds} if review_pin_wait_seconds is not None else {}),
+                review_context_lines=review_context_lines,
                 **({"tower_id": tower_id} if tower_id is not None else {}),
             )
 
@@ -586,7 +593,8 @@ class Worktrees:
         with self.coordinator.claim():
             source = self._events(source_id)[0]["body"]
             policy = {key: source[key] for key in ("require_verification", "verification_profile", "reviewer_profile",
-                                                   "review_limits", "review_pin_wait_seconds") if key in source}
+                                                   "review_limits", "review_pin_wait_seconds", "review_context_lines")
+                      if key in source}
             if not profile_has_draft_check(policy.get("verification_profile"), provenance["check"]):
                 raise ValueError("The source verifier is not in the original assignment's pinned profile")
             base = provenance["draft_commit"]
@@ -1248,9 +1256,7 @@ class Worktrees:
         verify_options = {"required": bool(manifest.get("require_verification")), "approving": bool(profile)}
         runs = _check_verifiers(events, base, head, verifications, **verify_options)
         paths, touched = self._changed_paths(manifest, base, head)
-        packet = self._council_evidence(manifest, base, head, paths, touched, runs)
-        if focus:
-            packet = focus_review_packet(self.origin, packet, focus)
+        packet = self._council_evidence(manifest, base, head, paths, touched, runs, focus)
         if expected is not None and packet["sha256"] != expected:
             raise ValueError("The worktree patch or verifier receipts changed.")
         if pin:
@@ -1269,12 +1275,27 @@ class Worktrees:
                 )
         return packet
 
-    def _council_evidence(self, manifest, base, head, paths, touched, runs):
+    def _council_evidence(self, manifest, base, head, paths, touched, runs, focus=None):
         limits = manifest.get("review_limits")
-        patch = review_patch(self.origin, base, head, limits=limits)
+        preferred = worktree_review_context_lines(manifest.get("review_context_lines", MIN_REVIEW_CONTEXT_LINES))
         profile = manifest.get("reviewer_profile")
-        packet = review_packet(manifest["assignment"], base, head, patch, paths, touched, runs, profile,
-                               limits=limits, verifier_profile=manifest.get("verification_profile"))
+
+        def prepare(context_lines):
+            patch = review_patch(self.origin, base, head, limits=limits, context_lines=context_lines)
+            packet = review_packet(manifest["assignment"], base, head, patch, paths, touched, runs, profile,
+                                   limits=limits, verifier_profile=manifest.get("verification_profile"),
+                                   context_lines=context_lines)
+            packet = self._with_recovered_draft(manifest, packet, profile)
+            return focus_review_packet(self.origin, packet, focus) if focus else packet
+
+        try:
+            return prepare(preferred)
+        except WorktreeReviewSize:
+            if preferred == MIN_REVIEW_CONTEXT_LINES:
+                raise
+        return prepare(MIN_REVIEW_CONTEXT_LINES)
+
+    def _with_recovered_draft(self, manifest, packet, profile):
         recovery = manifest.get("recovered_draft")
         if recovery is None:
             return packet

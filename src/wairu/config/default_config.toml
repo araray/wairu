@@ -481,6 +481,7 @@ post_edit_evidence_paths = 0  # Set a positive path limit to include recorded po
 
 # [wairu.worktree_review]
 # pin_wait_seconds = 10.0  # Wait to pin Council evidence after another repository operation. Zero fails immediately.
+# context_lines = 12  # Preferred Git hunk context for new assignments. Set 3 to use the minimum.
 
 [wairu.council]
 # Diversity floors for ad hoc votes. A preset can set its own quorum.

@@ -41,10 +41,13 @@ def create(
     review_budget: Annotated[str | None, typer.Option(help="Bind the review to this workspace spending budget.")] = None,
     review_diff_bytes: Annotated[int | None, typer.Option(min=1, help="Maximum complete Git diff bytes for council review.")] = None,
     review_packet_bytes: Annotated[int | None, typer.Option(min=1, help="Maximum serialized council evidence bytes.")] = None,
+    review_context_lines: Annotated[int | None, typer.Option(help="Preferred Git context lines around council changes.")] = None,
 ) -> None:
     """Reserve and check out a private branch in an unused directory."""
     from wairu.config.resolver import resolve_config
-    from wairu.sessions.worktree_advice import worktree_review_limits, worktree_review_pin_wait
+    from wairu.sessions.worktree_advice import (
+        DEFAULT_REVIEW_CONTEXT_LINES, worktree_review_context_lines, worktree_review_limits, worktree_review_pin_wait,
+    )
 
     try:
         profile = read_profile(verifier_profile) if verifier_profile is not None else None
@@ -55,10 +58,16 @@ def create(
     limits = None
     pin_wait = None
     try:
-        if found and isinstance(settings, dict) and "pin_wait_seconds" in settings:
-            pin_wait = worktree_review_pin_wait(settings["pin_wait_seconds"])
-            settings = {key: value for key, value in settings.items() if key != "pin_wait_seconds"}
+        configured_context = DEFAULT_REVIEW_CONTEXT_LINES
+        if found and isinstance(settings, dict):
+            settings = dict(settings)
+            if "pin_wait_seconds" in settings:
+                pin_wait = worktree_review_pin_wait(settings.pop("pin_wait_seconds"))
+            configured_context = settings.pop("context_lines", DEFAULT_REVIEW_CONTEXT_LINES)
             found = bool(settings)
+        context_lines = worktree_review_context_lines(
+            configured_context if review_context_lines is None else review_context_lines,
+        )
         if found or review_diff_bytes is not None or review_packet_bytes is not None:
             limits = worktree_review_limits(settings if found else None)
             if review_diff_bytes is not None:
@@ -78,7 +87,7 @@ def create(
         except (OSError, ValueError, sqlite3.Error) as exc:
             raise typer.BadParameter(str(exc), param_hint="--reviewer-preset") from exc
     _run("create", path, target, owns or [], require_verification, profile, policy,
-         review_limits=limits, review_pin_wait_seconds=pin_wait)
+         review_limits=limits, review_pin_wait_seconds=pin_wait, review_context_lines=context_lines)
 
 
 @app.command()

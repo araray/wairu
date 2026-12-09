@@ -25,6 +25,18 @@ WORKTREE_REVIEW_QUESTION = (
 )
 _DEFAULT_LIMITS = {"max_diff_bytes": 48 * 1024, "max_packet_bytes": 64 * 1024}
 DEFAULT_PIN_WAIT_SECONDS = 10.0
+MIN_REVIEW_CONTEXT_LINES = 3
+DEFAULT_REVIEW_CONTEXT_LINES = 12
+
+
+class WorktreeReviewSize(ValueError):
+    """The complete diff or serialized packet exceeds its configured limit."""
+
+
+def worktree_review_context_lines(value: int) -> int:
+    if type(value) is not int or not MIN_REVIEW_CONTEXT_LINES <= value <= 100:
+        raise ValueError("Worktree review context_lines must be an integer from 3 to 100")
+    return value
 
 
 def worktree_review_pin_wait(value: int | float) -> float:
@@ -61,6 +73,8 @@ def worktree_council_arguments(packet):
 
 def worktree_council_summary(packet):
     lines = [f"Committed worktree · {packet['assignment']}", f"Base {packet['base']}", f"Head {packet['head']}"]
+    if "context_lines" in packet:
+        lines.append(f"Git context · {packet['context_lines']} lines around changes")
     lines.extend(f"  {json.dumps(path, ensure_ascii=False)}" for path in packet["paths"])
     if recovery := packet.get("recovered_draft"):
         lines.append(f"Recovered {recovery['draft_commit']} · {recovery['check']} {recovery['state']}"
@@ -93,25 +107,27 @@ def reviewer_prompts_digest(voter_system: str, facilitator_system: str | None) -
     return contract_digest({"voter": voter_system, "facilitator": facilitator_system})
 
 
-async def _diff(origin: Path, base: str, head: str, limit: int, *, path: str | None = None) -> bytes:
+async def _diff(origin: Path, base: str, head: str, limit: int, context_lines: int, path: str | None) -> bytes:
     try:
         return await read_git_output(
             origin, "-c", "core.quotePath=true", "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
-            "--no-color", "--no-relative", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3",
+            "--no-color", "--no-relative", "--full-index", "--src-prefix=a/", "--dst-prefix=b/",
+            f"--unified={context_lines}",
             "--diff-algorithm=myers", "--no-indent-heuristic", "--submodule=short", "--ignore-submodules=none",
             base, head, "--", *([path] if path is not None else []), limit=limit,
         )
     except GitOutputLimit as exc:
-        raise ValueError(f"The complete worktree diff exceeds {_limit_label(limit)}") from exc
+        raise WorktreeReviewSize(f"The complete worktree diff exceeds {_limit_label(limit)}") from exc
     except ValueError as exc:
         if isinstance(exc.__cause__, TimeoutError):
             raise ValueError("Git timed out preparing the worktree diff") from exc
         raise ValueError("Git could not produce the selected worktree diff") from exc
 
 
-def review_patch(origin: Path, base: str, head: str, *, limits=None, path: str | None = None) -> str:
+def review_patch(origin: Path, base: str, head: str, *, limits=None, path: str | None = None,
+                 context_lines: int = MIN_REVIEW_CONTEXT_LINES) -> str:
     configured = worktree_review_limits(limits)
-    diff = asyncio.run(_diff(origin, base, head, configured["max_diff_bytes"], path=path))
+    diff = asyncio.run(_diff(origin, base, head, configured["max_diff_bytes"], context_lines, path))
     unsupported = rb"^(?:Binary files .+ differ|(?:index |(?:new |old |deleted )?file mode |(?:new |old )mode ).*\b160000)$"
     if b"\0" in diff or re.search(unsupported, diff, re.M):
         raise ValueError("This review requires a textual diff without binary or submodule changes")
@@ -140,7 +156,7 @@ def _review_check(run, check):
 
 
 def review_packet(assignment, base, head, diff, paths, touched, runs, profile=None, *, limits=None,
-                  verifier_profile=None) -> dict:
+                  verifier_profile=None, context_lines=MIN_REVIEW_CONTEXT_LINES) -> dict:
     try:
         for path in touched:
             path.encode("utf-8")
@@ -160,12 +176,14 @@ def review_packet(assignment, base, head, diff, paths, touched, runs, profile=No
     configured = worktree_review_limits(limits)
     if limits is not None:
         evidence["review_limits"] = configured
+    if context_lines != MIN_REVIEW_CONTEXT_LINES:
+        evidence["context_lines"] = context_lines
     return _seal_review_packet(evidence, configured["max_packet_bytes"])
 
 
 def _seal_review_packet(evidence, packet_limit):
     if len(json.dumps(evidence, ensure_ascii=True).encode()) > packet_limit:
-        raise ValueError(f"The complete worktree review packet exceeds {_limit_label(packet_limit)}")
+        raise WorktreeReviewSize(f"The complete worktree review packet exceeds {_limit_label(packet_limit)}")
     return {**evidence, "sha256": contract_digest(evidence)}
 
 
@@ -209,7 +227,8 @@ def focus_review_packet(origin: Path, packet: dict, scopes: dict[str, list[str]]
     for path in sorted({path for paths in scopes.values() for path in paths}):
         if path not in packet["paths"]:
             raise ValueError(f"Worktree focus path {path!r} is absent from the candidate patch")
-        excerpt = review_patch(origin, packet["base"], packet["head"], limits=limits, path=path)
+        excerpt = review_patch(origin, packet["base"], packet["head"], limits=limits, path=path,
+                               context_lines=packet.get("context_lines", MIN_REVIEW_CONTEXT_LINES))
         start = diff.find(excerpt)
         end = start + len(excerpt)
         if (not excerpt.startswith("diff --git ") or "\ndiff --git " in excerpt or start < 0

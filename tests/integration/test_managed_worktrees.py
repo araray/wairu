@@ -1114,6 +1114,29 @@ def test_worktree_council_pins_configured_limits_and_delivers_the_full_patch(wor
     assert manager.council_packet(assignment["assignment"], assignment["base"], head, []) == packet
 
 
+@pytest.mark.parametrize("limit", ["--review-diff-bytes", "--review-packet-bytes"])
+def test_worktree_council_keeps_complete_patch_when_extended_context_does_not_fit(workspace, tmp_path, limit):
+    origin, journal = workspace
+    preserved = "unchanged " + "x" * 180 + "\n"
+    contents = preserved * 12 + "A\nB\nC\nbase\n"
+    base = write_commit(origin, "left.txt", contents)
+    config = tmp_path / "worktree.toml"
+    config.write_text("[wairu.worktree_review]\ncontext_lines = 5\n")
+    candidate = tmp_path / "candidate"
+    result = CliRunner().invoke(app, ["--config", str(config), "worktree", "create", str(candidate), "--target",
+                                     "main", "--review-context-lines", "9", limit, "1024"])
+    assert result.exit_code == 0, result.output
+    assignment = json.loads(result.output)
+    assert assignment["review_context_lines"] == 9
+    head = write_commit(candidate, "left.txt", contents.replace("base\n", "changed\n"))
+    manager = Worktrees(journal, origin)
+    packet = manager.council_packet(assignment["assignment"], base, head, [], focus={"reviewer": ["left.txt"]})
+    assert "context_lines" not in packet
+    assert preserved not in packet["diff"] and packet["diff"].endswith("-base\n+changed\n")
+    start, end = packet["focus"]["sections"]["left.txt"]
+    assert packet["diff"][start:end] == packet["diff"]
+
+
 def test_worktree_councils_prepare_independently_and_wait_to_pin(workspace, tmp_path, monkeypatch):
     origin, journal = workspace
     manager = Worktrees(journal, origin)
