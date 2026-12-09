@@ -68,6 +68,43 @@ asyncio.run(run())
     assert TOPIC in prompts(request) and not request["body"].get("tools")
 
 
+def test_cold_tokenizer_cache_stays_offline_during_research(tmp_path):
+    provider = Script()
+    provider.answer = lambda _body: (
+        json.dumps([{"description": STEP}]) if len(provider.requests) == 1
+        else "The observations were compared. GOAL_COMPLETE"
+    )
+    launcher = """
+import sys
+from pathlib import Path
+from tiktoken import load
+
+attempted = Path(sys.argv.pop(1))
+
+def refuse_download(*args, **kwargs):
+    attempted.touch()
+    raise OSError("Fixture vocabulary download is unavailable")
+
+load.read_file = refuse_download
+from wairu.cli.main import main
+main()
+"""
+    with replacement.serve(provider) as endpoint:
+        root, env, command = study(tmp_path, endpoint)
+        env["TIKTOKEN_CACHE_DIR"] = str(tmp_path / "empty-tokenizer-cache")
+        attempted = tmp_path / "tokenizer-download"
+        report = root / "report.md"
+        result = subprocess.run(
+            [sys.executable, "-c", launcher, str(attempted), *command[3:], "--depth", "medium", "--output", str(report)],
+            cwd=root, env=env, capture_output=True, text=True, timeout=35,
+        )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not attempted.exists()
+    assert len(provider.requests) == 2 and not provider.failures
+    assert f"Current plan:\n  1. {STEP}" in prompts(provider.requests[1])
+    assert "observations were compared" in report.read_text()
+
+
 @pytest.mark.parametrize("constrained", [False, True])
 def test_lite_plan_is_visible_and_uses_the_research_budget(tmp_path, constrained):
     provider = Script()
