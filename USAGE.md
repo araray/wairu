@@ -2899,8 +2899,10 @@ in each worker's detail. If the coordinator exits while the batch is open,
 the watch labels the last known activity and waits for a new observation.
 After the batch closes, `--once` still shows the last recorded activity for
 unfinished workers. A provider wait includes the preceding tool group's saved
-result cursors, when available. A correction request shows the preceding
-rejection receipt and identifies an output cutoff when the provider confirms it.
+result cursors, when available. For a rejected proposal, the watch gives the
+recorded reason, the public tool name when available, and the journal position.
+The next request shows when Wairu admitted an inline correction. A failed
+worker keeps the rejection and closing receipt visible after the batch ends.
 A failed worker's context retry remains visible after the batch closes.
 The watch gives the stop reason and links to the rejection and saved retry
 in the worker journal. Use `wairu swarm timeline BATCH_ID --member N` to

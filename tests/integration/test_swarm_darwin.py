@@ -658,6 +658,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
 def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path, mode):
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
 
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
+
     narrow = mode != "inspection-allowance"
     prescoped = mode == "prescoped-page"
     expect_page = mode in {"current-page", "prescoped-page"}
@@ -708,6 +711,15 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
                         assert "The preceding native tool proposal was rejected" not in text
                     else:
                         assert "Only 0 tool positions are available for inspections before the required edit" in text
+                        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+                        [batch] = journal.streams(str(origin), "swarm")
+                        snapshot = swarm_watch_snapshot(journal, str(origin), batch["id"])
+                        [worker] = snapshot["members"]
+                        activity = worker["activity"]
+                        rejection = activity["previous_tool_rejection"]
+                        assert activity["phase"] == "model_request" and rejection["reason"] == "tool_attempt_limit"
+                        assert rejection["proposal_at"] < activity["at"] and rejection["repair"]
+                        assert "tool attempt limit" in format_swarm_watch(snapshot)
                     assert {tool["function"]["name"] for tool in wire["tools"]} == {"patch_file", "edit_file", "patch_files"}
                     marker = "Verified numbered source for this edit decision."
                     assert (marker in text) is expect_page

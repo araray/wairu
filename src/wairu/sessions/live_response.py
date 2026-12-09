@@ -23,6 +23,8 @@ LIVE_BOUNDARY = """
                 THEN coalesce(json_extract(body,'$.completion.stream'),0) END AS streaming,
            json_extract(body,'$.worker_generation') AS worker_generation,
            json_extract(body,'$.context_retry_sequence') AS context_retry_sequence,
+           CASE WHEN kind='attempt.started' THEN json_extract(body,'$.darwin_repair_of') END AS darwin_repair_of,
+           CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_stop') END AS tool_stop,
            CASE WHEN kind='recovery.blocked' THEN json_extract(body,'$.state') END AS recovery_state
     FROM events
     WHERE stream=? AND kind IN (

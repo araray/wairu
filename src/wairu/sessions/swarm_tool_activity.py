@@ -1,6 +1,7 @@
 """Summarize worker proposal rejections and tool outcomes from committed receipts."""
 
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 
 from wairu.sessions.swarm_index import INDEX_READER
 from wairu.sessions.swarm_timeline import swarm_generation_events_in
@@ -37,7 +38,16 @@ _REJECTION_LABELS = {
 }
 
 
-def _proposal_rejection(body):
+@dataclass(frozen=True)
+class WorkerProposalRejection:
+    reason: str
+    code: str | None
+    tool: str | None
+    repair_mode: str | None
+
+
+def worker_proposal_rejection(body: dict) -> WorkerProposalRejection | None:
+    """Classify a settled proposal without exposing its payload or diagnostic text."""
     if isinstance(phase := body.get("darwin_reply"), dict):
         rejection = phase.get("proposal_rejection")
         status = rejection.get("status") if isinstance(rejection, dict) else None
@@ -53,12 +63,16 @@ def _proposal_rejection(body):
         return None
     if reason is None:
         return None
-    tool = "unspecified"
+    code, tool = None, None
     if valid_tool_proposal_issue(issue):
-        reason = issue["code"]
+        code = issue["code"]
         if name := issue.get("tool"):
             tool = name if name in _TOOLS else "other"
-    return reason, tool, repair
+    return WorkerProposalRejection(reason, code, tool, repair)
+
+
+def proposal_rejection_label(reason: str) -> str:
+    return _REJECTION_LABELS[reason]
 
 
 def swarm_tool_activity_in(db, batch, starts, turns, *, member=None, generation=None) -> dict:
@@ -99,12 +113,12 @@ def swarm_tool_activity_in(db, batch, starts, turns, *, member=None, generation=
             if generation is not None and generation != admitted:
                 continue
             if kind in ("attempt.settled", "attempt.reconciled"):
-                if proposal := _proposal_rejection(body):
-                    reason, tool, repair = proposal
+                if proposal := worker_proposal_rejection(body):
+                    reason, tool = proposal.code or proposal.reason, proposal.tool or "unspecified"
                     rejections[reason] += 1
                     rejected_tools[tool][reason] += 1
-                    if repair and type(scope[-1]) is int:
-                        pending_repairs[(*scope[:-1], scope[-1] + 1)] = repair
+                    if proposal.repair_mode and type(scope[-1]) is int:
+                        pending_repairs[(*scope[:-1], scope[-1] + 1)] = proposal.repair_mode
                 continue
             result, executed = body.get("result"), body.get("executed")
             if not isinstance(result, dict) or type(executed) is not bool:

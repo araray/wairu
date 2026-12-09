@@ -2951,6 +2951,7 @@ main()
 def test_worker_repairs_settled_argument_rejection_at_iteration_boundary(tmp_path, policy):
     from benchmarks import replacement
     from wairu.sessions.swarm_usage import read_swarm_usage
+    from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -3028,6 +3029,12 @@ main()
             [unfinished] = read_swarm(journal, str(workspace), batch["id"])["members"]
             expected_boundary = "saved_argument_repair" if policy == "restart-closed" else "saved_worker_opening"
             assert unfinished["dispatch_state"] == expected_boundary
+            if policy == "restart-closed":
+                snapshot = swarm_watch_snapshot(journal, str(workspace), batch["id"])
+                [worker] = snapshot["members"]
+                assert worker["state"] == "started" and not snapshot["coordinator_active"]
+                assert worker["activity"]["tool_rejection"]["tool"] == "read_file_lines"
+                assert "Last observed" in format_swarm_watch(snapshot)
             profile.write_text(profile.read_text().replace("retry_argument_at_boundary=true",
                                                            "retry_argument_at_boundary=false"))
             code, expired, output, error = replacement.invoke(
@@ -3049,6 +3056,22 @@ main()
             "count": rejected_count, "inline_repair_admissions": 0, "by_reason": {"argument_schema": rejected_count},
             "by_tool": [{"tool": "read_file_lines", "reasons": {"argument_schema": rejected_count}}],
         }
+        snapshot = swarm_watch_snapshot(journal, str(workspace), report["batch_id"])
+        [observed] = snapshot["members"]
+        if restart:
+            assert "activity" not in observed
+        else:
+            activity = observed["activity"]
+            proposal = activity["tool_rejection"]
+            rows = list(journal.replay(str(workspace), "swarm-turn", activity["turn_id"]))
+            [rejected] = [event for event in rows if event["seq"] == proposal["proposal_at"]]
+            assert rejected["body"]["tool_rejection"]["issue"]["code"] == "argument_schema"
+            assert activity["phase"] == "tool_rejection" and activity["turn_stopped"] and activity["historical"]
+            assert activity["at"] == rows[-1]["seq"] > proposal["proposal_at"]
+            assert proposal["tool"] == "read_file_lines" and not proposal["repair"]
+            text = format_swarm_watch(snapshot)
+            assert "read_file_lines · invalid arguments" in text and "turn closed at journal" in text
+            assert "private-bad-value" not in json.dumps(snapshot) and "evidence.txt" not in json.dumps(snapshot)
         openings = [row["body"] for row in events if row["kind"] == "turn.opened"]
         assert sum(row.get("retry_argument_at_boundary") is True for row in openings) == int(policy != "disabled")
         if policy != "disabled":

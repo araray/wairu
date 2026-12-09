@@ -7,7 +7,10 @@ from datetime import datetime, timezone
 from time import monotonic, sleep, time
 
 from wairu.host.job_access import plain_output
-from wairu.sessions.context_retry_evidence import format_context_retry_stop, project_context_retry_stop
+from wairu.sessions.context_retry_evidence import (
+    format_context_retry_stop,
+    project_context_retry_stop,
+)
 from wairu.sessions.journal import JournalWriter, UninitializedJournal
 from wairu.sessions.live_response import LIVE_BOUNDARY
 from wairu.sessions.managed_accounting import format_openrouter_reply_state
@@ -22,14 +25,16 @@ from wairu.sessions.recorded_provider import (
     provider_activity_in,
     read_first_stream_text_in,
 )
-from wairu.sessions.swarm_inbox import _stopped
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_evidence import check_required_reads, read_evidence_summary
+from wairu.sessions.swarm_inbox import _stopped
 from wairu.sessions.swarm_live import _ATTEMPT_GENERATION, latest_worker_turn, roster_worker
 from wairu.sessions.swarm_reads import pending_required_read_proofs_in, required_read_proofs_in
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import SAVED_CAPACITY_REQUEST
-from wairu.sessions.spending import BudgetLedger
-from wairu.sessions.tool_outcomes import HOST_TOOL_REJECTION, valid_tool_proposal_issue
+from wairu.sessions.swarm_tool_activity import proposal_rejection_label, worker_proposal_rejection
+from wairu.sessions.tool_inventory_receipts import _event_body
+from wairu.sessions.tool_outcomes import TOOL_REJECTED
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TOOL_STAGES = {"approval.requested": "awaiting_approval", "effect.started": "running", "tool.result": "settled"}
@@ -37,9 +42,11 @@ _PHASES = {
     "model_request": "provider request", "tools": "tool group", "between_requests": "between requests",
     "draft_check": "worktree verification",
     "finalizing": "finalizing result", "recovery": "recovery boundary", "prior_generation": "earlier generation",
-    "context_recovery": "context recovery",
+    "context_recovery": "context recovery", "tool_rejection": "tool proposal rejected",
 }
 _PENDING_LIMIT = 8
+_REJECTION = """(json_type(body,'$.tool_rejection')='object'
+                 OR json_type(body,'$.darwin_reply.proposal_rejection')='object')"""
 
 
 def _tool_group(db, turn, boundary, *, through):
@@ -70,32 +77,46 @@ def _tool_group(db, turn, boundary, *, through):
             "pending": pending[:_PENDING_LIMIT], "pending_total": len(pending)}
 
 
-def _preceding_tool_activity(db, turn_id, request_at, step):
+def _settled_proposal_in(db, turn_id, through, *, after=0, step=None, include_calls=False):
+    return db.execute(f"""
+        SELECT seq, kind, json_extract(body,'$.step') AS step, digest,
+               CASE WHEN {_REJECTION} THEN body END AS body
+        FROM events
+        WHERE stream=? AND seq>? AND seq<=? AND kind IN ('attempt.settled','attempt.reconciled')
+          AND (? IS NULL OR json_extract(body,'$.step')=?)
+          AND ({_REJECTION} OR (? AND json_array_length(body,'$.calls')>0))
+        ORDER BY seq DESC LIMIT 1
+    """, (turn_id, after, through, step, step, include_calls)).fetchone()
+
+
+def _rejection_details(row, *, darwin_repair_of=None):
+    if row is None or row["body"] is None or type(row["step"]) is not int:
+        return None
+    if proposal := worker_proposal_rejection(_event_body(row, label="worker tool proposal")):
+        return {
+            "proposal_at": row["seq"], "step": row["step"], "reason": proposal.reason,
+            "repair": proposal.repair_mode == "lite" or (
+                proposal.repair_mode == "darwin" and darwin_repair_of == row["step"] + 1
+            ),
+            **({"code": proposal.code} if proposal.code else {}),
+            **({"tool": proposal.tool} if proposal.tool else {}),
+        }
+    return None
+
+
+def _preceding_tool_activity(db, turn_id, request_at, step, darwin_repair_of):
     if not step:
         return {}
-    prior = db.execute("""
-        SELECT seq, json_extract(body,'$.step') AS step,
-               json_extract(body,'$.tool_rejection.reason') AS reason,
-               json_type(body,'$.tool_rejection.repair') AS repair_type,
-               json_extract(body,'$.tool_rejection.issue.code') AS issue_code,
-               json_extract(body,'$.tool_rejection.issue.call') AS issue_call
-        FROM events
-        WHERE stream=? AND seq<? AND kind IN ('attempt.settled','attempt.reconciled')
-          AND json_extract(body,'$.step')=?
-          AND (json_array_length(body,'$.calls')>0 OR json_type(body,'$.tool_rejection')='object')
-        ORDER BY seq DESC LIMIT 1
-    """, (turn_id, request_at, step - 1)).fetchone()
+    prior = _settled_proposal_in(db, turn_id, request_at - 1, step=step - 1, include_calls=True)
     if prior is None:
         return {}
-    receipt = {"proposal_at": prior["seq"], "step": prior["step"]}
-    if prior["reason"] in ("malformed", "rejected", HOST_TOOL_REJECTION):
-        issue = {"code": prior["issue_code"], "call": prior["issue_call"]}
-        rejection = {**receipt, "reason": prior["reason"], "repair": prior["repair_type"] == "true"}
-        if valid_tool_proposal_issue(issue):
-            rejection["code"] = issue["code"]
+    if rejection := _rejection_details(prior, darwin_repair_of=darwin_repair_of):
         return {"previous_tool_rejection": rejection}
     group = _tool_group(db, turn_id, prior, through=request_at - 1)
-    return {"previous_tool_group": {**receipt, **{key: group[key] for key in ("calls", "settled", "saved_results")}}}
+    return {"previous_tool_group": {
+        "proposal_at": prior["seq"], "step": prior["step"],
+        **{key: group[key] for key in ("calls", "settled", "saved_results")},
+    }}
 
 
 def _context_stop_in(db, turn_id, boundary):
@@ -148,7 +169,7 @@ def _context_activity_in(db, fields, stop):
     return result
 
 
-def worker_activity_in(db, worker, check_source=None, *, only_context_stop=False):
+def worker_activity_in(db, worker, check_source=None, *, only_terminal_diagnostic=False):
     turn = latest_worker_turn(db, worker)
     if turn is None and not (check_source or {}).get("check_base"):
         return None
@@ -156,7 +177,8 @@ def worker_activity_in(db, worker, check_source=None, *, only_context_stop=False
     turn_id = turn["id"] if turn is not None else worker.turn_id(0)
     boundary = db.execute(LIVE_BOUNDARY, (turn_id,)).fetchone() if turn is not None else None
     stop = _context_stop_in(db, turn_id, boundary) if boundary is not None else None
-    if only_context_stop and stop is None:
+    tool_stop = boundary is not None and boundary["tool_stop"] == TOOL_REJECTED
+    if only_terminal_diagnostic and stop is None and not tool_stop:
         return None
     if check_source and (boundary is None or boundary["kind"] in {"attempt.settled", "attempt.reconciled"}):
         from wairu.sessions.swarm_draft_checks import _BASE_STEP, draft_check_activity_in
@@ -177,14 +199,14 @@ def worker_activity_in(db, worker, check_source=None, *, only_context_stop=False
         common["step"] = step
     owner = db.execute(_ATTEMPT_GENERATION, (turn_id, sequence)).fetchone()
     if owner is None or owner[0] != worker.generation:
-        return {**common, "phase": "prior_generation"} if owner is not None and not only_context_stop else None
+        return {**common, "phase": "prior_generation"} if owner is not None and not only_terminal_diagnostic else None
     kind = boundary["kind"]
     if kind == "attempt.context_rejected" or stop is not None:
         return _context_activity_in(db, common, stop)
     if kind == "attempt.started" and "step" in common:
         provider = provider_activity_in(db, turn_id, attempt_sequence=sequence, step=step)
         visible = read_first_stream_text_in(db, turn_id, [sequence]).get(sequence)
-        previous = _preceding_tool_activity(db, turn_id, sequence, step)
+        previous = _preceding_tool_activity(db, turn_id, sequence, step, boundary["darwin_repair_of"])
         accounting = None
         if worker.budget:
             ledger = BudgetLedger(worker.journal, worker.workspace)
@@ -199,8 +221,14 @@ def worker_activity_in(db, worker, check_source=None, *, only_context_stop=False
                 **previous,
                 **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
     if kind in ("attempt.settled", "attempt.reconciled") and "step" in common:
+        if rejection := _rejection_details(_settled_proposal_in(db, turn_id, sequence, after=sequence - 1)):
+            return {**common, "phase": "tool_rejection", "tool_rejection": rejection}
         return {**common, **_tool_group(db, turn_id, boundary, through=turn["tail"])}
     if kind == "turn.closed":
+        if tool_stop and (rejection := _rejection_details(_settled_proposal_in(db, turn_id, sequence - 1))):
+            return {**common, "phase": "tool_rejection", "tool_rejection": rejection, "turn_stopped": True}
+        if only_terminal_diagnostic:
+            return None
         return {**common, "phase": "finalizing"}
     return {**common, "phase": "recovery"}
 
@@ -256,7 +284,7 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
                 if visible or needs_proofs or failed:
                     worker = roster_worker(journal, workspace, roster, member)
                     if (visible or failed) and (activity := worker_activity_in(
-                        db, worker, member.get("draft_check"), only_context_stop=failed,
+                        db, worker, member.get("draft_check"), only_terminal_diagnostic=failed,
                     )):
                         if historical or failed:
                             activity["historical"] = True
@@ -348,6 +376,14 @@ def watch_swarm(journal, workspace, batch, emit, *, members=(), once=False, reco
         sleep(1)
 
 
+def _format_proposal_rejection(rejection):
+    code = rejection.get("code", rejection["reason"])
+    if code == "output_limit":
+        return "tool proposal reached its output limit"
+    label = proposal_rejection_label(code)
+    return f"{rejection['tool']} · {label}" if "tool" in rejection else label
+
+
 def format_worker_activity(row):
     context_stop = row.get("context_retry_stop")
     phase = "context retry stopped" if context_stop else _PHASES[row["phase"]]
@@ -362,6 +398,12 @@ def format_worker_activity(row):
             details.append(f"source excerpts {count}")
         return phase, " · ".join(details)
     details = [f"{phase.capitalize()} · journal #{row['at']}"]
+    if proposal := row.get("tool_rejection"):
+        details = [f"Rejected tool proposal at journal #{proposal['proposal_at']}", _format_proposal_rejection(proposal)]
+        if row.get("turn_stopped"):
+            details.append(f"turn closed at journal #{row['at']}")
+        elif proposal["repair"]:
+            details.append("correction requested")
     if retry := row.get("context_retry_sequence"):
         details.append(f"context retry #{retry}")
     if row["phase"] == "context_recovery":
@@ -407,14 +449,9 @@ def format_worker_activity(row):
             details.append(f"{previous['settled']}/{previous['calls']} preceding tool results recorded")
             details.extend(f"{result['tool']} result #{result['at']}" for result in previous["saved_results"])
         if rejection := row.get("previous_tool_rejection"):
-            label = (
-                "tool proposal reached its output limit"
-                if rejection.get("code") == "output_limit"
-                else "tool proposal rejected"
-            )
             if rejection["repair"]:
-                details.append("correction requested")
-            details.append(f"{label} at journal #{rejection['proposal_at']}")
+                details.append("inline correction admitted")
+            details.append(f"{_format_proposal_rejection(rejection)} at journal #{rejection['proposal_at']}")
     elif "calls" in row:
         details.append(f"{row['settled']}/{row['calls']} tools settled")
         counts = Counter((call["tool"], call["stage"]) for call in row["pending"])

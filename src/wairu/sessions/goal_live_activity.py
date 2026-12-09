@@ -57,7 +57,7 @@ def goal_worker_activity_in(db, journal, workspace, session, stream, goal):
         turns = swarm_worker_turns(journal, db, receipt, manifest, starts, 1, {})
         worker = next((worker for _, origin, _, _, _, worker in reversed(turns) if origin == start["origin"]), None)
         if worker and (activity := worker_activity_in(
-            db, replace(worker, generation=generation), only_context_stop=state == "result_recorded",
+            db, replace(worker, generation=generation), only_terminal_diagnostic=state == "result_recorded",
         )):
             live = (state == "started" and active and coordinator.claimed() and receipt.claimed()
                     and not _stopped(db, batch, 1, generation) and activity["phase"] != "prior_generation"

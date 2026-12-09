@@ -1691,6 +1691,8 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
 @pytest.mark.parametrize("repair", ["resume", "correct", "full", "disabled", "nested-edit", "nested-batch", "nested-legacy"])
 def test_rejected_swarm_writer_recovers_its_exact_checkout_and_can_be_followed(tmp_path, repair):
     from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 
     nested = repair.startswith("nested-")
     correct = nested or repair in {"correct", "full"}
@@ -1733,6 +1735,18 @@ main()
         def answer(self, body):
             messages = body["messages"]
             step = len(self.requests)
+            if step == 3:
+                journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+                [batch] = journal.streams(str(origin), "swarm")
+                snapshot = swarm_watch_snapshot(journal, str(origin), batch["id"])
+                [worker] = snapshot["members"]
+                activity = worker["activity"]
+                assert activity["phase"] == "model_request"
+                rejection = activity["previous_tool_rejection"]
+                assert rejection["code"] == "argument_schema" and rejection["tool"] == tool_name
+                assert rejection["proposal_at"] < activity["at"] and rejection["repair"] is True
+                assert f"{tool_name} · invalid arguments" in format_swarm_watch(snapshot)
+                assert "never applied" not in json.dumps(snapshot)
             if step == 1:
                 return "original-read", "read_file_lines", {"path": "source.txt"}
             if step == 2 or (step == 3 and not correct):
