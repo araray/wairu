@@ -534,7 +534,7 @@ async def _run_autonomous(
             isolate_goals=True,
             before_work=admit_new_study if research_checkpoint_extra is not None and resume_state is None else None,
         )
-        if isinstance(problem := session.startup_error, str):
+        if isinstance(problem := getattr(session, "startup_error", None), str):
             raise AutonomousStartupError(problem)
         if research_evidence is not None:
             async def observe_evidence(kind, query, hits):
@@ -554,7 +554,7 @@ async def _run_autonomous(
             session.set_research_corpus_checkpoint(
                 checkpoint_corpus, previous_extra.get("research_corpus") if resume_state is not None else None,
             )
-        if (effects is not None or attempts is not None) and session.execution_engine != "darwin":
+        if (effects is not None or (attempts is not None and execution_engine == "darwin")) and session.execution_engine != "darwin":
             raise ValueError("Could not start the Darwin engine for this checkpoint.")
         if not dry_run and session.execution_engine == "darwin":
             require_darwin_admission(session)

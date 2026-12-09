@@ -46,8 +46,8 @@ def test_research_command_activates_research_preset(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_init_goal_manager_passes_auto_decompose(monkeypatch, tmp_path):
-    """_init_goal_manager forwards self.auto_decompose to set_primary_goal."""
+async def test_init_goal_manager_leaves_decomposition_to_fly(monkeypatch, tmp_path):
+    """Goal storage starts without issuing an unmanaged model request."""
     session = AutonomousSession.__new__(AutonomousSession)
     session.goal = "research quantum error correction"
     session.auto_decompose = True
@@ -56,6 +56,8 @@ async def test_init_goal_manager_passes_auto_decompose(monkeypatch, tmp_path):
     session._goal_store_path = None
     session._manager = MagicMock()
     session._manager._data_dir = tmp_path
+    session._runtime_config = {}
+    session._grimoire_prompt_registry = None
 
     gm = MagicMock()
     gm.initialize = AsyncMock()
@@ -66,7 +68,7 @@ async def test_init_goal_manager_passes_auto_decompose(monkeypatch, tmp_path):
     await session._init_goal_manager()
 
     gm.set_primary_goal.assert_awaited_once()
-    assert gm.set_primary_goal.await_args.kwargs.get("auto_decompose") is True
+    assert gm.set_primary_goal.await_args.kwargs.get("auto_decompose") is False
 
 
 @pytest.mark.asyncio
@@ -80,6 +82,8 @@ async def test_init_goal_manager_default_no_decompose(monkeypatch, tmp_path):
     session._goal_store_path = None
     session._manager = MagicMock()
     session._manager._data_dir = tmp_path
+    session._runtime_config = {}
+    session._grimoire_prompt_registry = None
 
     gm = MagicMock()
     gm.initialize = AsyncMock()

@@ -59,7 +59,7 @@ def test_lite_plan_is_visible_and_uses_the_research_budget(tmp_path, constrained
             saved = checkpoint(env)
             extra = saved["extra"]
             row, = extra["darwin_model_attempts"]["recent"]
-            assert row["phase"] == "goal_decomposition" and row["total_tokens"] == 25
+            assert row["phase"] == "goal_decomposition" and saved["total_tokens_used"] == 25
             assert saved["total_cost_usd"] == row["cost"] and saved["total_cost_usd"] > 0
             assert extra["research_lite_plan"]["steps"] == [STEP]
         else:
