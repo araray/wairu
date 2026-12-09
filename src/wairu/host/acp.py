@@ -494,12 +494,13 @@ class EditorTurn:
         identifier = parent if sid == "program" else _tool_id(owner["turn"], owner["step"], offer["call_id"])
         return await self._permission(
             identifier, definition, arguments, preview,
+            versioned="versioned" in offer["request"],
             meta={"wairu.dev/programApproval": {
                 "workflowId": workflow, "step": sid, "digest": offer["approval"], "parentToolCallId": parent,
             }},
         )
 
-    async def _permission(self, identifier, definition, arguments, preview, *, meta=None):
+    async def _permission(self, identifier, definition, arguments, preview, *, meta=None, versioned=None):
         if getattr(preview, "files", None):
             details = preview.diff
             locations = [ToolCallLocation(path=file["path"]) for file in preview.files]
@@ -509,7 +510,8 @@ class EditorTurn:
                 details += "\n" + preview.diff
             locations = [ToolCallLocation(path=preview.path)] if preview else None
         if preview and self.receipts.opened.get("editor_edit_handoff"):
-            if self.versioned_edit:
+            automatic = self.versioned_edit if versioned is None else versioned
+            if automatic:
                 details += "\n\nReview the proposed change. An approved edit can be applied by the editor."
             else:
                 details += "\n\nReview the proposed change. Wairu will ask you to apply and save it after approval."
@@ -667,6 +669,11 @@ class EditorTurn:
         params = {"sessionId": self.session_id, "requestId": ident,
                   "toolCallId": _tool_id(request["turn_id"], request["step"], request["call_id"]),
                   "files": [{**file, "text": text} for file, text in zip(files, operation["texts"], strict=True)]}
+        if "workflow_id" in request:
+            params.update(
+                workflowId=request["workflow_id"], step=request["workflow_step"],
+                parentToolCallId=_tool_id(request["turn_id"], request["step"], request["parent_call_id"]),
+            )
         try:
             await self.sync_tools()
             reply = await asyncio.wait_for(self.connection.ext_method(EDITOR_APPLY_METHOD, params), timeout=30)

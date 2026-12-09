@@ -8,9 +8,11 @@ from graphlib import CycleError, TopologicalSorter
 
 from wairu.sessions.coding_program_contract import (
     ACP_PROGRAM_WORKFLOW_VERSION,
+    ACP_VERSIONED_PROGRAM_WORKFLOW_VERSION,
     PROGRAM_EDITOR_MODES,
     PROGRAM_TOOLS,
     PROGRAM_WORKFLOW_VERSION,
+    VERSIONED_PROGRAM_EDITOR,
     valid_owner,
 )
 from wairu.sessions.journal import contract_digest
@@ -255,6 +257,8 @@ def plan_version(
     if program_owner is not None:
         if not valid_owner(program_owner) or len(steps) != 1 or tools != {PROGRAM} or model or jobs != 1:
             raise ValueError("A coding program needs an exact owner and one isolated step")
+        if program_editor == VERSIONED_PROGRAM_EDITOR:
+            return ACP_VERSIONED_PROGRAM_WORKFLOW_VERSION
         return ACP_PROGRAM_WORKFLOW_VERSION if program_editor else PROGRAM_WORKFLOW_VERSION
     if PROGRAM in tools:
         return 12

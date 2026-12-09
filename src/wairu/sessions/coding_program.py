@@ -14,6 +14,7 @@ from wairu.plugins.builtin.files import FilesPlugin
 from wairu.sessions.coding_program_contract import (
     PROGRAM_TOOL,
     PROGRAM_TOOLS,
+    VERSIONED_PROGRAM_EDITOR,
     owner_scope,
     program_effect,
 )
@@ -173,8 +174,11 @@ async def execute_coding_program(receipts, step, call, program, definition, appr
     key = receipts.call_key(step, call["id"])
     original = (receipts.effects.get(key, {}).get("proof") or {}).get("program")
     if original is None:
+        plan_editor = editor_mode
+        if editor_mode == "handoff" and getattr(editor, "versioned_edit", False) is True:
+            plan_editor = VERSIONED_PROGRAM_EDITOR
         try:
-            plan = await asyncio.to_thread(_plan, host, profile, owner, call["arguments"], editor_mode)
+            plan = await asyncio.to_thread(_plan, host, profile, owner, call["arguments"], plan_editor)
         except (ValueError, OSError) as exc:
             return False, None, str(exc)[:512]
         effect = program_effect(owner, plan["sha256"])
@@ -196,7 +200,7 @@ async def execute_coding_program(receipts, step, call, program, definition, appr
         if sid == _STEP:
             details["runtime"] = request["runtime"]["profile"]
             if editor_mode:
-                details["editor"] = editor_mode
+                details["editor"] = report["plan"]["program_editor"]
         if proof := request.get("proof"):
             preview = MutationPreview(
                 proof["path"], is_creation=proof["before"] == "absent", diff=request["diff"],

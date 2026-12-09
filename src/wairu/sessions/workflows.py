@@ -16,13 +16,19 @@ from wairu.plugins.registry import workspace_plugin_config
 from wairu.plugins.rune_catalog import RuneCatalog
 from wairu.plugins.text_edits import file_revision
 from wairu.plugins.workspace import resolve_workspace_path
-from wairu.sessions.coding_program_contract import program_id, require_live_program
+from wairu.sessions.coding_program_contract import (
+    VERSIONED_PROGRAM_EDITOR,
+    program_editor_authority,
+    program_id,
+    require_live_program,
+)
 from wairu.sessions.coding_receipts import UnsettledTurn, reconcile_edit
 from wairu.sessions.council_search import (
     SearchGrantRevoked,
     inactive_search_grants,
     require_search_grant,
 )
+from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_hook_runner, build_post_tool_summary
 from wairu.sessions.journal import (
     JournalConflict,
@@ -250,7 +256,7 @@ class WorkflowTools:
                 if not isinstance(value, dict) or "input" in value:
                     self.target(bound_value(value, plan["inputs"], {}))
 
-    def prepare(self, tool: str, arguments: dict) -> dict:
+    def prepare(self, tool: str, arguments: dict, *, versioned_editor: bool = False) -> dict:
         if tool == GLOB:
             pattern_parts(arguments["pattern"])
             return {"arguments": {**arguments, "path": self.target(arguments.get("path", "."))}}
@@ -275,7 +281,7 @@ class WorkflowTools:
             raise ValueError("The patch preview exceeds the workflow scope or size limit")
         if preview.proposed_revision == preview.revision:
             raise ValueError("The patch would leave the file bytes unchanged")
-        return {
+        request = {
             "arguments": {**arguments, "expected_revision": preview.revision},
             "diff": preview.diff,
             "proof": {
@@ -284,6 +290,10 @@ class WorkflowTools:
                 "after": preview.proposed_revision,
             },
         }
+        if versioned_editor and preview.proposed_text is not None:
+            if operation := prepare_editor_apply([preview.proposed_text]):
+                request["versioned"] = operation
+        return request
 
     async def invoke(self, tool: str, arguments: dict, *, journal=None) -> dict:
         definition = self.definition(tool)
@@ -674,7 +684,7 @@ class Workflows:
             plan = run["plan"]
             if plan.get("program_owner") != program_owner:
                 raise ValueError("Resume this program from its owning coding turn")
-            if plan.get("program_editor") != getattr(program_editor, "program_editor_mode", None):
+            if program_editor_authority(plan.get("program_editor")) != getattr(program_editor, "program_editor_mode", None):
                 raise UnsettledTurn("editor_handoff_pending", "Resume with the original editor program mode and file access")
             if program_owner is not None:
                 writer.program_plan = plan
@@ -940,6 +950,7 @@ class Workflows:
         record = outcomes[sid]
         state = record["state"]
         editor_mode = plan.get("program_editor") if tool == PATCH and "program_step" in record else None
+        editor_handoff = program_editor_authority(editor_mode) == "handoff"
         if state in _COMPLETE or state == "awaiting_approval":
             return
         if any(outcomes[dep]["state"] not in _COMPLETE for dep in step["needs"]):
@@ -1047,8 +1058,10 @@ class Workflows:
                 args = await asyncio.to_thread(index_arguments, host, arguments)
                 search_grant = args["search_id"]
                 request = {"arguments": args}
-            elif editor_mode == "handoff" and state == "approved":
+            elif editor_handoff and state == "approved":
                 request = record["request"]
+            elif editor_mode == VERSIONED_PROGRAM_EDITOR:
+                request = await asyncio.to_thread(host.prepare, tool, arguments, versioned_editor=True)
             else:
                 request = await asyncio.to_thread(host.prepare, tool, arguments)
             if editor_mode:
@@ -1117,7 +1130,7 @@ class Workflows:
             await self._drive_program(writer, host, plan, outcomes, step, service_step, approval_ttl)
         elif tool in _SERVICE_STEPS:
             await self._execute_service(writer, outcomes, step, service_step, recovering=False)
-        elif editor_mode == "handoff":
+        elif editor_handoff:
             await self._confirm_program_edit(writer, host, outcomes, step, outcomes[sid])
         else:
             await self._execute(writer, host, outcomes, step, request)
@@ -1137,13 +1150,15 @@ class Workflows:
             "request_id": record["approval"], "file": proof, "diff": native["diff"],
             "workflow_id": writer.id, "workflow_step": sid, "parent_call_id": owner["call_id"],
         }
-        if await writer.program_editor.confirm_editor_edit(request):
+        decision = await writer.program_editor.confirm_editor_edit(request, versioned=native.get("versioned"))
+        if decision is True:
             await self._settle(
                 writer, outcomes, step, {"path": proof["path"], "revision": proof["after"]},
                 recovery="editor_acknowledged",
             )
         else:
-            await self._save(writer, outcomes, sid, "finished", state="failed", reason="editor_edit_skipped")
+            reason = "editor_revision_conflict" if decision == EDITOR_EDIT_CONFLICT else "editor_edit_skipped"
+            await self._save(writer, outcomes, sid, "finished", state="failed", reason=reason)
 
     async def _drive_program(self, writer, host, plan, outcomes, step, service_step, approval_ttl):
         sid = step["id"]
@@ -1157,7 +1172,7 @@ class Workflows:
                 return
             if child["state"] == "running":
                 pending_step = binding_step(calls[-1], child)
-                if child["request"].get("editor") == "handoff":
+                if program_editor_authority(child["request"].get("editor")) == "handoff":
                     await self._confirm_program_edit(writer, host, outcomes, pending_step, child)
                 else:
                     await self._recover(writer, host, outcomes, pending_step, child)

@@ -13,7 +13,9 @@ HEADLESS_PROGRAM_TURN_VERSION = 19
 ACP_PROGRAM_TURN_VERSION = 20
 PROGRAM_WORKFLOW_VERSION = 13
 ACP_PROGRAM_WORKFLOW_VERSION = 14
-PROGRAM_EDITOR_MODES = ("buffer", "handoff")
+ACP_VERSIONED_PROGRAM_WORKFLOW_VERSION = 15
+VERSIONED_PROGRAM_EDITOR = "versioned"
+PROGRAM_EDITOR_MODES = ("buffer", "handoff", VERSIONED_PROGRAM_EDITOR)
 EXIT_PROGRAM_APPROVAL_REQUIRED = 5
 _ID = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -69,6 +71,10 @@ def program_editor_mode(opening):
     return None
 
 
+def program_editor_authority(mode):
+    return "handoff" if mode == VERSIONED_PROGRAM_EDITOR else mode
+
+
 def valid_effect(effect, owner):
     return (
         isinstance(effect, dict) and _valid(_DIGEST, effect.get("plan_sha256"))
@@ -98,7 +104,7 @@ def require_live_program(db, workspace, workflow, plan):
     if (
         workflow != effect["workflow"] or row is None
         or json.loads(row["body"]).get("proof") != {"program": effect}
-        or program_editor_mode(json.loads(row["opening"])) != plan.get("program_editor")
+        or program_editor_mode(json.loads(row["opening"])) != program_editor_authority(plan.get("program_editor"))
         or cancellation_requested_in(db, workspace, turn)
     ):
         raise JournalConflict("The owning coding turn can no longer admit program calls")

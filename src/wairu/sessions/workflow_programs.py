@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from wairu.sessions.coding_program_contract import (
+    VERSIONED_PROGRAM_EDITOR,
+    program_editor_authority,
+)
+from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.program_sandbox import ProgramFailure, frame_bytes
 from wairu.sessions.workflow_maps import workflow_call_id
@@ -97,6 +102,15 @@ def verify_binding_event(run_id, kind, body, record, editor_mode=None):
             or (record["state"] == "approved" and record.get("request") != body.get("request"))
         ):
             raise ValueError("A program call differs from its bound path or approved request")
+        if "versioned" in request:
+            proof = request.get("proof")
+            if (
+                editor_mode != VERSIONED_PROGRAM_EDITOR or record["program_tool"] != PATCH
+                or not isinstance(proof, dict) or set(proof) != {"path", "before", "after"}
+                or proof["path"] != args["path"] or proof["before"] != args.get("expected_revision")
+                or proof["after"] == "absent" or not valid_editor_apply(request["versioned"], [proof])
+            ):
+                raise ValueError("A program editor operation differs from its exact patch preview")
         if kind == "step.approval_requested" and (
             record["state"] != "pending" or body.get("approval") != contract_digest({
                 "call_id": body["call_id"], "tool": record["program_tool"], "request": body["request"],
@@ -112,7 +126,7 @@ def verify_binding_event(run_id, kind, body, record, editor_mode=None):
         raise ValueError("A program binding decision differs from its native offer")
     if (
         kind == "step.finished" and body.get("state") == "succeeded"
-        and editor_mode == "handoff" and record["program_tool"] == PATCH
+        and program_editor_authority(editor_mode) == "handoff" and record["program_tool"] == PATCH
     ):
         proof = record.get("request", {}).get("proof") or {}
         if (

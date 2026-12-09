@@ -12,6 +12,7 @@ import pytest
 from tests.integration.test_acp_recorded import (
     EditHandoffClient,
     EditorClient,
+    VersionedEditClient,
     _initialize,
     _new,
     _prompt,
@@ -173,7 +174,7 @@ async def test_acp_program_edit_handoff_reuses_the_original_child_after_restart(
 
     resumed = EditHandoffClient(workspace, hold_handoff=True)
     async with connect(resumed) as (connection, _):
-        await _initialize(connection)
+        await _initialize(connection, versioned=True)
         await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
         work = asyncio.create_task(_prompt(connection, session_id, "resume"))
         try:
@@ -195,3 +196,95 @@ async def test_acp_program_edit_handoff_reuses_the_original_child_after_restart(
     assert reply["state"] == "completed" and reply["count"] == 2
     assert _turn(workspace, session_id).closed and len(model.primary) == 2
     assert target.read_text() == "value = 2\n"
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["applied", "new-unsaved-draft"])
+async def test_acp_program_uses_an_exact_versioned_edit_after_approval(program_editor, conflict):
+    workspace, connect, model = program_editor
+    target = workspace / "answer.py"
+    client = VersionedEditClient(workspace, hold_apply=True)
+    async with connect(client, "--edit-handoff") as (connection, _):
+        session_id = await _new(connection, workspace, versioned=True)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await asyncio.wait_for(client.apply_ready.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            store = Workflows(turn.journal, workspace)
+            [run] = store.list(5)
+            assert turn.program_editor_mode == "handoff"
+            assert run["plan"]["version"] == 15 and run["plan"]["program_editor"] == "versioned"
+            child = run["steps"]["program:2"]
+            assert child["state"] == "running" and child["request"]["editor"] == "versioned"
+            assert child["request"]["versioned"] == {"version": 1, "texts": ["value = 2\n"]}
+            parent, patch = client.permissions
+            [params] = client.apply_calls
+            assert params == {
+                "sessionId": session_id, "requestId": child["approval"], "toolCallId": patch.tool_call_id,
+                "workflowId": run["id"], "step": "program:2", "parentToolCallId": parent.tool_call_id,
+                "files": [{**child["request"]["proof"], "text": "value = 2\n"}],
+            }
+            assert target.read_bytes() == b"value = 1\n" and len(model.primary) == 1
+            if conflict:
+                client.buffers[str(target)] = "an unsaved draft"
+        finally:
+            client.apply_now.set()
+        result = await work
+    assert result.stop_reason == "end_turn" and not client.handoffs
+    assert _turn(workspace, session_id).closed and len(model.primary) == 2
+    steps = store.show(run["id"])["steps"]
+    child = steps["program:2"]
+    if conflict:
+        assert child["state"] == "failed" and child["reason"] == "editor_revision_conflict"
+        assert "editor_revision_conflict" in model.reply and not client.operations
+        assert client.buffers[str(target)] == "an unsaved draft" and target.read_bytes() == b"value = 1\n"
+    else:
+        assert child["state"] == "succeeded" and child["recovery"] == "editor_acknowledged"
+        assert steps["program"]["outputs"]["result"]["value"] == {"seen": "value = 1"}
+        assert target.read_bytes() == b"value = 2\n" and len(client.operations) == 1
+
+
+async def test_acp_program_versioned_edit_recovers_the_original_child_after_lost_reply(program_editor):
+    workspace, connect, model = program_editor
+    target = workspace / "answer.py"
+    client = VersionedEditClient(workspace, hold_reply=True)
+    async with connect(client, "--edit-handoff") as (connection, process):
+        session_id = await _new(connection, workspace, versioned=True)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await asyncio.wait_for(client.applied.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            store = Workflows(turn.journal, workspace)
+            [run] = store.list(5)
+            workflow = run["id"]
+            child = run["steps"]["program:2"]
+            assert child["state"] == "running" and not turn.results
+            assert target.read_bytes() == b"value = 2\n"
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    manual = EditHandoffClient(workspace)
+    async with connect(manual) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        parked = await _prompt(connection, session_id, "resume")
+        assert parked.field_meta["wairu.dev/editorHandoff"] == "editor_handoff_pending"
+    assert not manual.permissions and not manual.handoffs and len(model.primary) == 1
+    assert store.show(workflow)["steps"]["program:2"] == child
+
+    resumed = VersionedEditClient(workspace, operations=client.operations)
+    async with connect(resumed) as (connection, _):
+        await _initialize(connection, versioned=True)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        outcome = await _prompt(connection, session_id, "resume")
+    assert outcome.stop_reason == "end_turn" and outcome.field_meta["wairu.dev/turnId"] == turn.id
+    assert not resumed.permissions and not resumed.handoffs
+    assert resumed.apply_calls == client.apply_calls and len(client.operations) == 1
+    steps = store.show(workflow)["steps"]
+    assert steps["program:2"]["approval"] == child["approval"]
+    assert steps["program:2"]["recovery"] == "editor_acknowledged"
+    assert steps["program"]["outputs"]["result"]["value"] == {"seen": "value = 1"}
+    assert _turn(workspace, session_id).closed and len(model.primary) == 2
+    assert target.read_bytes() == b"value = 2\n"
