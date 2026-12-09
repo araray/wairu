@@ -1352,7 +1352,7 @@ def _completion_issue(record):
     return {}
 
 
-def _previous_citation_feedback(record, packet, round_number):
+def _previous_citation_feedback(record, packet, round_number, *, line_citations=False):
     if record.get("status") != "invalid_ballot":
         return None
     delivery = record.get("source_delivery") or {}
@@ -1363,7 +1363,13 @@ def _previous_citation_feedback(record, packet, round_number):
     if issue == "invalid_citation":
         instruction = format_citation_rejection(record)
     elif issue == "citation_required":
-        instruction = "Include a verified rationale citation from the supplied passages for a vote."
+        reference = ('Use the exact displayed integer in "line".' if line_citations else
+                     'Copy literal source text into "quote". Include the relative byte "offset" for repeated text.')
+        instruction = (
+            'Include a verified rationale citation in the top-level "citations" array. '
+            'Set "field" to "rationale" and copy the granted "entry_id". '
+            f'{reference} Keep this array even if the rationale also mentions the source.'
+        )
     else:
         return None
     if instruction:
@@ -2807,7 +2813,9 @@ async def deliberate(
                 allowed = source_packet["seats"][seat.name]
                 scoped = scoped_material(scoped, source_packet, allowed, line_citations=line_citations or bool(consultation))
                 if include_citation_feedback and previous_ballot:
-                    feedback = _previous_citation_feedback(previous_ballot, source_packet, number - 1)
+                    feedback = _previous_citation_feedback(
+                        previous_ballot, source_packet, number - 1, line_citations=line_citations,
+                    )
                     if feedback:
                         scoped["previous_citation_feedback"] = feedback
                 if consultation and previous_consultation_records:

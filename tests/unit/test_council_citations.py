@@ -343,22 +343,29 @@ def test_private_memo_reports_citation_rejection_without_model_supplied_data():
     assert "citation_rejection" not in _voter(vote, {}, {}, {}, {}, None, shareable=True)
 
 
+@pytest.mark.parametrize("line_citations", [False, True])
 @pytest.mark.parametrize(("packet_sha", "grants", "status", "expected"), [
     ("pinned", ["page"], "returned", True),
     ("changed", ["page"], "returned", False),
     ("pinned", ["other"], "returned", False),
     ("pinned", ["page"], "unconfirmed", False),
 ])
-def test_previous_citation_feedback_requires_the_same_delivered_evidence(packet_sha, grants, status, expected):
+def test_previous_citation_feedback_requires_the_same_delivered_evidence(
+    packet_sha, grants, status, expected, line_citations,
+):
     packet = {"sha256": "pinned", "seats": {"reviewer": ["page"]}}
     record = {
         "seat": "reviewer", "status": "invalid_ballot", "completion_issue": "citation_required",
         "source_delivery": {"status": status, "packet_sha256": packet_sha, "entries": grants},
     }
-    feedback = _previous_citation_feedback(record, packet, 1)
+    feedback = _previous_citation_feedback(record, packet, 1, line_citations=line_citations)
     if expected:
         assert feedback["round"] == 1 and feedback["issue"] == "citation_required"
-        assert "verified rationale citation" in feedback["instruction"]
+        instruction = feedback["instruction"]
+        assert 'top-level "citations" array' in instruction and '"field" to "rationale"' in instruction
+        assert '"entry_id"' in instruction
+        assert ('"line"' if line_citations else '"quote"') in instruction
+        assert ('"quote"' if line_citations else '"line"') not in instruction
     else:
         assert feedback is None
 
