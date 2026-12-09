@@ -18,6 +18,14 @@ import pytest
 from wairu.cli.commands.fly import _run_autonomous
 
 
+@pytest.fixture(autouse=True)
+def isolated_fly_state(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for area in ("CONFIG", "DATA", "STATE", "CACHE"):
+        monkeypatch.setenv(f"XDG_{area}_HOME", str(tmp_path / area.lower()))
+
+
 @pytest.fixture
 def mock_session():
     """Create a mock AutonomousSession with AsyncMock methods."""

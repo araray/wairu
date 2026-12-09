@@ -112,6 +112,9 @@ def test_research_startup_failure_preserves_a_study_admitted_before_planning(tmp
                 process.communicate(timeout=5)
 
         profile.write_text(rejected_profile)
+        wrong_engine = _invoke(workspace, env, profile, "research", "Check what was observed",
+                               "--engine", "lite", "--resume")
+        assert wrong_engine.returncode == 2 and "original engine" in wrong_engine.stdout
         resumed = _invoke(workspace, env, profile, *base, "--resume")
         _assert_storage_diagnostic(resumed)
         assert checkpoint.read_bytes() == before
