@@ -30,7 +30,7 @@ RUBRIC = (
 )
 
 
-def grade(case, report, entry):
+def grade(case, report, entries):
     spans, start = {}, 0
     for number, row in enumerate(case.rows, 1):
         data = row.encode()
@@ -44,7 +44,8 @@ def grade(case, report, entry):
         if citation["field"] != "rationale":
             continue
         location = (citation["start"], citation["end"])
-        if (citation["entry_id"] != entry or location not in spans
+        entry = entries.get(citation["entry_id"])
+        if (entry is None or location not in spans or not entry["start"] <= location[0] < location[1] <= entry["end"]
                 or spans[location][1] != citation["quote_sha256"]):
             invalid += 1
         else:
@@ -100,9 +101,16 @@ def run_case(args, shared_env, root, identifier, case, rubric):
         "council", "run", "--method", "single", "--max-rounds", "1", "--budget", budget_id,
         "--guarded-stream", "--seat", f"reviewer={args.route}", "--seat-timeout", str(args.seat_timeout),
         "--structured-ballots", "--line-citations", "--require-citations", "--source-workspace",
-        "--cite", f"reviewer=evidence.txt:1-{len(case.rows)}", "--question-file", str(directory / "question.txt"),
+        "--question-file", str(directory / "question.txt"),
         "--max-output-tokens", str(args.output_tokens),
     ]
+    if args.enforce_coverage:
+        for line in range(1, len(case.rows) + 1):
+            options.extend(("--cite", f"reviewer=evidence.txt:{line}-{line}"))
+        for line in case.decisive_lines:
+            options.extend(("--require-cite", f"reviewer=evidence.txt:{line}-{line}"))
+    else:
+        options.extend(("--cite", f"reviewer=evidence.txt:1-{len(case.rows)}"))
     if args.role:
         options.extend(("--seat-role", f"reviewer={args.role}"))
     for option in OPTIONS:
@@ -112,8 +120,12 @@ def run_case(args, shared_env, root, identifier, case, rubric):
         return row
     roster, sources = preview["roster_preview"], preview["evidence_preview"]
     ceiling = roster.get("one_attempt_total_nusd")
-    grants = sources.get("sources", {}).get("seats", {}).get("reviewer", ())
-    if (roster.get("max_model_calls") != 1 or len(grants) != 1
+    packet = sources.get("sources", {})
+    grants = packet.get("seats", {}).get("reviewer", ())
+    required = packet.get("required_rationale", {}).get("reviewer", ())
+    expected_grants = len(case.rows) if args.enforce_coverage else 1
+    expected_required = len(case.decisive_lines) if args.enforce_coverage else 0
+    if (roster.get("max_model_calls") != 1 or len(grants) != expected_grants or len(required) != expected_required
             or type(ceiling) is not int or not 0 <= ceiling <= roster["available_nusd"]):
         row["refusal"] = "changed_scope_or_budget"
         return row
@@ -130,7 +142,7 @@ def run_case(args, shared_env, root, identifier, case, rubric):
     row["attempt_states"] = dict(Counter(attempt["state"] for attempt in attempts))
     row["state"] = "reviewed" if report.get("council_id") and len(attempts) == 1 else "incomplete"
     row["council_id"] = report.get("council_id")
-    row["grade"] = grade(case, report, grants[0])
+    row["grade"] = grade(case, report, {key: packet["entries"][key] for key in grants})
     row["source_preserved"] = evidence.read_bytes() == case.evidence.encode()
     return row
 
@@ -147,6 +159,8 @@ def main():
     parser.add_argument("--credential", help="Name of the environment variable used by the provider profile.")
     parser.add_argument("--usd", default="0.005", help="Managed ledger ceiling per case in USD.")
     parser.add_argument("--dispatch", action="store_true", help="Send one bounded inference request per case.")
+    parser.add_argument("--enforce-coverage", action="store_true",
+                        help="Make each decisive line an operator-required grant.")
     parser.add_argument("--output-tokens", type=int, default=2048)
     parser.add_argument("--seat-timeout", type=int, default=60)
     parser.add_argument("--timeout", type=int, default=100)
@@ -211,6 +225,7 @@ def main():
     result = {
         "schema": "wairu.failure-attribution-benchmark.v1", "pack_sha256": digest, "route": args.route,
         "role": args.role,
+        "operator_coverage": args.enforce_coverage,
         "cases_sha256": contract_digest(packed), "rubric_sha256": sha256(rubric.encode()).hexdigest(),
         "budget_limit_usd": str(usd * len(indexed)) if args.config else None, "cases": reports,
         "returned_verdicts": sum(row["verdict"] is not None for row in metrics),
