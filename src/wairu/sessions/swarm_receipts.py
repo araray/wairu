@@ -630,7 +630,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
                 try:
                     if last["kind"] == "tool.result" and settled_draft_feedback_in(db, turn, step):
                         return {"dispatch_state": SAVED_DRAFT_FEEDBACK}
-                    if turn.recoverable_worktree_patch(step) or (
+                    if turn.recoverable_worktree_patch(step) or turn.recoverable_worktree_edits(step) or (
                         last["kind"] == "tool.result" and (
                             turn.focused_edit_read_paths(step + 1) or turn.settled_focused_patch_read(step)
                         )

@@ -10818,6 +10818,12 @@ installation reports which files changed, and the remaining edits need a
 fresh proposal. If a file has changed since a successful receipt, resume
 stops before contacting the provider.
 
+The same resume path covers `patch_file` and `edit_file` once the group
+has an approved write receipt for every call. Wairu verifies the saved
+postimages or recovers the last result from the exact approved file.
+If the expected image is absent, the worker stops with the existing
+outcome report.
+
 If a named draft check fails and the writer ends its turn with work
 remaining, Wairu carries that exact failure into the next focused repair
 turn. A repair that makes no new edit leaves the failed draft available

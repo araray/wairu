@@ -56,10 +56,41 @@ async def add(self, kind, key, **body):
         and body["result"]["tool_name"] == "patch_files"
         and (body["result"].get("result") or {}).get("status") == "applied"):
         os.killpg(os.getpid(), signal.SIGKILL)
+    if (os.getenv("CUT_SINGLE_EDIT_RESULT") and kind == "tool.result" and body["executed"]
+        and body["result"]["call_id"] == os.getenv("CUT_SINGLE_EDIT_RESULT")
+        and (body["result"].get("result") or {}).get("revision")):
+        os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_FOCUSED_OPENING") and kind == "turn.opened" and "required_edit_opening_read_rounds" in body:
         os.killpg(os.getpid(), signal.SIGKILL)
 
 RecordedWorkerTurn.add = add
+
+if remaining_writes := os.getenv("CUT_SINGLE_EDIT_WRITE"):
+    from wairu.plugins import patch_files
+
+    write = patch_files.write_revision
+    remaining_writes = int(remaining_writes)
+
+    def cut_write(*args, **kwargs):
+        global remaining_writes
+        revision = write(*args, **kwargs)
+        remaining_writes -= 1
+        if remaining_writes == 0:
+            os.killpg(os.getpid(), signal.SIGKILL)
+        return revision
+
+    patch_files.write_revision = cut_write
+
+if os.getenv("CUT_SINGLE_EDIT_ADMISSION"):
+    from wairu.plugins import patch_files
+
+    enter = patch_files._enter_file_stage
+
+    def cut_admission(stop):
+        enter(stop)
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+    patch_files._enter_file_stage = cut_admission
 
 if remaining_installs := os.getenv("CUT_NATIVE_PATCH_INSTALL"):
     from wairu.plugins.patch_files import _Target
@@ -1255,6 +1286,118 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             other_text.replace("Another file", "Updated file") if complete and batch_edit else other_text
         )
         assert (origin / "other.txt").read_text() == other_text
+
+
+@pytest.mark.parametrize("case", [
+    "patch-result", "edit-written", "patch-drift", "edit-admitted",
+    "two-results", "two-last-written", "two-first-result",
+])
+def test_resume_lite_single_file_edits(tmp_path, case):
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    checkout = tmp_path / "writer"
+    paths = ("first.txt", "second.txt") if case.startswith("two-") else ("first.txt",)
+    before, after = b"original\n", b"updated\n"
+    calls = []
+    for index, path in enumerate(paths, 1):
+        (origin / path).write_bytes(before)
+        arguments = {"path": path, "expected_revision": byte_revision(before)}
+        if index == 1 and not case.startswith("edit-"):
+            name = "patch_file"
+            arguments.update(old_string="original", new_string="updated")
+        else:
+            name = "edit_file"
+            arguments["edits"] = [{"old": "original", "new": "updated"}]
+        calls.append((f"edit-{index}", name, arguments))
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+
+    class Writer:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                catalog = {entry["function"]["name"] for entry in body["tools"]}
+                assert all(name in catalog for _, name, _ in calls)
+                return calls
+            assert len(self.requests) == 2 and case not in {"patch-drift", "edit-admitted"}
+            for call_id, name, arguments in calls:
+                [proposal, reply] = fixture.native_feedback(body["messages"], call_id)
+                assert proposal == ("call", name)
+                result = json.loads(reply[1])
+                assert result["path"] == str(checkout / arguments["path"])
+                assert result["revision"] == byte_revision(after)
+                assert (result.get("recovery") == "post_image_observed") == (
+                    case.endswith("-written") and call_id == calls[-1][0]
+                )
+            return "Verified the approved edits. GOAL_COMPLETE"
+
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    with fixture.serve(script := Writer()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+
+        def run(*args, cut=None):
+            code, expired, out, err = fixture.invoke(host, [*flags[:2], *args], {**env, **(cut or {})}, origin, 60)
+            assert not expired and not script.failures, (out, err, script.failures)
+            return code, json.loads(out) if out else None, err.decode()
+
+        owned = [entry for path in paths for entry in ("--owns", path)]
+        code, assignment, error = run("worktree", "create", str(checkout), "--target", "main", *owned)
+        assert code == 0, error
+        if case.endswith("-written"):
+            cut = {"CUT_SINGLE_EDIT_WRITE": str(len(calls))}
+        elif case == "edit-admitted":
+            cut = {"CUT_SINGLE_EDIT_ADMISSION": "1"}
+        elif case == "two-first-result":
+            cut = {"CUT_SINGLE_EDIT_RESULT": calls[0][0]}
+        else:
+            cut = {"CUT_SINGLE_EDIT_RESULT": calls[-1][0]}
+        code, _, error = run("swarm", "run", "--task", "Update the assigned file contents.",
+                             "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
+                             cut=cut)
+        assert code == -signal.SIGKILL and len(script.requests) == 1, error
+        code, [batch], error = run("swarm", "list")
+        assert code == 0, error
+        code, recovery, error = run("swarm", "recovery", batch["id"])
+        assert code == 0, error
+        unadmitted_call = case == "two-first-result"
+        assert recovery["workers"][0]["retry_unknown"] is unadmitted_call, recovery
+        if case == "patch-drift":
+            (checkout / paths[0]).write_bytes(b"operator edit\n")
+        resume = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        if unadmitted_call:
+            assert any("--retry-unknown" in choice["command"] for choice in recovery["choices"])
+            code, _, error = run(*resume)
+            assert code == 2, error
+            assert len(script.requests) == 1 and (checkout / "second.txt").read_bytes() == before
+            resume += ("--retry-unknown",)
+        code, result, error = run(*resume)
+        [member] = result["members"]
+        if case == "patch-drift":
+            assert code == 1 and member["result"]["recovery_state"] == "worker_source_changed"
+        elif case == "edit-admitted":
+            assert code == 1 and member["result"]["recovery_state"] == "outcome_unknown"
+            assert "approved post-image is absent" in member["result"]["error"]
+        else:
+            assert code == 0 and member["state"] == "completed", (result, error)
+        assert len(script.requests) == (1 if case in {"patch-drift", "edit-admitted"} else 2)
+        expected = {"patch-drift": b"operator edit\n", "edit-admitted": before}.get(case, after)
+        assert all((checkout / path).read_bytes() == expected for path in paths)
+        assert all((origin / path).read_bytes() == before for path in paths)
+
+        with sqlite3.connect(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3") as db:
+            effects, = db.execute(
+                "SELECT count(*) FROM events WHERE kind='effect.started' AND json_type(body, '$.proof.path')='text'"
+            ).fetchone()
+        assert effects == len(calls)
 
 
 @pytest.mark.parametrize(("reason", "retry", "recover"), [

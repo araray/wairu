@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -858,6 +859,38 @@ class RecordedWorkerTurn(CodingReceipts):
             and saved.get("executed") is True and saved.get("pending") is None
             and saved["result"]["result"]["status"] == "applied"
         )
+
+    def recoverable_worktree_edits(self, step: int) -> bool:
+        """Recognize an edit group with approved postimages and no unadmitted calls."""
+        checkout = self.worker.checkout
+        calls = self.steps.get(step, {}).get("calls", ())
+        if not self.step_scoped or checkout is None or self.worker.engine is not None or not calls:
+            return False
+        for position, call in enumerate(calls):
+            name = call["name"]
+            key = self.call_key(step, call["id"])
+            approval = self.approvals.get(key, {})
+            proof = self.effects.get(key, {}).get("proof") or {}
+            if (name not in WORKTREE_EDITS or approval.get("approved") is not True
+                    or set(proof) - {"path", "before", "after", "failed_edits"}
+                    or not {"path", "before", "after"} <= set(proof)
+                    or approval.get("file") != {field: proof[field] for field in ("path", "before", "after")}
+                    or not checkout.owns(Path(proof["path"]))
+                    or not re.fullmatch(r"sha256:[a-f0-9]{64}", proof["after"])
+                    or proof["before"] == proof["after"]
+                    or (name == "edit_file" and proof.get("failed_edits") != 0)):
+                return False
+            saved = self.results.get(key)
+            if saved is None:
+                return position == len(calls) - 1 and self.effect_sequences.get(key) == self.tail
+            result = saved["result"]
+            payload = result.get("result")
+            if (saved.get("executed") is not True or saved.get("pending") is not None
+                    or result["tool_name"] != name or not tool_outcome_ok(name, result)
+                    or not isinstance(payload, dict)
+                    or (payload.get("path"), payload.get("revision")) != (proof["path"], proof["after"])):
+                return False
+        return self.result_sequences.get(key) == self.tail
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
