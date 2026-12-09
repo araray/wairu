@@ -99,6 +99,7 @@ class Trial:
         self.workspace = root / "fixture"
         self.revisions, self.files = seed(self.workspace, args.distractor_lines)
         self.git_state = replacement.git_state(self.workspace)
+        self.original = replacement.snapshot(self.workspace)
 
     def call(self, *command, optional=False):
         code, timed_out, output, error = replacement.invoke(
@@ -317,7 +318,10 @@ def main():
                 # A provider cut remains in the denominator and leaves its receipts intact.
                 report["arms"].append({"name": plan[0], "state": "incomplete", "failure": str(failure)})
             write_json(root / "report.json", report)
-        report["workspace_preserved"] = replacement.git_state(trial.workspace) == trial.git_state
+        report["workspace_preserved"] = (
+            replacement.git_state(trial.workspace) == trial.git_state
+            and replacement.snapshot(trial.workspace) == trial.original
+        )
         if fixture:
             report.update(fixture_requests=len(fixture.requests), fixture_failures=len(fixture.failures))
     report["matched_wire"] = all(
@@ -329,10 +333,10 @@ def main():
     if fixture:
         report["fixture_qualified"] = (
             not fixture.failures and len(fixture.requests) == len(plans) * len(SEATS) * 3
-            and all(round["recommendation"] == OPTIONS[int(round["round"] == 3)]
+            and all(seal["recommendation"] == OPTIONS[int(seal["round"] == 3)]
                     and all(ballot["correct"] and ballot["current_citation"] and ballot["counterevidence_citation"]
-                            for ballot in round["ballots"])
-                    for arm in report["arms"] for round in arm.get("rounds", ()))
+                            for ballot in seal["ballots"])
+                    for arm in report["arms"] for seal in arm.get("rounds", ()))
         )
     write_json(root / "report.json", report)
     return 0 if report["workspace_preserved"] and report["matched_wire"] and report.get("fixture_qualified", True) else 1
