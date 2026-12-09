@@ -521,7 +521,7 @@ class CodingFrames:
         elif kind == "attempt.context_rejected":
             proof = body["rejection"]
             self.emit("model.context_rejected", step=body["step"], **origin, **self._request_link(body),
-                      **{key: proof[key] for key in ("input_tokens", "input_bytes", "context_window", "reserved_tokens")
+                      **{key: proof[key] for key in ("input_tokens", "input_bytes", "context_window", "reserved_tokens", "api")
                          if key in proof},
                       **({"request_not_sent": True} if body.get("request_not_sent") else {}))
         elif kind == "context.retry.prepared":

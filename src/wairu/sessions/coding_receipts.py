@@ -1675,6 +1675,8 @@ class CodingReceipts(JournalWriter):
             rejection = body.get("rejection")
             if type(step) is not int or step != self.inflight or not isinstance(rejection, dict):
                 raise ValueError("Invalid native context rejection receipt")
+            if "api" in rejection and (rejection["api"] != "responses" or rejection.get("provider") != "openai"):
+                raise ValueError("Invalid native context rejection API")
             if self.pool:
                 self.pool.offer(rejection)
             elif self.budget_id or self.stream_category == "swarm-turn":

@@ -1,6 +1,7 @@
 """Recover a recorded native feedback step after a real SDK context rejection."""
 
 import asyncio
+import importlib.util
 import inspect
 import json
 import multiprocessing
@@ -20,6 +21,7 @@ from wairu.sessions.coding_handoff import CATEGORY
 
 routes = sdk_routes
 _OPENAI_MODEL = "gpt-4o-mini"
+_RESPONSES_MODEL = "gpt-6.2-sol"
 
 
 class _ExitPrompt:
@@ -30,31 +32,79 @@ class _ExitPrompt:
         return "/quit"
 
 
-def _register_openai_fixture(monkeypatch):
+def _register_openai_fixture(monkeypatch, *, responses=False):
     from llmcore.providers.manager import ProviderManager
     from llmcore.providers.openai_provider import OpenAIProvider
 
     register = ProviderManager._load_configured_providers
+    model = _RESPONSES_MODEL if responses else _OPENAI_MODEL
 
     def register_openai(manager):
         register(manager)
         manager._providers["openai"] = OpenAIProvider({
             "api_key": "offline-fixture",
-            "default_model": _OPENAI_MODEL,
-            "responses_api": "never",
+            "default_model": model,
+            "responses_api": "auto" if responses else "never",
         })
 
     monkeypatch.setattr(ProviderManager, "_load_configured_providers", register_openai)
+    return model
 
 
-@pytest.mark.parametrize(("routes", "guarded", "provider"), [
-    ("unbudgeted", False, "deepseek"),
-    ("budgeted", True, "deepseek"),
-    ("unbudgeted", False, "openai"),
+def _tool_feedback(wire):
+    if "input" in wire:
+        return [{"tool_call_id": row["call_id"], "content": row["output"]}
+                for row in wire["input"] if row.get("type") == "function_call_output"]
+    return [row for row in wire["messages"] if row["role"] == "tool"]
+
+
+def _add_buffered_responses_fixture(monkeypatch, calls):
+    import httpx
+
+    transports = [httpx]
+    if importlib.util.find_spec("httpx2") is not None:
+        import httpx2
+        transports.append(httpx2)
+
+    def route(original, response):
+        async def handle(transport, request):
+            if request.url.path != "/v1/responses":
+                return await original(transport, request)
+            body = json.loads(await request.aread())
+            assert body["stream"] is False
+            calls.append((request.url.path, body))
+            if calls.http_failure and (failure := calls.http_failure(body)):
+                status, code = failure
+                return response(status, json={"error": {"code": code, "message": "maximum context length"}})
+            reply = await calls.scripted_reply(body, None)
+            output = [
+                {"type": "function_call", "call_id": call["id"], "id": "item_" + call["id"], **call["function"]}
+                for call in reply.get("tool_calls", ())
+            ]
+            if reply["content"] is not None:
+                output.append({"type": "message", "role": "assistant",
+                               "content": [{"type": "output_text", "text": reply["content"], "annotations": []}]})
+            return response(200, json={
+                "id": "resp_fixture", "model": body["model"], "object": "response", "created_at": 1,
+                "status": "completed", "output": output,
+                "usage": {"input_tokens": 8, "output_tokens": 3, "total_tokens": 11},
+            })
+        return handle
+
+    for module in transports:
+        kind = module.AsyncHTTPTransport
+        monkeypatch.setattr(kind, "handle_async_request", route(kind.handle_async_request, module.Response))
+
+
+@pytest.mark.parametrize(("routes", "guarded", "provider", "responses"), [
+    ("unbudgeted", False, "deepseek", False),
+    ("budgeted", True, "deepseek", False),
+    ("unbudgeted", False, "openai", False),
+    ("unbudgeted", False, "openai", True),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verifier(
-    routes, monkeypatch, guarded, provider,
+    routes, monkeypatch, guarded, provider, responses,
 ):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
@@ -67,9 +117,10 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
         pytest.skip("requires llmcore native context recovery")
     if guarded and not getattr(LLMCore, "supports_guarded_context_recovery", False):
         pytest.skip("requires llmcore guarded context recovery")
-    if provider == "openai":
-        _register_openai_fixture(monkeypatch)
+    model = _register_openai_fixture(monkeypatch, responses=responses) if provider == "openai" else f"{provider}-fixture"
     config, calls = routes
+    if responses:
+        _add_buffered_responses_fixture(monkeypatch, calls)
     root = config.parent
     profile = config.read_text() + '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
     config.write_text(profile)
@@ -107,7 +158,7 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
                 "tool_calls": [{"id": identifier, "type": "function", "function": function}]}
 
     async def reply(wire, _message):
-        feedback = [row for row in wire["messages"] if row["role"] == "tool"]
+        feedback = _tool_feedback(wire)
         if not feedback:
             return tool_call("verifier", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
         if feedback[-1]["tool_call_id"] == "verifier":
@@ -119,10 +170,9 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
 
     calls.scripted_reply = reply
     calls.http_failure = lambda wire: (400, "context_length_exceeded") if any(
-        row.get("tool_call_id") == "verifier" for row in wire["messages"]
+        row["tool_call_id"] == "verifier" for row in _tool_feedback(wire)
     ) else None
     base = ["--config", str(config), "run", "--engine", "lite", "--no-tui"]
-    model = _OPENAI_MODEL if provider == "openai" else f"{provider}-fixture"
     start = [*base, "--record-turns", "--session", "owner", "--provider", provider, "--model", model]
     if budget:
         start.extend(["--budget", budget])
@@ -155,21 +205,31 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
     [turn] = journal.streams(workspace, "coding")
     report = inspect_context_recovery(journal, workspace, "owner", "owner", turn["id"])
     assert "Context retry · prepared · shortened tool feedback · 1 result" in report
+    assert ("Responses API" in report) is responses
     assert (root / "checks").read_text() == "once\n"
     calls.http_failure = None
     monkeypatch.setattr(session, "PromptSession", _ExitPrompt)
     monkeypatch.setattr(reactive_compaction, "_candidate", AsyncMock(side_effect=AssertionError("Repeated compaction")))
     assert "Verified without repeating the check." in " ".join(run([*base, "--resume-turn", turn["id"]]).split())
-    [(_, retry), (_, followup)] = calls
+    [(retry_path, retry), (followup_path, followup)] = calls
     original = json.loads(rejected.read_text())
     assert original["model"] == retry["model"]
-    assert original["messages"][-3] == retry["messages"][-3]
-    assert original["messages"][-2]["tool_call_id"] == retry["messages"][-2]["tool_call_id"] == "verifier"
-    assert len(retry["messages"][-2]["content"]) < len(original["messages"][-2]["content"])
-    assert followup["messages"][-2]["tool_call_id"] == "page"
+    if responses:
+        assert retry_path == followup_path == "/v1/responses"
+        assert original["instructions"] == retry["instructions"]
+        assert [row for row in original["input"] if row.get("type") == "function_call"] == [
+            row for row in retry["input"] if row.get("type") == "function_call"
+        ]
+    else:
+        assert original["messages"][-3] == retry["messages"][-3]
+    [before], [after] = _tool_feedback(original), _tool_feedback(retry)
+    assert before["tool_call_id"] == after["tool_call_id"] == "verifier"
+    assert len(after["content"]) < len(before["content"])
+    assert _tool_feedback(followup)[-1]["tool_call_id"] == "page"
     assert (root / "checks").read_text() == "once\n"
     status = _command(["turn", "show", turn["id"]])
     assert status["closed"] and status["context_retry"]["feedback_calls"] == 1
+    assert status["last_context_rejection"]["rejection"].get("api") == ("responses" if responses else None)
     if budget:
         charges = _command(["budget", "show", budget, "--attempts"])["attempts"]
         assert [charge["state"] for charge in charges] == ["settled", "unknown", "settled", "settled"]

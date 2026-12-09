@@ -1,5 +1,7 @@
 """Public labels for recorded context retry stops."""
 
+from dataclasses import asdict
+
 RETRY_EXHAUSTED = "The recorded turn exhausted its context retry"
 REQUEST_CHANGED = "The coding request changed after the context rejection"
 MANDATORY_INPUT_OVERFLOW = "The context retry still exceeded mandatory input"
@@ -16,6 +18,11 @@ _LABELS = {
     "mandatory_input_overflow": "Mandatory input still exceeds the window",
     "retry_refused": "Retry refused before dispatch",
 }
+
+
+def record_context_rejection(receipt):
+    serialize = getattr(receipt, "record", None)
+    return serialize() if callable(serialize) else asdict(receipt)
 
 
 def project_context_retry_stop(code, reason, *, not_sent):

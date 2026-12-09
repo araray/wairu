@@ -373,6 +373,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             if body.get("request_not_sent") is True:
                 entry["request_not_sent"] = True
             if isinstance(rejection := body.get("rejection"), dict):
+                if rejection.get("api") == "responses":
+                    entry["context_api"] = "responses"
                 measured = {key: rejection[key] for key in (
                                 "input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit",
                             )
@@ -981,6 +983,8 @@ def format_timeline_entry(entry):
             "Estimated native input limit before send" if "input_limit" in entry.get("context_rejection", {})
             else "Native image limit before send"
         )
+    if entry.get("context_api") == "responses":
+        label += " · Responses API"
     if phase := entry.get("worker_synthesis"):
         label = {
             "tool_limit": "Tools-disabled final answer",

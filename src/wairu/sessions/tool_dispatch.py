@@ -48,6 +48,7 @@ from collections.abc import Iterable
 from contextlib import aclosing, contextmanager, nullcontext
 
 from wairu.sessions.stream_idle import DEFAULT_STREAM_IDLE_SECONDS
+from wairu.sessions.context_retry_evidence import record_context_rejection
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -5879,7 +5880,8 @@ class ToolDispatcher:
                         raise UnsettledTurn("history_changed", str(exc)) from exc
                 if reactive and isinstance(exc, ContextRequestRejected):
                     await receipts.add(
-                        "attempt.context_rejected", attempt, step=step, request=request, rejection=asdict(exc.receipt),
+                        "attempt.context_rejected", attempt, step=step, request=request,
+                        rejection=record_context_rejection(exc.receipt),
                         **({"request_not_sent": True} if getattr(exc, "request_not_sent", False) else {}),
                     )
                     continue

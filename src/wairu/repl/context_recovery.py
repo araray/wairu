@@ -134,7 +134,8 @@ def _turn_rows(turn):
         proof = rejected["rejection"]
         label = "Local image limit · request not sent" if rejected.get("request_not_sent") else "Provider rejected context"
         route = f"{_text(proof.get('instance'))}:{_text(proof.get('model'))}"
-        yield f"{label} · {route} · step {rejected['step'] + 1} · receipt {rejected['sequence']}"
+        api = " · Responses API" if proof.get("api") == "responses" else ""
+        yield f"{label} · {route}{api} · step {rejected['step'] + 1} · receipt {rejected['sequence']}"
         counts = _counts(proof, ("input_tokens", "estimated input tokens"), ("context_window", "window"),
                          ("input_bytes", "input bytes"), ("image_count", "images"), ("image_encoded_bytes", "image bytes"))
         if counts:

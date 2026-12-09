@@ -13,6 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.sessions.batch_patch import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.context_retry_evidence import record_context_rejection
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
@@ -1494,7 +1495,7 @@ async def run_darwin_worker(dispatcher, receipts):
             can_retry = bool(request.reduced_history_prompt) and rejection is None
             await receipts.add(
                 "attempt.context_rejected", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
-                rejection=asdict(exc.receipt), retry_history=can_retry,
+                rejection=record_context_rejection(exc.receipt), retry_history=can_retry,
                 **({"request_not_sent": True} if exc.request_not_sent else {}),
             )
             if not can_retry:
