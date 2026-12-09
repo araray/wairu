@@ -8,7 +8,8 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.patch_files import write_revision
 from wairu.plugins.text_edits import byte_revision
-from wairu.sessions.council_spec_draft import draft_metadata, parse_spec_draft_selector, read_spec_draft
+from wairu.sessions.council_spec_draft import draft_metadata, read_spec_draft
+from wairu.sessions.council_swarm_draft import parse_draft_selector
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.tower import Tower
 from wairu.sessions.tower_landing import (
@@ -110,7 +111,7 @@ def guard_reconciled_task(journal, cwd, settings, receipt):
 def reconcile_task(journal, cwd: Path, settings, selector, *, landing_digest=None, apply=None):
     cwd = cwd.resolve()
     workspace = str(cwd)
-    batch, member, generation, result_seq = parse_spec_draft_selector(selector)
+    batch, member, generation, result_seq = parse_draft_selector(selector)
     stream = _stream_for_digest(apply) if apply is not None else None
     worktrees = Worktrees(journal, cwd)
     with worktrees.coordinator.claim():
