@@ -15,6 +15,7 @@ _HOST_ATTEMPT = {"attempt.started", *_HOST_ENDINGS}
 _LABELS = {
     "model_request": "Host model requests",
     "first_stream_text": "First streamed text",
+    "reply_to_tool_proposal": "Model return to first tool proposal",
     "provider_adapter": "Provider attempts from adapter entry",
     "scheduled_adapter": "Scheduled buffered adapter windows",
     "schedule_release": "Provider schedule releases",
@@ -49,6 +50,7 @@ class TraceTiming:
         self.clock_invalid = False
         self.opening = self.closing = None
         self.host, self.provider, self.tools = {}, {}, {}
+        self.first_tool_proposals = {}
         self.accounting_lookups, self.accounting_recoveries = [], {}
 
     def observe(self, row):
@@ -84,6 +86,8 @@ class TraceTiming:
                 _record_once(group, "first_stream_text", sample)
         elif (call := observed_call(row)) is not None:
             self.tools.setdefault(call, ToolTraceCall(call)).observe(row, self.gaps)
+            if kind == "call.proposed" and type(attempt := row.get("attempt")) is int and attempt > 0:
+                self.first_tool_proposals.setdefault(attempt, boundary)
 
     def _accounting_lookup(self, row, boundary):
         request, elapsed = row["journal_seq"], row["lookup_ns"]
@@ -118,6 +122,14 @@ class TraceTiming:
                 groups["first_stream_text"].append((f"Host attempt {attempt}", text))
         if not groups["first_stream_text"]:
             del groups["first_stream_text"]
+        for attempt, proposal in self.first_tool_proposals.items():
+            if attempt in self.host:
+                group = self.host[attempt]
+                span = (observed_interval(group.get("attempt.returned"), proposal)
+                        if _closed_window(group, "attempt.started", _HOST_ENDINGS) else None)
+                groups["reply_to_tool_proposal"].append((f"Host attempt {attempt}", span))
+        if not groups["reply_to_tool_proposal"]:
+            del groups["reply_to_tool_proposal"]
         for number, row in enumerate(self.provider.values(), 1):
             reference = f"Provider attempt {number}"
             interval = _closed_window(row, "adapter_entered", ("finished",))

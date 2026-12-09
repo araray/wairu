@@ -369,6 +369,36 @@ def test_trace_timing_counts_overlapping_windows_and_explicit_gaps(tmp_path):
         inspect_trace_timing(path)
 
 
+def test_trace_timing_pairs_model_return_with_the_first_observed_tool_proposal(tmp_path):
+    from wairu.sessions.trace_timing import format_trace_timing, inspect_trace_timing
+
+    base = {"schema": "wairu.trace.v3", "run": "a" * 32}
+    rows = [
+        (1, 0, "run.started", {}),
+        (2, 10, "attempt.started", {"attempt": 1}),
+        (3, 20, "attempt.returned", {"attempt": 1}),
+        (4, 50, "call.proposed", {"attempt": 1, "call": 1, "tool": "read_file_lines"}),
+        (5, 60, "call.proposed", {"attempt": 1, "call": 2, "tool": "read_file_lines"}),
+        (6, 70, "attempt.started", {"attempt": 2}),
+        (7, 80, "attempt.returned", {"attempt": 2}),
+        (9, 100, "call.proposed", {"attempt": 2, "call": 3, "tool": "read_file_lines"}),
+        (10, 110, "run.closed", {"dropped": 1}),
+    ]
+    path = tmp_path / "proposal.jsonl"
+    path.write_text("".join(
+        json.dumps({**base, "seq": seq, "elapsed_ns": ms * 1_000_000, "kind": kind, **fields}) + "\n"
+        for seq, ms, kind, fields in rows
+    ))
+
+    report = inspect_trace_timing(path)
+    phase = report["categories"]["reply_to_tool_proposal"]
+    assert phase["measured"] == phase["unmeasured"] == 1
+    assert phase["wall_ns"] == phase["sum_ns"] == 30_000_000
+    [first] = phase["longest"]
+    assert first["reference"] == "Host attempt 1" and first["end_ns"] == 50_000_000
+    assert "Model return to first tool proposal · 30.0 ms wall" in format_trace_timing(report)
+
+
 @pytest.mark.parametrize(("scope", "basis", "error"), [
     ({"participant": "seat", "seat": 1}, {}, "admission boundary"),
     ({"round": 3}, {}, "different source round"),

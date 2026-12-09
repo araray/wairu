@@ -4841,7 +4841,10 @@ private capture into model requests, time to first streamed text, provider
 adapter time, approval waits, and tool invocations. The wall time merges
 overlapping windows, while combined time adds each measured duration. First
 text timing in a private capture requires a closing observation for that
-request. OpenRouter accounting timing shows the duration of individual lookups
+request. When a model returns a tool call, the timing report measures the
+interval from the model return to the first observed tool proposal in the
+same attempt. This window sits before the separate approval wait. OpenRouter
+accounting timing shows the duration of individual lookups
 and the interval from a pending dispatch lookup to a successful recovery lookup
 in the same capture. Recovery that spans files has no single measured interval.
 The report surfaces unmeasured windows and time
