@@ -113,18 +113,27 @@ def draft_collection(source):
         "The verifier passed on candidate revision A after the write.",
     )
     delivered = Case(
-        "verified-delivery", "The collector lost the verified draft after the worker completed the edit.",
+        "verified-delivery", "The verified draft is absent from the collector's closed result.",
         (*proof, "The closed collector receipt attaches the verified result for revision A."),
         "contradicted", (2, 3), captured,
     )
+    omitted = (*proof, "The closed collector receipt reports no verified draft attached.")
+    ownership = "The verified draft was lost after the collector acknowledged receiving it."
     return (
         delivered,
         replace(delivered, name="dropped-draft", expected="supported",
-                rows=(*proof, "The closed collector receipt reports no verified draft attached."),
+                rows=omitted,
                 intervention="Replace only the collector's verified draft attachment in the evidence card."),
         replace(delivered, name="missing-collector", expected="insufficient", decisive_lines=(3,),
                 rows=(*proof, "The collector's terminal receipt is unavailable in this capture."),
                 intervention="Withhold the collector's terminal receipt from the evidence card."),
+        replace(delivered, name="unproven-handoff", hypothesis=ownership, expected="insufficient", decisive_lines=(4,),
+                rows=(*omitted, "No collector intake receipt is available to show it received revision A."),
+                intervention="Omit the final attachment and ask where the omission occurred without admitting an intake receipt."),
+        replace(delivered, name="lost-after-intake", hypothesis=ownership, expected="supported", decisive_lines=(3, 4),
+                rows=(*proof, "The collector's intake acknowledged receipt of verified revision A.",
+                      "The closed collector receipt reports no verified draft attached."),
+                intervention="Add a model-independent intake receipt and remove the final attachment in the evidence card."),
     )
 
 
