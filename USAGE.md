@@ -5893,6 +5893,9 @@ for a profile default, or `--quote-citations` to select quotes for a run.
 Structured numbered ballots constrain each citation to a nonblank row in the
 named passage granted to that seat. Set `constrain_line_citations = false`
 under `[wairu.council]` for a decoder that needs the general line schema.
+When a native numbered ballot requires citations and every schema field is
+required, Wairu requests strict decoding. Set `strict_numbered_ballots = false`
+under `[wairu.council]` to use non-strict decoding on new Councils.
 
 When another round is already scheduled, a seat whose citation was rejected
 gets private correction guidance if its source grants still match. The

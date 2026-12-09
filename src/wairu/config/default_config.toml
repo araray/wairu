@@ -507,6 +507,8 @@ ballot_max_citations = 0
 line_citations = false
 # With structured numbered ballots, constrain each citation to its admitted passage.
 constrain_line_citations = true
+# Use strict decoding for native numbered ballots when every field is required.
+strict_numbered_ballots = true
 # Bind a structured private consultation citation to the exact nonblank rows in its passage.
 constrain_finding_lines = false
 # Let structured consultation findings quote only literal spans of the admitted question.

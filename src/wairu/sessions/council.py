@@ -350,7 +350,8 @@ def council_parallelism(value=None, *, settings=None):
 
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
-                              constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None,
+                              constrain_line_citations=None, strict_numbered_ballots=None,
+                              reserve_output_context=None, prior_ballot_field_bytes=None,
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
                               include_prior_citation_feedback=None, citation_feedback_version=None,
@@ -391,6 +392,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         # Journal replay also calls this function. An older admission without
         # the explicit setting must keep its original decoder schema.
         constrain = settings is not None and configured["constrain_line_citations"]
+    if strict_numbered_ballots is None:
+        strict_numbered_ballots = settings is not None and configured["strict_numbered_ballots"]
     if constrain_finding_lines is None:
         constrain_finding_lines = settings is not None and configured["constrain_finding_lines"]
     if constrain_question_quotes is None:
@@ -434,7 +437,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         raise ValueError("Council token limits must be positive integers")
     if any(type(value) is not bool for value in (
         count, preflight, lines, constrain, reserve, tally, deduplicate, fit_model, quote_array, correct_entries,
-        feedback, output_feedback, constrain_finding_lines, constrain_question_quotes,
+        feedback, output_feedback, constrain_finding_lines, constrain_question_quotes, strict_numbered_ballots,
     )):
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
@@ -448,6 +451,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"fit_model_output": True} if fit_model else {}),
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
+            **({"strict_numbered_ballots": True} if structured and lines and strict_numbered_ballots else {}),
             **({"constrain_finding_lines": True} if structured and constrain_finding_lines else {}),
             **({"constrain_question_quotes": True} if structured and constrain_question_quotes else {}),
             **({"verified_reply_max_bytes": verified_reply_max_bytes} if verified_reply_max_bytes else {}),
@@ -491,7 +495,7 @@ def _admit_ballot_routes(llm, seats, policy):
         if names:
             return {**policy, "structured_ballots": names}
         schema_options = {
-            "structured_ballots", "constrain_line_citations", "constrain_finding_lines",
+            "structured_ballots", "constrain_line_citations", "strict_numbered_ballots", "constrain_finding_lines",
             "constrain_question_quotes", "require_quote_citation_array",
         }
         return {key: value for key, value in policy.items() if key not in schema_options}
@@ -994,7 +998,7 @@ def _ballot(
 
 def _ballot_response_format(options, source_ids, *, with_requests, can_assess, line_citations=False,
                             require_citations=False, line_entries=None, require_quote_citation_array=False,
-                            ballot_field_chars=0, ballot_max_citations=0):
+                            ballot_field_chars=0, ballot_max_citations=0, strict_numbered_ballots=False):
     string = {"type": "string"}
 
     def object_schema(properties, required):
@@ -1038,9 +1042,14 @@ def _ballot_response_format(options, source_ids, *, with_requests, can_assess, l
     if require_citations and source_ids and (line_citations or require_quote_citation_array):
         # An abstention can still provide an empty array.
         required.insert(-1, "citations")
+    # Strict schemas need every property to be required. Numbered citations
+    # have no optional offset field, and evidence requests remain optional.
+    strict = len(properties) == len(_BALLOT_EXPLANATIONS) + 1 or (
+        strict_numbered_ballots and line_citations and set(properties) == set(required)
+    )
     return {"type": "json_schema", "json_schema": {
         "name": "wairu_council_ballot_v1",
-        "strict": len(properties) == len(_BALLOT_EXPLANATIONS) + 1,
+        "strict": strict,
         "schema": object_schema(properties, required),
     }}
 
@@ -1654,6 +1663,7 @@ async def deliberate(
     structured_ballots: bool | str | list[str] | None = None,
     line_citations: bool | None = None,
     constrain_line_citations: bool | None = None,
+    strict_numbered_ballots: bool | None = None,
     constrain_finding_lines: bool | None = None,
     constrain_question_quotes: bool | None = None,
     verified_reply_max_bytes: int | None = None,
@@ -1815,7 +1825,8 @@ async def deliberate(
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
-        constrain_line_citations, constrain_finding_lines, constrain_question_quotes, reserve_output_context,
+        constrain_line_citations, strict_numbered_ballots, constrain_finding_lines, constrain_question_quotes,
+        reserve_output_context,
         verified_reply_max_bytes,
         prior_ballot_field_bytes, include_prior_ballot_tally,
         include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback,
@@ -1829,6 +1840,7 @@ async def deliberate(
                          council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                    context_preflight, structured_ballots, line_citations,
                                                    constrain_line_citations=constrain_line_citations,
+                                                   strict_numbered_ballots=strict_numbered_ballots,
                                                    constrain_finding_lines=constrain_finding_lines,
                                                    constrain_question_quotes=constrain_question_quotes,
                                                    verified_reply_max_bytes=verified_reply_max_bytes,
@@ -2687,6 +2699,7 @@ async def deliberate(
                             require_quote_citation_array=generation_policy.get("require_quote_citation_array", False),
                             ballot_field_chars=ballot_field_chars,
                             ballot_max_citations=ballot_max_citations,
+                            strict_numbered_ballots=generation_policy.get("strict_numbered_ballots", False),
                         )
                 if memory_changed:
                     reply = {"requested": seat.target, "resolved": None, "usage": None, "status": "memory_changed"}

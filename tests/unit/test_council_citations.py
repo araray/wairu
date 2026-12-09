@@ -309,10 +309,12 @@ def test_new_generation_options_are_canonical_only_when_admitted():
     new = council_generation_policy(structured_ballots=True, line_citations=True, settings={})
     disabled = council_generation_policy(structured_ballots=True, line_citations=True, settings={
         "constrain_line_citations": False, "reserve_output_context": False, "include_prior_ballot_tally": False,
+        "strict_numbered_ballots": False,
         "include_prior_citation_feedback": False, "deduplicate_citations": False, "verified_reply_max_bytes": 0,
         "include_prior_output_feedback": False, "stop_on_transport_failure": False,
     }, fit_model_output=False)
     assert new == {**legacy, "constrain_line_citations": True, "reserve_output_context": True,
+                   "strict_numbered_ballots": True,
                    "include_prior_ballot_tally": True, "include_prior_citation_feedback": True, "citation_feedback_version": 2,
                    "deduplicate_citations": True, "fit_model_output": True, "verified_reply_max_bytes": reply_limit,
                    "include_prior_output_feedback": True, "stop_on_transport_failure": True}
@@ -320,6 +322,26 @@ def test_new_generation_options_are_canonical_only_when_admitted():
     assert "reserve_output_context" not in council_generation_policy(context_preflight=False, settings={})
     assert council_generation_policy(**legacy) == legacy
     assert council_generation_policy(**new) == new
+
+
+@pytest.mark.parametrize(("pinned", "with_requests", "numbered", "required", "strict"), [
+    (True, False, True, True, True),
+    (False, False, True, True, False),
+    (True, True, True, True, False),
+    (True, False, True, False, False),
+    (True, False, False, True, False),
+])
+def test_strict_native_ballot_requires_a_pinned_numbered_schema(pinned, with_requests, numbered, required, strict):
+    fmt = _ballot_response_format(
+        ["Ship"], ["page"], with_requests=with_requests, can_assess=False,
+        line_citations=numbered, require_citations=required, require_quote_citation_array=True,
+        strict_numbered_ballots=pinned,
+    )["json_schema"]
+    assert fmt["strict"] is strict
+    if strict:
+        assert "citations" in fmt["schema"]["required"]
+        item = fmt["schema"]["properties"]["citations"]["items"]
+        assert set(item["required"]) == set(item["properties"]) == {"field", "entry_id", "line"}
 
 
 def test_council_model_cap_leaves_room_for_reasoning_and_answer():
