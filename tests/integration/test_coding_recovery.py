@@ -1423,7 +1423,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 else:
                     name = "read_tool_output"
                     schema = next(t.parameters for t in tools if t.name == name)
-                    assert set(schema["properties"]) == {"artifact_id", "offset", "limit"}
+                    assert set(schema["properties"]) == {"artifact_id", "offset", "limit", "find"}
                     assert schema["properties"]["limit"]["maximum"] == 4096 and not schema["additionalProperties"]
                     artifact_id = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", last.content)[1]
                     if reader_case == "compact":
@@ -1434,10 +1434,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     args = {"artifact_id": foreign_id or artifact_id, "offset": 6013, "limit": 4}
             else:
                 assert reader_case and names[-1] == "read_tool_output"
-                if reader_case == "revoke":
-                    assert "access was withdrawn" in last.content
-                elif reader_case == "foreign":
-                    assert "not linked to a settled result in this turn" in last.content
+                if reader_case in {"revoke", "foreign"}:
+                    assert "Tool read_tool_output failed while executing." in last.content
                 else:
                     page = json.loads(last.content)
                     assert page["stream"] == "stdout" and page["encoding"] == "base64"

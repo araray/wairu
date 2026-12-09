@@ -1529,7 +1529,10 @@ a system restart. Run `wairu turn clean-output` for an immediate sweep in the
 current workspace.
 
 New recorded turns can also advertise `read_tool_output` to the model when its
-current persona allows both that reader and `run_command`. The reader accepts
+current persona allows both that reader and `run_command`. Native feedback
+and flattened coding feedback both include the artifact reference while the
+reader is callable. In a flattened batch it appears in the matching shell
+result. The reader accepts
 an artifact ID and a byte range of up to 4 KiB. It can read artifacts from the
 current turn and from that turn's admitted handoff when the footer grants them.
 It returns a continuation offset plus UTF-8 text or base64 for a binary range.

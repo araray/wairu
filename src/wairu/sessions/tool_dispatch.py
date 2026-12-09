@@ -1952,6 +1952,7 @@ def format_tool_results_as_message(
     continuation: Optional[str] = None,
     *,
     include_error_code: bool = False,
+    output_reader: bool = False,
 ) -> str:
     """Format tool execution results into a user-message string.
 
@@ -1971,6 +1972,7 @@ def format_tool_results_as_message(
             #4 — no unconditional constant append).  ``None`` appends
             nothing (bare formatting).
         include_error_code: Include the recorded host classification in failure text.
+        output_reader: Include retained output references when the reader is callable.
 
     Returns:
         Formatted string describing all tool results.
@@ -1990,6 +1992,8 @@ def format_tool_results_as_message(
                 status = "detached"
             parts.append(f"=== {tool_name} {status} ===")
             result_str = _format_result_value(tool_name, result)
+            if output_reader:
+                result_str = _append_output_references(result_str, tr.get("output_artifacts", {}))
             parts.append(result_str)
             parts.append(f"=== end of {tool_name} output ===")
         else:
@@ -2040,17 +2044,20 @@ def format_tool_result_content(tool_result: dict[str, Any], *, include_error_cod
     return f"Error: {prefix}{tool_result.get('error') or 'unknown error'}"
 
 
-def _format_paired_flat_feedback(calls, results, continuation, *, include_error_code):
+def _format_paired_flat_feedback(calls, results, continuation, *, include_error_code, output_reader):
     if len(calls) != len(results):
         raise UnsettledTurn("tool_feedback_mismatch", "A tool batch must have one result per call")
     exchanges = []
     for call, result in zip(calls, results):
         if call["id"] != result["call_id"] or call["name"] != result["tool_name"]:
             raise UnsettledTurn("tool_feedback_mismatch", "Tool feedback differs from its original call")
+        content = format_tool_result_content(result, include_error_code=include_error_code)
+        if output_reader:
+            content = _append_output_references(content, result.get("output_artifacts", {}))
         exchanges.append({
             "call_id": call["id"], "tool": call["name"], "arguments": call["arguments"],
             "ok": tool_outcome_ok(call["name"], result),
-            "content": format_tool_result_content(result, include_error_code=include_error_code),
+            "content": content,
         })
     payload = json.dumps(exchanges, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return f"Tool call results in proposal order (JSON):\n{payload}\n\n{continuation}"
@@ -2899,7 +2906,7 @@ class ToolDispatcher:
     def _output_reader(self, receipts: CodingReceipts | None, entries: list) -> RecordedOutputReader | None:
         if not receipts or not receipts.output_reader_enabled:
             return None
-        allowed = self._output_reader_guard(entries)
+        allowed = self._output_reader_guard(entries, allow_flat=receipts.flat_output_reader_enabled)
         return RecordedOutputReader(receipts, allowed) if allowed else None
 
     def _can_bind_saved_text_reader(self, entries):
@@ -3006,8 +3013,11 @@ class ToolDispatcher:
         entries = self._aggregate_tools(local_only=True)
         return EDITOR_READER_VERSION if self._editor_line_reader(entries, workspace) else None
 
-    def _output_reader_guard(self, entries: list) -> Callable[[], bool] | None:
-        if not self._retains_tool_requests():
+    def _uses_paired_flat_feedback(self) -> bool:
+        return self.coding_loop and self._tool_role_mode != "legacy" and not self.supports_native_tool_feedback()
+
+    def _output_reader_guard(self, entries: list, *, allow_flat: bool) -> Callable[[], bool] | None:
+        if not (self._retains_tool_requests() or allow_flat and self._uses_paired_flat_feedback()):
             return None
         if any(tool.name == OUTPUT_READER_TOOL for tool, _ in entries):
             return None
@@ -3177,7 +3187,7 @@ class ToolDispatcher:
         if recorded and (editor_reader := self._editor_line_reader(entries, workspace)):
             entries.append((editor_reader.definition(), None))
         if recorded and not planning:
-            if self._output_reader_guard(entries):
+            if self._output_reader_guard(entries, allow_flat=not (handoff or automatic_handoff)):
                 entries.append((RecordedOutputReader.tool_definition(
                     RecordedOutputReader.read, handoff=bool(handoff or automatic_handoff), searchable=True,
                 ), None))
@@ -3863,8 +3873,7 @@ class ToolDispatcher:
         include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, *FLAT_TOOL_REPAIR_POLICIES)
         repair_flat_proposal = (self.coding_loop and host_validation_policy in FLAT_TOOL_REPAIR_POLICIES
                                 and not self.supports_native_tool_feedback())
-        paired_flat_feedback = (self.coding_loop and self._tool_role_mode != "legacy"
-                                and not self.supports_native_tool_feedback())
+        paired_flat_feedback = self._uses_paired_flat_feedback()
         start = 0
         output_redraft_policy = receipts.opened.get("output_limit_redraft") if receipts else None
         output_redraft = output_redraft_policy in OUTPUT_LIMIT_REDRAFT_POLICIES
@@ -4979,11 +4988,9 @@ class ToolDispatcher:
                     _with_literal_edit_feedback(receipts, _round, calls_by_id[result["call_id"]], result)
                     for result in round_results
                 ]
+            reader_callable = bool(output_reader and any(tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or ()))
             feedback_messages = self._build_tool_feedback_messages(
-                tool_calls, feedback_results, output_reader=bool(output_reader and any(
-                    tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
-                )),
-                include_error_code=include_error_code,
+                tool_calls, feedback_results, output_reader=reader_callable, include_error_code=include_error_code,
             )
             if feedback_messages is not None and self._context_window is not None:
                 feedback_messages[0] = self._windowed_tool_request(feedback_messages[0], raw_response, response_text)
@@ -5056,13 +5063,16 @@ class ToolDispatcher:
                     continuation += f"\n\n{check_hint}"
             if check_after_rejection:
                 continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
+            flat_output_references = paired_flat_feedback and reader_callable
             if paired_flat_feedback and len(tool_calls) > 1:
                 results_text = _format_paired_flat_feedback(
                     tool_calls, feedback_results, continuation, include_error_code=include_error_code,
+                    output_reader=flat_output_references,
                 )
             else:
                 results_text = format_tool_results_as_message(
                     feedback_results, continuation=continuation, include_error_code=include_error_code,
+                    output_reader=flat_output_references,
                 )
             if feedback_messages is not None:
                 request_text = continuation

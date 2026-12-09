@@ -76,11 +76,11 @@ from wairu.sessions.coding_program_contract import (
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
     CODING_RECEIPT_VERSION,
+    FLAT_SEARCH_OUTPUT_READER_VERSION,
     GRIMOIRE_SKILLDOC_PROFILE,
     HEADLESS_ROUTE_TURN_VERSION,
     HEADLESS_TASK_CONTEXT_TURN_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
-    SEARCH_OUTPUT_READER_VERSION,
     SHELL_OUTPUT_EXCERPT_VERSION,
     STRUCTURED_CODING_VERSIONS,
     CodingReceipts,
@@ -986,7 +986,7 @@ def print_command(
                         **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
                         **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
                         **({"headless_retry_idle_once": True} if headless_retry_idle_once else {}),
-                        **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
+                        **({"output_reader": FLAT_SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
                             "mcp_output": MCP_OUTPUT_VERSION}
                            if CODING_RECEIPT_VERSION > 1 else {}),

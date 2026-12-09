@@ -23,15 +23,23 @@ from wairu.cli import app
 
 install_read_gates()
 if os.getenv("WAIRU_FIXTURE_LEGACY_FLAT") == "1":
+    from wairu.sessions.coding_receipts import CodingReceipts, SEARCH_OUTPUT_READER_VERSION
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     initialize = ToolDispatcher.__init__
+    add_receipt = CodingReceipts.add
 
     def legacy_flat(self, *args, **kwargs):
         assert kwargs.get("tool_role") == "off"
         initialize(self, *args, **{**kwargs, "tool_role": "legacy"})
 
+    async def legacy_opening(self, kind, key, **body):
+        if kind == "turn.opened" and "output_reader" in body:
+            body["output_reader"] = SEARCH_OUTPUT_READER_VERSION
+        await add_receipt(self, kind, key, **body)
+
     ToolDispatcher.__init__ = legacy_flat
+    CodingReceipts.add = legacy_opening
 app()
 """
 
@@ -201,6 +209,11 @@ async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, 
     if mode != "auto":
         key = final.call_key(0, "edit")
         assert final.approvals[key]["approved"] is False and key not in final.effects
+        catalogs = [
+            {tool["function"]["name"] for tool in exchange["body"].get("tools") or ()}
+            for exchange in model.requests
+        ]
+        assert any("read_tool_output" in names for names in catalogs) is (mode == "off")
 
 
 async def test_tool_hooks_keep_builtin_reads_serial(plan_host, request):
@@ -242,3 +255,68 @@ async def test_tool_hooks_keep_builtin_reads_serial(plan_host, request):
     final = await asyncio.to_thread(_turn, workspace, session)
     assert len(final.results) == 2 and all(effect["proof"] is None for effect in final.effects.values())
     assert final.result_sequences[final.call_key(0, "first")] < final.effect_sequences[final.call_key(0, "second")]
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batched"])
+async def test_flat_feedback_reopens_the_shell_output(plan_host, batch):
+    workspace, connect, model, transport, command, _ = plan_host
+    config = Path(command[2])
+    config.write_text(config.read_text().replace(
+        "[wairu.protocol]\n", '[wairu.protocol]\ntool_role="off"\n',
+    ) + "\n[wairu.plugins.shell]\nmax_output=2400\n")
+    marker = "CHECKPOINT NEEDS REPAIR"
+    (workspace / "check.py").write_text(
+        "with open('check.count', 'a') as count:\n    count.write('run\\n')\n"
+        f"print('a' * 30000 + '\\n{marker}\\n' + 'z' * 30000)\nraise SystemExit(7)\n"
+    )
+    shell = ("check", "run_command", {"command": "python check.py"})
+    recovered = []
+
+    def answer(body):
+        messages = body["messages"]
+        names = {tool["function"]["name"] for tool in body.get("tools") or ()}
+        if transport.TITLE in json.dumps(messages) and not names:
+            return "Retained shell output fixture"
+        assert not any(message["role"] == "tool" for message in messages)
+        query = messages[-1]["content"]
+        if query == prompt:
+            return [shell, ("read", "read_file_lines", {"path": "answer.py"})] if batch else shell
+        if "match_start" in query:
+            rows = json.loads(query.split("\n", 2)[1])
+            assert [(row["call_id"], row["ok"]) for row in rows] == [("recover", True), ("foreign", False)]
+            page = json.loads(rows[0]["content"])
+            assert (page["match_start"], page["match_end"]) == (30001, 30001 + len(marker))
+            assert marker in page["data"] and len(page["data"]) == 128
+            assert "Tool read_tool_output failed while executing." in rows[1]["content"]
+            recovered.append(page["artifact_id"])
+            return "I found the checkpoint diagnostic in the retained log."
+        assert "read_tool_output" in names
+        if batch:
+            rows = json.loads(query.split("\n", 2)[1])
+            assert [row["call_id"] for row in rows] == ["check", "read"]
+            assert not rows[0]["ok"] and rows[1]["ok"]
+            assert "Use read_tool_output" not in rows[1]["content"]
+            feedback = rows[0]["content"]
+        else:
+            feedback = query
+        assert "Exit code: 7" in feedback and marker not in feedback and len(feedback) < 3500
+        artifact_id = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", feedback)[1]
+        return [
+            ("recover", "read_tool_output", {"artifact_id": artifact_id, "find": marker, "limit": 128}),
+            ("foreign", "read_tool_output", {"artifact_id": "0" * 32, "limit": 128}),
+        ]
+
+    prompt = "Run the check and recover the diagnostic from the middle of its retained output."
+    model.answer = answer
+    editor = EditorClient(workspace)
+    async with connect(editor) as (connection, _):
+        session = await _new(connection, workspace)
+        assert (await _prompt(connection, session, prompt)).stop_reason == "end_turn"
+
+    turn = await asyncio.to_thread(_turn, workspace, session)
+    assert recovered == [turn.results[turn.call_key(0, "check")]["result"]["output_artifacts"]["stdout"]["artifact_id"]]
+    foreign = turn.results[turn.call_key(1, "foreign")]["result"]
+    assert not foreign["success"] and foreign["result"] is None
+    assert [permission.title for permission in editor.permissions] == ["run_command"]
+    assert (workspace / "check.count").read_text() == "run\n"

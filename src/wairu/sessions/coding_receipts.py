@@ -249,8 +249,9 @@ OUTPUT_READER_VERSION = 1
 HANDOFF_OUTPUT_READER_VERSION = 2
 SEARCH_OUTPUT_READER_VERSION = 3
 HANDOFF_SEARCH_OUTPUT_READER_VERSION = 4
+FLAT_SEARCH_OUTPUT_READER_VERSION = 5
 _HANDOFF_OUTPUT_READERS = (HANDOFF_OUTPUT_READER_VERSION, HANDOFF_SEARCH_OUTPUT_READER_VERSION)
-_SEARCH_OUTPUT_READERS = (SEARCH_OUTPUT_READER_VERSION, HANDOFF_SEARCH_OUTPUT_READER_VERSION)
+_SEARCH_OUTPUT_READERS = (SEARCH_OUTPUT_READER_VERSION, HANDOFF_SEARCH_OUTPUT_READER_VERSION, FLAT_SEARCH_OUTPUT_READER_VERSION)
 _OUTPUT_READERS = (OUTPUT_READER_VERSION, HANDOFF_OUTPUT_READER_VERSION, *_SEARCH_OUTPUT_READERS)
 OUTPUT_READER_TOOL = "read_tool_output"
 SHELL_OUTPUT_EXCERPT_VERSION = 1
@@ -3470,7 +3471,8 @@ class CodingReceipts(JournalWriter):
                if "plan_policy" not in body and "response_schema" not in body else {}),
             parent_session=self.parent, before_insert=require_idle,
             output_reader=(HANDOFF_SEARCH_OUTPUT_READER_VERSION
-                           if (pin or body.get("compaction")) and "plan_policy" not in body else SEARCH_OUTPUT_READER_VERSION),
+                           if (pin or body.get("compaction")) and "plan_policy" not in body
+                           else FLAT_SEARCH_OUTPUT_READER_VERSION),
             shell_output_excerpt=SHELL_OUTPUT_EXCERPT_VERSION,
             mcp_output=MCP_OUTPUT_VERSION,
             **({"swarm_result_reader": True, "default_swarm_reviews": True} if "plan_policy" not in body else {}),
@@ -4508,6 +4510,10 @@ class CodingReceipts(JournalWriter):
         return self.step_scoped and self.opened.get("output_reader") in _OUTPUT_READERS
 
     @property
+    def flat_output_reader_enabled(self) -> bool:
+        return self.opened.get("output_reader") == FLAT_SEARCH_OUTPUT_READER_VERSION
+
+    @property
     def shell_output_excerpt(self) -> bool:
         return self.opened.get("shell_output_excerpt") == SHELL_OUTPUT_EXCERPT_VERSION
 
@@ -4794,7 +4800,7 @@ class RecordedOutputUnavailable(ValueError):
 
 
 class RecordedOutputReader:
-    """A read-only native tool bound to one live dispatcher and its turn receipts."""
+    """A read-only tool bound to one live dispatcher and its turn receipts."""
 
     def __init__(self, turn: CodingReceipts, allowed: Callable[[], bool]) -> None:
         self.turn = turn
