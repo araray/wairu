@@ -8942,6 +8942,21 @@ digest. Reopening the saved copy checks its hash and works offline.
 Claims marked `unverified` keep their label, and `not_observed` claims
 retain the list of examined sources.
 
+After reviewing the validation receipt, approve its exact digest
+explicitly. This records an operator name and emits the approved report
+as JSON. Redirect the output to a file to keep an export.
+
+```bash
+/av/venvs/wairu/bin/python -m llmcore.research --store "$STORE" --config "$CONFIG" publish-report "$JOB" --approve-sha256 "$DIGEST" --approved-by "$OPERATOR" > report.json
+/av/venvs/wairu/bin/python -m llmcore.research --store "$STORE" --config "$CONFIG" read-published-report "$JOB" "$DIGEST"
+```
+
+If the draft or its source freshness changed before approval, review
+and validate the latest draft first. Once approved, the same report
+and approval can be reopened offline after further research. The JSON
+contains source references and capped quote excerpts. The archived
+source bodies stay in the private store.
+
 Grant the host tools explicitly to Swarm reviewers through
 `[wairu.subagents]`. When `allow_tools` is set, it must include the
 research tools you grant. A recorded batch pins the web policy with its
