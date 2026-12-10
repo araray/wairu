@@ -931,7 +931,7 @@ def _emit_outcome(
     try:
         outcome = {"name": name, "approved": approved, "ok": ok}
         if execution is not None:
-            outcome.update(tool_error_summary(execution))
+            outcome.update(tool_error_summary({**execution, "tool_name": name}))
             outcome.update(shell_result_summary(name, execution))
         if argument_issue is not None:
             outcome.update(error_code="invalid_args", argument_issue=argument_issue)
@@ -1038,6 +1038,7 @@ def build_darwin_tool_handler(
     """
 
     from wairu.plugins.patch_files import PATCH_FILES
+    from wairu.plugins.workspace import read_path_hint_scope
     from wairu.sessions.batch_patch import bound_patch
     from wairu.sessions.coding_receipts import local_edit
     from wairu.sessions.tool_dispatch import (
@@ -1162,19 +1163,20 @@ def build_darwin_tool_handler(
             active.effect_started = True
             active.event("effect.started", hook=pre_tool.trace_fields("pre_tool") if pre_tool is not None else None)
         try:
-            if receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
-                from wairu.plugins.builtin.shell import shell_exit_receipt
+            with read_path_hint_scope(tool_argument_feedback):
+                if receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
+                    from wairu.plugins.builtin.shell import shell_exit_receipt
 
-                async def record_exit(payload: dict) -> None:
-                    await effects.observe_shell_exit(receipt, payload)
+                    async def record_exit(payload: dict) -> None:
+                        await effects.observe_shell_exit(receipt, payload)
 
-                token = shell_exit_receipt.set(record_exit)
-                try:
+                    token = shell_exit_receipt.set(record_exit)
+                    try:
+                        result = await execute_tool(tool_def, execution_arguments)
+                    finally:
+                        shell_exit_receipt.reset(token)
+                else:
                     result = await execute_tool(tool_def, execution_arguments)
-                finally:
-                    shell_exit_receipt.reset(token)
-            else:
-                result = await execute_tool(tool_def, execution_arguments)
             if receipt is not None:
                 await effects.settle(receipt, result)
         except asyncio.CancelledError:

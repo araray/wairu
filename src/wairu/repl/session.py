@@ -3854,9 +3854,14 @@ class REPLSession:
         except (TypeError, ValueError):
             max_iterations = 10
 
-        guidance = (
-            workspace_guidance_as_context(request_guidance) if request_guidance else self._project_snapshot.instructions
-        )
+        guidance = self._project_snapshot.instructions
+        if request_guidance:
+            guidance = (
+                "The scope below is the launch directory, relative to the checkout root. "
+                "Guidance source labels are checkout-relative. For local file and shell tools, use paths "
+                "relative to the launch directory and use '.' for that directory itself.\n\n"
+                + workspace_guidance_as_context(request_guidance)
+            )
         context = "\n\n".join(filter(None, (self._persona_prompt_section(), guidance)))
         tool_allow = getattr(self._active_persona, "tool_allow", None)
         if context and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True:

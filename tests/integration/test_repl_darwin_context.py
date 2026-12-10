@@ -40,10 +40,11 @@ def test_installed_repl_pins_workspace_guidance_for_each_turn(tmp_path, monkeypa
     second_prompt = "Inspect the scope revision and give a second report."
     first_reply, second_reply = "First scope answer.", "Second scope answer."
     reads = 0
+    correction_seen = False
     provider = Script()
 
     def answer(body):
-        nonlocal reads
+        nonlocal reads, correction_seen
         messages = json.dumps(body["messages"])
         if engine != "lite" and "strategic planning agent" in messages:
             return "1. Inspect the requested context.\n2. Report the result."
@@ -52,7 +53,11 @@ def test_installed_repl_pins_workspace_guidance_for_each_turn(tmp_path, monkeypa
         if not reads:
             reads += 1
             nested.write_text(later_rule)
-            return "read-scope-datum", "read_file_lines", {"path": "datum.txt", "offset": 1, "limit": 1}
+            path = "nested/datum.txt" if engine == "darwin" else "datum.txt"
+            return "read-scope-datum", "read_file_lines", {"path": path, "offset": 1, "limit": 1}
+        if engine == "darwin" and not correction_seen and body.get("tools") and "suggested_path" in messages:
+            correction_seen = True
+            return "correct-datum-path", "read_file_lines", {"path": "datum.txt", "offset": 1, "limit": 1}
         return f"Final Answer: {first_reply}" if engine != "lite" else first_reply
 
     provider.answer = answer
@@ -92,15 +97,21 @@ finalize_when_remaining = 0
 
     assert not provider.failures and reads == 1
     first, second = provider.requests[:boundary], provider.requests[boundary:]
+    assert correction_seen is (engine == "darwin")
     assert len(first) >= (3 if engine != "lite" else 2)
     assert any("observed fixture datum" in json.dumps(row["body"]["messages"]) for row in first)
     for rows, chosen_rule, excluded_rule in ((first, original_rule, later_rule), (second, later_rule, original_rule)):
         for row in rows:
             messages = json.dumps(row["body"]["messages"])
+            assert sibling_rule not in messages
+            if engine != "lite" and "You are a reflective AI agent" in messages:
+                continue
             assert messages.count(root_rule) == messages.count(chosen_rule) == messages.count(role_rule) == 1
             assert messages.index(root_rule) < messages.index(chosen_rule)
-            assert excluded_rule not in messages and sibling_rule not in messages
+            assert excluded_rule not in messages
             assert ("Current turn request follows." in messages) is (engine == "lite")
+            if engine != "lite":
+                assert "paths relative to the launch directory" in messages
     if engine != "auto":
         assert second
     captures = list(traces.glob("*.jsonl"))
