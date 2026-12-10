@@ -3077,6 +3077,34 @@ main()
             assert decision["recommendation"] == "approve" and len(script.repair_reviews) == 2
             memo = run("council", "memo", decision["council_id"], "--format", "json")
             assert memo["recorded_swarm_draft"] == {"batch_id": settled["batch_id"], **summary}
+            if case == "automatic":
+                pytest.importorskip("avui")
+                from tests.unit.test_avui_app import run_terminal_case
+
+                with config.open("a") as config_file:
+                    config_file.write('\n[wairu.council.presets.pair]\nrevision=1\n'
+                                      f'seats=["verifier=deepseek:{fixture.MODEL}","reader=deepseek:{fixture.MODEL}"]\n'
+                                      '[wairu.council.presets.pair.quorum]\nminimum_votes=2\n'
+                                      'minimum_model_identities=1\nminimum_serving_routes=1\n')
+                down, enter = b"\x1b[B", b"\r"
+
+                def send_review():
+                    assert len(script.repair_reviews) == 2
+                    return down + enter
+
+                run_terminal_case(
+                    [str(cli), *flags[:2], "run", "--tui-backend", "avui", "--engine", "lite",
+                     "--provider", "deepseek", "--model", fixture.MODEL],
+                    {**env, "TERM": "xterm-256color"},
+                    [(b"Enter sends", f"/swarm watch {settled['batch_id']}\r".encode()),
+                     (b"o Result", down + b"o"), (b"V Checked draft", b"V"),
+                     (b"Preset", enter), (b"full assignment patch", down + enter),
+                     (b"changes since failed check", down * 4 + enter),
+                     ((b"Start recorded vote", b"Failed draft", b"Passing draft"), send_review),
+                     (b"Recommendation", b"/quit\r")], cwd=origin, dimensions=(46, 170), line_input=False,
+                )
+                assert len(script.repair_reviews) == 4 and not script.failures
+                assert all(draft["diff_sha256"] == summary["diff_sha256"] for draft in script.repair_reviews)
         commit = ("swarm", "commit", settled["batch_id"], "1", "--json")
         run(*commit, "--apply", run(*commit)["sha256"])
         head = fixture.git(checkout, "rev-parse", "HEAD").strip()

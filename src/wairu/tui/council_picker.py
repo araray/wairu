@@ -31,6 +31,7 @@ from wairu.cli.commands.council import (
     interactive_council_client,
     preview_evidence,
     preview_roster,
+    read_swarm_draft_evidence,
     read_swarm_edit_evidence,
     read_swarm_evidence,
     swarm_evidence_rows,
@@ -55,6 +56,7 @@ from wairu.sessions.council_decision import (
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, persona_voter_catalog, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, require_citation_sources, scan_evidence_in_thread
+from wairu.sessions.council_swarm_draft import SWARM_DRAFT_QUESTION, SWARM_REPAIR_QUESTION, format_draft_review
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
@@ -131,7 +133,7 @@ class _Menu(ListView):
 class CouncilPicker:
     def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False,
                  findings=None, finding_budget=None, saved_findings=None, worker_edit=None, worktree_evidence=None,
-                 return_to="chat", recent_roster=None):
+                 swarm_draft=None, repair_only=False, return_to="chat", recent_roster=None):
         self.session = session
         self.draft_client = None
         self.section = section
@@ -155,6 +157,8 @@ class CouncilPicker:
         self.options = ["approve", "changes-requested"] if worker_edit else []
         self.worker_edit = worker_edit
         self.worktree_evidence = worktree_evidence
+        self.swarm_draft = swarm_draft
+        self.repair_only = repair_only
         self.pause_rounds = False
         self.budget = None
         self.guarded_stream = False
@@ -215,6 +219,7 @@ class CouncilPicker:
         self.finding_budget = prior.finding_budget
         self.worker_edit = prior.worker_edit
         self.worktree_evidence = prior.worktree_evidence
+        self.swarm_draft, self.repair_only = prior.swarm_draft, prior.repair_only
         self.saved_findings = prior.saved_findings
         self.finding_rows = dict(prior.finding_rows)
         if isinstance(reason, CouncilEvidenceChanged):
@@ -773,13 +778,18 @@ class CouncilPicker:
         if len(headline) > 100 or headline != self.question:
             headline = headline[:100] + "…"
         choices = [("Question · " + (headline or "enter question"), self.edit_question)]
-        if not self.worktree_evidence:
+        if not (self.worktree_evidence or self.swarm_draft):
             choices.extend((f"Option {i + 1} · {v}", partial(self.edit_option, i)) for i, v in enumerate(self.options))
             choices.append(("Add decision option", partial(self.edit_option, None)))
+        if self.swarm_draft:
+            scope = "changes since failed check" if self.repair_only else "full assignment patch"
+            choices.append((f"Draft scope · {scope}", self.toggle_draft_scope))
         source_budget = self.source_budget
-        budget_label = f"Budget · swarm {source_budget}" if source_budget else "Budget · " + (self.budget or "none")
+        budget_label = f"Budget · swarm {source_budget}" if source_budget else "Budget · " + (
+            self.budget or ("from the checked draft if set" if self.swarm_draft else "none")
+        )
         choices.append((budget_label, self.edit_budget))
-        if source_budget or self.budget:
+        if source_budget or self.budget or self.swarm_draft:
             transport = "guarded text stream" if self.guarded_stream else "buffered"
             choices.append((f"Transport · {transport}", self.toggle_transport))
         method = None if self.selected else self.method
@@ -801,7 +811,7 @@ class CouncilPicker:
             if self.worker_edit:
                 edit = self.worker_edit[1]["edit"]
                 choices.append((f"Recorded worker edit · operation {edit['operation']}", self.show_worker_edit))
-            else:
+            elif not self.swarm_draft:
                 label = f"Blind swarm findings · {len(self.findings)} selected"
                 if self.cite_findings:
                     label += f" · quotation grants {len(self.cite_findings)}"
@@ -825,6 +835,13 @@ class CouncilPicker:
         edit = self.worker_edit[1]["edit"]
         scope = f"Worker {edit['member']} · generation {edit['generation']} · result #{edit['receipt']} · {edit['state']}"
         self.menu("Recorded worker edit", [("Back to brief", self.brief)], details=f"{scope}\n\n{edit['diff']}")
+
+    def toggle_draft_scope(self):
+        previous = SWARM_REPAIR_QUESTION if self.repair_only else SWARM_DRAFT_QUESTION
+        self.repair_only = not self.repair_only
+        if self.question == previous:
+            self.question = SWARM_REPAIR_QUESTION if self.repair_only else SWARM_DRAFT_QUESTION
+        self.brief()
 
     def show_worktree_evidence(self):
         packet = self.worktree_evidence
@@ -1378,7 +1395,14 @@ class CouncilPicker:
             names = [seat.name for seat in seats]
             if self.research_grants and self.findings:
                 raise ValueError("Use a separate Council for archived research and blind Swarm findings.")
-            if self.findings:
+            if self.swarm_draft:
+                swarm, source_budget = await asyncio.to_thread(
+                    read_swarm_draft_evidence, self.swarm_draft, repair_only=self.repair_only,
+                )
+                args.extend(("--swarm-draft", self.swarm_draft))
+                if self.repair_only:
+                    args.append("--repair-only")
+            elif self.findings:
                 selected_workers = sorted(self.findings)
                 selected, source_budget = await asyncio.to_thread(
                     read_swarm_evidence, self.finding_batch, [] if self.saved_findings else selected_workers,
@@ -1416,9 +1440,10 @@ class CouncilPicker:
                     raise CouncilEvidenceChanged("The recorded worker edit differs from the selection. Open the diff again.")
                 args.extend(("--swarm-edit", selector))
             file_evidence = bool(self.cite or self.required_cite or self.cite_reads or checked)
+            source_ref = swarm["draft"]["head"] if self.swarm_draft else self.source_ref
             if file_evidence or self.research_grants:
                 packet = await scan_evidence_in_thread(
-                    freeze_evidence, self.cite, self.cite_reads, None, names, self.source_ref if file_evidence else None,
+                    freeze_evidence, self.cite, self.cite_reads, None, names, source_ref if file_evidence else None,
                     config_path=self.session.config_path, workspace=file_evidence and self.source_workspace,
                     checked_findings=checked, cite_receipt=list(self.research_grants), required_cite=self.required_cite,
                 )
@@ -1434,8 +1459,8 @@ class CouncilPicker:
                     args.extend(("--cite-read", grant))
                 if file_evidence and self.source_workspace:
                     args.append("--source-workspace")
-                elif file_evidence and self.source_ref:
-                    args.extend(("--source-ref", self.source_ref))
+                elif file_evidence and source_ref:
+                    args.extend(("--source-ref", source_ref))
             require_citations = self.require_citations or bool(self.required_cite)
             generation = council_generation_policy(settings=self.section, require_citations=require_citations)
             if require_citations:
@@ -1585,6 +1610,9 @@ class CouncilPicker:
                                   f"result #{edit['receipt']} · operation {edit['operation']} · {edit['state']}",
                               "\n".join(f"{file['path']} · {file['state']}" for file in edit["files"]),
                               edit["diff"]))
+            if self.swarm_draft:
+                draft = swarm["draft"]
+                lines.extend(("", *format_draft_review(draft), "", _escape_terminal_controls(draft["diff"])))
             if self.worktree_evidence:
                 lines.extend(("", *worktree_council_summary(self.worktree_evidence), "",
                               _escape_terminal_controls(self.worktree_evidence["diff"])))

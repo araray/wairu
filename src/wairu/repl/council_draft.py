@@ -17,7 +17,8 @@ _USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option T
           '[--cite SEAT=PATH:FIRST-LAST ...] [--require-citations] '
           '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION[#RECEIPT] ...] '
           '[--budget ID]. To choose findings before writing the question, use /council ask --finding BATCH:MEMBER@GENERATION. '
-          'For committed work, use /council ask --worktree ID [--verification SEQ].')
+          'For committed work, use /council ask --worktree ID [--verification SEQ]. '
+          'For a checked writer, use /council ask --swarm-draft BATCH/MEMBER@GENERATION[#RESULT] [--repair-only].')
 
 DRAFT_OPTIONS = {
     "--question": (1, False, "Set the decision question"),
@@ -30,6 +31,8 @@ DRAFT_OPTIONS = {
     "--swarm-evidence": (1, False, "Select completed findings from a saved swarm"),
     "--member": (1, True, "Choose a worker or a saved generation in the selected swarm"),
     "--finding": (1, True, "Select a saved finding as BATCH:MEMBER@GENERATION[#RECEIPT]"),
+    "--swarm-draft": (1, False, "Review a checked writer as BATCH/MEMBER@GENERATION[#RESULT]"),
+    "--repair-only": (0, False, "Review changes since the failed draft check"),
     "--worktree": (1, False, "Choose a committed managed worktree"),
     "--base": (1, False, "Target commit shown in the worktree diff"),
     "--head": (1, False, "Candidate commit shown in the worktree diff"),
@@ -58,6 +61,8 @@ class CouncilDraft:
     require_citations: bool = False
     max_rounds: int | None = None
     review_between_rounds: bool = False
+    swarm_draft: str | None = None
+    repair_only: bool = False
 
 
 def swarm_council_draft(refs):
@@ -68,6 +73,10 @@ def swarm_council_draft(refs):
     return shlex.join(arguments)
 
 
+def checked_review_arguments(ref):
+    return shlex.join(["--swarm-draft", ref.draft_selector()])
+
+
 def parse_council_draft(text: str) -> CouncilDraft:
     question = text.strip()
     options, preset, budget, roster_from = (), None, None, None
@@ -75,6 +84,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
     worktree, base, head, verifications = None, None, None, ()
     cite, require_citations = (), False
     max_rounds, review_between_rounds = None, False
+    swarm_draft, repair_only, checked_question = None, False, ""
     pending_question = False
     if question.startswith("--"):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -89,10 +99,13 @@ def parse_council_draft(text: str) -> CouncilDraft:
         except (argparse.ArgumentError, ValueError) as exc:
             raise ValueError(_USAGE) from exc
         worktree, base, head = args.worktree, args.base, args.head
+        swarm_draft, repair_only = args.swarm_draft, args.repair_only
         if rest or (args.question is not None and args.question_file is not None):
             raise ValueError(_USAGE)
+        if repair_only and not swarm_draft:
+            raise ValueError("--repair-only requires --swarm-draft.")
         pending_question = args.question is None and args.question_file is None and bool(args.finding)
-        if args.question is None and args.question_file is None and not worktree and not pending_question:
+        if args.question is None and args.question_file is None and not (worktree or swarm_draft or pending_question):
             raise ValueError(_USAGE)
         if args.preset is not None and args.roster_from is not None:
             raise ValueError("Choose either --preset or --roster-from for this council.")
@@ -106,6 +119,17 @@ def parse_council_draft(text: str) -> CouncilDraft:
             raise ValueError("Use --member with --swarm-evidence and select --finding separately.")
         if worktree and (batch or findings):
             raise ValueError("Choose a committed worktree or swarm evidence.")
+        if swarm_draft is not None:
+            if worktree or batch or findings:
+                raise ValueError("Choose one checked Swarm draft or another evidence source.")
+            from wairu.sessions.council_swarm_draft import (
+                SWARM_DRAFT_QUESTION,
+                SWARM_REPAIR_QUESTION,
+                parse_draft_selector,
+            )
+
+            parse_draft_selector(swarm_draft)
+            checked_question = SWARM_REPAIR_QUESTION if repair_only else SWARM_DRAFT_QUESTION
         if (base is None) != (head is None) or (not worktree and (base is not None or args.verification)):
             raise ValueError("Use --base and --head together with --worktree. Only worktrees accept --verification.")
         try:
@@ -127,11 +151,12 @@ def parse_council_draft(text: str) -> CouncilDraft:
         elif worktree:
             question = WORKTREE_REVIEW_QUESTION
         else:
-            question = ""
+            question = checked_question
         options = tuple(option.strip() for option in args.option or ())
-        if worktree:
+        if worktree or swarm_draft:
             if options and options != WORKTREE_REVIEW_OPTIONS:
-                raise ValueError("A worktree council uses the approve and changes-requested options.")
+                subject = "draft" if swarm_draft else "worktree"
+                raise ValueError(f"A {subject} council uses the approve and changes-requested options.")
             options = WORKTREE_REVIEW_OPTIONS
         if not all(options) or len(set(options)) != len(options):
             raise ValueError("Enter distinct nonempty council options.")
@@ -149,6 +174,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
         swarm_evidence=batch, members=members, findings=findings, worktree=worktree, base=base, head=head,
         verifications=verifications, cite=cite, require_citations=require_citations,
         max_rounds=max_rounds, review_between_rounds=review_between_rounds,
+        swarm_draft=swarm_draft, repair_only=repair_only,
     )
 
 

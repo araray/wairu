@@ -168,6 +168,20 @@ def verified_draft_metadata(draft):
     return {key: value for key, value in draft.items() if key not in {"diff", "assignment"}}
 
 
+def format_draft_review(draft):
+    repair = draft.get("repair_base")
+    lines = [
+        "Scope · Changes since the failed check" if repair else "Scope · Full assignment patch",
+        f"Worker {draft['member']} · generation {draft['generation']} · result #{draft['receipt']}",
+        f"Passing draft {draft['head']} · check {draft['verification']['check']} · run {draft['verification']['run']}",
+    ]
+    if repair:
+        failure = repair["failure"]
+        lines.append(f"Failed draft {failure['draft_commit']} · check {failure['check']} · run {failure['run']}")
+    lines.append(f"Patch SHA-256 · {draft['diff_sha256']}")
+    return lines
+
+
 def _draft_entry(text, commit):
     from wairu.sessions.council_sources import _file_entry, passage_type
 

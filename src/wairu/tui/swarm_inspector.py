@@ -35,7 +35,7 @@ from avui.widgets import (
 
 from wairu.host.client import HostConnectionError
 from wairu.host.service import HostService
-from wairu.repl.council_draft import swarm_council_draft
+from wairu.repl.council_draft import checked_review_arguments, swarm_council_draft
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.live_response import live_response_supported
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES
@@ -148,13 +148,14 @@ class _InspectorSurface(Stack):
 
 class _WorkerResultView(Stack):
     def __init__(self, page, refs, *, edits=False, predecessor=False, stage=False, review=False, follow=False,
-                 verifier_follow=False, timeline=False, review_label="v Council"):
+                 verifier_follow=False, timeline=False, review_label="v Council", checked_review_label=""):
         self.refs = refs
         self.edits = edits
         self.predecessor = predecessor
         self.stage = stage
         self.review = review
         self.review_label = review_label
+        self.checked_review_label = checked_review_label
         self.follow = follow
         self.verifier_follow = verifier_follow
         self.timeline = timeline
@@ -185,6 +186,7 @@ class _WorkerResultView(Stack):
                  "[/] generations" if len(self.refs) > 1 else "", "p Edits" if self.edits else "",
                  "a Draft page" if completed and self.stage else "",
                  self.review_label if completed and self.review else "",
+                 self.checked_review_label if completed and self.page.verified_draft else "",
                  "f Follow up" if self.can_follow else "",
                  "F Failed checks" if self.verifier_follow else "",
                  "t Timeline" if self.timeline else "",
@@ -201,7 +203,7 @@ class SwarmInspector(AgentTaskActionService):
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
                  stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
                  verifier_follow=None, hold_background_dispatch=None, reuse_roster=None, background_tasks=None, stage_retry=None,
-                 stage_read=None):
+                 stage_read=None, review_checked_result=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -217,6 +219,7 @@ class SwarmInspector(AgentTaskActionService):
         self.review_comparison = review_comparison
         self.stage_result = stage_result
         self.review_result = review_result or (self._copy_result_council if close is None else None)
+        self.review_checked_result = review_checked_result or (self._copy_checked_council if close is None else None)
         self.follow_result = follow_result
         self.verifier_follow = verifier_follow
         self.stage_brief = stage_brief
@@ -833,6 +836,8 @@ class SwarmInspector(AgentTaskActionService):
                 asyncio.get_running_loop().call_soon(self.stage_result, self, view.page)
             elif key == "v" and view.review and view.page.state == "completed":
                 asyncio.get_running_loop().call_soon(self.review_result, self, view.page)
+            elif key == "V" and self.review_checked_result is not None and view.page.verified_draft:
+                asyncio.get_running_loop().call_soon(self.review_checked_result, self, view.page)
             elif key == "f" and view.can_follow:
                 asyncio.get_running_loop().call_soon(self.follow_result, self, view.page)
             elif key == "F" and view.verifier_follow:
@@ -1055,22 +1060,28 @@ class SwarmInspector(AgentTaskActionService):
             self.status.set_text("Choose the swarm or a worker with a completed finding")
 
     def _copy_roster_council(self, _inspector, refs):
-        self._queue_council_copy(refs, self.status.set_text)
+        self._queue_council_copy(swarm_council_draft(refs), self.status.set_text)
 
     def _copy_result_council(self, _inspector, page):
         view = self.result_view
         if view is not None and view.page is page:
-            self._queue_council_copy((page.ref,), view.show_hint)
+            self._queue_council_copy(swarm_council_draft((page.ref,)), view.show_hint)
 
-    def _queue_council_copy(self, refs, notice):
+    def _copy_checked_council(self, _inspector, page):
+        view = self.result_view
+        if view is not None and view.page is page:
+            command = f"/council ask {checked_review_arguments(page.ref)}"
+            self._queue_council_copy(command, view.show_hint)
+
+    def _queue_council_copy(self, command, notice):
         if "council.copy" not in self.pending:
-            self.pending["council.copy"] = asyncio.create_task(self._copy_council(refs, notice))
+            self.pending["council.copy"] = asyncio.create_task(self._copy_council(command, notice))
 
-    async def _copy_council(self, refs, notice):
+    async def _copy_council(self, command, notice):
         from wairu.tui.clipboard import copy_text
 
         try:
-            target = await copy_text(swarm_council_draft(refs), suspend=self.app.suspend_for)
+            target = await copy_text(command, suspend=self.app.suspend_for)
             message = "Copied council draft" if target == "desktop" else "Terminal copy requested"
             notice(f"{message} · Paste into Wairu to choose the council")
         except (OSError, RuntimeError, ValueError) as exc:
@@ -1128,6 +1139,10 @@ class SwarmInspector(AgentTaskActionService):
                 node["id"] == position and node.get("worker_id") not in (None, position)
                 for node in self.last_roster["nodes"]
             )
+            checked_label = ""
+            if self.review_checked_result is not None:
+                checked_label = ("V Copy checked review" if self.review_checked_result == self._copy_checked_council
+                                 else "V Checked draft")
             view = _WorkerResultView(result, sorted(refs, key=lambda item: item.generation),
                                      edits=self._permits(SWARM_DIFF_READ) and self._has_edits(ref),
                                      predecessor=predecessor, stage=self.stage_result is not None,
@@ -1135,7 +1150,7 @@ class SwarmInspector(AgentTaskActionService):
                                      verifier_follow=can_follow_check,
                                      timeline=self._permits(_TIMELINE),
                                      review_label="v Copy council draft" if self.review_result == self._copy_result_council
-                                     else "v Council")
+                                     else "v Council", checked_review_label=checked_label)
             self.result_return_focus = tree.focused_widget
             tree.mount(self.surface, view)
             self.surface.set_tracks([Length.cells(0), Length.fill()])

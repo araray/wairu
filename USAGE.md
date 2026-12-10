@@ -11124,6 +11124,13 @@ check and for a writer that fixed a failed check in the same attempt.
 The preview and memo identify both checks. Use the full draft review
 for a verdict on the entire assignment.
 
+In AVUI, open the first page of a checked writer's result and press
+**Shift+V**. Choose a roster, then use **Draft scope** in the brief to
+switch between the full patch and changes since the failed check. The
+preview displays the patch and its check receipts before you start
+the vote. `/council ask --swarm-draft 'BATCH/MEMBER@GENERATION#RESULT'`
+opens the same picker. Add `--repair-only` to start in repair scope.
+
 Press **c** in the local `/tasks` diff viewer to preview a commit of all
 settled changes from a successful writer. Press **a** to commit the listed
 files to its assignment branch. If the files or index changed after the

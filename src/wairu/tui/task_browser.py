@@ -27,12 +27,13 @@ from wairu.tui.worker_live_view import WorkerLiveDialog
 class TaskBrowser(Stack):
     def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None, *,
                  review_page=None, review_before=None, review_result=None, review_batch=None, launch_swarm=None,
-                 draft_findings=None, draft_assignment=None, focused_launch=False):
+                 draft_findings=None, draft_assignment=None, focused_launch=False, review_checked_result=None):
         self.store, self.close = store, close
         self.open_council = open_council
         self.review_comparison = review_comparison
         self.review_edit = review_edit
         self.review_result = review_result
+        self.review_checked_result = review_checked_result
         self.review_batch = review_batch
         self.launch_swarm = launch_swarm
         self.focused_launch = focused_launch
@@ -142,6 +143,9 @@ class TaskBrowser(Stack):
             elif key == "v" and self.review_result is not None and self.result_page.state == "completed":
                 if self.operation is None or self.operation.done():
                     asyncio.get_running_loop().call_soon(self.review_result, self, self.result_page)
+            elif key == "V" and self.review_checked_result is not None and self.result_page.verified_draft:
+                if self.operation is None or self.operation.done():
+                    asyncio.get_running_loop().call_soon(self.review_checked_result, self, self.result_page)
             elif key == "a" and self.draft_findings is not None and self.result_page.state == "completed":
                 if self.operation is None or self.operation.done():
                     asyncio.get_running_loop().call_soon(self.draft_findings, self, self.result_page)
@@ -669,8 +673,9 @@ class TaskBrowser(Stack):
         pages = "←/→ pages · [/] saved generations" if len(refs) > 1 else "←/→ pages"
         edits = " · p edits" if ref in self.edit_targets.get(self.worker, ()) else ""
         council = " · v council" if self.review_result is not None and result.state == "completed" else ""
+        checked = " · V checked draft" if self.review_checked_result is not None and result.verified_draft else ""
         draft = " · a draft" if self.draft_findings is not None and result.state == "completed" else ""
-        self.hint.set_text(f"{pages}{council} · x assignment · d compare · t timeline{edits}{draft} · Esc roster")
+        self.hint.set_text(f"{pages}{council}{checked} · x assignment · d compare · t timeline{edits}{draft} · Esc roster")
         self._focus(self.detail)
 
     def _step_worker_result(self, key):

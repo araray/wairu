@@ -156,6 +156,7 @@ async def test_registry_drives_help_and_alias_completion(capsys):
         "/council ask --roster-from latest",
     ]
     assert [entry.text for entry in completer.get_completions(Document("/council ask --sw"), None)] == [
+        "/council ask --swarm-draft",
         "/council ask --swarm-evidence",
     ]
     assert not list(completer.get_completions(Document("/usage l", 4), None))
@@ -209,6 +210,16 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
     assert parse_council_draft("--question Q --preset pair --review-between-rounds") == (
         CouncilDraft("Q", preset="pair", review_between_rounds=True)
     )
+    from wairu.sessions.council_swarm_draft import SWARM_REPAIR_QUESTION
+
+    selector = f"{'f' * 32}/1@2#8"
+    assert parse_council_draft(f"--swarm-draft '{selector}' --repair-only") == (
+        CouncilDraft(SWARM_REPAIR_QUESTION, ("approve", "changes-requested"), swarm_draft=selector, repair_only=True)
+    )
+    with pytest.raises(ValueError, match="requires --swarm-draft"):
+        parse_council_draft("--repair-only")
+    with pytest.raises(ValueError, match="one checked Swarm draft"):
+        parse_council_draft(f"--swarm-draft '{selector}' --finding a:1@2")
     for draft in ("--question Q --max-rounds 0", "--question Q --max-rounds 51"):
         with pytest.raises(ValueError, match="allows up to 50 council rounds"):
             parse_council_draft(draft)

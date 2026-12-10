@@ -2481,6 +2481,7 @@ class WairuAvui:
                 browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison,
                                       review_edit=self._tasks_edit_council, review_page=history, review_before=before,
                                       review_result=self._tasks_result_council, review_batch=self._tasks_batch_council,
+                                      review_checked_result=self._tasks_checked_draft_council,
                                       launch_swarm=self._launch_from_tasks if swarms_only else None,
                                       draft_findings=self._stage_task_findings, draft_assignment=self._stage_swarm_assignment,
                                       focused_launch=launch is not None)
@@ -2562,6 +2563,17 @@ class WairuAvui:
                 read_args=result.ref.batch, from_tasks=browser, from_result=result,
             )
 
+    def _tasks_checked_draft_council(self, browser, result):
+        from wairu.repl.council_draft import checked_review_arguments
+
+        if (self.task_browser is browser and browser.result_page is result and browser.worker_diff is None
+                and browser.comparison is None):
+            self._open_swarm_council(
+                (result.ref,), browser.hint, partial(self._finish_tasks, browser),
+                read_args=result.ref.batch, from_tasks=browser, from_result=result,
+                draft_args=checked_review_arguments(result.ref),
+            )
+
     def _roster_result_is_open(self, roster, result):
         return (self.swarm_roster is roster and roster.result_view is not None and roster.result_view.page is result
                 and roster.diff_view is None and roster.comparison_view is None and roster.tree_view is None)
@@ -2622,6 +2634,16 @@ class WairuAvui:
                 read_args=result.ref.batch, from_roster=roster, from_result=result,
             )
 
+    def _review_roster_checked_draft(self, roster, result):
+        from wairu.repl.council_draft import checked_review_arguments
+
+        if self._roster_result_is_open(roster, result):
+            self._open_swarm_council(
+                (result.ref,), roster.result_view.hint, partial(self._leave_roster_for_chat, roster),
+                read_args=result.ref.batch, from_roster=roster, from_result=result,
+                draft_args=checked_review_arguments(result.ref),
+            )
+
     def _roster_can_stage_council(self, roster):
         return (self.swarm_roster is roster and roster.result_view is None and roster.tree_view is None
                 and roster.diff_view is None and roster.usage_panel is None)
@@ -2660,7 +2682,8 @@ class WairuAvui:
             return
         from wairu.repl.council_draft import swarm_council_draft
 
-        command = swarm_council_draft(refs)
+        draft_args = options.get("draft_args")
+        command = f"/council ask {draft_args}" if draft_args else swarm_council_draft(refs)
         self.composer.set_text(command)
         if self.composer.value != command:
             self.composer.set_text("")
@@ -3317,6 +3340,10 @@ class WairuAvui:
                 initial = await asyncio.to_thread(parse_council_draft, draft_args)
                 if initial.max_rounds is not None:
                     validate_council_rounds(initial.max_rounds, section)
+                if initial.swarm_draft and batch is None:
+                    from wairu.sessions.council_swarm_draft import parse_draft_selector
+
+                    batch = parse_draft_selector(initial.swarm_draft)[0]
                 if initial.worktree is not None:
                     from wairu.repl.council_draft import load_worktree_council
                     from wairu.sessions.worktree_advice import WORKTREE_REVIEW_QUESTION, worktree_council_arguments
@@ -3353,7 +3380,8 @@ class WairuAvui:
                     return
                 worker_edit = selector, packet, budget
             refs = from_batch
-            if from_result is not None:
+            swarm_draft = initial.swarm_draft if initial is not None else None
+            if from_result is not None and not swarm_draft:
                 refs = (from_result.ref,)
             elif from_comparison is not None:
                 refs = tuple(report.page.ref for report in from_comparison.reports)
@@ -3375,7 +3403,9 @@ class WairuAvui:
                                      not self._comparison_is_open(from_comparison, from_tasks, from_roster)):
                     return
             recent_roster = prior.recent_roster if prior is not None else None
-            finding_roster = saved_findings and (initial is None or not (initial.preset or initial.roster_from))
+            finding_roster = (saved_findings or swarm_draft) and (
+                initial is None or not (initial.preset or initial.roster_from)
+            )
             if (chat_draft is not None or finding_roster) and (parent := getattr(self.session, "session_id", None)):
                 from wairu.sessions.council_history import read_recorded_council_roster
 
@@ -3391,6 +3421,7 @@ class WairuAvui:
                 self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
                 saved_findings=saved_findings, worker_edit=worker_edit, worktree_evidence=worktree_evidence,
+                swarm_draft=swarm_draft, repair_only=initial.repair_only if initial else False,
                 recent_roster=recent_roster,
                 return_to=("council memo" if from_history is not None else "saved result" if from_result is not None
                            else "swarm findings" if from_swarm_search is not None else "swarm roster" if from_batch
@@ -3408,7 +3439,7 @@ class WairuAvui:
                 picker.pause_rounds = initial.review_between_rounds
                 if initial.preset is not None:
                     picker.use_preset(initial.preset)
-                    preview_draft = bool(saved_findings or worktree_evidence or initial.cite) and len(initial.options) >= 2
+                    preview_draft = bool(saved_findings or worktree_evidence or swarm_draft or initial.cite) and len(initial.options) >= 2
                 elif initial.roster_from is not None:
                     from wairu.sessions.council_history import read_recorded_council_roster
 
@@ -3841,6 +3872,7 @@ class WairuAvui:
                                   stage_comparison=self._stage_roster_comparison,
                                   review_comparison=self._review_swarm_comparison,
                                   stage_result=self._stage_roster_result, review_result=self._review_roster_result,
+                                  review_checked_result=self._review_roster_checked_draft,
                                   stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings,
                                   follow_result=follow, hold_background_dispatch=hold_dispatch,
                                   verifier_follow=verifier_follow,
@@ -4819,6 +4851,10 @@ class WairuAvui:
                 lines.append(f"All voters · worker {edit['member']}@{edit['generation']} · result #{edit['receipt']}"
                              f" · operation {edit['operation']} · {edit['state']}")
                 lines.extend(f"  {file['path']} · {file['state']}" for file in edit["files"])
+            elif draft_evidence := swarm.get("draft"):
+                from wairu.sessions.council_swarm_draft import format_draft_review
+
+                lines.extend(format_draft_review(draft_evidence))
             else:
                 for source in swarm.get("sources") or [swarm]:
                     members = ", ".join(
