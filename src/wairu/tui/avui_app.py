@@ -396,8 +396,7 @@ class WairuAvui:
                 self._running_tools.pop(task, None)
         self._settle_stream(TranscriptStatus.COMPLETE)
         if status == "error" and arguments.get("error_code") == "stale_target":
-            self._append(TranscriptRole.SYSTEM, f"{tool_name} · target changed · fresh approval required",
-                         TranscriptStatus.FAILED)
+            self._append(TranscriptRole.SYSTEM, tool_activity_label(tool_name, arguments, status), TranscriptStatus.FAILED)
             return
         if tool_name == "run_command":
             if status == "foreground":

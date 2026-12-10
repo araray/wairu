@@ -1,6 +1,7 @@
 import errno
 import os
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -139,6 +140,28 @@ def test_batch_does_not_create_parents_after_another_preimage_changes(tmp_path, 
     assert stopped["status"] == "stopped" and stopped["error_code"] == "stale_target"
     assert [row["state"] for row in stopped["files"]] == ["before", "diverged"]
     assert not new.parent.exists() and current.read_text() == "operator change"
+
+
+def test_batch_reports_each_unconfirmed_preimage_including_a_move_destination(tmp_path, resolve):
+    moved, destination = tmp_path / "move.txt", tmp_path / "destination.txt"
+    permissions, unchanged = tmp_path / "mode.txt", tmp_path / "unchanged.txt"
+    for path in (moved, permissions, unchanged):
+        path.write_text("original")
+        path.chmod(0o600)
+    batch = BatchPatch(SimpleNamespace(_resolve=resolve, allowed_dirs=[str(tmp_path)]), tmp_path)
+    _, review = batch.prepare({"files": [
+        {"path": str(moved), "expected_revision": byte_revision(b"original"), "move_to": str(destination)},
+        observed(permissions, "original", "updated"),
+        observed(unchanged, "original", "updated"),
+    ]})
+    assert batch.unconfirmed_preimages(review.files) == ()
+
+    destination.write_text("operator creation")
+    permissions.chmod(0o640)
+
+    assert batch.unconfirmed_preimages(review.files) == ("destination.txt", "mode.txt")
+    assert moved.read_text() == unchanged.read_text() == "original"
+    assert destination.read_text() == "operator creation" and not list(tmp_path.glob(".wairu-patch-*"))
 
 
 def test_batch_rejects_an_absent_file_that_is_also_a_parent(tmp_path, resolve):

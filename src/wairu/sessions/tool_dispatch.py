@@ -1247,17 +1247,19 @@ def _runtime_tool_contract(definitions: list[Any], *, host_validation_policy: in
     return sorted(contracts, key=lambda item: item[0])
 
 
-def _stale_edit_preview(definition, call, request):
+def _stale_edit_targets(definition, call, request) -> tuple[str, ...] | None:
+    """Return the unconfirmed batch paths, or an empty tuple for a stale single-file review."""
     if "tool" in request and (
         request["tool"] != call["name"] or request["arguments_sha256"] != contract_digest(call["arguments"])
     ):
-        return False
+        return None
     if (batch := bound_patch(definition)) is not None and (files := request.get("files")):
-        return not batch.confirm_preimages(files)
+        return batch.unconfirmed_preimages(files) or None
     if local_edit(definition) and (file := request.get("file")) and file["before"] and file["after"]:
         preview = MutationPreview(path=file["path"], revision=file["before"])
-        return not mutation_preview_is_current(call["name"], call["arguments"], definition, preview)
-    return False
+        if not mutation_preview_is_current(call["name"], call["arguments"], definition, preview):
+            return ()
+    return None
 
 
 def _with_literal_edit_feedback(receipts, step, call, result):
@@ -6866,15 +6868,24 @@ class ToolDispatcher:
         edit_request = receipts.requests.get(key)
         edit_decision = receipts.approvals.get(key, {})
         edit_review = edit_request or (edit_decision if edit_decision.get("approved") is True else None)
-        invalidated = (
-            edit_review is not None and bool(edit_review.get("file") or edit_review.get("files"))
-            and key not in receipts.effects and source is None
-            and await asyncio.to_thread(_stale_edit_preview, definition, call, edit_review)
-        )
+        stale_targets = None
+        if (edit_review is not None and (edit_review.get("file") or edit_review.get("files"))
+                and key not in receipts.effects and source is None):
+            stale_targets = await asyncio.to_thread(_stale_edit_targets, definition, call, edit_review)
+        invalidated = stale_targets is not None
         if invalidated:
+            if stale_targets:
+                from wairu.sessions.session_redaction import redact_known_secrets
+
+                stale_targets = tuple(redact_known_secrets(path) for path in stale_targets)
+                paths = json.dumps(stale_targets, ensure_ascii=True)
+                message = (f"Could not confirm the reviewed versions for {paths}. The patch was blocked before dispatch. "
+                           "Re-read those paths and propose a new edit.")
+            else:
+                message = "The reviewed file changed. Re-read the affected files and propose a new edit."
             result = {
                 "tool_name": call["name"], "call_id": call_id,
-                **tool_failure("stale_target", "The reviewed file changed. Re-read the affected files and propose a new edit."),
+                **tool_failure("stale_target", message),
             }
         elif program and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ()):
             if moderation_reason is not None:
@@ -7362,7 +7373,9 @@ class ToolDispatcher:
         if invalidated:
             if recorder:
                 recorder.tool_event("call.blocked", ref)
-            await self._emit_tool_activity(call["name"], {"error_code": "stale_target"}, "error")
+            await self._emit_tool_activity(
+                call["name"], {"error_code": "stale_target", "stale_targets": stale_targets}, "error",
+            )
         saved_result = receipts.results[key]
         if observed_activity:
             (activity, status), = observed_activity

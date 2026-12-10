@@ -1452,6 +1452,8 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
                 return "read-sibling", "read_file_lines", {"path": "sibling.py"}
             if last["tool_call_id"] == "old-patch":
                 assert "[stale_target]" in last["content"]
+                assert 'reviewed versions for ["answer.py"]' in last["content"]
+                assert "sibling.py" not in last["content"] and str(tmp_path) not in last["content"]
                 return "read-current", "read_file_lines", {"path": "answer.py"}
             if last["tool_call_id"] == "new-patch":
                 assert json.loads(last["content"])["status"] == "applied"
@@ -1488,7 +1490,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
         [original] = turn.status()["pending_approvals"]
         source.write_text("value = 1\n# owner's note\n")
         with Peer([*command, "--continue"], env, tmp_path, 45, tmp_path / "after.log") as peer:
-            peer.terminal(b"fresh approval required")
+            peer.terminal("fresh approval required · answer.py".encode())
             peer.terminal(b"/allow 2")
             latest = _turn(tmp_path, home=home)
             [current] = latest.status()["pending_approvals"]
@@ -1521,6 +1523,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
     stale, fresh = settled.call_key(2, "old-patch"), settled.call_key(4, "new-patch")
     assert stale not in settled.effects and stale not in settled.approvals
     assert settled.results[stale]["result"]["error_code"] == "stale_target"
+    assert 'reviewed versions for ["answer.py"]' in settled.results[stale]["result"]["error"]
     assert settled.approvals[fresh]["approved"] and settled.results[fresh]["executed"]
     assert len(script.requests) == 8 and not script.failures
     assert all(scoped_rule not in json.dumps(req["body"]["messages"]) for req in script.requests[:-1])

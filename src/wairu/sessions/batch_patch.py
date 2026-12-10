@@ -133,8 +133,11 @@ class BatchPatch:
     def confirm_saved(self, files: list[dict]) -> bool:
         return all(file["state"] == "after" for file in inspect_patch_files(files, None, self._inspect_path))
 
-    def confirm_preimages(self, files: list[dict]) -> bool:
-        return all(file["state"] == "before" for file in inspect_patch_files(files, None, self.resolve))
+    def unconfirmed_preimages(self, files: list[dict]) -> tuple[str, ...]:
+        paths = (Path(file["path"]) for file in inspect_patch_files(files, None, self.resolve)
+                 if file["state"] != "before")
+        return tuple((path.relative_to(self.workspace) if path.is_relative_to(self.workspace) else path).as_posix()
+                     for path in paths)
 
     def _inspect_path(self, path: str, *, write: bool) -> Path:
         if checkout := self.worker_checkout:
