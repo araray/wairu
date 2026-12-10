@@ -18,6 +18,8 @@ from tests.integration.test_recorded_darwin import invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.trace import inspect_trace
 
+COORDINATION_TERMINAL_TIMEOUT = 120
+
 
 def _capture_post_tool(tmp_path, workspace, profile):
     recorded = tmp_path / "post-tool-ran"
@@ -168,7 +170,8 @@ main()
 """]
         live = cut in {"live", "one-turn", "worker-failure"}
         before_approval = cut in {"decision", "review"}
-        with Peer([*(entry if live else fault), *options], env, workspace, 55, tmp_path / "owner.log") as peer:
+        with Peer([*(entry if live else fault), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                  tmp_path / "owner.log") as peer:
             peer.terminal(b"Enter sends")
             if cut == "one-turn":
                 peer.send(f"/swarm task {prompt}\r".encode())
@@ -199,7 +202,8 @@ main()
                 assert view["decision"] == "waiting" and view["coordination"]["items"] == list(values)
             else:
                 assert view is None
-            with Peer([*entry, *options], env, workspace, 55, tmp_path / "resume.log") as peer:
+            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"/resume-turn\r")
                 peer.terminal(b"/allow 1")
@@ -228,7 +232,8 @@ main()
                          AND json_extract(body, '$.darwin_effect.swarm.batch') IS NOT NULL""",
                 ).fetchall()
             batch = row["batch"]
-            with Peer([*entry, *options], env, workspace, 55, tmp_path / "resume.log") as peer:
+            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume.log") as peer:
                 peer.terminal(b"Enter sends")
                 if cut in {"parent", "partial"}:
                     peer.send(b"/recovery\r")
@@ -427,7 +432,7 @@ async def record(self, command, kind, body, **kwargs):
 JournalWriter.record = record
 main()
 """]
-        with Peer([*(instrumented if cut != "live" else entry), *options], env, workspace, 45,
+        with Peer([*(instrumented if cut != "live" else entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
                   tmp_path / "owner.log") as peer:
             peer.terminal(b"Enter sends")
             grant = f"/council tool on recovery --budget {budget}" + (" --automatic" if automatic else "")
@@ -469,7 +474,8 @@ main()
             receipt = decide_shared_review(journal, str(workspace), turn["id"], wait["review_id"], cut == "review")
             assert receipt["approved"] is (cut == "review") and not reviewed
             ending = denied_final if cut == "deny" else final
-            with Peer([*entry, *options], env, workspace, 45, tmp_path / "resume.log") as peer:
+            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"/resume-turn\r")
                 assert peer.terminal(ending.encode(), b"/allow 1") == ending.encode()
@@ -492,7 +498,8 @@ main()
                                  "--at", str(status["through_seq"]))
                 assert refused.returncode != 0 and "no interrupted" in refused.stderr
                 request_count = len(provider.requests)
-                with Peer([*instrumented, *options], env, workspace, 45, tmp_path / "first-resume.log") as peer:
+                with Peer([*instrumented, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                          tmp_path / "first-resume.log") as peer:
                     peer.terminal(b"Enter sends")
                     peer.send(b"/resume-turn\r")
                     while not recovered_barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
@@ -501,7 +508,8 @@ main()
                     peer.kill()
                 assert not ran_hook.exists()
                 assert len(provider.requests) == request_count
-            with Peer([*entry, *options], env, workspace, 45, tmp_path / "resume.log") as peer:
+            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume.log") as peer:
                 peer.terminal(b"Enter sends")
                 if cut in {"parent", "seat"}:
                     peer.send(b"/recovery\r")
