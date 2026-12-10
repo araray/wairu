@@ -5,6 +5,7 @@ import shlex
 import sys
 import time
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -140,7 +141,8 @@ main()
                 peer.terminal(b"/resume-turn")
             peer.send(b"/resume-turn\r")
             if boundary != "post-image":
-                peer.terminal(b"has an unknown outcome")
+                peer.terminal(b"Darwin's pre_tool hook for patch_file" if boundary == "pre-tool-hook"
+                              else b"has an unknown outcome")
                 assert len(provider.requests) == before and not ledger.exists()
             else:
                 # The only approval after recovery is the saved terminal verifier.
@@ -178,3 +180,63 @@ main()
     [finished] = [report for report in captures if report["closed"]]
     [duplicate] = [call for call in finished["tool_calls"] if call["tool"] == "patch_file"]
     assert duplicate["last_observation"] == "call.blocked" and duplicate["approval_wait_ns"] is None
+
+
+def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    started, release = Event(), Event()
+    provider = Script()
+
+    def hold_response():
+        started.set()
+        release.wait(35)
+        return None
+
+    def answer(body):
+        if len(provider.requests) == 1:
+            return hold_response
+        assert "strategic planning agent" in json.dumps(body["messages"])
+        return "1. Read the fixture.\n2. Answer."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_model_attempts = 2\n")
+        command = [str(entry), "--config", str(profile), "run", "--engine", "darwin",
+                   "--session", "retry-fixture", "--tui-backend", "avui"]
+        try:
+            with Peer(command, env, workspace, 45, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Read the fixture and report.\r")
+                assert started.wait(20)
+                peer.kill()
+        finally:
+            release.set()
+
+        with Peer(command, env, workspace, 45, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Darwin model attempt 1 is unconfirmed")
+            assert len(provider.requests) == 1
+            peer.send(b"/resume-turn --retry-provider-at 1\r")
+            peer.terminal(b"Darwin reached its model attempt limit")
+            assert len(provider.requests) == 2
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        turns = invoke(workspace, env, profile, "turn", "list")
+        [turn] = [row["id"] for row in json.loads(turns.stdout) if row.get("engine") == "darwin"]
+        shown = invoke(workspace, env, profile, "turn", "show", turn)
+        assert shown.returncode == 0, shown.stderr
+        saved = json.loads(shown.stdout)
+        assert saved["state"] == "open" and saved["pending_provider_at"] is None
+        assert saved["usage"]["model_attempts"] == 2 and not provider.failures
