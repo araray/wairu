@@ -1241,7 +1241,7 @@ def test_headless_darwin_rereads_native_edit_before_synthesis(tmp_path):
             return f"read-{number}", "read_file_lines", read
         if number == 4:
             return "write", "patch_file", {"path": "status.txt", "old_string": "BEFORE", "new_string": "AFTER"}
-        return "Final Answer: Verified AFTER."
+        return "Verified AFTER."
 
     script.answer = answer
     capture = tmp_path / "trace.jsonl"
@@ -1276,6 +1276,12 @@ headless_max_model_attempts = 6
     assert [row["darwin_phase"] for row in report["provider_attempts"]] == [
         "plan", "think", "think", "think", "think", "finalize",
     ]
+    messages = script.requests[-1]["body"]["messages"]
+    user = next(message["content"] for message in messages if message["role"] == "user")
+    history, _ = json.JSONDecoder().raw_decode(user, user.index('{"recent_iterations":'))
+    verification = history["recent_iterations"][-1]
+    assert verification["action"]["name"] == "read_file_lines"
+    assert "AFTER" in verification["tool_result"]["content"]
 
 
 @pytest.fixture
