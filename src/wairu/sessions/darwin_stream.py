@@ -1435,7 +1435,8 @@ def build_darwin_tool_handler(
         receipt = None
         shell_cwd = None
         shell_approval = None
-        coordination_approval = None
+        coordination_action = coordination_snapshot = None
+        coordination_post_hook = None
         if source is not None and (coordination_scope is None or source.recorded_scope() != coordination_scope):
             _emit_outcome(on_outcome, name, False, False, denied=True)
             raise PermissionError("The coordination grant closed or changed before dispatch.")
@@ -1446,9 +1447,13 @@ def build_darwin_tool_handler(
             # the preview and the post-hook starts after the native receipt.
             if approvals is not None:
                 shell_cwd = approvals.shell_dispatch_cwd(tool_def, arguments)
-                if (source is not None and effects.observe_coordination_results
-                        and (approvals.pending or {}).get("kind") == "coordination"):
-                    coordination_approval = approvals.saved_action()
+                if source is not None and effects.observe_coordination_results:
+                    if (approvals.pending or {}).get("kind") == "coordination":
+                        coordination_action = approvals.saved_action()
+                    elif effects.bind_coordination_at_dispatch and private_council is not None and coordination_scope["automatic"]:
+                        coordination_action, coordination_snapshot = approvals.capture_automatic_coordination(state, name, arguments)
+                    if coordination_action is not None and has_post_hook and effects.bind_coordination_at_dispatch:
+                        coordination_post_hook = risk
             if shell_cwd is not None and effects.observe_shell_results:
                 shell_approval = approvals.saved_action()
             closes_approval = approvals is not None and approvals.pending is not None
@@ -1460,8 +1465,9 @@ def build_darwin_tool_handler(
                 **({"trace_call": link} if link is not None else {}),
                 **({"council_scope": coordination_scope} if private_council is not None else {}),
                 **({"swarm_scope": coordination_scope, "swarm_routes": swarm_routes} if swarm is not None else {}),
-                **({"coordination_action": coordination_approval}
-                   if coordination_approval is not None and not has_post_hook else {}),
+                **({"coordination_action": coordination_action, "coordination_snapshot": coordination_snapshot,
+                    "coordination_post_hook": coordination_post_hook}
+                   if coordination_action is not None and (not has_post_hook or coordination_post_hook is not None) else {}),
             )
         if active is not None:
             active.effect_started = True
@@ -1476,7 +1482,9 @@ def build_darwin_tool_handler(
                     if state == "delivered":
                         result = {"success": True, "result": payload}
                     elif state == "withheld":
-                        result = tool_failure("council_delivery_withheld", "The private Council closed before delivery.")
+                        from wairu.sessions.private_council import COUNCIL_DELIVERY_WITHHELD_MESSAGE
+
+                        result = tool_failure("council_delivery_withheld", COUNCIL_DELIVERY_WITHHELD_MESSAGE)
                     elif result["success"]:
                         raise DarwinStop("effect_outcome_unknown", effects.review_message(receipt, turn_id=effects.turn_id))
                 elif swarm is not None:
@@ -1557,14 +1565,18 @@ def build_darwin_tool_handler(
             payload = {**result, "success": ok}
             if hook_checkpoint is not None and has_post_hook:
                 settlement = None
+                settled_fields = None
                 if shell_approval is not None:
                     def settlement(_):
                         return effects.observed_shell_fields(receipt, shell_approval)
-                elif coordination_approval is not None:
+                elif coordination_post_hook is not None:
+                    settled_fields = {"pending_coordination_post_hook": None}
+                elif coordination_action is not None:
                     def settlement(_):
-                        return effects.observed_coordination_fields(receipt, coordination_approval, result)
+                        return effects.observed_coordination_fields(receipt, coordination_action, result)
                 post_tool = await hook_checkpoint.run_tool_hook(
-                    "post_tool", name, observe_post_tool_hook, runner, name, risk, payload, settlement=settlement,
+                    "post_tool", name, observe_post_tool_hook, runner, name, risk, payload,
+                    settlement=settlement, settled_fields=settled_fields,
                 )
             else:
                 post_tool = await observe_post_tool_hook(runner, name, risk, payload)

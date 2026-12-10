@@ -23,6 +23,7 @@ from wairu.sessions.council_research import RESEARCH_SELECTOR, research_receipt
 from wairu.sessions.journal import contract_digest
 
 DARWIN_COUNCIL_EFFECT = "wairu.private-council.darwin.v1"
+COUNCIL_DELIVERY_WITHHELD_MESSAGE = "The private Council closed before delivery."
 
 
 class CouncilDeliveryRevoked(ValueError):

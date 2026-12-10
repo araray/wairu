@@ -181,6 +181,16 @@ class DarwinApprovalRecorder:
         digest = contract_digest({"review": review, "scope": scope, "routes": routes})
         return await self._prepare(state, name, arguments, digest, kind="coordination", coordination_review=review)
 
+    def capture_automatic_coordination(self, state, name, arguments):
+        """Bind the action and its pre-ACT state for a live automatic grant."""
+        from llmcore.agents.cognitive.models import ActResumeCheckpoint
+
+        if not self._safe_approval_evidence(arguments):
+            raise PermissionError("The automatic Council proposal contains a credential value.")
+        saved = ActResumeCheckpoint.capture(state)
+        self._match(state, name, arguments, saved)
+        return saved, state.to_resume_snapshot(**self._limits)
+
     def _shell_review(self, tool, arguments):
         from wairu.plugins.builtin.shell import shell_execution_cwd
         from wairu.sessions.foreground_jobs import foreground_command

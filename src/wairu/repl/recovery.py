@@ -554,6 +554,8 @@ class TurnRecovery:
             lines.append("Saved shell exit · ready to continue from its tool result.")
         if observation := status.get("pending_coordination_observation"):
             lines.append(f"Saved {observation['tool']} call · its result belongs to iteration {observation['iteration']}.")
+            if observation.get("post_tool_pending"):
+                lines.append("Saved post-tool hook · its settlement precedes the tool result.")
         if shell_exit := status.get("last_shell_exit"):
             lines.extend(format_darwin_shell_exit(shell_exit))
         if gate := status.get("edit_gate"):

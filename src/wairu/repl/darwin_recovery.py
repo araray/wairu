@@ -14,7 +14,7 @@ from wairu.sessions.darwin_headless import (
     run_headless_darwin_turn,
 )
 from wairu.sessions.darwin_recording import (
-    DARWIN_COORDINATION_OBSERVATION_VERSION,
+    DARWIN_COORDINATION_HOOK_VERSION,
     DarwinRecording,
     latest_interactive_darwin,
     snapshot_limits,
@@ -23,6 +23,7 @@ from wairu.sessions.darwin_shared_review import DEFAULT_REVIEW_BYTES
 from wairu.sessions.darwin_stream import (
     DARWIN_INTERRUPTED_MESSAGE,
     DEFAULT_NATIVE_DECISION_STREAM_BYTES,
+    DarwinStop,
     cognitive_cycle_of,
     darwin_model_calls_metered,
     supports_native_decision_stream,
@@ -162,10 +163,11 @@ async def start_recorded_darwin(
         council_scope = source.recorded_scope() if source is not None and source.remaining_calls else None
         swarm = getattr(session, "_swarm", None)
         swarm_scope = swarm.recorded_scope() if swarm is not None else None
-        version = (DARWIN_COORDINATION_OBSERVATION_VERSION
-                   if swarm_scope or (council_scope and not council_scope["automatic"]) else 1)
-        if (version == DARWIN_COORDINATION_OBSERVATION_VERSION
-                and getattr(cognitive_cycle_of(manager), "supports_unregistered_observe_resume", False) is not True):
+        version = DARWIN_COORDINATION_HOOK_VERSION if swarm_scope or council_scope else 1
+        cycle = cognitive_cycle_of(manager)
+        if (version == DARWIN_COORDINATION_HOOK_VERSION
+                and not all(getattr(cycle, capability, False) is True
+                            for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
             raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
         await recording.open({
             "prompt": prompt, "context": context, "authority": _authority(session),
@@ -293,6 +295,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
                     verifier_post_hook=getattr(session._hook_runner, "has_post_tool", False),
                     coordination_tools=reviewed_coordination, recovered_coordination=recovered_coordination,
+                    hook_runner=session._hook_runner,
                 ),
                 **{key: opening["options"][key]
                    for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},
@@ -320,6 +323,9 @@ async def _drive(session, manager, recording, route, check) -> str:
         return _UnavailableReply(f"{message}\nUse /recovery to inspect the recorded turn.")
     except DarwinUnavailable as exc:
         return _UnavailableReply(str(exc))
+    except DarwinStop as exc:
+        message = HOST_STOP_MESSAGES.get(exc.reason, DARWIN_INTERRUPTED_MESSAGE)
+        return _UnavailableReply(f"{message}\n{exc.detail}\nUse /recovery to inspect the recorded turn.")
     except (asyncio.CancelledError, KeyboardInterrupt):
         exit_code = 130
         raise

@@ -17,6 +17,7 @@ DARWIN_RECORDING = "darwin-headless"
 INTERACTIVE_DARWIN_RECORDING = "darwin-interactive"
 DARWIN_COORDINATION_RECORDING_VERSION = 2
 DARWIN_COORDINATION_OBSERVATION_VERSION = 3
+DARWIN_COORDINATION_HOOK_VERSION = 4
 
 
 def snapshot_limits(config: dict) -> dict[str, int]:
@@ -132,7 +133,8 @@ class DarwinRecording:
 
     def _apply(self, sequence: int, kind: str, body: dict):
         if kind == "darwin.opened" and not self.opening:
-            supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION)
+            supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
+                          DARWIN_COORDINATION_HOOK_VERSION)
                          if self.writer.category == INTERACTIVE_DARWIN_RECORDING else (1,))
             if body.get("version") not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
@@ -279,6 +281,7 @@ class DarwinRecording:
             **({"pending_coordination_observation": {
                 "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
                 "iteration": observation["act"]["iteration"],
+                **({"post_tool_pending": True} if self.extra.get("pending_coordination_post_hook") else {}),
             }} if (observation := self.extra.get("pending_coordination_observation")) else {}),
             **({"last_shell_exit": last_shell_exit} if last_shell_exit else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),

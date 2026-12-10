@@ -17,7 +17,7 @@ from wairu.sessions.darwin_tool_lineage import valid_trace_call
 from wairu.sessions.darwin_source_guidance import compiler_read_suggestions
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision
-from wairu.sessions.tool_outcomes import shell_exit_details, shell_result_summary, tool_outcome_ok
+from wairu.sessions.tool_outcomes import shell_exit_details, shell_result_summary, tool_failure, tool_outcome_ok
 from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
 if TYPE_CHECKING:
@@ -77,6 +77,7 @@ class DarwinEffectCheckpoint:
         safe_shell_text=None, shell_feedback_chars: int = 0,
         observe_shell_results: bool = False,
         observe_coordination_results: bool = False,
+        bind_coordination_at_dispatch: bool = False,
         compiler_resolver=None, diagnostic_context_lines: int = DEFAULT_DIAGNOSTIC_CONTEXT_LINES,
         diagnostic_prefix_bytes: int = 0,
     ):
@@ -89,6 +90,7 @@ class DarwinEffectCheckpoint:
         self._shell_feedback_chars = shell_feedback_chars
         self.observe_shell_results = observe_shell_results
         self.observe_coordination_results = observe_coordination_results
+        self.bind_coordination_at_dispatch = bind_coordination_at_dispatch
         self._compiler_resolver = compiler_resolver
         self._diagnostic_context_lines = diagnostic_context_lines
         self._diagnostic_prefix_bytes = diagnostic_prefix_bytes
@@ -281,19 +283,26 @@ class DarwinEffectCheckpoint:
             raise ValueError("The saved Darwin observation belongs to a different invocation.")
         return action, effect
 
-    async def saved_coordination_observation(self, extra: dict):
+    async def saved_coordination_observation(self, extra: dict, *, hook_runner=None, state=None):
+        post_hook = extra.get("pending_coordination_post_hook")
         if (binding := self._observation_binding(extra, "pending_coordination_observation")) is None:
+            if post_hook is not None:
+                raise ValueError("The saved post-tool hook is missing its coordination action.")
             return None
         from llmcore.agents.cognitive.models import ObserveResumeCheckpoint
         from llmcore.models import ToolResult
 
         action, effect = self._observation_action(binding)
         payload = error = None
+        execution = None
         expected = "succeeded"
         if self.observe_coordination_results and effect.get("private_council"):
+            from wairu.sessions.private_council import COUNCIL_DELIVERY_WITHHELD_MESSAGE
+
             delivery, payload = await self.council_result(effect)
             if delivery == "withheld" and effect["state"] == "failed":
-                error = f"ERROR: Error executing tool '{action.action.name}': The private Council closed before delivery."
+                error = f"ERROR: Error executing tool '{action.action.name}': {COUNCIL_DELIVERY_WITHHELD_MESSAGE}"
+                execution = tool_failure("council_delivery_withheld", COUNCIL_DELIVERY_WITHHELD_MESSAGE)
             elif delivery != "delivered":
                 payload = None
         elif self.observe_coordination_results and effect.get("swarm"):
@@ -302,9 +311,26 @@ class DarwinEffectCheckpoint:
             _, payload = await self.swarm_result(effect)
             if payload is not None:
                 expected = "succeeded" if payload["ok"] else "failed"
+                execution = {"success": payload["ok"], "result": payload}
                 payload = darwin_swarm_tool_return(payload)
         if error is None and (effect["state"] != expected or payload is None):
             raise ValueError("The saved Darwin coordination observation has no matching sealed outcome.")
+        if post_hook is not None:
+            from wairu.sessions.hooks import observe_post_tool_hook
+
+            if (not self.bind_coordination_at_dispatch or not isinstance(post_hook, dict)
+                    or post_hook.keys() != {"effect", "risk"} or post_hook["effect"] != effect["id"]
+                    or post_hook["risk"] not in ("low", "medium", "high")
+                    or not getattr(hook_runner, "has_post_tool", False)):
+                raise ValueError("The saved Darwin post-tool hook does not match the coordination effect or hook policy.")
+            if (state is None or state.session_id != action.session_id or state.final_answer
+                    or state.iteration_count + 1 != action.iteration or extra.get("pending_tool_hook")):
+                raise ValueError("The saved Darwin post-tool hook cannot run at this iteration boundary.")
+            await self.run_tool_hook(
+                "post_tool", action.action.name, observe_post_tool_hook, hook_runner, action.action.name,
+                post_hook["risk"], execution if execution is not None else {"success": True, "result": payload},
+                settled_fields={"pending_coordination_post_hook": None},
+            )
         # Match llmcore's ToolManager representation of the original return.
         return ObserveResumeCheckpoint(
             **action.model_dump(),
@@ -485,7 +511,7 @@ class DarwinEffectCheckpoint:
         if self._effect is not None and self._effect["state"] in ("started", "unknown"):
             raise DarwinStop("effect_outcome_unknown", self.review_message(self._effect, turn_id=self.turn_id))
 
-    async def run_tool_hook(self, phase: str, tool: str, action, *args, settlement=None):
+    async def run_tool_hook(self, phase: str, tool: str, action, *args, settlement=None, settled_fields=None):
         """Commit before a configured hook can start its own effects."""
         from wairu.sessions.darwin_stream import DarwinStop
 
@@ -499,7 +525,10 @@ class DarwinEffectCheckpoint:
 
         await save({"phase": phase, "tool": tool})
         result = await action(*args)
-        await save(None, settlement(result) if settlement is not None and result is not None else None)
+        fields = dict(settled_fields or {})
+        if settlement is not None and result is not None:
+            fields.update(settlement(result))
+        await save(None, fields)
         return result
 
     async def begin(
@@ -507,6 +536,7 @@ class DarwinEffectCheckpoint:
         reviewed_shell: bool = False, trace_call: dict | None = None, council_scope: dict | None = None,
         swarm_scope: dict | None = None, swarm_routes: str | None = None,
         coordination_action: ActResumeCheckpoint | None = None,
+        coordination_snapshot: dict | None = None, coordination_post_hook: str | None = None,
     ) -> dict:
         self.ensure_resolved()
         receipt = {
@@ -550,8 +580,13 @@ class DarwinEffectCheckpoint:
             # that authorizes the next invocation. Live repeats still work.
             history.pop(previous["signature"], None)
             history[previous["signature"]] = previous
-        fields = (self._observation_fields("pending_coordination_observation", receipt, coordination_action)
-                  if coordination_action is not None else None)
+        fields = None
+        if coordination_action is not None:
+            fields = self._observation_fields("pending_coordination_observation", receipt, coordination_action)
+            if coordination_snapshot is not None:
+                fields["state"] = coordination_snapshot
+            if coordination_post_hook is not None:
+                fields["pending_coordination_post_hook"] = {"effect": receipt["id"], "risk": coordination_post_hook}
         await self._save(receipt, history=history, closes_approval=closes_approval, fields=fields)
         return receipt
 
@@ -615,12 +650,14 @@ class DarwinEffectCheckpoint:
         if self._effect != settled:
             clear_coordination = (
                 (receipt.get("private_council") or receipt.get("swarm"))
+                and state == "failed"
                 and not self._coordination_outcome_known(receipt, execution)
                 and getattr(self._manager, "extra", {}).get("pending_coordination_observation")
             )
             await self._save(
                 settled, pending_observation=self._shell_observation(settled, shell_approval),
-                fields={"pending_coordination_observation": None} if clear_coordination else None,
+                fields={"pending_coordination_observation": None, "pending_coordination_post_hook": None}
+                if clear_coordination else None,
             )
         if state == "unknown":
             raise DarwinStop("effect_outcome_unknown", self.review_message(settled, turn_id=self.turn_id))
