@@ -1905,6 +1905,33 @@ def test_required_edit_repairs_prose_once_and_grades_settled_edits(workspace, mo
     assert len((workspace / "requests").read_text().splitlines()) == count
 
 
+def test_required_edit_detects_an_operator_revert_before_turn_closes(workspace):
+    from wairu.sessions.required_edits import EXIT_REQUIRED_EDIT_MISSING
+
+    (workspace / "required-edit-case").write_text("apply")
+    turn = interrupted(workspace, "response-saved/2", launch_options=("--require-edit", "answer.py"))
+    target = workspace / "answer.py"
+    assert target.read_text() == "value = 2\n"
+    target.write_text("value = 1\n")
+
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+
+    assert code == EXIT_REQUIRED_EDIT_MISSING, (result, stderr)
+    assert result["required_edits"] == {
+        "status": "missing", "missing": ["answer.py"], "edits": [], "unconfirmed": ["answer.py"],
+    }
+    assert "Required edit no longer confirmed" in stderr
+    assert target.read_text() == "value = 1\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["patch_file"]
+    count = len((workspace / "requests").read_text().splitlines())
+    assert count == 3
+    turn.load()
+    assert turn.status()["required_edits"] == result["required_edits"]
+    target.write_text("value = 2\n")
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    assert len((workspace / "requests").read_text().splitlines()) == count
+
+
 @pytest.mark.parametrize("answer", ["Inspected the file. The edit is pending.", ""])
 def test_empty_capped_synthesis_redrafts_once_after_restart(workspace, answer):
     from wairu.sessions.tool_outcomes import EMPTY_SYNTHESIS_NOTICE, EXIT_OUTPUT_TRUNCATED, TOOL_SYNTHESIS_EMPTY

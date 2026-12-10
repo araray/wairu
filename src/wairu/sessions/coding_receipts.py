@@ -156,7 +156,9 @@ from wairu.sessions.session_plans import (
     valid_pin,
 )
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
-from wairu.sessions.required_edits import edit_reminder_paths, required_edits_report, valid_edit_paths
+from wairu.sessions.required_edits import (
+    REQUIRED_EDIT_VERSION, edit_reminder_paths, required_edits_report, valid_edit_paths, valid_required_edit_completion,
+)
 from wairu.sessions.swarm_index import INDEX_READER, MOUNTED_SEARCH_PROOF
 from wairu.sessions.swarm_source import REVIEW_FILE_READER
 from wairu.sessions.swarm_job_notices import notice_tip, valid_notice_selection
@@ -694,6 +696,9 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if "required_edit_version" in body and ("required_edit_paths" not in body
+                    or type(body["required_edit_version"]) is not int or body["required_edit_version"] != REQUIRED_EDIT_VERSION):
+                raise ValueError("Invalid required edit policy version")
             if "required_edit_paths" in body and (
                 self.stream_category != "coding" or not valid_edit_paths(body["required_edit_paths"])
                 or type(limit := body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)) is not int or limit < 1
@@ -2823,8 +2828,8 @@ class CodingReceipts(JournalWriter):
                 self._check_structured_result(body)
             if body.get("required_check") != required_check_report(self):
                 raise ValueError("The required check outcome differs from its shell receipt")
-            if body.get("required_edits") != required_edits_report(self):
-                raise ValueError("The required edits differ from the settled file receipts")
+            if not valid_required_edit_completion(self, body):
+                raise ValueError("The required edits differ from the settled file receipts or closing observations")
             if "spec_workflow_scope" in self.opened or "spec_verification" in body:
                 from wairu.spec_verification import valid_spec_completion
 

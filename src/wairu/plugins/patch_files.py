@@ -149,14 +149,14 @@ class _Target:
                     or _stamp(initial) != _stamp(final)):
                 raise ValueError(f"Patch file changed during read: {self.path}")
 
-    def read(self, name: str | None = None) -> tuple[bytes | None, int | None]:
+    def read(self, name: str | None = None, *, max_bytes: int = MAX_BYTES) -> tuple[bytes | None, int | None]:
         with self.open_file(name) as (stream, info):
             if stream is None:
                 return None, None
-            if info.st_size > MAX_BYTES:
+            if info.st_size > max_bytes:
                 raise ValueError(f"Patch file exceeds its byte limit: {self.path}")
-            data = stream.read(MAX_BYTES + 1)
-            if len(data) > MAX_BYTES:
+            data = stream.read(max_bytes + 1)
+            if len(data) > max_bytes:
                 raise ValueError(f"Patch file exceeds its byte limit: {self.path}")
         return data, stat.S_IMODE(info.st_mode)
 
@@ -582,20 +582,21 @@ def _stage_name(token: str, index: int) -> str:
     return f".wairu-patch-{token}-{index}"
 
 
-def inspect_patch_files(manifest: list[dict], token: str | None, resolve) -> list[dict]:
+def inspect_patch_files(manifest: list[dict], token: str | None, resolve, *, size_limits: dict[str, int] | None = None) -> list[dict]:
     """Classify observed images. A token also allows cleanup of matching stages."""
     with _PATCH_WRITER:
-        return _inspect_locked(manifest, token, resolve)
+        return _inspect_locked(manifest, token, resolve, size_limits=size_limits)
 
 
-def _inspect_locked(manifest: list[dict], token: str | None, resolve) -> list[dict]:
+def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_limits: dict[str, int] | None = None) -> list[dict]:
     rows = []
     for index, receipt in enumerate(manifest):
         state = "diverged"
         try:
             path = _path(resolve, receipt["path"])
             with _open_target(path, allow_missing_parent=receipt["before"] == "absent") as target:
-                data, mode = (None, None) if target is None else target.read()
+                limit = size_limits.get(receipt["path"], MAX_BYTES) if size_limits else MAX_BYTES
+                data, mode = (None, None) if target is None else target.read(max_bytes=limit)
                 revision = "absent" if data is None else byte_revision(data)
                 if revision == receipt["before"] and (data is None or receipt["mode"] is None or mode == receipt["mode"]):
                     state = "before"

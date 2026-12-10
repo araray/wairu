@@ -140,7 +140,11 @@ each file. The option enables Lite recording and uses the normal tool
 approval rules. If the model answers before making the required changes,
 Wairu requests one correction within the turn's tool budget. A missing
 edit marks the outcome incomplete and returns exit code 11 in headless
-mode. `--require-check COMMAND` can also require a passing verifier.
+mode. Before closing a new turn, Wairu checks that the current files
+still match the recorded edit results. A reverted, replaced or unreadable
+file leaves its edit unconfirmed. Wairu preserves the current file and
+saves the verdict for later replay. `--require-check COMMAND` can also
+require a passing verifier.
 
 When a tool group settles at the limit, Wairu asks for a final answer with
 tools disabled. That request asks the model to report verified results and

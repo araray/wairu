@@ -99,7 +99,7 @@ from wairu.sessions.tool_outcomes import (
     offload_shell_feedback_from_config, reasoning_tokens_from_config, recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
-from wairu.sessions.required_edits import required_edits_report
+from wairu.sessions.required_edits import REQUIRED_EDIT_VERSION, required_edit_completion
 from wairu.spec_verification import observe_spec_completion, spec_completion_failed
 from wairu.tui.components import (
     StreamRenderer,
@@ -2024,6 +2024,7 @@ class REPLSession:
                 if planning or not max_tool_rounds:
                     raise UnsettledTurn("required_edit_unavailable", "Required edits need an editing turn with file tools.")
                 response_fields["required_edit_paths"] = self._required_edit_paths
+                response_fields["required_edit_version"] = REQUIRED_EDIT_VERSION
             if spec_check := (spec_workflow_scope or {}).get("required_check"):
                 if planning or max_tool_rounds < 2:
                     raise UnsettledTurn("invalid_spec_verifier", "A verified spec implementation needs editing mode and at least two tool rounds.")
@@ -2620,12 +2621,13 @@ class REPLSession:
                     raise ValueError("The structured turn produced no validated outcome")
                 answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
                 check = required_check_report(receipts)
-                edits = required_edits_report(receipts)
-                missing_edits = edits and edits["status"] == "missing"
                 verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item")
                 spec = await asyncio.to_thread(observe_spec_completion, receipts, check) if check and verification else None
+                edit_completion = (await asyncio.to_thread(required_edit_completion, receipts)
+                                   if "required_edit_paths" in receipts.opened else {})
                 incomplete = (turn.tool_stop or turn.output_truncated or required_check_failed(check)
-                              or missing_edits or spec_completion_failed(spec))
+                              or edit_completion.get("required_edits", {}).get("status") == "missing"
+                              or spec_completion_failed(spec))
 
                 def close_turn(db):
                     if receipts.steering_enabled:
@@ -2641,7 +2643,7 @@ class REPLSession:
                         "turn.closed", "", turn_id=receipts.id, session_id=self.llmcore_session_id, **answer,
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
                         **({"required_check": check} if check else {}),
-                        **({"required_edits": edits} if edits else {}),
+                        **edit_completion,
                         **({"spec_verification": spec} if spec is not None else {}),
                         **receipts.question_markers,
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),

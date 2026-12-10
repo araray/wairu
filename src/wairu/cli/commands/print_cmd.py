@@ -107,6 +107,7 @@ from wairu.sessions.headless_prompt import (
 )
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
+from wairu.sessions.required_edits import REQUIRED_EDIT_VERSION, required_edit_completion
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
     HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS,
@@ -990,7 +991,8 @@ def print_command(
                         **({"pool_name": pool} if pool is not None else {}),
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
-                        **({"required_edit_paths": required_edit_paths} if required_edit_paths else {}),
+                        **({"required_edit_paths": required_edit_paths, "required_edit_version": REQUIRED_EDIT_VERSION}
+                           if required_edit_paths else {}),
                         **({"reserve_check_round": True} if reserve_check_round else {}),
                         **check_fields,
                         **({"pin_task": True} if pin_task else {}),
@@ -1835,7 +1837,6 @@ def _provider_retry_hint(turn_id, through_seq: int) -> str:
 
 
 async def _record_headless_result(receipts, payload):
-    from wairu.sessions.required_edits import required_edits_report
     from wairu.sessions.turn_steering import require_steering_drained
 
     payload["turn_id"] = receipts.id
@@ -1844,8 +1845,6 @@ async def _record_headless_result(receipts, payload):
         payload["budget_id"] = receipts.budget_id
     if receipts.pool_name:
         payload["pool"] = receipts.pool_name
-    if edits := required_edits_report(receipts):
-        payload["required_edits"] = edits
     if check := required_check_report(receipts):
         payload["required_check"] = check
         item = receipts.opened.get("spec_workflow_scope", {}).get("verification_item", {})
@@ -1853,6 +1852,8 @@ async def _record_headless_result(receipts, payload):
             from wairu.spec_verification import observe_spec_completion
 
             payload["spec_verification"] = await asyncio.to_thread(observe_spec_completion, receipts, check)
+    if "required_edit_paths" in receipts.opened:
+        payload.update(await asyncio.to_thread(required_edit_completion, receipts))
     before_insert = partial(require_steering_drained, receipts=receipts) if receipts.steering_enabled else None
     await receipts.add("turn.closed", "", before_insert=before_insert, **payload)
 

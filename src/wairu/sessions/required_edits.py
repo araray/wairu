@@ -3,9 +3,10 @@
 import json
 from pathlib import Path, PurePosixPath
 
-from wairu.plugins.patch_files import MAX_FILES, PATCH_FILES
+from wairu.plugins.patch_files import MAX_FILES, PATCH_FILES, inspect_patch_files
 
 EXIT_REQUIRED_EDIT_MISSING = 11
+REQUIRED_EDIT_VERSION = 1
 _LOCAL_FILE_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
 
 
@@ -33,12 +34,12 @@ def prepare_edit_paths(workspace, paths):
     return selected
 
 
-def required_edits_report(turn):
-    if not (paths := turn.opened.get("required_edit_paths")):
-        return None
+def _net_edits(turn, paths):
     wanted = {Path(turn.workspace) / path: path for path in paths}
-    observed = {}
-    for key, row in turn.results.items():
+    initial = {}
+    current = {}
+    for key in sorted(turn.results, key=turn.result_sequences.__getitem__):
+        row = turn.results[key]
         result = row["result"]
         name = result.get("tool_name")
         if (not row.get("executed") or result.get("success") is not True or name not in _LOCAL_FILE_TOOLS
@@ -61,16 +62,62 @@ def required_edits_report(turn):
             if (path := wanted.get(Path(image["path"]))) is not None:
                 before, after = image["before"], image["after"]
                 if before != after:
-                    initial = observed.get(path, (before, before, None))[0]
-                    observed[path] = (initial, after, turn.result_sequences[key])
-    edits = []
-    missing = []
-    for path in paths:
-        if path in observed and (evidence := observed[path])[0] != evidence[1]:
-            edits.append({"path": path, "result_sequence": evidence[2]})
-        else:
-            missing.append(path)
-    return {"status": "missing" if missing else "passed", "edits": edits, "missing": missing}
+                    if after == initial.setdefault(path, before):
+                        current.pop(path, None)
+                    else:
+                        size = payload.get("size") if name != PATCH_FILES else None
+                        current[path] = (image, turn.result_sequences[key], size)
+    return {path: current[path] for path in paths if path in current}
+
+
+def _report(paths, net_edits, observations=()):
+    unconfirmed = [row["path"] for row in observations if row["state"] != "after"]
+    edits = [{"path": path, "result_sequence": seq} for path, (_, seq, _) in net_edits.items() if path not in unconfirmed]
+    missing = [path for path in paths if path not in net_edits or path in unconfirmed]
+    return {"status": "missing" if missing else "passed", "edits": edits, "missing": missing,
+            **({"unconfirmed": unconfirmed} if unconfirmed else {})}
+
+
+def required_edits_report(turn):
+    if turn.closed is not None:
+        return turn.closed.get("required_edits")
+    if paths := turn.opened.get("required_edit_paths"):
+        return _report(paths, _net_edits(turn, paths))
+    return None
+
+
+def required_edit_completion(turn):
+    """Compare the current files to the settled edit postimages before closure."""
+    if not (paths := turn.opened.get("required_edit_paths")):
+        return {}
+    net_edits = _net_edits(turn, paths)
+    if "required_edit_version" not in turn.opened:
+        return {"required_edits": _report(paths, net_edits)}
+    manifest = [{"mode": None, **image} for image, _, _ in net_edits.values()]
+    # Single-file writes may exceed the patch batch byte limit. Their native
+    # result supplies the approved postimage size for this read.
+    sizes = {image["path"]: size for image, _, size in net_edits.values() if type(size) is int and size >= 0}
+    images = inspect_patch_files(manifest, None, lambda path, *, write: Path(path).resolve(), size_limits=sizes)
+    observations = [{"path": path, "result_sequence": seq, "state": image["state"]}
+                    for (path, (_, seq, _)), image in zip(net_edits.items(), images, strict=True)]
+    return {"required_edits": _report(paths, net_edits, observations), "required_edit_observations": observations}
+
+
+def valid_required_edit_completion(turn, body):
+    """Rebuild the completion verdict from receipts and the saved observations."""
+    if "required_edit_version" not in turn.opened:
+        return "required_edit_observations" not in body and body.get("required_edits") == required_edits_report(turn)
+    paths = turn.opened["required_edit_paths"]
+    net_edits = _net_edits(turn, paths)
+    observations = body.get("required_edit_observations")
+    if not isinstance(observations, list) or len(observations) != len(net_edits):
+        return False
+    for (path, (_, seq, _)), row in zip(net_edits.items(), observations, strict=True):
+        if (not isinstance(row, dict) or row.keys() != {"path", "result_sequence", "state"}
+                or row["path"] != path or type(row["result_sequence"]) is not int or row["result_sequence"] != seq
+                or row["state"] not in ("before", "after", "diverged")):
+            return False
+    return body.get("required_edits") == _report(paths, net_edits, observations)
 
 
 def edit_requirement(paths):
@@ -99,5 +146,8 @@ def edit_reminder_paths(turn, step, previous):
 
 def required_edit_notice(report):
     if report["status"] == "missing":
+        if unconfirmed := report.get("unconfirmed"):
+            return ("Required edit no longer confirmed · " + json.dumps(unconfirmed, ensure_ascii=True)
+                    + " · All unmet paths · " + json.dumps(report["missing"], ensure_ascii=True))
         return "Required edits missing · " + json.dumps(report["missing"], ensure_ascii=True)
     return f"Required edits recorded · {len(report['edits'])}"
