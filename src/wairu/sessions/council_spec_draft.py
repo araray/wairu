@@ -4,10 +4,11 @@ import json
 import re
 from hashlib import sha256
 from pathlib import Path
-from wairu.sessions.council_swarm_draft import parse_draft_selector, read_verified_draft_in
+from wairu.sessions.council_swarm_draft import (
+    attach_verified_diff, parse_draft_selector, read_verified_draft_in, verified_draft_metadata,
+)
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.swarm_assignments import recorded_worker_prompt
-from wairu.sessions.worktrees import Worktrees
 from wairu.spec_swarm import SPEC_TASK_PREAMBLE, SPEC_TASK_SCHEMA
 
 SPEC_DRAFT_EVIDENCE = "wairu.council.spec-draft.v1"
@@ -94,10 +95,7 @@ def freeze_spec_draft(selector: str, *, journal=None, workspace=None):
     workspace = str(Path(workspace or Path.cwd()).resolve())
     journal = journal if journal is not None else default_journal()
     packet, budget = read_spec_draft(selector, journal=journal, workspace=workspace)
-    draft = packet["draft"]
-    worktrees = Worktrees(journal, Path(workspace))
-    diff = worktrees.review_swarm_draft(draft["worktree"], draft["base"], draft["head"], draft["verification"]["run"])
-    draft.update(diff=diff, diff_sha256=sha256(diff.encode("utf-8")).hexdigest())
+    attach_verified_diff(journal, workspace, packet["draft"])
     return packet, budget
 
 
@@ -106,7 +104,7 @@ def draft_metadata(draft: dict) -> dict:
     assignment = draft["assignment"]
     task = assignment["task"]
     return {
-        **{key: value for key, value in draft.items() if key not in {"diff", "assignment"}},
+        **verified_draft_metadata(draft),
         "framework": assignment["framework"], "item": assignment["item"],
         "task_id": task["id"], "task_path": task["path"], "task_line": task["line"], "task_sha256": task["sha256"],
         "sources": [{key: row[key] for key in ("path", "sha256", "first", "last")}

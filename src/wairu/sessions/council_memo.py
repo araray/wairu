@@ -595,12 +595,15 @@ def _project(memo, rounds, seals, *, shareable):
         if isinstance(evidence := memo.get("review_evidence"), dict):
             from wairu.sessions.council_ballot_audit import SCHEMA as BALLOT_AUDIT_SCHEMA
             from wairu.sessions.council_spec_draft import SPEC_DRAFT_EVIDENCE, draft_metadata
+            from wairu.sessions.council_swarm_draft import SWARM_DRAFT_EVIDENCE, verified_draft_metadata
             from wairu.sessions.council_swarm_edit import SWARM_EDIT_EVIDENCE, edit_metadata
 
             if evidence.get("schema") == SWARM_EDIT_EVIDENCE:
                 report["recorded_edit"] = {"batch_id": evidence["batch_id"], **edit_metadata(evidence["edit"])}
             elif evidence.get("schema") == SPEC_DRAFT_EVIDENCE:
                 report["recorded_spec_draft"] = {"batch_id": evidence["batch_id"], **draft_metadata(evidence["draft"])}
+            elif evidence.get("schema") == SWARM_DRAFT_EVIDENCE:
+                report["recorded_swarm_draft"] = {"batch_id": evidence["batch_id"], **verified_draft_metadata(evidence["draft"])}
             elif evidence.get("schema") == BALLOT_AUDIT_SCHEMA:
                 origin = evidence["origin"]
                 report["ballot_audit_origin"] = {key: origin[key] for key in (
@@ -786,6 +789,10 @@ def format_council_memo(report: dict) -> str:
         lines.extend(("", "## Verified specification draft", "",
                       f"Task `{_md(draft['task_id'])}` · worker {draft['member']} · "
                       f"generation {draft['generation']} · result #{draft['receipt']}",
+                      f"Draft `{draft['head']}` · check `{_md(draft['verification']['check'])}` passed"))
+    if draft := report.get("recorded_swarm_draft"):
+        lines.extend(("", "## Verified Swarm draft", "",
+                      f"Worker {draft['member']} · generation {draft['generation']} · result #{draft['receipt']}",
                       f"Draft `{draft['head']}` · check `{_md(draft['verification']['check'])}` passed"))
     if attribution := report.get("blind_swarm"):
         lines.extend(("", "## Blind swarm attribution", ""))

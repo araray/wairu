@@ -341,6 +341,13 @@ def read_spec_draft_evidence(selector: str):
     return _seal_swarm_packet(packet), budget
 
 
+def read_swarm_draft_evidence(selector: str):
+    from wairu.sessions.council_swarm_draft import freeze_swarm_draft
+
+    packet, budget = freeze_swarm_draft(selector)
+    return _seal_swarm_packet(packet), budget
+
+
 def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm: dict | None = None,
                      worktree: dict | None = None) -> dict:
     """Identify the prepared inputs without printing passage or summary text."""
@@ -362,9 +369,11 @@ def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm:
 
             result["swarm"]["edit"] = edit_metadata(edit)
         if draft := evidence.get("draft"):
-            from wairu.sessions.council_spec_draft import draft_metadata
+            from wairu.sessions.council_spec_draft import SPEC_DRAFT_EVIDENCE, draft_metadata
+            from wairu.sessions.council_swarm_draft import verified_draft_metadata
 
-            result["swarm"]["draft"] = draft_metadata(draft)
+            project = draft_metadata if evidence.get("schema") == SPEC_DRAFT_EVIDENCE else verified_draft_metadata
+            result["swarm"]["draft"] = project(draft)
     if packet is not None:
         entries = {
             entry_id: {
@@ -1268,6 +1277,7 @@ async def consult_options(
     finding: list[str] | None = None,
     swarm_edit: str | None = None,
     spec_draft: str | None = None,
+    swarm_draft: str | None = None,
     minimum_votes: int | None = None,
     required_seat: list[str] | None = None,
     minimum_serving_routes: int | None = None,
@@ -1320,8 +1330,9 @@ async def consult_options(
         raise ValueError("--cite-required-reads requires --blind-swarm and a selected finding.")
     if cite_finding and not blind_swarm:
         raise ValueError("--cite-finding requires --blind-swarm and a selected finding.")
-    if spec_draft and (swarm or finding or worktree or swarm_edit):
-        raise ValueError("Choose the spec draft or another swarm or worktree evidence source.")
+    draft_selector = spec_draft or swarm_draft
+    if (spec_draft and swarm_draft) or (draft_selector and (swarm or finding or worktree or swarm_edit or member)):
+        raise ValueError("Choose one verified draft or another swarm or worktree evidence source.")
     if swarm_edit and (swarm or finding or worktree):
         raise ValueError("Choose a recorded swarm edit, swarm findings, or a verified worktree candidate.")
     if trace_context and (trace_file is None or preview_only):
@@ -1357,14 +1368,15 @@ async def consult_options(
         raise ValueError("--base, --head, --verification and --worktree-focus require --worktree")
     if worktree_focus_paths and worktree_base is None:
         raise ValueError("--worktree-focus requires the exact --base and --head")
-    if spec_draft is not None:
+    if draft_selector is not None:
         from wairu.sessions.council_spec_draft import SPEC_DRAFT_QUESTION
+        from wairu.sessions.council_swarm_draft import SWARM_DRAFT_QUESTION
 
         if option and tuple(option) != WORKTREE_REVIEW_OPTIONS:
-            raise ValueError("A spec draft council uses the approve and changes-requested options")
+            raise ValueError("A draft council uses the approve and changes-requested options")
         option = list(WORKTREE_REVIEW_OPTIONS)
         if question is None and question_file is None:
-            question = SPEC_DRAFT_QUESTION
+            question = SPEC_DRAFT_QUESTION if spec_draft else SWARM_DRAFT_QUESTION
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
@@ -1455,8 +1467,9 @@ async def consult_options(
         if swarm_edit:
             evidence, source_budget = await asyncio.to_thread(read_swarm_edit_evidence, swarm_edit)
             record = True
-        if spec_draft:
-            evidence, source_budget = await asyncio.to_thread(read_spec_draft_evidence, spec_draft)
+        if draft_selector:
+            read_draft = read_spec_draft_evidence if spec_draft else read_swarm_draft_evidence
+            evidence, source_budget = await asyncio.to_thread(read_draft, draft_selector)
             record = True
         if blind_swarm:
             swarm_packet = evidence
@@ -1472,10 +1485,10 @@ async def consult_options(
                 **({"focus": focused_paths} if focused_paths else {}),
             )
     except ValueError as exc:
-        if expected_evidence is not None and (blind_swarm or swarm_edit or spec_draft or worktree):
+        if expected_evidence is not None and (blind_swarm or swarm_edit or draft_selector or worktree):
             raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
         raise
-    if blind_swarm or swarm_edit or spec_draft:
+    if blind_swarm or swarm_edit or draft_selector:
         budget = bind_swarm_budget(budget, source_budget)
     if guarded_stream and not budget:
         raise ValueError("--guarded-stream requires --budget")
@@ -2740,6 +2753,10 @@ def run(
         None, "--spec-draft", metavar="BATCH/MEMBER@GENERATION[#RESULT]",
         help="Review a spec writer's saved assignment, verified draft patch and check.",
     ),
+    swarm_draft: str | None = typer.Option(
+        None, "--swarm-draft", metavar="BATCH/MEMBER@GENERATION[#RESULT]",
+        help="Review a Swarm writer's saved assignment, verified draft patch and check.",
+    ),
     worktree: str | None = typer.Option(None, "--worktree", help="Send the selected managed worktree diff to the reviewers."),
     worktree_base: str | None = typer.Option(None, "--base", help="Exact target base for the worktree review."),
     worktree_head: str | None = typer.Option(None, "--head", help="Exact worktree candidate to review."),
@@ -3289,7 +3306,7 @@ def _preview_run_draft(context, report: dict) -> str:
     if context.params["preset"]:
         preset = report["preset"]
         args.append(f"--preset={preset['name']}@{preset['sha256']}")
-    inherited = any(context.params.get(key) for key in ("blind_swarm", "swarm_edit", "spec_draft"))
+    inherited = any(context.params.get(key) for key in ("blind_swarm", "swarm_edit", "spec_draft", "swarm_draft"))
     inherited = inherited and context.params["budget"] is None
     if inherited and (budget := report["roster_preview"]["budget_id"]):
         args.append(f"--budget={budget}")
@@ -3346,7 +3363,8 @@ async def council_command(
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
-            "Use --spec-draft BATCH/MEMBER@GENERATION to review a verified spec task draft. "
+            "Use --swarm-draft BATCH/MEMBER@GENERATION to review a verified writer draft. "
+            "Use --spec-draft for an OpenSpec or Spec Kit task. "
             "Use --blind-swarm --finding BATCH:MEMBER@GENERATION to review exact saved reports across batches. "
             "Use --cite-required-reads SEAT=BATCH:MEMBER@GENERATION to grant the checked ranges of a selected finding. "
             "Use --cite-finding SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID to grant one checked quotation. "

@@ -11111,6 +11111,13 @@ For the CLI, use `wairu council run --swarm-edit BATCH/MEMBER@GENERATION:OPERATI
 with the question, options, and roster. The council inherits any budget
 recorded on the source swarm.
 
+To review the full checked draft, use
+`wairu council run --swarm-draft 'BATCH/MEMBER@GENERATION#RESULT'`
+with at least two `--seat NAME=PROVIDER:MODEL` options. The selector
+binds the writer's passing check and the exact saved Git patch. Use
+`--preview-roster` to inspect the receipt and evidence digest before
+voting. The private Council memo identifies the draft and check.
+
 Press **c** in the local `/tasks` diff viewer to preview a commit of all
 settled changes from a successful writer. Press **a** to commit the listed
 files to its assignment branch. If the files or index changed after the

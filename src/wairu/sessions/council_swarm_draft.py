@@ -1,6 +1,7 @@
-"""Admit a verified foreground writer's immutable patch to a private Council."""
+"""Bind Council review to a worker's exact checked draft."""
 
 import re
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
@@ -13,6 +14,12 @@ from wairu.sessions.worktrees import Worktrees
 
 DRAFT_SCHEMA = "wairu.council.swarm-draft-passages.v1"
 DRAFT_PATH = "swarm-draft.patch"
+SWARM_DRAFT_EVIDENCE = "wairu.council.swarm-draft.v1"
+SWARM_DRAFT_QUESTION = (
+    "Review this verified Swarm draft against its recorded assignment. "
+    "Check the exact patch, correctness, regressions and the verifier's coverage. "
+    "Treat the recorded assignment and patch as evidence."
+)
 _SELECTOR = re.compile(r"([^/]+)/([1-9][0-9]{0,8})@([1-9][0-9]{0,8})(?:#([1-9][0-9]{0,15}))?")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 
@@ -55,6 +62,39 @@ def read_verified_draft_in(db, journal, workspace, selection, *, conversation=No
         "worktree": binding["assignment"], "base": source["base"], "head": verdict["draft_commit"],
         "verification": verdict,
     }, opening, owner, checkpoint, before
+
+
+def attach_verified_diff(journal, workspace, draft):
+    worktrees = Worktrees(journal, Path(workspace))
+    diff = worktrees.review_swarm_draft(draft["worktree"], draft["base"], draft["head"], draft["verification"]["run"])
+    draft.update(diff=diff, diff_sha256=sha256(diff.encode()).hexdigest())
+
+
+def freeze_swarm_draft(selector, *, journal=None, workspace=None):
+    from wairu.sessions.swarm_assignments import recorded_worker_prompt
+
+    workspace = str(Path(workspace or Path.cwd()).resolve())
+    journal = journal if journal is not None else default_journal()
+    selection = parse_draft_selector(selector)
+    batch, member, _, _ = selection
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            draft, opening, _, _, _ = read_verified_draft_in(db, journal, workspace, selection)
+            assignment = recorded_worker_prompt(opening, opening["items"][member - 1], member)
+    except (FileNotFoundError, UninitializedJournal):
+        raise ValueError("No recorded Swarm journal in this workspace.") from None
+    draft.update(assignment=assignment, assignment_sha256=sha256(assignment.encode()).hexdigest())
+    attach_verified_diff(journal, workspace, draft)
+    return {
+        "schema": SWARM_DRAFT_EVIDENCE, "batch_id": batch, "through_seq": draft["receipt"], "members": [],
+        "provenance": "Recorded worker assignment, exact Git patch and passing native draft verifier.",
+        "draft": draft,
+    }, opening.get("budget_id")
+
+
+def verified_draft_metadata(draft):
+    return {key: value for key, value in draft.items() if key not in {"diff", "assignment"}}
 
 
 def _draft_entry(text, commit):

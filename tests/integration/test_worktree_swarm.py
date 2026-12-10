@@ -1690,9 +1690,12 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
                 brief = json.loads(user)
                 evidence = brief["review_evidence"]
                 draft = evidence["draft"]
-                assert evidence["schema"] == "wairu.council.spec-draft.v1"
-                assert draft["assignment"]["task"]["id"] == "T001"
-                assert draft["assignment"]["sources"][0]["lines"] == ["Use verified as the first line."]
+                if evidence["schema"] == "wairu.council.spec-draft.v1":
+                    assert draft["assignment"]["task"]["id"] == "T001"
+                    assert draft["assignment"]["sources"][0]["lines"] == ["Use verified as the first line."]
+                else:
+                    assert evidence["schema"] == "wairu.council.swarm-draft.v1"
+                    assert "T001" in draft["assignment"] and "Use verified as the first line." in draft["assignment"]
                 assert "+verified" in draft["diff"] and "LIVE_ONLY" not in user
                 assert draft["verification"]["state"] == "passed" and not body.get("tools")
                 self.council_packets.append(draft)
@@ -1765,6 +1768,19 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
             assert len(script.council_packets) == 2
             assert result["review_evidence"]["draft"]["verification"] == roster["members"][0]["result"]["verified_draft"]
             assert all(row["diff_sha256"] == info["diff_sha256"] for row in script.council_packets)
+            draft_args = ("council", "run", "--swarm-draft", f"{roster['batch_id']}/1@1#{info['receipt']}",
+                          "--seat", f"reviewer=deepseek:{fixture.MODEL}", "--seat", f"checker=deepseek:{fixture.MODEL}")
+            inspected = run(*draft_args, "--preview-roster")
+            summary = inspected["evidence_preview"]["swarm"]["draft"]
+            assert summary == {key: info[key] for key in summary}
+            assert "assignment" not in summary and "diff" not in summary
+            assert len(script.council_packets) == 2
+            review = run(*draft_args, "--expect-roster", inspected["roster_preview"]["sha256"],
+                         "--expect-evidence", inspected["evidence_preview"]["sha256"])
+            assert review["recommendation"] == "approve" and len(script.council_packets) == 4
+            assert script.council_packets[-1]["diff_sha256"] == info["diff_sha256"]
+            memo = run("council", "memo", review["council_id"], "--format", "json")
+            assert memo["recorded_swarm_draft"] == {"batch_id": roster["batch_id"], **summary}
         finally:
             (spec / "spec.md").write_bytes(original_spec)
             (writer / "source.txt").write_bytes(writer_bytes)
@@ -1776,6 +1792,10 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
 
         batch = roster["batch_id"]
         coordinate = f"{batch}/1@1"
+        rejected = refuse("council", "run", "--swarm-draft", coordinate + "#99999", "--seat",
+                          f"reviewer=deepseek:{fixture.MODEL}", "--seat", f"checker=deepseek:{fixture.MODEL}",
+                          "--preview-roster")
+        assert "exact result receipt" in rejected["message"] and len(script.council_packets) == 4
         reconcile = ("spec", "reconcile", coordinate)
         assert "settled Wairu landing" in refuse(*reconcile)["message"]
         assert (spec / "tasks.md").read_bytes() == checklist
