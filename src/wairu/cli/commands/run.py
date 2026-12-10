@@ -193,16 +193,23 @@ def run_command(
     if required_check is not None:
         if not valid_check_command(required_check):
             raise ConfigurationError("--require-check requires a nonempty command of at most 8192 characters.")
-        if record_turns is False or (engine is not None and normalize_engine(engine) != "lite"):
-            raise ConfigurationError("--require-check requires recorded Lite.")
         if resume_turn is not None:
             raise ConfigurationError("Omit --require-check with --resume-turn. The pending turn uses its saved verifier.")
+        if normalize_engine(engine) == "darwin":
+            if record_turns is True or continue_session or resume_session is not None:
+                raise ConfigurationError("A Darwin verifier uses a new unrecorded interactive turn.")
+            if reserve_check_round:
+                raise ConfigurationError("--reserve-check-round configures recorded Lite. Darwin runs its verifier at completion.")
+            record_turns = False
+        else:
+            if record_turns is False or (engine is not None and normalize_engine(engine) != "lite"):
+                raise ConfigurationError("--require-check requires recorded Lite or explicit --engine darwin.")
+            engine, record_turns = "lite", True
         if reserve_check_round:
             if tool_round_limit is not None and tool_round_limit < 2:
                 raise ConfigurationError("--reserve-check-round needs at least two tool rounds.")
         if reserve_check_round or check_tail_lines is not None:
             check_selection = RequiredCheckSelection(required_check, reserve_check_round, check_tail_lines)
-        engine, record_turns = "lite", True
     required_edit_paths = None
     if require_edit:
         from wairu.sessions.required_edits import prepare_edit_paths

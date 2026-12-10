@@ -1096,7 +1096,7 @@ def run(
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
     response_schema: Path | None = typer.Option(None, "--response-schema", help="Require a JSON Schema for new recorded Lite turns."),
     require_check: str | None = typer.Option(
-        None, "--require-check", metavar="COMMAND", help="Require this local verifier for new coding turns and enable recording.",
+        None, "--require-check", metavar="COMMAND", help="Require this local verifier for new recorded Lite or interactive Darwin turns.",
     ),
     require_edit: list[str] = typer.Option(
         [], "--require-edit", metavar="PATH", help="Require a settled native edit to this workspace file. Repeat for each file.",
@@ -1155,7 +1155,9 @@ def run(
     early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
     next_profile = (ctx.obj or {}).get("next_profile", False)
     recording = record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
-    if require_check is not None or require_edit:
+    if require_check is not None:
+        recording = normalize_engine(engine) != "darwin"
+    if require_edit:
         recording = True
     reopening_conversation = continue_session or resume_session is not None
     if record_turns is False and resume_turn is not None:

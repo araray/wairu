@@ -1,4 +1,4 @@
-"""Run a headless Darwin verifier through the native shell and approval bridge."""
+"""Run a Darwin verifier through the native shell and approval bridge."""
 
 import json
 from collections.abc import Awaitable, Callable
@@ -38,6 +38,7 @@ class DarwinCompletionCheck:
         self.diagnostic_bytes = diagnostic_bytes
         self._on_checkpoint = on_checkpoint
         self._active_report: dict | None = None
+        self._verifier = None
         self.report = {"status": "missing", "command_sha256": contract_digest({"command": arguments["command"]})}
         if after:
             self.report["checkpoint_after_iterations"] = after
@@ -49,6 +50,24 @@ class DarwinCompletionCheck:
     @property
     def active(self) -> bool:
         return self._active_report is not None
+
+    def bind_native_shell(self, tools) -> None:
+        from wairu.sessions.tool_dispatch import _is_builtin_shell
+
+        self._verifier = next((tool for tool in tools if tool.name == "run_command" and _is_builtin_shell(tool)
+                               and tool.execution_target != "remote" and tool.requires_approval), None)
+        if self._verifier is None:
+            raise ValueError("The required check needs the local native shell with approval enabled.")
+
+    def guard_invocation(self, tool, arguments: dict) -> None:
+        if tool.name != "run_command":
+            return
+        if self.active:
+            if (tool is not self._verifier or not tool.requires_approval or tool.execution_target == "remote"
+                    or arguments != self.arguments):
+                raise PermissionError("The required verifier changed after turn admission.")
+        elif arguments.get("command") == self.arguments["command"]:
+            raise PermissionError("Wairu runs the required check after the Darwin answer is ready.")
 
     def guidance(self) -> str:
         checkpoint = "Use any earlier verifier checkpoint feedback to repair the candidate. " if self.checkpoint_after else ""

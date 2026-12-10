@@ -227,14 +227,13 @@ async def run_headless_darwin_turn(
         raise DarwinUnavailable("llmcore cognitive-cycle model admission unavailable")
     if inline_images and not model_calls_wrapped:
         raise DarwinUnavailable("llmcore cognitive-cycle image admission unavailable")
-    verifier = None
     if required_check is not None:
-        from wairu.sessions.tool_dispatch import _is_builtin_shell
-
-        verifier = next((tool for tool in tools if tool.name == "run_command" and _is_builtin_shell(tool)
-                         and tool.execution_target != "remote" and tool.requires_approval), None)
-        if verifier is None or not model_calls_wrapped:
+        if not model_calls_wrapped:
             raise DarwinUnavailable("The required check needs the local native shell")
+        try:
+            required_check.bind_native_shell(tools)
+        except ValueError as exc:
+            raise DarwinUnavailable(str(exc)) from exc
         initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
     effects = attempts = None
@@ -271,16 +270,11 @@ async def run_headless_darwin_turn(
 
     def publish(outcome):
         executed.append(outcome)
-        if required_check is not None:
-            required_check.observe_outcome(outcome)
         if on_tool_outcome is not None:
             on_tool_outcome(outcome)
 
     async def _policy_approval_strategy(tool_def: Any, arguments: dict[str, Any]) -> MutationPreview | None:
         """Headless ApprovalStrategy: the declarative policy decides."""
-        if (required_check is not None and tool_def is verifier and not required_check.active
-                and arguments.get("command") == required_check.arguments["command"]):
-            raise PermissionError("Wairu runs the required check after the Darwin answer is ready")
         approved = await _invoke_policy_approval(approval_callback, tool_def, arguments)
         if not approved:
             raise PermissionError(f"Tool '{tool_def.name}' denied by approval policy")
@@ -313,7 +307,6 @@ async def run_headless_darwin_turn(
             moderation=lambda: moderation,
             approval=_policy_approval_strategy,
             on_outcome=publish,
-            track_effect=(lambda: not required_check.active) if required_check is not None and tool_def is verifier else None,
             tool_argument_feedback=tool_argument_feedback,
         )
 
@@ -368,6 +361,7 @@ async def run_headless_darwin_turn(
     usage = DarwinUsage(
         trace=trace, admission=check_deadline if deadline is not None else None,
         max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
+        required_check=required_check,
     )
     convergence = getattr(getattr(cognitive_cycle_of(manager), "agents_config", None), "convergence", None)
     finalize_reserve = getattr(convergence, "finalize_when_remaining", 0)

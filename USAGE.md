@@ -13135,6 +13135,25 @@ The final verifier still runs against the resulting workspace. JSONL emits
 earlier outcome separately from the terminal result. Set the iteration
 threshold to `0` for terminal verification alone.
 
+#### Require a terminal verifier in interactive Darwin
+
+```sh
+wairu run --engine darwin --tui-backend avui \
+  --require-check 'python -m pytest -q' --check-tail-lines 20
+```
+
+You can also set the command with `/verify COMMAND` in Darwin. Use
+`/verify --tail-lines N` to change its preview or `/verify save` to keep
+the selection as the workspace default. `/verify off` clears the check
+for the current session.
+
+Wairu reserves the exact command, then requests normal shell approval once
+Darwin has an answer. The shell timeout and the active persona's tool grants
+apply. Verification uses zero model requests and no Darwin work iteration.
+The terminal reports the shell verdict before showing the answer. A failed,
+denied or unconfirmed verifier marks the turn incomplete. For a trace, pass
+`--trace-dir DIR`. The verification call appears in its terminal iteration.
+
 #### Resume a recorded headless Darwin turn
 
 ```sh

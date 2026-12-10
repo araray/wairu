@@ -72,12 +72,15 @@ from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
+    EXIT_REQUIRED_CHECK_FAILED,
     RESERVED_CHECK_FIELDS,
     RequiredCheckOverride,
     RequiredCheckSelection,
+    pinned_verifier_arguments,
     read_workspace_check_selection,
     required_check_failed,
     required_check_report,
+    required_check_summary,
     reserved_check_fields,
     valid_check_command,
     valid_check_tail_lines,
@@ -518,7 +521,7 @@ class REPLSession:
         # status line report a concrete value.  Runtime /engine still overrides.
         if self._engine_override is None:
             self._engine_override = self._config_default_engine()
-        if self._record_coding_turns and self.active_engine == "lite" and self._required_check_override is None:
+        if self._supports_interactive_verifier() and self._required_check_override is None:
             self._required_check_selection = await asyncio.to_thread(
                 read_workspace_check_selection, default_journal(), str(Path.cwd().resolve()),
             )
@@ -1212,19 +1215,22 @@ class REPLSession:
     @property
     def reserve_check_round(self) -> bool:
         selection = self._required_check_selection
-        return selection.reserve_round if selection else False
+        return selection.reserve_round if selection and self.active_engine == "lite" else False
 
     @property
     def check_tail_lines(self) -> int | None:
         selection = self._required_check_selection
         return selection.output_tail_lines if selection else None
 
+    def _supports_interactive_verifier(self) -> bool:
+        return self.active_engine == ("lite" if self._record_coding_turns else "darwin")
+
     async def select_required_check(self, value: str) -> str | None:
         """Set the exact verifier for subsequent turns or manage the checkout default."""
         if not value:
             return self.required_check
-        if not self._record_coding_turns or self.active_engine != "lite":
-            raise ValueError("Required shell checks use recorded Lite. Start Wairu with --record-turns.")
+        if not self._supports_interactive_verifier():
+            raise ValueError("Start recorded Lite or use /engine darwin to configure a required check.")
         action = value.casefold()
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         if action == "save":
@@ -1239,6 +1245,8 @@ class REPLSession:
             self._required_check_selection = None
             self._required_check_override = False
         elif action in {"reserve", "unreserve"}:
+            if self.active_engine == "darwin":
+                raise ValueError("Interactive Darwin runs the verifier at completion. Reservation settings apply to Lite.")
             if not (selection := self._required_check_selection):
                 raise ValueError("Set a shell command with /verify COMMAND first.")
             if action == "reserve":
@@ -2877,6 +2885,8 @@ class REPLSession:
             if isinstance(darwin_response, _UnavailableReply):
                 return darwin_response
             return clean_assistant_text(darwin_response)
+        if not self._record_coding_turns and self.required_check is not None:
+            return _UnavailableReply("Required shell verification could not be prepared for this Darwin turn.")
         handoff_options = {}
         if not self._record_coding_turns and self._llmcore is not None:
             if handoff := await asyncio.to_thread(self._read_history_handoff):
@@ -3675,8 +3685,8 @@ class REPLSession:
                 f"Unknown engine '{engine}'. Choose one of: "
                 f"{', '.join(VALID_ENGINES)}."
             )
-        if normalized != "lite" and self.required_check is not None:
-            return False, "The required shell check uses recorded Lite."
+        if self.required_check is not None and normalized != ("lite" if self._record_coding_turns else "darwin"):
+            return False, "Clear the required shell check with /verify off before switching engines."
         # darwin/auto both need a working Darwin manager; lite never does.
         if normalized in ("darwin", "auto") and not self.darwin_available:
             reason = (
@@ -3869,8 +3879,26 @@ class REPLSession:
                 "For a specific range of source lines, prefer a tool that can read that range when available.\n\n"
                 + workspace_guidance_as_context(request_guidance)
             )
-        context = "\n\n".join(filter(None, (self._persona_prompt_section(), guidance)))
         tool_allow = getattr(self._active_persona, "tool_allow", None)
+        verifier = None
+        if command := self.required_check:
+            from wairu.sessions.darwin_check import DarwinCompletionCheck
+
+            if tool_allow is not None and "run_command" not in tool_allow:
+                return _UnavailableReply("The required shell check needs run_command in the active persona's tool grants.")
+            verifier = DarwinCompletionCheck(pinned_verifier_arguments(command, self.check_tail_lines))
+            try:
+                tools = self._plugin_registry.get_all_tools() if self._plugin_registry is not None else ()
+                verifier.bind_native_shell(tools)
+            except ValueError as exc:
+                return _UnavailableReply(str(exc))
+            tool_manager = getattr(manager, "_tool_manager", None)
+            get_tool_key = getattr(tool_manager, "get_implementation_key", None)
+            if not callable(get_tool_key) or get_tool_key("run_command") is None:
+                return _UnavailableReply("Interactive Darwin could not register the required local verifier.")
+
+        context = "\n\n".join(filter(None, (self._persona_prompt_section(), guidance,
+                                            verifier.guidance() if verifier is not None else None)))
         if context and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True:
             return _UnavailableReply("Interactive Darwin requires compatible llmcore preparation for turn guidance.")
 
@@ -3896,9 +3924,14 @@ class REPLSession:
         trace = await self._open_darwin_trace()
         attempts = JournalWriter(default_journal(), str(Path.cwd().resolve()), self.session_id, DARWIN_ATTEMPTS)
         usage = DarwinUsage(self._darwin_usage_tally, trace=trace, observer_factory=self._provider_attempts.observer,
-                            attempt_writer=attempts)
+                            attempt_writer=attempts, required_check=verifier)
         self._darwin_attempts = usage.records
         trace_exit = 1
+
+        async def verify_before_publish(update: dict[str, Any]) -> None:
+            if update["is_final"] and (state.final_answer or "").strip() and verifier.report["status"] == "missing":
+                await verifier.run(tool_manager, darwin_session_id)
+
         updates = stream_cognitive_updates(
             manager,
             agent_state=state,
@@ -3913,6 +3946,7 @@ class REPLSession:
             usage=usage,
             tool_allow=tool_allow,
             native_decision_prompt=native_decision_prompt,
+            before_publish=verify_before_publish if verifier is not None else None,
         )
         # The legacy cycle can act before its first update. Only pre-cycle
         # setup can establish that switching to Lite is safe.
@@ -3936,7 +3970,9 @@ class REPLSession:
             raise
         else:
             if (getattr(state, "final_answer", None) or "").strip():
-                trace_exit = 0
+                trace_exit = (
+                    EXIT_REQUIRED_CHECK_FAILED if verifier is not None and required_check_failed(verifier.report) else 0
+                )
         finally:
             try:
                 await record_darwin_usage(
@@ -3954,6 +3990,11 @@ class REPLSession:
         # reply (the historical bug: a Darwin tool turn showed the tool echo).
         answer = (getattr(state, "final_answer", None) or "").strip()
         if answer:
+            if verifier is not None:
+                verdict = f"Required shell check {required_check_summary(verifier.report)}."
+                if required_check_failed(verifier.report):
+                    return _UnavailableReply(f"{verdict}\n\n{clean_assistant_text(answer)}")
+                self._recorded_notice(verdict)
             return answer
 
         reason = getattr(state, "termination_reason", None) or final_reason

@@ -66,6 +66,7 @@ from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
     from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+    from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
@@ -483,6 +484,7 @@ class DarwinUsage:
         max_model_attempts: int | None = None,
         fly_attempts: FlyDarwinAttempts | None = None,
         inline_images: Sequence[dict[str, Any]] = (),
+        required_check: DarwinCompletionCheck | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -494,6 +496,7 @@ class DarwinUsage:
         self.attempt_writer = attempt_writer
         self.fly_attempts = fly_attempts
         self.inline_images = tuple(dict(image) for image in inline_images)
+        self.required_check = required_check
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
@@ -936,7 +939,9 @@ def _emit_outcome(
             active.event("effect.unconfirmed", hook=hook)
         else:
             active.event("effect.succeeded" if ok else "effect.failed", hook=hook)
-    if on_outcome is None:
+    usage = _usage_observer.get()
+    check = usage.required_check if usage is not None else None
+    if on_outcome is None and check is None:
         return
 
     try:
@@ -948,7 +953,10 @@ def _emit_outcome(
             outcome.update(error_code="invalid_args", argument_issue=argument_issue)
         if unconfirmed:
             outcome["state"] = "unconfirmed"
-        on_outcome(outcome)
+        if check is not None:
+            check.observe_outcome(outcome)
+        if on_outcome is not None:
+            on_outcome(outcome)
     except Exception as exc:  # pragma: no cover - telemetry must not kill tools
         logger.debug("Darwin tool outcome callback failed: %s", exc)
 
@@ -1009,7 +1017,6 @@ def build_darwin_tool_handler(
     approval: Optional[ApprovalStrategy] = None,
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
-    track_effect: Callable[[], bool] | None = None,
     tool_argument_feedback: bool = True,
 ) -> Callable[..., Awaitable[Any]]:
     """Build THE llmcore implementation for one bridged Wairu tool (W4).
@@ -1127,8 +1134,15 @@ def build_darwin_tool_handler(
                     "Keep the intended edit arguments and submit the corrected call for review."
                 )
         arguments = deepcopy(arguments)
+        check = usage.required_check if usage is not None else None
+        if check is not None:
+            try:
+                check.guard_invocation(tool_def, arguments)
+            except PermissionError:
+                _emit_outcome(on_outcome, name, False, False, denied=True)
+                raise
         effects = usage.effects if usage is not None and not idempotent else None
-        if effects is not None and track_effect is not None and not track_effect():
+        if check is not None and check.active and name == "run_command":
             effects = None
         if effects is not None:
             effects.check(name, arguments)
