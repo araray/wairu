@@ -239,11 +239,14 @@ class DarwinRecording:
         sequence = await self.writer.record(str(self.writer.tail + 1), kind, body, before_insert=before_insert)
         self._apply(sequence, kind, body)
 
-    async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1):
+    async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1,
+                   dialogue_scope: tuple[str, str] | None = None):
         def require_idle(db):
-            from wairu.sessions.coding_receipts import require_idle_recorded_conversation
+            from wairu.sessions.coding_receipts import require_current_dialogue, require_idle_recorded_conversation
 
             require_idle_recorded_conversation(db, self.writer.workspace, self.writer.parent)
+            if dialogue_scope is not None:
+                require_current_dialogue(db, self.writer.workspace, self.writer.parent, *dialogue_scope)
 
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),

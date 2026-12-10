@@ -13271,6 +13271,13 @@ turn. The `[wairu.history]` settings `lookup`, `lookup_candidates`,
 page length and encoded exchange bytes. The owner's `/history` commands
 remain available when the model tool is disabled.
 
+If another terminal finishes a turn in the conversation while Wairu
+prepares your prompt, Wairu rebuilds the prompt using the newer dialogue
+before sending it. `[wairu.history].admission_refresh_retries` defaults
+to `1`. Set it to `0` to keep the draft in the composer and let you
+resubmit it yourself. If every refresh encounters another change, the
+draft also returns to an empty composer.
+
 On installations with Semantiscan, a question with distinctive terms
 can recover older exchanges outside the recent window. Include the
 project name, option or setting you want to recall. `turn show` marks

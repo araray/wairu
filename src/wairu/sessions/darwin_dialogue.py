@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.saved_commands import approval_evidence_allowed
 
@@ -60,56 +60,83 @@ def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str |
                   before_turn: str | None = None, offset: int = 0, older_than: str | None = None,
                   only_turn: str | None = None, all_native_sessions: bool = False) -> list[dict]:
     """Get the most recent real exchanges, newest first, under the owner's journal scope."""
-    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
-
     try:
         with journal.transaction() as db:
-            rows = db.execute(f"""
-                WITH boundary AS (
-                    SELECT opening.rowid AS cutoff FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-                    WHERE s.workspace=:workspace AND s.parent=:parent AND s.id=:before_turn
-                      AND (({INTERACTIVE_TURN}) OR (s.category=:darwin AND opening.kind='darwin.opened'))
-                ), settled AS NOT MATERIALIZED (
-                    SELECT s.id AS turn_id, 'darwin' AS engine, opening.at AS asked_at,
-                           closing.at AS answered_at, closing.rowid AS position, closing.seq AS sequence,
-                           coalesce(json_extract(opening.body, '$.display_prompt'),
-                                    json_extract(opening.body, '$.prompt')) AS prompt,
-                           json_extract(closing.body, '$.response') AS response,
-                           json_extract(closing.body, '$.required_check.status') AS verification,
-                           json_extract(closing.body, '$.terminal_mode') AS outcome
-                    FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-                    JOIN events closing ON closing.stream=s.id AND closing.seq=s.tail
-                    WHERE s.workspace=:workspace AND s.parent=:parent AND s.category=:darwin
-                      AND opening.kind='darwin.opened' AND closing.kind='darwin.completed'
-                    UNION ALL
-                    SELECT s.id, 'lite', opening.at, closing.at, closing.rowid, closing.seq,
-                           json_extract(opening.body, '$.display_prompt'),
-                           json_extract(closing.body, '$.response'),
-                           coalesce(json_extract(closing.body, '$.required_check.status'),
-                                    json_extract(closing.body, '$.spec_verification.status')),
-                           CASE WHEN json_type(closing.body, '$.output_truncated')='true'
-                                THEN 'incomplete' ELSE json_extract(closing.body, '$.tool_stop') END
-                    FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-                    JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
-                    WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
-                      AND (:all_native_sessions OR json_extract(opening.body, '$.llmcore_session_id')=:lite_session)
-                      AND json_extract(closing.body, '$.session_id')=json_extract(opening.body, '$.llmcore_session_id')
-                      AND json_type(opening.body, '$.background_reply') IS NULL
-                      AND json_type(closing.body, '$.response_validation.reason') IS NULL
-                )
-                SELECT * FROM settled
-                WHERE typeof(prompt)='text' AND length(trim(prompt))>0
-                  AND typeof(response)='text' AND length(trim(response))>0
-                  AND (:before_turn IS NULL OR position < (SELECT cutoff FROM boundary))
-                  AND (:older_than IS NULL OR position < (SELECT position FROM settled WHERE turn_id=:older_than))
-                  AND (:only_turn IS NULL OR turn_id=:only_turn)
-                ORDER BY position DESC LIMIT :limit OFFSET :offset
-            """, {"workspace": workspace, "parent": parent, "darwin": INTERACTIVE_DARWIN_RECORDING,
-                  "lite_session": lite_session, "limit": limit, "before_turn": before_turn, "offset": offset,
-                  "older_than": older_than, "only_turn": only_turn, "all_native_sessions": all_native_sessions}).fetchall()
-            return [dict(row) for row in rows]
+            return [dict(row) for row in _read_dialogue_in(
+                db, workspace, parent, limit=limit, lite_session=lite_session, before_turn=before_turn,
+                offset=offset, older_than=older_than, only_turn=only_turn, all_native_sessions=all_native_sessions,
+            )]
     except (FileNotFoundError, UninitializedJournal):
         return []
+
+
+def dialogue_cursor_in(db, workspace, parent, lite_session: str) -> str:
+    rows = _read_dialogue_in(db, workspace, parent, limit=1, lite_session=lite_session)
+    if rows:
+        return f"{rows[0]['turn_id']}/{rows[0]['sequence']}"
+    return ""
+
+
+def dialogue_cursor(journal, workspace, parent, lite_session: str) -> str:
+    try:
+        with journal.transaction() as db:
+            return dialogue_cursor_in(db, workspace, parent, lite_session)
+    except (FileNotFoundError, UninitializedJournal):
+        return ""
+
+
+def dialogue_refresh_retries(config: dict) -> int:
+    retries = config.get("admission_refresh_retries", 1)
+    if type(retries) is not int or not 0 <= retries <= 10:
+        raise ValueError("[wairu.history].admission_refresh_retries must be an integer from 0 to 10.")
+    return retries
+
+
+def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before_turn=None, offset=0,
+                      older_than=None, only_turn=None, all_native_sessions=False):
+    return db.execute(f"""
+        WITH boundary AS (
+            SELECT opening.rowid AS cutoff FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+            WHERE s.workspace=:workspace AND s.parent=:parent AND s.id=:before_turn
+              AND (({INTERACTIVE_TURN}) OR (s.category=:darwin AND opening.kind='darwin.opened'))
+        ), settled AS NOT MATERIALIZED (
+            SELECT s.id AS turn_id, 'darwin' AS engine, opening.at AS asked_at,
+                   closing.at AS answered_at, closing.rowid AS position, closing.seq AS sequence,
+                   coalesce(json_extract(opening.body, '$.display_prompt'),
+                            json_extract(opening.body, '$.prompt')) AS prompt,
+                   json_extract(closing.body, '$.response') AS response,
+                   json_extract(closing.body, '$.required_check.status') AS verification,
+                   json_extract(closing.body, '$.terminal_mode') AS outcome
+            FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+            JOIN events closing ON closing.stream=s.id AND closing.seq=s.tail
+            WHERE s.workspace=:workspace AND s.parent=:parent AND s.category=:darwin
+              AND opening.kind='darwin.opened' AND closing.kind='darwin.completed'
+            UNION ALL
+            SELECT s.id, 'lite', opening.at, closing.at, closing.rowid, closing.seq,
+                   json_extract(opening.body, '$.display_prompt'),
+                   json_extract(closing.body, '$.response'),
+                   coalesce(json_extract(closing.body, '$.required_check.status'),
+                            json_extract(closing.body, '$.spec_verification.status')),
+                   CASE WHEN json_type(closing.body, '$.output_truncated')='true'
+                        THEN 'incomplete' ELSE json_extract(closing.body, '$.tool_stop') END
+            FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+            JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
+            WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
+              AND (:all_native_sessions OR json_extract(opening.body, '$.llmcore_session_id')=:lite_session)
+              AND json_extract(closing.body, '$.session_id')=json_extract(opening.body, '$.llmcore_session_id')
+              AND json_type(opening.body, '$.background_reply') IS NULL
+              AND json_type(closing.body, '$.response_validation.reason') IS NULL
+        )
+        SELECT * FROM settled
+        WHERE typeof(prompt)='text' AND length(trim(prompt))>0
+          AND typeof(response)='text' AND length(trim(response))>0
+          AND (:before_turn IS NULL OR position < (SELECT cutoff FROM boundary))
+          AND (:older_than IS NULL OR position < (SELECT position FROM settled WHERE turn_id=:older_than))
+          AND (:only_turn IS NULL OR turn_id=:only_turn)
+        ORDER BY position DESC LIMIT :limit OFFSET :offset
+    """, {"workspace": workspace, "parent": parent, "darwin": INTERACTIVE_DARWIN_RECORDING,
+          "lite_session": lite_session, "limit": limit, "before_turn": before_turn, "offset": offset,
+          "older_than": older_than, "only_turn": only_turn, "all_native_sessions": all_native_sessions}).fetchall()
 
 
 def _json(value) -> str:

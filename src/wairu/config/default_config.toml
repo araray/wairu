@@ -199,6 +199,7 @@ repl_history_bytes = 8192
 # lookup_candidates = 96
 # lookup_limit = 4
 # lookup_bytes = 4096
+# admission_refresh_retries = 1  # Rebuild a prompt if a parallel turn settles during preparation.
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
 # Pin the corrected path and diff before reviewing an unambiguous local edit.

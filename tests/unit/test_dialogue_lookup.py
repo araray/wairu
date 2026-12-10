@@ -3,6 +3,7 @@ import json
 from types import SimpleNamespace
 from uuid import uuid4
 
+from wairu.sessions.darwin_dialogue import dialogue_cursor
 from wairu.sessions.dialogue_lookup import DialogueLookupPolicy, dialogue_lookup_definition, lookup_dialogue
 from wairu.sessions.journal import SessionJournal
 
@@ -67,3 +68,22 @@ def test_large_matches_are_clipped_near_the_literal_and_page_budget(tmp_path):
     [entry] = result["exchanges"]
     assert entry["clipped"] and "NAMED-ENTRY 831" in entry["assistant"]
     assert len(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode()) <= 1024
+
+
+def test_admission_cursor_changes_only_for_settled_dialogue_in_scope(tmp_path):
+    journal = SessionJournal(tmp_path)
+    workspace, parent, native = "/checkout", "operator-thread", "selected-native"
+    scope = (journal, workspace, parent, native)
+    assert dialogue_cursor(*scope) == ""
+
+    darwin = _turn(journal, workspace, parent, "First decision", "Selected the first option.")
+    assert dialogue_cursor(*scope) == f"{darwin}/2"
+
+    _turn(journal, workspace, parent, "Still open")
+    _turn(journal, workspace, "other-thread", "Parallel work", "Other conversation.")
+    _turn(journal, "/other", parent, "Separate project", "Other workspace.")
+    _turn(journal, workspace, parent, "Old native history", "Superseded.", engine="lite", native="retired-native")
+    assert dialogue_cursor(*scope) == f"{darwin}/2"
+
+    lite = _turn(journal, workspace, parent, "Second decision", "Selected the second option.", engine="lite", native=native)
+    assert dialogue_cursor(*scope) == f"{lite}/2"

@@ -18,7 +18,8 @@ DIALOGUE_TERMINAL_TIMEOUT = 100
 
 
 @pytest.mark.parametrize("paused_engine", ["darwin", "lite"])
-def test_two_terminals_cannot_open_the_same_recorded_conversation(tmp_path, monkeypatch, paused_engine):
+@pytest.mark.parametrize("winner_state", ["pending", "settled", "refresh-disabled"])
+def test_two_terminals_coordinate_opening_context(tmp_path, monkeypatch, paused_engine, winner_state):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -29,13 +30,19 @@ def test_two_terminals_cannot_open_the_same_recorded_conversation(tmp_path, monk
     winner_engine = "lite" if paused_engine == "darwin" else "darwin"
     parent = "shared-conversation"
     winner_prompt = "Answer the admitted request."
-    winner_reply = "The admitted request completed."
+    winner_reply = "The selected retry ceiling is 841 milliseconds."
+    paused_prompt = "What retry ceiling did we just select?"
+    refreshed_reply = "The saved ceiling is 841 milliseconds."
+    stale_reply = "The ceiling is missing from context."
 
     def answer(body):
         messages = json.dumps(body["messages"])
-        assert winner_prompt in messages
         if "strategic planning agent" in messages:
             return "1. Answer the request."
+        if paused_prompt in messages:
+            reply = refreshed_reply if winner_reply in messages else stale_reply
+            return f"Final Answer: {reply}" if paused_engine == "darwin" else reply
+        assert winner_prompt in messages
         return f"Final Answer: {winner_reply}" if winner_engine == "darwin" else winner_reply
 
     provider.answer = answer
@@ -52,11 +59,11 @@ from wairu.sessions.journal import JournalWriter
 append = JournalWriter.record
 
 async def record(self, command, kind, body, **kwargs):
-    if kind != {event!r}:
+    gate = Path({str(gate)!r})
+    if kind != {event!r} or gate.exists():
         return await append(self, command, kind, body, **kwargs)
     if not {before_open!r}:
         sequence = await append(self, command, kind, body, **kwargs)
-    gate = Path({str(gate)!r})
     outgoing = gate.with_suffix('.tmp')
     outgoing.write_text(self.id)
     outgoing.replace(gate)
@@ -81,11 +88,21 @@ main()
         assert gate.exists(), peer.log
         return gate.read_text()
 
+    def wait_for_settlement(peer, prompt):
+        while peer.process.poll() is None and time.monotonic() < peer.deadline:
+            rows = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+            if rows and rows[0]["prompt"] == prompt:
+                return rows[0]
+            time.sleep(0.025)
+        pytest.fail(f"No settled exchange for {prompt!r} in {peer.log}")
+
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         with profile.open("a") as stream:
             stream.write("repl_record_turns = true\n")
+            if winner_state == "refresh-disabled":
+                stream.write("[wairu.history]\nadmission_refresh_retries = 0\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         paused, paused_gate, paused_release = terminal_command(paused_engine, profile, before_open=True)
         winner, winner_gate, winner_release = terminal_command(winner_engine, profile, before_open=False)
@@ -95,27 +112,40 @@ main()
         ):
             stopping.terminal(b"Enter sends")
             proceeding.terminal(b"Enter sends")
-            stopping.send(b"Do not admit this request twice.\r")
+            stopping.send(paused_prompt.encode() + b"\r")
             paused_id = wait_at_gate(stopping, paused_gate)
             proceeding.send(winner_prompt.encode() + b"\r")
             winner_id = wait_at_gate(proceeding, winner_gate)
 
-            paused_release.touch()
-            denied = b"Resume the pending recorded turn"
-            assert stopping.terminal(denied, b"Recorded coding turn", b"Recorded Darwin turn") == denied
-            stopping.terminal(winner_id.encode())
-            assert b"Draft kept in the composer" in stopping.log.read_bytes()
-            assert not provider.requests
-            paused_category = "coding" if paused_engine == "lite" else "darwin-interactive"
-            assert all(row["id"] != paused_id for row in journal.streams(str(workspace), paused_category))
+            if winner_state == "pending":
+                paused_release.touch()
+                denied = b"Resume the pending recorded turn"
+                assert stopping.terminal(denied, b"Recorded coding turn", b"Recorded Darwin turn") == denied
+                stopping.terminal(winner_id.encode())
+                assert b"Draft kept in the composer" in stopping.log.read_bytes()
+                assert not provider.requests
 
             winner_release.touch()
             proceeding.terminal(winner_reply.encode())
-            while (not read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
-                   and proceeding.process.poll() is None and time.monotonic() < proceeding.deadline):
-                time.sleep(0.025)
-            [settled] = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
-            assert settled["engine"] == winner_engine
+            assert wait_for_settlement(proceeding, winner_prompt)["engine"] == winner_engine
+
+            if winner_state == "settled":
+                paused_release.touch()
+                assert stopping.terminal(refreshed_reply.encode(), stale_reply.encode()) == refreshed_reply.encode()
+                assert wait_for_settlement(stopping, paused_prompt)["engine"] == paused_engine
+                messages = [json.dumps(request["body"]["messages"]) for request in provider.requests]
+                followup = [request for request in messages if paused_prompt in request]
+                assert followup and all(winner_reply in request for request in followup)
+            elif winner_state == "refresh-disabled":
+                attempts = len(provider.requests)
+                paused_release.touch()
+                rejected = b"Conversation history advanced while preparing this prompt."
+                assert stopping.terminal(rejected, b"Recorded coding turn", b"Recorded Darwin turn") == rejected
+                assert b"Draft kept in the composer" in stopping.log.read_bytes()
+                assert len(provider.requests) == attempts
+
+            paused_category = "coding" if paused_engine == "lite" else "darwin-interactive"
+            assert all(row["id"] != paused_id for row in journal.streams(str(workspace), paused_category))
             assert provider.requests and not provider.failures
 
 

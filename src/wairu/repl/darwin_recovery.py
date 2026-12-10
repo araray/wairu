@@ -10,6 +10,7 @@ from wairu.sessions.darwin_dialogue import (
     DialogueRecall,
     bind_dialogue,
     capture_dialogue,
+    dialogue_cursor,
     dialogue_limits,
     validate_dialogue,
 )
@@ -173,6 +174,12 @@ async def start_recorded_darwin(
             raise ValueError("A recorded turn is pending. Use /recovery before sending another prompt.")
         recording = DarwinRecording.create(interactive_parent=session.session_id)
         writer = recording.writer
+        dialogue_scope = None
+        if history_turns and history_bytes:
+            observed = await asyncio.to_thread(
+                dialogue_cursor, writer.journal, writer.workspace, writer.parent, session.llmcore_session_id,
+            )
+            dialogue_scope = (session.llmcore_session_id, observed)
         dialogue = await asyncio.to_thread(
             capture_dialogue, writer.journal, writer.workspace, writer.parent, session.llmcore_session_id, session._llmcore,
             turns=history_turns, byte_limit=history_bytes, query=display_prompt or prompt, recall=history_recall,
@@ -211,7 +218,7 @@ async def start_recorded_darwin(
             **({"dialogue_lookup": lookup} if lookup is not None else {}),
             **({"private_council_scope": council_scope} if council_scope else {}),
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
-        }, route, limits.timeout_seconds if limits else None, version=version)
+        }, route, limits.timeout_seconds if limits else None, version=version, dialogue_scope=dialogue_scope)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
 

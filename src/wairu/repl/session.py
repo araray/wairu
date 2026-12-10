@@ -58,6 +58,7 @@ from wairu.sessions.coding_receipts import (
     RECORDED_PROJECT_BINDING,
     WORKSPACE_EDIT_PERMISSION,
     CodingReceipts,
+    DialogueAdvanced,
     SavedAnswerNeedsReview,
     UnsettledTurn,
     archived_binding,
@@ -1007,9 +1008,11 @@ class REPLSession:
             self._recorded_notice("Reopen this planning session with --engine lite --record-turns")
             return False
         from wairu.repl.route_picker import check_selected_effort
+        from wairu.sessions.darwin_dialogue import dialogue_refresh_retries
 
         try:
             listed_effort = await check_selected_effort(self)
+            refresh_retries = dialogue_refresh_retries(self._wairu_config_section("history")) if submission is None else 0
         except ValueError as exc:
             self._recorded_notice(str(exc))
             return False
@@ -1036,6 +1039,7 @@ class REPLSession:
             renderer.start()
 
         previous_attempt = self._provider_attempts.latest
+        pending_persona = self._persona_overlay_pending
         try:
             # S-3: scope this turn under ONE correlation id so events and
             # cost records emitted anywhere inside it (llmcore, semantiscan,
@@ -1044,18 +1048,26 @@ class REPLSession:
             self._turn_sequence = max(self._turn_sequence + 1, self._turn_count)
             correlation_id = f"repl-{self.session_id}-t{self._turn_sequence}"
             self._turn_correlation_ids[self._turn_count] = correlation_id
+            cycle_options = {
+                "route": route, **({"submission": submission} if submission is not None else {}),
+                **({"selected_skill": selected_skill} if selected_skill is not None else {}),
+                **({"swarm_task": True} if swarm_task else {}),
+                **({"draft_images": draft_images} if draft_images else {}),
+                **({"model_prompt": model_prompt} if model_prompt is not None else {}),
+                **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
+                **({"participant_guidance": participant_guidance} if participant_guidance is not None else {}),
+                **({"listed_effort": listed_effort} if self.reasoning_effort is not None else {}),
+            }
             with correlation_scope(correlation_id):
-                # Run cognitive cycle iteration
-                response = await self._run_cognitive_cycle(
-                    message, route=route, **({"submission": submission} if submission is not None else {}),
-                    **({"selected_skill": selected_skill} if selected_skill is not None else {}),
-                    **({"swarm_task": True} if swarm_task else {}),
-                    **({"draft_images": draft_images} if draft_images else {}),
-                    **({"model_prompt": model_prompt} if model_prompt is not None else {}),
-                    **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
-                    **({"participant_guidance": participant_guidance} if participant_guidance is not None else {}),
-                    **({"listed_effort": listed_effort} if self.reasoning_effort is not None else {}),
-                )
+                for attempt in range(refresh_retries + 1):
+                    try:
+                        response = await self._run_cognitive_cycle(message, **cycle_options)
+                        break
+                    except DialogueAdvanced:
+                        self._persona_overlay_pending = pending_persona
+                        if attempt >= refresh_retries:
+                            raise
+                        self._recorded_notice("Conversation advanced. Refreshing this prompt's context.")
 
             if renderer is not None:
                 renderer.stop()
@@ -2097,7 +2109,7 @@ class REPLSession:
 
     async def _open_recorded_turn(
         self, display_prompt, prompt, system_prompt, options, *, history, submission=None, memory_recall=None,
-        swarm_task=False, staged_images=(), spec_workflow_scope=None, participant_guidance=None,
+        swarm_task=False, staged_images=(), spec_workflow_scope=None, participant_guidance=None, observed_dialogue=None,
     ):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
@@ -2291,6 +2303,7 @@ class REPLSession:
             bootstrap = {key: defaults.get(f"default_{key}") for key in ("provider", "model")}
             key_route = self._interactive_key_route(options) if not budget_fields else None
             await receipts.open_interactive(
+                observed_dialogue=observed_dialogue,
                 submission=submission,
                 reference_dirs=self._reference_dirs,
                 llmcore_session_id=self.llmcore_session_id,
@@ -3029,7 +3042,16 @@ class REPLSession:
         if self._tool_dispatcher is not None:
             try:
                 history = None
+                observed_dialogue = None
                 if self._record_coding_turns:
+                    if submission is None and spec_workflow_scope is None and participant_guidance is None:
+                        from wairu.sessions.darwin_dialogue import dialogue_cursor, dialogue_limits
+
+                        if all(dialogue_limits(self._wairu_config_section("darwin"))):
+                            observed_dialogue = await asyncio.to_thread(
+                                dialogue_cursor, default_journal(), str(Path.cwd().resolve()),
+                                self.session_id, self.llmcore_session_id,
+                            )
                     history = await saved_history(
                         self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
                         settled_boundary=await self._settled_history_boundary(),
@@ -3097,6 +3119,7 @@ class REPLSession:
                 if self._record_coding_turns:
                     return await self._open_recorded_turn(
                         user_message, message, system_prompt, run_kwargs, history=history,
+                        observed_dialogue=observed_dialogue,
                         **({"submission": submission} if submission is not None else {}),
                         **({"memory_recall": recall} if recall else {}),
                         **({"swarm_task": True} if swarm_task else {}),

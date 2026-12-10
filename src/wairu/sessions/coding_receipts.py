@@ -309,6 +309,11 @@ class UnsettledTurn(ValueError):
         return {"state": self.state, "detail": str(self), **(self.buffered_failure or {})}
 
 
+class DialogueAdvanced(UnsettledTurn):
+    def __init__(self) -> None:
+        super().__init__("conversation_history_changed", "Conversation history advanced while preparing this prompt.")
+
+
 class ProgramApprovalRequired(UnsettledTurn):
     """The headless coordinator parked at an exact native approval."""
 
@@ -423,6 +428,13 @@ def require_idle_recorded_conversation(db, workspace, parent):
     pending = pending_interactive_in(db, workspace, parent) or pending_interactive_darwin_in(db, workspace, parent)
     if pending:
         raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}. Use /recovery to inspect it.")
+
+
+def require_current_dialogue(db, workspace, parent, lite_session, observed_cursor):
+    from wairu.sessions.darwin_dialogue import dialogue_cursor_in
+
+    if dialogue_cursor_in(db, workspace, parent, lite_session) != observed_cursor:
+        raise DialogueAdvanced()
 
 
 def _archive_binding(db, workspace, parent, current, *, fallback=False):
@@ -3398,7 +3410,8 @@ class CodingReceipts(JournalWriter):
                     await self.add("recovery.blocked", str(self.tail), **diagnostic)
                 raise
 
-    async def open_interactive(self, *, submission=None, reference_dirs=None, reserve_check_round=False, **body) -> None:
+    async def open_interactive(self, *, submission=None, reference_dirs=None, reserve_check_round=False,
+                               observed_dialogue: str | None = None, **body) -> None:
         from wairu.sessions.background_questions import BackgroundFollowup, bind_background_followup
         from wairu.sessions.coding_handoff import handoff_pin
         from wairu.sessions.conversation_goals import ConversationGoal, GoalRound
@@ -3499,6 +3512,8 @@ class CodingReceipts(JournalWriter):
 
         def require_idle(db):
             require_idle_recorded_conversation(db, self.workspace, self.parent)
+            if observed_dialogue is not None:
+                require_current_dialogue(db, self.workspace, self.parent, current, observed_dialogue)
             if selection := body.get("participant_guidance"):
                 from wairu.sessions.participant_guidance import bind_participant_guidance
 
