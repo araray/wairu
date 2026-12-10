@@ -318,8 +318,8 @@ def test_new_generation_options_are_canonical_only_when_admitted():
                    "include_prior_ballot_tally": True, "include_prior_citation_feedback": True, "citation_feedback_version": 2,
                    "deduplicate_citations": True, "fit_model_output": True, "verified_reply_max_bytes": reply_limit,
                    "include_prior_output_feedback": True, "stop_on_transport_failure": True,
-                   "enforce_output_budget": True}
-    assert disabled == {**legacy, "enforce_output_budget": False}
+                   "enforce_output_budget": True, "output_budget_fit": "answer_first"}
+    assert disabled == {**legacy, "enforce_output_budget": False, "output_budget_fit": "answer_first"}
     assert "reserve_output_context" not in council_generation_policy(context_preflight=False, settings={})
     assert council_generation_policy(**legacy) == legacy
     assert council_generation_policy(**disabled) == disabled
