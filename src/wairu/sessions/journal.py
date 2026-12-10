@@ -374,10 +374,10 @@ class SessionJournal:
         the caller sees the connection; the callback, the yielded context
         and the commit are never replayed.
 
-        Before BEGIN IMMEDIATE, ordinary waits use a bounded quiet window.
-        A commit observed on the waiting connection can renew that window
-        up to the total acquisition limit. Explicit timeouts retain their
-        fixed deadline across every retry and connection reopen.
+        The total acquisition limit includes opening the database and
+        negotiating WAL mode. Once WAL is ready, ordinary lock waits use
+        a bounded quiet window that observed commits can renew. Explicit
+        timeouts retain their fixed deadline across every retry and reopen.
 
         The schema version is read and validated while holding the write
         lock, so a competing process that commits a new schema version
@@ -387,7 +387,8 @@ class SessionJournal:
         quiet_window = timeout * 1.5 if default_caller else timeout
         started = time.monotonic()
         limit = started + (max_wait or quiet_window)
-        deadline = min(started + quiet_window, limit)
+        deadline = limit
+        wal_ready = False
         delay = 0.05
         last_contention: sqlite3.OperationalError | None = None
         while True:
@@ -409,6 +410,9 @@ class SessionJournal:
                 db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.0) * 1000)}")
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("PRAGMA synchronous=FULL")
+                if not wal_ready:
+                    deadline = min(limit, time.monotonic() + quiet_window)
+                    wal_ready = True
                 if limit > deadline:
                     deadline = _begin_write_with_progress(db, quiet_window, deadline, limit)
                 else:

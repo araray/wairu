@@ -1619,10 +1619,11 @@ run or a resume to capture metadata privately. In a recorded turn, `wairu trace 
 NEW_FILE` includes the same turn ID. Recovery events carry the journal sequence
 of the observed post-image, suspension or replay. Use a fresh trace file per process.
 
-An ordinary journal writer waits up to 7.5 seconds for the lock while the
-journal is idle. Commits by other processes can renew that window up to
-30 seconds in total. A new journal can use the full cap while its first
-transaction creates the schema. Set `WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS` to change
+Journal write acquisition has a 30-second total cap. After WAL is ready,
+an ordinary writer waits up to 7.5 seconds for the lock while the journal
+is idle. Commits by other processes can renew that window. A new journal
+can use the full cap while SQLite enables WAL and the first writer
+commits the schema. Set `WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS` to change
 the total cap for the process. A value of `0` uses the fixed 7.5-second
 window. Operations with their own explicit timeout retain it.
 

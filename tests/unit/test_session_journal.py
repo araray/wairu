@@ -584,6 +584,49 @@ def test_default_wait_cap_is_validated_before_creating_the_journal(tmp_path, mon
         assert db.in_transaction
 
 
+@pytest.mark.parametrize("timeout", [None, 0.5], ids=["default-cap", "explicit-timeout"])
+def test_wal_transition_respects_the_acquisition_cap(tmp_path, monkeypatch, timeout):
+    now = 0.0
+    busy = sqlite3.OperationalError("database is locked")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    commits = []
+
+    class PendingWal:
+        timeout = 0
+
+        def execute(self, statement):
+            nonlocal now
+            if statement.startswith("PRAGMA busy_timeout="):
+                self.timeout = int(statement.split("=")[1]) / 1000
+            elif statement == "PRAGMA journal_mode=WAL":
+                if now + self.timeout < 8:
+                    now += self.timeout
+                    raise busy
+                now = 8
+            elif statement == "PRAGMA user_version":
+                return SimpleNamespace(fetchone=lambda: (1,))
+
+        def commit(self):
+            commits.append(now)
+
+        def close(self):
+            pass
+
+    monkeypatch.setenv("WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS", "10")
+    monkeypatch.setattr(journal_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(journal_module.sqlite3, "connect", lambda *args, **kwargs: PendingWal())
+    monkeypatch.setattr(journal_module, "install_conversation_index", lambda db: None)
+    journal = SessionJournal(tmp_path)
+    if timeout is None:
+        with journal.transaction(write=True):
+            assert now == 8
+        assert commits == [8]
+    else:
+        with pytest.raises(sqlite3.OperationalError) as failure, journal.transaction(write=True, timeout=timeout):
+            pytest.fail("The writer acquired an unavailable WAL")
+        assert failure.value is busy and now == timeout and not commits
+
+
 def test_twelve_local_writers_queue_before_starting_the_sqlite_timeout(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
