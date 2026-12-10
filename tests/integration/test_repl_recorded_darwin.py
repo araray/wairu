@@ -601,7 +601,7 @@ main()
         assert frame["effect"] == effect["invocation"] and frame["outcome"] == "unknown"
         timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", effect["turn"], "--tree")
         assert timeline.returncode == 0, timeline.stderr
-        assert f"Journal #{skipped['sequence']} · Post-tool hook skipped · outcome unknown" in timeline.stdout
+        assert f"Journal #{skipped['sequence']} · Post-tool hook skipped · agent_council · unknown" in timeline.stdout
 
 
 @pytest.mark.parametrize("boundary", ["post-image", "changed-after-write", "pre-tool-hook"])

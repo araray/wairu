@@ -154,7 +154,7 @@ _CODING_LABELS = {
     "turn.resumed": "Turn resumed",
     "turn.archived": "Turn archived",
 }
-_LABELS = {**_CODING_LABELS, **COUNCIL_LABELS, DARWIN_HOOK_SKIPPED: "Post-tool hook skipped · outcome unknown"}
+_LABELS = {**_CODING_LABELS, **COUNCIL_LABELS, DARWIN_HOOK_SKIPPED: "Post-tool hook skipped"}
 _OBSERVATIONS = {
     **_LABELS,
     ACCOUNTING_LOOKUP: "OpenRouter accounting lookup",
