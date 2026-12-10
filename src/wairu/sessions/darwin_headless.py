@@ -53,7 +53,9 @@ if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.mutation_preview import MutationPreview
+    from wairu.sessions.journal import JournalWriter
     from wairu.sessions.trace import TraceRecorder
+    from wairu.sessions.usage import UsageTally
 
 logger = logging.getLogger(__name__)
 
@@ -68,15 +70,16 @@ class DarwinHeadlessLimits:
     timeout_seconds: float | None
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> DarwinHeadlessLimits | None:
-        attempts = config.get("headless_max_model_attempts")
-        timeout = config.get("headless_cycle_timeout_seconds")
+    def from_config(cls, config: dict[str, Any], *, surface: str = "headless") -> DarwinHeadlessLimits | None:
+        attempt_key, timeout_key = f"{surface}_max_model_attempts", f"{surface}_cycle_timeout_seconds"
+        attempts = config.get(attempt_key)
+        timeout = config.get(timeout_key)
         if attempts is not None and (type(attempts) is not int or attempts <= 0):
-            raise ValueError("[wairu.darwin].headless_max_model_attempts must be a positive integer.")
+            raise ValueError(f"[wairu.darwin].{attempt_key} must be a positive integer.")
         if timeout is not None and (
             type(timeout) not in (int, float) or not 0 < timeout < math.inf
         ):
-            raise ValueError("[wairu.darwin].headless_cycle_timeout_seconds must be a finite positive number.")
+            raise ValueError(f"[wairu.darwin].{timeout_key} must be a finite positive number.")
         return cls(attempts, timeout) if attempts is not None or timeout is not None else None
 
 
@@ -107,6 +110,19 @@ class DarwinHeadlessResult:
     usage: dict[str, int | float | None] = field(default_factory=dict)
     provider_failure: dict[str, Any] | None = None
     required_check: dict[str, Any] | None = None
+    breaker_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class DarwinInteractiveHost:
+    """An existing terminal tool bridge and providers for a recorded segment."""
+
+    manager: Any
+    show_update: Callable[[dict], None]
+    tally: UsageTally
+    observer_factory: Callable[..., Any]
+    attempt_writer: JournalWriter
+    native_decision_prompt: bool
 
 
 async def run_headless_darwin_turn(
@@ -117,7 +133,7 @@ async def run_headless_darwin_turn(
     provider: Optional[str],
     model: Optional[str],
     tools: Sequence[Any],
-    approval_callback: Any,
+    approval_callback: Any = None,
     hooks: Optional[Any] = None,
     moderation: Optional[Any] = None,
     skip_validation: bool = True,
@@ -137,6 +153,7 @@ async def run_headless_darwin_turn(
     recording: DarwinRecording | None = None,
     tool_argument_feedback: bool = True,
     synthesis_on_progress_stall: bool = True,
+    interactive: DarwinInteractiveHost | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -185,6 +202,7 @@ async def run_headless_darwin_turn(
         DarwinUsage,
         build_darwin_tool_handler,
         cognitive_cycle_of,
+        darwin_model_calls_metered,
         keep_wairu_tool_catalog,
         record_darwin_usage,
         register_plugin_tools,
@@ -208,16 +226,20 @@ async def run_headless_darwin_turn(
             raise DarwinUnavailable(str(exc)) from exc
         pin_route = True
 
-    factory = getattr(llmcore, "create_enhanced_agent_manager", None)
-    if factory is None:
-        raise DarwinUnavailable("LLMCore does not expose create_enhanced_agent_manager()")
-    try:
-        manager = factory()
-        if asyncio.iscoroutine(manager):
-            manager = await manager
-        model_calls_wrapped = keep_wairu_tool_catalog(manager)
-    except Exception as e:
-        raise DarwinUnavailable("Could not initialize Darwin's agent manager") from e
+    if interactive is None:
+        factory = getattr(llmcore, "create_enhanced_agent_manager", None)
+        if factory is None:
+            raise DarwinUnavailable("LLMCore does not expose create_enhanced_agent_manager()")
+        try:
+            manager = factory()
+            if asyncio.iscoroutine(manager):
+                manager = await manager
+            model_calls_wrapped = keep_wairu_tool_catalog(manager)
+        except Exception as e:
+            raise DarwinUnavailable("Could not initialize Darwin's agent manager") from e
+    else:
+        manager = interactive.manager
+        model_calls_wrapped = darwin_model_calls_metered(manager)
     if not streaming_available(manager):
         raise DarwinUnavailable("llmcore cognitive-cycle streaming surface unavailable")
     if ((initial_context or required_check is not None)
@@ -253,8 +275,10 @@ async def run_headless_darwin_turn(
         ]})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
-        effects = DarwinEffectCheckpoint(recording, Path(recording.writer.workspace), session_id,
-                                         turn_id=recording.writer.id)
+        effects = DarwinEffectCheckpoint(
+            recording, Path(recording.writer.workspace), session_id,
+            turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
+        )
         checkpoint_limits = snapshot_limits(recording.opening["darwin_config"])
         if "runtime" not in earlier:
             await recording.checkpoint(session_id=session_id, extra={"runtime": runtime})
@@ -310,7 +334,7 @@ async def run_headless_darwin_turn(
             tool_argument_feedback=tool_argument_feedback,
         )
 
-    if tools:
+    if tools and interactive is None:
         count = register_plugin_tools(
             manager,
             list(tools),
@@ -339,6 +363,7 @@ async def run_headless_darwin_turn(
         return DarwinHeadlessResult("", iterations, "interrupted", termination_reason="max_iterations")
     final_error: Optional[str] = None
     final_reason: Optional[str] = None
+    breaker_reason = None
     host_stop: str | None = None
     stream_failed = False
     clock = asyncio.get_running_loop().time
@@ -362,6 +387,8 @@ async def run_headless_darwin_turn(
         trace=trace, admission=check_deadline if deadline is not None else None,
         max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
         required_check=required_check,
+        **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
+            "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
     )
     convergence = getattr(getattr(cognitive_cycle_of(manager), "agents_config", None), "convergence", None)
     finalize_reserve = getattr(convergence, "finalize_when_remaining", 0)
@@ -419,17 +446,24 @@ async def run_headless_darwin_turn(
         before_publish=verify_before_publish if required_check is not None or recording is not None else None,
         synthesis_on_progress_stall=synthesis_on_progress_stall,
         tool_allow=persona_tool_allow,
+        native_decision_prompt=interactive.native_decision_prompt if interactive else None,
     )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:
         async with cycle_timeout, aclosing(updates):
             async for update in updates:
                 iterations = max(iterations, prior_iterations + int(update.get("darwin_iteration", 0) or 0))
+                if interactive is not None:
+                    interactive.show_update({**update, "darwin_iteration": iterations, "max_iterations": max_iterations})
                 if update.get("is_final"):
+                    from wairu.sessions.trace_darwin import circuit_breaker_reason
+
                     final_error = update.get("error")
                     final_reason = update.get("termination_reason") or final_reason
+                    breaker_reason = circuit_breaker_reason(update)
     except DarwinStop as stop:
         host_stop = stop.reason
+        final_error = stop.detail or None
     except asyncio.CancelledError:
         if claim_interrupt is None or not claim_interrupt():
             raise
@@ -466,6 +500,7 @@ async def run_headless_darwin_turn(
         usage=recording.usage_summary() if recording is not None else usage.summary(),
         provider_failure=usage.failure if not answer else None,
         required_check=required_check.report if required_check is not None else None,
+        breaker_reason=breaker_reason,
     )
 
 

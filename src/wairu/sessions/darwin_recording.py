@@ -1,4 +1,4 @@
-"""SQLite checkpoints for recorded headless Darwin turns."""
+"""SQLite checkpoints for recorded Darwin turns."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
 
 DARWIN_RECORDING = "darwin-headless"
+INTERACTIVE_DARWIN_RECORDING = "darwin-interactive"
 
 
 def snapshot_limits(config: dict) -> dict[str, int]:
@@ -25,47 +26,85 @@ def snapshot_limits(config: dict) -> dict[str, int]:
     return limits
 
 
-def find_darwin_recording(turn_id: str | None):
+def find_darwin_recording(turn_id: str | None, *, include_interactive: bool = False):
     if turn_id is None:
         return None
     try:
         turn_id = UUID(turn_id).hex
         journal = default_journal()
         with journal.transaction() as db:
-            row = db.execute("SELECT workspace FROM streams WHERE id=? AND category=?", (turn_id, DARWIN_RECORDING)).fetchone()
-    except (UninitializedJournal, ValueError):
+            row = db.execute(
+                "SELECT workspace, parent, category FROM streams WHERE id=? AND category IN (?, ?)",
+                (turn_id, DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING if include_interactive else DARWIN_RECORDING),
+            ).fetchone()
+    except (FileNotFoundError, UninitializedJournal, ValueError):
         return None
     if row is None:
         return None
     workspace = str(Path.cwd().resolve())
     if row["workspace"] != workspace:
         raise ValueError("Resume this Darwin turn in its original workspace.")
-    return DarwinRecording(JournalWriter(journal, workspace, "", DARWIN_RECORDING, turn_id))
+    return DarwinRecording(JournalWriter(journal, workspace, row["parent"], row["category"], turn_id))
+
+
+def latest_interactive_darwin(parent: str):
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    try:
+        with journal.transaction() as db:
+            row = db.execute(
+                "SELECT id FROM streams WHERE workspace=? AND parent=? AND category=? ORDER BY rowid DESC LIMIT 1",
+                (workspace, parent, INTERACTIVE_DARWIN_RECORDING),
+            ).fetchone()
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    if row is None:
+        return None
+    turn = DarwinRecording(JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING, row["id"]))
+    turn.load()
+    return turn
 
 
 class DarwinRecording:
     def __init__(self, writer: JournalWriter):
         self.writer = writer
-        self.session_id = f"headless-{writer.id}"
+        self.session_id = (f"repl-darwin-{writer.id}" if writer.category == INTERACTIVE_DARWIN_RECORDING
+                           else f"headless-{writer.id}")
+        self._reset()
+
+    def _reset(self):
         self.opening: dict = {}
+        self.opened_at = ""
         self.extra: dict = {}
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
         self.native_effects: dict[str, dict] = {}
         self.completed: dict | None = None
+        self.abandoned = False
         self.retry_provider_at: int | None = None
 
     @classmethod
-    def create(cls):
-        return cls(JournalWriter(default_journal(), str(Path.cwd().resolve()), "", DARWIN_RECORDING))
+    def create(cls, *, interactive_parent: str | None = None):
+        category = INTERACTIVE_DARWIN_RECORDING if interactive_parent is not None else DARWIN_RECORDING
+        return cls(JournalWriter(default_journal(), str(Path.cwd().resolve()), interactive_parent or "", category))
+
+    @property
+    def pending(self) -> bool:
+        return self.completed is None and not self.abandoned
+
+    @property
+    def cursor(self) -> str:
+        return f"{self.writer.id[:8]}/{self.writer.tail}"
 
     def load(self):
+        self._reset()
         cursor = 0
         with self.writer.journal.transaction() as db:
             db.execute("BEGIN")
-            while page := self.writer.journal.events_in(db, self.writer.workspace, DARWIN_RECORDING,
+            while page := self.writer.journal.events_in(db, self.writer.workspace, self.writer.category,
                                                         self.writer.id, after=cursor):
                 for event in page:
+                    if event["seq"] == 1:
+                        self.opened_at = event["at"]
                     self._apply(event["seq"], event["kind"], event["body"])
                 cursor = page[-1]["seq"]
         if not self.opening:
@@ -77,7 +116,7 @@ class DarwinRecording:
             if FlyDarwinRoute.from_extra(body) is None:
                 raise ValueError("The Darwin turn has no saved route.")
             self.opening = body
-        elif self.opening and self.completed is None:
+        elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
                 if saved := read_fly_attempts(body, self.writer.workspace, self.session_id):
                     for row in saved["recent"]:
@@ -91,6 +130,8 @@ class DarwinRecording:
                 self.extra.update(body)
             elif kind == "darwin.completed":
                 self.completed = body
+            elif kind == "darwin.abandoned" and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
+                self.abandoned = True
             else:
                 raise ValueError("Unknown Darwin turn receipt.")
         else:
@@ -120,6 +161,11 @@ class DarwinRecording:
     async def complete(self, result: dict):
         await self._append("darwin.completed", result)
 
+    async def abandon(self, cursor: str):
+        if (self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending or self.cursor != cursor):
+            raise ValueError("Recorded turn changed. Use /recovery to review the current cursor.")
+        await self._append("darwin.abandoned", {})
+
     def recover_completion(self) -> dict | None:
         from wairu.repl.session import clean_assistant_text
         from wairu.sessions.darwin_stream import terminal_mode_from_termination_reason
@@ -147,11 +193,13 @@ class DarwinRecording:
         latest = self.attempts.get(len(self.attempts))
         effect = self.extra.get("darwin_effect")
         return {
-            "turn_id": self.writer.id, "engine": "darwin", "state": "completed" if self.completed is not None else "open",
+            "turn_id": self.writer.id, "engine": "darwin",
+            "state": "abandoned" if self.abandoned else "open" if self.pending else "completed",
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             "pending_provider_at": latest["number"] if latest and latest["outcome"] in ("started", "interrupted") else None,
             "pending_verifier": self.extra.get("pending_verifier", False),
+            **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
             "required_check": self.extra.get("check_report"),
             "effect": {key: effect[key] for key in ("id", "tool", "state")} if effect else None,
             "native_effects_count": len(self.native_effects),
@@ -162,11 +210,15 @@ class DarwinRecording:
             raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
         if self.extra.get("pending_verifier"):
             raise ValueError("The recorded Darwin verifier has an unknown outcome. Inspect its effects before a new turn.")
+        if hook := self.extra.get("pending_tool_hook"):
+            raise ValueError(f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects.")
         latest = self.attempts.get(len(self.attempts))
         pending = latest if latest and latest.get("outcome") in ("started", "interrupted") else None
         if pending is not None and retry_provider_at != pending["number"]:
+            resume = ("/resume-turn" if self.writer.category == INTERACTIVE_DARWIN_RECORDING
+                      else f"--resume-turn {self.writer.id}")
             raise ValueError(f"Darwin model attempt {pending['number']} is unconfirmed. "
-                             f"Use --resume-turn {self.writer.id} --retry-provider-at {pending['number']} to continue.")
+                             f"Use {resume} --retry-provider-at {pending['number']} to continue.")
         if retry_provider_at is not None and pending is None:
             raise ValueError("No unconfirmed Darwin model attempt matches --retry-provider-at.")
         self.retry_provider_at = retry_provider_at

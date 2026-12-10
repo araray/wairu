@@ -63,11 +63,15 @@ def save_fly_checkpoint(path: Path, data: dict, *, max_bytes: int | None = None)
 class DarwinEffectCheckpoint:
     """Write the invocation before dispatch, then store bounded effect evidence."""
 
-    def __init__(self, manager: Any, workspace: Path, session_id: str, *, turn_id: str | None = None):
+    def __init__(
+        self, manager: Any, workspace: Path, session_id: str, *,
+        turn_id: str | None = None, record_tool_hooks: bool = False,
+    ):
         self._manager = manager
         self.workspace = str(workspace.resolve())
         self.session_id = session_id
         self.turn_id = turn_id
+        self.record_tool_hooks = record_tool_hooks
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
@@ -199,6 +203,21 @@ class DarwinEffectCheckpoint:
 
         if self._effect is not None and self._effect["state"] in ("started", "unknown"):
             raise DarwinStop("effect_outcome_unknown", self.review_message(self._effect, turn_id=self.turn_id))
+
+    async def run_tool_hook(self, phase: str, tool: str, action, *args):
+        """Commit before a configured hook can start its own effects."""
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        async def save(pending: dict | None):
+            try:
+                await self._manager.checkpoint(session_id=self.session_id, extra={"pending_tool_hook": pending})
+            except Exception as exc:
+                raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin tool hook boundary.") from exc
+
+        await save({"phase": phase, "tool": tool})
+        result = await action(*args)
+        await save(None)
+        return result
 
     async def begin(self, name: str, arguments: dict, review: MutationPreview | None = None) -> dict:
         self.ensure_resolved()

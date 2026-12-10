@@ -290,6 +290,11 @@ class _MeteredDarwinProviderManager:
                 raise
 
 
+def darwin_model_calls_metered(manager: Any) -> bool:
+    cycle = cognitive_cycle_of(manager)
+    return isinstance(getattr(cycle, "provider_manager", None), _MeteredDarwinProviderManager)
+
+
 def keep_wairu_tool_catalog(manager: Any) -> bool:
     """Use Wairu's tool catalog and report whether model calls are wrapped."""
     from llmcore.agents.tools import ToolManager
@@ -485,6 +490,7 @@ class DarwinUsage:
         fly_attempts: FlyDarwinAttempts | None = None,
         inline_images: Sequence[dict[str, Any]] = (),
         required_check: DarwinCompletionCheck | None = None,
+        on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -497,6 +503,7 @@ class DarwinUsage:
         self.fly_attempts = fly_attempts
         self.inline_images = tuple(dict(image) for image in inline_images)
         self.required_check = required_check
+        self.on_tool_outcome = on_tool_outcome
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
@@ -941,7 +948,8 @@ def _emit_outcome(
             active.event("effect.succeeded" if ok else "effect.failed", hook=hook)
     usage = _usage_observer.get()
     check = usage.required_check if usage is not None else None
-    if on_outcome is None and check is None:
+    observer = usage.on_tool_outcome if usage is not None else None
+    if on_outcome is None and check is None and observer is None:
         return
 
     try:
@@ -955,6 +963,8 @@ def _emit_outcome(
             outcome["state"] = "unconfirmed"
         if check is not None:
             check.observe_outcome(outcome, denied=denied)
+        if observer is not None:
+            observer(outcome)
         if on_outcome is not None:
             on_outcome(outcome)
     except Exception as exc:  # pragma: no cover - telemetry must not kill tools
@@ -1141,10 +1151,10 @@ def build_darwin_tool_handler(
             except PermissionError:
                 _emit_outcome(on_outcome, name, False, False, denied=True)
                 raise
-        effects = usage.effects if usage is not None and not idempotent else None
         active_check = check if check is not None and check.active and name == "run_command" else None
-        if active_check is not None:
-            effects = None
+        checkpoint = usage.effects if usage is not None and active_check is None else None
+        effects = checkpoint if not idempotent else None
+        hook_checkpoint = checkpoint if checkpoint is not None and checkpoint.record_tool_hooks else None
         if effects is not None:
             effects.check(name, arguments)
 
@@ -1153,7 +1163,12 @@ def build_darwin_tool_handler(
         if active_check is not None and getattr(runner, "has_pre_tool", False):
             # A configured pre-tool hook can have effects before shell review.
             await active_check.admit_effect()
-        pre_tool = await check_pre_tool_hook(runner, name, risk, deepcopy(arguments)) if runner is not None else None
+        if hook_checkpoint is not None and getattr(runner, "has_pre_tool", False):
+            pre_tool = await hook_checkpoint.run_tool_hook(
+                "pre_tool", name, check_pre_tool_hook, runner, name, risk, deepcopy(arguments),
+            )
+        else:
+            pre_tool = await check_pre_tool_hook(runner, name, risk, deepcopy(arguments)) if runner is not None else None
         if pre_tool is not None and not pre_tool.allowed:
             _emit_outcome(on_outcome, name, False, False, hook=pre_tool.trace_fields("pre_tool"))
             raise RuntimeError(f"Tool '{name}' {pre_tool.denial}")
@@ -1204,7 +1219,9 @@ def build_darwin_tool_handler(
         if effects is not None:
             tool_hooks = runner is not None and (getattr(runner, "has_pre_tool", False)
                                                 or getattr(runner, "has_post_tool", False))
-            receipt = await effects.begin(name, arguments, None if tool_hooks else preview)
+            # Recorded hooks establish the order: the pre-hook settled before
+            # the preview and the post-hook starts after the native receipt.
+            receipt = await effects.begin(name, arguments, None if tool_hooks and hook_checkpoint is None else preview)
         if active is not None:
             active.effect_started = True
             active.event("effect.started", hook=pre_tool.trace_fields("pre_tool") if pre_tool is not None else None)
@@ -1251,7 +1268,13 @@ def build_darwin_tool_handler(
         # 7. post_tool — observational; exit code and failures ignored.
         post_tool = None
         try:
-            post_tool = await observe_post_tool_hook(runner, name, risk, {**result, "success": ok})
+            payload = {**result, "success": ok}
+            if hook_checkpoint is not None and getattr(runner, "has_post_tool", False):
+                post_tool = await hook_checkpoint.run_tool_hook(
+                    "post_tool", name, observe_post_tool_hook, runner, name, risk, payload,
+                )
+            else:
+                post_tool = await observe_post_tool_hook(runner, name, risk, payload)
         finally:
             _emit_outcome(on_outcome, name, True, ok, result,
                           hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
