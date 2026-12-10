@@ -365,7 +365,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
                               include_prior_citation_feedback=None, citation_feedback_version=None,
-                              include_prior_output_feedback=None,
+                              include_prior_output_feedback=None, output_feedback_version=None,
                               ballot_field_chars=None, ballot_max_citations=None,
                               constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None,
                               stop_on_transport_failure=None, enforce_output_budget=None, hold_read_timeouts=None,
@@ -449,6 +449,16 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     output_feedback = include_prior_output_feedback
     if output_feedback is None:
         output_feedback = settings is not None and configured["include_prior_output_feedback"]
+    # Older admissions keep their original seat briefs when resumed.
+    if output_feedback_version is None and settings is not None and output_feedback and (
+        ballot_field_chars or ballot_max_citations
+    ):
+        output_feedback_version = 2
+    if output_feedback_version is not None and (
+        type(output_feedback_version) is not int or output_feedback_version != 2 or not output_feedback
+        or not (ballot_field_chars or ballot_max_citations)
+    ):
+        raise ValueError("Invalid Council output feedback version")
     deduplicate = deduplicate_citations
     if deduplicate is None:
         deduplicate = settings is not None and configured["deduplicate_citations"]
@@ -494,6 +504,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"include_prior_citation_feedback": True} if feedback else {}),
             **({"citation_feedback_version": citation_feedback_version} if citation_feedback_version else {}),
             **({"include_prior_output_feedback": True} if output_feedback else {}),
+            **({"output_feedback_version": output_feedback_version} if output_feedback_version else {}),
             **({"ballot_field_chars": ballot_field_chars} if ballot_field_chars else {}),
             **({"ballot_max_citations": ballot_max_citations} if ballot_max_citations else {}),
             **({"deduplicate_citations": True} if deduplicate else {})}
@@ -1468,21 +1479,33 @@ def _previous_citation_feedback(record, packet, round_number, *, line_citations=
     return None
 
 
-def _previous_output_feedback(record, round_number):
+def _previous_output_feedback(record, round_number, *, version=None, ballot_field_chars=0, ballot_max_citations=0):
     issue = record.get("completion_issue")
-    if record.get("status") != "invalid_ballot" or issue not in ("output_limit", OUTPUT_BUDGET_EXCEEDED):
+    if record.get("status") != "invalid_ballot":
         return None
-    reason = ("Your previous ballot reached the generation limit." if issue == "output_limit" else
-              "The provider reported generation beyond your allotted token budget in the previous round.")
-    return {
-        "round": round_number,
-        "issue": issue,
-        "instruction": (
+    if issue in ("output_limit", OUTPUT_BUDGET_EXCEEDED):
+        reason = ("Your previous ballot reached the generation limit." if issue == "output_limit" else
+                  "The provider reported generation beyond your allotted token budget in the previous round.")
+        instruction = (
             f"{reason} Start a new complete ballot in the required "
             "format. State your choice and keep each explanation to one short sentence. "
             "Include every required field and the minimum supporting citations or evidence requested."
-        ),
-    }
+        )
+    elif version == 2 and issue == "ballot_length_limit" and ballot_field_chars:
+        instruction = (
+            f"A previous ballot explanation exceeded {ballot_field_chars} characters. "
+            "Submit a new complete ballot. Rewrite rationale, strongest_objection and verification "
+            "as short sentences, each within that limit. Include the required supporting evidence."
+        )
+    elif version == 2 and issue == "ballot_citation_limit" and ballot_max_citations:
+        instruction = (
+            f"Your previous ballot exceeded the source citation limit of {ballot_max_citations}. "
+            "Submit a new complete ballot. Keep the required rationale citations, remove duplicates "
+            "and use the remaining slots only for essential evidence."
+        )
+    else:
+        return None
+    return {"round": round_number, "issue": issue, "instruction": instruction}
 
 
 def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False,
@@ -1765,6 +1788,7 @@ async def deliberate(
     include_prior_citation_feedback: bool | None = None,
     citation_feedback_version: int | None = None,
     include_prior_output_feedback: bool | None = None,
+    output_feedback_version: int | None = None,
     enforce_output_budget: bool | None = None,
     ballot_field_chars: int | None = None,
     ballot_max_citations: int | None = None,
@@ -1940,7 +1964,7 @@ async def deliberate(
         reserve_output_context,
         verified_reply_max_bytes,
         prior_ballot_field_bytes, include_prior_ballot_tally,
-        include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback,
+        include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback, output_feedback_version,
         ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
         stop_on_transport_failure, enforce_output_budget, hold_read_timeouts, stop_after_stable_rounds,
@@ -1968,6 +1992,7 @@ async def deliberate(
                                                    include_prior_citation_feedback=include_prior_citation_feedback,
                                                    citation_feedback_version=citation_feedback_version,
                                                    include_prior_output_feedback=include_prior_output_feedback,
+                                                   output_feedback_version=output_feedback_version,
                                                    ballot_field_chars=ballot_field_chars,
                                                    ballot_max_citations=ballot_max_citations,
                                                    deduplicate_citations=deduplicate_citations,
@@ -3065,6 +3090,7 @@ async def deliberate(
     include_prior_tally = (generation_policy or {}).get("include_prior_ballot_tally", False)
     include_citation_feedback = (generation_policy or {}).get("include_prior_citation_feedback", False)
     include_output_feedback = (generation_policy or {}).get("include_prior_output_feedback", False)
+    output_feedback_version = (generation_policy or {}).get("output_feedback_version")
     ballot_length_guidance = []
     if not consultation:
         if ballot_field_chars:
@@ -3084,7 +3110,10 @@ async def deliberate(
             scoped = blind_material(material, blind_swarm, f"seat/{seat.name}")
             previous_ballot = previous_by_seat.get(seat.name)
             if (include_output_feedback and not consultation and previous_ballot
-                    and (feedback := _previous_output_feedback(previous_ballot, number - 1))):
+                    and (feedback := _previous_output_feedback(
+                        previous_ballot, number - 1, version=output_feedback_version,
+                        ballot_field_chars=ballot_field_chars, ballot_max_citations=ballot_max_citations,
+                    ))):
                 scoped = {**scoped, "previous_output_feedback": feedback}
             if (consultation and consultation.get("prompt_finding_words")
                     and not _structured_ballot_for(generation_policy, seat.name)):

@@ -326,6 +326,20 @@ def test_new_generation_options_are_canonical_only_when_admitted():
     assert council_generation_policy(**new) == new
 
 
+def test_ballot_limit_feedback_preserves_the_policy_of_older_admissions():
+    from wairu.sessions.council import _previous_output_feedback
+
+    legacy = council_generation_policy(include_prior_output_feedback=True, ballot_field_chars=32)
+    current = council_generation_policy(settings={}, ballot_field_chars=32)
+    assert "output_feedback_version" not in legacy
+    assert current["output_feedback_version"] == 2
+    assert council_generation_policy(**legacy) == legacy
+    assert council_generation_policy(**current) == current
+    ballot = {"status": "invalid_ballot", "completion_issue": "ballot_length_limit"}
+    assert _previous_output_feedback(ballot, 1, ballot_field_chars=32) is None
+    assert _previous_output_feedback(ballot, 1, version=2, ballot_field_chars=32)["issue"] == "ballot_length_limit"
+
+
 @pytest.mark.parametrize(("pinned", "with_requests", "numbered", "required", "strict"), [
     (True, False, True, True, True),
     (False, False, True, True, False),

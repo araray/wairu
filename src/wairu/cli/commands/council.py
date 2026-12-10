@@ -2672,7 +2672,7 @@ def run(
     ),
     include_prior_output_feedback: bool | None = typer.Option(
         None, "--prior-output-feedback/--no-prior-output-feedback",
-        help="Ask a seat whose ballot reached the output limit to answer briefly in its next scheduled round.",
+        help="Give a seat private guidance in its next round after a ballot exceeds an output, explanation or citation limit.",
     ),
     enforce_output_budget: bool | None = typer.Option(
         None, "--enforce-output-budget/--no-enforce-output-budget",
@@ -2843,7 +2843,11 @@ def _serving_route_lines(record: dict) -> list[str]:
     if feedback := record.get("previous_citation_feedback"):
         lines.append(f"  Received citation guidance from round {feedback['round']}")
     if feedback := record.get("previous_output_feedback"):
-        lines.append(f"  Received shorter-ballot guidance after the round {feedback['round']} output limit")
+        round_number = feedback["round"]
+        if feedback.get("issue") in {"ballot_length_limit", "ballot_citation_limit"}:
+            lines.append(f"  Received ballot correction guidance from round {round_number}")
+        else:
+            lines.append(f"  Received shorter-ballot guidance after the round {round_number} output limit")
     lines.extend(f"  {message}" for message in format_citation_offset_corrections(record))
     lines.extend(f"  {message}" for message in format_citation_entry_corrections(record))
     return lines

@@ -1607,6 +1607,71 @@ def test_previous_output_feedback_is_seat_private_and_pinned(tmp_path, monkeypat
     assert "previous_output_feedback" not in final["rounds"][1]["seats"][1]
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_ballot_limit_feedback_uses_each_seats_saved_limits(tmp_path, monkeypatch, enabled):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    (tmp_path / "source.txt").write_text("Reviewed evidence.\n")
+    rejected = "PRIVATE REJECTED EXPLANATION " * 5
+
+    def answer(brief, target):
+        instance, _, model = target.partition("#")[0].partition(":")
+        seat = {"p": "length", "q": "citations", "r": "other"}[instance]
+        ballot = dict(choice="A", rationale="Reviewed.", strongest_objection="Cost.", verification="Run it.")
+        if "previous_round" not in brief:
+            if seat == "length":
+                ballot["verification"] = rejected
+            if seat == "citations":
+                citation = {"field": "rationale", "entry_id": "rejected", "quote": "Rejected citation"}
+                ballot["citations"] = [citation, citation]
+        return json.dumps(ballot), SimpleNamespace(
+            provider=instance, configured_instance=instance, model=model,
+            prompt_tokens=5, completion_tokens=5, total_tokens=10,
+        )
+
+    flags = () if enabled else ("--no-prior-output-feedback",)
+    opened, provider = run_council(
+        tmp_path, monkeypatch, ["length=p/a", "citations=q/b", "other=r/c"],
+        {"p:a#p": answer, "q:b#q": answer, "r:c#r": answer},
+        "--source-workspace", "--cite", "citations=source.txt:1-1", "--review-between-rounds",
+        "--max-rounds", "2", "--ballot-field-chars", "32", "--ballot-max-citations", "1", *flags,
+    )
+    assert opened.exit_code == 0, (opened.output, opened.exception)
+    first = json.loads(opened.stdout)
+    expected = {"length": ("ballot_length_limit", "32 characters"),
+                "citations": ("ballot_citation_limit", "citation limit of 1.")}
+    assert {row["seat"]: row["completion_issue"] for row in first["seats"] if row["status"] == "invalid_ballot"} == {
+        seat: contract[0] for seat, contract in expected.items()
+    }
+    assert first["generation_policy"].get("output_feedback_version") == (2 if enabled else None)
+    assert len(provider.calls) == 3
+
+    profile = tmp_path / "changed.toml"
+    profile.write_text("[wairu.council]\nballot_field_chars = 90\nballot_max_citations = 4\n"
+                       f"include_prior_output_feedback = {str(not enabled).lower()}\n")
+    result = CliRunner().invoke(app, [
+        "--config", str(profile), "council", "review", first["council_id"], "pass",
+        "--seal", str(first["boundary"]["seal_seq"]), "--revision", str(first["boundary"]["brief_revision"]),
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    memo = json.loads(result.stdout)
+    assert memo["generation_policy"] == first["generation_policy"]
+    assert len(provider.calls) == 6
+    records = {row["seat"]: row for row in memo["seats"]}
+    assert {row["status"] for row in records.values()} == {"voted"}
+    for wire, target, _ in provider.calls[3:]:
+        seat = {"p": "length", "q": "citations", "r": "other"}[target.partition(":")[0]]
+        assert rejected not in wire and "Rejected citation" not in wire
+        notice = json.loads(wire).get("previous_output_feedback")
+        assert records[seat].get("previous_output_feedback") == notice
+        if enabled and seat in expected:
+            issue, message = expected[seat]
+            assert notice["round"] == 1 and notice["issue"] == issue
+            assert message in notice["instruction"]
+        else:
+            assert notice is None
+
+
 def test_blind_source_links_require_exact_generation_and_common_origin():
     from wairu.sessions.council_blind import finding_origins, finding_source_links
 

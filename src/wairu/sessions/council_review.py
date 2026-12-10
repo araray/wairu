@@ -246,7 +246,7 @@ class CouncilReview:
                     "prior_ballot_field_bytes",
                     "include_prior_ballot_tally", "deduplicate_citations", "fit_model_output", "require_quote_citation_array",
                     "correct_citation_entries", "include_prior_citation_feedback", "citation_feedback_version",
-                    "include_prior_output_feedback",
+                    "include_prior_output_feedback", "output_feedback_version",
                     "ballot_field_chars",
                     "ballot_max_citations", "constrain_finding_lines", "constrain_question_quotes", "verified_reply_max_bytes",
                     "stop_on_transport_failure", "enforce_output_budget", "hold_read_timeouts", "stop_after_stable_rounds",
