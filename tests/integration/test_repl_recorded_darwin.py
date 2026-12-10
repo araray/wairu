@@ -417,7 +417,8 @@ main()
                 assert result["native_effects_count"] == 0
             else:
                 assert result["native_effects_count"] == 1 and result["state"] == "completed"
-                timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", row["id"], "--json")
+                timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", row["id"])
+                assert timeline.returncode == 0, timeline.stderr
                 report = json.loads(timeline.stdout)
                 [effect] = report["darwin"]["native_effects"]
                 assert effect["model_call"] == 2 and effect["effect_at"] > effect["review_at"]
