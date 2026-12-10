@@ -13005,11 +13005,15 @@ names the runners whose results disagree with the shell exit in a new turn.
 reports the same state. `wairu --resume-turn ID` keeps the original requirement
 and reuses a saved result.
 
-Add `--reserve-check-round` to a new headless Lite turn to keep the last
-round for verification. The total must be at least two. For example,
-`--max-tool-rounds 4` gives the model three ordinary rounds and one round
-for the exact required command. If the verifier already passed on the
-current work, the model can finish without using the reservation. The
+New headless Lite turns that combine `--require-edit` and
+`--require-check` reserve the last round for the verifier when there are
+at least two rounds. Set `reserve_check_after_required_edits = false` in
+`[wairu.protocol]` to let the model use all the rounds. Use
+`--reserve-check-round` to request the reservation explicitly, including
+on check-only turns. With a reservation, `--max-tool-rounds 4` gives the
+model three ordinary rounds and one for the exact required command. If
+the verifier already passed on the current work, the model can finish
+without using the reservation. The
 reservation and the normal approval policy are restored automatically on
 resume. The `required_check` result includes `ordinary_round_limit` for
 these turns. Headless JSONL and `wairu turn watch` report `check.reminder`

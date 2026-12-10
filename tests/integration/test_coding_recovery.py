@@ -449,8 +449,18 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             mode = (workspace / "required-edit-case").read_text()
             feedback = [message for message in context if message.role == "tool"]
             action = None
-            if mode == "verifier-only" and not feedback:
-                action = ("verify", "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"})
+            verifier = {"command": f"{shlex.quote(sys.executable)} verify.py"}
+            if mode in ("verifier-only", "late-verifier") and not feedback:
+                action = ("verify", "run_command", verifier)
+            elif mode == "late-verifier" and feedback[-1].tool_call_id == "verify":
+                action = ("corrected", "patch_file", {"path": "answer.py", "old_string": "value = 1",
+                                                       "new_string": "value = 2"})
+            elif mode == "late-verifier" and feedback[-1].tool_call_id == "corrected":
+                if [tool.name for tool in tools] == ["run_command"]:
+                    action = ("recheck", "run_command", verifier)
+                else:
+                    action = ("notes", "patch_file", {"path": "notes.txt", "old_string": "pending",
+                                                      "new_string": "recorded"})
             elif context[-1].content.startswith("Continue the task. The host has no settled net edit"):
                 assert '["answer.py"]' in context[-1].content
                 assert any(tool.name == "patch_file" for tool in tools)
@@ -1903,6 +1913,40 @@ def test_required_edit_repairs_prose_once_and_grades_settled_edits(workspace, mo
     assert count == (2 if mode == "missing" else 3)
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     assert len((workspace / "requests").read_text().splitlines()) == count
+
+
+@pytest.mark.parametrize("reserve", [True, False], ids=["automatic-reservation", "opt-out"])
+def test_headless_verification_round_is_reserved_after_required_edits(workspace, reserve):
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+    (workspace / "required-edit-case").write_text("late-verifier")
+    (workspace / "notes.txt").write_text("pending\n")
+    options = ("--require-edit", "answer.py", "--require-check",
+               f"{shlex.quote(sys.executable)} verify.py", "--max-tool-rounds", "3")
+    config = workspace / "fixture.toml"
+    opt_out = "\n[wairu.protocol]\nreserve_check_after_required_edits = false\n"
+    if reserve:
+        turn = interrupted(workspace, "check-reminder", launch_options=options)
+        assert turn.check_reminder_step == turn.ordinary_tool_round_limit == 2
+        config.write_text(config.read_text() + opt_out)
+        code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    else:
+        config.write_text(config.read_text() + opt_out)
+        code, result, stderr = run_host(workspace, [*options, "-p", PROMPT])
+
+    assert code == (0 if reserve else EXIT_REQUIRED_CHECK_FAILED), (result, stderr)
+    assert result["required_edits"]["status"] == "passed"
+    assert result["required_check"]["status"] == ("passed" if reserve else "failed")
+    assert [call["name"] for call in result["tool_calls"]] == [
+        "run_command", "patch_file", "run_command" if reserve else "patch_file",
+    ]
+    if reserve:
+        assert result["required_check"]["result_sequence"] > result["required_edits"]["edits"][0]["result_sequence"]
+        assert (workspace / "checks").read_text() == "file checked\n"
+        assert (workspace / "notes.txt").read_text() == "pending\n"
+    else:
+        assert not (workspace / "checks").exists()
+        assert (workspace / "notes.txt").read_text() == "recorded\n"
 
 
 def test_required_edit_detects_an_operator_revert_before_turn_closes(workspace):

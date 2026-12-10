@@ -486,6 +486,11 @@ def print_command(
         max_tool_rounds = max_tool_rounds_from_config(round_settings, recorded=record_turn and resume_turn is None)
         if required_edit_paths and not max_tool_rounds:
             raise ValueError("--require-edit needs at least one tool round.")
+        if required_edit_paths and require_check is not None and max_tool_rounds >= 2 and not reserve_check_round:
+            settings = protocol_section if isinstance(protocol_section, dict) else {}
+            reserve_check_round = settings.get("reserve_check_after_required_edits", True)
+            if type(reserve_check_round) is not bool:
+                raise ValueError("[wairu.protocol] reserve_check_after_required_edits must be true or false.")
         if reserve_check_round and resume_turn is None:
             if spec_workflow_scope is not None and "required_check" in spec_workflow_scope:
                 check_fields["verifier_only_run_command"] = True

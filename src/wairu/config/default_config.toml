@@ -260,6 +260,11 @@ tool_loop = "coding"
 # turns and five otherwise. Set 0 for replies without tools.
 # max_tool_rounds = 8
 
+# New headless Lite turns that require both edits and a check keep their
+# final tool round for the verifier when at least two rounds are available.
+# An explicit --reserve-check-round overrides this setting.
+# reserve_check_after_required_edits = true
+
 # Optional reasoning share of max_output_tokens for unbudgeted recorded Lite turns.
 # The selected provider route must support a separate reasoning limit.
 # max_output_tokens = 8192
