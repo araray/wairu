@@ -194,9 +194,11 @@ def can_restart_rejected_reader(roster: dict, member: dict) -> bool:
 
 
 def needs_fresh_reader(roster: dict, member: dict) -> bool:
+    state = (member.get("result") or {}).get("recovery_state")
     return bool(
         roster.get("worker_checkpoint") and not member.get("worktree")
-        and (member.get("result") or {}).get("recovery_state") in {"worker_source_changed", "worker_read_unverifiable"}
+        and (state in {"worker_source_changed", "worker_read_unverifiable"}
+             or (state == "history_changed" and member.get("pending_buffered_reply")))
     )
 
 
@@ -239,8 +241,11 @@ def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):
 async def require_saved_buffered_replies(client, receipt, members):
     """Check saved-only recovery before admitting another worker generation."""
     from wairu.sessions.coding_archive import read_bound_saved_completion
+    from wairu.sessions.coding_receipts import UnsettledTurn
 
     missing = []
+    verified = []
+    problems = []
     for member in members:
         if not (pending := member.get("pending_buffered_reply")):
             continue
@@ -254,13 +259,27 @@ async def require_saved_buffered_replies(client, receipt, members):
         binding = body.get("completion")
         if body.get("step") != pending["step"] or not binding:
             raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
-        reply = await read_bound_saved_completion(client, binding, member["result"]["session_id"])
-        if reply is None:
-            missing.append(member["ordinal"])
+        ordinal = member["ordinal"]
+        try:
+            reply = await read_bound_saved_completion(client, binding, member["result"]["session_id"])
+        except UnsettledTurn as exc:
+            detail = f"Worker {ordinal} ({exc.state}) · {exc}."
+            if exc.state == "history_changed":
+                detail += " Restore its original session or store."
+                if not member.get("worktree"):
+                    detail += f" To start a read-only child afresh, use --member {ordinal} --restart-member {ordinal} --retry-unknown."
+            problems.append(detail)
+        else:
+            (missing if reply is None else verified).append(ordinal)
     if missing:
         workers = ", ".join(map(str, missing))
         label = "worker" if len(missing) == 1 else "workers"
-        raise ValueError(f"No saved provider reply for {label} {workers}. Use --retry-unknown to authorize a resend.")
+        problems.append(f"No saved provider reply for {label} {workers}. Select only those workers and use --retry-unknown to authorize a resend.")
+    if problems:
+        if verified:
+            flags = " ".join(f"--member {ordinal}" for ordinal in verified)
+            problems.append(f"Verified saved replies can be recovered separately with {flags}.")
+        raise ValueError("\n".join(problems))
 
 
 def worker_retry_timeout(resume, opening):

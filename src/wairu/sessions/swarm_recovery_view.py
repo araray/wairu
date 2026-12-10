@@ -123,7 +123,11 @@ def _worker_action(roster, member, *, findings_required=False):
     pending_buffered = False
     if needs_fresh_reader(roster, member):
         action = "restart"
-        reason = "Saved reads need fresh evidence. Start a new child session."
+        reason = (
+            "The saved session differs from the original request. Restore that session or restart this read-only worker."
+            if result.get("recovery_state") == "history_changed"
+            else "Saved reads need fresh evidence. Start a new child session."
+        )
     elif member.get("dispatch_state") == SAVED_ACCOUNTING_REPLY or result.get("recovery_state") == WORKER_ACCOUNTING_PENDING:
         action = "resume"
         reason = "The OpenRouter reply is saved. Resume to verify the original charge and recover the reply."

@@ -968,7 +968,11 @@ def project_swarm_view(batch, roster):
             unknown = needs_replay_authority(member)
             if needs_fresh_reader(roster, member):
                 restartable[owner] = [ordinal, unknown]
-                retry_hint = "Saved reads need fresh evidence. Restart this worker from the owning conversation."
+                retry_hint = (
+                    "Saved history does not match this request. Restore it or restart the read-only worker."
+                    if (member.get("result") or {}).get("recovery_state") == "history_changed"
+                    else "Saved reads need fresh evidence. Restart this worker from the owning conversation."
+                )
             else:
                 retryable[owner] = [ordinal, unknown]
                 retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}" + (" --retry-unknown" if unknown else "")

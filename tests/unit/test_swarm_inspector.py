@@ -498,6 +498,45 @@ def test_owner_mixed_retry_authority_ends_at_the_admission_receipt(tmp_path):
         assert not turn._may_retry_unknown(db, {"sequence": old})
 
 
+async def test_saved_reply_preflight_reports_each_selected_worker(monkeypatch):
+    from wairu.sessions import coding_archive
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.swarm_recovery_view import _worker_action
+    from wairu.sessions.swarm_retry import require_saved_buffered_replies
+
+    members = [
+        {"ordinal": ordinal, "state": "failed", "result": {"session_id": str(ordinal)},
+         "pending_buffered_reply": {"turn_id": str(ordinal), "step": 1, "attempt_sequence": 6}}
+        for ordinal in range(1, 5)
+    ]
+    members[0]["result"]["recovery_state"] = "history_changed"
+    members[3]["worktree"] = {"assignment": "existing-draft"}
+    receipt = SimpleNamespace(workspace="test", journal=SimpleNamespace(events=Mock(return_value=[
+        {"seq": 6, "kind": "attempt.started", "body": {"step": 1, "completion": {"key": "saved"}}},
+    ])))
+
+    async def read_reply(_client, _binding, session_id):
+        if session_id in {"1", "4"}:
+            raise UnsettledTurn("history_changed", "Saved session differs")
+        return object() if session_id == "2" else None
+
+    monkeypatch.setattr(coding_archive, "read_bound_saved_completion", read_reply)
+    with pytest.raises(ValueError) as exc:
+        await require_saved_buffered_replies(None, receipt, members)
+    message = str(exc.value)
+    assert receipt.journal.events.call_count == 4
+    assert "Worker 1 (history_changed)" in message
+    assert "--member 1 --restart-member 1 --retry-unknown" in message
+    assert "Worker 4 (history_changed)" in message and "--restart-member 4" not in message
+    assert "No saved provider reply for worker 3" in message
+    assert "Verified saved replies can be recovered separately with --member 2" in message
+
+    roster = {"worker_checkpoint": {"version": 1}, "submission": "operator"}
+    proposal = _worker_action(roster, members[0])
+    assert proposal["action"] == "restart" and proposal["retry_unknown"]
+    assert "saved session differs" in proposal["reason"]
+
+
 async def test_swarm_recovery_report_does_not_claim_or_advance_the_batch(tmp_path):
     from wairu.sessions.swarm_recovery_view import format_swarm_recovery, read_swarm_recovery
 
