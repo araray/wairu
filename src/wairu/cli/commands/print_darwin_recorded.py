@@ -23,7 +23,7 @@ def run_recorded_darwin(
     recording = recording or DarwinRecording.create()
     recorder = None
     exit_code = 1
-    if stream is not None:
+    if stream is not None and resume:
         stream.turn_id = recording.writer.id
     try:
         with recording.writer.claim():

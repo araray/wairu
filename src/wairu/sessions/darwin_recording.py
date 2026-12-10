@@ -145,7 +145,7 @@ class DarwinRecording:
     def model_attempts(self):
         from wairu.sessions.darwin_attempts import FlyDarwinAttempts
 
-        return FlyDarwinAttempts(self, self.writer.workspace, self.session_id, self.extra)
+        return FlyDarwinAttempts(self, Path(self.writer.workspace), self.session_id, self.extra)
 
     def usage_summary(self):
         from wairu.sessions.darwin_stream import DarwinUsage

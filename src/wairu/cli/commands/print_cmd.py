@@ -1434,6 +1434,8 @@ async def _run_headless(
             recovering_route = saved_route is not None and (receipts is not None or darwin_recording is not None) and direct_opening is None
             try:
                 local_model = model
+                if not local_model and darwin_recording is not None:
+                    local_model = llmcore.get_provider(provider).default_model
                 selected_effort = saved_route.choice.effort if saved_route else effort
                 if opening_preview:
                     preview_effort = selected_effort
@@ -1547,6 +1549,7 @@ async def _run_headless(
                 }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None)
                 print(f"Recorded Darwin turn {darwin_recording.writer.id}", file=sys.stderr, flush=True)
                 if stream:
+                    stream.turn_id = darwin_recording.writer.id
                     stream.emit("turn.opened", engine="darwin")
             darwin_session_start = darwin_recording.extra.get("session_start") is None
             if darwin_session_start:

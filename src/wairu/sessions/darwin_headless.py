@@ -46,6 +46,7 @@ import math
 import time
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 if TYPE_CHECKING:
@@ -249,7 +250,7 @@ async def run_headless_darwin_turn(
         ]})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
-        effects = DarwinEffectCheckpoint(recording, recording.writer.workspace, session_id)
+        effects = DarwinEffectCheckpoint(recording, Path(recording.writer.workspace), session_id)
         if "runtime" not in earlier:
             await recording.checkpoint(session_id=session_id, extra={"runtime": runtime})
         if "darwin_effect" in earlier:
