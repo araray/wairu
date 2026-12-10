@@ -109,6 +109,34 @@ def test_darwin_host_stop_survives_trace_backpressure_and_round_trip(tmp_path, m
         inspect_trace(invalid)
 
 
+def test_darwin_circuit_breaker_cause_survives_shareable_trace(tmp_path):
+    from wairu.sessions.trace_darwin import format_darwin_timeline
+    from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
+
+    source = tmp_path / "breaker.jsonl"
+    capture = TraceRecorder(source, agent_turn=True, provider_attempts=True, darwin_timeline=True)
+    capture.darwin_update(capture.mark_darwin_iteration(), {
+        "darwin_iteration": 3, "max_iterations": 8, "progress": 0.0, "status": "stopped",
+        "phase": "update", "is_final": True, "termination_reason": "circuit_breaker",
+        "stop_reason": "progress_stall", "message": "private details",
+    })
+    capture.close(1)
+    timeline = inspect_trace(source)["darwin_timeline"]
+    [terminal] = timeline["updates"]
+    assert terminal["reason"] == "circuit_breaker" and terminal["breaker_reason"] == "progress_stall"
+    assert "progress stalled" in format_darwin_timeline(timeline)
+    assert "private details" not in source.read_text()
+    shareable = tmp_path / "shared.jsonl"
+    export_shareable_trace(source, shareable)
+    assert read_trace_report(shareable)["darwin_timeline"] == timeline
+
+    records = [json.loads(line) for line in source.read_text().splitlines()]
+    records[-2]["breaker_reason"] = "private details"
+    source.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="Invalid Darwin circuit breaker observation"):
+        inspect_trace(source)
+
+
 def test_live_and_saved_http_observations_enforce_the_same_field_allowlist():
     observation = {
         "request_id": "a" * 32, "attempt_id": "b" * 32, "sequence": 1, "dropped_before": 0,

@@ -35,7 +35,7 @@ from wairu.sessions.trace_accounting import (
 )
 from wairu.sessions.trace_http import END_STATES, HTTP_KIND, MAX_EXCHANGES, PHASES
 from wairu.sessions.trace_darwin import (
-    DARWIN_STOP, DARWIN_UPDATE, STOP_FIELDS, UPDATE_FIELDS, DarwinTimeline, format_darwin_timeline,
+    DARWIN_STOP, DARWIN_UPDATE, OPTIONAL_UPDATE_FIELDS, STOP_FIELDS, UPDATE_FIELDS, DarwinTimeline, format_darwin_timeline,
 )
 from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, _OUTCOMES, _PHASE_ORDER
 
@@ -69,7 +69,7 @@ def _member(value, options):
 
 def _event_keys(kind):
     if kind == DARWIN_UPDATE:
-        return UPDATE_FIELDS
+        return (*UPDATE_FIELDS, *OPTIONAL_UPDATE_FIELDS)
     if kind == DARWIN_STOP:
         return STOP_FIELDS
     if kind == "provider.observation":

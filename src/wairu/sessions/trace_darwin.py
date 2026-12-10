@@ -6,7 +6,16 @@ from math import isfinite
 DARWIN_UPDATE = "darwin.update"
 DARWIN_STOP = "darwin.stopped"
 UPDATE_FIELDS = ("after_sequence", "duration_ns", "iteration", "limit", "progress_percent", "status", "phase", "terminal", "reason")
+OPTIONAL_UPDATE_FIELDS = ("breaker_reason",)
 STOP_FIELDS = ("reason",)
+BREAKER_LABELS = {
+    "max_iterations": "Iteration limit reached",
+    "repeated_error": "Repeated errors",
+    "time_limit": "Time limit reached",
+    "cost_limit": "Cost limit reached",
+    "progress_stall": "Progress stalled",
+    "manual_stop": "Stopped manually",
+}
 HOST_STOP_MESSAGES = {
     "deadline": "Darwin reached its cycle deadline.",
     "image_unavailable": "Darwin could not deliver the required image. Select a direct model with known vision support.",
@@ -29,6 +38,15 @@ def _enum(value, options):
     return value if isinstance(value, str) and value in options else "other"
 
 
+def circuit_breaker_reason(update):
+    """Read the specific engine cause without retaining arbitrary messages."""
+    reason = update.get("stop_reason")
+    if (update.get("is_final") is True and update.get("termination_reason") == "circuit_breaker"
+            and isinstance(reason, str) and reason in BREAKER_LABELS):
+        return reason
+    return None
+
+
 def update_fields(update, after_sequence, duration_ns):
     progress = update["progress"]
     reason = update.get("termination_reason")
@@ -42,6 +60,7 @@ def update_fields(update, after_sequence, duration_ns):
         "phase": _enum(update["phase"], _PHASES),
         "terminal": update["is_final"],
         "reason": _enum(reason, _REASONS) if reason else None,
+        **({"breaker_reason": cause} if (cause := circuit_breaker_reason(update)) is not None else {}),
     }
 
 
@@ -78,9 +97,15 @@ class DarwinTimeline:
             self.activity.append((sequence, key, number))
 
     def _accept_update(self, row, sequence):
-        if row.keys() - {"schema", "run", "seq", "sequence", "kind", "elapsed_ns"} != set(UPDATE_FIELDS):
+        observed = row.keys() - {"schema", "run", "seq", "sequence", "kind", "elapsed_ns"}
+        if not set(UPDATE_FIELDS) <= observed <= {*UPDATE_FIELDS, *OPTIONAL_UPDATE_FIELDS}:
             raise ValueError("Invalid Darwin iteration observation fields")
-        fields = {name: row[name] for name in UPDATE_FIELDS}
+        fields = {name: row[name] for name in (*UPDATE_FIELDS, *OPTIONAL_UPDATE_FIELDS) if name in observed}
+        if "breaker_reason" in fields:
+            cause = fields["breaker_reason"]
+            if (fields["reason"] != "circuit_breaker" or fields["terminal"] is not True
+                    or not isinstance(cause, str) or cause not in BREAKER_LABELS):
+                raise ValueError("Invalid Darwin circuit breaker observation")
         if (self.previous_terminal or self.host_stop is not None
                 or not _integer(fields["after_sequence"], self.previous, sequence - 1)
                 or any(not _integer(fields[key]) for key in ("duration_ns", "iteration", "limit"))
@@ -142,6 +167,8 @@ def format_darwin_timeline(timeline, *, limit=12):
         progress = f" · {row['progress_percent']}% progress" if row["progress_percent"] is not None else ""
         limit_text = f"/{row['limit']}" if row["limit"] else ""
         reason = f" · stop {row['reason'].replace('_', ' ')}" if row["reason"] else ""
+        if cause := row.get("breaker_reason"):
+            reason += f" · {BREAKER_LABELS[cause].lower()}"
         lines.append(f"  Iteration {row['iteration']}{limit_text} · {row['phase']} · {row['status'].replace('_', ' ')}"
                      f"{progress} · {row['duration_ns'] / 1_000_000:.1f} ms{reason}")
         append_activity(row)
