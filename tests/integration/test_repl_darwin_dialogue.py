@@ -131,6 +131,8 @@ main()
             [opened] = journal.streams(str(workspace), "swarm")
             with Peer([*entry, *lite], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
                 peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"swarm_pending")
                 peer.send(f"/swarm recover {opened['id']} --generation 1\r".encode())
                 assert wait_for_answer(peer, launch, final)["engine"] == "lite"
 

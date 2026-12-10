@@ -42,6 +42,7 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
     provider = AsyncMock(spec=BaseProvider)
     provider.get_name.return_value = "fixture"
     provider.default_model = "review"
+    provider.chat_destination_for_model.return_value = "a" * 64
     provider.get_max_context_length.return_value = 32000
     provider.get_supported_parameters.return_value = {}
     provider.count_tokens.side_effect = lambda text, model=None: len(text.split())
@@ -125,6 +126,7 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
             # Both configurations expose the same adapter name. Only the routed one
             # may receive the parent conversation or its forks.
             other = copy.deepcopy(provider)
+            other.chat_destination_for_model.return_value = "b" * 64
             other.chat_completion.side_effect = AssertionError("wrong configured instance")
             manager._providers.update(fixture=other, routed=provider)
         manager._default_provider_name = "fixture"
