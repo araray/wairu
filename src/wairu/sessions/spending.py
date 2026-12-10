@@ -131,6 +131,18 @@ def format_usd(nanodollars: int) -> str:
     return f"${whole}.{fraction:09d}".rstrip("0").rstrip(".")
 
 
+def _require_reservation_funds(scope: str, cap: int, totals: _SpendTotals, ceiling: int) -> None:
+    if totals.quote_breached:
+        raise ValueError(f"{scope} is blocked because an earlier charge exceeded its quote")
+    available = cap - totals.held - totals.settled
+    if ceiling > available:
+        raise ValueError(
+            f"{scope} has insufficient unreserved funds. This request needs {format_usd(ceiling)} reserved. "
+            f"{format_usd(max(0, available))} available, {format_usd(totals.held)} held, "
+            f"{format_usd(totals.settled)} settled, {format_usd(cap)} total limit."
+        )
+
+
 def format_budget_choice(balance: dict) -> str:
     council = balance.get("council_output_token_limit")
     return (
@@ -741,14 +753,10 @@ class BudgetLedger:
                 ):
                     return
                 raise ValueError("Attempt already admitted or changed")
-            totals = self._totals(db, budget)
-            if totals.quote_breached or ceiling + totals.held + totals.settled > row["cap"]:
-                raise ValueError("Shared budget has insufficient unreserved funds")
+            _require_reservation_funds("Shared budget", row["cap"], self._totals(db, budget), ceiling)
             if self.owner_limit is not None:
                 prefix, cap = self.owner_limit
-                totals = self._totals(db, budget, prefix)
-                if totals.quote_breached or ceiling + totals.held + totals.settled > cap:
-                    raise ValueError("Workflow item budget has insufficient unreserved funds")
+                _require_reservation_funds("Workflow item budget", cap, self._totals(db, budget, prefix), ceiling)
             if quote.output_limit > self._output_limit(db, row, owner):
                 raise ValueError("Attempt exceeds the budget's output-token cap")
             state = "started" if dispatch else "reserved"

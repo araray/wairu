@@ -57,7 +57,8 @@ def test_one_winner_after_process_death(tmp_path):
         start.set()
         outcomes = dict(results.get(timeout=20) for _ in processes)
         assert sorted(outcomes.values()) == [
-            "Shared budget has insufficient unreserved funds",
+            "Shared budget has insufficient unreserved funds. This request needs $0.000000035 reserved. "
+            "$0 available, $0.000000035 held, $0 settled, $0.000000035 total limit.",
             "started",
         ]
         winner = next(key for key, value in outcomes.items() if value == "started")
@@ -143,10 +144,10 @@ def test_receipt_idempotence_scope_and_overrun(tmp_path):
     with pytest.raises(ValueError, match="matching within-budget settlement"):
         s.require_settled(b, "seat", "3", "example", {**counts, "completion_tokens": 6})
     assert s.status(b)["available"] == 0
-    with pytest.raises(ValueError, match="insufficient"):
+    with pytest.raises(ValueError, match="earlier charge exceeded its quote"):
         s.reserve(b, "seat", "4", Quote(), dispatch=True)
     assert s.extend(b, 150)["available"] == 0
-    with pytest.raises(ValueError, match="insufficient"):
+    with pytest.raises(ValueError, match="earlier charge exceeded its quote"):
         s.reserve(b, "seat", "4", Quote(), dispatch=True)
 
 
