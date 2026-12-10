@@ -19,10 +19,11 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.trace import inspect_trace
 
 
-@pytest.mark.parametrize("cut", ["live", "one-turn", "parent", "partial", "seal"])
+@pytest.mark.parametrize("cut", ["live", "one-turn", "decision", "review", "parent", "partial", "seal"])
 def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
     from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.darwin_shared_review import read_shared_review
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.swarm_timeline import inspect_swarm_timeline
@@ -93,7 +94,7 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         with profile.open("a") as stream:
-            stream.write("repl_record_turns = true\nrepl_max_iterations = 6\n"
+            stream.write("repl_record_turns = true\nrepl_max_iterations = 6\nrepl_share_approvals = true\n"
                          f"[wairu.subagents]\nmax_parallel = {2 if cut in {'live', 'one-turn'} else 1}\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
@@ -110,7 +111,9 @@ append = JournalWriter.record
 async def record(self, command, kind, body, **kwargs):
     sequence = await append(self, command, kind, body, **kwargs)
     effect = body.get("darwin_effect") or {{}}
+    proposal = (body.get("pending_native_decision") or {{}}).get("proposal", {{}})
     if ({cut!r} == "parent" and kind == "darwin.checkpoint" and effect.get("swarm") and effect["state"] == "started"
+            or {cut!r} == "decision" and proposal.get("action", {{}}).get("name") == "agent_swarm"
             or {cut!r} == "partial" and kind == "member.result" and body["ordinal"] == 1
             or {cut!r} == "seal" and kind == "batch.closed" and body.get("coding_result")):
         Path({str(barrier)!r}).touch()
@@ -121,6 +124,7 @@ JournalWriter.record = record
 main()
 """]
         live = cut in {"live", "one-turn"}
+        before_approval = cut in {"decision", "review"}
         with Peer([*(entry if live else fault), *options], env, workspace, 55, tmp_path / "owner.log") as peer:
             peer.terminal(b"Enter sends")
             if cut == "one-turn":
@@ -129,19 +133,43 @@ main()
                 peer.send(b"/swarm on\r")
                 peer.terminal(b"Local swarm on.")
                 peer.send(prompt.encode() + b"\r")
-            peer.terminal(b"/allow 1")
-            assert not any(worker_calls.values())
-            peer.send(b"/allow 1\r")
+            if cut != "decision":
+                peer.terminal(b"/allow 1")
+                assert not any(worker_calls.values())
+                if cut != "review":
+                    peer.send(b"/allow 1\r")
             if live:
                 peer.terminal(final.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
+            elif cut == "review":
+                peer.kill()
             else:
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
                 peer.kill()
-        if not live:
+        if before_approval:
+            [turn] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            view = read_shared_review(journal, str(workspace), turn["id"])["review"]
+            if cut == "review":
+                assert view["decision"] == "waiting" and view["coordination"]["items"] == list(values)
+            else:
+                assert view is None
+            with Peer([*entry, *options], env, workspace, 55, tmp_path / "resume.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"/allow 1")
+                assert not any(worker_calls.values())
+                restored = read_shared_review(journal, str(workspace), turn["id"])["review"]
+                assert restored["tool"] == "agent_swarm" and restored["coordination"]["items"] == list(values)
+                if view is not None:
+                    assert restored == view
+                peer.send(b"/allow 1\r")
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        elif not live:
             expected = {"parent": [0, 0], "partial": [2, 0], "seal": [2, 2]}
             assert list(worker_calls.values()) == expected[cut]
             with journal.transaction() as db:
@@ -189,10 +217,11 @@ main()
     assert exact_usage["usage_samples"] == usage["usage_samples"]
 
 
-@pytest.mark.parametrize("cut", ["live", "parent", "seat", "memo"])
+@pytest.mark.parametrize("cut", ["live", "review", "deny", "parent", "seat", "memo"])
 def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
     from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.darwin_shared_review import decide_shared_review, read_shared_review
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.spending import BudgetLedger
 
@@ -208,6 +237,7 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     question = "Which journal format tolerates interrupted writes?"
     recommendation = "Stable transactional writes."
     final = "The verified Council recommends SQLite."
+    denied_final = "The Council consultation was denied."
     close_prompt = "Confirm that the private Council tool is closed."
     issued = False
     delivered = False
@@ -227,6 +257,12 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
         if close_prompt in messages:
             assert "agent_council" not in names
             return "Final Answer: The private Council tool is closed."
+        if cut == "deny" and issued:
+            assert not reviewed
+            assert "denied" in messages.lower()
+            if "You are a reflective AI agent" in messages:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return f"Final Answer: {denied_final}"
         if recommendation in messages:
             delivered = True
             if "You are a reflective AI agent" in messages:
@@ -237,6 +273,7 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
         return "consult-storage", "agent_council", {"question": question, "options": ["SQLite", "JSON"]}
 
     provider.answer = answer
+    offline_decision = cut in {"review", "deny"}
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
@@ -254,6 +291,7 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
         with profile.open("a") as stream:
             stream.write(f"""repl_record_turns = true
 repl_max_iterations = 6
+repl_share_approvals = {str(offline_decision).lower()}
 [model_cards]
 user_cards_path = {json.dumps(str(cards))}
 [wairu.council]
@@ -297,13 +335,16 @@ main()
             peer.send(prompt.encode() + b"\r")
             peer.terminal(b"/allow 1")
             assert reviewed == set()
-            peer.send(b"/allow 1\r")
-            if cut != "live":
+            if offline_decision:
+                peer.kill()
+            else:
+                peer.send(b"/allow 1\r")
+            if cut not in {"live", "review", "deny"}:
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
                 peer.kill()
-            else:
+            elif cut == "live":
                 peer.terminal(final.encode())
                 peer.send(b"/council tool off\r")
                 peer.terminal(b"Private Council tool disabled")
@@ -311,7 +352,21 @@ main()
                 peer.terminal(b"The private Council tool is closed.")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
-        if cut != "live":
+        if offline_decision:
+            [turn] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            wait = read_shared_review(journal, str(workspace), turn["id"])["review"]
+            assert wait["decision"] == "waiting" and wait["coordination"]["question"] == question
+            assert wait["coordination"]["budget"] == budget
+            receipt = decide_shared_review(journal, str(workspace), turn["id"], wait["review_id"], cut == "review")
+            assert receipt["approved"] is (cut == "review") and not reviewed
+            ending = denied_final if cut == "deny" else final
+            with Peer([*entry, *options], env, workspace, 45, tmp_path / "resume.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                assert peer.terminal(ending.encode(), b"/allow 1") == ending.encode()
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        elif cut != "live":
             seen = {"parent": set(), "seat": {seats[0]}, "memo": set(seats)}
             assert not delivered and reviewed == seen[cut]
             with journal.transaction() as db:
@@ -338,7 +393,13 @@ main()
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
 
-    assert not provider.failures and issued and delivered and reviewed == set(seats)
+    assert not provider.failures and issued
+    if cut == "deny":
+        assert not reviewed and not delivered
+        with journal.transaction() as db:
+            assert db.execute("SELECT count(*) FROM streams WHERE category='council'").fetchone()[0] == 0
+        return
+    assert delivered and reviewed == set(seats)
     with journal.transaction() as db:
         [council] = db.execute("SELECT id, parent FROM streams WHERE category='council'").fetchall()
         opened, *_, closed = list(journal.replay_in(db, str(workspace), "council", council["id"]))

@@ -15,6 +15,7 @@ from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract
 
 DARWIN_RECORDING = "darwin-headless"
 INTERACTIVE_DARWIN_RECORDING = "darwin-interactive"
+DARWIN_COORDINATION_RECORDING_VERSION = 2
 
 
 def snapshot_limits(config: dict) -> dict[str, int]:
@@ -129,7 +130,11 @@ class DarwinRecording:
         self.writer.tail = sequence
 
     def _apply(self, sequence: int, kind: str, body: dict):
-        if kind == "darwin.opened" and not self.opening and body.get("version") == 1:
+        if kind == "darwin.opened" and not self.opening:
+            supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION)
+                         if self.writer.category == INTERACTIVE_DARWIN_RECORDING else (1,))
+            if body.get("version") not in supported:
+                raise ValueError("This Darwin turn uses an unsupported recording version.")
             if FlyDarwinRoute.from_extra(body) is None:
                 raise ValueError("The Darwin turn has no saved route.")
             self.opening = body
@@ -206,9 +211,9 @@ class DarwinRecording:
         sequence = await self.writer.record(str(self.writer.tail + 1), kind, body)
         self._apply(sequence, kind, body)
 
-    async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None):
+    async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1):
         await self._append("darwin.opened", {
-            **body, "version": 1, FLY_DARWIN_ROUTE: route.to_dict(),
+            **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,
         })
 

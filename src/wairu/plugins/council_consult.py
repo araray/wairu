@@ -229,10 +229,11 @@ class LocalCouncilConsult:
             return None
         return admission
 
-    def review_arguments(self, arguments: dict[str, Any]) -> dict:
+    def review_arguments(self, arguments: dict[str, Any], *, saved=False) -> dict:
         """Show the owner the exact brief and the bound spending scope."""
         with self._lock:
-            if (admission := self._live_admission()) is None or len(self._requests) >= admission.max_calls:
+            admission = self._admission if saved and self._recovery_only else self._live_admission()
+            if admission is None or len(self._requests) >= admission.max_calls:
                 raise ValueError("No live Council consultation is available for this session.")
             question, options = _parse_arguments(arguments, admission)
             if contract_digest({"question": question, "options": sorted(options)}) in self._requests:

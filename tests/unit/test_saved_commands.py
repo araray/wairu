@@ -27,12 +27,23 @@ from wairu.sessions.required_check import (
 from wairu.sessions.saved_commands import (
     MAX_SAVED_COMMANDS,
     SavedCommandReader,
+    approval_evidence_allowed,
     command_text_allowed,
     saved_command_roster,
     shell_evidence_allowed,
     valid_saved_command_roster,
 )
 from wairu.sessions.tool_dispatch import _validate_coding_group, format_tool_result_content
+
+
+def test_coordination_review_accepts_receipt_ids_and_rejects_credential_fields(monkeypatch):
+    monkeypatch.setenv("FIXTURE_TOKEN", "fixture-opaque-credential")
+    client = SimpleNamespace(config={})
+    assert approval_evidence_allowed(client, {"question": "Inspect the earlier result.",
+                                             "roster": "a" * 64, "budget": "f" * 32})
+    assert not approval_evidence_allowed(client, {"options": ["Use fixture-opaque-credential"]})
+    assert not approval_evidence_allowed(client, {"question": "Use Authorization: Bearer b8261da4"})
+    assert not approval_evidence_allowed(client, {"api_key": "unknown"})
 
 
 def recorded_commands(commands):

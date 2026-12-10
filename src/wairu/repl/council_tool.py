@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 
@@ -28,6 +29,38 @@ async def resume_unopened_council(session, pending, **trace_options):
         expected_roster=pending.admission.roster_sha256, private_call=pending.call,
         private_source_packet=pending.launch.get("source_packet"), private_generation_policy=generation, **trace_options,
     )
+
+
+class RecoveredDarwinCouncil:
+    """Render the original scope and open only the new effect bound to it."""
+
+    def __init__(self, session, writer, scope):
+        from wairu.plugins.council_consult import LocalCouncilConsult
+
+        self._session = session
+        self._writer = writer
+        self._scope = scope
+        self._catalog = LocalCouncilConsult.recovery_catalog(scope)
+
+    def recorded_scope(self):
+        return self._scope
+
+    def get_tool_definitions(self):
+        return self._catalog.get_tool_definitions()
+
+    def review_arguments(self, arguments):
+        return self._catalog.review_arguments(arguments, saved=True)
+
+    async def execute(self, tool_name, arguments, *, effect):
+        from wairu.sessions.private_council import unopened_private_council
+
+        writer = self._writer
+        pending = await asyncio.to_thread(
+            unopened_private_council, writer.journal, writer.workspace, writer.parent, effect["child"],
+        )
+        if pending is None or pending.call.effect != effect or effect["turn"] != writer.id:
+            raise ValueError("The saved Council proposal has no matching unopened effect.")
+        return await resume_unopened_council(self._session, pending)
 
 
 async def council_tool_command(session, arguments: list[str]) -> str:

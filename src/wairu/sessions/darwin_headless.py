@@ -125,6 +125,8 @@ class DarwinInteractiveHost:
     attempt_writer: JournalWriter
     native_decision_prompt: bool
     verifier_post_hook: bool = False
+    coordination_tools: tuple[str, ...] = ()
+    recovered_coordination: tuple[str, ...] = ()
 
 
 async def run_headless_darwin_turn(
@@ -324,10 +326,13 @@ async def run_headless_darwin_turn(
                     raise DarwinUnavailable("The saved Darwin route needs native stream verification and decision recovery.")
             if earlier.get("pending_approval") and not supports_act_resume:
                 raise DarwinUnavailable("The installed llmcore cannot reopen the saved native proposal.")
+            if interactive.coordination_tools and not (supports_act_resume and supports_decision_resume):
+                raise DarwinUnavailable("The installed llmcore cannot record and reopen exact coordination proposals.")
             if earlier.get("pending_native_decision") and not (supports_act_resume and supports_decision_resume):
                 raise DarwinUnavailable("The installed llmcore cannot reopen the saved Darwin decision.")
             if supports_act_resume:
                 from wairu.sessions.darwin_approval import DarwinApprovalRecorder, recorded_local_shell
+                from wairu.sessions.saved_commands import approval_evidence_allowed
 
                 native_tools = ()
                 if supports_decision_resume:
@@ -339,6 +344,9 @@ async def run_headless_darwin_turn(
                 approvals = DarwinApprovalRecorder(
                     recording, checkpoint_limits, native_tools=native_tools,
                     shell=shell, safe_shell_text=safe_shell_text, shared_review_bytes=shared_review_bytes,
+                    coordination_tools=interactive.coordination_tools,
+                    recovered_coordination=interactive.recovered_coordination,
+                    safe_approval_evidence=partial(approval_evidence_allowed, llmcore),
                 )
                 act_resume = approvals.saved_action()
                 decision_resume = approvals.saved_decision()

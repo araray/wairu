@@ -1181,6 +1181,7 @@ def build_darwin_tool_handler(
     approval: Optional[ApprovalStrategy] = None,
     private_council=None,
     swarm=None,
+    coordination_replay=None,
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
     tool_argument_feedback: bool = True,
@@ -1290,6 +1291,12 @@ def build_darwin_tool_handler(
         state = _workspace_state.get()
         restored_review = approvals is not None and approvals.matches(state, name, arguments)
         pending_decision = approvals is not None and approvals.matches_decision(state, name, arguments)
+        if coordination_replay is not None:
+            iteration = getattr(state, "current_iteration", None)
+            proposed = getattr(getattr(iteration, "think_output", None), "proposed_action", None)
+            if (not (restored_review or pending_decision) or proposed is None
+                    or (iteration.iteration_number, proposed.model_dump(mode="json")) != coordination_replay):
+                raise PermissionError(f"Tool '{name}' is available only for the saved proposal.")
         try:
             validate_tool_arguments(arguments, schema, label=f"Tool '{name}'",
                                     schema_limits=tool_argument_feedback, schema_fields=tool_argument_feedback)
@@ -1335,17 +1342,18 @@ def build_darwin_tool_handler(
         active_check = check if check is not None and check.active and name == "run_command" else None
         checkpoint = usage.effects if usage is not None and active_check is None else None
         effects = checkpoint if not idempotent else None
+        source = swarm.source if swarm is not None else private_council
+        coordination_review = coordination_scope = swarm_routes = None
+        if source is not None:
+            if effects is None:
+                raise PermissionError("Coordination requires a recorded Darwin turn.")
+            coordination_scope = source.recorded_scope()
         if private_council is not None:
-            if effects is None:
-                raise PermissionError("The private Council requires a recorded Darwin turn.")
-            private_council.review_arguments(arguments)
-        swarm_review = swarm_routes = None
+            coordination_review = private_council.review_arguments(arguments)
         if swarm is not None:
-            if effects is None:
-                raise PermissionError("Swarm requires a recorded Darwin turn.")
-            if any(name.startswith("_") for name in arguments):
+            if any(key.startswith("_") for key in arguments):
                 raise PermissionError("Internal Swarm arguments are unavailable to the model.")
-            swarm_review, swarm_routes = await swarm.review(arguments)
+            coordination_review, swarm_routes = await swarm.review(arguments)
         hook_checkpoint = checkpoint if checkpoint is not None and checkpoint.record_tool_hooks else None
         if effects is not None:
             effects.check(name, arguments)
@@ -1394,9 +1402,15 @@ def build_darwin_tool_handler(
                 if approval is None:
                     raise PermissionError(f"Tool '{name}' requires a host approval strategy")
                 reviewed = deepcopy(arguments)
-                preview = await approval(
-                    tool_def, reviewed, **({"swarm_review": swarm_review} if swarm_review is not None else {}),
-                )
+                review_options = {}
+                if coordination_review is not None:
+                    if approvals is None or coordination_scope is None:
+                        raise PermissionError("An open recorded coordination scope is required to save approval.")
+                    saved = await approvals.prepare_coordination(
+                        state, name, arguments, coordination_review, coordination_scope, swarm_routes,
+                    )
+                    review_options = {"coordination_review": coordination_review, "coordination_decision": saved}
+                preview = await approval(tool_def, reviewed, **review_options)
                 if reviewed != arguments:
                     raise PermissionError(f"Tool '{name}' arguments changed during approval")
                 if preview is not None:
@@ -1421,14 +1435,9 @@ def build_darwin_tool_handler(
         receipt = None
         shell_cwd = None
         shell_approval = None
-        council_scope = None
-        if private_council is not None and (council_scope := private_council.recorded_scope()) is None:
+        if source is not None and (coordination_scope is None or source.recorded_scope() != coordination_scope):
             _emit_outcome(on_outcome, name, False, False, denied=True)
-            raise PermissionError("The private Council grant closed before dispatch.")
-        swarm_scope = None
-        if swarm is not None and (swarm_scope := swarm.source.recorded_scope()) is None:
-            _emit_outcome(on_outcome, name, False, False, denied=True)
-            raise PermissionError("The Swarm grant closed before dispatch.")
+            raise PermissionError("The coordination grant closed or changed before dispatch.")
         has_post_hook = getattr(runner, "has_post_tool", False)
         if effects is not None:
             tool_hooks = getattr(runner, "has_pre_tool", False) or has_post_hook
@@ -1445,8 +1454,8 @@ def build_darwin_tool_handler(
                 **({"closes_approval": True} if closes_approval else {}),
                 **({"reviewed_shell": True} if shell_cwd is not None else {}),
                 **({"trace_call": link} if link is not None else {}),
-                **({"council_scope": council_scope} if council_scope is not None else {}),
-                **({"swarm_scope": swarm_scope, "swarm_routes": swarm_routes} if swarm_scope is not None else {}),
+                **({"council_scope": coordination_scope} if private_council is not None else {}),
+                **({"swarm_scope": coordination_scope, "swarm_routes": swarm_routes} if swarm is not None else {}),
             )
         if active is not None:
             active.effect_started = True

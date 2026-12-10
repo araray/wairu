@@ -17,6 +17,7 @@ SAVED_COMMAND_TOOL = "read_saved_command"
 MAX_SAVED_COMMANDS = 16
 _COMMAND_BYTES = 8192
 _SECRET_FLAG = re.compile(r"(?i)(?<!\w)--(?:api[-_]?key|password|passphrase|token|secret|authorization)(?:[=\s]|$)")
+_SECRET_FIELD = re.compile(r"(?i)(?:^|[-_])(?:api[-_]?key|password|passphrase|token|secret|authorization)$")
 
 
 def saved_commands_enabled(policy):
@@ -30,7 +31,7 @@ def command_text_allowed(text, known_secrets=()):
             and not any(secret in text for secret in known_secrets))
 
 
-def shell_evidence_allowed(client, *texts):
+def _configured_secrets(client):
     child_env = provider_command_environment(client)
     secrets = {value for name, value in os.environ.copy().items() if value and name not in child_env}
     config = getattr(client, "config", None) or {}
@@ -41,7 +42,28 @@ def shell_evidence_allowed(client, *texts):
                 secret = secret.get_secret_value()
             if isinstance(secret, str) and secret:
                 secrets.add(secret)
+    return secrets
+
+
+def shell_evidence_allowed(client, *texts):
+    secrets = _configured_secrets(client)
     return all(command_text_allowed(text, secrets) for text in texts)
+
+
+def approval_evidence_allowed(client, *values):
+    secrets = _configured_secrets(client)
+    secrets.update(value for name, value in os.environ.copy().items()
+                   if value and name.upper().endswith(("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")))
+
+    def allowed(value):
+        if isinstance(value, dict):
+            return all(not _SECRET_FIELD.search(key) and allowed(key) and allowed(item) for key, item in value.items())
+        if isinstance(value, (list, tuple)):
+            return all(map(allowed, value))
+        return (not isinstance(value, str) or
+                (redact_known_secrets(value) == value and not any(secret in value for secret in secrets)))
+
+    return all(map(allowed, values))
 
 
 def _streams(result):

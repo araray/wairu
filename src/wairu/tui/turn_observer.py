@@ -1433,7 +1433,7 @@ class TurnObserver:
                 raise ValueError("Approval has changed. Wait for the activity to refresh")
             title = f"{view['tool']} review {seq}"
             file = view.get("file") or {}
-            text = _review_details(title, view.get("shell") or view["arguments"], file.get("diff"))
+            text = _review_details(title, view.get("coordination") or view.get("shell") or view["arguments"], file.get("diff"))
             pin = (seq, turn_id, request_id, None, seq)
             return title, text, pin, "darwin.review.decide" in client.hello["capabilities"]
         record = await client.call("interaction.read", turn_id=turn_id, request_id=request_id)

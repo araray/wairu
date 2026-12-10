@@ -4157,7 +4157,8 @@ class REPLSession:
                 return tuple(name for name in (loaded if allowed is None else allowed) if name not in unavailable)
         return allowed
 
-    def _make_repl_darwin_tool_handler(self, tool_def: Any, *, private_council=None, swarm=None) -> Any:
+    def _make_repl_darwin_tool_handler(self, tool_def: Any, *, private_council=None, swarm=None,
+                                      coordination_replay=None) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.
 
         W4: a thin wrapper over the ONE
@@ -4176,25 +4177,21 @@ class REPLSession:
         def show_outcome(outcome: dict[str, Any]) -> None:
             self._on_tool_activity(outcome["name"], outcome, tool_outcome_status(outcome))
 
-        approval = self._repl_darwin_approval_strategy
-        if private_council is not None:
-            from functools import partial
-
-            approval = partial(approval, private_council=private_council)
         return build_darwin_tool_handler(
             tool_def,
             persona_allow=_persona_allow,
             hooks=lambda: self._hook_runner,
             moderation=lambda: self._moderation_guard,
-            approval=approval,
+            approval=self._repl_darwin_approval_strategy,
             private_council=private_council,
             swarm=swarm,
+            coordination_replay=coordination_replay,
             on_outcome=show_outcome,
             tool_argument_feedback=tool_argument_feedback_enabled(self._wairu_config_section("darwin")),
         )
 
     async def _repl_darwin_approval_strategy(
-        self, tool_def: Any, arguments: dict[str, Any], *, private_council=None, swarm_review=None,
+        self, tool_def: Any, arguments: dict[str, Any], *, coordination_review=None, coordination_decision=None,
     ) -> "MutationPreview | None":
         """Review the proposal and return the displayed preview for native edits."""
         from copy import deepcopy
@@ -4209,15 +4206,17 @@ class REPLSession:
         )
         from wairu.sessions.mutation_preview import bind_mutation_revision
 
-        context = await asyncio.to_thread(self._darwin_approval_context, tool_def, arguments)
+        context = None if coordination_review is not None else await asyncio.to_thread(
+            self._darwin_approval_context, tool_def, arguments,
+        )
         preview = None
         saved = None
-        if private_council is not None or swarm_review is not None:
+        if coordination_review is not None:
             from wairu.sessions.tool_dispatch import ApprovalContext
 
             context = ApprovalContext(tool_def.name, str(tool_def.risk_level),
-                                      review_arguments=(swarm_review if swarm_review is not None
-                                                        else private_council.review_arguments(arguments)))
+                                      review_arguments=coordination_review)
+            saved = coordination_decision
         elif local_edit(tool_def):
             preview = context.preview if context is not None else None
             if preview is None or preview.error or preview.proposed_revision is None:

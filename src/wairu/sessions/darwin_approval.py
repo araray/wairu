@@ -1,4 +1,4 @@
-"""Private decision and review receipts for native file and shell proposals."""
+"""Private decision and review receipts for native Darwin proposals."""
 
 import asyncio
 from pathlib import Path
@@ -29,12 +29,15 @@ def recorded_local_shell(tool) -> bool:
 
 class DarwinApprovalRecorder:
     def __init__(self, recording, snapshot_limits: dict, *, native_tools=(), shell=None, safe_shell_text=None,
-                 shared_review_bytes=None):
+                 coordination_tools=(), recovered_coordination=(), safe_approval_evidence=None, shared_review_bytes=None):
         self._recording = recording
         self._limits = snapshot_limits
         self._native_tools = frozenset(native_tools)
         self._shell = shell
         self._safe_shell_text = safe_shell_text
+        self._coordination_tools = frozenset(coordination_tools)
+        self._recovered_coordination = frozenset(recovered_coordination)
+        self._safe_approval_evidence = safe_approval_evidence
         self._shared_review_bytes = shared_review_bytes
 
     @property
@@ -45,10 +48,10 @@ class DarwinApprovalRecorder:
         """Join the parsed decision and previous phase state to the provider receipt."""
         from llmcore.agents.cognitive.models import NativeDecisionCheckpoint
 
-        if state is None or not (self._native_tools or self._shell):
+        if state is None or not (self._native_tools or self._shell or self._coordination_tools):
             return {}
         saved = NativeDecisionCheckpoint.from_response(state, response)
-        if saved is None or not self._recoverable(saved.action):
+        if saved is None or saved.action.name in self._recovered_coordination or not self._recoverable(saved.action):
             return {}
         return {
             "state": state.to_resume_snapshot(**self._limits),
@@ -70,6 +73,8 @@ class DarwinApprovalRecorder:
     def _recoverable(self, action) -> bool:
         if action.name == "run_command":
             return self._shell is not None and self._shell_text_allowed(action.arguments)
+        if action.name in self._coordination_tools:
+            return self._safe_approval_evidence(action.arguments)
         return action.name in self._native_tools
 
     def _shell_text_allowed(self, arguments) -> bool:
@@ -143,6 +148,10 @@ class DarwinApprovalRecorder:
             saved = ActResumeCheckpoint.model_validate(pending["act"])
             if pending.get("kind") == "shell" and (saved.action.name != "run_command" or not self._recoverable(saved.action)):
                 raise ValueError("The saved Darwin shell command cannot be reviewed under the current tool policy.")
+            if pending.get("kind") == "coordination" and (
+                saved.action.name not in self._coordination_tools or not self._recoverable(saved.action)
+            ):
+                raise ValueError("The saved Darwin coordination proposal cannot be reviewed under the current tool policy.")
             return saved
         return None
 
@@ -165,6 +174,12 @@ class DarwinApprovalRecorder:
 
     async def prepare(self, state, name, arguments, preview) -> str:
         return await self._prepare(state, name, arguments, _preview_digest(preview), kind="file", preview=preview)
+
+    async def prepare_coordination(self, state, name, arguments, review, scope, routes) -> str:
+        if name not in self._coordination_tools or not self._safe_approval_evidence(arguments, review):
+            raise PermissionError("The coordination proposal cannot be saved for approval. Remove any credential values.")
+        digest = contract_digest({"review": review, "scope": scope, "routes": routes})
+        return await self._prepare(state, name, arguments, digest, kind="coordination", coordination_review=review)
 
     def _shell_review(self, tool, arguments):
         from wairu.plugins.builtin.shell import shell_execution_cwd
@@ -221,11 +236,15 @@ class DarwinApprovalRecorder:
         from wairu.sessions.darwin_stream import DarwinStop
 
         if (self.pending.get("kind", "file"), self.pending["preview"]) != (kind, digest):
-            message = ("The saved patch preview is stale. Inspect the worktree before continuing." if kind == "file"
-                       else "The saved shell review is stale. Inspect the workspace and execution profile before continuing.")
+            message = {
+                "file": "The saved patch preview is stale. Inspect the worktree before continuing.",
+                "shell": "The saved shell review is stale. Inspect the workspace and execution profile before continuing.",
+                "coordination": "The saved coordination review changed. Inspect its scope and routes before continuing.",
+            }[kind]
             raise DarwinStop("approval_changed", message)
 
-    async def _prepare(self, state, name, arguments, digest, *, kind, preview=None, shell_review=None) -> str:
+    async def _prepare(self, state, name, arguments, digest, *, kind, preview=None, shell_review=None,
+                       coordination_review=None) -> str:
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
 
         from wairu.sessions.darwin_stream import DarwinStop, current_darwin_tool_link
@@ -258,7 +277,8 @@ class DarwinApprovalRecorder:
         if correction is not None and (kind != "file" or digest != correction["preview"]):
             raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.")
         shared = (make_shared_review(self._recording.writer, name, arguments, digest, preview, shell_review,
-                                     self._shared_review_bytes) if self._shared_review_bytes is not None else None)
+                                     self._shared_review_bytes, coordination_review=coordination_review)
+                  if self._shared_review_bytes is not None else None)
         await self._save({
             "state": state.to_resume_snapshot(**self._limits),
             "pending_approval": {"act": action.model_dump(mode="json"), "preview": digest, "decision": "waiting",
@@ -273,7 +293,10 @@ class DarwinApprovalRecorder:
         """Use one journal decision for the local prompt and companion."""
         shared = (self.pending or {}).get("shared_review")
         if shared is None:
-            return await prompt()
+            approved = await prompt()
+            if (self.pending or {}).get("kind") == "coordination":
+                await self._save({"pending_approval": {**self.pending, "decision": "approved" if approved else "denied"}})
+            return approved
         from wairu.sessions.darwin_stream import DarwinStop
 
         review_id = shared["review_id"]

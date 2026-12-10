@@ -1,6 +1,7 @@
 """Run and recover a recorded Darwin turn through the terminal tool bridge."""
 
 import asyncio
+from copy import copy
 from pathlib import Path
 
 from wairu.sessions.compiler_feedback import DEFAULT_COMPILER_PREFIX_BYTES, MAX_COMPILER_PREFIX_BYTES
@@ -12,7 +13,12 @@ from wairu.sessions.darwin_headless import (
     DarwinUnavailable,
     run_headless_darwin_turn,
 )
-from wairu.sessions.darwin_recording import DarwinRecording, latest_interactive_darwin, snapshot_limits
+from wairu.sessions.darwin_recording import (
+    DARWIN_COORDINATION_RECORDING_VERSION,
+    DarwinRecording,
+    latest_interactive_darwin,
+    snapshot_limits,
+)
 from wairu.sessions.darwin_shared_review import DEFAULT_REVIEW_BYTES
 from wairu.sessions.darwin_stream import (
     DARWIN_INTERRUPTED_MESSAGE,
@@ -53,6 +59,15 @@ def _render(payload: dict) -> str:
 def _live_council(session):
     if getattr(session, "_agent_council_engine", None) == "darwin":
         return getattr(session, "_agent_council", None)
+    return None
+
+
+def _pending_coordination(recording, name):
+    approval = recording.extra.get("pending_approval") or {}
+    decision = recording.extra.get("pending_native_decision") or {}
+    proposed = approval.get("act") if approval.get("kind") == "coordination" else decision.get("proposal")
+    if proposed and proposed["action"]["name"] == name:
+        return proposed["iteration"], proposed["action"]
     return None
 
 
@@ -147,6 +162,8 @@ async def start_recorded_darwin(
         council_scope = source.recorded_scope() if source is not None and source.remaining_calls else None
         swarm = getattr(session, "_swarm", None)
         swarm_scope = swarm.recorded_scope() if swarm is not None else None
+        version = (DARWIN_COORDINATION_RECORDING_VERSION
+                   if swarm_scope or (council_scope and not council_scope["automatic"]) else 1)
         await recording.open({
             "prompt": prompt, "context": context, "authority": _authority(session),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
@@ -155,7 +172,7 @@ async def start_recorded_darwin(
             **({"verify_after_edits": paths} if paths else {}),
             **({"private_council_scope": council_scope} if council_scope else {}),
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
-        }, route, limits.timeout_seconds if limits else None)
+        }, route, limits.timeout_seconds if limits else None, version=version)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
 
@@ -231,13 +248,34 @@ async def _drive(session, manager, recording, route, check) -> str:
     try:
         council = _live_council(session)
         swarm = getattr(session, "_swarm", None)
+        council_scope = opening.get("private_council_scope")
+        swarm_scope = opening.get("swarm_scope")
+        council_replay = swarm_replay = None
+        if (council_scope and not council_scope["automatic"]
+                and (council is None or council.recorded_scope() != council_scope)
+                and (council_replay := _pending_coordination(recording, "agent_council")) is not None):
+            from wairu.repl.council_tool import RecoveredDarwinCouncil
+
+            council = RecoveredDarwinCouncil(session, recording.writer, council_scope)
+        if (swarm_scope and swarm is not None and swarm.recorded_scope() != swarm_scope
+                and (swarm_replay := _pending_coordination(recording, "agent_swarm")) is not None):
+            if opening["swarm_session_id"] != swarm.dispatcher.session_id:
+                raise ValueError("The saved Swarm proposal belongs to a different conversation.")
+            swarm = copy(swarm)
+            await asyncio.to_thread(swarm.restore_recorded_scope, swarm_scope)
         council_name = _register_coordination(
-            session, manager, council, opening.get("private_council_scope"), private_council=council,
+            session, manager, council, council_scope, private_council=council, coordination_replay=council_replay,
         )
         swarm_name = _register_coordination(
-            session, manager, swarm, opening.get("swarm_scope"), swarm=DarwinSwarm(swarm, route),
+            session, manager, swarm, swarm_scope, swarm=DarwinSwarm(swarm, route), coordination_replay=swarm_replay,
         )
         coordination = {name for name in (council_name, swarm_name) if name is not None}
+        reviewed_coordination = tuple(name for name, reviewed in (
+            (council_name, council_name is not None and not council_scope["automatic"]), (swarm_name, True),
+        ) if name is not None and reviewed)
+        recovered_coordination = tuple(name for name, replay in (
+            (council_name, council_replay), (swarm_name, swarm_replay),
+        ) if name is not None and replay is not None)
         if trace is not None:
             await asyncio.to_thread(index_capture, recording.writer, trace.path, trace)
         with session._provider_attempts.tracking():
@@ -251,6 +289,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                     manager, session._show_darwin_update, session._darwin_usage_tally,
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
                     verifier_post_hook=getattr(session._hook_runner, "has_post_tool", False),
+                    coordination_tools=reviewed_coordination, recovered_coordination=recovered_coordination,
                 ),
                 **{key: opening["options"][key]
                    for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},

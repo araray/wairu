@@ -9,8 +9,10 @@ DARWIN_REVIEW_DECIDED = "darwin.review.decided"
 DEFAULT_REVIEW_BYTES = 64 * 1024
 
 
-def make_shared_review(writer, name, arguments, digest, preview, shell_review, limit):
-    if shell_review is not None:
+def make_shared_review(writer, name, arguments, digest, preview, shell_review, limit, *, coordination_review=None):
+    if coordination_review is not None:
+        detail = {"coordination": coordination_review}
+    elif shell_review is not None:
         detail = {"shell": shell_review}
     elif preview is not None and not preview.error:
         target = Path(preview.path)
