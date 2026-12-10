@@ -180,6 +180,26 @@ def _layered_config() -> bool:
     )
 
 
+def _host_research() -> bool:
+    from llmcore.api import LLMCore
+
+    from wairu.plugins.builtin.web import WebPlugin
+    from wairu.plugins.registry import configure_host_research
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        profile = root / "profile.toml"
+        archive = str(root / "archive")
+        profile.write_text(f"[wairu.research]\nhost_store_dir = {json.dumps(archive)}\n", encoding="utf-8")
+        config = LLMCore.load_config(str(profile), load_dotenv_file=False)
+        web = WebPlugin()
+        return (
+            configure_host_research(web, config, "preview", store_dir=archive)
+            and config.get("wairu.research.host_store_dir") == archive
+            and "research_read" in {tool.name for tool in web.get_tools()}
+        )
+
+
 def _mcp() -> bool:
     from mcp import ClientSession
     from mcp.client.stdio import stdio_client
@@ -226,6 +246,7 @@ def preview_report() -> dict:
         name: _probe(check)
         for name, check in (
             ("layered_config", _layered_config),
+            ("host_research", _host_research),
             ("versioned_voter_role", _roles),
             ("atomic_runtime_runes", _runtime_runes),
             ("guarded_chat", _guarded_chat),
