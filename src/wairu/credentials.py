@@ -160,7 +160,7 @@ def _origin(url: str) -> str:
             loopback = address.is_loopback
         if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
             raise ValueError
-        return f"{parsed.scheme}://{display_host}" + (f":{port}" if port else "")
+        return f"{parsed.scheme}://{display_host}" + (f":{port}" if port is not None else "")
     except ValueError:
         raise CredentialError("This provider needs an HTTPS address or an HTTP loopback address without URL credentials.") from None
 
@@ -205,7 +205,7 @@ def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> 
     env_names = provider.env
     if kind == "kimi" and "api.kimi.com" in url:
         env_names = ("KIMI_API_KEY",)
-    if kind == "openai" and instance != "openai" and urlsplit(url).hostname != "api.openai.com":
+    if kind == "openai" and instance != "openai" and origins[0].removesuffix(":443") != "https://api.openai.com":
         env_names = ()
     fallback = settings.get("api_key_env_var")
     if isinstance(fallback, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fallback):

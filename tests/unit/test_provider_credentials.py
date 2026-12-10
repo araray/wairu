@@ -189,6 +189,13 @@ def test_an_openai_compatible_gateway_keeps_its_own_credential(vault, monkeypatc
     assert resolve("work", "openai", {**settings, "api_key_env_var": "OPENAI_API_KEY"}) is None
 
 
+@pytest.mark.parametrize("port, can_use_openai_key", [(None, True), (443, True), (8443, False), (0, False)])
+def test_openai_alias_uses_the_credential_for_the_official_origin_only(port, can_use_openai_key):
+    origin = "https://api.openai.com" + (f":{port}" if port is not None else "")
+    binding = credentials._binding("work", "openai", {"base_url": f"{origin}/v1"})
+    assert ("OPENAI_API_KEY" in binding.env_names) is can_use_openai_key
+
+
 def test_typed_compatible_alias_uses_the_vendors_default_destination(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai")
     alias = credentials._binding("fast", "groq", {})
