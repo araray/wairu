@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -96,6 +96,44 @@ def _instrumented_stages(recorder: _Recorder, *, approve: bool = True):
 
 
 class TestFixedOrder:
+    @pytest.mark.parametrize(("name", "arguments"), [
+        ("patch_file", {"old_string": "before", "new_string": "after"}),
+        ("edit_file", {"edits": [{"old": "before", "new": "after"}]}),
+    ])
+    async def test_repeated_edit_path_requires_a_new_review(self, tmp_path, monkeypatch, name, arguments):
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.sessions.mutation_preview import compute_mutation_preview
+
+        workspace = tmp_path / "engine"
+        workspace.mkdir()
+        target = workspace / "sample.cpp"
+        target.write_text("before\n")
+        monkeypatch.chdir(workspace)
+        plugin = FilesPlugin({"allowed_dirs": [str(workspace)]})
+        await plugin.initialize()
+        definition = next(tool for tool in plugin.get_tools() if tool.name == name)
+        pre_tool = Mock(return_value=True)
+        hooks = SimpleNamespace(has_pre_tool=True, run_pre_tool=pre_tool)
+
+        async def approve(definition, arguments):
+            assert arguments["path"] == target.name and target.read_text() == "before\n"
+            return compute_mutation_preview(definition.name, arguments, definition=definition)
+
+        approval = AsyncMock(side_effect=approve)
+        outcomes = []
+        handler = build_darwin_tool_handler(definition, hooks=lambda: hooks, approval=approval, on_outcome=outcomes.append)
+        with pytest.raises(ValueError, match=f'Retry {name} with path "sample.cpp"'):
+            await handler(path=f"engine/{target.name}", **arguments)
+
+        assert outcomes == [{"name": name, "approved": False, "ok": False, "error_code": "workspace_path_prefix"}]
+        pre_tool.assert_not_called()
+        approval.assert_not_called()
+        assert target.read_text() == "before\n"
+
+        await handler(path=target.name, **arguments)
+        assert pre_tool.call_count == approval.await_count == 1
+        assert target.read_text() == "after\n"
+
     @pytest.mark.parametrize(
         "arguments",
         [{}, {"path": ["private-data"]}, {"path": "target", "extra": True}, {"path": "target", "limit": float("nan")}],

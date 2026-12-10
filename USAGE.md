@@ -914,7 +914,9 @@ persona's prompt. Classic Lite also receives the chain as request guidance.
 Both take a fresh snapshot for each new turn. Darwin distinguishes
 checkout-relative guidance labels from launch-relative tool paths. With
 `[wairu.darwin] tool_argument_feedback = true`, a failed native read can
-suggest an existing permitted path under the launch directory.
+suggest an existing permitted path under the launch directory. When a
+native patch or edit repeats that prefix, Darwin supplies the correction
+before review. The corrected proposal follows the usual approval flow.
 
 Darwin tells the planner that Wairu already loaded the quoted instruction
 files. When a decision has native tool schemas, a compatible llmcore uses

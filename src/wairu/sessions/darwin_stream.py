@@ -45,6 +45,7 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from math import fsum
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Optional
@@ -970,6 +971,17 @@ def _argument_retry_message(error: ValueError, issue: dict, schema: dict) -> str
     return " ".join(part for part in details if part)
 
 
+def _rejected_arguments(message: str) -> Any:
+    if _host_tool_outcome.get() is not None:
+        try:
+            from llmcore.models import ToolFailure
+        except ImportError:
+            pass
+        else:
+            return ToolFailure(message, kind="invalid_arguments")
+    raise ValueError(message) from None
+
+
 async def _bind_reviewed_edit(
     tool: Any, arguments: dict[str, Any], preview: MutationPreview,
 ) -> dict[str, Any]:
@@ -1048,7 +1060,7 @@ def build_darwin_tool_handler(
     """
 
     from wairu.plugins.patch_files import PATCH_FILES
-    from wairu.plugins.workspace import read_path_hint_scope
+    from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope, repeated_workspace_path
     from wairu.sessions.batch_patch import bound_patch
     from wairu.sessions.coding_receipts import local_edit
     from wairu.sessions.tool_dispatch import (
@@ -1067,6 +1079,9 @@ def build_darwin_tool_handler(
     metadata = darwin_tool_metadata(tool_def)
     native_edit = local_edit(tool_def)
     native_batch = name == PATCH_FILES and tool_def.execution_target != "remote" and bound_patch(tool_def) is not None
+    resolve_edit_path = None
+    if tool_argument_feedback and native_edit and name in ("patch_file", "edit_file"):
+        resolve_edit_path = partial(implementation.__self__._resolve, write=True)
 
     def require_authority() -> None:
         allow = persona_allow() if persona_allow is not None else None
@@ -1102,14 +1117,15 @@ def build_darwin_tool_handler(
                 raise
             issue = argument_schema_issue(error, name)
             _emit_outcome(on_outcome, name, False, False, argument_issue=issue)
-            message = _argument_retry_message(error, issue, schema)
-            if _host_tool_outcome.get() is None:
-                raise ValueError(message) from None
-            try:
-                from llmcore.models import ToolFailure
-            except ImportError:
-                raise ValueError(message) from None
-            return ToolFailure(message, kind="invalid_arguments")
+            return _rejected_arguments(_argument_retry_message(error, issue, schema))
+        if resolve_edit_path is not None and isinstance(path := arguments.get("path"), str):
+            suggested = await asyncio.to_thread(repeated_workspace_path, path, resolve_edit_path, kind="file")
+            if suggested is not None:
+                _emit_outcome(on_outcome, name, False, False, {"success": False, "error_code": WORKSPACE_PATH_PREFIX})
+                return _rejected_arguments(
+                    f"The path repeats the workspace folder name. Retry {name} with path {json.dumps(suggested)}. "
+                    "Keep the intended edit arguments and submit the corrected call for review."
+                )
         arguments = deepcopy(arguments)
         effects = usage.effects if usage is not None and not idempotent else None
         if effects is not None and track_effect is not None and not track_effect():
