@@ -3173,11 +3173,16 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
     import struct
     import subprocess
     import time
+    from pathlib import Path
 
     fcntl = pytest.importorskip("fcntl")
     pty = pytest.importorskip("pty")
     termios = pytest.importorskip("termios")
 
+    # Child sessions can import fixture modules even when their cwd is a sandbox.
+    checkout = str(Path(__file__).resolve().parents[2])
+    paths = [checkout, *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]
+    env = {**env, "PYTHONPATH": os.pathsep.join(dict.fromkeys(paths))}
     master, slave = pty.openpty()
     process = None
     try:
