@@ -2043,7 +2043,10 @@ while keeping saved replies and file-read evidence. A JSON manifest can set
 `"stream": true`. Use a qualified exact route, such as
 `openrouter:z-ai/glm-5.3-flash` through the OpenAI-compatible OpenRouter
 backend, `anthropic:claude-sonnet-4-6` through the direct Messages SDK,
-or `openai:gpt-6-luna` through the direct Responses SDK.
+or `openai:gpt-6-luna` through the direct Responses SDK. Command Code works
+with a Messages route such as `commandcode:claude-haiku-5-5?effort=low`
+on either HTTPX or the SDK. Keep the original gateway URL and Messages
+selection when reopening that batch.
 Wairu saves this mode with the batch. Run `swarm resume` as usual
 after an interruption. A saved completion is recovered directly. An
 unconfirmed request requires `--retry-unknown` before Wairu resends it.

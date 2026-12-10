@@ -149,18 +149,12 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
 """
     catalog = [{"id": MODEL, "owned_by": provider, "supported_endpoints": ["/messages"]}]
     with replacement.serve(script, messages=respond, catalog=catalog) as endpoint:
-        env, profile = configure(tmp_path, endpoint, transport)
+        env, profile = configure(tmp_path, endpoint, transport, provider=provider)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
-        config = profile.read_text().replace(
+        profile.write_text(profile.read_text().replace(
             "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
-        )
-        if provider == "commandcode":
-            env["COMMANDCODE_API_KEY"] = replacement.KEY
-            config = config.replace("[providers.anthropic]", "[providers.commandcode]").replace(
-                f'backend="{transport}"\ncapability_lookup=false', f'transport="{transport}"\nmax_retries=0',
-            )
-        profile.write_text(config)
+        ))
         options = [
             "--config", str(profile), "--model", f"{provider}:{MODEL}", "--effort", "high", "--engine", "lite",
             "--allowed-tools", "edit_file", "--output-format", "jsonl",
@@ -206,21 +200,121 @@ class MessagesCodingScript(replacement.CodingScript):
         return super().answer(body)
 
 
-def configure(root, endpoint, transport):
+def configure(root, endpoint, transport, *, provider="anthropic"):
     env, _ = replacement.configure("wairu", root, endpoint)
-    env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", ANTHROPIC_API_KEY=replacement.KEY,
+    key_name = "COMMANDCODE_API_KEY" if provider == "commandcode" else "ANTHROPIC_API_KEY"
+    transport_settings = (
+        f'transport="{transport}"\nmax_retries=0' if provider == "commandcode"
+        else f'backend="{transport}"\ncapability_lookup=false'
+    )
+    env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", **{key_name: replacement.KEY},
                TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
     profile = root / "wairu.toml"
     profile.write_text(profile.read_text().replace(
         'default_provider="deepseek"', 'default_provider="unavailable-startup"',
-    ).replace('[providers.deepseek]', '[providers.anthropic]').replace(
+    ).replace('[providers.deepseek]', f'[providers.{provider}]').replace(
         f'base_url="{endpoint}/v1"', f'base_url="{endpoint}"',
     ).replace(
         f'api_key="{replacement.KEY}"\n', "",
-    ).replace('thinking="disabled"', f'backend="{transport}"\ncapability_lookup=false').replace(
+    ).replace('thinking="disabled"', transport_settings).replace(
         "[wairu.protocol]\n", "[wairu.protocol]\nstream_tools=true\n",
     ) + '\n[wairu.interactive]\nrecord_turns=true\ntui=true\ntui_backend="avui"\n')
     return env, profile
+
+
+@pytest.mark.parametrize("transport", ["httpx", "sdk"])
+def test_scheduled_commandcode_messages_adopts_a_saved_review_after_process_loss(tmp_path, transport):
+    pytest.importorskip("anthropic")
+    entrypoint = Path(sys.executable).with_name("wairu")
+    if not entrypoint.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    evidence = "The reconciliation interval is 37 seconds."
+    (workspace / "reference.txt").write_text(evidence + "\n")
+    assignment = "Read reference.txt and report the recorded reconciliation interval."
+    call_id = "toolu_reference_read"
+    args = {"path": "reference.txt", "limit": 1}
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+
+    def answer(body):
+        if body["model"] != MODEL or body.get("stream") is not True or assignment not in json.dumps(body["messages"]):
+            raise ValueError("The worker lost its assigned model, native stream or original task")
+        if (body.get("output_config") or {}).get("effort") != "high":
+            raise ValueError("The worker lost its admitted reasoning effort")
+        if len(script.requests) == 1:
+            return call_id, "read_file_lines", args
+        if len(script.requests) != 2:
+            raise ValueError("The resumed worker sent another completion request")
+        messages = body["messages"]
+        expected = {"role": "assistant", "content": [
+            *signed_blocks(call_id), {"type": "tool_use", "id": call_id, "name": "read_file_lines", "input": args},
+        ]}
+        if messages.count(expected) != 1:
+            raise ValueError("The signed native tool request did not survive the handoff")
+        feedback = [part for message in messages if message["role"] == "user" for part in message["content"]
+                    if part.get("type") == "tool_result" and part.get("tool_use_id") == call_id]
+        if len(feedback) != 1 or evidence not in feedback[0]["content"]:
+            raise ValueError("The paired read result did not reach Messages")
+        return "The reconciliation interval is 37 seconds. GOAL_COMPLETE"
+
+    script.answer = answer
+    bootstrap = """
+import os
+import runpy
+import sys
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_before_settlement(self, kind, key, **body):
+    if kind == "attempt.settled" and body.get("step") == 1:
+        os._exit(77)
+    return await record(self, kind, key, **body)
+RecordedWorkerTurn.add = stop_before_settlement
+runpy.run_path(sys.argv.pop(1), run_name="__main__")
+"""
+    catalog = [{"id": MODEL, "owned_by": "command-code", "supported_endpoints": ["/messages"]}]
+    with replacement.serve(script, messages=completion, catalog=catalog) as endpoint:
+        gateway = endpoint + "/provider"
+        env, profile = configure(tmp_path, gateway, transport, provider="commandcode")
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        original = profile.read_text()
+
+        def cli(*args, cut=False, expected=0):
+            options = ["--config", str(profile), "swarm", *args]
+            command = entrypoint
+            if cut:
+                command = sys.executable
+                options = ["-B", "-c", bootstrap, str(entrypoint), *options]
+            code, expired, output, error = replacement.invoke(command, options, env, workspace, 55)
+            assert code == expected and not expired and not script.failures, (
+                output.decode(errors="replace"), error.decode(errors="replace"), script.failures,
+            )
+            return json.loads(output) if output.strip() else None
+
+        cli("run", "--task", assignment, "--model", f"commandcode:{MODEL}?effort=high", "--stream",
+            "--require-workspace-read", "reference.txt:1-1", cut=True, expected=77)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        assert [request["path"] for request in script.requests] == ["/provider/v1/messages"] * 2
+        resume = ("resume", batch["id"], "--generation", "1", "--member", "1")
+        profile.write_text(original.replace(gateway, endpoint + "/other"))
+        cli(*resume, expected=2)
+        assert len(script.requests) == 2
+        profile.write_text(original)
+        result = cli(*resume)
+        assert len(script.requests) == 2
+        assert result["members"][0]["state"] == "completed"
+        member, = cli("watch", batch["id"], "--once", "--json")["members"]
+        assert member["read_coverage"] == {"confirmed": 1, "awaiting_confirmation": 0, "sealed": True, "total": 1}
+        events = journal.events(str(workspace), "swarm-turn", turn["id"])
+        [effect] = [event for event in events if event["kind"] == "effect.started"]
+        assert effect["body"]["call_id"] == call_id
+        [recovered] = [event["body"] for event in events if event["kind"] == "attempt.reconciled"]
+        assert recovered["step"] == 1 and recovered["stream_finish_reason"] == "stop"
+        assert evidence in recovered["text"]
 
 
 async def local_backend(root, endpoint, transport="httpx"):
