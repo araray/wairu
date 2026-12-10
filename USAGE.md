@@ -13243,7 +13243,16 @@ wairu turn review TURN_ID --socket SOCKET --deny REVIEW_ID
 ```
 
 Use the `review_id` from the displayed file diff or ordinary
-local shell review. An inspection-only host uses `--read-only`.
+local shell review. You can also attach in AVUI.
+
+```bash
+wairu turn attach TURN_ID --socket SOCKET
+```
+
+The attachment follows model attempts, approvals, effects and
+verifier results. Press **Alt+R** to open the exact pending review,
+then **Alt+A** to approve or **Alt+D** to deny. An inspection-only
+host uses `--read-only`.
 The first decision from either terminal settles the offer. If the
 original terminal is gone, reopen its session and use `/resume-turn`
 to consume the saved decision. The companion records approval.
