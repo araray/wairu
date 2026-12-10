@@ -13253,6 +13253,10 @@ denial already saved applies to that call. A recovered Swarm or Council
 review covers one launch. The commands `/swarm recover BATCH` and
 `/council resume ID` apply once the launch is recorded.
 
+When its report is sealed, `/resume-turn` continues from the original
+Council or Swarm tool result. Use `/recovery` to see its pending
+iteration, or `wairu turn watch TURN_ID` to follow the recorded result.
+
 To review an exact recorded Darwin proposal from another terminal,
 set `repl_share_approvals = true` in the recorded profile. Start
 `wairu host --socket SOCKET` in the same launch directory and
