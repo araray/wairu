@@ -92,6 +92,58 @@ def test_benchmark_keeps_configured_preflight_separate_from_dispatch(tmp_path, m
         assert sum(row["state"] == "not_started" for row in arms) == 7
 
 
+def test_benchmark_keeps_pending_receipts_and_stops_later_dispatch(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import council_decisions as benchmark
+
+    output = tmp_path / "reports"
+    profile = tmp_path / "explicit.toml"
+    profile.touch()
+    monkeypatch.setattr(benchmark, "CASES", benchmark.CASES[:2])
+    monkeypatch.setattr(sys, "argv", [
+        "council_decisions.py", "--config", str(profile), "--output", str(output),
+        "--primary", "one:model", "--critic", "two:model", "--facilitator", "three:model",
+        "--usd", "1", "--stop-on-pending",
+    ])
+    calls = []
+
+    @contextmanager
+    def prepare(args, case, routes, seed):
+        directory = output / case.name
+        directory.mkdir()
+        rows = [dict(method=method, state="ready", budget_id=method, roster_sha256="roster",
+                     evidence_preview_sha256="evidence", budget_command={}) for method in ("single", "facilitated")]
+
+        def cli(*command):
+            calls.append(command[:2])
+            if command[:2] == ("council", "run"):
+                return {
+                    "status": "incomplete", "council_id": "c" * 32, "through_seq": 2,
+                    "unconfirmed": [{"started_seq": 2, "completion_saved": True}],
+                    "events": [{"body": {"private": "fixture-credential"}}],
+                }, {"exit_code": 1, "timed_out": False}
+            assert command[:2] == ("budget", "show")
+            return {"held": 350, "settled": 0, "attempts": [{"state": "unknown"}]}, {"exit_code": 0}
+
+        yield ({"case": case.name, "arms": rows, "verifier": {}, "workspace_preserved": True},
+               [(["council", "run"], {}) for _ in rows], b"", directory, cli)
+
+    monkeypatch.setattr(benchmark, "prepare_case", prepare)
+    assert benchmark.main() == 2
+    raw = (output / "report.json").read_text()
+    assert "fixture-credential" not in raw
+    report = json.loads(raw)
+    first, *others = [row for case in report["cases"] for row in case["arms"]]
+    assert report["preflight_passed"] and not report["matched_and_verified"]
+    assert first["state"] == "incomplete" and first["council_id"] == "c" * 32
+    assert first["pending"] == {"through_seq": 2, "requests": [{"started_seq": 2, "completion_saved": True}]}
+    assert first["ledger"]["held"] == 350
+    assert all(row["state"] == "not_started" and row["preview_error"] == "earlier_council_pending" for row in others)
+    assert calls == [("council", "run"), ("budget", "show")]
+
+
 class Script:
     def __init__(self):
         self.lock = Lock()

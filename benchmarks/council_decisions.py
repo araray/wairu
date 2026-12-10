@@ -187,7 +187,17 @@ def run_arm(row, plan, evidence, verified, directory, cli):
     if ledger:
         row["ledger"] = {key: ledger[key] for key in ("settled", "held", "available") if key in ledger}
         row["ledger"]["attempt_states"] = dict(Counter(item["state"] for item in ledger["attempts"]))
-    if not memo or "rounds" not in memo:
+    if not memo:
+        return []
+    if "rounds" not in memo:
+        if memo.get("status") in {"incomplete", "paused"} and memo.get("council_id"):
+            row.update(state=memo["status"], council_id=memo["council_id"], pending={
+                "through_seq": memo.get("through_seq"),
+                "requests": [
+                    {"started_seq": request["started_seq"], "completion_saved": request.get("completion_saved", False)}
+                    for request in memo.get("unconfirmed", ())
+                ],
+            })
         return []
     result, cards = evaluate(memo, evidence, grants, verified)
     row.update(result, council_id=memo["council_id"], stage=memo["decision_stage"])
@@ -273,12 +283,14 @@ def prepare_case(args, case, routes, seed):
     write_json(directory / "report.json", report)
 
 
-def finish_case(report, plans, evidence, directory, cli, *, dispatch, refusal=None):
+def finish_case(report, plans, evidence, directory, cli, *, dispatch, refusal=None, stop_on_pending=False):
     cards = []
     for row, plan in zip(report["arms"], plans, strict=True):
         if plan and dispatch:
             reviews = run_arm(row, plan, evidence, report["verifier"], directory, cli)
             cards.extend((row, {"case": report["case"], **review}) for review in reviews)
+            if stop_on_pending and "pending" in row:
+                dispatch, refusal = False, "earlier_council_pending"
         elif plan and refusal:
             row.update(state="not_started", preview_error=refusal)
         write_json(directory / "progress.json", report)
@@ -286,7 +298,7 @@ def finish_case(report, plans, evidence, directory, cli, *, dispatch, refusal=No
                   or row["budget_command"].get("failure") or row.get("run_command", {}).get("failure"))
         message = f"{report['case']} · {row['method']} · {row['state']}"
         print(f"{message} · {reason}" if reason else message, file=sys.stderr, flush=True)
-    arms = [row for row in report["arms"] if "council_id" in row]
+    arms = [row for row in report["arms"] if "stage" in row]
     if len(arms) >= 2:
         comparison, command = cli("council", "compare", *(row["council_id"] for row in arms), "--json")
         report["comparison_command"] = command
@@ -317,6 +329,8 @@ def main():
     parser.add_argument("--output-tokens", type=int, default=512)
     parser.add_argument("--guarded-stream", action="store_true")
     parser.add_argument("--preflight", action="store_true", help="Review guarded routes and budgets without requesting votes.")
+    parser.add_argument("--stop-on-pending", action="store_true",
+                        help="Stop dispatching configured arms when a recorded council needs recovery.")
     parser.add_argument("--timeout", type=float, default=90, help="Timeout in seconds for each CLI process.")
     parser.add_argument("--seed", type=int, default=1101)
     args = parser.parse_args()
@@ -347,11 +361,14 @@ def main():
             prepared = [stack.enter_context(prepare_case(args, case, routes, args.seed + index))
                         for index, case in enumerate(CASES)]
             can_dispatch = all(plan is not None for _, plans, *_ in prepared for plan in plans)
+            refusal = None if can_dispatch else "trial_preflight_failed"
             for case in prepared:
-                report, review = finish_case(*case, dispatch=can_dispatch and not args.preflight,
-                                             refusal=None if can_dispatch else "trial_preflight_failed")
+                report, review = finish_case(*case, dispatch=refusal is None and not args.preflight,
+                                             refusal=refusal, stop_on_pending=args.stop_on_pending)
                 reports.append(report)
                 cards.extend(review)
+                if args.stop_on_pending and any("pending" in row for row in report["arms"]):
+                    refusal = "earlier_council_pending"
     else:
         with ThreadPoolExecutor(max_workers=len(CASES)) as executor:
             jobs = [executor.submit(run_scripted_case, args, case, routes, args.seed + index)
@@ -373,7 +390,7 @@ def main():
                     and case.get("matching_basis") and all(case["matching_basis"].values())
                     and all(row.get("ledger_matches_seal") and not row["unverified_citations"]
                             for row in case["arms"]) for case in reports)
-    preflight_passed = all(row["state"] not in {"setup_failed", "not_started"}
+    preflight_passed = all(row["state"] != "setup_failed"
                            for case in reports for row in case["arms"])
     report = {"schema": "wairu.council.benchmark.v1", "mode": "configured-provider" if args.config else "scripted",
               "seed": args.seed, "routes": dict(zip(("primary", "critic", "facilitator"), routes, strict=True)),
@@ -381,6 +398,7 @@ def main():
               "case_source_sha256": sha256(Path(__file__).with_name("council_decision_cases.py").read_bytes()).hexdigest(),
               "usd_per_arm": args.usd, "total_ledger_ceiling_usd": str(usd * len(CASES) * len(METHOD_SEATS)),
               "output_tokens": args.output_tokens, "guarded_stream": args.guarded_stream,
+              "stop_on_pending": args.stop_on_pending,
               "preflight_only": args.preflight, "preflight_passed": preflight_passed,
               "matched_and_verified": qualified, "methods": counts, "cases": reports}
     write_json(args.output / "blind-review.json", {"criteria": ["correctness", "unsupported assertions",
