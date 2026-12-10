@@ -2057,6 +2057,16 @@ wairu swarm watch BATCH_ID --member 1
 wairu swarm live BATCH_ID 1 --follow
 ```
 
+Add `--require-complete` to `wairu swarm run` or `wairu swarm follow` when a
+script needs every reviewer to finish. Exit status 0 requires a completed
+batch with every worker completed. Otherwise Wairu prints the saved JSON
+report to stdout, lists incomplete workers on stderr, and exits with status
+1. Completed siblings stay in the report. Reusing the same request ID applies
+the exit check to the saved outcome. Invalid arguments and admission errors
+still exit with status 2. Foreground commands default to success when they
+produce a report. Background Swarm review jobs always check completion and
+AVUI links an incomplete job notice to its roster.
+
 Use `--key-from-dotenv FILE VARIABLE` on `swarm run`, `swarm follow`, or
 `swarm resume` when the selected workers share one direct provider instance.
 This uses the named value for the current launch and binds it to that
