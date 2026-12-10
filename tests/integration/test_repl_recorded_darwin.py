@@ -240,3 +240,110 @@ def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tm
         saved = json.loads(shown.stdout)
         assert saved["state"] == "open" and saved["pending_provider_at"] is None
         assert saved["usage"]["model_attempts"] == 2 and not provider.failures
+
+
+@pytest.mark.parametrize("boundary", ["waiting", "changed", "denied"])
+def test_avui_restores_exact_native_edit_before_dispatch(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    file = workspace / "candidate.txt"
+    file.write_text("BEFORE\n")
+    barrier, guard_log = tmp_path / "denial", tmp_path / "guards"
+    guard = tmp_path / "guard.py"
+    guard.write_text(
+        "import os\nfrom pathlib import Path\n"
+        f"with Path({str(guard_log)!r}).open('a') as out: print(os.environ['WAIRU_TOOL_NAME'], file=out)\n"
+    )
+    first = [str(entry)]
+    if boundary == "denied":
+        first = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_approval import DarwinApprovalRecorder
+deny = DarwinApprovalRecorder.deny
+async def pause(self, *args):
+    await deny(self, *args)
+    Path({str(barrier)!r}).touch()
+    await asyncio.sleep(35)
+DarwinApprovalRecorder.deny = pause
+main()
+"""]
+    provider = Script()
+    decisions = []
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            decisions.append("plan")
+            return "1. Apply the proposed correction.\n2. Report the outcome."
+        if len(decisions) == 1:
+            decisions.append("patch")
+            return "original-native-proposal", "patch_file", {
+                "path": file.name, "old_string": "BEFORE", "new_string": "AFTER-EXACT",
+            }
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        decisions.append("answer")
+        if boundary == "denied":
+            assert "denied" in messages and file.read_text() == "BEFORE\n"
+        else:
+            assert "AFTER-EXACT" in messages and file.read_text() == "AFTER-EXACT\n"
+        return "Final Answer: The resumed proposal was settled."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+                           + "\n[wairu.hooks]\npre_tool = "
+                           + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "approval-recovery"]
+        with Peer([*first, *options], env, workspace, 45, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Make the exact candidate edit and report it.\r")
+            peer.terminal(b"/allow 1")
+            peer.terminal(b"+AFTER-EXACT")
+            assert file.read_text() == "BEFORE\n"
+            if boundary == "denied":
+                peer.send(b"/deny 1\r")
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert barrier.is_file()
+            peer.kill()
+        before = len(provider.requests)
+        assert decisions == ["plan", "patch"]
+        if boundary == "changed":
+            file.write_text("BEFORE\nUNRELATED CHANGE\n")
+        with Peer([str(entry), *options], env, workspace, 45, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            peer.terminal(b"Saved proposal patch_file")
+            peer.send(b"/resume-turn\r")
+            if boundary == "waiting":
+                peer.terminal(b"/allow 1")
+                peer.terminal(b"+AFTER-EXACT")
+                assert len(provider.requests) == before
+                assert file.read_text() == "BEFORE\n"
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"The resumed proposal was settled.")
+            elif boundary == "changed":
+                peer.terminal(b"The saved patch preview is stale")
+                assert len(provider.requests) == before
+                assert file.read_text() == "BEFORE\nUNRELATED CHANGE\n"
+            else:
+                marker = peer.terminal(b"The resumed proposal was settled.", b"/allow 1")
+                assert marker == b"The resumed proposal was settled."
+                assert file.read_text() == "BEFORE\n"
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert not provider.failures
+    assert guard_log.read_text().splitlines() == ["patch_file"]

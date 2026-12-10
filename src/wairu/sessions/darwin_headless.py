@@ -258,7 +258,7 @@ async def run_headless_darwin_turn(
             raise DarwinUnavailable(str(exc)) from exc
         initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
-    effects = attempts = None
+    effects = attempts = approvals = act_resume = None
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
@@ -280,6 +280,15 @@ async def run_headless_darwin_turn(
             turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
         )
         checkpoint_limits = snapshot_limits(recording.opening["darwin_config"])
+        if interactive is not None:
+            supports_act_resume = getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is True
+            if earlier.get("pending_approval") and not supports_act_resume:
+                raise DarwinUnavailable("The installed llmcore cannot reopen the saved native proposal.")
+            if supports_act_resume:
+                from wairu.sessions.darwin_approval import DarwinApprovalRecorder
+
+                approvals = DarwinApprovalRecorder(recording, checkpoint_limits)
+                act_resume = approvals.saved_action()
         if "runtime" not in earlier:
             await recording.checkpoint(session_id=session_id, extra={"runtime": runtime})
         if "darwin_effect" in earlier:
@@ -387,6 +396,7 @@ async def run_headless_darwin_turn(
         trace=trace, admission=check_deadline if deadline is not None else None,
         max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
         required_check=required_check,
+        approvals=approvals,
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
     )
@@ -405,6 +415,7 @@ async def run_headless_darwin_turn(
             await recording.checkpoint(session_id=session_id, extra={
                 "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
                 "final_ready": bool(update["is_final"] and state.final_answer),
+                **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
             })
         if required_check is None:
             return
@@ -447,6 +458,7 @@ async def run_headless_darwin_turn(
         synthesis_on_progress_stall=synthesis_on_progress_stall,
         tool_allow=persona_tool_allow,
         native_decision_prompt=interactive.native_decision_prompt if interactive else None,
+        act_resume=act_resume,
     )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:
@@ -469,6 +481,11 @@ async def run_headless_darwin_turn(
             raise
         host_stop = "operator_interrupt"
     except Exception as e:
+        if act_resume is not None:
+            from llmcore.agents.cognitive.phases.cycle import ActResumeError
+
+            if isinstance(e, ActResumeError):
+                raise ValueError(str(e)) from None
         stream_failed = True
         if cycle_timeout.expired():
             host_stop = "deadline"

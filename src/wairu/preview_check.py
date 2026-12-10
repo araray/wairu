@@ -119,6 +119,14 @@ def _recorded_request_observers() -> bool:
     return policy.capture_preparation and callable(capture_context_packing)
 
 
+def _darwin_act_resume() -> bool:
+    from llmcore.agents.cognitive.models import ActResumeCheckpoint
+    from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
+
+    return (CognitiveCycle.supports_act_resume is True and callable(ActResumeCheckpoint.capture)
+            and "act_resume" in signature(CognitiveCycle.run_streaming).parameters)
+
+
 def _terminal() -> bool:
     from avui.backend import HeadlessBackend, HeadlessConfig
     from avui.geometry import Size
@@ -280,6 +288,7 @@ def preview_report() -> dict:
             ("recorded_openrouter_trailer", _recorded_openrouter_trailer),
             ("recorded_tool_cutoff", _recorded_tool_cutoff),
             ("recorded_request_observers", _recorded_request_observers),
+            ("darwin_act_resume", _darwin_act_resume),
             ("avui_workflow", _terminal),
             ("exact_index_apis", _indexed_evidence),
             ("indexed_opening_context", _indexed_opening_context),

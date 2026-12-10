@@ -141,7 +141,8 @@ async def _drive(session, manager, recording, route, check) -> str:
         message = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
         if result.breaker_reason:
             message += f"\n{BREAKER_LABELS[result.breaker_reason]}."
-        if reason in ("effect_outcome_unknown", "effect_checkpoint_failed", "attempt_checkpoint_failed") and result.error:
+        if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed",
+                      "attempt_checkpoint_failed") and result.error:
             message += f"\n{result.error}"
         if result.provider_failure:
             from wairu.sessions.provider_failure import format_provider_failure

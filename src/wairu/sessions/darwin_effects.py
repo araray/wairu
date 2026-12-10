@@ -219,7 +219,9 @@ class DarwinEffectCheckpoint:
         await save(None)
         return result
 
-    async def begin(self, name: str, arguments: dict, review: MutationPreview | None = None) -> dict:
+    async def begin(
+        self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
+    ) -> dict:
         self.ensure_resolved()
         receipt = {
             "version": 1, "id": uuid.uuid4().hex, "workspace": self.workspace, "session": self.session_id,
@@ -241,7 +243,7 @@ class DarwinEffectCheckpoint:
             # that authorizes the next invocation. Live repeats still work.
             history.pop(previous["signature"], None)
             history[previous["signature"]] = previous
-        await self._save(receipt, history=history)
+        await self._save(receipt, history=history, closes_approval=closes_approval)
         return receipt
 
     async def observe_shell_exit(self, receipt: dict, payload: dict) -> None:
@@ -273,7 +275,9 @@ class DarwinEffectCheckpoint:
         if state == "unknown":
             raise DarwinStop("effect_outcome_unknown", self.review_message(settled, turn_id=self.turn_id))
 
-    async def _save(self, receipt: dict | None, *, history: dict[str, dict] | None = None) -> None:
+    async def _save(
+        self, receipt: dict | None, *, history: dict[str, dict] | None = None, closes_approval: bool = False,
+    ) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
 
         history = self._history if history is None else history
@@ -283,6 +287,7 @@ class DarwinEffectCheckpoint:
                     "execution_engine": "darwin", "darwin_effect": receipt,
                     "darwin_effect_history": list(history.values()),
                     "darwin_recovered_effects": list(self._recovered.values()),
+                    **({"pending_approval": None} if closes_approval else {}),
                 },
             )
         except Exception as exc:

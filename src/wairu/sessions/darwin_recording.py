@@ -199,6 +199,9 @@ class DarwinRecording:
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             "pending_provider_at": latest["number"] if latest and latest["outcome"] in ("started", "interrupted") else None,
             "pending_verifier": self.extra.get("pending_verifier", False),
+            **({"pending_approval": {"tool": approval["act"]["action"]["name"],
+                                    "decision": approval["decision"]}}
+               if (approval := self.extra.get("pending_approval")) else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
             "required_check": self.extra.get("check_report"),
             "effect": {key: effect[key] for key in ("id", "tool", "state")} if effect else None,

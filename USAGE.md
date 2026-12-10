@@ -13196,6 +13196,12 @@ inspect the pending turn, then `/resume-turn` to continue. A verified
 post-image protects the matching approved edit from re-execution.
 The saved verifier still asks for separate shell approval.
 
+If the terminal stopped with a native file edit open for review,
+`/resume-turn` reopens the same proposal without a model request.
+Check the diff and give fresh approval. A saved denial stays in force.
+If the current file yields a different preview, inspect the workspace
+and abandon the saved proposal using the cursor from `/recovery`.
+
 An unconfirmed provider attempt requires
 `/resume-turn --retry-provider-at NUMBER`. An unconfirmed tool hook or
 an edit whose post-image changed requires inspection. The abandon cursor

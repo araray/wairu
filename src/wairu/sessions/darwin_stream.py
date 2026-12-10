@@ -65,6 +65,9 @@ from wairu.sessions.tool_outcomes import (
 from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
+    from llmcore.agents.cognitive.models import ActResumeCheckpoint
+
+    from wairu.sessions.darwin_approval import DarwinApprovalRecorder
     from wairu.sessions.darwin_attempts import FlyDarwinAttempts
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
@@ -491,6 +494,7 @@ class DarwinUsage:
         inline_images: Sequence[dict[str, Any]] = (),
         required_check: DarwinCompletionCheck | None = None,
         on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
+        approvals: DarwinApprovalRecorder | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -504,6 +508,7 @@ class DarwinUsage:
         self.inline_images = tuple(dict(image) for image in inline_images)
         self.required_check = required_check
         self.on_tool_outcome = on_tool_outcome
+        self.approvals = approvals
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
@@ -794,6 +799,7 @@ async def stream_cognitive_updates(
     synthesis_on_progress_stall: bool | None = None,
     tool_allow: Iterable[str] | None = None,
     native_decision_prompt: bool | None = None,
+    act_resume: ActResumeCheckpoint | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -827,6 +833,7 @@ async def stream_cognitive_updates(
         tool_allow: Admitted persona tool names. An empty iterable admits
             no tools, and `None` leaves the catalog unrestricted.
         native_decision_prompt: Preferred prompt for native schema requests on this run.
+        act_resume: The saved native proposal to continue in the first iteration.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -883,6 +890,10 @@ async def stream_cognitive_updates(
         agents_config = base.model_copy(update={"convergence": convergence})
     if agents_config is not None:
         kwargs["agents_config"] = agents_config
+    if act_resume is not None:
+        if getattr(cycle, "supports_act_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot reopen the saved native proposal.")
+        kwargs["act_resume"] = act_resume
 
     iterations = getattr(agent_state, "iterations", ())
     last_iteration = iterations[-1] if iterations else None
@@ -976,6 +987,25 @@ def tool_argument_feedback_enabled(config: dict) -> bool:
     if type(enabled) is not bool:
         raise ValueError("[wairu.darwin].tool_argument_feedback must be a boolean.")
     return enabled
+
+
+async def prepare_darwin_file_approval(name, arguments, preview) -> str | None:
+    """Save the exact native review before publication to an interactive client."""
+    usage = _usage_observer.get()
+    if usage is None or usage.approvals is None:
+        return None
+    state = _workspace_state.get()
+    if preview is None:
+        if usage.approvals.matches(state, name, arguments):
+            raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree before continuing.")
+        return None
+    return await usage.approvals.prepare(state, name, arguments, preview)
+
+
+async def deny_darwin_file_approval(name, arguments) -> None:
+    usage = _usage_observer.get()
+    if usage is not None and usage.approvals is not None:
+        await usage.approvals.deny(_workspace_state.get(), name, arguments)
 
 
 def _argument_retry_message(error: ValueError, issue: dict, schema: dict) -> str:
@@ -1125,6 +1155,8 @@ def build_darwin_tool_handler(
             usage.admit()
         risk = metadata["risk_level"]
         require_authority()
+        approvals = usage.approvals if usage is not None else None
+        restored_review = approvals is not None and approvals.matches(_workspace_state.get(), name, arguments)
         try:
             validate_tool_arguments(arguments, schema, label=f"Tool '{name}'",
                                     schema_limits=tool_argument_feedback, schema_fields=tool_argument_feedback)
@@ -1135,7 +1167,7 @@ def build_darwin_tool_handler(
             issue = argument_schema_issue(error, name)
             _emit_outcome(on_outcome, name, False, False, argument_issue=issue)
             return _rejected_arguments(_argument_retry_message(error, issue, schema))
-        if resolve_edit_path is not None and isinstance(path := arguments.get("path"), str):
+        if not restored_review and resolve_edit_path is not None and isinstance(path := arguments.get("path"), str):
             suggested = await asyncio.to_thread(repeated_workspace_path, path, resolve_edit_path, kind="file")
             if suggested is not None:
                 _emit_outcome(on_outcome, name, False, False, {"success": False, "error_code": WORKSPACE_PATH_PREFIX})
@@ -1163,7 +1195,9 @@ def build_darwin_tool_handler(
         if active_check is not None and getattr(runner, "has_pre_tool", False):
             # A configured pre-tool hook can have effects before shell review.
             await active_check.admit_effect()
-        if hook_checkpoint is not None and getattr(runner, "has_pre_tool", False):
+        if restored_review:
+            pre_tool = None
+        elif hook_checkpoint is not None and getattr(runner, "has_pre_tool", False):
             pre_tool = await hook_checkpoint.run_tool_hook(
                 "pre_tool", name, check_pre_tool_hook, runner, name, risk, deepcopy(arguments),
             )
@@ -1177,7 +1211,7 @@ def build_darwin_tool_handler(
         # moderation would block anyway.  Fail-safe (enabled + gateway error
         # ⇒ BLOCK) is preserved by the guard's moderate() delegate.
         guard = moderation() if moderation is not None else None
-        if guard is not None:
+        if guard is not None and not restored_review:
             text = f"{name}({json.dumps(arguments, default=str, sort_keys=True)})"
             decision = await guard.check(text, context="output")
             if not decision.allowed:
@@ -1221,7 +1255,10 @@ def build_darwin_tool_handler(
                                                 or getattr(runner, "has_post_tool", False))
             # Recorded hooks establish the order: the pre-hook settled before
             # the preview and the post-hook starts after the native receipt.
-            receipt = await effects.begin(name, arguments, None if tool_hooks and hook_checkpoint is None else preview)
+            receipt = await effects.begin(
+                name, arguments, None if tool_hooks and hook_checkpoint is None else preview,
+                **({"closes_approval": True} if approvals is not None and approvals.pending else {}),
+            )
         if active is not None:
             active.effect_started = True
             active.event("effect.started", hook=pre_tool.trace_fields("pre_tool") if pre_tool is not None else None)

@@ -4163,23 +4163,32 @@ class REPLSession:
         from copy import deepcopy
 
         from wairu.sessions.coding_receipts import local_edit
+        from wairu.sessions.darwin_stream import deny_darwin_file_approval, prepare_darwin_file_approval
         from wairu.sessions.mutation_preview import bind_mutation_revision
 
         context = await asyncio.to_thread(self._darwin_approval_context, tool_def, arguments)
         preview = None
+        saved = None
         if local_edit(tool_def):
             preview = context.preview if context is not None else None
             if preview is None or preview.error or preview.proposed_revision is None:
+                await prepare_darwin_file_approval(tool_def.name, arguments, None)
                 detail = preview.error if preview and preview.error else "target or revision unavailable"
                 raise PermissionError(f"Could not prepare the file edit for review: {detail}")
             try:
                 bind_mutation_revision(arguments, preview)
             except ValueError as exc:
+                await prepare_darwin_file_approval(tool_def.name, arguments, None)
                 raise PermissionError(str(exc)) from exc
+            saved = await prepare_darwin_file_approval(tool_def.name, arguments, preview)
+            if saved == "denied":
+                raise PermissionError(f"Tool '{tool_def.name}' was denied at the saved approval")
 
         displayed = deepcopy(arguments)
         approved = await self._repl_approve_tool(tool_def, displayed, context)
         if not approved:
+            if saved is not None:
+                await deny_darwin_file_approval(tool_def.name, arguments)
             raise PermissionError(f"Tool '{tool_def.name}' denied by user")
         if contract_digest(displayed) != contract_digest(arguments):
             raise PermissionError(f"Tool '{tool_def.name}' arguments changed during review")

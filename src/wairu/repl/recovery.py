@@ -540,6 +540,8 @@ class TurnRecovery:
         ]
         if effect := status.get("effect"):
             lines.append(f"Last native effect {effect['tool']} · {effect['state']}.")
+        if approval := status.get("pending_approval"):
+            lines.append(f"Saved proposal {approval['tool']} · {approval['decision']}.")
         if await asyncio.to_thread(coordinator.claimed):
             lines.append("The current terminal still owns this turn.")
         elif status["state"] == "completed":

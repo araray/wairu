@@ -17,6 +17,7 @@ BREAKER_LABELS = {
     "manual_stop": "Stopped manually",
 }
 HOST_STOP_MESSAGES = {
+    "approval_changed": "The saved Darwin approval could not be reopened.",
     "deadline": "Darwin reached its cycle deadline.",
     "image_unavailable": "Darwin could not deliver the required image. Select a direct model with known vision support.",
     "model_attempt_limit": "Darwin reached its model attempt limit.",
