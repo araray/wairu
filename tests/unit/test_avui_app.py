@@ -1787,6 +1787,10 @@ async def test_background_notices_preserve_stream_and_pending_approval(monkeypat
         await wait_for(lambda: host.pending is not None)
         future = host.pending
         status = host.status.text
+        assert await host.notices.job_completed({
+            "state": "exited", "returncode": 1, "id": "e" * 32, "swarm_batch": "f" * 32,
+            "label": "private review arguments",
+        })
         assert await host.notices.review_completed({"batch_id": "d" * 32, "member": 2,
                                                     "generation": 3, "state": "completed"})
         await host._run_tower("run test")
@@ -1797,6 +1801,7 @@ async def test_background_notices_preserve_stream_and_pending_approval(monkeypat
         assert "Tower member update" not in host.model.blocks[-1].content
         history = host.notices.history_text()
         assert "/jobs read " + "c" * 32 in history
+        assert f"Swarm review job incomplete · /swarm status {'f' * 32}" in history
         assert f"/swarm result {'d' * 32} 2 --generation 3" in history
         assert "Approval waiting" in history
         assert "Tower report ready" in history and history.count("Tower progress ·") == 1
