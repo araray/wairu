@@ -2616,7 +2616,7 @@ asyncio.run(WairuAvui(session).run())
     actions = [
         (b"Enter sends", b"/tasks\r"), (b"Esc chat", b"\r"),
         (b"d compare", b"\x1b[Bd"), (b"Pinned 1@1", b"\x1b[Bd"),
-        (b"Storage suggests ship.", b"\x1b"), (b"d compare with 1@1", b"\x1b"),
+        (b"Storage suggests ship.", b"\x1b"), ((b"o result", b"d compare with 1@1"), b"\x1b"),
         (b"Esc chat", b"\x1b"),
         (b"Enter sends", f"/swarm compare {batch.id} 1@1 2@1\r".encode()),
         (b"Compare swarm reports", b"\x1b"),
@@ -4152,66 +4152,86 @@ def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, mo
 def run_cli_with_fixture_provider():
     import shlex
     import sys
-    from unittest.mock import AsyncMock
 
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
 
     from wairu.cli.main import main
 
-    backend = AsyncMock(spec=BaseProvider)
-    backend.get_name.return_value = "fixture"
-    backend.chat_destination_revision.return_value = None
-    backend.default_model = "model"
-    backend.get_max_context_length.return_value = 32000
-    backend.get_supported_parameters.return_value = {"max_tokens": {}}
-    backend.count_tokens.return_value = 1
-    backend.count_message_tokens.return_value = 20
-    backend.assistant_replay_metadata.return_value = {}
-    backend.extract_response_content.side_effect = lambda raw: raw["message"]["content"]
+    class FixtureProvider(BaseProvider):
+        default_model = "model"
 
-    async def respond(*, context, tools, **kwargs):
-        if not tools and context[-1].role == "user" and context[-1].content.startswith("{"):
-            brief = json.loads(context[-1].content)
-            if "source_round" in brief:
-                reply = {"challenges": []}
-                if any("Add two fields" in (m.content or "") for m in context if m.role == "system"):
-                    reply.update(order=[row["seat"] for row in reversed(brief["previous_round"])], reason="Hear the critic first.")
+        def __init__(self):
+            super().__init__({"_instance_name": "fixture"})
+
+        def get_name(self):
+            return "fixture"
+
+        async def get_models_details(self):
+            return []
+
+        def get_max_context_length(self, model=None):
+            return 32_000
+
+        def get_supported_parameters(self, model=None):
+            return {"max_tokens": {}}
+
+        async def count_tokens(self, text, model=None):
+            return 1
+
+        async def count_message_tokens(self, messages, model=None):
+            return 20
+
+        def extract_response_content(self, response):
+            return response["message"]["content"]
+
+        def extract_delta_content(self, chunk):
+            raise NotImplementedError("The terminal fixture provides buffered replies.")
+
+        async def chat_completion(self, context, model=None, stream=False, tools=None, tool_choice=None, **kwargs):
+            assert not stream, "The terminal fixture provides buffered replies."
+            if not tools and context[-1].role == "user" and context[-1].content.startswith("{"):
+                brief = json.loads(context[-1].content)
+                if "source_round" in brief:
+                    reply = {"challenges": []}
+                    if any("Add two fields" in (m.content or "") for m in context if m.role == "system"):
+                        reply.update(
+                            order=[row["seat"] for row in reversed(brief["previous_round"])],
+                            reason="Hear the critic first.",
+                        )
+                else:
+                    reply = {"choice": "A", "rationale": "Verified.", "strongest_objection": "Cost.",
+                             "verification": "Measure the rollback."}
+                return {"message": {"content": json.dumps(reply)}}
+            if any(m.role == "user" and "Start verifier" in (m.content or "") for m in context):
+                command = (
+                    "import fcntl,time; from pathlib import Path; lock=open('verifier.lock','w'); "
+                    "fcntl.flock(lock,fcntl.LOCK_EX); Path('verifier.ready').touch(); time.sleep(30)"
+                )
+                name, args = "run_command", {"command": shlex.join([sys.executable, "-c", command])}
+            elif not any(m.role == "tool" for m in context):
+                name, args = (
+                    "patch_file",
+                    {"path": "hello.txt", "old_string": "old text", "new_string": "new text"},
+                )
             else:
-                reply = {"choice": "A", "rationale": "Verified.", "strongest_objection": "Cost.",
-                         "verification": "Measure the rollback."}
-            return {"message": {"content": json.dumps(reply)}}
-        if any(m.role == "user" and "Start verifier" in (m.content or "") for m in context):
-            command = (
-                "import fcntl,time; from pathlib import Path; lock=open('verifier.lock','w'); "
-                "fcntl.flock(lock,fcntl.LOCK_EX); Path('verifier.ready').touch(); time.sleep(30)"
-            )
-            name, args = "run_command", {"command": shlex.join([sys.executable, "-c", command])}
-        elif not any(m.role == "tool" for m in context):
-            name, args = (
-                "patch_file",
-                {"path": "hello.txt", "old_string": "old text", "new_string": "new text"},
-            )
-        else:
-            return {"message": {"content": "File updated"}}
-        assert any(t.name == name for t in tools)
-        return {
-            "message": {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": name,
-                        "type": "function",
-                        "function": {"name": name, "arguments": json.dumps(args)},
-                    }
-                ],
+                return {"message": {"content": "File updated"}}
+            assert any(t.name == name for t in tools)
+            return {
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": name,
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args)},
+                        }
+                    ],
+                }
             }
-        }
-
-    backend.chat_completion.side_effect = respond
 
     def load_fixture(manager):
-        manager._providers["fixture"] = backend
+        manager._providers["fixture"] = FixtureProvider()
         manager._default_provider_name = "fixture"
 
     ProviderManager._load_configured_providers = load_fixture

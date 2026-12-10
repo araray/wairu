@@ -563,6 +563,10 @@ class TaskBrowser(Stack):
         elif self.launch_swarm is not None and not self.focused_launch:
             back = "Esc swarms"
         actions = [back, "Enter details"]
+        if self.result_targets:
+            actions.append("o result")
+            actions.append(f"d compare with {self.compare_ref.ordinal}@{self.compare_ref.generation}"
+                           if self.compare_ref else "d compare")
         if self.council_targets:
             actions.append("v council")
         if self.has_review_tree:
@@ -578,10 +582,6 @@ class TaskBrowser(Stack):
         actions.append("r refresh")
         if self.message_inboxes:
             actions.append("i inbox")
-        if self.result_targets:
-            actions.append("o result")
-            actions.append(f"d compare with {self.compare_ref.ordinal}@{self.compare_ref.generation}"
-                           if self.compare_ref else "d compare")
         actions.append("x assignment")
         if self.edit_targets:
             actions.append("p edits")
