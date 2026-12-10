@@ -387,12 +387,21 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     barrier, ledger, guard_log = (tmp_path / name for name in ("cut", "runs", "guards"))
+    release = tmp_path / "release-child"
     fixture = workspace / "job.py"
     secret_marker = "--token synthetic-credential-do-not-save"
     diagnostic = "RECOVERED_CHECK_FAILURE"
+    running_delay = ""
+    if boundary == "admitted":
+        running_delay = (
+            f"import time\nPath({str(barrier)!r}).touch()\n"
+            "until = time.monotonic() + 8\n"
+            f"while not Path({str(release)!r}).exists() and time.monotonic() < until: time.sleep(0.025)\n"
+        )
     fixture.write_text(
         "import sys\nfrom pathlib import Path\n"
         f"with Path({str(ledger)!r}).open('a') as file: print(Path.cwd(), file=file)\n"
+        f"{running_delay}"
         f"print({(secret_marker if boundary == 'filtered-exit' else diagnostic)!r}, file=sys.stderr)\n"
         "raise SystemExit(7)\n"
     )
@@ -403,7 +412,6 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     condition = {
         "provider-response": 'bool(extra.get("pending_native_decision")) and "darwin_model_attempts" in extra',
         "denied": '(extra.get("pending_approval") or {}).get("decision") == "denied"',
-        "admitted": '(extra.get("darwin_effect") or {}).get("state") == "started"',
         "settled": '(extra.get("darwin_effect") or {}).get("state") == "failed"',
         "filtered-exit": '(extra.get("darwin_effect") or {}).get("state") == "failed"',
     }.get(boundary)
@@ -440,6 +448,11 @@ main()
             assert "exit_code=7" in messages
             assert (diagnostic in messages) == (boundary == "settled")
             assert secret_marker not in messages
+            if boundary == "settled" and proposals == ["native"]:
+                proposals.append("repeat")
+                return "shell-output-retry", "run_command", {**arguments, "output_tail_lines": 20}
+            if boundary == "settled":
+                assert "already ran under the recovered turn" in messages
         return "Final Answer: Shell turn settled."
 
     provider.answer = answer
@@ -461,13 +474,15 @@ main()
                     peer.send(b"/allow 1\r")
                 elif boundary == "denied":
                     peer.send(b"/deny 1\r")
-            if condition:
+            if condition or boundary == "admitted":
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
-            assert ledger.exists() == (boundary in ("settled", "filtered-exit"))
+            assert ledger.exists() == (boundary in ("admitted", "settled", "filtered-exit"))
             assert guard_log.exists() == (boundary != "provider-response")
             peer.kill()
+            if boundary == "admitted":
+                release.touch()
         before = len(provider.requests)
         assert proposals == ["native"] and before == 2
         if boundary == "directory-changed":
@@ -494,12 +509,14 @@ main()
             else:
                 marker = b"The saved shell review is stale" if boundary == "directory-changed" else b"has an unknown outcome"
                 peer.terminal(marker)
-                assert len(provider.requests) == before and not ledger.exists()
+                assert len(provider.requests) == before and (ledger.exists() == (boundary == "admitted"))
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         assert not provider.failures
+    if boundary == "settled":
+        assert proposals == ["native", "repeat"]
     assert guard_log.read_text().splitlines() == ["guard"]
-    if boundary in ("provider-response", "waiting", "settled", "filtered-exit"):
+    if boundary in ("provider-response", "waiting", "admitted", "settled", "filtered-exit"):
         assert ledger.read_text().splitlines() == [str(workspace)]
     else:
         assert not ledger.exists()

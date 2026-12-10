@@ -31,6 +31,38 @@ from wairu.sessions.darwin_stream import (
 from wairu.sessions.manager import AutonomousSession, SessionManager
 
 
+@pytest.mark.asyncio
+async def test_recovered_shell_identity_survives_output_changes_until_a_confirmed_edit(tmp_path):
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+    from wairu.sessions.mutation_preview import MutationPreview
+
+    class Store:
+        extra = None
+
+        async def checkpoint(self, *, session_id, extra):
+            self.extra = extra
+
+    store = Store()
+    first = DarwinEffectCheckpoint(store, tmp_path, "shell-session")
+    arguments = {"command": "make check", "output_tail_lines": 8}
+    call = await first.begin("run_command", arguments, reviewed_shell=True)
+    await first.settle(call, {"success": True, "result": {"returncode": 1}})
+
+    resumed = DarwinEffectCheckpoint(store, tmp_path, "shell-session")
+    await resumed.restore(store.extra)
+    with pytest.raises(PermissionError, match="already ran"):
+        resumed.check("run_command", {**arguments, "output_tail_lines": 20})
+
+    revision = byte_revision(b"after")
+    preview = MutationPreview(path=str(tmp_path / "source.txt"), revision=byte_revision(b"before"),
+                              proposed_revision=revision, proposed_text="after")
+    changed = await resumed.begin("patch_file", {"path": "source.txt"}, preview)
+    await resumed.settle(changed, {"success": True, "result": {"revision": revision}})
+    resumed.check("run_command", arguments)
+    resumed.check("run_command", {**arguments, "output_tail_lines": 20})
+
+
 @pytest.mark.parametrize(("currency", "value", "expected"), [
     ("USD", 0.0, 0.0), ("USD", 0.03, 0.03), ("EUR", 0.03, None), (None, 0.03, None), ("USD", "0.03", None),
 ])

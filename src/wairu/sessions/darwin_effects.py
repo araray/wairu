@@ -164,6 +164,9 @@ class DarwinEffectCheckpoint:
             raise ValueError("Resume this Darwin effect checkpoint in its original workspace and session.")
         if "reviewed_shell" in receipt and (receipt["reviewed_shell"] is not True or receipt["tool"] != "run_command"):
             raise ValueError("Invalid Darwin shell review binding.")
+        if "shell_command" in receipt and (not receipt.get("reviewed_shell")
+                                            or not re.fullmatch(r"[0-9a-f]{64}", str(receipt["shell_command"]))):
+            raise ValueError("Invalid Darwin shell command identity.")
         if "shell_feedback" in receipt:
             feedback = receipt["shell_feedback"]
             if (not receipt.get("reviewed_shell") or not isinstance(feedback, dict) or not feedback
@@ -216,7 +219,23 @@ class DarwinEffectCheckpoint:
         return f"{issue} To skip it, use --resume --skip-unknown-effect {receipt['id']}."
 
     def check(self, name: str, arguments: dict) -> None:
-        if contract_digest({"tool": name, "arguments": arguments}) in self._recovered:
+        signature = contract_digest({"tool": name, "arguments": arguments})
+        same = self._recovered.get(signature)
+        if self._recovered and name == "run_command" and isinstance(command := arguments.get("command"), str):
+            command_id = contract_digest({"command": command})
+            effects = [*self._recovered.values(), *self._history.values()]
+            if self._effect is not None:
+                effects.append(self._effect)
+            for effect in reversed(effects):
+                if (proof := effect.get("file_edit")) and _confirmed_edit(effect, proof):
+                    if same is not None and same.get("shell_command") == command_id:
+                        return
+                    break
+                if (effect.get("shell_command") == command_id
+                        and effect["id"] == self._recovered.get(effect["signature"], {}).get("id")):
+                    raise PermissionError("This exact shell command already ran under the recovered turn. "
+                                          "Use its saved exit and diagnostic evidence.")
+        if same is not None:
             raise PermissionError("This exact invocation was covered by Darwin recovery.")
 
     def ensure_resolved(self) -> None:
@@ -253,6 +272,7 @@ class DarwinEffectCheckpoint:
         }
         if reviewed_shell:
             receipt["reviewed_shell"] = True
+            receipt["shell_command"] = contract_digest({"command": arguments["command"]})
         if review is not None and review.proposed_text is not None and review.revision != review.proposed_revision:
             path = Path(review.path)
             relative = str(path.relative_to(self.workspace)) if path.is_relative_to(self.workspace) else None
@@ -334,3 +354,8 @@ def _relative_file_path(value: Any) -> bool:
         return False
     path = Path(value)
     return not path.is_absolute() and bool(path.parts) and ".." not in path.parts and str(path) == value
+
+
+def _confirmed_edit(receipt: dict, proof: dict) -> bool:
+    return (receipt["state"] in {"succeeded", "failed"}
+            and receipt.get("evidence", {}).get("revision") == proof["after"])

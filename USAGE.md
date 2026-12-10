@@ -13208,6 +13208,16 @@ preview without repeating planning or the model's choice. A settled
 pre-tool hook keeps its original outcome. The review still needs your
 approval before the file changes.
 
+An ordinary local `run_command` can also resume at review. The
+approval shows the exact command, working directory, shell and
+effective options. A saved denial stays denied. A changed working
+directory or execution profile stops recovery. If the shell exit was
+saved, Wairu continues from its exit code and available diagnostic
+excerpt. Changing output or timeout options leaves the recovered
+command covered until a recorded file edit changes the workspace.
+If the command was admitted and the exit is still unknown,
+`/recovery` shows the effect for inspection before you continue.
+
 An unconfirmed provider attempt requires
 `/resume-turn --retry-provider-at NUMBER`. An unconfirmed tool hook or
 an edit whose post-image changed requires inspection. The abandon cursor
