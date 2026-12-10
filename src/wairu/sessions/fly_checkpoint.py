@@ -52,16 +52,19 @@ class FlyDarwinRoute:
 
     @classmethod
     def from_session(cls, session):
+        return cls.from_client(session._llmcore, session.provider, session.model)
+
+    @classmethod
+    def from_client(cls, client, provider, model):
         from wairu.repl.model_catalog import provider_config_scope
 
-        client = session._llmcore
-        selected = client.get_provider(session.provider)
-        instance = client._provider_manager.configured_name(selected, preferred=session.provider)
+        selected = client.get_provider(provider)
+        instance = client._provider_manager.configured_name(selected, preferred=provider)
         scope = provider_config_scope(client, instance)
-        model = session.model or selected.default_model
+        model = model or selected.default_model
         if not instance or not scope or not model:
             raise FlyRouteError("Darwin Fly needs a configured provider and model to save a recoverable route.")
-        requested = session.provider.lower() if session.provider else None
+        requested = provider.lower() if provider else None
         return cls(instance, model, scope, requested if requested != instance else None)
 
     def to_dict(self):

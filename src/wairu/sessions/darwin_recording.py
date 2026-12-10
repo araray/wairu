@@ -1,0 +1,155 @@
+"""SQLite checkpoints for recorded headless Darwin turns."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from uuid import UUID
+
+from wairu.sessions.darwin_attempts import read_fly_attempts
+from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
+from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
+
+DARWIN_RECORDING = "darwin-headless"
+
+
+def find_darwin_recording(turn_id: str | None):
+    if turn_id is None:
+        return None
+    try:
+        turn_id = UUID(turn_id).hex
+        journal = default_journal()
+        with journal.transaction() as db:
+            row = db.execute("SELECT workspace FROM streams WHERE id=? AND category=?", (turn_id, DARWIN_RECORDING)).fetchone()
+    except (UninitializedJournal, ValueError):
+        return None
+    if row is None:
+        return None
+    workspace = str(Path.cwd().resolve())
+    if row["workspace"] != workspace:
+        raise ValueError("Resume this Darwin turn in its original workspace.")
+    return DarwinRecording(JournalWriter(journal, workspace, "", DARWIN_RECORDING, turn_id))
+
+
+class DarwinRecording:
+    def __init__(self, writer: JournalWriter):
+        self.writer = writer
+        self.session_id = f"headless-{writer.id}"
+        self.opening: dict = {}
+        self.extra: dict = {}
+        self.attempts: dict[int, dict] = {}
+        self.completed: dict | None = None
+        self.retry_provider_at: int | None = None
+
+    @classmethod
+    def create(cls):
+        return cls(JournalWriter(default_journal(), str(Path.cwd().resolve()), "", DARWIN_RECORDING))
+
+    def load(self):
+        cursor = 0
+        with self.writer.journal.transaction() as db:
+            db.execute("BEGIN")
+            while page := self.writer.journal.events_in(db, self.writer.workspace, DARWIN_RECORDING,
+                                                        self.writer.id, after=cursor):
+                for event in page:
+                    self._apply(event["kind"], event["body"])
+                cursor = page[-1]["seq"]
+        if not self.opening:
+            raise ValueError("Darwin turn has no admission record.")
+        self.writer.tail = cursor
+
+    def _apply(self, kind: str, body: dict):
+        if kind == "darwin.opened" and not self.opening and body.get("version") == 1:
+            if FlyDarwinRoute.from_extra(body) is None:
+                raise ValueError("The Darwin turn has no saved route.")
+            self.opening = body
+        elif self.opening and self.completed is None:
+            if kind == "darwin.checkpoint":
+                if saved := read_fly_attempts(body, self.writer.workspace, self.session_id):
+                    self.attempts.update((row["number"], row) for row in saved["recent"])
+                self.extra.update(body)
+            elif kind == "darwin.completed":
+                self.completed = body
+            else:
+                raise ValueError("Unknown Darwin turn receipt.")
+        else:
+            raise ValueError("Invalid Darwin turn receipt ordering.")
+
+    async def _append(self, kind: str, body: dict):
+        await self.writer.record(str(self.writer.tail + 1), kind, body)
+        self._apply(kind, body)
+
+    async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None):
+        await self._append("darwin.opened", {
+            **body, "version": 1, FLY_DARWIN_ROUTE: route.to_dict(),
+            "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,
+        })
+
+    async def checkpoint(self, *, session_id: str, extra: dict, tokens_used=0, cost_usd=0.0):
+        if session_id != self.session_id:
+            raise ValueError("Darwin checkpoint belongs to another turn.")
+        await self._append("darwin.checkpoint", extra)
+
+    async def complete(self, result: dict):
+        await self._append("darwin.completed", result)
+
+    def recover_completion(self) -> dict | None:
+        from wairu.repl.session import clean_assistant_text
+        from wairu.sessions.darwin_stream import terminal_mode_from_termination_reason
+
+        if not self.extra.get("final_ready") or (self.opening.get("verifier_arguments")
+                                                  and not self.extra.get("terminal_verified")):
+            return None
+        snapshot = self.extra["state"]
+        if not (response := clean_assistant_text(snapshot.get("final_answer") or "")):
+            return None
+        reason = snapshot.get("termination_reason")
+        usage = self.usage_summary()
+        check = self.extra.get("check_report")
+        return {
+            "turn_id": self.writer.id, "session_id": self.session_id, "engine": "darwin", "turns": 1,
+            "response": response, "iterations": self.extra["iteration"], "termination_reason": reason,
+            "terminal_mode": "forced" if terminal_mode_from_termination_reason(reason) == "forced" else "converged",
+            "usage": usage, "tokens_used": usage["total_tokens"], "tool_calls": self.extra.get("tool_calls", []),
+            **({"required_check": check} if check else {}),
+        }
+
+    def status(self):
+        route = FlyDarwinRoute.from_extra(self.opening)
+        latest = self.attempts.get(len(self.attempts))
+        effect = self.extra.get("darwin_effect")
+        return {
+            "turn_id": self.writer.id, "engine": "darwin", "state": "completed" if self.completed is not None else "open",
+            "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
+            "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
+            "pending_provider_at": latest["number"] if latest and latest["outcome"] in ("started", "interrupted") else None,
+            "pending_verifier": self.extra.get("pending_verifier", False),
+            "required_check": self.extra.get("check_report"),
+            "effect": {key: effect[key] for key in ("id", "tool", "state")} if effect else None,
+        }
+
+    def assert_can_resume(self, retry_provider_at: int | None):
+        if self.extra.get("session_start") == "started":
+            raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
+        if self.extra.get("pending_verifier"):
+            raise ValueError("The recorded Darwin verifier has an unknown outcome. Inspect its effects before a new turn.")
+        latest = self.attempts.get(len(self.attempts))
+        pending = latest if latest and latest.get("outcome") in ("started", "interrupted") else None
+        if pending is not None and retry_provider_at != pending["number"]:
+            raise ValueError(f"Darwin model attempt {pending['number']} is unconfirmed. "
+                             f"Use --resume-turn {self.writer.id} --retry-provider-at {pending['number']} to continue.")
+        if retry_provider_at is not None and pending is None:
+            raise ValueError("No unconfirmed Darwin model attempt matches --retry-provider-at.")
+        self.retry_provider_at = retry_provider_at
+
+    def model_attempts(self):
+        from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+
+        return FlyDarwinAttempts(self, self.writer.workspace, self.session_id, self.extra)
+
+    def usage_summary(self):
+        from wairu.sessions.darwin_stream import DarwinUsage
+
+        usage = DarwinUsage()
+        usage.records = list(self.attempts.values())
+        return usage.summary()

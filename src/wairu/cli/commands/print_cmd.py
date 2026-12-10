@@ -310,6 +310,18 @@ def print_command(
         print("Error: --trace-draft requires a new Lite --print prompt and --trace-file", file=sys.stderr)
         return EXIT_FATAL
     early_config = early_config or {}
+    from wairu.sessions.darwin_recording import find_darwin_recording
+
+    try:
+        darwin_recording = find_darwin_recording(resume_turn)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
+    if darwin_recording is not None:
+        if engine not in (None, "darwin", "auto"):
+            print("Error: Resume this recorded turn with the Darwin engine.", file=sys.stderr)
+            return EXIT_FATAL
+        engine = "darwin"
     wairu_config = early_config.get("wairu", {})
     darwin_section = wairu_config.get("darwin", {}) if isinstance(wairu_config, dict) else {}
     if not isinstance(darwin_section, dict):
@@ -656,7 +668,8 @@ def print_command(
     # a bad name warns and leaves no restriction, matching fly/REPL.
     persona_tool_allow = _resolve_persona_tool_allow(early_config)
 
-    journaled = record_turn or resume_turn is not None
+    recorded_darwin = darwin_recording is not None or (record_turn and effective_engine == "darwin")
+    journaled = (record_turn or resume_turn is not None) and not recorded_darwin
     program_opt_in = (
         journaled and isinstance(protocol_section, dict) and protocol_section.get("program_tools") is True
         and permission_mode != "deny-all"
@@ -721,6 +734,37 @@ def print_command(
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
+    if recorded_darwin:
+        from wairu.cli.commands.print_darwin_recorded import run_recorded_darwin
+
+        if any((budget, pool, route, swarm, swarm_retry, council_preset, preview_context, spec_workflow_scope,
+                trace_workers, trace_council, pin_task, allow_steering, allow_questions, review_tools, require_edit,
+                retry_read_timeout, reserve_check_round)):
+            print("Error: These Lite turn options are unavailable for recorded Darwin turns.", file=sys.stderr)
+            return EXIT_FATAL
+        if resume_turn is not None:
+            darwin_verifier = {key: value for key, value in (
+                ("command", require_check), ("timeout", check_timeout), ("output_tail_lines", check_tail_lines),
+            ) if value is not None}
+        authority = contract_digest({
+            "plugins": plugin_config, "hooks": hooks_section, "moderation": moderation_section,
+            "persona": persona_tool_allow, "grimoire": grimoire_section,
+        })
+        policy_tools = sorted(parse_allowed_tools(allowed_tools)) if allowed_tools is not None else None
+        return run_recorded_darwin(
+            darwin_recording, output_format=output_format, stream=stream, trace_file=trace_file,
+            trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+            policy=(permission_mode, policy_tools), authority=authority, route_hint=(provider, model),
+            retry_provider_at=retry_provider_at,
+            options={
+                "prompt": resolved_prompt, "provider": effective_provider, "model": effective_model, "config": config,
+                "approval_callback": approval_callback, "hooks": hook_runner, "moderation": moderation_guard,
+                "persona_tool_allow": persona_tool_allow, "plugin_config": plugin_config, "grimoire_config": grimoire_section,
+                "attachments": attachments, "direct_route": True, "effort": effort, "permission_mode": permission_mode,
+                "darwin_config": darwin_section, "darwin_limits": darwin_limits, "darwin_verifier": darwin_verifier,
+                "request_guidance": (workspace_instructions or {}).get("text"), "key_from_dotenv": key_from_dotenv,
+            },
+        )
     recorder = None
     receipts = None
     saved_route = named_launch_route
@@ -1321,9 +1365,13 @@ async def _run_headless(
     coordination_settings: dict | None = None,
     retry_timeout: tuple[int, int] | None = None,
     keep_coding_journal_open: bool = True,
+    darwin_recording: Any = None,
+    darwin_opening: dict | None = None,
+    validate_config: Callable[[Any], None] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
-    session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
+    session_id = (darwin_recording.session_id if darwin_recording is not None
+                  else f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}")
     if (receipts and receipts.pool_name) or (opening_preview and opening_preview["pool_name"]):
         # Let llmcore initialize from its own configured defaults. Wairu's
         # single-route model defaults do not select or override pool members.
@@ -1341,6 +1389,7 @@ async def _run_headless(
             config, provider, model, **runtime.llmcore_options(),
             **({"key_from_dotenv": key_from_dotenv, "saved_scope": saved_route.scope if saved_route else None}
                if key_from_dotenv is not None else {}),
+            **({"validate_config": validate_config, "disable_warm_up": True} if darwin_recording is not None else {}),
         )
     except CredentialError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1382,7 +1431,7 @@ async def _run_headless(
             provider = provider or llmcore.config.get("llmcore.default_provider")
             if not provider:
                 raise ValueError("Select a provider with --provider or --model INSTANCE:MODEL")
-            recovering_route = saved_route is not None and receipts is not None and direct_opening is None
+            recovering_route = saved_route is not None and (receipts is not None or darwin_recording is not None) and direct_opening is None
             try:
                 local_model = model
                 selected_effort = saved_route.choice.effort if saved_route else effort
@@ -1484,14 +1533,34 @@ async def _run_headless(
             from wairu.sessions.reactive_compaction import bind_headless_context
 
             await bind_headless_context(llmcore, receipts, enrollment.get("member_route"))
-        if not opening_preview and hooks is not None and (receipts is None or receipts.session_hook is None):
+        darwin_session_start = True
+        if darwin_recording is not None:
+            from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+
+            if not darwin_recording.opening:
+                route = FlyDarwinRoute.from_client(llmcore, provider, model)
+                await darwin_recording.open({
+                    **(darwin_opening or {}), "prompt": prompt, "attachments": attachments,
+                    "request_guidance": request_guidance, "darwin_config": darwin_config or {},
+                    "verifier_arguments": darwin_verifier, "effort": route_options.get("effort"),
+                    "listed_effort": route_options.get("listed_effort", False), "isolated_key": key_from_dotenv is not None,
+                }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None)
+                print(f"Recorded Darwin turn {darwin_recording.writer.id}", file=sys.stderr, flush=True)
+                if stream:
+                    stream.emit("turn.opened", engine="darwin")
+            darwin_session_start = darwin_recording.extra.get("session_start") is None
+            if darwin_session_start:
+                await darwin_recording.checkpoint(session_id=session_id, extra={"session_start": "started"})
+        if not opening_preview and hooks is not None and (receipts is None or receipts.session_hook is None) and darwin_session_start:
             if receipts:
                 await receipts.add("session_hook.started", "")
             await asyncio.to_thread(hooks.run_session_start, session_id)
             if receipts:
                 await receipts.add("session_hook.settled", "")
         registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config,
-                                            **({"start_session": False} if opening_preview else {}))
+                                            **({"start_session": False} if opening_preview or not darwin_session_start else {}))
+        if darwin_recording is not None and darwin_session_start:
+            await darwin_recording.checkpoint(session_id=session_id, extra={"session_start": "settled"})
 
         # W3: catalog the loaded tools ([wairu.grimoire.tool_policy] applied
         # before rune creation) so both engines enforce the same policy.
@@ -1520,11 +1589,12 @@ async def _run_headless(
                 stream=stream,
                 effort=route_options.get("effort"),
                 listed_effort=route_options.get("listed_effort", False),
-                pin_route=key_from_dotenv is not None,
+                pin_route=key_from_dotenv is not None or darwin_recording is not None,
                 limits=darwin_limits,
                 recorder=recorder,
                 initial_context=workspace_guidance_as_context(request_guidance) if request_guidance else "",
                 **({"verifier_arguments": darwin_verifier} if darwin_verifier is not None else {}),
+                **({"recording": darwin_recording} if darwin_recording is not None else {}),
             )
             if handled:
                 return exit_code
@@ -2119,6 +2189,7 @@ async def _run_headless_darwin(
     recorder: TraceRecorder | None = None,
     initial_context: str = "",
     verifier_arguments: dict[str, Any] | None = None,
+    recording: Any = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -2192,13 +2263,14 @@ async def _run_headless_darwin(
                 **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
                 **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
                 **({"trace": recorder} if recorder is not None else {}),
+                **({"recording": recording} if recording is not None else {}),
             )
         except asyncio.CancelledError:
             if not claim_interrupt():
                 raise
             result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="operator_interrupt")
         except DarwinUnavailable as e:
-            if limits is None and not attachments and check is None:
+            if limits is None and not attachments and check is None and recording is None:
                 logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
                 return False, EXIT_OK
             logger.warning("Headless Darwin unavailable (%s)", e)
@@ -2214,39 +2286,32 @@ async def _run_headless_darwin(
     interrupted = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
     if not response and recorder is not None and reason in HOST_STOP_MESSAGES:
         recorder.darwin_stop(reason)
-    completed_code = EXIT_OK
+    usage = getattr(result, "usage", None)
+    payload = {
+        "response": response, "session_id": session_id, "engine": "darwin", "turns": 1,
+        "iterations": result.iterations, "terminal_mode": result.terminal_mode, "termination_reason": reason,
+        "tokens_used": usage["total_tokens"] if usage else await _tokens_used(llmcore, session_id),
+        **({"usage": usage} if usage else {}), "tool_calls": result.tool_calls,
+        **({"required_check": verification} if verification is not None else {}),
+        **({"turn_id": recording.writer.id} if recording is not None else {}),
+    }
+    if response:
+        if recording is not None:
+            await recording.complete(payload)
+        return True, _emit_headless(payload, output_format, stream)
     if output_format in ("json", "jsonl"):
-        usage = getattr(result, "usage", None)
-        payload = {
-            "response": response,
-            "session_id": session_id,
-            "engine": "darwin",
-            "turns": 1,
-            "iterations": result.iterations,
-            "terminal_mode": result.terminal_mode,
-            # The host limit or llmcore stop signal behind terminal_mode.
-            "termination_reason": reason,
-            "tokens_used": usage["total_tokens"] if usage else await _tokens_used(llmcore, session_id),
-            **({"usage": usage} if usage else {}),
-            "tool_calls": result.tool_calls,
-            **({"required_check": verification} if verification is not None else {}),
-        }
-        if not response:
-            payload["error"] = interrupted
-            if failure:
-                payload["provider_failure"] = failure
-        completed_code = _emit_headless(payload, output_format, stream)
-    elif not response:
+        payload["error"] = interrupted
+        if failure:
+            payload["provider_failure"] = failure
+        _emit_headless(payload, output_format, stream)
+    else:
         print(interrupted, file=sys.stderr)
         if failure:
             from wairu.sessions.provider_failure import format_provider_failure
 
             print(format_provider_failure(failure), file=sys.stderr)
-    else:
-        completed_code = _emit_headless({"response": response, "engine": "darwin", "required_check": verification},
-                                        output_format, stream)
     failure_code = 130 if reason == "operator_interrupt" else EXIT_FATAL
-    return True, completed_code if response else failure_code
+    return True, failure_code
 
 
 def _resolve_prompt(prompt: str) -> str:
@@ -2297,6 +2362,8 @@ async def _create_llmcore(
     key_from_dotenv: tuple[Path, str] | None = None,
     saved_scope: str | None = None,
     expected_key_destination: str | None = None,
+    validate_config: Callable[[Any], None] | None = None,
+    disable_warm_up: bool = False,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
 
@@ -2322,6 +2389,8 @@ async def _create_llmcore(
         config_overrides["llmcore.default_provider"] = provider
     if model:
         config_overrides["llmcore.default_model"] = model
+    if disable_warm_up:
+        config_overrides.update({"llmcore.provider_warm_up_enabled": False, "llmcore.embedding_warm_up_enabled": False})
 
     keys = None
     resolved_bindings = {}
@@ -2342,6 +2411,7 @@ async def _create_llmcore(
             grimoire_instance=grimoire_instance,
             **llmcore_credential_options(LLMCore.create, session_keys=keys, resolved_bindings=resolved_bindings),
             **dotenv_options,
+            **({"validate_config": validate_config} if validate_config is not None else {}),
             **({"defer_grimoire_rune_requirement": defer_grimoire_rune_requirement}
                if defer_grimoire_rune_requirement is not None else {}),
         )

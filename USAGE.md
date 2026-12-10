@@ -13087,8 +13087,8 @@ remaining cycle time and the configured shell timeout. It uses no extra
 Darwin model request. When the model answered, a failed, denied,
 inconsistent or missing verifier yields exit code 9. The `required_check`
 result reports the observed shell outcome. Use `--trace-file` to retain
-the tool timing and approval evidence. Recorded verification and
-`--resume-turn` use Lite.
+the tool timing and approval evidence. Add `--record-turn` to keep the
+Darwin turn in the local journal.
 
 To give Darwin time to repair a failed check within the same turn, add this
 to the launch profile.
@@ -13106,6 +13106,22 @@ The final verifier still runs against the resulting workspace. JSONL emits
 `check.checkpoint_result`, and `required_check.checkpoint` preserves the
 earlier outcome separately from the terminal result. Set the iteration
 threshold to `0` for terminal verification alone.
+
+#### Resume a recorded headless Darwin turn
+
+```sh
+wairu --engine darwin --record-turn -p "Fix and verify this change" \
+  --allowed-tools patch_file,run_command --require-check "python -m pytest -q"
+wairu turn show TURN_ID
+wairu --resume-turn TURN_ID --output-format jsonl
+```
+
+Resume uses the original task, route, approval policy and saved limits. A
+settled edit can supply recovery context and is protected from an identical
+tool invocation. If a provider attempt has no confirmed outcome, the error
+identifies the attempt number to pass with `--retry-provider-at`. A verifier
+left in flight stays unconfirmed. The saved answer and verifier verdict can
+be replayed offline after completion.
 
 New headless Lite turns that combine `--require-edit` and
 `--require-check` reserve the last round for the verifier when there are

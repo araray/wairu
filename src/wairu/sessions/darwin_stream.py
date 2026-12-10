@@ -931,6 +931,7 @@ def build_darwin_tool_handler(
     approval: Optional[ApprovalStrategy] = None,
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
+    track_effect: Callable[[], bool] | None = None,
 ) -> Callable[..., Awaitable[Any]]:
     """Build THE llmcore implementation for one bridged Wairu tool (W4).
 
@@ -1030,6 +1031,8 @@ def build_darwin_tool_handler(
             raise
         arguments = deepcopy(arguments)
         effects = usage.effects if usage is not None and not idempotent else None
+        if effects is not None and track_effect is not None and not track_effect():
+            effects = None
         if effects is not None:
             effects.check(name, arguments)
 

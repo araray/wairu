@@ -54,7 +54,13 @@ def attach_turn(
 def list_turns(limit: int = typer.Option(50, min=1, max=500)) -> None:
     """Show recent turn IDs, newest first."""
     try:
-        rows = default_journal().streams(str(Path.cwd().resolve()), "coding", limit=limit)
+        from wairu.sessions.darwin_recording import DARWIN_RECORDING
+
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        rows = journal.streams(workspace, "coding", limit=limit)
+        rows.extend({**row, "engine": "darwin"} for row in journal.streams(workspace, DARWIN_RECORDING, limit=limit))
+        rows.sort(key=lambda row: row["created"], reverse=True)
+        rows = rows[:limit]
     except (FileNotFoundError, UninitializedJournal):
         rows = []
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -97,6 +103,17 @@ def turn_text(
 def show_turn(turn_id: str, events: bool = False) -> None:
     """Show committed call states. Include private prompt and tool content with --events."""
     try:
+        from wairu.sessions.darwin_recording import find_darwin_recording
+
+        if (darwin := find_darwin_recording(turn_id)) is not None:
+            writer = darwin.writer
+            if events:
+                report = list(writer.journal.replay(writer.workspace, writer.category, writer.id))
+            else:
+                darwin.load()
+                report = darwin.status()
+            typer.echo(json.dumps(report, ensure_ascii=False))
+            return
         turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
         if events:
             rows = list(turn.journal.replay(turn.workspace, turn.category, turn.id))

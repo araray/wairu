@@ -43,12 +43,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
+    from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
@@ -130,6 +132,7 @@ async def run_headless_darwin_turn(
     initial_context: str = "",
     inline_images: Sequence[dict[str, Any]] = (),
     required_check: DarwinCompletionCheck | None = None,
+    recording: DarwinRecording | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -216,7 +219,7 @@ async def run_headless_darwin_turn(
     if ((initial_context or required_check is not None)
             and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
         raise DarwinUnavailable("The installed llmcore cannot carry workspace instructions into Darwin decisions")
-    if limits and not model_calls_wrapped:
+    if (limits or recording is not None) and not model_calls_wrapped:
         raise DarwinUnavailable("llmcore cognitive-cycle model admission unavailable")
     if inline_images and not model_calls_wrapped:
         raise DarwinUnavailable("llmcore cognitive-cycle image admission unavailable")
@@ -230,7 +233,34 @@ async def run_headless_darwin_turn(
             raise DarwinUnavailable("The required check needs the local native shell")
         initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
-    executed: list[dict[str, Any]] = []
+    effects = attempts = None
+    earlier = recording.extra if recording is not None else {}
+    executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
+    if recording is not None:
+        from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+        from wairu.sessions.darwin_stream import darwin_tool_metadata
+        from wairu.sessions.journal import contract_digest
+        from wairu.sessions.tool_dispatch import tool_argument_schema
+
+        runtime = contract_digest({"agents": llmcore.config.get("agents", {}), "tools": [
+            {"name": tool.name, "schema": tool_argument_schema(tool), "authority": darwin_tool_metadata(tool),
+             "idempotent": tool.idempotent}
+            for tool in tools
+        ]})
+        if earlier.get("runtime", runtime) != runtime:
+            raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
+        effects = DarwinEffectCheckpoint(recording, recording.writer.workspace, session_id)
+        if "runtime" not in earlier:
+            await recording.checkpoint(session_id=session_id, extra={"runtime": runtime})
+        if "darwin_effect" in earlier:
+            recovered = await effects.restore(earlier)
+            initial_context = "\n\n".join(filter(None, (initial_context, recovered)))
+        attempts = recording.model_attempts()
+        if recording.retry_provider_at is not None:
+            await recording.checkpoint(session_id=session_id, extra={"authorized_provider_retry": recording.retry_provider_at})
+        if required_check is not None:
+            required_check.report.update(earlier.get("check_report", {}))
+            initial_context = "\n\n".join(filter(None, (initial_context, earlier.get("check_feedback"))))
 
     def publish(outcome):
         executed.append(outcome)
@@ -247,6 +277,15 @@ async def run_headless_darwin_turn(
         approved = await _invoke_policy_approval(approval_callback, tool_def, arguments)
         if not approved:
             raise PermissionError(f"Tool '{tool_def.name}' denied by approval policy")
+        if recording is not None:
+            from wairu.sessions.coding_receipts import local_edit
+            from wairu.sessions.mutation_preview import compute_mutation_preview
+
+            if local_edit(tool_def):
+                preview = await asyncio.to_thread(compute_mutation_preview, tool_def.name, arguments, definition=tool_def)
+                if preview is None:
+                    raise PermissionError(f"Tool '{tool_def.name}' has no verifiable edit preview.")
+                return preview
 
     def make_handler(tool_def: Any) -> Any:
         """Bridged llmcore implementation for one Wairu tool.
@@ -267,6 +306,7 @@ async def run_headless_darwin_turn(
             moderation=lambda: moderation,
             approval=_policy_approval_strategy,
             on_outcome=publish,
+            track_effect=(lambda: not required_check.active) if required_check is not None and tool_def is verifier else None,
         )
 
     if tools:
@@ -281,19 +321,30 @@ async def run_headless_darwin_turn(
         logger.info("Headless Darwin: bridged %d tool(s)", count)
 
     try:
-        from wairu.sessions.darwin_state import WairuDarwinState
+        from wairu.sessions.darwin_state import WairuDarwinState, bind_darwin_state
 
-        state = WairuDarwinState(goal=prompt, session_id=session_id, context=initial_context)
+        if snapshot := earlier.get("state"):
+            state = bind_darwin_state(WairuDarwinState.from_resume_snapshot(snapshot), goal=prompt, session_id=session_id)
+            state.goal, state.context = prompt, initial_context
+            state.invalidate_workspace_reads()
+        else:
+            state = WairuDarwinState(goal=prompt, session_id=session_id, context=initial_context)
     except Exception as e:
         raise DarwinUnavailable("llmcore EnhancedAgentState unavailable") from e
 
-    iterations = 0
+    prior_iterations = earlier.get("iteration", 0)
+    iterations = prior_iterations
+    if iterations >= max_iterations and not state.final_answer:
+        return DarwinHeadlessResult("", iterations, "interrupted", termination_reason="max_iterations")
     final_error: Optional[str] = None
     final_reason: Optional[str] = None
     host_stop: str | None = None
     stream_failed = False
     clock = asyncio.get_running_loop().time
-    deadline = clock() + limits.timeout_seconds if limits and limits.timeout_seconds is not None else None
+    timeout = limits.timeout_seconds if limits is not None else None
+    if recording is not None and recording.opening.get("deadline") is not None:
+        timeout = max(0, recording.opening["deadline"] - time.time())
+    deadline = clock() + timeout if timeout is not None else None
 
     def check_deadline() -> float | None:
         if deadline is None:
@@ -303,10 +354,12 @@ async def run_headless_darwin_turn(
             raise DarwinStop("deadline")
         return remaining
 
+    model_capacity = limits.max_model_attempts if limits else None
+    if attempts is not None and model_capacity is not None:
+        model_capacity = max(0, model_capacity - attempts.started)
     usage = DarwinUsage(
         trace=trace, admission=check_deadline if deadline is not None else None,
-        max_model_attempts=limits.max_model_attempts if limits else None,
-        inline_images=inline_images,
+        max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
     )
     convergence = getattr(getattr(cognitive_cycle_of(manager), "agents_config", None), "convergence", None)
     finalize_reserve = getattr(convergence, "finalize_when_remaining", 0)
@@ -315,24 +368,45 @@ async def run_headless_darwin_turn(
         checkpoint_room = max(checkpoint_room, finalize_reserve + 1)
 
     async def verify_before_publish(update: dict[str, Any]) -> None:
-        if update["is_final"]:
+        iteration = prior_iterations + update["darwin_iteration"]
+        if recording is not None:
+            snapshot = state.to_resume_snapshot(max_iterations=5, max_string_chars=4000, max_observation_chars=4000)
             if state.final_answer:
-                await required_check.run(manager._tool_manager, session_id)
+                snapshot["final_answer"] = state.final_answer
+            await recording.checkpoint(session_id=session_id, extra={
+                "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
+                "final_ready": bool(update["is_final"] and state.final_answer),
+            })
+        if required_check is None:
             return
-        iteration = update["darwin_iteration"]
+        if update["is_final"]:
+            if state.final_answer and not earlier.get("terminal_verified"):
+                await verify(None)
+            return
         remaining = max_iterations - iteration
         if (update["status"] == "in_progress" and remaining >= checkpoint_room and usage.has_model_capacity(2)
                 and required_check.checkpoint_due(iteration)):
-            feedback = await required_check.run(manager._tool_manager, session_id, iteration=iteration)
+            feedback = await verify(iteration)
             state.invalidate_workspace_reads()
             state.context = "\n\n".join(filter(None, (state.context, feedback)))
+
+    async def verify(iteration: int | None) -> str:
+        if recording is not None:
+            await recording.checkpoint(session_id=session_id, extra={"pending_verifier": True})
+        feedback = await required_check.run(manager._tool_manager, session_id, iteration=iteration)
+        if recording is not None:
+            await recording.checkpoint(session_id=session_id, extra={
+                "pending_verifier": False, "check_report": dict(required_check.report), "tool_calls": list(executed),
+                **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
+            })
+        return feedback
 
     updates = stream_cognitive_updates(
         manager,
         agent_state=state,
         session_id=session_id,
         goal=prompt,
-        max_iterations=max_iterations,
+        max_iterations=max(1, max_iterations - prior_iterations),
         provider=provider,
         model=model,
         skip_validation=skip_validation,
@@ -340,13 +414,13 @@ async def run_headless_darwin_turn(
         listed_effort=listed_effort,
         pin_route=pin_route,
         usage=usage,
-        before_publish=verify_before_publish if required_check is not None else None,
+        before_publish=verify_before_publish if required_check is not None or recording is not None else None,
     )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:
         async with cycle_timeout, aclosing(updates):
             async for update in updates:
-                iterations = max(iterations, int(update.get("darwin_iteration", 0) or 0))
+                iterations = max(iterations, prior_iterations + int(update.get("darwin_iteration", 0) or 0))
                 if update.get("is_final"):
                     final_error = update.get("error")
                     final_reason = update.get("termination_reason") or final_reason
@@ -385,7 +459,7 @@ async def run_headless_darwin_turn(
         termination_reason=_reason_text(reason),
         tool_calls=executed,
         error=final_error,
-        usage=usage.summary(),
+        usage=recording.usage_summary() if recording is not None else usage.summary(),
         provider_failure=usage.failure if not answer else None,
         required_check=required_check.report if required_check is not None else None,
     )

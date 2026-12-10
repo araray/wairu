@@ -297,7 +297,7 @@ def main_callback(
         False, "--context-text", help="Include prepared message excerpts in --preview-context.",
     ),
     record_turn: bool = typer.Option(
-        False, "--record-turn", help="Run a recoverable lite coding turn and print its ID on stderr."
+        False, "--record-turn", help="Record a recoverable headless coding turn and print its ID on stderr."
     ),
     pin_task: bool = typer.Option(False, "--pin-task", help="Keep the initial headless task in later native requests."),
     allow_steering: bool = typer.Option(False, "--allow-steering", help="Accept operator corrections during a recorded headless turn."),
