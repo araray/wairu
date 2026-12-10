@@ -51,7 +51,7 @@ from wairu.sessions.stream_idle import DEFAULT_STREAM_IDLE_SECONDS
 from wairu.sessions.context_retry_evidence import record_context_rejection
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
+from functools import partial, wraps
 from itertools import chain, groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Optional
@@ -524,6 +524,13 @@ def tool_role_mode_from_config(section: Any) -> str:
         return value
     logger.warning("[wairu.protocol] tool_role=%r not recognized — using 'auto'", value)
     return "auto"
+
+
+def keep_coding_journal_open_from_config(section: Any) -> bool:
+    value = section.get("keep_journal_open", True) if isinstance(section, dict) else True
+    if type(value) is not bool:
+        raise ValueError("Set wairu.protocol.keep_journal_open to true or false")
+    return value
 
 
 def _callback_accepts_context(callback: Callable[..., Any]) -> bool:
@@ -2295,6 +2302,18 @@ def direct_output_token_options(llmcore, instance, model, output_limit, *, reaso
     return options
 
 
+def _retain_coding_journal(function):
+    @wraps(function)
+    async def run(dispatcher, *args, **kwargs):
+        receipts = kwargs.get("receipts")
+        if receipts is None or receipts.stream_category != "coding":
+            return await function(dispatcher, *args, **kwargs)
+        async with receipts.journal.retain_wal(enabled=dispatcher._keep_coding_journal_open):
+            return await function(dispatcher, *args, **kwargs)
+
+    return run
+
+
 class ToolDispatcher:
     """Reusable ReAct-style tool-dispatch loop shared by fly and REPL modes.
 
@@ -2434,6 +2453,7 @@ class ToolDispatcher:
         coding_loop: bool = False,
         stream_tools: bool = False,
         stream_idle_seconds: float | None = DEFAULT_STREAM_IDLE_SECONDS,
+        keep_coding_journal_open: bool = True,
         tool_schema_budget: int = 0,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         tool_limit_synthesis: bool = False,
@@ -2465,6 +2485,7 @@ class ToolDispatcher:
         self._skilldocs = skilldocs
         self._tool_inventory_sources = tool_inventory_sources
         self._detached_review_check = detached_review_check
+        self._keep_coding_journal_open = keep_coding_journal_open
         self._observe_result_ids: tuple[str, ...] = ()
         self._suppress_model_text = False
         self._tool_proposal_validator = None
@@ -3354,6 +3375,7 @@ class ToolDispatcher:
         return await enroll_program_profile(host) if host else None
 
     @scoped_spec_turn
+    @_retain_coding_journal
     async def run_turn(
         self,
         message: str,

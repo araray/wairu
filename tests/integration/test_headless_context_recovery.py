@@ -26,6 +26,65 @@ from wairu.sessions.journal import JournalWriter
 routes = sdk_routes
 
 
+@pytest.mark.parametrize("keep_open", [None, False], ids=["default", "disabled"])
+def test_recorded_lite_retains_wal_during_model_calls(tmp_path, keep_open):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    observed = []
+    marker = tmp_path / "retention-active"
+    probe = """\
+from contextlib import asynccontextmanager
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import SessionJournal
+
+original = SessionJournal.retain_wal
+
+@asynccontextmanager
+async def track(self, *, enabled=True):
+    async with original(self, enabled=enabled):
+        if enabled:
+            active = Path("retention-active")
+            active.touch()
+            try:
+                yield
+            finally:
+                active.unlink()
+        else:
+            yield
+
+SessionJournal.retain_wal = track
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            observed.append(marker.is_file())
+            return "Inspection complete."
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if keep_open is False:
+            with Path(flags[1]).open("a") as profile:
+                profile.write("keep_journal_open=false\n")
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-B", "-c", probe, *flags], env, tmp_path, 40
+        )
+
+    assert (code, expired) == (0, False), (stdout, stderr)
+    assert observed == [keep_open is not False] and not script.failures
+    assert not marker.exists()
+    [turn] = journal.streams(str(tmp_path), "coding")
+    assert journal.events(str(tmp_path), "coding", turn["id"])[-1]["kind"] == "turn.closed"
+
+
 @pytest.mark.parametrize(("text", "finish", "cut"), [
     ("The inspection is complete.", "stop", False),
     ("I inspected the first", "length", False),

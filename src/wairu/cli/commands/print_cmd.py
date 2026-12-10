@@ -145,6 +145,7 @@ from wairu.sessions.tool_dispatch import (
     ToolTurnResult,
     coding_loop_from_config,
     direct_output_token_options,
+    keep_coding_journal_open_from_config,
     native_tool_feedback_supported,
     supports_retry_read_timeout,
     tool_outcome_ok,
@@ -460,6 +461,7 @@ def print_command(
         round_settings = {"max_tool_rounds": tool_round_limit}
     check_fields = {}
     try:
+        keep_coding_journal_open = keep_coding_journal_open_from_config(protocol_section)
         offload_policy = offload_shell_feedback_from_config(protocol_section)
         offload_shell_feedback = record_turn and offload_policy
         offload_file_feedback = record_turn and resume_turn is None and offload_file_feedback_from_config(protocol_section)
@@ -1044,6 +1046,7 @@ def print_command(
                 coding_loop=journaled or coding_loop_from_config(protocol_section, schema_budget=tool_schema_budget),
                 **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
                 stream_idle_seconds=stream_idle_seconds,
+                keep_coding_journal_open=keep_coding_journal_open,
                 **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
                 **({"receipts": receipts} if receipts else {}),
                 **({"request_guidance": workspace_instructions["text"]}
@@ -1285,6 +1288,7 @@ async def _run_headless(
     council_settings: dict | None = None,
     coordination_settings: dict | None = None,
     retry_timeout: tuple[int, int] | None = None,
+    keep_coding_journal_open: bool = True,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -1549,6 +1553,7 @@ async def _run_headless(
             tool_limit_synthesis=True,
             stream_tools=bool(stream and receipts and receipts.opened.get("output_limit_redraft")),
             stream_idle_seconds=stream_idle_seconds,
+            keep_coding_journal_open=keep_coding_journal_open,
             **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
             **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
             **({"on_tool_activity": partial(stream.tool_activity, progress_only=receipts is not None)} if stream else {}),

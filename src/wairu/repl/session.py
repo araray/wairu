@@ -91,6 +91,7 @@ from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     coding_loop_from_config,
+    keep_coding_journal_open_from_config,
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
@@ -3134,6 +3135,7 @@ class REPLSession:
                 hooks=self._hook_runner,
                 # R-2: [wairu.protocol] tool_role guard ("auto" default).
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
+                keep_coding_journal_open=keep_coding_journal_open_from_config(self._wairu_config_section("protocol")),
                 coding_loop=self._record_coding_turns or coding_loop_from_config(
                     self._wairu_config_section("protocol"), schema_budget=self.tool_schema_budget,
                 ),

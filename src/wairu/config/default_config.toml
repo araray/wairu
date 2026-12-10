@@ -233,6 +233,10 @@ tool_role = "auto"
 # has no tools. "legacy" preserves the original feedback-only request.
 tool_loop = "coding"
 
+# Keep one idle connection open during a recorded Lite coding turn. Each
+# transaction still commits independently with full SQLite durability.
+# keep_journal_open = true
+
 # Recorded direct streams stop being live once the model stops sending
 # reasoning, text, tool-call or usage chunks. After this many seconds of
 # no model progress, a stalled recorded stream is closed and the turn
