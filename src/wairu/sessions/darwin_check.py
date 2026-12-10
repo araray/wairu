@@ -38,6 +38,8 @@ class DarwinCompletionCheck:
         self.diagnostic_bytes = diagnostic_bytes
         self._on_checkpoint = on_checkpoint
         self._active_report: dict | None = None
+        self._before_effect: Callable[[], Awaitable[None]] | None = None
+        self._effect_admitted = False
         self._verifier = None
         self.report = {"status": "missing", "command_sha256": contract_digest({"command": arguments["command"]})}
         if after:
@@ -51,13 +53,14 @@ class DarwinCompletionCheck:
     def active(self) -> bool:
         return self._active_report is not None
 
-    def bind_native_shell(self, tools) -> None:
+    def bind_native_shell(self, tools):
         from wairu.sessions.tool_dispatch import _is_builtin_shell
 
         self._verifier = next((tool for tool in tools if tool.name == "run_command" and _is_builtin_shell(tool)
                                and tool.execution_target != "remote" and tool.requires_approval), None)
         if self._verifier is None:
             raise ValueError("The required check needs the local native shell with approval enabled.")
+        return self._verifier
 
     def guard_invocation(self, tool, arguments: dict) -> None:
         if tool.name != "run_command":
@@ -77,11 +80,17 @@ class DarwinCompletionCheck:
             f"{json.dumps(self.arguments)}"
         )
 
-    def observe_outcome(self, outcome: dict) -> None:
+    async def admit_effect(self) -> None:
+        if not self._effect_admitted:
+            if self._before_effect is not None:
+                await self._before_effect()
+            self._effect_admitted = True
+
+    def observe_outcome(self, outcome: dict, *, denied: bool) -> None:
         if self._active_report is None or outcome["name"] != "run_command":
             return
         if not outcome["approved"]:
-            self._active_report["status"] = "denied"
+            self._active_report["status"] = "denied" if denied else "blocked"
         elif outcome.get("state") == "blocked":
             self._active_report["status"] = "blocked"
 
@@ -90,6 +99,7 @@ class DarwinCompletionCheck:
 
     async def run(
         self, tool_manager, session_id: str, *, iteration: int | None = None,
+        before_effect: Callable[[], Awaitable[None]] | None = None,
         on_exit: Callable[[dict, str], Awaitable[None]] | None = None,
     ) -> str:
         from llmcore.models import ToolCall
@@ -124,6 +134,8 @@ class DarwinCompletionCheck:
             )
 
         self._active_report = report
+        self._before_effect = before_effect
+        self._effect_admitted = False
         report["status"] = "unconfirmed"
         token = shell_exit_receipt.set(settled)
         cwd_token = shell_execution_cwd.set(self.workspace)
@@ -136,8 +148,50 @@ class DarwinCompletionCheck:
             shell_execution_cwd.reset(cwd_token)
             shell_exit_receipt.reset(token)
             self._active_report = None
+            self._before_effect = None
         if iteration is None:
             return ""
         if self._on_checkpoint is not None:
             self._on_checkpoint(**report)
         return feedback()
+
+    async def run_recorded(
+        self, tool_manager, session_id: str, *, checkpoint: Callable[[dict], Awaitable[None]],
+        tool_calls: list[dict], iteration: int | None = None,
+    ) -> str:
+        """Save evidence before entering an effect and again at a native exit."""
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        pending = False
+
+        async def save(data: dict) -> None:
+            try:
+                await checkpoint(data)
+            except Exception as exc:
+                raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin verifier receipt.") from exc
+
+        async def save_verdict(feedback: str, observed_calls: list[dict]) -> None:
+            await save({
+                "pending_verifier": False, "check_report": dict(self.report), "tool_calls": observed_calls,
+                **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
+            })
+
+        async def admit_effect() -> None:
+            nonlocal pending
+            await save({"pending_verifier": True})
+            pending = True
+
+        async def record_exit(outcome: dict, feedback: str) -> None:
+            # Persist before observational hooks or result callbacks can interrupt the turn.
+            await save_verdict(feedback, [*tool_calls, outcome])
+
+        feedback = await self.run(
+            tool_manager, session_id, iteration=iteration, before_effect=admit_effect, on_exit=record_exit,
+        )
+        status = self.report if iteration is None else self.report["checkpoint"]
+        if status["status"] == "unconfirmed" and pending:
+            raise DarwinStop("effect_outcome_unknown", "The recorded Darwin verifier has an unknown outcome.")
+        if "exit_code" not in status:
+            # Approval denial and a policy block can settle without a local exit.
+            await save_verdict(feedback, list(tool_calls))
+        return feedback

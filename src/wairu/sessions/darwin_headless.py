@@ -396,28 +396,12 @@ async def run_headless_darwin_turn(
         if recording is None:
             return await required_check.run(manager._tool_manager, session_id, iteration=iteration)
 
-        async def save_verdict(feedback: str, tool_calls: list[dict]) -> None:
-            try:
-                await recording.checkpoint(session_id=session_id, extra={
-                    "pending_verifier": False, "check_report": dict(required_check.report), "tool_calls": tool_calls,
-                    **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
-                })
-            except Exception as exc:
-                raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin verifier outcome.") from exc
+        async def checkpoint(extra: dict) -> None:
+            await recording.checkpoint(session_id=session_id, extra=extra)
 
-        async def record_exit(outcome: dict, feedback: str) -> None:
-            # A crash during the tool's post-hook or callback must not lose the exit.
-            await save_verdict(feedback, [*executed, outcome])
-
-        await recording.checkpoint(session_id=session_id, extra={"pending_verifier": True})
-        feedback = await required_check.run(manager._tool_manager, session_id, iteration=iteration, on_exit=record_exit)
-        if earlier.get("pending_verifier"):
-            status = required_check.report if iteration is None else required_check.report["checkpoint"]
-            if status["status"] == "unconfirmed":
-                raise DarwinStop("effect_outcome_unknown", "The recorded Darwin verifier has an unknown outcome.")
-            # A policy denial or a local block ends before a native shell exit.
-            await save_verdict(feedback, list(executed))
-        return feedback
+        return await required_check.run_recorded(
+            manager._tool_manager, session_id, iteration=iteration, checkpoint=checkpoint, tool_calls=executed,
+        )
 
     updates = stream_cognitive_updates(
         manager,

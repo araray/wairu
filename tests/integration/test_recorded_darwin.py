@@ -465,6 +465,56 @@ def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_
     assert ledger.read_text() == "verified\n"
 
 
+def test_recorded_darwin_can_review_verifier_again_before_the_shell_starts(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger = tmp_path / "invocations"
+    barrier = tmp_path / "waiting-for-approval"
+    (tmp_path / "verify.py").write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print('verified', file=log)\n"
+    )
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions import darwin_headless
+
+async def wait_for_approval(callback, tool, arguments):
+    assert tool.name == "run_command"
+    Path({str(barrier)!r}).touch()
+    await asyncio.sleep(30)
+
+darwin_headless._invoke_policy_approval = wait_for_approval
+main()
+"""]
+    provider = Script()
+    provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
+                                    else "Final Answer: Ready for verification.")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        turn = cut(workspace, env, profile, [
+            "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+            "--require-check", f"{sys.executable} -B ../verify.py", "-p", "Answer the fixture.",
+        ], barrier.is_file, cli=launcher)
+        assert not ledger.exists()
+        before = len(provider.requests)
+        inspected = invoke(workspace, env, profile, "turn", "show", turn)
+        assert inspected.returncode == 0, inspected.stderr
+        saved = json.loads(inspected.stdout)
+        assert saved["state"] == "open" and saved["pending_verifier"] is False
+        assert saved["required_check"] is None
+
+        recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+        payload = json.loads(recovered.stdout)
+        assert payload["response"] == "Ready for verification."
+        assert payload["required_check"]["status"] == "passed"
+        assert payload["usage"]["model_attempts"] == before == len(provider.requests)
+        assert ledger.read_text().splitlines() == ["verified"]
+        assert not provider.failures
+
+
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_path, exit_code):
     workspace = tmp_path / "checkout"

@@ -954,7 +954,7 @@ def _emit_outcome(
         if unconfirmed:
             outcome["state"] = "unconfirmed"
         if check is not None:
-            check.observe_outcome(outcome)
+            check.observe_outcome(outcome, denied=denied)
         if on_outcome is not None:
             on_outcome(outcome)
     except Exception as exc:  # pragma: no cover - telemetry must not kill tools
@@ -1142,13 +1142,17 @@ def build_darwin_tool_handler(
                 _emit_outcome(on_outcome, name, False, False, denied=True)
                 raise
         effects = usage.effects if usage is not None and not idempotent else None
-        if check is not None and check.active and name == "run_command":
+        active_check = check if check is not None and check.active and name == "run_command" else None
+        if active_check is not None:
             effects = None
         if effects is not None:
             effects.check(name, arguments)
 
         # Run the local guard before remote moderation or an approval.
         runner = hooks() if hooks is not None else None
+        if active_check is not None and getattr(runner, "has_pre_tool", False):
+            # A configured pre-tool hook can have effects before shell review.
+            await active_check.admit_effect()
         pre_tool = await check_pre_tool_hook(runner, name, risk, deepcopy(arguments)) if runner is not None else None
         if pre_tool is not None and not pre_tool.allowed:
             _emit_outcome(on_outcome, name, False, False, hook=pre_tool.trace_fields("pre_tool"))
@@ -1194,6 +1198,8 @@ def build_darwin_tool_handler(
         require_authority()
         if usage is not None:
             usage.admit()
+        if active_check is not None:
+            await active_check.admit_effect()
         receipt = None
         if effects is not None:
             tool_hooks = runner is not None and (getattr(runner, "has_pre_tool", False)
