@@ -33,6 +33,7 @@ class FindingCitationRequired(ValueError):
 
 
 def require_consultation_packet(packet, digest, seats=None, *, require_source_citations=False, conversation=None):
+    from wairu.sessions.council_dialogue import DIALOGUE_SCHEMA, verify_dialogue_entries
     from wairu.sessions.council_sources import GIT_SCHEMA, WORKSPACE_SCHEMA, verify_research_packet
     from wairu.sessions.council_swarm_draft import DRAFT_SCHEMAS, require_foreground_draft_packet
     from wairu.sessions.journal import contract_digest
@@ -45,7 +46,7 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
         fields.add("draft")
     if isinstance(packet, dict) and packet.get("research") is True:
         fields.add("research")
-    if (schema not in (GIT_SCHEMA, WORKSPACE_SCHEMA, RESEARCH_SCHEMA, *DRAFT_SCHEMAS)
+    if (schema not in (GIT_SCHEMA, WORKSPACE_SCHEMA, RESEARCH_SCHEMA, DIALOGUE_SCHEMA, *DRAFT_SCHEMAS)
             or packet.keys() != fields or digest != packet["sha256"]
             or digest != contract_digest({key: value for key, value in packet.items() if key != "sha256"})):
         raise ValueError("The private Council source packet changed or has an unsupported scope")
@@ -74,6 +75,8 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
             if scope := entry["research"].get("conversation_sha256"):
                 if not conversation or scope != conversation_research_digest(conversation):
                     raise ValueError("A research receipt belongs to a different private Council conversation.")
+        if entry.get("origin") == "dialogue" and schema != DIALOGUE_SCHEMA:
+            raise ValueError("Conversation passages require a recorded dialogue grant.")
         if {"first_line", "last_line"} & entry.keys() and (
             type(entry.get("first_line")) is not int or type(entry.get("last_line")) is not int
             or not 0 < entry["first_line"] <= entry["last_line"]
@@ -85,6 +88,8 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
         _verify_workspace_ranked_grants(packet)
     if schema in DRAFT_SCHEMAS:
         require_foreground_draft_packet(packet, conversation)
+    if schema == DIALOGUE_SCHEMA:
+        verify_dialogue_entries(packet, conversation)
     if require_source_citations:
         from wairu.sessions.council_sources import citation_line_fields
 
@@ -328,6 +333,11 @@ def bounded_findings(seats: list[dict], contract: dict, *, redact: bool = True, 
                 if source.get("origin") == "research":
                     finding["source_citation"] = {**citation, **research_passage_reference(source)}
                     continue
+                if source.get("origin") == "dialogue":
+                    from wairu.sessions.council_dialogue import dialogue_reference
+
+                    finding["source_citation"] = {**citation, **dialogue_reference(source)}
+                    continue
                 finding["source_citation"] = {
                     **citation, "path": source["source"],
                     **({"commit": source_packet["commit"]} if source_packet["commit"] else {"revision": source["revision"]}),
@@ -492,7 +502,7 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
                         evidence_ids[key] = len(excerpts) + 1
                         excerpts.append({
                             "evidence_id": evidence_ids[key], "range_id": range_id, **window,
-                            **({"untrusted_content": True} if entry.get("origin") == "research" else {}),
+                            **({"untrusted_content": True} if entry.get("origin") in {"research", "dialogue"} else {}),
                         })
                 if evidence_id := evidence_ids[key]:
                     reference["evidence_id"] = evidence_id
@@ -506,6 +516,7 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
         "Use the shown bytes to assess the finding, identify extrapolation and state what you still need to verify."
     ) if parent_evidence_bytes else ""
     archive_only = packet.get("schema") == RESEARCH_SCHEMA
+    from wairu.sessions.council_dialogue import DIALOGUE_SCHEMA
     from wairu.sessions.council_swarm_draft import (
         DRAFT_SCHEMAS,
         MIXED_DRAFT_SCHEMA,
@@ -514,7 +525,10 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
 
     draft = packet["draft"] if packet.get("schema") in DRAFT_SCHEMAS else None
     mixed_draft = packet["schema"] == MIXED_DRAFT_SCHEMA
-    if packet.get("research"):
+    dialogue = packet["schema"] == DIALOGUE_SCHEMA
+    if dialogue:
+        basis = {"basis": "selected_conversation_exchanges"}
+    elif packet.get("research"):
         basis = {"basis": "selected_mixed_ranges"}
     elif draft:
         basis = {"basis": "verified_swarm_draft", "verification": draft["verification"]}
@@ -526,7 +540,7 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
         basis = {"basis": "selected_research_passages"}
     else:
         basis = {"basis": "selected_git_ranges"} if packet["commit"] else {"basis": "selected_workspace_ranges"}
-    scope_guidance = "" if archive_only else (
+    scope_guidance = "" if archive_only or dialogue else (
         "Selected excerpts cannot establish that a check is absent from the rest of a file. "
         "Verify such claims in the workspace or state that the absence is unverified."
     )
@@ -543,6 +557,8 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
         location_guidance = "Use excerpt_line as the line number within the verified patch. "
     elif archive_only:
         location_guidance = "Use excerpt_line with the matching snapshot, seat and round. "
+    elif dialogue:
+        location_guidance = "Use excerpt_line with the recorded turn, closing sequence, seat and round. "
     else:
         location_guidance = "Use file_line with the matching range path, seat and round. Excerpt_line is local to the range. "
     ranges = []
@@ -571,6 +587,10 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
 def source_range(entry):
     if entry.get("origin") == "research":
         return {**research_passage_reference(entry), "start": entry["start"], "end": entry["end"]}
+    if entry.get("origin") == "dialogue":
+        from wairu.sessions.council_dialogue import dialogue_reference
+
+        return {**dialogue_reference(entry), "start": entry["start"], "end": entry["end"]}
     return {"path": entry["source"], "start": entry["start"], "end": entry["end"],
             **({"revision": entry["revision"]} if entry.get("origin") == "workspace" else {}),
             **({key: entry[key] for key in ("first_line", "last_line")} if "first_line" in entry else {})}

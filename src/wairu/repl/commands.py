@@ -1082,6 +1082,8 @@ class REPLCommandHandler:
         for exchange in page["exchanges"]:
             title = f"{exchange['engine']} · {exchange['answered_at']} · {exchange['turn_id']}"
             console.print(Text(title, style="bold"))
+            if action == "read":
+                console.print(Text(f"Council source · {exchange['turn_id']}@{exchange['sequence']}", style="dim"))
             for role, label in (("user", "User"), ("assistant", "Assistant")):
                 safe = _escape_terminal_controls(exchange[role])
                 console.print(Text(f"{label}\n{safe}"))

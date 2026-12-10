@@ -251,6 +251,10 @@ class LocalCouncilConsult:
 
                 def review_source(entry_id):
                     entry = packet["entries"][entry_id]
+                    if entry.get("origin") == "dialogue":
+                        from wairu.sessions.council_dialogue import dialogue_reference
+
+                        return {**dialogue_reference(entry), **{key: entry[key] for key in fields}}
                     lines = (packet["schema"] == MIXED_DRAFT_SCHEMA and "first_line" in entry)
                     return {
                         **{key: entry[key] for key in fields},

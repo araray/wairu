@@ -6273,6 +6273,21 @@ The worker receipt remains scoped to the conversation that launched
 the Swarm. The seat sees the admitted excerpts and their provenance.
 Wairu keeps the private batch, turn and result coordinates in the journal.
 
+To give a private Council seat a settled exchange from the same
+conversation, use `/history find PHRASE` to locate it and `/history read
+TURN` to copy its Council source selector. Use a separate consultation
+grant for conversation exchanges.
+
+```text
+/council tool on release --budget ID --consultation --cite-dialogue 'analyst=TURN@CLOSING_SEQUENCE'
+```
+
+Repeat the flag for each seat and exchange. The selected seats see the
+saved questions and answers as numbered evidence. A finding cites the
+exact turn, closing sequence and excerpt line. The grant keeps those
+bytes for Council recovery. A profile can set the same selectors under
+`[wairu.coordination].council_tool_dialogue_receipts`.
+
 A completed writer with a passing draft check can also supply the exact
 patch to its conversation's private Council. Open `/swarm result BATCH MEMBER`
 and copy the verified draft selector from the first page.

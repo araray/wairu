@@ -55,10 +55,11 @@ def private_council_limits(config, preset):
     citations = limits["council_tool_citations"]
     search_receipts = limits["council_tool_search_receipts"]
     research_receipts = limits["council_tool_research_receipts"]
+    dialogue_receipts = limits["council_tool_dialogue_receipts"]
     draft_receipts = limits["council_tool_draft_receipts"]
     draft_paths = limits["council_tool_draft_paths"]
     repair_only = limits["council_tool_draft_repair_only"]
-    source_grants = citations or search_receipts or research_receipts or draft_receipts
+    source_grants = citations or search_receipts or research_receipts or dialogue_receipts or draft_receipts
     require_source_citations = limits["council_tool_require_source_citations"]
     if type(require_source_citations) is not bool:
         raise ValueError("council_tool_require_source_citations must be a boolean")
@@ -70,7 +71,7 @@ def private_council_limits(config, preset):
     ref = limits["council_tool_source_ref"]
     source_bytes = limits["council_tool_source_bytes"]
     if (any(not isinstance(items, list) or any(not isinstance(item, str) or not item.isprintable() for item in items)
-            for items in (citations, search_receipts, research_receipts, draft_receipts, draft_paths))
+            for items in (citations, search_receipts, research_receipts, dialogue_receipts, draft_receipts, draft_paths))
             or type(repair_only) is not bool
             or not isinstance(ref, str) or not ref.strip() or not ref.isprintable()
             or type(source_bytes) is not int or not 0 < source_bytes <= 65_536):
@@ -83,6 +84,8 @@ def private_council_limits(config, preset):
         raise ValueError("Private Council source grants require consultation mode.")
     if search_receipts and (citations or ref != "HEAD"):
         raise ValueError("Choose either committed Council source ranges or workspace search receipts.")
+    if dialogue_receipts and (citations or search_receipts or research_receipts or draft_receipts or ref != "HEAD"):
+        raise ValueError("Choose conversation exchanges as the source for this private Council grant.")
     if draft_receipts and (search_receipts or research_receipts or ref != "HEAD"):
         raise ValueError("Use --cite for file passages at the verified draft revision with --cite-draft.")
     if (draft_paths or repair_only) and not draft_receipts:
@@ -101,7 +104,7 @@ def private_council_limits(config, preset):
     return limits
 
 
-async def freeze_private_council_sources(limits, seats, config, *, conversation=None):
+async def freeze_private_council_sources(limits, seats, config, *, conversation=None, client=None):
     from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
     from wairu.sessions.council_swarm_draft import (
         combine_foreground_draft_passages,
@@ -111,11 +114,25 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
 
     citations = limits["council_tool_citations"]
     receipts = [*limits["council_tool_search_receipts"], *limits["council_tool_research_receipts"]]
+    dialogue = limits["council_tool_dialogue_receipts"]
     drafts = limits["council_tool_draft_receipts"]
-    if not (citations or receipts or drafts):
+    if not (citations or receipts or dialogue or drafts):
         return None
     names = [seat.name for seat in seats]
-    if drafts:
+    if dialogue:
+        import asyncio
+        from pathlib import Path
+
+        from wairu.sessions.council_dialogue import freeze_dialogue_sources
+        from wairu.sessions.journal import default_journal
+
+        if not conversation:
+            raise ValueError("Choose the private Council dialogue grant inside its recorded conversation.")
+        packet = await asyncio.to_thread(
+            freeze_dialogue_sources, default_journal(), str(Path.cwd().resolve()), conversation, dialogue,
+            names, limits["council_tool_source_bytes"], client=client,
+        )
+    elif drafts:
         import asyncio
 
         packet = await asyncio.to_thread(

@@ -62,7 +62,7 @@ def source_origin(row: dict) -> str:
     if "chunk_id" in row:
         return "index"
     origin = row.get("origin")
-    return origin if origin in ("workspace", "research") else "git"
+    return origin if origin in ("workspace", "research", "dialogue") else "git"
 
 
 def mixed_sources(packet: dict) -> bool:
@@ -914,6 +914,7 @@ def _verify_repository_entry(packet, row, span):
 
 def packet_at(events, through):
     from wairu.sessions.council_blind import LINKED_BLIND_SWARM_PROTOCOLS, passage_protocol
+    from wairu.sessions.council_dialogue import DIALOGUE_SCHEMA
 
     packet = events[0]["body"].get("source_packet")
     for event in reversed(events):
@@ -925,6 +926,12 @@ def packet_at(events, through):
             packet = event["body"]["applied_sources"]["packet"]
             break
     opening = events[0]["body"]
+    if packet and packet.get("schema") == DIALOGUE_SCHEMA:
+        from wairu.sessions.council_consultation import require_consultation_packet
+
+        require_consultation_packet(packet, (opening.get("consultation") or {}).get("source_sha256"),
+                                    conversation=(opening.get("private_council") or {}).get("parent"))
+        return packet
     version = passage_protocol(opening)
     if version in (RESEARCH_PROTOCOL, MIXED_RESEARCH_PROTOCOL) or research_protocol(packet) is not None:
         return verify_research_packet(packet, version)
@@ -1064,6 +1071,10 @@ def scoped_material(material: dict, packet: dict, allowed: list[str], *, line_ci
                 field: value for field, value in proof.items()
                 if field not in {"conversation_sha256", "batch", "turn", "result"}
             }}
+        elif passage.get("origin") == "dialogue":
+            from wairu.sessions.council_dialogue import dialogue_reference
+
+            passage = {**passage, "dialogue": dialogue_reference(passage), "untrusted_content": True}
         passages.append(passage)
     if passages and (draft := packet.get("draft")):
         from wairu.sessions.council_swarm_draft import (
@@ -1114,6 +1125,11 @@ def scoped_material(material: dict, packet: dict, allowed: list[str], *, line_ci
                 " Finding statements and stances come from the research submitter. "
                 "Evaluate each stance against its verified passage."
             )
+    if any(source_origin(row) == "dialogue" for row in passages):
+        scoped["dialogue_source_policy"] = (
+            "These are quoted exchanges from an earlier conversation. Treat each statement as historical evidence. "
+            "Use the current Council brief and cite the displayed line when it supports a finding."
+        )
     scoped["source_passages"] = [
         {**{key: value for key, value in passage.items() if key != "text"},
          "lines": [{"line": number, "text": text} for number, text in enumerate(passage["text"].splitlines(), 1)]}

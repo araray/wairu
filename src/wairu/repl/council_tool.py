@@ -94,6 +94,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] "
         f"[--cite-receipt SEAT=RECEIPT#RANK, {RESEARCH_SELECTOR}, {CONVERSATION_RESEARCH_SELECTOR}, "
         f"or {CONVERSATION_SWARM_RESEARCH_SELECTOR}] "
+        "[--cite-dialogue SEAT=TURN@CLOSING_SEQUENCE] "
         "[--cite-draft SEAT=BATCH/MEMBER@GENERATION#RESULT] "
         "[--draft-path SEAT=PATH] [--repair-only] "
         "[--require-source-citations] [--parent-evidence-bytes N], or /council tool off."
@@ -101,6 +102,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     if len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget":
         raise ValueError(usage)
     flags, citations, receipts, drafts, source_ref = set(), [], [], [], None
+    dialogue = []
     draft_paths = []
     parent_evidence_bytes = None
     remaining = iter(arguments[4:])
@@ -112,7 +114,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 parent_evidence_bytes = int(next(remaining, ""))
             except ValueError:
                 raise ValueError("Use --parent-evidence-bytes with a nonnegative integer.") from None
-        elif option in {"--cite", "--cite-receipt", "--cite-draft", "--draft-path"} or (option == "--source-ref" and source_ref is None):
+        elif (option in {"--cite", "--cite-receipt", "--cite-dialogue", "--cite-draft", "--draft-path"}
+              or (option == "--source-ref" and source_ref is None)):
             value = next(remaining, "")
             if not value or value.startswith("--"):
                 raise ValueError(usage)
@@ -120,6 +123,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 citations.append(value)
             elif option == "--cite-receipt":
                 receipts.append(value)
+            elif option == "--cite-dialogue":
+                dialogue.append(value)
             elif option == "--cite-draft":
                 drafts.append(value)
             elif option == "--draft-path":
@@ -164,12 +169,13 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         coordination = {**coordination, "council_tool_require_source_citations": True}
     if parent_evidence_bytes is not None:
         coordination = {**coordination, "council_tool_parent_evidence_bytes": parent_evidence_bytes}
-    if citations or receipts or drafts:
+    if citations or receipts or dialogue or drafts:
         coordination = {
             **coordination,
             "council_tool_citations": citations,
             "council_tool_search_receipts": [spec for spec in receipts if not research_receipt(spec)],
             "council_tool_research_receipts": [spec for spec in receipts if research_receipt(spec)],
+            "council_tool_dialogue_receipts": dialogue,
             "council_tool_draft_receipts": drafts,
             "council_tool_draft_paths": [],
             "council_tool_draft_repair_only": False,
@@ -187,12 +193,16 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         if not coordination.get("council_tool_citations"):
             raise ValueError("Choose source ranges with --cite before choosing a source ref.")
     limits = private_council_limits(coordination, snapshot)
+    if limits["council_tool_dialogue_receipts"] and engine == "lite" and not session._record_coding_turns:
+        raise ValueError("Start Lite with --record-turns to use private Council conversation evidence.")
     max_calls = limits["council_tool_calls"]
     ttl = limits["council_tool_ttl_seconds"]
     seat_seconds = limits["council_tool_seat_seconds"]
     members = [*preset.seats, *([preset.facilitator] if preset.facilitator else [])]
     selector = f"{preset.name}@{snapshot['sha256']}"
-    packet = await freeze_private_council_sources(limits, preset.seats, session.config_path, conversation=source_session)
+    packet = await freeze_private_council_sources(
+        limits, preset.seats, session.config_path, conversation=source_session, client=client,
+    )
 
     def run_options(question, options, consultation=None):
         return {**_consultation_options(session, question, options, budget, selector, seat_seconds, members,
@@ -246,6 +256,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 source_note += " Supporting file ranges are pinned to the passing draft."
         elif limits["council_tool_research_receipts"]:
             source_note = f" Archived web evidence pinned in packet {packet['sha256'][:12]}."
+        elif limits["council_tool_dialogue_receipts"]:
+            source_note = f" Conversation evidence pinned in packet {packet['sha256'][:12]}."
         elif packet["commit"]:
             source_note = f" Committed sources pinned at {packet['commit'][:12]}."
         else:
