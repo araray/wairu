@@ -275,6 +275,7 @@ class TestSubagentRunner:
         ("The repair is blocked.\n\nNEEDS_ESCALATION: A fixture is missing.", False),
         ("The repair is blocked.\n\nNEEDS_ESCALATION", False),
         ("The draft still fails.\n\nNEEDS_ESCALATION: none — resolvable in a next iteration.", False),
+        ("The draft still fails.\n\nNEEDS_ESCALATION: not applicable — the next iteration can finish the edit.", False),
     ])
     async def test_worker_only_escalates_on_a_final_directive(self, first_reply, continues):
         class RepairModel(MockLLMCore):

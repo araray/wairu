@@ -44,6 +44,10 @@ _WORKER_ESCALATION_RE = re.compile(
 )
 _TOOL_LIMIT_ESCALATION_RE = re.compile(
     r"^(?:(?:the )?tool[- ]round limit (?:was |has been )?reached(?:[.!](?:\s|$)|\s*[-–—:]\s*| before\b|$)"
+    r"|not applicable(?:[.!]?$|\s*[-–—:]\s*(?:"
+    r"this is (?:a|the) tool[- ]round cutoff,\s*not a blocker\b|"
+    r"[^.!?]*\bcan (?:be (?:executed|completed|finished)|continue|proceed)"
+    r" in (?:a|the) next (?:iteration|turn)[.!]?$))"
     r"|(?:none|no blocker)(?:[.!]?$|\s*[-–—:]\s*(?:"
     r"this is (?:a|the) tool[- ]round cutoff,\s*not a blocker\b|"
     r"resolvable in (?:a|the) next iteration\b)))",

@@ -1536,11 +1536,16 @@ def test_resume_lite_single_file_edits(tmp_path, case):
     ("Tool round limit reached before edit could be applied.", True, False),
     ("Tool round limit reached — the assigned patch still needs to be applied.", True, False),
     ("None — this is a tool-round cutoff, not a blocker; the next iteration should proceed.", True, False),
+    ("not applicable — the remaining edits are straightforward within the owned files "
+     "and can be executed in the next iteration.", True, False),
     ("Cannot confirm the repair in this response. Need file edit access to add the regression.", True, True),
     ("None of the required credentials is available.", False, False),
+    ("Not applicable until the owner expands the write grant.", False, False),
+    ("Not applicable — the owner still needs to expand the write grant.", False, False),
     ("An owner decision is required.", False, False),
-], ids=["tool-limit", "tool-limit-with-dash", "tool-cutoff-without-blocker", "recover-editor-claim",
-        "missing-prerequisite", "owner-blocker"])
+], ids=["tool-limit", "tool-limit-with-dash", "tool-cutoff-without-blocker", "tool-cutoff-not-applicable",
+        "recover-editor-claim", "missing-prerequisite", "conditional-not-applicable", "conflicting-not-applicable",
+        "owner-blocker"])
 def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path, reason, retry, recover):
     from benchmarks import replacement as fixture
 
