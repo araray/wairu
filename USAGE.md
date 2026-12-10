@@ -13253,6 +13253,24 @@ this context on new turns. Recovery keeps the original context.
 for recorded turns. `/export-md` includes the settled exchanges when
 you reopen the conversation.
 
+Use `/history browse` to page committed exchanges, `/history find PHRASE`
+for a literal search, and `/history read TURN_ID` to inspect one source.
+`/history older TURN_ID [PHRASE]` continues from the cursor in a previous
+page. The local CLI returns the same kind of page as JSON.
+
+```bash
+wairu turn dialogue SESSION_ID "release decision"
+wairu turn dialogue SESSION_ID --turn TURN_ID
+wairu turn dialogue SESSION_ID "release decision" --before CURSOR
+```
+
+Recorded Lite and Darwin can also use `recall_conversation` during an
+ordinary coding turn. It reads the earlier history admitted to that
+turn. The `[wairu.history]` settings `lookup`, `lookup_candidates`,
+`lookup_limit` and `lookup_bytes` control availability, scan size,
+page length and encoded exchange bytes. The owner's `/history` commands
+remain available when the model tool is disabled.
+
 On installations with Semantiscan, a question with distinctive terms
 can recover older exchanges outside the recent window. Include the
 project name, option or setting you want to recall. `turn show` marks
