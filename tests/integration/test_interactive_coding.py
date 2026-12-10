@@ -1489,7 +1489,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
         source.write_text("value = 1\n# owner's note\n")
         with Peer([*command, "--continue"], env, tmp_path, 45, tmp_path / "after.log") as peer:
             peer.terminal(b"fresh approval required")
-            peer.terminal(b"/allow 1")
+            peer.terminal(b"/allow 2")
             latest = _turn(tmp_path, home=home)
             [current] = latest.status()["pending_approvals"]
             assert current["request_id"] != original["request_id"]
@@ -1498,7 +1498,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
                                             original["request_id"], original["sequence"], True)
             assert sibling.read_text() == "other = 1\n"
             peer.send(b"\x1br")
-            peer.terminal(b"Review approval 1")
+            peer.terminal(b"Review approval 2")
             peer.terminal(b"Alt+A allow")
             peer.send(b"\x1ba")
             peer.terminal(b"python3 -B verify.py")
