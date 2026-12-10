@@ -60,6 +60,7 @@ async def test_reference_root_opens_native_readers_without_extending_edits(tmp_p
 
 
 async def test_repeated_workspace_prefix_offers_a_path_without_searching_it(tmp_path, monkeypatch):
+    from wairu.plugins.builtin.shell import ShellPlugin, bound_whole_file_read
     from wairu.plugins.workspace import read_path_hint_scope
 
     workspace = tmp_path / "chess"
@@ -69,9 +70,13 @@ async def test_repeated_workspace_prefix_offers_a_path_without_searching_it(tmp_
     (workspace / "jump").symlink_to(tmp_path, target_is_directory=True)
     monkeypatch.chdir(workspace)
     files = FilesPlugin(config={"allowed_dirs": [str(workspace)]})
+    shell = ShellPlugin(config={"allowed_dirs": [str(workspace)]})
     await files.initialize()
+    await shell.initialize()
 
     assert await files.grep("perft", "chess") == {"error": "Path not found: chess"}
+    missing = "chess/engine/main.cpp"
+    assert await shell.read_file(missing) == {"error": f"File not found: {missing}"}
     with read_path_hint_scope(True):
         blocked = await files.grep("perft", "chess")
         assert blocked["suggested_path"] == "." and blocked["error_code"] == "workspace_path_prefix"
@@ -79,6 +84,14 @@ async def test_repeated_workspace_prefix_offers_a_path_without_searching_it(tmp_
         assert (await files.grep("perft", path=blocked["suggested_path"]))["count"] == 1
         assert (await files.list_dir("chess/engine"))["suggested_path"] == "engine"
         assert (await files.read_file_lines("chess/engine/main.cpp"))["suggested_path"] == "engine/main.cpp"
+        whole = await shell.read_file(missing)
+        assert whole["suggested_path"] == "engine/main.cpp" and "content" not in whole
+        assert (await shell.read_file(whole["suggested_path"]))["content"] == "int perft();\n"
+        binding = bound_whole_file_read.set((workspace / missing, 1024))
+        try:
+            assert await shell.read_file(missing) == {"error": f"File not found: {missing}"}
+        finally:
+            bound_whole_file_read.reset(binding)
         assert "suggested_path" not in await files.glob("*.cpp", "chess/engine/main.cpp")
         assert "suggested_path" not in await files.grep("perft", "chess/missing")
         assert "suggested_path" not in await files.grep("perft", "chess/jump")

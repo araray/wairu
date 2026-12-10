@@ -73,11 +73,9 @@ from wairu.plugins.text_edits import (
     replace_unique_text,
 )
 from wairu.plugins.workspace import (
-    WORKSPACE_PATH_PREFIX,
     file_reference_dirs,
+    missing_workspace_read_path,
     open_canonical_directory,
-    read_path_hints,
-    repeated_workspace_path,
     resolve_workspace_path,
 )
 
@@ -490,16 +488,8 @@ class FilesPlugin(WairuPlugin):
         return resolve_workspace_path(path, self.allowed_dirs, reference_dirs=() if write else file_reference_dirs.get())
 
     def _missing_read_path(self, path: str, *, label: str, kind: str | None = None) -> dict[str, Any]:
-        error = {"error": f"{label} not found: {path}"}
-        if not read_path_hints.get() or self.config.get("_canonical_search"):
-            return error
-        if (relative := repeated_workspace_path(path, self._resolve, kind=kind)) is None:
-            return error
-        return {
-            "error": error["error"] + ". The path repeats the workspace folder name. Retry with suggested_path as path.",
-            "error_code": WORKSPACE_PATH_PREFIX,
-            "suggested_path": relative,
-        }
+        resolve = None if self.config.get("_canonical_search") else self._resolve
+        return missing_workspace_read_path(path, resolve, label=label, kind=kind)
 
     @staticmethod
     def _entry_info(directory: Path, name: str, handle: int | None) -> dict[str, Any]:

@@ -19,6 +19,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from functools import partial
 from io import TextIOWrapper
 from pathlib import Path
 from stat import S_ISREG
@@ -30,7 +31,7 @@ from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.plugins.lexical_search import SearchSkip, snapshot_text
 from wairu.plugins.patch_files import PatchDirectoryBusy, StalePatchTarget, write_revision_when_ready
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, byte_revision, decode_editable
-from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
+from wairu.plugins.workspace import missing_workspace_read_path, open_canonical_file, resolve_workspace_path
 from wairu.sessions.local_process import BASH_PATH, MAX_OUTPUT_TAIL_LINES, shell_command_argv, valid_output_tail_lines
 from wairu.sessions.local_process import (
     ShellOutputSink as ShellOutputSink,
@@ -258,7 +259,8 @@ class ShellPlugin(WairuPlugin):
                 file_path, limit = bound
 
             if not file_path.exists():
-                return {"error": f"File not found: {path}"}
+                resolve = partial(resolve_workspace_path, allowed_dirs=self.allowed_dirs) if bound is None else None
+                return missing_workspace_read_path(path, resolve, label="File", kind="file")
 
             if not file_path.is_file():
                 return {"error": f"Not a file: {path}"}

@@ -32,7 +32,7 @@ def resolve_workspace_path(path: str, allowed_dirs: list[str], *, reference_dirs
 
 
 def repeated_workspace_path(path: str, resolve: Callable[[str], Path], *, kind: str | None = None) -> str | None:
-    """Suggest a relative name for a missing, mistakenly prefixed read path."""
+    """Suggest a relative name for a missing, mistakenly prefixed local path."""
     requested = Path(path)
     if requested.anchor or not requested.parts or ".." in requested.parts:
         return None
@@ -59,6 +59,20 @@ def repeated_workspace_path(path: str, resolve: Callable[[str], Path], *, kind: 
     directory_candidate = kind != "file" and stat.S_ISDIR(mode)
     file_candidate = kind != "dir" and stat.S_ISREG(mode)
     return str(relative) if directory_candidate or file_candidate else None
+
+
+def missing_workspace_read_path(
+    path: str, resolve: Callable[[str], Path] | None, *, label: str, kind: str | None = None,
+) -> dict[str, str]:
+    error = f"{label} not found: {path}"
+    if resolve is not None and read_path_hints.get():
+        if (relative := repeated_workspace_path(path, resolve, kind=kind)) is not None:
+            return {
+                "error": error + ". The path repeats the workspace folder name. Retry with suggested_path as path.",
+                "error_code": WORKSPACE_PATH_PREFIX,
+                "suggested_path": relative,
+            }
+    return {"error": error}
 
 
 @contextmanager

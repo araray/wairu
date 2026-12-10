@@ -3865,7 +3865,8 @@ class REPLSession:
                 "Open an instruction file when the task calls for examining the file itself.\n\n"
                 "The scope below is the launch directory, relative to the checkout root. "
                 "Guidance source labels are checkout-relative. For local file and shell tools, use paths "
-                "relative to the launch directory and use '.' for that directory itself.\n\n"
+                "relative to the launch directory and use '.' for that directory itself. "
+                "For a specific range of source lines, prefer a tool that can read that range when available.\n\n"
                 + workspace_guidance_as_context(request_guidance)
             )
         context = "\n\n".join(filter(None, (self._persona_prompt_section(), guidance)))
