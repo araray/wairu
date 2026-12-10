@@ -497,8 +497,8 @@ main()
                 assert_saved_feedback(messages)
             if compiler and len(phases) == 3:
                 assert "suggested_reads" in messages and "source_read_guidance" in messages
-                assert re.search(r'\boffset[\\"]+:\s*3\b', messages)
-                assert re.search(r'\blimit[\\"]+:\s*3\b', messages)
+                assert re.search(r"""\boffset['"\\]+:\s*3\b""", messages)
+                assert re.search(r"""\blimit['"\\]+:\s*3\b""", messages)
                 assert "outside page" not in messages
             return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
         phases.append("think")
