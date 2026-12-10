@@ -554,6 +554,9 @@ def test_recorded_responses_output_cutoff_recovers_without_running_partial_edit(
                 {"old": replacement.ORIGINAL, "new": replacement.EXPECTED},
             ]}
         assert len(script.requests) == 3
+        previous = script.requests[1]["body"]["input"]
+        assert feedback == [item for item in previous if item.get("type") == "function_call_output"]
+        assert reasoning_item("prior-read") in body["input"]
         assert not body.get("tools") and "cutoff-edit" not in json.dumps(body["input"])
         assert "Do not repeat any action" in json.dumps(body["input"])
         return "The source was read. The edit remains unfinished."
