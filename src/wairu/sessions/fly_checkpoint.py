@@ -3,14 +3,101 @@
 import errno
 import json
 import os
+import re
 import stat
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
 from wairu.sessions.darwin_effects import fly_checkpoint_lease
 
 MAX_FLY_CHECKPOINT_BYTES = 16 * 1024 * 1024
+FLY_DARWIN_ROUTE = "darwin_route"
+
+
+class FlyRouteError(ValueError):
+    """The saved Fly route cannot be admitted under the current profile."""
+
+
+@dataclass(frozen=True)
+class FlyDarwinRoute:
+    """The configured adapter and concrete model admitted for a Fly run."""
+
+    provider: str
+    model: str
+    scope: str
+    requested_provider: str | None = field(default=None, compare=False)
+
+    def __post_init__(self):
+        from wairu.credentials import provider_instance_name
+        from wairu.repl.model_catalog import MODEL_ID
+
+        if (not self.provider or provider_instance_name(self.provider) != self.provider
+                or not isinstance(self.model, str) or not MODEL_ID.fullmatch(self.model)
+                or not isinstance(self.scope, str) or not re.fullmatch(r"[0-9a-f]{64}", self.scope)
+                or (self.requested_provider is not None
+                    and provider_instance_name(self.requested_provider) != self.requested_provider)):
+            raise FlyRouteError("Invalid saved Darwin Fly route.")
+
+    @classmethod
+    def from_extra(cls, extra):
+        if FLY_DARWIN_ROUTE not in extra:
+            return None
+        saved = extra[FLY_DARWIN_ROUTE]
+        if (not isinstance(saved, dict) or saved.keys() - {"requested_provider"} != {"version", "provider", "model", "scope"}
+                or type(saved["version"]) is not int or saved["version"] != 1):
+            raise FlyRouteError("Invalid saved Darwin Fly route.")
+        return cls(saved["provider"], saved["model"], saved["scope"], saved.get("requested_provider"))
+
+    @classmethod
+    def from_session(cls, session):
+        from wairu.repl.model_catalog import provider_config_scope
+
+        client = session._llmcore
+        selected = client.get_provider(session.provider)
+        instance = client._provider_manager.configured_name(selected, preferred=session.provider)
+        scope = provider_config_scope(client, instance)
+        model = session.model or selected.default_model
+        if not instance or not scope or not model:
+            raise FlyRouteError("Darwin Fly needs a configured provider and model to save a recoverable route.")
+        requested = session.provider.lower() if session.provider else None
+        return cls(instance, model, scope, requested if requested != instance else None)
+
+    def to_dict(self):
+        return {"version": 1, "provider": self.provider, "model": self.model, "scope": self.scope,
+                **({"requested_provider": self.requested_provider} if self.requested_provider is not None else {})}
+
+    def assert_selection(self, provider, model, *, engine, research):
+        from wairu.router import is_auto_model
+
+        if engine != "darwin" or research:
+            raise FlyRouteError("Resume this route with Darwin Fly.")
+        if provider is not None and provider.lower() not in (self.provider, self.requested_provider):
+            raise FlyRouteError("Resume this Darwin Fly checkpoint with its original provider.")
+        if model is not None and not is_auto_model(model) and model != self.model:
+            raise FlyRouteError("Resume this Darwin Fly checkpoint with its original model.")
+
+    def preflight(self, config_path: Path | None):
+        from llmcore.api import LLMCore
+        from llmcore.exceptions import ConfigError
+
+        try:
+            effective = LLMCore.load_config(str(config_path) if config_path else None)
+        except Exception:
+            raise FlyRouteError("Could not read the profile for the saved Darwin Fly route.") from None
+        try:
+            self.verify_config(effective)
+        except ConfigError as exc:
+            raise FlyRouteError(str(exc)) from None
+
+    def verify_config(self, config):
+        from llmcore.exceptions import ConfigError
+
+        from wairu.repl.model_catalog import configured_provider_scope
+
+        if configured_provider_scope(config, self.provider) != self.scope:
+            raise ConfigError("The saved Darwin Fly provider configuration changed. Restore the original route to resume.")
 
 
 class FlyCheckpointTooLarge(ValueError):

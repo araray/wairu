@@ -38,7 +38,8 @@ from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FLY_ATTEMPTS, FlyDarwinAttempts
 from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
 from wairu.sessions.fly_checkpoint import (
-    MAX_FLY_CHECKPOINT_BYTES, fly_checkpoint_workspace, read_fly_checkpoint, select_fly_checkpoint,
+    FLY_DARWIN_ROUTE, MAX_FLY_CHECKPOINT_BYTES, FlyDarwinRoute, FlyRouteError, fly_checkpoint_workspace, read_fly_checkpoint,
+    select_fly_checkpoint,
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.research_context import RESEARCH_CONTEXT_LIMIT, ResearchContextLimit
@@ -165,7 +166,7 @@ def fly_command(
         )
     except KeyboardInterrupt:
         console.print("\n[yellow]Autonomous operation interrupted by user[/yellow]")
-    except (AutonomousStartupError, ResearchContextLimit) as exc:
+    except (AutonomousStartupError, FlyRouteError, ResearchContextLimit) as exc:
         console.print(Text(str(exc), style="red"))
         raise SystemExit(2) from None
     except Exception as e:
@@ -383,6 +384,7 @@ async def _run_autonomous(
     try:
         effects = None
         attempts = None
+        expected_route = None
         recovery_context = ""
         previous_extra = {}
         state_mgr = research_state_manager
@@ -416,6 +418,8 @@ async def _run_autonomous(
                         if explicit_engine not in ("auto", saved_engine):
                             raise ValueError("Resume this Fly checkpoint with its original engine.")
                         execution_engine = saved_engine
+                    if (expected_route := FlyDarwinRoute.from_extra(previous_extra)) is not None:
+                        expected_route.assert_selection(provider, model, engine=execution_engine, research=research)
                     if completion_ready:
                         await _publish_saved_darwin_completion(
                             state_mgr, prev_state, goal, execution_engine, dry_run, skip_unknown_effect,
@@ -453,6 +457,8 @@ async def _run_autonomous(
             if resume_state.total_cost_usd >= max_cost:
                 console.print("[yellow]Cost limit reached[/yellow]")
                 return
+        if expected_route is not None:
+            expected_route.preflight(config)
         if not dry_run and resume_state is not None and (
             previous_extra.get("darwin_effect") or previous_extra.get("darwin_effect_history")
             or previous_extra.get("darwin_recovered_effects")
@@ -471,11 +477,14 @@ async def _run_autonomous(
         from wairu.router import is_auto_model
 
         cfg = early_config if early_config is not None else read_fly_config(config)
-        explicit_pin = provider is not None or (model is not None and not is_auto_model(model))
-        provider, model, route_decision = _apply_smart_router(goal, provider, model, cfg)
-        if route_decision is not None:
-            console.print(f"[dim]{route_decision.note}[/dim]")
-        provider, model = _apply_persona_tier(persona, provider, model, cfg, explicit_pin=explicit_pin)
+        if expected_route is not None:
+            provider, model = expected_route.provider, expected_route.model
+        else:
+            explicit_pin = provider is not None or (model is not None and not is_auto_model(model))
+            provider, model, route_decision = _apply_smart_router(goal, provider, model, cfg)
+            if route_decision is not None:
+                console.print(f"[dim]{route_decision.note}[/dim]")
+            provider, model = _apply_persona_tier(persona, provider, model, cfg, explicit_pin=explicit_pin)
 
         research_brief = ""
         recovered_passages = []
@@ -514,13 +523,26 @@ async def _run_autonomous(
             if getattr(candidate, "_darwin_model_checkpoint_available", False) is not True:
                 raise ValueError("Darwin Fly needs model attempt admission support from llmcore.")
 
-        async def admit_new_study(candidate):
-            if candidate.execution_engine == "darwin":
+        async def admit_runtime(candidate):
+            if candidate.execution_engine == "darwin" and not (dry_run or research):
                 require_darwin_admission(candidate)
-            await state_mgr.checkpoint(
-                session_id=candidate.session_id, phase="research_started",
-                extra={**research_checkpoint_extra, "execution_engine": candidate.execution_engine},
-            )
+                route = FlyDarwinRoute.from_session(candidate)
+                if expected_route is not None:
+                    if route != expected_route:
+                        raise FlyRouteError("The saved Darwin Fly route could not be restored.")
+                else:
+                    await state_mgr.checkpoint(
+                        session_id=candidate.session_id, phase="initialized",
+                        extra={"execution_engine": "darwin", FLY_DARWIN_ROUTE: route.to_dict()},
+                    )
+                candidate.provider, candidate.model = route.provider, route.model
+            if research_checkpoint_extra is not None and resume_state is None:
+                if candidate.execution_engine == "darwin":
+                    require_darwin_admission(candidate)
+                await state_mgr.checkpoint(
+                    session_id=candidate.session_id, phase="research_started",
+                    extra={**research_checkpoint_extra, "execution_engine": candidate.execution_engine},
+                )
 
         session_manager = SessionManager(config_path=config)
         session = await session_manager.create_autonomous_session(
@@ -537,7 +559,8 @@ async def _run_autonomous(
             persona=persona,
             research=research,
             isolate_goals=True,
-            before_work=admit_new_study if research_checkpoint_extra is not None and resume_state is None else None,
+            before_work=admit_runtime if not dry_run and (not research or research_checkpoint_extra is not None) else None,
+            **({"validate_config": expected_route.verify_config} if expected_route is not None else {}),
         )
         if isinstance(problem := getattr(session, "startup_error", None), str):
             raise AutonomousStartupError(problem)

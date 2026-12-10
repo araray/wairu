@@ -10,6 +10,7 @@ from wairu.sessions.darwin_attempts import read_fly_attempts
 from wairu.sessions.darwin_effects import DarwinEffectCheckpoint, fly_checkpoint_lease
 from wairu.sessions.fly_checkpoint import (
     FlyCheckpointTooLarge,
+    FlyDarwinRoute,
     fly_checkpoint_workspace,
     read_fly_checkpoint,
     select_fly_checkpoint,
@@ -96,6 +97,8 @@ def _checkpoint_summary(state: dict, workspace: str, owner: str) -> dict:
             "without_usage": saved_attempts["unmetered"],
             "recent": [_attempt_summary(row, owner) for row in saved_attempts["recent"]],
         }
+    if (route := FlyDarwinRoute.from_extra(extra)) is not None:
+        summary["route"] = {"provider": route.provider, "model": route.model}
     if (plan := read_lite_research_plan(extra, session_id)) is not None and "context" in plan:
         summary["research_planning_context"] = plan["context"]
     if summary["stop_reason"] == RESEARCH_CONTEXT_LIMIT:
@@ -163,6 +166,8 @@ def fly_checkpoint_rows(report: dict) -> list[tuple[str, str]]:
     for label, key in details:
         if report[key] is not None:
             rows.append((label, report[key]))
+    if route := report.get("route"):
+        rows.append(("Saved route", f"{route['provider']}:{route['model']}"))
     rows += [("Iteration", str(report["iteration"])), ("Saved tokens", f"{report['total_tokens_used']:,}")]
     if (cost := report["budget_cost_usd"]) is not None:
         rows.append(("Saved budget usage", f"${cost:.9f} USD"))

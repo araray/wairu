@@ -14096,6 +14096,16 @@ after you inspect the workspace. The default checkpoint is
 `wairu/state/fly_state.json` under the same `XDG_DATA_HOME` as the journal.
 `--resume` requires an available checkpoint.
 
+New Darwin Fly runs save the resolved provider instance and model before
+the first model request or tool call. `wairu fly GOAL --resume` keeps that
+route if the profile's default provider or model has changed. An explicit
+provider or model must match the saved selection. A change to the saved
+provider's endpoint or adapter settings stops recovery before runtime
+startup or effect reconciliation. `wairu status --fly --json` shows the
+saved provider and model without opening the provider. Older checkpoints
+save a route when resumed on a compatible launcher. Completed answers can
+still be displayed offline.
+
 Fly checkpoints each Darwin model attempt before dispatch and saves the
 observed usage when the adapter returns. Each attempt contributes one amount
 toward `--max-cost`. Fly uses the provider's reported USD fee when present and

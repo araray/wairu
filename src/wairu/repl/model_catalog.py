@@ -167,7 +167,11 @@ def _catalog_scope(name, settings):
 
 def provider_config_scope(client, name) -> str | None:
     """Identify the configured adapter and destination without resolving credentials."""
-    settings = _configured(getattr(client, "config", {})).get(name)
+    return configured_provider_scope(getattr(client, "config", {}), name)
+
+
+def configured_provider_scope(config, name) -> str | None:
+    settings = _configured(config).get(name)
     return _catalog_scope(name, settings) if settings is not None else None
 
 

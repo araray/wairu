@@ -114,6 +114,7 @@ class SessionManager:
         research: bool = False,
         isolate_goals: bool = False,
         before_work: Callable[["AutonomousSession"], Awaitable[None]] | None = None,
+        validate_config: Callable[[Any], None] | None = None,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -130,6 +131,7 @@ class SessionManager:
             warm_up: Enable llmcore provider and embedding warm-up during startup
             isolate_goals: Persist this run's goals in its own workspace and session scope
             before_work: Admit work after runtime setup and before startup planning or hooks
+            validate_config: Check llmcore's effective profile before opening runtime resources
 
         Returns:
             AutonomousSession instance
@@ -155,6 +157,7 @@ class SessionManager:
             persona=persona,
             research=research,
             goal_store_path=goal_store_path,
+            validate_config=validate_config,
         )
 
         try:
@@ -174,8 +177,8 @@ class SessionManager:
             {
                 "type": "autonomous",
                 "goal": goal,
-                "provider": provider,
-                "model": model,
+                "provider": session.provider,
+                "model": session.model,
                 "execution_engine": session.execution_engine,
                 "warm_up": bool(warm_up),
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -382,6 +385,7 @@ class AutonomousSession:
         persona: Optional[str] = None,
         research: bool = False,
         goal_store_path: Path | None = None,
+        validate_config: Callable[[Any], None] | None = None,
     ):
         self.session_id = session_id
         self.goal = goal
@@ -391,6 +395,7 @@ class AutonomousSession:
         self.max_cost_usd = max_cost_usd
         self.deadline = deadline
         self._manager = manager
+        self._validate_config = validate_config
         self._goal_store_path = goal_store_path
         self._requested_execution_engine = self._normalize_execution_engine(execution_engine)
         self._execution_engine = self._requested_execution_engine
@@ -879,6 +884,7 @@ class AutonomousSession:
                 "config_file_path": config_path,
                 "config_overrides": config_overrides if config_overrides else None,
                 **llmcore_credential_options(LLMCore.create),
+                **({"validate_config": self._validate_config} if self._validate_config is not None else {}),
             }
             # W0: hand llmcore the SHARED layered grimoire so its prompt
             # registry and wairu's renders (and runtime rune registrations)

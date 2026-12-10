@@ -118,6 +118,116 @@ def test_research_startup_failure_preserves_a_study_admitted_before_planning(tmp
         assert not report.exists() and len(provider.requests) == 1 and not provider.failures
 
 
+def test_darwin_fly_resumes_the_original_route_after_a_settled_edit(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    target.write_text("BEFORE\n")
+    held, release = Event(), Event()
+    original, alternate = Script(), Script()
+    edit = {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
+    goal = "Update candidate.txt and verify the exact result."
+
+    def hold_after_edit():
+        held.set()
+        release.wait(30)
+        return "Final Answer: Original process prepared to finish."
+
+    def first_turn(body):
+        if target.read_text() == "AFTER\n":
+            return hold_after_edit
+        system = body["messages"][0]["content"].lower()
+        if "strategic planning agent" in system:
+            return "1. Patch the fixture after approval.\n2. Verify the fixture."
+        if not body.get("tools"):
+            return "STEP_COMPLETED: no\nPROGRESS: 0.1"
+        return "edit-fixture", "patch_file", edit
+
+    original.answer = first_turn
+    with replacement.serve(original) as endpoint, replacement.serve(alternate) as different:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        profile = tmp_path / "wairu.toml"
+        original_config = profile.read_text() + f"""
+[providers.alternate]
+type = "deepseek"
+api_key = "test-key-loopback-only"
+base_url = "{different}/v1"
+default_model = "deepseek-other-fixture"
+thinking = "disabled"
+[agents.reflection]
+mode = "on_failure"
+[agents.redundancy]
+enabled = false
+[agents.convergence]
+require_final_answer = true
+finalize_when_remaining = 0
+"""
+        profile.write_text(original_config)
+        launch = ["fly", goal, "--engine", "darwin", "--no-warm-up", "--max-iterations", "8", "--max-cost", "1"]
+        command = [*CLI, "--config", str(profile), *launch]
+        with subprocess.Popen(command, cwd=workspace, env=env, text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                process.stdin.write("y\n" * 8)
+                process.stdin.flush()
+                assert held.wait(30) and process.poll() is None
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                release.set()
+                stdout, stderr = process.communicate(timeout=8)
+        assert target.read_text() == "AFTER\n", stdout + stderr
+        [checkpoint] = Path(env["XDG_DATA_HOME"], "wairu", "state", "fly").glob("*.json")
+        saved = checkpoint.read_bytes()
+        state = json.loads(saved)
+        assert state["extra"]["darwin_effect"]["state"] == "succeeded"
+        route = state["extra"]["darwin_route"]
+        assert (route["version"], route["provider"], route["model"]) == (1, "deepseek", replacement.MODEL)
+        assert replacement.KEY.encode() not in saved and endpoint.encode() not in saved
+        prior_requests = len(original.requests)
+        drifted = original_config.replace('default_provider="deepseek"', 'default_provider="alternate"', 1)
+        drifted = drifted.replace(f'default_model="{replacement.MODEL}"', 'default_model="deepseek-changed"', 1)
+
+        profile.write_text(drifted.replace(f'{endpoint}/v1', f'{different}/v1'))
+        refused = _invoke(workspace, env, profile, *launch, "--resume", "--warm-up")
+        assert refused.returncode != 0 and "provider configuration changed" in (refused.stdout + refused.stderr)
+        assert checkpoint.read_bytes() == saved and not alternate.requests and len(original.requests) == prior_requests
+
+        profile.write_text(drifted)
+        for flag, value, reason in (("--provider", "alternate", "original provider"),
+                                    ("--model", "deepseek-changed", "original model")):
+            refused = _invoke(workspace, env, profile, *launch, "--resume", flag, value)
+            assert refused.returncode != 0 and reason in (refused.stdout + refused.stderr)
+            assert checkpoint.read_bytes() == saved and not alternate.requests and len(original.requests) == prior_requests
+
+        status = _invoke(workspace, env, profile, "status", "--fly", "--json")
+        public = json.loads(status.stdout)
+        assert status.returncode == 0 and public["route"] == {"provider": "deepseek", "model": replacement.MODEL}
+        assert route["scope"] not in status.stdout and endpoint not in status.stdout
+
+        read_proposed = False
+
+        def continue_turn(body):
+            nonlocal read_proposed
+            wire = json.dumps(body)
+            if "strategic planning agent" in wire:
+                return "1. Verify the edited fixture."
+            if read_proposed:
+                assert "AFTER" in wire
+                return "Final Answer: Verified the edited candidate."
+            read_proposed = True
+            return "read-fixture", "read_file_lines", {"path": target.name, "offset": 1, "limit": 1}
+
+        original.answer = continue_turn
+        resumed = _invoke(workspace, env, profile, *launch, "--resume")
+        assert resumed.returncode == 0 and "Verified the edited candidate" in resumed.stdout, resumed.stdout + resumed.stderr
+        assert target.read_text() == "AFTER\n" and not checkpoint.exists()
+        followup = original.requests[prior_requests:]
+        assert followup and all(row["body"]["model"] == replacement.MODEL for row in followup)
+        assert any("Fly recovered the following earlier tool invocations" in json.dumps(row) for row in followup)
+        assert not alternate.requests and not original.failures and not alternate.failures
+
+
 def _bad_storage(tmp_path, endpoint):
     env, _ = replacement.configure("wairu", tmp_path, endpoint)
     env["NO_PROXY"] = "127.0.0.1"
