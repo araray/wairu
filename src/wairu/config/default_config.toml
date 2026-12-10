@@ -256,8 +256,9 @@ tool_loop = "coding"
 # Values other than true/false are rejected. Default false.
 # headless_retry_idle_once = false
 
-# Cap tool-capable steps per new Lite turn. Set 0 for replies without tools.
-# max_tool_rounds = 5
+# Cap tool-capable steps per new Lite turn. Defaults to eight for recorded
+# turns and five otherwise. Set 0 for replies without tools.
+# max_tool_rounds = 8
 
 # Optional reasoning share of max_output_tokens for unbudgeted recorded Lite turns.
 # The selected provider route must support a separate reasoning limit.

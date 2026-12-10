@@ -468,7 +468,7 @@ def print_command(
         tool_schema_budget = tool_schema_budget_from_config(
             protocol_section if resume_turn is None else {}, override=tool_schema_budget_override,
         )
-        max_tool_rounds = max_tool_rounds_from_config(round_settings)
+        max_tool_rounds = max_tool_rounds_from_config(round_settings, recorded=record_turn and resume_turn is None)
         if reserve_check_round and resume_turn is None:
             if spec_workflow_scope is not None and "required_check" in spec_workflow_scope:
                 check_fields["verifier_only_run_command"] = True

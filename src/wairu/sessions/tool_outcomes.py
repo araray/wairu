@@ -131,6 +131,7 @@ FLAT_TOOL_REPAIR_POLICIES = (FLAT_TOOL_REPAIR_POLICY, *EXCLUSIVE_TOOL_REPAIR_POL
 HOST_TOOL_VALIDATION_POLICIES = (LEGACY_HOST_TOOL_VALIDATION_POLICY, TYPED_HOST_TOOL_VALIDATION_POLICY,
                                  *FLAT_TOOL_REPAIR_POLICIES)
 DEFAULT_TOOL_ROUNDS = 5
+DEFAULT_RECORDED_TOOL_ROUNDS = 8
 LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY = 1
 TOOL_LIMIT_SYNTHESIS_POLICY = 2
 TOOL_LIMIT_SYNTHESIS_POLICIES = (LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY)
@@ -353,8 +354,9 @@ def format_nested_tool_argument_contract(schema: dict, violations: list[dict]) -
     return " ".join(parts) or None
 
 
-def max_tool_rounds_from_config(section: object) -> int:
-    rounds = section.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS) if isinstance(section, dict) else DEFAULT_TOOL_ROUNDS
+def max_tool_rounds_from_config(section: object, *, recorded: bool = False) -> int:
+    default = DEFAULT_RECORDED_TOOL_ROUNDS if recorded else DEFAULT_TOOL_ROUNDS
+    rounds = section.get("max_tool_rounds", default) if isinstance(section, dict) else default
     if type(rounds) is not int or rounds < 0:
         raise ValueError("wairu.protocol.max_tool_rounds must be a non-negative integer")
     return rounds

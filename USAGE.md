@@ -124,8 +124,9 @@ limit. The last model request receives the remaining evidence for its answer.
 A failed verifier appears as `ok: false` in headless JSON.
 
 Set `max_tool_rounds` in `[wairu.protocol]` to change the limit for new Lite
-turns in the REPL, AVUI, and `-p`. The default is five tool-capable model
-steps. Use `--max-tool-rounds N` with `wairu run` or `wairu -p` to override the
+turns in the REPL, AVUI, and `-p`. New recorded Lite turns default to eight
+tool-capable steps. Unrecorded coding turns default to five. Use
+`--max-tool-rounds N` with `wairu run` or `wairu -p` to override the
 profile. In the terminal, use `/tools limit N` for new turns in the current
 conversation and `/tools limit default` to restore the profile value. Set the
 limit to `0` for a reply without tools. A legacy turn still has at most one

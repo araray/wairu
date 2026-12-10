@@ -1426,6 +1426,13 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
     source, sibling = tmp_path / "answer.py", tmp_path / "sibling.py"
     source.write_text("value = 1\n")
     sibling.write_text("other = 1\n")
+    (tmp_path / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'assert Path("answer.py").read_text() == "value = 2\\n# owner\'s note\\n"\n'
+        'assert Path("sibling.py").read_text() == "other = 2\\n"\n'
+        'with Path("verified-runs").open("a") as log:\n    log.write("verified\\n")\n'
+        'print("BATCH_PATCH_VERIFIED")\n'
+    )
     legacy_rule = "Legacy workspace rule from the original launch."
     scoped_rule = "Workspace guidance available to newly admitted turns."
     (tmp_path / "WAIRU.md").write_text(legacy_rule)
@@ -1441,14 +1448,21 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
             if not results:
                 return "read-original", "read_file_lines", {"path": "answer.py"}
             last = results[-1]
+            if last["tool_call_id"] == "read-original":
+                return "read-sibling", "read_file_lines", {"path": "sibling.py"}
             if last["tool_call_id"] == "old-patch":
                 assert "[stale_target]" in last["content"]
                 return "read-current", "read_file_lines", {"path": "answer.py"}
             if last["tool_call_id"] == "new-patch":
                 assert json.loads(last["content"])["status"] == "applied"
-                return "Applied the refreshed patch."
+                assert any(tool["function"]["name"] == "run_command" for tool in body["tools"])
+                return "verify-patch", "run_command", {"command": "python3 -B verify.py"}
+            if last["tool_call_id"] == "verify-patch":
+                assert "BATCH_PATCH_VERIFIED" in last["content"]
+                return "Applied and verified the refreshed patch."
             refreshed = last["tool_call_id"] == "read-current"
-            read = json.loads(last["content"])
+            read_id = "read-current" if refreshed else "read-original"
+            read = json.loads(next(row["content"] for row in results if row["tool_call_id"] == read_id))
             assert any("owner's note" in line for line in read["lines"]) is refreshed
             return ("new-patch" if refreshed else "old-patch", "patch_files", {"files": [
                 {"path": "answer.py", "expected_revision": read["revision"],
@@ -1487,7 +1501,12 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
             peer.terminal(b"Review approval 1")
             peer.terminal(b"Alt+A allow")
             peer.send(b"\x1ba")
-            peer.terminal(b"Applied the refreshed patch.")
+            peer.terminal(b"python3 -B verify.py")
+            assert not (tmp_path / "verified-runs").exists()
+            peer.send(b"\x1br")
+            peer.terminal(b"Alt+A allow")
+            peer.send(b"\x1ba")
+            peer.terminal(b"Applied and verified the refreshed patch.")
             peer.terminal(b"turn 1")
             peer.send(b"Read the current workspace guidance.\r")
             peer.terminal(b"Using the current workspace guidance.")
@@ -1495,13 +1514,15 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
             assert peer.process.wait(timeout=10) == 0
     assert source.read_text() == "value = 2\n# owner's note\n"
     assert sibling.read_text() == "other = 2\n"
+    assert (tmp_path / "verified-runs").read_text() == "verified\n"
     settled = CodingReceipts(turn.journal, str(tmp_path), turn.id, parent=turn.parent)
     settled.load()
-    stale, fresh = settled.call_key(1, "old-patch"), settled.call_key(3, "new-patch")
+    assert settled.opened["max_tool_rounds"] == 8
+    stale, fresh = settled.call_key(2, "old-patch"), settled.call_key(4, "new-patch")
     assert stale not in settled.effects and stale not in settled.approvals
     assert settled.results[stale]["result"]["error_code"] == "stale_target"
     assert settled.approvals[fresh]["approved"] and settled.results[fresh]["executed"]
-    assert len(script.requests) == 6 and not script.failures
+    assert len(script.requests) == 8 and not script.failures
     assert all(scoped_rule not in json.dumps(req["body"]["messages"]) for req in script.requests[:-1])
 
 

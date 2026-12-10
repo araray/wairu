@@ -1824,6 +1824,21 @@ def test_headless_resume_keeps_the_recorded_tool_round_limit(workspace, monkeypa
     assert turn.closed == result and turn.status()["tool_round_limit_reached"] == 1
 
 
+def test_headless_fresh_default_is_pinned_across_a_restart(workspace):
+    config = workspace / "fixture.toml"
+    turn = interrupted(workspace, "response-saved/0")
+    assert turn.status()["max_tool_rounds"] == 8
+    config.write_text(config.read_text() + '\n[wairu.protocol]\nmax_tool_rounds = 1\n')
+
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+
+    assert code == 0, (result, stderr)
+    assert "tool_round_limit_reached" not in result
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    turn.load()
+    assert turn.status()["max_tool_rounds"] == 8
+
+
 @pytest.mark.parametrize("answer", ["Inspected the file. The edit is pending.", ""])
 def test_empty_capped_synthesis_redrafts_once_after_restart(workspace, answer):
     from wairu.sessions.tool_outcomes import EMPTY_SYNTHESIS_NOTICE, EXIT_OUTPUT_TRUNCATED, TOOL_SYNTHESIS_EMPTY

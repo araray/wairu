@@ -66,7 +66,7 @@ tui_backend = "avui"                    # or "textual"
 
 [wairu.protocol]
 tool_loop = "coding"                    # "legacy" = single tool round
-# max_tool_rounds = 5
+# max_tool_rounds = 8                   # new recorded Lite turns default to eight
 # max_output_tokens = 8192              # per call in new unbudgeted recorded Lite turns
 # tool_schema_budget = 2304
 # stream_idle_seconds = 90

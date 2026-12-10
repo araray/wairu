@@ -4022,11 +4022,11 @@ class REPLSession:
     def tool_round_limit(self) -> int:
         if self._tool_round_limit is not None:
             return self._tool_round_limit
-        return max_tool_rounds_from_config(self._wairu_config_section("protocol"))
+        return max_tool_rounds_from_config(self._wairu_config_section("protocol"), recorded=self._record_coding_turns)
 
     def set_tool_round_limit(self, limit: int | None) -> None:
         settings = self._wairu_config_section("protocol") if limit is None else {"max_tool_rounds": limit}
-        rounds = max_tool_rounds_from_config(settings)
+        rounds = max_tool_rounds_from_config(settings, recorded=self._record_coding_turns)
         if self.reserve_check_round:
             self._reserved_check_fields(rounds)
         self._tool_round_limit = limit
