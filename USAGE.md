@@ -13143,6 +13143,12 @@ segment's iterations, tool calls and provider activity alongside the
 turn's cumulative attempts, native effects and verifier status.
 Omit `--tree` for JSON.
 
+When a Darwin tool call has invalid arguments, Wairu returns declared
+field requirements to the agent so it can propose a correction. An
+invalid proposal is visible as a blocked call in the trace. Set
+`tool_argument_feedback = false` in `[wairu.darwin]` to use generic
+validation feedback.
+
 New headless Lite turns that combine `--require-edit` and
 `--require-check` reserve the last round for the verifier when there are
 at least two rounds. Set `reserve_check_after_required_edits = false` in
