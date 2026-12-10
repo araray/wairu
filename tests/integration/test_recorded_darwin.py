@@ -37,6 +37,37 @@ def cut(workspace, env, profile, args, stopped, *, cli=CLI):
     return opened["turn_id"]
 
 
+def hold_after_shell_exit(marker):
+    """Cut the CLI after the native exit callback but before any result returns."""
+    return [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.plugins.builtin import shell
+
+receipt = shell.shell_exit_receipt
+
+class ExitGate:
+    set = staticmethod(receipt.set)
+    reset = staticmethod(receipt.reset)
+
+    def get(self):
+        callback = receipt.get()
+        if callback is None:
+            return None
+
+        async def record(payload):
+            await callback(payload)
+            Path({str(marker)!r}).touch()
+            await asyncio.sleep(30)
+
+        return record
+
+shell.shell_exit_receipt = ExitGate()
+main()
+"""]
+
+
 def profile_for(tmp_path, endpoint):
     env, _ = replacement.configure("wairu", tmp_path, endpoint)
     profile = tmp_path / "wairu.toml"
@@ -432,3 +463,97 @@ def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_
     status = invoke(workspace, env, profile, "turn", "show", turn)
     assert json.loads(status.stdout)["state"] == "completed"
     assert ledger.read_text() == "verified\n"
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_path, exit_code):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger = tmp_path / "invocations"
+    barrier = tmp_path / "native-exit"
+    (tmp_path / "verify.py").write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print('verified', file=log)\n"
+        f"raise SystemExit({exit_code})\n"
+    )
+    provider = Script()
+    provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
+                                    else "Final Answer: The verifier ran.")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        turn = cut(workspace, env, profile, [
+            "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+            "--require-check", f"{sys.executable} -B ../verify.py", "-p", "Answer the fixture.",
+        ], barrier.is_file, cli=hold_after_shell_exit(barrier))
+        assert not provider.failures
+
+    profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+    inspected = invoke(workspace, env, profile, "turn", "show", turn)
+    assert inspected.returncode == 0, inspected.stderr
+    saved = json.loads(inspected.stdout)
+    assert saved["state"] == "open" and saved["pending_verifier"] is False
+    assert saved["required_check"]["exit_code"] == exit_code
+    recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+    assert recovered.returncode == (9 if exit_code else 0), recovered.stdout + recovered.stderr
+    payload = json.loads(recovered.stdout)
+    assert payload["response"] == "The verifier ran."
+    assert payload["required_check"]["status"] == ("failed" if exit_code else "passed")
+    assert payload["usage"]["model_attempts"] == len(provider.requests)
+    assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": exit_code == 0,
+                                      "exit_code": exit_code, "timed_out": False}]
+    replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+    assert replay.returncode == recovered.returncode and json.loads(replay.stdout) == payload
+    assert ledger.read_text() == "verified\n"
+
+
+def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    target.write_text("BEFORE\n")
+    ledger = tmp_path / "invocations"
+    barrier = tmp_path / "native-exit"
+    secret_marker = "sk-fixtureOnlyNeverSendThisText"
+    (tmp_path / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "value = Path('candidate.txt').read_text().strip()\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print(value, file=log)\n"
+        "if value != 'AFTER':\n"
+        f"    print('Set candidate to AFTER. token={secret_marker}')\n"
+        "    raise SystemExit(7)\n"
+    )
+    provider = Script()
+
+    def answer(body):
+        messages = json.dumps(body)
+        if "strategic planning agent" in messages:
+            return "1. Read the candidate.\n2. Repair if needed.\n3. Answer."
+        if not barrier.exists():
+            return "read", "read_file_lines", {"path": target.name, "offset": 1, "limit": 1}
+        if target.read_text() == "BEFORE\n":
+            assert "Set candidate to AFTER. token=[REDACTED]" in messages and secret_marker not in messages
+            return "edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        return "Final Answer: Repaired the candidate."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        profile.write_text(profile.read_text() + "headless_check_after_iterations = 1\n")
+        turn = cut(workspace, env, profile, [
+            "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
+            "--allowed-tools", "read_file_lines,patch_file,run_command", "--require-check", f"{sys.executable} -B ../verify.py",
+            "-p", "Repair the candidate if necessary.",
+        ], barrier.is_file, cli=hold_after_shell_exit(barrier))
+        assert ledger.read_text() == "BEFORE\n"
+        before = len(provider.requests)
+        recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+        assert not provider.failures
+        assert len(provider.requests) > before and secret_marker not in json.dumps(provider.requests)
+
+    payload = json.loads(recovered.stdout)
+    assert payload["response"] == "Repaired the candidate."
+    assert payload["required_check"]["checkpoint"]["exit_code"] == 7
+    assert payload["required_check"]["status"] == "passed"
+    assert [row["exit_code"] for row in payload["tool_calls"] if row["name"] == "run_command"] == [7, 0]
+    assert target.read_text() == "AFTER\n" and ledger.read_text() == "BEFORE\nAFTER\n"

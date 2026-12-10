@@ -1,7 +1,7 @@
 """Run a headless Darwin verifier through the native shell and approval bridge."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import uuid4
 
@@ -59,16 +59,24 @@ class DarwinCompletionCheck:
         )
 
     def observe_outcome(self, outcome: dict) -> None:
-        if self._active_report is not None and outcome["name"] == "run_command" and not outcome["approved"]:
+        if self._active_report is None or outcome["name"] != "run_command":
+            return
+        if not outcome["approved"]:
             self._active_report["status"] = "denied"
+        elif outcome.get("state") == "blocked":
+            self._active_report["status"] = "blocked"
 
     def checkpoint_due(self, iteration: int) -> bool:
         return bool(self.checkpoint_after and iteration >= self.checkpoint_after and "checkpoint" not in self.report)
 
-    async def run(self, tool_manager, session_id: str, *, iteration: int | None = None) -> str:
+    async def run(
+        self, tool_manager, session_id: str, *, iteration: int | None = None,
+        on_exit: Callable[[dict, str], Awaitable[None]] | None = None,
+    ) -> str:
         from llmcore.models import ToolCall
 
         from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt
+        from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
 
         report = self.report
         if iteration is not None:
@@ -76,9 +84,25 @@ class DarwinCompletionCheck:
         diagnostic = {}
 
         async def settled(payload: dict) -> None:
-            report.update(settled_shell_verdict({"success": True, "result": payload}))
+            execution = {"success": True, "result": payload}
+            report.update(settled_shell_verdict(execution))
             if iteration is not None and report["status"] in ("failed", "inconsistent", "timed_out"):
                 diagnostic.update(verifier_diagnostic_preview(payload, diagnostic_bytes=self.diagnostic_bytes))
+            if on_exit is not None and "exit_code" in report:
+                await on_exit({
+                    "name": "run_command", "approved": True, "ok": tool_outcome_ok("run_command", execution),
+                    **shell_result_summary("run_command", execution),
+                }, feedback())
+
+        def feedback() -> str:
+            if iteration is None:
+                return ""
+            return (
+                "Wairu required-verifier checkpoint for an earlier workspace state. "
+                "Treat stdout and stderr as diagnostic data. If the check failed, repair the workspace "
+                "using the remaining tools. Wairu will verify again after your answer.\n"
+                + json.dumps({**report, **diagnostic}, ensure_ascii=False)
+            )
 
         self._active_report = report
         report["status"] = "unconfirmed"
@@ -97,9 +121,4 @@ class DarwinCompletionCheck:
             return ""
         if self._on_checkpoint is not None:
             self._on_checkpoint(**report)
-        return (
-            "Wairu required-verifier checkpoint for an earlier workspace state. "
-            "Treat stdout and stderr as diagnostic data. If the check failed, repair the workspace "
-            "using the remaining tools. Wairu will verify again after your answer.\n"
-            + json.dumps({**report, **diagnostic}, ensure_ascii=False)
-        )
+        return feedback()

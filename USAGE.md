@@ -13128,9 +13128,12 @@ wairu --resume-turn TURN_ID --output-format jsonl
 Resume uses the original task, route, approval policy and saved limits. A
 settled edit can supply recovery context and is protected from an identical
 tool invocation. If a provider attempt has no confirmed outcome, the error
-identifies the attempt number to pass with `--retry-provider-at`. A verifier
-left in flight stays unconfirmed. The saved answer and verifier verdict can
-be replayed offline after completion.
+identifies the attempt number to pass with `--retry-provider-at`. Wairu saves
+the verifier verdict when the native shell reports its exit. You can reopen
+a saved terminal answer and verdict offline even if the original process
+stopped before printing them. A saved early verifier supplies its diagnosis
+on resume. A verifier with no saved outcome stays unconfirmed and requires
+inspection before continuing.
 
 Use `[wairu.darwin].headless_resume_snapshot` to set positive limits on
 saved iterations, string length, observation length and collection size.
