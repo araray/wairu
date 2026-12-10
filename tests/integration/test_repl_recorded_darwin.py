@@ -19,7 +19,7 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.trace import inspect_trace
 
 
-@pytest.mark.parametrize("cut", ["live", "one-turn", "decision", "review", "parent", "partial", "seal"])
+@pytest.mark.parametrize("cut", ["live", "one-turn", "decision", "review", "parent", "partial", "seal", "worker-failure"])
 def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
     from wairu.sessions.darwin_recording import find_darwin_recording
@@ -39,7 +39,8 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         (workspace / path).write_text(value + "\n")
     provider = Script()
     prompt = "Delegate the two independent checks and report the results."
-    final = "Both delegated reads were verified."
+    failed_worker = cut == "worker-failure"
+    final = "One worker failed and the other read was verified." if failed_worker else "Both delegated reads were verified."
     assignment = "Inspect the assigned file "
     worker_calls = {path: 0 for path in values}
     workers_started = Event()
@@ -56,7 +57,8 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
             phases.append("plan")
             return "1. Assign the review.\n2. Report the result."
         if any(message["role"] == "user" and prompt in message["content"] for message in messages):
-            if all(value in text for value in values.values()):
+            expected_values = (values["beta.txt"], "Tool 'agent_swarm' reported failure") if failed_worker else values.values()
+            if all(value in text for value in expected_values):
                 if not verified:
                     phases.append("observe")
                 assert "Executed agent_swarm" in text and "Historical Swarm result" not in text
@@ -77,6 +79,8 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         [path] = [path for path in values if assignment + path in text]
         assert "agent_swarm" not in names and prompt not in text
         worker_calls[path] += 1
+        if failed_worker and path == "alpha.txt":
+            return replacement.HttpFailure(400, {"type": "invalid_request_error", "message": "Fixture worker rejection"})
         if worker_calls[path] == 1:
             assert "read_file_lines" in names
             proposal = f"read-{path}", "read_file_lines", {"path": path, "offset": 1, "limit": 1}
@@ -131,7 +135,7 @@ async def record(self, command, kind, body, **kwargs):
 JournalWriter.record = record
 main()
 """]
-        live = cut in {"live", "one-turn"}
+        live = cut in {"live", "one-turn", "worker-failure"}
         before_approval = cut in {"decision", "review"}
         with Peer([*(entry if live else fault), *options], env, workspace, 55, tmp_path / "owner.log") as peer:
             peer.terminal(b"Enter sends")
@@ -204,13 +208,14 @@ main()
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
 
-    assert not provider.failures and proposed and verified and list(worker_calls.values()) == [2, 2]
+    assert not provider.failures and proposed and verified
     assert phases == ["plan", "propose", "observe"]
     with journal.transaction() as db:
         [batch] = db.execute("SELECT id FROM streams WHERE category='swarm'").fetchall()
     batch_id = batch["id"]
     roster = read_swarm(journal, str(workspace), batch_id)
-    assert roster["coding_result_sealed"] and [row["state"] for row in roster["members"]] == ["completed", "completed"]
+    assert roster["coding_result_sealed"]
+    assert [row["state"] for row in roster["members"]] == ["failed" if failed_worker else "completed", "completed"]
     parent = inspect_swarm_timeline(journal, str(workspace), batch_id)["parent"]
     assert parent["kind"] == "darwin"
     recording = find_darwin_recording(parent["turn_id"], include_interactive=True, journal=journal, workspace=str(workspace))
@@ -218,13 +223,18 @@ main()
     assert recording.completed["response"] == final
     assert recording.extra.get("pending_coordination_observation") is None
     assert recording.native_effects[parent["effect"]]["swarm_id"] == batch_id
+    assert recording.native_effects[parent["effect"]]["state"] == ("failed" if failed_worker else "succeeded")
     usage = read_conversation_swarm_usage(journal, str(workspace), recording.writer.parent)
-    assert usage["batches"] == 1 and usage["usage_samples"] == 4
+    assert usage["batches"] == 1
     exact_usage = read_conversation_swarm_usage(
         journal, str(workspace), recording.writer.parent, turn_id=recording.writer.id,
     )
     assert exact_usage["roots"] == [batch_id]
     assert exact_usage["usage_samples"] == usage["usage_samples"]
+    if failed_worker:
+        assert worker_calls["alpha.txt"] >= 1 and worker_calls["beta.txt"] == 2
+    else:
+        assert list(worker_calls.values()) == [2, 2] and usage["usage_samples"] == 4
 
 
 @pytest.mark.parametrize("cut", ["live", "review", "deny", "parent", "seat", "memo", "post-hook"])
