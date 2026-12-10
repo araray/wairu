@@ -345,13 +345,19 @@ main()
                            + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "approval-recovery"]
+        if corrected:
+            captures = tmp_path / "captures"
+            captures.mkdir()
+            options += ["--trace-dir", str(captures)]
         with Peer([*first, *options], env, workspace, 45, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Make the exact candidate edit and report it.\r")
             if not before_review:
                 peer.terminal(b"/allow 1")
                 peer.terminal(b"+AFTER-EXACT")
-                if corrected:
+                if boundary == "corrected-waiting":
+                    peer.send(b"\x1br")
+                    peer.terminal(b"Review approval 1")
                     peer.terminal(proposed_path.encode())
                 if denied_at_review:
                     peer.send(b"/deny 1\r")
@@ -420,7 +426,8 @@ main()
                 timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", row["id"])
                 assert timeline.returncode == 0, timeline.stderr
                 report = json.loads(timeline.stdout)
-                [effect] = report["darwin"]["native_effects"]
+                [effect] = [call["journal"] for capture in report["captures"] for call in capture["tool_calls"]
+                            if call["tool"] == "patch_file" and "effect_at" in call.get("journal", {})]
                 assert effect["model_call"] == 2 and effect["effect_at"] > effect["review_at"]
         assert not provider.failures
     assert guard_log.read_text().splitlines() == ["patch_file"]
