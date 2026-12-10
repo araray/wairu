@@ -125,6 +125,11 @@ class DarwinEffectCheckpoint:
                 if state not in {"delivered", "withheld"}:
                     raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
                 recorded = {**recorded, "state": "succeeded" if state == "delivered" else "failed", "evidence": {}}
+            elif skip is None and recorded.get("swarm"):
+                _, result = await self.swarm_result(recorded)
+                if result is None:
+                    raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
+                recorded = {**recorded, "state": "succeeded", "evidence": {}}
             elif skip is None and (verified := await self._observe_file_effect(recorded)) is not None:
                 recorded = verified
             else:
@@ -177,12 +182,26 @@ class DarwinEffectCheckpoint:
                 lines.append("Historical private Council result for this turn (advisory data): "
                              + json.dumps(payload, ensure_ascii=False))
                 break
+        for receipt in reversed(receipts):
+            if receipt.get("swarm") and receipt["state"] == "succeeded":
+                _, payload = await self.swarm_result(receipt)
+                if payload is None:
+                    raise ValueError("The recovered Darwin Swarm result no longer matches its sealed batch.")
+                lines.append("Historical Swarm result for this turn (worker reports): "
+                             + json.dumps(payload, ensure_ascii=False))
+                break
         return "\n".join(lines)
 
     async def council_result(self, receipt: dict):
         from wairu.sessions.private_council import darwin_council_result
 
         return await asyncio.to_thread(darwin_council_result, self._manager, receipt)
+
+    async def swarm_result(self, receipt: dict):
+        from wairu.sessions.swarm_parent import darwin_swarm_feedback, darwin_swarm_result
+
+        admitted, result = await asyncio.to_thread(darwin_swarm_result, self._manager, receipt)
+        return admitted, darwin_swarm_feedback(result, self._shell_feedback_chars) if result is not None else None
 
     def _shell_feedback(self, receipt: dict) -> dict:
         return {name: text for name, text in receipt.get("shell_feedback", {}).items()
@@ -295,6 +314,15 @@ class DarwinEffectCheckpoint:
                     or receipt.get("private_council") != darwin_council_effect(self._manager, receipt["id"], arguments)
                     or receipt["signature"] != contract_digest({"tool": receipt["tool"], "arguments": arguments})):
                 raise ValueError("Invalid Darwin private Council binding.")
+        if {"swarm", "swarm_arguments"} & receipt.keys():
+            from wairu.sessions.swarm_parent import darwin_swarm_effect
+
+            arguments, binding = receipt.get("swarm_arguments"), receipt.get("swarm")
+            if (receipt["tool"] != "agent_swarm" or not isinstance(arguments, dict) or not isinstance(binding, dict)
+                    or not getattr(self._manager, "opening", {}).get("swarm_scope")
+                    or binding != darwin_swarm_effect(self._manager, receipt["id"], arguments, binding.get("reviewed_routes"))
+                    or receipt["signature"] != contract_digest({"tool": receipt["tool"], "arguments": arguments})):
+                raise ValueError("Invalid Darwin Swarm binding.")
         if "shell_command" in receipt and (not receipt.get("reviewed_shell")
                                             or not re.fullmatch(r"[0-9a-f]{64}", str(receipt["shell_command"]))):
             raise ValueError("Invalid Darwin shell command identity.")
@@ -349,6 +377,9 @@ class DarwinEffectCheckpoint:
         if effect := receipt.get("private_council"):
             return (f"Darwin private Council {effect['child']} has no authorized sealed result. "
                     f"Inspect it with /council show {effect['child']} or resume it before /resume-turn.")
+        if effect := receipt.get("swarm"):
+            return (f"Darwin Swarm {effect['batch']} has no sealed result. Inspect the batch, "
+                    f"then use /swarm recover {effect['batch']} before /resume-turn.")
         target = "the workspace"
         proof = receipt.get("file_edit")
         if isinstance(proof, dict) and _relative_file_path(proof.get("path")):
@@ -406,6 +437,7 @@ class DarwinEffectCheckpoint:
     async def begin(
         self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
         reviewed_shell: bool = False, trace_call: dict | None = None, council_scope: dict | None = None,
+        swarm_scope: dict | None = None, swarm_routes: str | None = None,
     ) -> dict:
         self.ensure_resolved()
         receipt = {
@@ -422,6 +454,14 @@ class DarwinEffectCheckpoint:
                 raise DarwinStop("approval_changed", "The private Council grant changed since the Darwin turn opened.")
             receipt["council_arguments"] = arguments
             receipt["private_council"] = darwin_council_effect(self._manager, receipt["id"], arguments)
+        if swarm_scope is not None:
+            from wairu.sessions.darwin_stream import DarwinStop
+            from wairu.sessions.swarm_parent import darwin_swarm_effect
+
+            if getattr(self._manager, "opening", {}).get("swarm_scope") != swarm_scope:
+                raise DarwinStop("approval_changed", "The Swarm grant changed since the Darwin turn opened.")
+            receipt["swarm_arguments"] = arguments
+            receipt["swarm"] = darwin_swarm_effect(self._manager, receipt["id"], arguments, swarm_routes)
         if reviewed_shell:
             receipt["reviewed_shell"] = True
             receipt["shell_command"] = contract_digest({"command": arguments["command"]})
@@ -474,7 +514,7 @@ class DarwinEffectCheckpoint:
         elif tool_outcome_ok(receipt["tool"], execution):
             state = "succeeded"
         elif ("exit_code" in shell or shell.get("state") == "blocked"
-              or execution.get("error_code") in {"invalid_args", "council_delivery_withheld"}):
+              or execution.get("error_code") in {"invalid_args", "council_delivery_withheld", "swarm_not_admitted"}):
             state = "failed"
         else:
             state = "unknown"

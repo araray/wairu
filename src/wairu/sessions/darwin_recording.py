@@ -181,6 +181,7 @@ class DarwinRecording:
         self.native_effects[effect["id"]] = {
             **{key: effect[key] for key in ("id", "tool", "state")},
             **({"council_id": council["child"]} if (council := effect.get("private_council")) else {}),
+            **({"swarm_id": swarm["batch"]} if (swarm := effect.get("swarm")) else {}),
             "recovered": recovered,
         }
 
@@ -278,6 +279,7 @@ class DarwinRecording:
             "effect": ({
                 **{key: effect[key] for key in ("id", "tool", "state")},
                 **({"council_id": council["child"]} if (council := effect.get("private_council")) else {}),
+                **({"swarm_id": swarm["batch"]} if (swarm := effect.get("swarm")) else {}),
             } if effect else None),
             "native_effects_count": len(self.native_effects),
         }

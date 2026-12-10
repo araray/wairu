@@ -2510,6 +2510,8 @@ class LocalSwarm:
             manifest = first[0]["body"]
             if manifest["session_id"] != receipt.parent:
                 raise ValueError("Attach to the original parent session before resuming the batch")
+            if "darwin_invocation" in (parent := manifest.get("parent_effect") or {}) and owner_recovery_effect != parent:
+                raise ValueError("Recover this Swarm through its recorded Darwin conversation.")
             if owner_recovery_effect is not None and (
                 owner_recovery_effect != manifest.get("parent_effect") or retry_request or recover_effect
             ):

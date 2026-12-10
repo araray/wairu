@@ -544,6 +544,8 @@ class TurnRecovery:
             lines.append(f"Last native effect {effect['tool']} · {effect['state']}.")
             if council := effect.get("council_id"):
                 lines.append(f"Private Council {council} · use /council show {council} to inspect it.")
+            if swarm := effect.get("swarm_id"):
+                lines.append(f"Swarm batch {swarm} · use /swarm status {swarm} to inspect it.")
         if approval := status.get("pending_approval"):
             lines.append(f"Saved proposal {approval['tool']} · {approval['decision']}.")
         if decision := status.get("pending_native_decision"):

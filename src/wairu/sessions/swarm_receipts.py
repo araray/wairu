@@ -282,6 +282,8 @@ class SwarmReceipts(JournalWriter):
                         raise ValueError("A resumed Tower wave requires the original peer grant")
                 if "workflow" in effect:
                     require_parent_effect(db, self, effect, opened=manifest)
+                elif "darwin_invocation" in effect:
+                    require_parent_effect(db, self, effect, opened=manifest)
                 elif "goal" in effect:
                     require_parent_effect(db, self, effect, opened=manifest if kind == "batch.resumed" else None)
                     if kind == "batch.resumed" and "goal_deadline" in manifest and (

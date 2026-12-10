@@ -11,6 +11,7 @@ from uuid import UUID
 
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
 from wairu.sessions.provider_latency import coordination_latency_lines, coordination_provider_latency
@@ -72,6 +73,13 @@ _CONVERSATION_SWARMS = f"""
           AND batch.workspace=s.workspace AND batch.category='swarm'
         WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
           AND (:turn IS NULL OR s.id=:turn)
+        UNION
+        SELECT batch.id, batch.parent
+        FROM streams s JOIN events effect ON effect.stream=s.id AND effect.kind='darwin.checkpoint'
+        JOIN streams batch ON batch.id=json_extract(effect.body,'$.darwin_effect.swarm.batch')
+          AND batch.workspace=s.workspace AND batch.category='swarm'
+        WHERE s.workspace=:workspace AND s.parent=:parent AND s.category='{INTERACTIVE_DARWIN_RECORDING}'
+          AND (:turn IS NULL OR s.id=:turn) AND json_extract(effect.body,'$.darwin_effect.state')='started'
     )
     SELECT batch.id, opening.body, roots.id AS root
     FROM streams batch JOIN events opening ON opening.stream=batch.id AND opening.seq=1
@@ -552,14 +560,14 @@ def valid_swarm_provider_requests(rows, member, generation, through_seq):
         return False
 
 
-def _coding_batches(db, journal, workspace, parent, turn_id):
+def _parent_batches(db, journal, workspace, parent, turn_id):
     for row in db.execute(_CONVERSATION_SWARMS, {"workspace": workspace, "parent": parent, "turn": turn_id}):
         receipt = swarm_reader(journal, db, workspace, row["id"])
         opening = json.loads(row["body"])
         if receipt.id == row["root"]:
             effect = opening["parent_effect"]
             if turn_id is not None and effect["turn"] != turn_id:
-                raise ValueError("Swarm was admitted by a different coding turn")
+                raise ValueError("Swarm was admitted by a different recorded turn")
             coding_parent_start(db, receipt, effect, opened=opening)
         elif "wake_ancestry" in opening:
             recorded_wake_source(db, receipt, opening)
@@ -645,14 +653,18 @@ def conversation_swarm_usage_in(db, journal, jobs, has_reviews, *, turn_id=None)
         rows.extend(attempts)
         batches[receipt.id] = root
 
-    for receipt, root in _coding_batches(db, journal, workspace, parent, turn_id):
+    for receipt, root in _parent_batches(db, journal, workspace, parent, turn_id):
         collect(receipt, root)
     if turn_id is None:
         for receipt, round_ in _goal_batches(db, journal, workspace, parent):
             if receipt.id not in batches:
                 collect(receipt, receipt.id)
                 goal_rounds.append(round_)
-    if has_reviews:
+    darwin = turn_id is not None and db.execute(
+        "SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category=?",
+        (turn_id, workspace, parent, INTERACTIVE_DARWIN_RECORDING),
+    ).fetchone() is not None
+    if has_reviews and not darwin:
         if turn_id is None:
             background = owned_background_batches(db, jobs)
         else:

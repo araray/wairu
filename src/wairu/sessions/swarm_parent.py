@@ -206,6 +206,17 @@ def swarm_effect(turn, step, call, batch=None, *, reviewed_routes=None):
     }
 
 
+def darwin_swarm_effect(recording, invocation: str, arguments: dict, reviewed_routes: str | None):
+    identity = {
+        "darwin_invocation": invocation,
+        "turn": recording.writer.id,
+        "arguments_sha256": contract_digest(arguments),
+        "scope_sha256": contract_digest(recording.opening["swarm_scope"]),
+        **({"reviewed_routes": reviewed_routes} if reviewed_routes is not None else {}),
+    }
+    return {**identity, "batch": contract_digest(identity)[:32]}
+
+
 def coding_swarm_effects(turn, *, pending=False):
     """Original swarm calls bound to this recorded coding turn."""
     return [
@@ -261,6 +272,9 @@ def require_parent_effect(db, receipt, effect, *, opened=None):
     if "root_batch" in effect:
         nested_parent_start(db, receipt, effect, opened, current=True)
         return
+    if "darwin_invocation" in effect:
+        darwin_parent_start(db, receipt, effect, opened=opened, current=True)
+        return
     coding_parent_start(db, receipt, effect, opened=opened)
     call_key = f"{effect['step']}/{effect['call_id']}"
     if db.execute(
@@ -284,6 +298,8 @@ def require_foreground_swarm(db, owner, manifest, conversation):
 
 def coding_parent_start(db, receipt, effect, *, opened=None):
     """Verify the original scoped invocation even after the parent settles."""
+    if "darwin_invocation" in effect:
+        return darwin_parent_start(db, receipt, effect, opened=opened)
     parent = db.execute(
         "SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='coding'",
         (effect["turn"], receipt.workspace),
@@ -329,71 +345,125 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
                     or parent_scope.get("budget_id") or (scope["routes"] and route not in scope["routes"])
                     or "worker_default" in scope or "worker_preset" in scope or scope["guarded_streams"]):
                 raise ValueError("Inherited worker route differs from the recorded parent request or grant")
-        if opened.get("member_timeout_seconds") != scope.get("member_timeout_seconds"):
-            raise ValueError("Reviewer time limit differs from the recorded parent grant")
-        if "required_edit_worktrees" in scope or "foreground_required_edits" in opened:
-            positions = required_worktree_positions(
-                (binding["assignment"] if binding else None for binding in member_worktrees(opened)),
-                scope.get("required_edit_worktrees", ()),
-            )
-            if list(positions) != opened.get("foreground_required_edits", []):
-                raise ValueError("Required writer positions differ from the recorded parent grant")
-        if "foreground_draft_checks" in scope or "foreground_draft_checks" in opened:
-            fresh, continued = foreground_draft_bindings(
-                member_worktrees(opened), scope.get("foreground_draft_checks", {}),
-            )
-            if bool(fresh or continued) != opened.get("foreground_draft_checks", False) or (
-                fresh != opened.get("fresh_draft_checks", {}) or continued != opened.get("continued_draft_checks", {})
-            ):
-                raise ValueError("Draft checks differ from the recorded foreground grant")
-        index = reviewed_index(opened)
-        selection = scope.get("code_index")
-        collection, generation = parse_review_index(selection) if selection is not None else (None, None)
-        if (index and index["collection"]) != collection or (
-            generation is not None and (index and index["generation"]) != generation
-        ):
-            raise ValueError("Worker code index differs from the recorded parent grant")
-        admitted_compaction = (opened.get("worker_compaction") or {}).get("policy")
-        granted_compaction = scope.get("worker_compaction")
-        if admitted_compaction and granted_compaction and "context_reserves" not in granted_compaction:
-            # Route defaults may supply reserves when the batch pins provider measurement.
-            admitted_compaction = {key: value for key, value in admitted_compaction.items() if key != "context_reserves"}
-        if admitted_compaction != granted_compaction:
-            raise ValueError("Worker compaction differs from the recorded parent grant")
-        if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth")):
-            raise ValueError("Nested capacity or depth differs from the recorded parent grant")
-        if opened.get("nested_compaction") != scope.get("nested_compaction"):
-            raise ValueError("Nested compaction differs from the recorded parent grant")
-        if opened.get("nested_peers") != scope.get("nested_peers"):
-            raise ValueError("Nested peer messaging differs from the recorded parent grant")
-        if opened.get("nested_peer_group") != scope.get("nested_peer_group"):
-            raise ValueError("Nested peer group differs from the recorded parent grant")
-        if opened.get("nested_peer_wakes") != scope.get("nested_peer_wakes"):
-            raise ValueError("Nested peer wakes differ from the recorded parent grant")
-        if scope.get("nested_peers"):
-            from wairu.sessions.swarm_peers import peer_grant
-
-            count = len(opened["items"])
-            if opened.get("peer_messages") != (peer_grant(range(1, count + 1)) if count > 1 else None):
-                raise ValueError("The nested peer root differs from its approved roster")
-        if opened.get("task_board") != scope.get("task_board"):
-            raise ValueError("Task board differs from the recorded parent grant")
-        if "board_tasks" in effect or "spec_board" in opened:
-            from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
-            from wairu.spec_board import board_task_selection, validate_board_launch
-
-            binding = opened.get("spec_board")
-            validate_board_launch(binding, len(opened["items"]))
-            if (scope.get("task_proposals") != SPEC_BOARD_TASKS or not scope.get("task_board")
-                    or (binding["id"], binding["parent"]) != (scope["task_board"]["id"], receipt.parent)
-                    or board_task_selection(binding) != effect.get("board_tasks")):
-                raise ValueError("The spec roster differs from the parent-approved board task revisions")
-            checks = board_draft_bindings(member_worktrees(opened), scope.get("board_draft_checks", {}))
-            if opened.get("fresh_draft_checks", {}) != checks:
-                raise ValueError("The board writer checks differ from the operator's recorded grant")
-        if any(opened.get(field) != scope.get(field) for field in ("worker_preset", "worker_preset_routes")):
-            raise ValueError("Worker preset differs from the recorded parent grant")
+        _require_scope_manifest(scope, receipt, effect, opened)
     return started["seq"]
+
+
+def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+
+    rows = db.execute(
+        """SELECT e.seq, e.kind, e.body FROM streams AS s JOIN events AS e ON e.stream=s.id
+           WHERE s.id=? AND s.workspace=? AND s.category=? AND (
+               e.seq=1 OR (e.kind='darwin.checkpoint' AND json_extract(e.body, '$.darwin_effect.id')=?
+                   AND json_extract(e.body, '$.darwin_effect.state')='started'))
+           ORDER BY e.seq LIMIT 2""",
+        (effect["turn"], receipt.workspace, INTERACTIVE_DARWIN_RECORDING, effect["darwin_invocation"]),
+    ).fetchall()
+    if len(rows) != 2 or rows[0]["kind"] != "darwin.opened" or effect["batch"] != receipt.id:
+        raise ValueError("Swarm batch has no matching recorded Darwin parent")
+    opening, started = (json.loads(row["body"]) for row in rows)
+    invocation = started["darwin_effect"]
+    scope = opening.get("swarm_scope")
+    arguments = invocation.get("swarm_arguments")
+    if (opening.get("swarm_session_id") != receipt.parent or not isinstance(scope, dict)
+            or invocation["tool"] != "agent_swarm" or invocation.get("swarm") != effect
+            or not isinstance(arguments, dict) or effect["arguments_sha256"] != contract_digest(arguments)
+            or effect["scope_sha256"] != contract_digest(scope)):
+        raise ValueError("Swarm batch is outside the recorded Darwin parent call")
+    if current:
+        event = db.execute(
+            """SELECT kind, body FROM events WHERE stream=? AND (
+                 kind IN ('darwin.completed', 'darwin.abandoned')
+                 OR (kind='darwin.checkpoint' AND json_type(body, '$.darwin_effect') IS NOT NULL))
+               ORDER BY seq DESC LIMIT 1""",
+            (effect["turn"],),
+        ).fetchone()
+        active = json.loads(event["body"]).get("darwin_effect") if event["kind"] == "darwin.checkpoint" else None
+        if active != invocation:
+            raise ValueError("The recorded Darwin parent is no longer waiting for the swarm")
+    if opened is not None:
+        if opened.get("budget_id") != scope["budget_id"] or opened.get("fork"):
+            raise ValueError("Swarm budget or history differs from the recorded Darwin grant")
+        if (reviewed := effect.get("reviewed_routes")) and (
+                swarm_route_digest(manifest_routes(opened), continuation_records(opened)) != reviewed):
+            raise ValueError("Swarm routes differ from the approved Darwin routing")
+        if inherited := opened.get("inherited_worker_route"):
+            route = FlyDarwinRoute.from_extra(opening)
+            if (inherited != {"instance": route.provider, "model": route.model}
+                    or {"model", "member_models"} & arguments.keys() or arguments.get("fork")
+                    or "worker_default" in scope or "worker_preset" in scope or scope["guarded_streams"]):
+                raise ValueError("Inherited worker route differs from the recorded Darwin grant")
+        _require_scope_manifest(scope, receipt, effect, opened)
+    return rows[1]["seq"]
+
+
+def _require_scope_manifest(scope, receipt, effect, opened):
+    if opened.get("member_timeout_seconds") != scope.get("member_timeout_seconds"):
+        raise ValueError("Reviewer time limit differs from the recorded parent grant")
+    if "required_edit_worktrees" in scope or "foreground_required_edits" in opened:
+        positions = required_worktree_positions(
+            (binding["assignment"] if binding else None for binding in member_worktrees(opened)),
+            scope.get("required_edit_worktrees", ()),
+        )
+        if list(positions) != opened.get("foreground_required_edits", []):
+            raise ValueError("Required writer positions differ from the recorded parent grant")
+    if "foreground_draft_checks" in scope or "foreground_draft_checks" in opened:
+        fresh, continued = foreground_draft_bindings(
+            member_worktrees(opened), scope.get("foreground_draft_checks", {}),
+        )
+        if bool(fresh or continued) != opened.get("foreground_draft_checks", False) or (
+            fresh != opened.get("fresh_draft_checks", {}) or continued != opened.get("continued_draft_checks", {})
+        ):
+            raise ValueError("Draft checks differ from the recorded foreground grant")
+    index = reviewed_index(opened)
+    selection = scope.get("code_index")
+    collection, generation = parse_review_index(selection) if selection is not None else (None, None)
+    if (index and index["collection"]) != collection or (
+        generation is not None and (index and index["generation"]) != generation
+    ):
+        raise ValueError("Worker code index differs from the recorded parent grant")
+    admitted_compaction = (opened.get("worker_compaction") or {}).get("policy")
+    granted_compaction = scope.get("worker_compaction")
+    if admitted_compaction and granted_compaction and "context_reserves" not in granted_compaction:
+        # Route defaults may supply reserves when the batch pins provider measurement.
+        admitted_compaction = {key: value for key, value in admitted_compaction.items() if key != "context_reserves"}
+    if admitted_compaction != granted_compaction:
+        raise ValueError("Worker compaction differs from the recorded parent grant")
+    if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth")):
+        raise ValueError("Nested capacity or depth differs from the recorded parent grant")
+    if opened.get("nested_compaction") != scope.get("nested_compaction"):
+        raise ValueError("Nested compaction differs from the recorded parent grant")
+    if opened.get("nested_peers") != scope.get("nested_peers"):
+        raise ValueError("Nested peer messaging differs from the recorded parent grant")
+    if opened.get("nested_peer_group") != scope.get("nested_peer_group"):
+        raise ValueError("Nested peer group differs from the recorded parent grant")
+    if opened.get("nested_peer_wakes") != scope.get("nested_peer_wakes"):
+        raise ValueError("Nested peer wakes differ from the recorded parent grant")
+    if scope.get("nested_peers"):
+        from wairu.sessions.swarm_peers import peer_grant
+
+        count = len(opened["items"])
+        if opened.get("peer_messages") != (peer_grant(range(1, count + 1)) if count > 1 else None):
+            raise ValueError("The nested peer root differs from its approved roster")
+    if opened.get("task_board") != scope.get("task_board"):
+        raise ValueError("Task board differs from the recorded parent grant")
+    if "board_tasks" in effect or "spec_board" in opened:
+        from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
+        from wairu.spec_board import board_task_selection, validate_board_launch
+
+        binding = opened.get("spec_board")
+        validate_board_launch(binding, len(opened["items"]))
+        if (scope.get("task_proposals") != SPEC_BOARD_TASKS or not scope.get("task_board")
+                or (binding["id"], binding["parent"]) != (scope["task_board"]["id"], receipt.parent)
+                or board_task_selection(binding) != effect.get("board_tasks")):
+            raise ValueError("The spec roster differs from the parent-approved board task revisions")
+        checks = board_draft_bindings(member_worktrees(opened), scope.get("board_draft_checks", {}))
+        if opened.get("fresh_draft_checks", {}) != checks:
+            raise ValueError("The board writer checks differ from the operator's recorded grant")
+    if any(opened.get(field) != scope.get(field) for field in ("worker_preset", "worker_preset_routes")):
+        raise ValueError("Worker preset differs from the recorded parent grant")
 
 
 def _recorded_swarm_tail(db, workspace, parent, effect, after=None):
@@ -443,3 +513,33 @@ def recorded_swarm_result(journal, workspace, parent, effect):
             if result != owner_swarm_feedback(result):
                 raise ValueError("The saved parent result exposes an owner-only Swarm.")
         return True, result
+
+
+def darwin_swarm_result(recording, receipt):
+    effect = receipt["swarm"]
+    if effect != darwin_swarm_effect(recording, receipt["id"], receipt["swarm_arguments"], effect.get("reviewed_routes")):
+        raise ValueError("The saved Darwin swarm invocation changed")
+    return recorded_swarm_result(
+        recording.writer.journal, recording.writer.workspace, recording.opening["swarm_session_id"], effect,
+    )
+
+
+def darwin_swarm_feedback(result, max_chars):
+    """Keep the roster address and useful sibling findings in the parent context."""
+    if result.get("status") == "owner_review":
+        return result
+    feedback = {key: result[key] for key in ("batch_id", "generation", "ok", "count") if key in result}
+    members = result.get("members", ())
+    feedback["members"] = []
+    feedback["omitted_members"] = len(members)
+    for member in members:
+        entry = {key: member[key] for key in ("ordinal", "ok", "state", "summary") if key in member}
+        if isinstance(summary := entry.get("summary"), str):
+            share = max(0, (max_chars - len(json.dumps(feedback))) // max(1, feedback["omitted_members"]) - 64)
+            entry["summary"] = summary if len(summary) <= share else summary[:share] + "…"
+        feedback["members"].append(entry)
+        if len(json.dumps(feedback, ensure_ascii=False)) > max_chars:
+            feedback["members"].pop()
+            break
+        feedback["omitted_members"] -= 1
+    return feedback

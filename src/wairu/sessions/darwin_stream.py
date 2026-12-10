@@ -1180,6 +1180,7 @@ def build_darwin_tool_handler(
     moderation: Optional[Callable[[], Any]] = None,
     approval: Optional[ApprovalStrategy] = None,
     private_council=None,
+    swarm=None,
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
     tool_argument_feedback: bool = True,
@@ -1239,6 +1240,7 @@ def build_darwin_tool_handler(
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
         _is_builtin_shell,
+        _run_tool_invocation,
         argument_schema_issue,
         execute_source_tool,
         execute_tool,
@@ -1337,6 +1339,13 @@ def build_darwin_tool_handler(
             if effects is None:
                 raise PermissionError("The private Council requires a recorded Darwin turn.")
             private_council.review_arguments(arguments)
+        swarm_review = swarm_routes = None
+        if swarm is not None:
+            if effects is None:
+                raise PermissionError("Swarm requires a recorded Darwin turn.")
+            if any(name.startswith("_") for name in arguments):
+                raise PermissionError("Internal Swarm arguments are unavailable to the model.")
+            swarm_review, swarm_routes = await swarm.review(arguments)
         hook_checkpoint = checkpoint if checkpoint is not None and checkpoint.record_tool_hooks else None
         if effects is not None:
             effects.check(name, arguments)
@@ -1385,7 +1394,9 @@ def build_darwin_tool_handler(
                 if approval is None:
                     raise PermissionError(f"Tool '{name}' requires a host approval strategy")
                 reviewed = deepcopy(arguments)
-                preview = await approval(tool_def, reviewed)
+                preview = await approval(
+                    tool_def, reviewed, **({"swarm_review": swarm_review} if swarm_review is not None else {}),
+                )
                 if reviewed != arguments:
                     raise PermissionError(f"Tool '{name}' arguments changed during approval")
                 if preview is not None:
@@ -1414,6 +1425,10 @@ def build_darwin_tool_handler(
         if private_council is not None and (council_scope := private_council.recorded_scope()) is None:
             _emit_outcome(on_outcome, name, False, False, denied=True)
             raise PermissionError("The private Council grant closed before dispatch.")
+        swarm_scope = None
+        if swarm is not None and (swarm_scope := swarm.source.recorded_scope()) is None:
+            _emit_outcome(on_outcome, name, False, False, denied=True)
+            raise PermissionError("The Swarm grant closed before dispatch.")
         has_post_hook = getattr(runner, "has_post_tool", False)
         if effects is not None:
             tool_hooks = getattr(runner, "has_pre_tool", False) or has_post_hook
@@ -1431,6 +1446,7 @@ def build_darwin_tool_handler(
                 **({"reviewed_shell": True} if shell_cwd is not None else {}),
                 **({"trace_call": link} if link is not None else {}),
                 **({"council_scope": council_scope} if council_scope is not None else {}),
+                **({"swarm_scope": swarm_scope, "swarm_routes": swarm_routes} if swarm_scope is not None else {}),
             )
         if active is not None:
             active.effect_started = True
@@ -1448,6 +1464,18 @@ def build_darwin_tool_handler(
                         result = tool_failure("council_delivery_withheld", "The private Council closed before delivery.")
                     elif result["success"]:
                         raise DarwinStop("effect_outcome_unknown", effects.review_message(receipt, turn_id=effects.turn_id))
+                elif swarm is not None:
+                    result = await _run_tool_invocation(
+                        lambda: swarm.execute(execution_arguments, receipt["swarm"]), name,
+                    )
+                    admitted, payload = await effects.swarm_result(receipt)
+                    if payload is not None:
+                        result = {"success": True, "result": payload}
+                    elif admitted:
+                        raise DarwinStop("effect_outcome_unknown", effects.review_message(receipt, turn_id=effects.turn_id))
+                    else:
+                        reason = result.get("error") or (result.get("result") or {}).get("error")
+                        result = tool_failure("swarm_not_admitted", reason or "The Swarm did not open a batch.")
                 elif receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
                     from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt, shell_output_sink
 

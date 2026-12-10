@@ -19,6 +19,172 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.trace import inspect_trace
 
 
+@pytest.mark.parametrize("cut", ["live", "parent", "partial", "seal"])
+def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
+    pytest.importorskip("avui")
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+    from wairu.sessions.swarm_usage import read_conversation_swarm_usage
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    values = {"alpha.txt": "READ-ALPHA-913", "beta.txt": "READ-BETA-438"}
+    for path, value in values.items():
+        (workspace / path).write_text(value + "\n")
+    provider = Script()
+    prompt = "Delegate the two independent checks and report the results."
+    final = "Both delegated reads were verified."
+    assignment = "Inspect the assigned file "
+    worker_calls = {path: 0 for path in values}
+    workers_started = Event()
+    proposed = False
+    verified = False
+
+    def answer(body):
+        nonlocal proposed, verified
+        messages = body["messages"]
+        text = json.dumps(messages)
+        names = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if "strategic planning agent" in text:
+            return "1. Assign the review.\n2. Report the result."
+        if any(message["role"] == "user" and prompt in message["content"] for message in messages):
+            if all(value in text for value in values.values()):
+                verified = True
+                if "You are a reflective AI agent" in text:
+                    return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+                return f"Final Answer: {final}"
+            assert not proposed and "agent_swarm" in names
+            proposed = True
+            return "delegate-checks", "agent_swarm", {
+                "description": "Review the two files",
+                "prompt_template": assignment + "{{item}}.",
+                "items": list(values),
+            }
+        [path] = [path for path in values if assignment + path in text]
+        assert "agent_swarm" not in names and prompt not in text
+        worker_calls[path] += 1
+        if worker_calls[path] == 1:
+            assert "read_file_lines" in names
+            proposal = f"read-{path}", "read_file_lines", {"path": path, "offset": 1, "limit": 1}
+            if cut == "live":
+                if all(worker_calls.values()):
+                    workers_started.set()
+
+                def await_sibling():
+                    assert workers_started.wait(12)
+                    return proposal
+
+                return await_sibling
+            return proposal
+        assert worker_calls[path] == 2
+        feedback = replacement.native_feedback(messages, f"read-{path}")
+        assert values[path] in json.dumps(feedback)
+        assert all(value not in text for candidate, value in values.items() if candidate != path)
+        return f"Verified {values[path]}\nGOAL_COMPLETE"
+
+    provider.answer = answer
+    barrier = tmp_path / "swarm-barrier"
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("repl_record_turns = true\nrepl_max_iterations = 6\n"
+                         f"[wairu.subagents]\nmax_parallel = {2 if cut == 'live' else 1}\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "darwin-swarm"]
+        fault = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+append = JournalWriter.record
+
+async def record(self, command, kind, body, **kwargs):
+    sequence = await append(self, command, kind, body, **kwargs)
+    effect = body.get("darwin_effect") or {{}}
+    if ({cut!r} == "parent" and kind == "darwin.checkpoint" and effect.get("swarm") and effect["state"] == "started"
+            or {cut!r} == "partial" and kind == "member.result" and body["ordinal"] == 1
+            or {cut!r} == "seal" and kind == "batch.closed" and body.get("coding_result")):
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return sequence
+
+JournalWriter.record = record
+main()
+"""]
+        with Peer([*(entry if cut == "live" else fault), *options], env, workspace, 55, tmp_path / "owner.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/swarm on\r")
+            peer.terminal(b"Local swarm on.")
+            peer.send(prompt.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            assert not any(worker_calls.values())
+            peer.send(b"/allow 1\r")
+            if cut == "live":
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            else:
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert barrier.is_file()
+                peer.kill()
+        if cut != "live":
+            expected = {"parent": [0, 0], "partial": [2, 0], "seal": [2, 2]}
+            assert list(worker_calls.values()) == expected[cut]
+            with journal.transaction() as db:
+                [row] = db.execute(
+                    """SELECT json_extract(body, '$.darwin_effect.swarm.batch') AS batch
+                       FROM events WHERE kind='darwin.checkpoint'
+                         AND json_extract(body, '$.darwin_effect.state')='started'
+                         AND json_extract(body, '$.darwin_effect.swarm.batch') IS NOT NULL""",
+                ).fetchall()
+            batch = row["batch"]
+            with Peer([*entry, *options], env, workspace, 55, tmp_path / "resume.log") as peer:
+                peer.terminal(b"Enter sends")
+                if cut != "seal":
+                    peer.send(b"/recovery\r")
+                    peer.terminal(f"Swarm batch {batch}".encode())
+                    peer.send(b"/resume-turn\r")
+                    peer.terminal(b"has no sealed result")
+                    assert list(worker_calls.values()) == expected[cut]
+                    generation = " --generation 1" if cut == "partial" else ""
+                    peer.send(f"/swarm recover {batch}{generation}\r".encode())
+                    peer.terminal(values["beta.txt"].encode())
+                peer.send(b"/resume-turn\r")
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+
+    assert not provider.failures and proposed and verified and list(worker_calls.values()) == [2, 2]
+    with journal.transaction() as db:
+        [batch] = db.execute("SELECT id FROM streams WHERE category='swarm'").fetchall()
+    batch_id = batch["id"]
+    roster = read_swarm(journal, str(workspace), batch_id)
+    assert roster["coding_result_sealed"] and [row["state"] for row in roster["members"]] == ["completed", "completed"]
+    parent = inspect_swarm_timeline(journal, str(workspace), batch_id)["parent"]
+    assert parent["kind"] == "darwin"
+    recording = find_darwin_recording(parent["turn_id"], include_interactive=True, journal=journal, workspace=str(workspace))
+    recording.load()
+    assert recording.completed["response"] == final
+    assert recording.native_effects[parent["effect"]]["swarm_id"] == batch_id
+    usage = read_conversation_swarm_usage(journal, str(workspace), recording.writer.parent)
+    assert usage["batches"] == 1 and usage["usage_samples"] == 4
+    exact_usage = read_conversation_swarm_usage(
+        journal, str(workspace), recording.writer.parent, turn_id=recording.writer.id,
+    )
+    assert exact_usage["roots"] == [batch_id]
+    assert exact_usage["usage_samples"] == usage["usage_samples"]
+
+
 @pytest.mark.parametrize("cut", ["live", "parent", "seat", "memo"])
 def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")

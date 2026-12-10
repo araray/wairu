@@ -19,7 +19,7 @@ from wairu.sessions.swarm_control import member_stops_in
 from wairu.sessions.swarm_history_inputs import inspect_copied_inputs, inspect_handoff_inputs
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
-from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
+from wairu.sessions.swarm_parent import coding_parent_start, darwin_parent_start, workflow_parent_start
 from wairu.sessions.swarm_retry import worker_retry_timeout
 from wairu.sessions.swarm_roles import manifest_roles
 from wairu.sessions.swarm_routes import manifest_routes
@@ -903,6 +903,9 @@ def swarm_timeline_in(db, receipt, member, selected, *, unavailable=()):
             parent = workflow_parent_start(db, receipt, effect, manifest)
         elif "root_batch" in effect:
             parent = nested_parent_start(db, receipt, effect)
+        elif "darwin_invocation" in effect:
+            parent = {"kind": "darwin", "turn_id": effect["turn"], "effect": effect["darwin_invocation"],
+                      "start_sequence": darwin_parent_start(db, receipt, effect, opened=manifest)}
         else:
             parent = {"kind": "coding", "turn_id": effect["turn"], "step": effect["step"],
                       "start_sequence": coding_parent_start(db, receipt, effect)}
@@ -1011,6 +1014,9 @@ def format_swarm_batch_entry(entry, parent):
         lines.append(f"  Roster · {entry['roster_size']} members")
         if parent and parent["kind"] == "coding":
             lines.append(f"  Coding turn {parent['turn_id']} · step {parent['step']} · "
+                         f"journal #{parent['start_sequence']}")
+        elif parent and parent["kind"] == "darwin":
+            lines.append(f"  Darwin turn {parent['turn_id']} · effect {parent['effect']} · "
                          f"journal #{parent['start_sequence']}")
         elif parent and parent["kind"] == "goal":
             lines.append(f"  Verified goal {parent['id']} · round {parent['round']} · journal #{parent['start_sequence']}")

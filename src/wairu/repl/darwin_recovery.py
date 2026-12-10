@@ -56,31 +56,30 @@ def _live_council(session):
     return None
 
 
-def _register_private_council(session, manager, scope) -> bool:
+def _register_coordination(session, manager, source, scope, **handler_options) -> str | None:
     from wairu.sessions.darwin_stream import darwin_tool_metadata, upsert_darwin_tool
     from wairu.sessions.tool_dispatch import convert_tools_to_llmcore
 
-    source = _live_council(session)
     if scope is None or source is None or source.recorded_scope() != scope:
-        return False
+        return None
     definitions = source.get_tool_definitions()
     if not definitions:
-        return False
+        return None
     [definition] = definitions
     allowed = getattr(session._active_persona, "tool_allow", None)
     if allowed is not None and definition.name not in allowed:
-        return False
+        return None
     registry = getattr(manager, "_tool_manager", None)
     if not callable(getattr(registry, "restrict_tool_catalog", None)):
-        raise ValueError("The installed llmcore cannot scope a private Darwin Council tool.")
+        raise ValueError("The installed llmcore cannot scope Darwin coordination tools.")
     [tool] = convert_tools_to_llmcore(definitions)
     if not upsert_darwin_tool(
-        registry, tool, f"wairu.repl.{session.session_id}.private-council",
-        session._make_repl_darwin_tool_handler(definition, private_council=source),
+        registry, tool, f"wairu.repl.{session.session_id}.{definition.name}",
+        session._make_repl_darwin_tool_handler(definition, **handler_options),
         darwin_tool_metadata(definition),
     ):
-        raise ValueError("The private Council could not be registered for this Darwin turn.")
-    return True
+        raise ValueError(f"{definition.name} could not be registered for this Darwin turn.")
+    return definition.name
 
 
 async def start_recorded_darwin(
@@ -146,6 +145,8 @@ async def start_recorded_darwin(
         recording = DarwinRecording.create(interactive_parent=session.session_id)
         source = _live_council(session)
         council_scope = source.recorded_scope() if source is not None and source.remaining_calls else None
+        swarm = getattr(session, "_swarm", None)
+        swarm_scope = swarm.recorded_scope() if swarm is not None else None
         await recording.open({
             "prompt": prompt, "context": context, "authority": _authority(session),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
@@ -153,6 +154,7 @@ async def start_recorded_darwin(
             "max_model_attempts": limits.max_model_attempts if limits else None,
             **({"verify_after_edits": paths} if paths else {}),
             **({"private_council_scope": council_scope} if council_scope else {}),
+            **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
         }, route, limits.timeout_seconds if limits else None)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
@@ -196,9 +198,26 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
         return await _drive(session, manager, latest, saved, check)
 
 
+async def recover_recorded_darwin_swarm(session, batch, **options):
+    from wairu.sessions.darwin_swarm import recover_darwin_swarm
+
+    with DarwinVerifierReceipts(session.session_id).writer.claim():
+        recording = await asyncio.to_thread(latest_interactive_darwin, session.session_id)
+        if recording is None or not recording.pending or session._swarm is None or session._llmcore is None:
+            raise ValueError("Reopen the original pending Darwin conversation to recover its Swarm.")
+        if (recording.opening["authority"] != _authority(session)
+                or recording.opening.get("swarm_session_id") != session._swarm.dispatcher.session_id):
+            raise ValueError("The recorded Darwin Swarm conversation or tool policy changed.")
+        route = FlyDarwinRoute.from_extra(recording.opening)
+        if FlyDarwinRoute.from_client(session._llmcore, route.provider, route.model) != route:
+            raise ValueError("The recorded Darwin route changed. Restore its original profile.")
+        return await recover_darwin_swarm(session._swarm, recording, batch, options)
+
+
 async def _drive(session, manager, recording, route, check) -> str:
     from wairu.repl.session import _UnavailableReply
     from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS
+    from wairu.sessions.darwin_swarm import DarwinSwarm
     from wairu.sessions.trace_catalog import index_capture
 
     opening = recording.opening
@@ -210,7 +229,15 @@ async def _drive(session, manager, recording, route, check) -> str:
     trace = await session._open_darwin_trace(turn_id=recording.writer.id)
     exit_code = 1
     try:
-        council_registered = _register_private_council(session, manager, opening.get("private_council_scope"))
+        council = _live_council(session)
+        swarm = getattr(session, "_swarm", None)
+        council_name = _register_coordination(
+            session, manager, council, opening.get("private_council_scope"), private_council=council,
+        )
+        swarm_name = _register_coordination(
+            session, manager, swarm, opening.get("swarm_scope"), swarm=DarwinSwarm(swarm, route),
+        )
+        coordination = {name for name in (council_name, swarm_name) if name is not None}
         if trace is not None:
             await asyncio.to_thread(index_capture, recording.writer, trace.path, trace)
         with session._provider_attempts.tracking():
@@ -218,7 +245,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 llmcore=session._llmcore, session_id=recording.session_id, prompt=opening["prompt"],
                 provider=route.provider, model=route.model, tools=tools, initial_context=opening["context"],
                 effort=opening["effort"], listed_effort=opening["listed_effort"], pin_route=True,
-                persona_tool_allow=session._darwin_tool_allow(manager, private_council=council_registered),
+                persona_tool_allow=session._darwin_tool_allow(manager, coordination=coordination),
                 required_check=check, limits=limits, trace=trace, recording=recording,
                 interactive=DarwinInteractiveHost(
                     manager, session._show_darwin_update, session._darwin_usage_tally,

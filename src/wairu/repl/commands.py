@@ -2818,12 +2818,17 @@ class REPLCommandHandler:
                 generation = "--generation G" if recovering else "[--generation G]"
                 console.print(f"Usage: /swarm {tokens[0]} BATCH_ID {generation} [--member N] "
                               "[--at CURSOR] [--retry-unknown] [--restart | --restart-member N ...]", markup=False)
-            elif self.session.active_engine != "lite":
+            elif self.session.active_engine != "lite" and not (recovering and self.session._recorded_darwin_swarm()):
                 console.print("Local review workers require /engine lite.")
             else:
                 try:
                     options = parse_retry_options(tokens[2:], allow_cursor=True, allow_restart_members=True)
-                    if recovering:
+                    if recovering and self.session.active_engine == "darwin":
+                        from wairu.repl.darwin_recovery import recover_recorded_darwin_swarm
+
+                        result = await recover_recorded_darwin_swarm(self.session, tokens[1], **options)
+                        console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
+                    elif recovering:
                         if "generation" not in options:
                             raise ValueError("/swarm recover requires the inspected --generation G")
                         await self.session.recover_recorded_swarm(tokens[1], **options)
@@ -2832,8 +2837,9 @@ class REPLCommandHandler:
                         console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
-        elif choice.split()[:1] == ["on"] and self.session.active_engine != "lite":
-            console.print("Local review workers require /engine lite.")
+        elif (choice.split()[:1] == ["on"] and self.session.active_engine != "lite"
+              and not self.session._recorded_darwin_swarm()):
+            console.print("Local workers require Lite or Darwin with repl_record_turns enabled.")
         else:
             if choice.split()[:1] == ["on"]:
                 from wairu.sessions.swarm_member_limits import parse_member_timeout
@@ -2892,8 +2898,11 @@ class REPLCommandHandler:
                             draft_checks[assignment] = check
                         else:
                             raise ValueError("Unknown or incomplete /swarm on option. See /help swarm.")
-                    if (required_edits or draft_checks) and not self.session._record_coding_turns:
-                        raise ValueError("Use wairu run --record-turns --engine lite for required edits or draft checks.")
+                    darwin = self.session.active_engine == "darwin" and self.session._recorded_darwin_swarm()
+                    if darwin and (allow_fork or board):
+                        raise ValueError("Swarm history forks and specification boards use the recorded Lite parent.")
+                    if (required_edits or draft_checks) and not (self.session._record_coding_turns or darwin):
+                        raise ValueError("Record the parent turn to bind required edits or draft checks.")
                     preset = None
                     if preset_selector is not None:
                         from wairu.sessions.swarm_presets import resolve_swarm_preset

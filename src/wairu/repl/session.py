@@ -964,8 +964,11 @@ class REPLSession:
         transcript output is identical whether or not streaming happened.
         Returns whether the turn completed with a model reply.
         """
-        if swarm_task and (self.active_engine != "lite" or self._tool_dispatcher is None or self._swarm is None):
-            self._recorded_notice("Local review workers require /engine lite.")
+        if swarm_task and (
+            self._tool_dispatcher is None or self._swarm is None
+            or (self.active_engine != "lite" and not self._recorded_darwin_swarm())
+        ):
+            self._recorded_notice("Local workers require Lite or Darwin with repl_record_turns enabled.")
             return False
         if (spec_workflow_scope or {}).get("required_check") and (
             not self._record_coding_turns or self.active_engine != "lite" or self._tool_dispatcher is None
@@ -2757,6 +2760,9 @@ class REPLSession:
         receipts = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn, parent=self.session_id)
         await self._resume_recorded_turn(receipts, swarm_retry=(batch, options))
 
+    def _recorded_darwin_swarm(self) -> bool:
+        return self.active_engine == "darwin" and self._wairu_config_section("darwin").get("repl_record_turns") is True
+
     async def _resume_recorded_turn(self, receipts: CodingReceipts, *, swarm_retry=None) -> bool:
         previous_attempt = self._provider_attempts.latest
         try:
@@ -2892,9 +2898,10 @@ class REPLSession:
             request_guidance = snapshot["text"] or None
         darwin_response = None
         if not self._record_coding_turns and not draft_images and spec_workflow_scope is None:
-            darwin_response = await self._maybe_run_darwin_turn(
-                task, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
-            )
+            with self._one_turn_swarm() if swarm_task and self._recorded_darwin_swarm() else nullcontext():
+                darwin_response = await self._maybe_run_darwin_turn(
+                    task, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
+                )
         if darwin_response is not None:
             if isinstance(darwin_response, _UnavailableReply):
                 return darwin_response
@@ -4138,18 +4145,19 @@ class REPLSession:
             else:
                 console.print(line)
 
-    def _darwin_tool_allow(self, manager, *, private_council=False):
+    def _darwin_tool_allow(self, manager, *, coordination=frozenset()):
         from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL
 
         allowed = getattr(self._active_persona, "tool_allow", None)
         registry = getattr(manager, "_tool_manager", None)
-        if not private_council and callable(names := getattr(registry, "get_tool_names", None)):
+        unavailable = {COUNCIL_CONSULT_TOOL, "agent_swarm"} - coordination
+        if unavailable and callable(names := getattr(registry, "get_tool_names", None)):
             loaded = names()
-            if COUNCIL_CONSULT_TOOL in loaded:
-                return tuple(name for name in (loaded if allowed is None else allowed) if name != COUNCIL_CONSULT_TOOL)
+            if unavailable.intersection(loaded):
+                return tuple(name for name in (loaded if allowed is None else allowed) if name not in unavailable)
         return allowed
 
-    def _make_repl_darwin_tool_handler(self, tool_def: Any, *, private_council=None) -> Any:
+    def _make_repl_darwin_tool_handler(self, tool_def: Any, *, private_council=None, swarm=None) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.
 
         W4: a thin wrapper over the ONE
@@ -4180,12 +4188,13 @@ class REPLSession:
             moderation=lambda: self._moderation_guard,
             approval=approval,
             private_council=private_council,
+            swarm=swarm,
             on_outcome=show_outcome,
             tool_argument_feedback=tool_argument_feedback_enabled(self._wairu_config_section("darwin")),
         )
 
     async def _repl_darwin_approval_strategy(
-        self, tool_def: Any, arguments: dict[str, Any], *, private_council=None,
+        self, tool_def: Any, arguments: dict[str, Any], *, private_council=None, swarm_review=None,
     ) -> "MutationPreview | None":
         """Review the proposal and return the displayed preview for native edits."""
         from copy import deepcopy
@@ -4203,11 +4212,12 @@ class REPLSession:
         context = await asyncio.to_thread(self._darwin_approval_context, tool_def, arguments)
         preview = None
         saved = None
-        if private_council is not None:
+        if private_council is not None or swarm_review is not None:
             from wairu.sessions.tool_dispatch import ApprovalContext
 
             context = ApprovalContext(tool_def.name, str(tool_def.risk_level),
-                                      review_arguments=private_council.review_arguments(arguments))
+                                      review_arguments=(swarm_review if swarm_review is not None
+                                                        else private_council.review_arguments(arguments)))
         elif local_edit(tool_def):
             preview = context.preview if context is not None else None
             if preview is None or preview.error or preview.proposed_revision is None:
