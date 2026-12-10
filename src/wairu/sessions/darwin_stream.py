@@ -782,6 +782,7 @@ async def stream_cognitive_updates(
     before_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     synthesis_on_progress_stall: bool | None = None,
     tool_allow: Iterable[str] | None = None,
+    native_decision_prompt: bool | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -814,6 +815,7 @@ async def stream_cognitive_updates(
             terminal synthesis policy for progress stalls.
         tool_allow: Admitted persona tool names. An empty iterable admits
             no tools, and `None` leaves the catalog unrestricted.
+        native_decision_prompt: Preferred prompt for native schema requests on this run.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -824,13 +826,21 @@ async def stream_cognitive_updates(
     cycle = cognitive_cycle_of(manager)
     if cycle is None or not callable(getattr(cycle, "run_streaming", None)):
         raise RuntimeError("Darwin streaming surface unavailable on this llmcore")
-    if pin_route or effort is not None:
+    cycle_config = getattr(cycle, "agents_config", None)
+    inventory = getattr(cycle_config, "tool_inventory", None)
+    native_override = native_decision_prompt is not None and type(getattr(inventory, "native_decision_prompt", None)) is bool
+    direct_route = pin_route or effort is not None
+    if native_override or direct_route:
+        # Keep per-turn provider and prompt choices on a copy of the shared cycle.
+        cycle = copy(cycle)
+    if native_override:
+        cycle.agents_config = cycle_config.model_copy(update={
+            "tool_inventory": inventory.model_copy(update={"native_decision_prompt": native_decision_prompt}),
+        })
+    if direct_route:
         provider_manager = getattr(cycle, "provider_manager", None)
         if not provider or not model or not callable(getattr(provider_manager, "chat_completion_with_retry", None)):
             raise ValueError("Darwin requires a direct provider and model for this launch.")
-        # The cycle keeps its work on the supplied state. Copy its dependency
-        # references so this turn's route cannot affect another run.
-        cycle = copy(cycle)
         cycle.provider_manager = _DarwinDirectRoute(provider_manager, provider, model, effort, listed_effort)
 
     single_agent = getattr(manager, "single_agent", None)

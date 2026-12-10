@@ -10,8 +10,10 @@ from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script
 
 
-@pytest.mark.parametrize("engine", ["darwin", "auto", "lite"])
-def test_installed_repl_pins_workspace_guidance_for_each_turn(tmp_path, monkeypatch, engine):
+@pytest.mark.parametrize(("engine", "native_prompt"), [
+    ("darwin", True), ("darwin", False), ("auto", True), ("lite", False),
+])
+def test_installed_repl_pins_workspace_guidance_for_each_turn(tmp_path, monkeypatch, engine, native_prompt):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next" if engine == "auto" else "wairu")
     if not entry.is_file():
@@ -80,6 +82,8 @@ mode = "on_failure"
 require_final_answer = true
 finalize_when_remaining = 0
 """)
+        if engine == "darwin" and not native_prompt:
+            profile.write_text(profile.read_text() + "\n[wairu.darwin]\nrepl_native_decision_prompt = false\n")
         command = [str(entry), "--config", str(profile), "run", "--engine", engine, "--tui-backend", "avui",
                    "--no-record-turns"]
         if engine != "lite":
@@ -112,6 +116,10 @@ finalize_when_remaining = 0
             assert ("Current turn request follows." in messages) is (engine == "lite")
             if engine != "lite":
                 assert "paths relative to the launch directory" in messages
+                assert "Wairu has already read the instruction files listed below" in messages
+                if row["body"].get("tools"):
+                    assert ("send one native function call" in messages) is native_prompt
+                    assert ("Use the ReAct format" in messages) is not native_prompt
     if engine != "auto":
         assert second
     captures = list(traces.glob("*.jsonl"))

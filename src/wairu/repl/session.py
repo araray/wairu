@@ -3854,9 +3854,15 @@ class REPLSession:
         except (TypeError, ValueError):
             max_iterations = 10
 
+        native_decision_prompt = section.get("repl_native_decision_prompt", True)
+        if type(native_decision_prompt) is not bool:
+            return _UnavailableReply("[wairu.darwin].repl_native_decision_prompt must be a boolean.")
+
         guidance = self._project_snapshot.instructions
         if request_guidance:
             guidance = (
+                "Wairu has already read the instruction files listed below. Apply their quoted rules to the task. "
+                "Open an instruction file when the task calls for examining the file itself.\n\n"
                 "The scope below is the launch directory, relative to the checkout root. "
                 "Guidance source labels are checkout-relative. For local file and shell tools, use paths "
                 "relative to the launch directory and use '.' for that directory itself.\n\n"
@@ -3905,6 +3911,7 @@ class REPLSession:
             listed_effort=listed_effort,
             usage=usage,
             tool_allow=tool_allow,
+            native_decision_prompt=native_decision_prompt,
         )
         # The legacy cycle can act before its first update. Only pre-cycle
         # setup can establish that switching to Lite is safe.

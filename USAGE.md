@@ -916,6 +916,11 @@ checkout-relative guidance labels from launch-relative tool paths. With
 `[wairu.darwin] tool_argument_feedback = true`, a failed native read can
 suggest an existing permitted path under the launch directory.
 
+Darwin tells the planner that Wairu already loaded the quoted instruction
+files. When a decision has native tool schemas, a compatible llmcore uses
+its native decision prompt. To use the legacy ReAct prompt, set
+`repl_native_decision_prompt = false` under `[wairu.darwin]`.
+
 Inspect Darwin requests from `wairu run --engine darwin` or `--engine auto` with
 `--trace-dir DIR --trace-context --trace-http`. On `auto`, the directory
 captures turns that select Darwin. Choose recorded Lite to journal the

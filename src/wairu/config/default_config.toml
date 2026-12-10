@@ -175,6 +175,10 @@ headless_max_iterations = 10
 # rejected tool calls. The guidance never authorizes or runs a corrected call.
 tool_argument_feedback = true
 
+# Prefer the native decision prompt when the interactive Darwin request
+# attaches tool schemas. Requires an llmcore with the native prompt setting.
+repl_native_decision_prompt = true
+
 # A progress-only circuit break can spend the remaining budget on terminal
 # synthesis. Required verification still runs before publishing the answer.
 headless_synthesis_on_progress_stall = true
