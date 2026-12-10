@@ -67,6 +67,7 @@ class DarwinEffectCheckpoint:
         self, manager: Any, workspace: Path, session_id: str, *,
         turn_id: str | None = None, record_tool_hooks: bool = False,
         safe_shell_text=None, shell_feedback_chars: int = 0,
+        observe_shell_results: bool = False,
     ):
         self._manager = manager
         self.workspace = str(workspace.resolve())
@@ -75,6 +76,7 @@ class DarwinEffectCheckpoint:
         self.record_tool_hooks = record_tool_hooks
         self._safe_shell_text = safe_shell_text
         self._shell_feedback_chars = shell_feedback_chars
+        self.observe_shell_results = observe_shell_results
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
@@ -119,11 +121,15 @@ class DarwinEffectCheckpoint:
             self._recovered[recorded["signature"]] = recorded
         if recorded is not None or history:
             await self._save(None, history={})
-        if not self._recovered:
+        pending = extra.get("pending_shell_observation") if self.observe_shell_results else None
+        if pending is not None and (not isinstance(pending, dict) or pending.keys() != {"effect", "act"}):
+            raise ValueError("Invalid Darwin shell observation binding.")
+        receipts = [receipt for receipt in self._recovered.values()
+                    if pending is None or receipt["id"] != pending["effect"]]
+        if not receipts:
             return ""
         owner = "Wairu" if self.turn_id else "Fly"
         lines = [f"{owner} recovered the following earlier tool invocations. Continue from their recorded outcomes."]
-        receipts = list(self._recovered.values())
         omitted = len(receipts) - _RECOVERY_CONTEXT_LIMIT
         if omitted > 0:
             lines.append(f"{omitted} older invocations are protected from replay. The latest receipts follow.")
@@ -138,14 +144,57 @@ class DarwinEffectCheckpoint:
                 f" ({', '.join(evidence)})" if evidence else ""
             ))
         for receipt in reversed(receipts):
-            feedback = receipt.get("shell_feedback", {})
-            usable = {name: text for name, text in feedback.items()
-                      if self._safe_shell_text is not None and self._safe_shell_text(text)}
+            usable = self._shell_feedback(receipt)
             if usable:
                 lines.append(f"Historical shell output for {receipt['id']} (data from the earlier execution): "
                              + json.dumps(usable, ensure_ascii=False))
                 break
         return "\n".join(lines)
+
+    def _shell_feedback(self, receipt: dict) -> dict:
+        return {name: text for name, text in receipt.get("shell_feedback", {}).items()
+                if self._safe_shell_text is not None and self._safe_shell_text(text)}
+
+    def saved_shell_observation(self, extra: dict):
+        if (binding := extra.get("pending_shell_observation")) is None:
+            return None
+        from llmcore.agents.cognitive.models import ActResumeCheckpoint, ObserveResumeCheckpoint
+        from llmcore.models import ToolResult
+
+        action = ActResumeCheckpoint.model_validate(binding["act"])
+        signature = contract_digest({"tool": action.action.name, "arguments": action.action.arguments})
+        effect = self._recovered.get(signature, {})
+        evidence = effect.get("evidence", {})
+        if (not self.observe_shell_results or action.action.name != "run_command"
+                or effect.get("id") != binding["effect"] or effect.get("reviewed_shell") is not True
+                or effect.get("state") not in ("succeeded", "failed") or "exit_code" not in evidence):
+            raise ValueError("The saved Darwin observation does not match a confirmed local shell exit.")
+        feedback = {
+            "returncode": evidence["exit_code"], "timed_out": evidence.get("timed_out", False),
+            "source": "saved_shell_exit", **self._shell_feedback(effect),
+        }
+        return ObserveResumeCheckpoint(
+            **action.model_dump(),
+            result=ToolResult(
+                tool_call_id=action.action.id, content=json.dumps(feedback, ensure_ascii=False),
+                is_error=effect["state"] == "failed",
+            ),
+        )
+
+    def observed_shell_fields(self, receipt: dict, approval) -> dict:
+        """Publish continuation once a configured post-tool hook has settled."""
+        effect = self._effect or {}
+        if effect.get("id") != receipt["id"]:
+            return {}
+        if pending := self._shell_observation(effect, approval):
+            return {"pending_shell_observation": pending}
+        return {}
+
+    def _shell_observation(self, effect: dict, approval) -> dict | None:
+        if (approval is not None and self.observe_shell_results and effect.get("reviewed_shell")
+                and "exit_code" in effect.get("evidence", {})):
+            return {"effect": effect["id"], "act": approval.model_dump(mode="json")}
+        return None
 
     async def _observe_file_effect(self, receipt: dict) -> dict | None:
         proof = receipt.get("file_edit")
@@ -301,12 +350,12 @@ class DarwinEffectCheckpoint:
         await self._save(receipt, history=history, closes_approval=closes_approval)
         return receipt
 
-    async def observe_shell_exit(self, receipt: dict, payload: dict) -> None:
+    async def observe_shell_exit(self, receipt: dict, payload: dict, *, approval=None) -> None:
         execution = {"success": True, "result": payload}
         if shell_exit_details(receipt["tool"], execution):
-            await self.settle(receipt, execution)
+            await self.settle(receipt, execution, **({"shell_approval": approval} if approval is not None else {}))
 
-    async def settle(self, receipt: dict, execution: dict) -> None:
+    async def settle(self, receipt: dict, execution: dict, *, shell_approval=None) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
 
         shell = shell_result_summary(receipt["tool"], execution)
@@ -333,12 +382,13 @@ class DarwinEffectCheckpoint:
             if feedback:
                 settled["shell_feedback"] = feedback
         if self._effect != settled:
-            await self._save(settled)
+            await self._save(settled, pending_observation=self._shell_observation(settled, shell_approval))
         if state == "unknown":
             raise DarwinStop("effect_outcome_unknown", self.review_message(settled, turn_id=self.turn_id))
 
     async def _save(
         self, receipt: dict | None, *, history: dict[str, dict] | None = None, closes_approval: bool = False,
+        pending_observation=None,
     ) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
 
@@ -350,6 +400,7 @@ class DarwinEffectCheckpoint:
                     "darwin_effect_history": list(history.values()),
                     "darwin_recovered_effects": list(self._recovered.values()),
                     **({"pending_approval": None} if closes_approval else {}),
+                    **({"pending_shell_observation": pending_observation} if pending_observation is not None else {}),
                 },
             )
         except Exception as exc:

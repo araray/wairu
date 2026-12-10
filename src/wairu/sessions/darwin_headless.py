@@ -259,7 +259,7 @@ async def run_headless_darwin_turn(
             raise DarwinUnavailable(str(exc)) from exc
         initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
-    effects = attempts = approvals = act_resume = decision_resume = None
+    effects = attempts = approvals = act_resume = decision_resume = observe_resume = None
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
@@ -277,6 +277,10 @@ async def run_headless_darwin_turn(
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(recording.opening["darwin_config"])
+        cycle = cognitive_cycle_of(manager)
+        supports_observe_resume = interactive is not None and getattr(cycle, "supports_observe_resume", False) is True
+        if earlier.get("pending_shell_observation") and not supports_observe_resume:
+            raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin result.")
         safe_shell_text = None
         if interactive is not None:
             from wairu.sessions.saved_commands import shell_evidence_allowed
@@ -286,9 +290,9 @@ async def run_headless_darwin_turn(
             recording, Path(recording.writer.workspace), session_id,
             turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
             safe_shell_text=safe_shell_text, shell_feedback_chars=checkpoint_limits["max_observation_chars"],
+            observe_shell_results=supports_observe_resume,
         )
         if interactive is not None:
-            cycle = cognitive_cycle_of(manager)
             supports_act_resume = getattr(cycle, "supports_act_resume", False) is True
             supports_decision_resume = getattr(cycle, "supports_native_decision_resume", False) is True
             if earlier.get("pending_approval") and not supports_act_resume:
@@ -316,6 +320,7 @@ async def run_headless_darwin_turn(
         if "darwin_effect" in earlier:
             recovered = await effects.restore(earlier)
             initial_context = "\n\n".join(filter(None, (initial_context, recovered)))
+        observe_resume = effects.saved_shell_observation(earlier)
         attempts = recording.model_attempts()
         if recording.retry_provider_at is not None:
             await recording.checkpoint(session_id=session_id, extra={"authorized_provider_retry": recording.retry_provider_at})
@@ -439,6 +444,8 @@ async def run_headless_darwin_turn(
                 "final_ready": bool(update["is_final"] and state.final_answer),
                 **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
                 **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),
+                **({"pending_shell_observation": None} if (pending := recording.extra.get("pending_shell_observation"))
+                   and state.iteration_count >= pending["act"]["iteration"] else {}),
             })
         if required_check is None:
             return
@@ -483,6 +490,7 @@ async def run_headless_darwin_turn(
         native_decision_prompt=interactive.native_decision_prompt if interactive else None,
         act_resume=act_resume,
         decision_resume=decision_resume,
+        observe_resume=observe_resume,
     )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:
@@ -505,7 +513,7 @@ async def run_headless_darwin_turn(
             raise
         host_stop = "operator_interrupt"
     except Exception as e:
-        if act_resume is not None or decision_resume is not None:
+        if act_resume is not None or decision_resume is not None or observe_resume is not None:
             from llmcore.agents.cognitive.phases.cycle import ActResumeError
 
             if isinstance(e, ActResumeError):

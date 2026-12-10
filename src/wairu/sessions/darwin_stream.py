@@ -65,7 +65,7 @@ from wairu.sessions.tool_outcomes import (
 from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
-    from llmcore.agents.cognitive.models import ActResumeCheckpoint, NativeDecisionCheckpoint
+    from llmcore.agents.cognitive.models import ActResumeCheckpoint, NativeDecisionCheckpoint, ObserveResumeCheckpoint
 
     from wairu.sessions.darwin_approval import DarwinApprovalRecorder
     from wairu.sessions.darwin_attempts import FlyDarwinAttempts
@@ -805,6 +805,7 @@ async def stream_cognitive_updates(
     native_decision_prompt: bool | None = None,
     act_resume: ActResumeCheckpoint | None = None,
     decision_resume: NativeDecisionCheckpoint | None = None,
+    observe_resume: ObserveResumeCheckpoint | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -840,6 +841,7 @@ async def stream_cognitive_updates(
         native_decision_prompt: Preferred prompt for native schema requests on this run.
         act_resume: The saved native proposal to continue in the first iteration.
         decision_resume: The saved buffered decision to pass through validation.
+        observe_resume: The settled native result to observe in the saved iteration.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -904,6 +906,10 @@ async def stream_cognitive_updates(
         if getattr(cycle, "supports_native_decision_resume", False) is not True:
             raise ValueError("The installed llmcore cannot reopen the saved Darwin decision.")
         kwargs["decision_resume"] = decision_resume
+    if observe_resume is not None:
+        if getattr(cycle, "supports_observe_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot observe the saved Darwin result.")
+        kwargs["observe_resume"] = observe_resume
 
     iterations = getattr(agent_state, "iterations", ())
     last_iteration = iterations[-1] if iterations else None
@@ -1274,13 +1280,16 @@ def build_darwin_tool_handler(
             await active_check.admit_effect()
         receipt = None
         shell_cwd = None
+        shell_approval = None
+        has_post_hook = getattr(runner, "has_post_tool", False)
         if effects is not None:
-            tool_hooks = runner is not None and (getattr(runner, "has_pre_tool", False)
-                                                or getattr(runner, "has_post_tool", False))
+            tool_hooks = getattr(runner, "has_pre_tool", False) or has_post_hook
             # Recorded hooks establish the order: the pre-hook settled before
             # the preview and the post-hook starts after the native receipt.
             if approvals is not None:
                 shell_cwd = approvals.shell_dispatch_cwd(tool_def, arguments)
+            if shell_cwd is not None and effects.observe_shell_results:
+                shell_approval = approvals.saved_action()
             receipt = await effects.begin(
                 name, arguments, None if tool_hooks and hook_checkpoint is None else preview,
                 **({"closes_approval": True} if approvals is not None and approvals.pending else {}),
@@ -1295,7 +1304,10 @@ def build_darwin_tool_handler(
                     from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt
 
                     async def record_exit(payload: dict) -> None:
-                        await effects.observe_shell_exit(receipt, payload)
+                        approval = shell_approval if not has_post_hook else None
+                        await effects.observe_shell_exit(
+                            receipt, payload, **({"approval": approval} if approval is not None else {}),
+                        )
 
                     token = shell_exit_receipt.set(record_exit)
                     cwd_token = shell_execution_cwd.set(shell_cwd) if shell_cwd is not None else None
@@ -1336,9 +1348,13 @@ def build_darwin_tool_handler(
         post_tool = None
         try:
             payload = {**result, "success": ok}
-            if hook_checkpoint is not None and getattr(runner, "has_post_tool", False):
+            if hook_checkpoint is not None and has_post_hook:
+                settlement = None
+                if shell_approval is not None:
+                    def settlement(_):
+                        return effects.observed_shell_fields(receipt, shell_approval)
                 post_tool = await hook_checkpoint.run_tool_hook(
-                    "post_tool", name, observe_post_tool_hook, runner, name, risk, payload,
+                    "post_tool", name, observe_post_tool_hook, runner, name, risk, payload, settlement=settlement,
                 )
             else:
                 post_tool = await observe_post_tool_hook(runner, name, risk, payload)

@@ -1225,6 +1225,8 @@ def format_timeline(report: dict) -> str:
             state.append(f"  Model attempt {attempt} · outcome unconfirmed")
         if decision := darwin.get("pending_native_decision"):
             state.append(f"  Native decision {decision['tool']} · model attempt {decision['attempt']} · before review")
+        if effect := darwin.get("pending_shell_observation"):
+            state.append(f"  Saved shell exit {effect} · ready to observe")
         if darwin["pending_verifier"]:
             state.append("  Verifier · outcome unconfirmed")
         elif verifier := darwin["verifier_status"]:

@@ -82,6 +82,7 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
             "state": status["state"], "usage": status["usage"],
             "pending_provider_at": status["pending_provider_at"], "pending_verifier": status["pending_verifier"],
             **({"pending_native_decision": saved} if (saved := status.get("pending_native_decision")) else {}),
+            **({"pending_shell_observation": effect} if (effect := status.get("pending_shell_observation")) else {}),
             "native_effects": list(recording.native_effects.values()), "verifier_status": verifier.get("status"),
         },
     }

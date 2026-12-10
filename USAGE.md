@@ -13213,7 +13213,10 @@ approval shows the exact command, working directory, shell and
 effective options. A saved denial stays denied. A changed working
 directory or execution profile stops recovery. If the shell exit was
 saved, Wairu continues from its exit code and available diagnostic
-excerpt. Changing output or timeout options leaves the recovered
+excerpt. When `/recovery` shows **Saved shell exit**, Darwin resumes
+the original iteration from its settled tool result. A configured
+post-tool hook must settle before this recovery point is available.
+Changing output or timeout options leaves the recovered
 command covered until a recorded file edit changes the workspace.
 If the command was admitted and the exit is still unknown,
 `/recovery` shows the effect for inspection before you continue.

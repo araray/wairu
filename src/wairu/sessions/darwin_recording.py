@@ -214,6 +214,8 @@ class DarwinRecording:
             **({"pending_native_decision": {"tool": decision["proposal"]["action"]["name"],
                                            "attempt": decision["attempt"]}}
                if (decision := self.extra.get("pending_native_decision")) else {}),
+            **({"pending_shell_observation": observed["effect"]}
+               if (observed := self.extra.get("pending_shell_observation")) else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
             "required_check": self.extra.get("check_report"),
             "effect": {key: effect[key] for key in ("id", "tool", "state")} if effect else None,

@@ -1,6 +1,7 @@
 """Exercise journaled interactive Darwin turns at the native write boundary."""
 
 import json
+import re
 import shlex
 import sys
 import time
@@ -374,7 +375,8 @@ main()
 
 
 @pytest.mark.parametrize("boundary", [
-    "provider-response", "waiting", "denied", "directory-changed", "admitted", "settled", "filtered-exit",
+    "provider-response", "waiting", "denied", "directory-changed", "admitted", "settled", "settled-success", "filtered-exit",
+    "settled-post-hook",
 ])
 def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
@@ -403,17 +405,22 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
         f"with Path({str(ledger)!r}).open('a') as file: print(Path.cwd(), file=file)\n"
         f"{running_delay}"
         f"print({(secret_marker if boundary == 'filtered-exit' else diagnostic)!r}, file=sys.stderr)\n"
-        "raise SystemExit(7)\n"
+        f"raise SystemExit({0 if boundary == 'settled-success' else 7})\n"
     )
     guard = tmp_path / "guard.py"
     guard.write_text(f"from pathlib import Path\nwith Path({str(guard_log)!r}).open('a') as file: print('guard', file=file)\n")
+    post_log = tmp_path / "post"
+    post = tmp_path / "post.py"
+    post.write_text(f"from pathlib import Path\nwith Path({str(post_log)!r}).open('a') as file: print('post', file=file)\n")
     command = f"{shlex.quote(sys.executable)} -B job.py"
     arguments = {"command": command, "timeout": 11, "output_tail_lines": 2}
     condition = {
         "provider-response": 'bool(extra.get("pending_native_decision")) and "darwin_model_attempts" in extra',
         "denied": '(extra.get("pending_approval") or {}).get("decision") == "denied"',
         "settled": '(extra.get("darwin_effect") or {}).get("state") == "failed"',
+        "settled-success": '(extra.get("darwin_effect") or {}).get("state") == "succeeded"',
         "filtered-exit": '(extra.get("darwin_effect") or {}).get("state") == "failed"',
+        "settled-post-hook": 'bool(extra.get("pending_shell_observation"))',
     }.get(boundary)
     first = [str(entry)]
     if condition:
@@ -433,21 +440,34 @@ main()
 """]
     provider = Script()
     proposals = []
+    phases = []
+    saved_exit = boundary in {"settled", "settled-success", "filtered-exit", "settled-post-hook"}
+
+    def assert_saved_feedback(messages):
+        assert "saved_shell_exit" in messages
+        code = 0 if boundary == "settled-success" else 7
+        assert re.search(r'\breturncode[\\"]+:\s*' + str(code) + r"\b", messages)
+        assert (diagnostic in messages) == (boundary != "filtered-exit")
+        assert secret_marker not in messages
 
     def answer(body):
         messages = json.dumps(body["messages"])
         if "strategic planning agent" in messages:
+            phases.append("plan")
             assert not proposals
             return "1. Run the requested local check.\n2. Report its observed outcome."
+        if "You are a reflective AI agent" in messages:
+            phases.append("reflect")
+            if saved_exit and len(phases) == 3:
+                assert_saved_feedback(messages)
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+        phases.append("think")
         if not proposals:
             proposals.append("native")
             return "shell-provider-call", "run_command", arguments
-        if "You are a reflective AI agent" in messages:
-            return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
-        if boundary in ("settled", "filtered-exit"):
-            assert "exit_code=7" in messages
-            assert (diagnostic in messages) == (boundary == "settled")
-            assert secret_marker not in messages
+        if saved_exit:
+            if boundary != "settled" or proposals == ["native"]:
+                assert_saved_feedback(messages)
             if boundary == "settled" and proposals == ["native"]:
                 proposals.append("repeat")
                 return "shell-output-retry", "run_command", {**arguments, "output_tail_lines": 20}
@@ -461,7 +481,9 @@ main()
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
                            + "\n[wairu.hooks]\npre_tool = "
-                           + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
+                           + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
+                           + (f"post_tool = {json.dumps([sys.executable, '-B', str(post)])}\n"
+                              if boundary == "settled-post-hook" else ""))
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "shell-recovery"]
         with Peer([*first, *options], env, workspace, 50, tmp_path / "original.log") as peer:
@@ -470,7 +492,7 @@ main()
             if boundary != "provider-response":
                 peer.terminal(b"/allow 1")
                 peer.terminal(b"working_directory")
-                if boundary in ("admitted", "settled", "filtered-exit"):
+                if boundary == "admitted" or saved_exit:
                     peer.send(b"/allow 1\r")
                 elif boundary == "denied":
                     peer.send(b"/deny 1\r")
@@ -478,7 +500,7 @@ main()
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
-            assert ledger.exists() == (boundary in ("admitted", "settled", "filtered-exit"))
+            assert ledger.exists() == (boundary == "admitted" or saved_exit)
             assert guard_log.exists() == (boundary != "provider-response")
             peer.kill()
             if boundary == "admitted":
@@ -497,6 +519,8 @@ main()
                 peer.terminal(b"Saved proposal run_command")
             else:
                 peer.terminal(b"Last native effect run_command")
+                if saved_exit:
+                    peer.terminal(b"Saved shell exit")
             peer.send(b"/resume-turn\r")
             if boundary in ("provider-response", "waiting"):
                 peer.terminal(b"/allow 1")
@@ -504,7 +528,7 @@ main()
                 assert len(provider.requests) == before and not ledger.exists()
                 peer.send(b"/allow 1\r")
                 peer.terminal(b"Shell turn settled.")
-            elif boundary in ("denied", "settled", "filtered-exit"):
+            elif boundary == "denied" or saved_exit:
                 assert peer.terminal(b"Shell turn settled.", b"/allow 1") == b"Shell turn settled."
             else:
                 marker = b"The saved shell review is stale" if boundary == "directory-changed" else b"has an unknown outcome"
@@ -515,8 +539,12 @@ main()
         assert not provider.failures
     if boundary == "settled":
         assert proposals == ["native", "repeat"]
+    if saved_exit:
+        assert phases[:3] == ["plan", "think", "think" if boundary == "settled-success" else "reflect"]
     assert guard_log.read_text().splitlines() == ["guard"]
-    if boundary in ("provider-response", "waiting", "admitted", "settled", "filtered-exit"):
+    if boundary == "settled-post-hook":
+        assert post_log.read_text().splitlines() == ["post"]
+    if boundary in ("provider-response", "waiting", "admitted") or saved_exit:
         assert ledger.read_text().splitlines() == [str(workspace)]
     else:
         assert not ledger.exists()
