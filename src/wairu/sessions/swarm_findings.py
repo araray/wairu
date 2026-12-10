@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import sha256
 
 from wairu.sessions.journal import contract_bytes, contract_digest
@@ -18,6 +18,10 @@ _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
 _FENCED_REPORT = re.compile(r"^```(?:json)?[ \t]*\n(.*?)\n```\Z", re.MULTILINE | re.DOTALL)
 _COMPLETION_NOTE = re.compile(rf"\n[ \t]*{GOAL_COMPLETE}[ \t]*:[ \t]*[^\r\n]+\Z", re.IGNORECASE)
 _VALUE_TYPES = {bool: "boolean", int: "integer", str: "string"}
+_FINDING_ISSUES = frozenset({
+    "expected_value_mismatch", "expected_value_type", "invalid_finding_or_scope", "invalid_report",
+    "literal_not_verified", "missing_finding", "quote_not_verified", "source_unavailable",
+})
 
 
 def _text(value, maximum):
@@ -28,7 +32,7 @@ def _text(value, maximum):
 def _expected_value(value):
     if type(value) is int:
         return -(2**53 - 1) <= value <= 2**53 - 1
-    return type(value) is bool or _text(value, MAX_QUOTE)
+    return type(value) is bool or (type(value) is str and _text(value, MAX_QUOTE))
 
 
 def _matches_expected(actual, expected):
@@ -363,6 +367,13 @@ def finding_counts(report):
     findings = report["findings"]
     return {"required": len(findings), "cited": sum("citation" in row for row in findings),
             "verified": sum("issue" not in row for row in findings)}
+
+
+def finding_progress(report):
+    """Project check outcomes without sending any questions, quotes, or answers."""
+    issues = (row["issue"] for row in report["findings"] if "issue" in row)
+    counts = Counter(code if isinstance(code, str) and code in _FINDING_ISSUES else "unknown" for code in issues)
+    return {**finding_counts(report), "issue_counts": dict(sorted(counts.items()))}
 
 
 def findings_pass(report):

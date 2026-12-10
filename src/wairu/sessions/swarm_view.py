@@ -245,8 +245,9 @@ def read_swarm_roster(journal, workspace, batch, *, include_result_sequences=Fal
             ordinal: {**row, "historical": True} for ordinal, row in workers.items()
         }
     for member in roster["members"]:
-        if coverage := activity.get("read_coverage", {}).get(member["ordinal"]):
-            member["read_coverage"] = coverage
+        for field in ("read_coverage", "finding_progress"):
+            if current := activity.get(field, {}).get(member["ordinal"]):
+                member[field] = current
     return roster
 
 
@@ -386,6 +387,10 @@ def _read_detail(batch, attempt, ordinal):
     elif evidence := (attempt.get("result") or {}).get("read_evidence"):
         summary = read_evidence_summary(evidence)
         lines.append(f"Required reads · {summary['covered']}/{summary['total']} ranges verified")
+    if findings := attempt.get("finding_progress"):
+        from wairu.sessions.swarm_watch import format_finding_progress
+
+        lines.append(format_finding_progress(findings))
     if counts := attempt.get("file_reads"):
         lines.extend((
             f"File reads · {counts['confirmed']} confirmed · {counts['unconfirmed']} unconfirmed\n"

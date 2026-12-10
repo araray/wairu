@@ -2,6 +2,8 @@
 
 import json
 from hashlib import sha256
+from io import StringIO
+from types import SimpleNamespace
 
 import pytest
 
@@ -163,6 +165,25 @@ def test_expected_value_requires_the_exact_type_and_independent_source_quote(exp
     assert not valid_finding_report(review({**accepted, "checked_value": other_type}), policy)
     assert not valid_finding_report(review({**accepted, "value": expected}), policy)
     assert not valid_finding_report(review({**rejected, "value": expected}), policy)
+
+
+def test_headless_finding_report_projects_counts_without_copying_findings():
+    from wairu.cli.headless_jsonl import HeadlessJsonl
+
+    output = StringIO()
+    observer = HeadlessJsonl(output)
+    worker = SimpleNamespace(batch="batch", member=1, generation=2, origin="origin")
+    report = _review([
+        {"id": "calculation", "citation": {"quote": "private source"}, "issue": "expected_value_mismatch"},
+        {"id": "another", "citation": {"quote": "private source"}, "checked_value": "private result"},
+        {"id": "invalid", "issue": "private diagnostic"},
+    ])
+    observer.worker_receipt(worker, 2, "turn", "turn.closed", {"finding_evidence": report}, 10, replayed=True)
+    [frame] = map(json.loads, output.getvalue().splitlines())
+    assert frame["type"] == "swarm.findings.checked" and frame["replayed"] is True
+    assert frame["issue_counts"] == {"expected_value_mismatch": 1, "unknown": 1}
+    assert (frame["required"], frame["cited"], frame["verified"]) == (3, 2, 1)
+    assert "private" not in output.getvalue() and '"calculation"' not in output.getvalue()
 
 
 def test_wrong_line_correction_gives_absolute_bounds_and_admits_nothing():

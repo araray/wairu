@@ -29,6 +29,7 @@ from wairu.sessions.recorded_provider import (
 )
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_evidence import check_required_reads, read_evidence_summary
+from wairu.sessions.swarm_findings import finding_progress
 from wairu.sessions.swarm_inbox import _stopped
 from wairu.sessions.swarm_live import _ATTEMPT_GENERATION, latest_worker_turn, roster_worker
 from wairu.sessions.swarm_reads import pending_required_read_proofs_in, required_read_proofs_in
@@ -263,6 +264,32 @@ def _worker_read_coverage(db, member, worker, activity, *, active):
     return {"confirmed": confirmed, "awaiting_confirmation": waiting, "total": len(required), "sealed": False}
 
 
+def _worker_finding_progress(db, member, worker):
+    if not (required := member.get("required_findings")):
+        return None
+    if report := (member.get("result") or {}).get("finding_evidence"):
+        return {"state": "settled", **finding_progress(report)}
+    if worker is not None:
+        closed = db.execute("""
+            SELECT t.id, json_extract(o.body,'$.worker.iteration') AS iteration, e.kind, e.body, e.digest
+            FROM streams t JOIN events o ON o.stream=t.id AND o.seq=1 AND o.kind='turn.opened'
+            JOIN events e ON e.stream=t.id AND e.kind='turn.closed'
+            WHERE t.workspace=? AND t.parent=? AND t.category='swarm-turn'
+              AND json_extract(o.body,'$.worker.batch')=?
+              AND json_extract(o.body,'$.worker.member')=?
+              AND json_extract(o.body,'$.worker.origin')=?
+              AND json_type(e.body,'$.finding_evidence')='object'
+            ORDER BY iteration DESC LIMIT 1
+        """, (worker.workspace, worker.parent, worker.batch, worker.member, worker.origin)).fetchone()
+        if closed is not None:
+            iteration = closed["iteration"]
+            if type(iteration) is not int or iteration < 0 or closed["id"] != worker.turn_id(iteration):
+                raise ValueError("Finding check differs from its recorded worker identity")
+            report = _event_body(closed, label="worker finding check")["finding_evidence"]
+            return {"state": "last_checked", **finding_progress(report)}
+    return {"state": "pending", "required": required, "cited": 0, "verified": 0, "issue_counts": {}}
+
+
 def observe_swarm_workers(journal, workspace, roster, *, members=()):
     """Join current roster positions to generation-bound worker checkpoints."""
     batch, parent = roster["batch_id"], roster["session_id"]
@@ -288,7 +315,8 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
                 )
                 needs_proofs = member.get("required_reads") and not (member.get("result") or {}).get("read_evidence")
                 failed = member["state"] == "failed"
-                if visible or needs_proofs or failed:
+                needs_findings = member.get("required_findings") and not (member.get("result") or {}).get("finding_evidence")
+                if visible or needs_proofs or failed or needs_findings:
                     worker = roster_worker(journal, workspace, roster, member)
                     if (visible or failed) and (activity := worker_activity_in(
                         db, worker, member.get("draft_check"), only_terminal_diagnostic=failed,
@@ -298,6 +326,8 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
                         result["workers"][ordinal] = activity
             if coverage := _worker_read_coverage(db, member, worker, activity, active=active and not historical):
                 result.setdefault("read_coverage", {})[ordinal] = coverage
+            if findings := _worker_finding_progress(db, member, worker):
+                result.setdefault("finding_progress", {})[ordinal] = findings
     result["coordinator_active"] = active and coordinator.claimed()
     if not result["coordinator_active"]:
         for coverage in result.get("read_coverage", {}).values():
@@ -334,6 +364,8 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
             row["activity"] = data
         if coverage := activity.get("read_coverage", {}).get(ordinal):
             row["read_coverage"] = coverage
+        if findings := activity.get("finding_progress", {}).get(ordinal):
+            row["finding_progress"] = findings
         if member.get("generation", 1) == roster["generation"] and ordinal in routing:
             phase, detail = routing[ordinal]
             row["scheduling"] = {"state": phase, "detail": detail}
@@ -481,6 +513,15 @@ def format_read_coverage(coverage):
     return label
 
 
+def format_finding_progress(progress):
+    if progress["state"] == "pending":
+        return f"Findings awaiting checks · {progress['required']} required"
+    label = "Last checked findings" if progress["state"] == "last_checked" else "Findings"
+    counts = f"{progress['verified']}/{progress['required']} verified · {progress['cited']} cited"
+    issues = [f"{count} {code.replace('_', ' ')}" for code, count in progress["issue_counts"].items()]
+    return " · ".join([f"{label} {counts}", *issues])
+
+
 def format_swarm_watch(snapshot):
     coordinator = "coordinator active" if snapshot["coordinator_active"] else "coordinator idle"
     lines = [f"Swarm {snapshot['batch_id'][:8]} · generation {snapshot['generation']} · "
@@ -495,6 +536,8 @@ def format_swarm_watch(snapshot):
             label += " · timed out in the route queue before dispatch"
         if coverage := member.get("read_coverage"):
             label += " · " + format_read_coverage(coverage)
+        if findings := member.get("finding_progress"):
+            label += " · " + format_finding_progress(findings)
         if member["state"] == "started" and snapshot["state"] != "open" and not member.get("deadline_scope"):
             label += " · result unconfirmed"
         if "stop_requested_at" in member:

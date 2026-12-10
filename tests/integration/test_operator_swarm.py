@@ -1923,6 +1923,7 @@ main()
         assert len(script.requests) == 2
         [batch] = journal.streams(str(workspace), "swarm")
         batch_id = batch["id"]
+        watch_args = [*common, "watch", batch_id, "--once", "--json"]
         if recover:
             [member] = read_swarm(journal, str(workspace), batch_id)["members"]
             if not guarded:
@@ -1931,6 +1932,17 @@ main()
                 available = ledger.status(budget_id)["available"]
                 ledger.reserve(budget_id, "fixture/hold", "fixture/hold",
                                SpendQuote("fixture", "fixture", "fixture", available, 1, 1, 0))
+            if computed:
+                code, expired, watched, error = replacement.invoke(cli, watch_args, env, workspace, 30)
+                assert code == 0 and not expired, error
+                [watched_member] = json.loads(watched)["members"]
+                assert watched_member["read_coverage"]["confirmed"] == 2
+                assert watched_member["finding_progress"] == {
+                    "state": "last_checked", "required": 3, "cited": 2, "verified": 1,
+                    "issue_counts": {"expected_value_mismatch": 1, "invalid_finding_or_scope": 1},
+                }
+                assert b'"checked_value"' not in watched and b'"claim"' not in watched and b'"expected_value"' not in watched
+                assert len(script.requests) == 2
             source.write_text("replacement source\n")
             contract.unlink()
             code, expired, output, error = replacement.invoke(
@@ -1946,6 +1958,23 @@ main()
             assert "finding_evidence" not in result
             return
         report = result["finding_evidence"]
+        if computed:
+            code, expired, watched, error = replacement.invoke(cli, watch_args, env, workspace, 30)
+            assert code == 0 and not expired, error
+            [watched_member] = json.loads(watched)["members"]
+            progress = watched_member["finding_progress"]
+            assert progress == {
+                "state": "settled", **finding_counts(report),
+                "issue_counts": {} if recover else {"expected_value_mismatch": 1, "invalid_finding_or_scope": 1},
+            }
+            from wairu.sessions.swarm_view import _read_detail, read_swarm_roster
+
+            [inspected] = read_swarm_roster(journal, str(workspace), batch_id)["members"]
+            assert inspected["finding_progress"] == progress
+            details = _read_detail(batch_id, inspected, 1)
+            assert f"Findings {progress['verified']}/3 verified · {progress['cited']} cited" in details
+            assert ("1 expected value mismatch" in details) is not recover
+            assert b'"checked_value"' not in watched and b'"claim"' not in watched and b'"expected_value"' not in watched
         if recover:
             assert member["state"] == "completed" and result["iterations"] == 2
             assert finding_counts(report) == {"required": 3, "cited": 3, "verified": 3}

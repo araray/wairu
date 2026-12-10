@@ -1097,6 +1097,8 @@ def read_swarm(
                 member["draft_failure_feedback"] = seal["failure"]
         if requirements and requirements[pos - 1]:
             member["required_reads"] = requirements[pos - 1]
+        if finding_policy := member_finding_policy(opened, pos):
+            member["required_findings"] = len(finding_policy["checks"])
         if pos in required_edits:
             member["required_edit"] = True
         if profiles and profiles[pos - 1]:
