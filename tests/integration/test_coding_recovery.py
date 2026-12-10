@@ -311,7 +311,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     repeat_read_case = repeat_read.read_text() if repeat_read.exists() else None
     text_reads = workspace / "text-reads"
     text_read_case = text_reads.read_text() if text_reads.exists() else None
-    if text_read_case == "substitute" or check_followup == "text-substitute":
+    if text_read_case in {"substitute", "recovery-substitute"} or check_followup == "text-substitute":
         from wairu.plugins.builtin.shell import ShellPlugin
 
         get_tools = ShellPlugin.get_tools
@@ -634,6 +634,17 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "path": "answer.py",
                     "edits": [{"old": "value = 1", "new": "value = 2"}, {"old": "duplicate", "new": "other"}],
                 })},
+            }]}}
+        if text_read_case and text_read_case.startswith("recovery-"):
+            if feedback:
+                [result] = feedback
+                assert result.tool_call_id == "whole-read"
+                assert result.content == "File size: 6 bytes\n--- content ---\nafter"
+                return {"message": {"role": "assistant", "content": "Read the recovered source."}}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "whole-read", "type": "function", "function": {
+                    "name": "read_file", "arguments": '{"path":"sources/private.txt"}',
+                },
             }]}}
         if text_read_case:
             if len(feedback) == 3:
@@ -5019,6 +5030,79 @@ def test_resume_interrupted_native_code_search(workspace, strategy):
     [hit] = turn.results[key]["result"]["result"]["results"]
     assert hit["content"] == "fixtureMarker payload after"
     assert (workspace / "handlers").read_text().splitlines() == ["search_code", "search_code"]
+    assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
+
+
+@pytest.mark.parametrize("case", ["stable", "limit", "target", "roots", "substitute", "unbounded"])
+def test_resume_an_interrupted_whole_file_read(workspace, case):
+    from wairu.sessions.turn_recovery import read_turn_recovery
+
+    (workspace / "text-reads").write_text(f"recovery-{case}")
+    source = workspace / "sources" / "private.txt"
+    source.parent.mkdir()
+    source.write_text("before\n")
+    config = workspace / "fixture.toml"
+    original = config.read_text() + f"max_read_size={-1 if case == 'unbounded' else 512}\n"
+    if case == "roots":
+        for directory in ("extra", "alternate"):
+            (workspace / directory).mkdir()
+        (workspace / "read-root").symlink_to("extra", target_is_directory=True)
+        original = original.replace('allowed_dirs=["."]\nmax_read_size', 'allowed_dirs=["sources", "read-root"]\nmax_read_size')
+    config.write_text(original)
+
+    turn = interrupted(workspace, "read_file")
+    key = turn.call_key(0, "whole-read")
+    effect = turn.effect_sequences[key]
+    assert not turn.results
+    recovery = read_turn_recovery(turn.journal, turn.workspace, turn.id)
+    [pending] = recovery["effects"]
+    command = ["--resume-turn", turn.id]
+
+    def assert_no_resend():
+        assert (workspace / "handlers").read_text().splitlines() == ["read_file"]
+        assert (workspace / "requests").read_text().splitlines() == ["request"]
+        turn.load()
+        assert not turn.results and turn.effect_sequences == {key: effect}
+
+    if case in {"substitute", "unbounded"}:
+        code, result, _ = run_host(workspace, command)
+        assert (code, result["state"]) == (1, "outcome_unknown")
+        assert not pending.get("repeatable_whole_file_read")
+        assert_no_resend()
+        return
+
+    if case in {"limit", "target", "roots"}:
+        other = source.with_name("alternate.txt")
+        if case == "target":
+            source.rename(other)
+            source.symlink_to(other.name)
+        elif case == "limit":
+            config.write_text(original.replace("max_read_size=512", "max_read_size=16"))
+        else:
+            (workspace / "read-root").unlink()
+            (workspace / "read-root").symlink_to("alternate", target_is_directory=True)
+        code, result, _ = run_host(workspace, command)
+        assert (code, result["state"]) == (1, "contract_changed" if case == "limit" else "whole_file_scope_changed")
+        assert_no_resend()
+        if case == "target":
+            source.unlink()
+            other.rename(source)
+        elif case == "limit":
+            config.write_text(original)
+        else:
+            (workspace / "read-root").unlink()
+            (workspace / "read-root").symlink_to("extra", target_is_directory=True)
+
+    source.write_text("after\n")
+    code, result, stderr = run_host(workspace, command)
+    assert code == 0 and result["response"] == "Read the recovered source.", (result, stderr)
+    assert pending["repeatable_whole_file_read"] is True and pending["sequence"] == effect
+    turn.load()
+    assert turn.effect_sequences == {key: effect} and list(turn.results) == [key]
+    assert turn.results[key]["result"]["result"]["content"] == "after\n"
+    source.unlink()
+    assert run_host(workspace, command)[:2] == (code, result)
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file", "read_file"]
     assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
 
 

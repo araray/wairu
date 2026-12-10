@@ -1299,6 +1299,34 @@ def _is_builtin_whole_file_reader(tool) -> bool:
             and not tool.requires_approval)
 
 
+def _is_repeatable_whole_file_reader(tool, source) -> bool:
+    return (source is None and tool is not None and tool.name == "read_file" and tool.idempotent is True
+            and tool.risk_level == "low" and _is_builtin_whole_file_reader(tool))
+
+
+def _prepare_whole_file_read(owner, workspace, arguments):
+    from wairu.plugins.workspace import resolve_workspace_path
+    from wairu.spec_scope import spec_revisioned_reads
+
+    limit = owner.max_read_size
+    if limit < 0 or not isinstance(path := arguments.get("path"), str):
+        return None, None
+    try:
+        roots = sorted({resolve_workspace_path(root, []) for root in owner.allowed_dirs})
+        target = resolve_workspace_path(path, [])
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None, None  # The ordinary reader handles path and input errors.
+    if roots and not any(target.is_relative_to(root) for root in roots):
+        return None, None
+    scope = {
+        "workspace": workspace, "path": str(target), "roots": list(map(str, roots)),
+        "max_read_size": limit, "revisioned": spec_revisioned_reads(),
+    }
+    return (target, limit), {"local_whole_file_read": {
+        "scope_sha256": contract_digest(scope), "arguments_sha256": contract_digest(arguments),
+    }}
+
+
 def _shell_advises_native_reads(tool, source) -> bool:
     return (source is None and getattr(tool, "name", None) == "run_command" and _is_builtin_shell(tool)
             and tool.handler.__self__.config.get("native_read_advice") is True)
@@ -7035,10 +7063,15 @@ class ToolDispatcher:
                 else:
                     executed.append(result)
         elif (read_proof := (receipts.effects.get(key) or {}).get("proof") or {}) and (
-            read_proof.get("local_read") is True or "job_wait_until" in read_proof or "local_code_search" in read_proof
+            read_proof.get("local_read") is True
+            or {"job_wait_until", "local_code_search", "local_whole_file_read"} & read_proof.keys()
         ):
             if "local_code_search" in read_proof:
                 trusted_read = source is None and definition is not None and _is_builtin_code_tool(definition, "search_code")
+            elif "local_whole_file_read" in read_proof:
+                trusted_read = _is_repeatable_whole_file_reader(definition, source) and (
+                    self._tool_catalog_permission is None or self._tool_catalog_permission(definition)
+                )
             elif "job_wait_until" in read_proof:
                 trusted_read = self._job_wait_eligible(definition, source, receipts)
             else:
@@ -8279,6 +8312,16 @@ class ToolDispatcher:
             }} if code_search is not None else None
             if repeat_read and "local_code_search" in repeat_read and repeat_read != code_search_proof:
                 raise UnsettledTurn("code_search_scope_changed", "Restore the recorded local search scope before resuming")
+            whole_file, whole_file_proof = None, None
+            if (
+                receipts and receipts.stream_category == "coding" and receipts.repeatable_file_reads and not has_tool_hooks
+                and execution_arguments == call["arguments"] and _is_repeatable_whole_file_reader(tool_def, tool_source)
+            ):
+                whole_file, whole_file_proof = await asyncio.to_thread(
+                    _prepare_whole_file_read, tool_def.handler.__self__, receipts.workspace, execution_arguments,
+                )
+            if repeat_read and "local_whole_file_read" in repeat_read and repeat_read != whole_file_proof:
+                raise UnsettledTurn("whole_file_scope_changed", "Restore the recorded whole-file read scope before resuming")
             if (isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded
                     and not has_tool_hooks and not repeatable_file_read):
                 from wairu.plugins.builtin.files import FilesPlugin
@@ -8333,6 +8376,8 @@ class ToolDispatcher:
                         proof = {MOUNTED_SEARCH_PROOF: True}
                 if code_search_proof is not None:
                     proof = code_search_proof
+                if whole_file_proof is not None:
+                    proof = whole_file_proof
                 if call["name"] in JOB_WAIT_TOOLS and self._job_wait_eligible(tool_def, tool_source, receipts):
                     wait_seconds = execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS)
                     if valid_job_wait_seconds(wait_seconds):
@@ -8603,15 +8648,17 @@ class ToolDispatcher:
 
                 with bound_workspace_text_search(code_search):
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
-            elif (tool_source is None and receipts and call["name"] == "read_file"
-                  and retains_whole_file_source(receipts) and _is_builtin_whole_file_reader(tool_def)):
-                from wairu.plugins.builtin.shell import observe_text_read_source
+            elif whole_file is not None or (tool_source is None and receipts and call["name"] == "read_file"
+                    and retains_whole_file_source(receipts) and _is_builtin_whole_file_reader(tool_def)):
+                from wairu.plugins.builtin.shell import bound_whole_file_read, observe_text_read_source
 
-                token = observe_text_read_source.set(True)
+                bound_token = bound_whole_file_read.set(whole_file)
+                source_token = observe_text_read_source.set(retains_whole_file_source(receipts))
                 try:
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
                 finally:
-                    observe_text_read_source.reset(token)
+                    observe_text_read_source.reset(source_token)
+                    bound_whole_file_read.reset(bound_token)
             elif tool_source is None:
                 exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif isinstance(tool_source, PeerMessenger):

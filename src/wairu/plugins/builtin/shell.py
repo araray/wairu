@@ -61,6 +61,7 @@ shell_process_sample: ContextVar[Callable[[dict], None] | None] = ContextVar("sh
 
 
 observe_text_read_source: ContextVar[bool] = ContextVar("observe_text_read_source", default=False)
+bound_whole_file_read: ContextVar[tuple[Path, int] | None] = ContextVar("bound_whole_file_read", default=None)
 
 
 class LocalTextRead(dict):
@@ -249,7 +250,12 @@ class ShellPlugin(WairuPlugin):
 
     def _read_file_prefix(self, path: str, stop: Event, *, revisioned: bool = False) -> dict[str, Any]:
         try:
-            file_path = resolve_workspace_path(path, self.allowed_dirs)
+            bound = bound_whole_file_read.get()
+            if bound is None:
+                file_path, limit = resolve_workspace_path(path, self.allowed_dirs), self.max_read_size
+            else:
+                # Open the admitted canonical target without resolving the request again.
+                file_path, limit = bound
 
             if not file_path.exists():
                 return {"error": f"File not found: {path}"}
@@ -257,7 +263,6 @@ class ShellPlugin(WairuPlugin):
             if not file_path.is_file():
                 return {"error": f"Not a file: {path}"}
 
-            limit = self.max_read_size
             revision_status = "unavailable" if revisioned else None
             if revisioned and limit >= 0:
                 try:

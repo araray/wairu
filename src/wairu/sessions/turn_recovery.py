@@ -105,6 +105,7 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         {"tool": call["name"], "step": step["step"], "sequence": turn.effect_sequences[key],
          "editor": "editor_handoff" in proof,
          **({"repeatable_local_search": True} if "local_code_search" in proof else {}),
+         **({"repeatable_whole_file_read": True} if "local_whole_file_read" in proof else {}),
          **({"mcp_result_allowed": True} if resolvable_mcp_effect(turn, step["step"], key) else {}),
          **({"shell_result_allowed": True} if resolvable_shell_effect(turn, step["step"], key) else {})}
         for step in turn.steps.values() for call in step["calls"]
@@ -449,6 +450,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         lines.append(f"{state} · #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
         if row.get("repeatable_local_search") and not live:
             lines.append("Resume checks the original scope before repeating this local search.")
+        if row.get("repeatable_whole_file_read") and not live:
+            lines.append("Resume checks the original path and read scope before repeating this local read.")
         if (kind := observation_kind(row)) and not live and phase == "effects":
             command = f"resolve-{kind.casefold()}"
             if surface == "cli":

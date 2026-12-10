@@ -2383,19 +2383,23 @@ class CodingReceipts(JournalWriter):
                                for call in self.steps.get(step, {}).get("calls", ()))
                 ):
                     raise ValueError("Invalid recorded local read binding")
-            if isinstance(proof, dict) and "local_code_search" in proof:
-                binding = proof["local_code_search"]
+            if isinstance(proof, dict) and ("local_code_search" in proof or "local_whole_file_read" in proof):
+                marker, tool_name, label = (
+                    ("local_code_search", "search_code", "local code search") if "local_code_search" in proof
+                    else ("local_whole_file_read", "read_file", "whole-file read")
+                )
+                binding = proof[marker]
                 call = next((row for row in self.steps.get(body.get("step"), {}).get("calls", ())
-                             if row["id"] == body["call_id"] and row["name"] == "search_code"), None)
+                             if row["id"] == body["call_id"] and row["name"] == tool_name), None)
                 if (
                     self.stream_category != "coding" or not self.repeatable_file_reads
                     or key in self.effects or key in self.results or call is None
-                    or set(proof) != {"local_code_search"} or not isinstance(binding, dict)
+                    or set(proof) != {marker} or not isinstance(binding, dict)
                     or set(binding) != {"scope_sha256", "arguments_sha256"}
                     or not _valid_digest(binding["scope_sha256"])
                     or binding["arguments_sha256"] != contract_digest(call["arguments"])
                 ):
-                    raise ValueError("Invalid recorded local code search binding")
+                    raise ValueError(f"Invalid recorded {label} binding")
             if isinstance(proof, dict) and MOUNTED_SEARCH_PROOF in proof:
                 if (
                     self.stream_category != "swarm-turn" or not self.step_scoped or key in self.effects
@@ -2476,7 +2480,8 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Compact range feedback lacks a settled native batch read")
             if "local_text_read" in result and (
                 result["local_text_read"] is not True or self.stream_category != "coding" or not self.step_scoped
-                or key not in self.effects or key in self.results or proof or body.get("executed") is not True
+                or key not in self.effects or key in self.results or (proof and set(proof) != {"local_whole_file_read"})
+                or body.get("executed") is not True
                 or body.get("pending") is not None or result.get("success") is not True
                 or result.get("tool_name") != "read_file" or "recovery" in result
                 or not valid_local_text_result(result.get("result"))
