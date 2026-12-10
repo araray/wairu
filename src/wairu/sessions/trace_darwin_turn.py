@@ -1,11 +1,18 @@
-"""Join bound Darwin captures to saved adapter attempts within a headless turn."""
+"""Join bound Darwin captures to saved adapter attempts in a recorded turn."""
 
-from wairu.sessions.darwin_recording import DARWIN_RECORDING, DarwinRecording
+from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING, DarwinRecording
 from wairu.sessions.journal import JournalWriter
 
 
 def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe_http):
-    recording = DarwinRecording(JournalWriter(journal, workspace, "", DARWIN_RECORDING, turn))
+    with journal.transaction() as db:
+        row = db.execute(
+            "SELECT parent, category FROM streams WHERE workspace=? AND id=? AND category IN (?, ?)",
+            (workspace, turn, DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING),
+        ).fetchone()
+    if row is None:
+        raise ValueError("Unknown recorded Darwin turn in this workspace.")
+    recording = DarwinRecording(JournalWriter(journal, workspace, row["parent"], row["category"], turn))
     recording.load()
     if any("darwin_timeline" not in report or report.get("turn_id") != turn for report, _ in captures):
         raise ValueError("Every capture must identify the same recorded Darwin turn")

@@ -474,11 +474,36 @@ class TurnRecovery:
         load = getattr(self._session, "_darwin_verifier_receipts", None)
         if not callable(load):
             return None
+        from wairu.repl.darwin_recovery import resume_recorded_darwin
+        from wairu.sessions.darwin_recording import latest_interactive_darwin
+
         fields = args.split()
-        if fields and (name != "recovery" or fields[0] not in {"pick", "route", "abandon"}):
+        retry = fields[:1] == ["--retry-provider-at"] and name == "resume-turn"
+        if fields and not retry and (name != "recovery" or fields[0] not in {"pick", "route", "abandon"}):
+            return None
+        if await self._pending() is not None:
             return None
         receipts = await load()
-        if receipts.event is None or await self._pending() is not None:
+        turn = await asyncio.to_thread(latest_interactive_darwin, self._session.session_id)
+        if turn is not None and (turn.pending or (
+            self._session.active_engine == "darwin" and not receipts.pending and turn.opened_at >= receipts.opened_at
+        )):
+            if name == "resume-turn":
+                attempt = None
+                if retry:
+                    if len(fields) != 2 or not re.fullmatch(r"[1-9][0-9]{0,17}", fields[1]):
+                        raise ValueError("Use /resume-turn --retry-provider-at NUMBER.")
+                    attempt = int(fields[1])
+                return await resume_recorded_darwin(self._session, turn, retry_provider_at=attempt)
+            if fields[:1] == ["abandon"]:
+                if len(fields) != 2:
+                    raise ValueError("Use /recovery abandon CURSOR from the recorded turn report.")
+                with receipts.writer.claim():
+                    await asyncio.to_thread(turn.load)
+                    await turn.abandon(fields[1])
+                return "Recorded Darwin turn abandoned. Its effect receipts remain available."
+            return await self._describe_recorded_darwin(turn, receipts.writer)
+        if receipts.event is None or retry:
             return None
         if not receipts.pending and self._session.active_engine != "darwin":
             return None
@@ -506,6 +531,31 @@ class TurnRecovery:
         if report := receipts.report:
             return f"{summary} {required_check_summary(report).capitalize()}. Use /resume-turn to view the saved answer."
         return f"{summary} Ready for shell approval. Use /resume-turn to verify the current workspace."
+
+    async def _describe_recorded_darwin(self, turn, coordinator) -> str:
+        status = turn.status()
+        lines = [
+            f"Recorded Darwin turn {turn.writer.id} · {status['state']} · {status['iterations']} completed iterations",
+            f"Model {status['provider']}:{status['model']} · {status['usage']['model_attempts']} recorded attempts.",
+        ]
+        if effect := status.get("effect"):
+            lines.append(f"Last native effect {effect['tool']} · {effect['state']}.")
+        if await asyncio.to_thread(coordinator.claimed):
+            lines.append("The current terminal still owns this turn.")
+        elif status["state"] == "completed":
+            lines.append("Use /resume-turn to reopen the saved answer.")
+        elif turn.pending:
+            if status["pending_verifier"]:
+                lines.append("The verifier outcome is unknown. Inspect effects before abandoning the turn.")
+            elif hook := status.get("pending_tool_hook"):
+                lines.append(f"The {hook['phase']} hook for {hook['tool']} has an unknown outcome.")
+            elif number := status["pending_provider_at"]:
+                lines.append(f"Model attempt {number} is unconfirmed. Use /resume-turn --retry-provider-at {number} "
+                             "to authorize another request.")
+            else:
+                lines.append("Use /resume-turn to continue with the saved route and remaining limits.")
+            lines.append(f"Use /recovery abandon {turn.cursor} to release the conversation.")
+        return "\n".join(lines)
 
     async def command(self, name: str, args: str) -> str | None:
         if name in {"recovery", "resume-turn"}:

@@ -1119,8 +1119,13 @@ class REPLSession:
         pending = await asyncio.to_thread(
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
-        recording = self._wairu_config_section("darwin").get("repl_record_verifier") is True
+        cfg = self._wairu_config_section("darwin")
+        recording = cfg.get("repl_record_verifier") is True or cfg.get("repl_record_turns") is True
         if pending is None and (self._requested_session or recording):
+            from wairu.sessions.darwin_recording import latest_interactive_darwin
+
+            if (turn := await asyncio.to_thread(latest_interactive_darwin, self.session_id)) is not None and turn.pending:
+                return turn.writer.id
             receipts = await self._darwin_verifier_receipts()
             if receipts.pending:
                 return receipts.opening["turn_id"]
@@ -2362,7 +2367,7 @@ class REPLSession:
     def _trace_capture_supported(self) -> bool:
         return self.active_engine == ("lite" if self._record_coding_turns else "darwin")
 
-    async def _open_darwin_trace(self) -> "TraceRecorder | None":
+    async def _open_darwin_trace(self, *, turn_id=None) -> "TraceRecorder | None":
         mode = self._interactive_trace_mode()
         if mode == "off":
             return None
@@ -2381,6 +2386,7 @@ class REPLSession:
             launch = mode == "launch"
             recorder = TraceRecorder(
                 path, agent_turn=True, provider_attempts=True, darwin_timeline=True,
+                turn_id=turn_id,
                 trace_context=self._trace_context if launch else mode == "context",
                 trace_http=self._trace_http if launch else mode in ("http", "context"),
                 trace_http_bodies=self._trace_http_bodies if launch else None,
@@ -2390,7 +2396,7 @@ class REPLSession:
             return None
         run, device, inode = recorder.capture_identity()
         self.latest_darwin_trace = RecordedTrace(
-            path, TraceBinding(run, None, device, inode), datetime.now(timezone.utc).isoformat(),
+            path, TraceBinding(run, turn_id, device, inode), datetime.now(timezone.utc).isoformat(),
         )
         self._notice_trace(f"Private trace {shlex.quote(str(path))}")
         return recorder
@@ -3939,6 +3945,9 @@ class REPLSession:
         stall_synthesis = section.get("repl_synthesis_on_progress_stall", True)
         if type(stall_synthesis) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_synthesis_on_progress_stall must be a boolean.")
+        record_turn = section.get("repl_record_turns", False)
+        if type(record_turn) is not bool:
+            return _UnavailableReply("[wairu.darwin].repl_record_turns must be a boolean.")
 
         guidance = self._project_snapshot.instructions
         if request_guidance:
@@ -3965,8 +3974,25 @@ class REPLSession:
             retain = section.get("repl_record_verifier", False)
             if type(retain) is not bool:
                 return _UnavailableReply("[wairu.darwin].repl_record_verifier must be a boolean.")
-            if retain:
+            if retain and not record_turn:
                 receipts = DarwinVerifierReceipts(self.session_id)
+
+        if record_turn:
+            from wairu.repl.darwin_recovery import start_recorded_darwin
+
+            try:
+                return await start_recorded_darwin(
+                    self, manager, prompt=message, context="\n\n".join(filter(None, (self._persona_prompt_section(), guidance))),
+                    provider=route.provider if route is not None else self.provider,
+                    model=route.model if route is not None else self.model,
+                    effort=self.reasoning_effort if route is None else None, listed_effort=listed_effort,
+                    verifier=verifier, options={
+                        "max_iterations": max_iterations, "native_decision_prompt": native_decision_prompt,
+                        "skip_validation": skip_validation, "synthesis_on_progress_stall": stall_synthesis,
+                    },
+                )
+            except ValueError as exc:
+                return _UnavailableReply(str(exc))
 
         context = "\n\n".join(filter(None, (self._persona_prompt_section(), guidance,
                                             verifier.guidance() if verifier is not None else None)))
@@ -4042,12 +4068,7 @@ class REPLSession:
                         return _UnavailableReply("A Darwin verifier is pending. Use /recovery to review it.")
                 async with aclosing(updates):
                     async for update in updates:
-                        line = format_darwin_stream_line(update)
-                        if line:
-                            if self._ui is not None:
-                                self._ui.system(line)
-                            else:
-                                console.print(line)
+                        self._show_darwin_update(update)
                         if update.get("is_final"):
                             final_reason = update.get("termination_reason") or final_reason
                             breaker_reason = circuit_breaker_reason(update)
@@ -4098,6 +4119,13 @@ class REPLSession:
 
             diagnostic += f"\n{format_provider_failure(usage.failure)}"
         return _UnavailableReply(diagnostic)
+
+    def _show_darwin_update(self, update: dict) -> None:
+        if line := format_darwin_stream_line(update):
+            if self._ui is not None:
+                self._ui.system(line)
+            else:
+                console.print(line)
 
     def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.

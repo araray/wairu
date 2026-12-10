@@ -1,0 +1,180 @@
+"""Exercise journaled interactive Darwin turns at the native write boundary."""
+
+import json
+import shlex
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from benchmarks import replacement
+from tests.integration.test_recorded_darwin import invoke, profile_for
+from tests.integration.test_repl_route_picker import Script
+from wairu.sessions.trace import inspect_trace
+
+
+@pytest.mark.parametrize("boundary", ["post-image", "changed-after-write", "pre-tool-hook"])
+def test_avui_recovers_a_darwin_patch_after_the_write_before_receipt(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    instructions = workspace / "AGENTS.md"
+    instructions.write_text("Keep LITERAL_ORIGINAL_SCOPE in the active guidance.\n")
+    file = workspace / "candidate.txt"
+    file.write_text("BEFORE\n")
+    barrier = tmp_path / "native-write"
+    ledger = tmp_path / "checks"
+    guard_ledger = tmp_path / "pre-tool"
+    guard = tmp_path / "guard.py"
+    guard.write_text(
+        "import os, time\n"
+        "from pathlib import Path\n"
+        f"with Path({str(guard_ledger)!r}).open('a') as log: print(os.environ['WAIRU_TOOL_NAME'], file=log)\n"
+        + (f"if os.environ['WAIRU_TOOL_NAME'] == 'patch_file':\n    Path({str(barrier)!r}).touch()\n    time.sleep(12)\n"
+           if boundary == "pre-tool-hook" else "")
+    )
+    (tmp_path / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "assert Path('candidate.txt').read_text() == 'AFTER\\n'\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print('verified', file=log)\n"
+    )
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+
+settle = DarwinEffectCheckpoint.settle
+
+async def stop_after_write(self, receipt, result):
+    if receipt["tool"] == "patch_file" and result["success"]:
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(40)
+    return await settle(self, receipt, result)
+
+DarwinEffectCheckpoint.settle = stop_after_write
+main()
+"""]
+    provider = Script()
+    proposals = []
+    patch = {"path": file.name, "old_string": "BEFORE", "new_string": "AFTER"}
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        assert "LITERAL_ORIGINAL_SCOPE" in messages and "NEW_SCOPE_AFTER_RESTART" not in messages
+        if "strategic planning agent" in messages:
+            return "1. Inspect the candidate.\n2. Repair it.\n3. Report."
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        if not proposals:
+            proposals.append("read")
+            return "before-read", "read_file_lines", {"path": file.name, "offset": 1, "limit": 1}
+        if len(proposals) == 1:
+            proposals.append("patch")
+            return "approved-patch", "patch_file", patch
+        assert "approved post-image observed" in messages
+        if len(proposals) == 2:
+            assert "before-read" in messages or "BEFORE" in messages
+            proposals.append("duplicate")
+            return "repeated-patch", "patch_file", patch
+        proposals.append("answer")
+        assert "covered by Darwin recovery" in messages
+        return "Final Answer: The earlier edit has been recovered."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+                           + "\n[wairu.hooks]\nrequire_pre_tool = true\n"
+                           + "pre_tool = " + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
+                           + "\n[wairu.project]\nscoped_instructions = true\n")
+        traces = tmp_path / "traces"
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "edit-recovery",
+                   "--tui-backend", "avui", "--trace-dir", str(traces)]
+        with Peer([*launcher, *options, "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py"],
+                  env, workspace, 55, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Repair and verify the candidate.\r")
+            if boundary != "pre-tool-hook":
+                peer.terminal(b"/allow 1")
+                assert file.read_text() == "BEFORE\n" and not ledger.exists()
+                peer.send(b"/allow 1\r")
+            while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                time.sleep(0.025)
+            assert barrier.is_file() and not ledger.exists()
+            assert file.read_text() == ("BEFORE\n" if boundary == "pre-tool-hook" else "AFTER\n")
+            peer.kill()
+        before = len(provider.requests)
+        turns = invoke(workspace, env, profile, "turn", "list")
+        assert turns.returncode == 0, turns.stderr
+        [turn] = [row["id"] for row in json.loads(turns.stdout) if row.get("engine") == "darwin"]
+        shown = invoke(workspace, env, profile, "turn", "show", turn)
+        assert shown.returncode == 0, shown.stderr
+        status = json.loads(shown.stdout)
+        assert status["state"] == "open" and status["iterations"] == 1
+        if boundary == "pre-tool-hook":
+            assert status["pending_tool_hook"] == {"phase": "pre_tool", "tool": "patch_file"}
+            assert status["effect"] is None
+        else:
+            assert status["effect"]["tool"] == "patch_file" and status["effect"]["state"] == "started"
+            effect_id = status["effect"]["id"]
+
+        instructions.write_text("NEW_SCOPE_AFTER_RESTART\n")
+        if boundary == "changed-after-write":
+            file.write_text("ANOTHER EDIT\n")
+        with Peer([str(entry), *options], env, workspace, 50, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            if boundary == "pre-tool-hook":
+                peer.terminal(b"The pre_tool hook for patch_file")
+            else:
+                peer.terminal(b"Last native effect patch_file")
+                peer.terminal(b"/resume-turn")
+            peer.send(b"/resume-turn\r")
+            if boundary != "post-image":
+                peer.terminal(b"has an unknown outcome")
+                assert len(provider.requests) == before and not ledger.exists()
+            else:
+                # The only approval after recovery is the saved terminal verifier.
+                peer.terminal(b"/allow 1")
+                assert file.read_text() == "AFTER\n" and not ledger.exists()
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"Required shell check passed")
+                peer.terminal(b"The earlier edit has been recovered")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        shown = invoke(workspace, env, profile, "turn", "show", turn)
+        assert shown.returncode == 0, shown.stderr
+        status = json.loads(shown.stdout)
+        if boundary != "post-image":
+            assert status["state"] == "open"
+            assert file.read_text() == ("BEFORE\n" if boundary == "pre-tool-hook" else "ANOTHER EDIT\n")
+            assert not ledger.exists()
+            assert guard_ledger.read_text().splitlines() == ["read_file_lines", "patch_file"]
+            return
+        assert status["state"] == "completed" and status["required_check"]["status"] == "passed"
+        assert status["usage"]["model_attempts"] == len(provider.requests)
+        assert not provider.failures and proposals == ["read", "patch", "duplicate", "answer"]
+        trace = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn)
+        assert trace.returncode == 0, trace.stderr
+        timeline = json.loads(trace.stdout)
+        assert len(timeline["captures"]) == 2 and all(segment["registered"] for segment in timeline["captures"])
+        assert [row for row in timeline["darwin"]["native_effects"] if row["tool"] == "patch_file"] == [
+            {"id": effect_id, "tool": "patch_file", "state": "succeeded", "recovered": True},
+        ]
+    assert ledger.read_text().splitlines() == ["verified"]
+    assert guard_ledger.read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    captures = [inspect_trace(path) for path in traces.glob("*.jsonl")]
+    assert len(captures) == 2 and all(report["turn_id"] == turn for report in captures)
+    [finished] = [report for report in captures if report["closed"]]
+    [duplicate] = [call for call in finished["tool_calls"] if call["tool"] == "patch_file"]
+    assert duplicate["last_observation"] == "call.blocked" and duplicate["approval_wait_ns"] is None

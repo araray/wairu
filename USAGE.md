@@ -13179,6 +13179,35 @@ already admitted an effect and has no saved exit, inspect the shell and
 workspace before using the abandon cursor from `/recovery`. Abandoning
 records the unknown outcome and releases the conversation for new prompts.
 
+#### Resume a recorded interactive Darwin turn
+
+```toml
+[wairu.darwin]
+repl_record_turns = true
+# repl_max_model_attempts = 40
+# repl_cycle_timeout_seconds = 600
+```
+
+With this profile, Darwin saves the task, original context, provider
+route, completed iterations, and native effect receipts as it works.
+Reopen the same launch directory and session with
+`wairu run --engine darwin --session SESSION_ID`. Use `/recovery` to
+inspect the pending turn, then `/resume-turn` to continue. A verified
+post-image protects the matching approved edit from re-execution.
+The saved verifier still asks for separate shell approval.
+
+An unconfirmed provider attempt requires
+`/resume-turn --retry-provider-at NUMBER`. An unconfirmed tool hook or
+an edit whose post-image changed requires inspection. The abandon cursor
+in `/recovery` releases the conversation and keeps its evidence. A
+finished answer and shell verdict can reopen offline with `/resume-turn`.
+The optional attempt cap and wall-clock deadline cover the whole turn,
+including any resumed segment.
+
+Use `wairu turn show TURN_ID` to check the saved state. Launch with
+`--trace-dir DIR` to retain captured activity and use
+`wairu trace timeline --turn TURN_ID` to inspect all registered segments.
+
 #### Resume a recorded headless Darwin turn
 
 ```sh

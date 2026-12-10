@@ -54,11 +54,13 @@ def attach_turn(
 def list_turns(limit: int = typer.Option(50, min=1, max=500)) -> None:
     """Show recent turn IDs, newest first."""
     try:
-        from wairu.sessions.darwin_recording import DARWIN_RECORDING
+        from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
 
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         rows = journal.streams(workspace, "coding", limit=limit)
         rows.extend({**row, "engine": "darwin"} for row in journal.streams(workspace, DARWIN_RECORDING, limit=limit))
+        rows.extend({**row, "engine": "darwin"}
+                    for row in journal.streams(workspace, INTERACTIVE_DARWIN_RECORDING, limit=limit))
         rows.sort(key=lambda row: row["created"], reverse=True)
         rows = rows[:limit]
     except (FileNotFoundError, UninitializedJournal):
@@ -105,7 +107,7 @@ def show_turn(turn_id: str, events: bool = False) -> None:
     try:
         from wairu.sessions.darwin_recording import find_darwin_recording
 
-        if (darwin := find_darwin_recording(turn_id)) is not None:
+        if (darwin := find_darwin_recording(turn_id, include_interactive=True)) is not None:
             writer = darwin.writer
             if events:
                 report = list(writer.journal.replay(writer.workspace, writer.category, writer.id))

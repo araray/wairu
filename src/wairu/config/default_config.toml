@@ -182,6 +182,11 @@ repl_native_decision_prompt = true
 # Retain the answer and required verifier boundary for /recovery and /resume-turn.
 repl_record_verifier = false
 
+# Persist the whole interactive Darwin turn, including approved native effects.
+repl_record_turns = false
+# repl_max_model_attempts = 40
+# repl_cycle_timeout_seconds = 600
+
 # A progress-only circuit break can use the remaining cycle time for
 # terminal synthesis. The required verifier runs before answer publication.
 headless_synthesis_on_progress_stall = true

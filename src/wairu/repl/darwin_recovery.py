@@ -1,0 +1,159 @@
+"""Run and recover a recorded Darwin turn through the terminal tool bridge."""
+
+import asyncio
+from pathlib import Path
+
+from wairu.sessions.darwin_check import DarwinCompletionCheck
+from wairu.sessions.darwin_headless import (
+    DarwinHeadlessLimits,
+    DarwinInteractiveHost,
+    DarwinUnavailable,
+    run_headless_darwin_turn,
+)
+from wairu.sessions.darwin_recording import DarwinRecording, latest_interactive_darwin, snapshot_limits
+from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE, cognitive_cycle_of, darwin_model_calls_metered
+from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+from wairu.sessions.journal import JournalWriter, contract_digest
+from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary
+from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
+
+
+def _authority(session) -> str:
+    persona = session._active_persona
+    return contract_digest({
+        "persona": getattr(persona, "name", None),
+        "grants": getattr(persona, "tool_allow", None),
+        "persona_prompt": session._persona_prompt_section(),
+        "argument_feedback": session._wairu_config_section("darwin").get("tool_argument_feedback", True),
+        **{name: session._wairu_config_section(name) for name in ("plugins", "hooks", "moderation", "grimoire")},
+    })
+
+
+def _render(payload: dict) -> str:
+    from wairu.repl.session import _UnavailableReply
+
+    answer = payload["response"]
+    if (check := payload.get("required_check")) is None:
+        return answer
+    text = f"Required shell check {required_check_summary(check)}.\n\n{answer}"
+    return _UnavailableReply(text) if required_check_failed(check) else text
+
+
+async def start_recorded_darwin(
+    session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
+    effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
+) -> str:
+    cfg = session._wairu_config_section("darwin")
+    limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
+    darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {})}
+    snapshot_limits(darwin_config)
+    if not darwin_model_calls_metered(manager):
+        raise ValueError("The installed llmcore cannot record interactive Darwin model attempts.")
+    if ((context or verifier is not None)
+            and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
+        raise ValueError("The installed llmcore cannot carry saved workspace guidance into Darwin decisions.")
+    route = FlyDarwinRoute.from_client(session._llmcore, provider, model)
+    with DarwinVerifierReceipts(session.session_id).writer.claim():
+        if await session._pending_recorded_turn():
+            raise ValueError("A recorded turn is pending. Use /recovery before sending another prompt.")
+        recording = DarwinRecording.create(interactive_parent=session.session_id)
+        await recording.open({
+            "prompt": prompt, "context": context, "authority": _authority(session),
+            "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
+            "options": options, "verifier_arguments": verifier.arguments if verifier else None,
+            "max_model_attempts": limits.max_model_attempts if limits else None,
+        }, route, limits.timeout_seconds if limits else None)
+        session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
+        return await _drive(session, manager, recording, route, verifier)
+
+
+async def resume_recorded_darwin(session, recording, *, retry_provider_at: int | None = None) -> str:
+    with DarwinVerifierReceipts(session.session_id).writer.claim():
+        latest = await asyncio.to_thread(latest_interactive_darwin, session.session_id)
+        if latest is None or latest.writer.id != recording.writer.id:
+            raise ValueError("The recorded turn changed. Refresh /recovery before continuing.")
+        if latest.abandoned:
+            raise ValueError("This recorded Darwin turn was abandoned.")
+        if retry_provider_at is not None or latest.completed is None:
+            latest.assert_can_resume(retry_provider_at)
+        if latest.completed is not None:
+            return _render(latest.completed)
+        if (payload := latest.recover_completion()) is not None:
+            await latest.complete(payload)
+            return _render(payload)
+        if session._llmcore is None:
+            raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
+        saved = FlyDarwinRoute.from_extra(latest.opening)
+        if FlyDarwinRoute.from_client(session._llmcore, saved.provider, saved.model) != saved:
+            raise ValueError("The recorded Darwin provider configuration changed. Restore the original profile.")
+        if latest.opening["authority"] != _authority(session):
+            raise ValueError("The recorded Darwin persona or tool policy changed. Restore the original profile.")
+        if (manager := await session._ensure_repl_darwin_manager()) is None:
+            raise ValueError("Could not start the terminal Darwin tool bridge.")
+        check = DarwinCompletionCheck(arguments) if (arguments := latest.opening.get("verifier_arguments")) else None
+        if check is not None:
+            session._bind_darwin_verifier(check, manager)
+        session._recorded_notice(f"Resuming recorded Darwin turn {latest.writer.id}.")
+        return await _drive(session, manager, latest, saved, check)
+
+
+async def _drive(session, manager, recording, route, check) -> str:
+    from wairu.repl.session import _UnavailableReply
+    from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS
+    from wairu.sessions.trace_catalog import index_capture
+
+    opening = recording.opening
+    tools = session._plugin_registry.get_all_tools() if session._plugin_registry is not None else ()
+    limits = DarwinHeadlessLimits(opening["max_model_attempts"], None)
+    attempts = JournalWriter(recording.writer.journal, str(Path.cwd().resolve()), session.session_id, DARWIN_ATTEMPTS)
+    session._darwin_usage_turn = session._turn_count
+    session._darwin_usage_tally.begin_turn()
+    trace = await session._open_darwin_trace(turn_id=recording.writer.id)
+    exit_code = 1
+    try:
+        if trace is not None:
+            await asyncio.to_thread(index_capture, recording.writer, trace.path, trace)
+        with session._provider_attempts.tracking():
+            result = await run_headless_darwin_turn(
+                llmcore=session._llmcore, session_id=recording.session_id, prompt=opening["prompt"],
+                provider=route.provider, model=route.model, tools=tools, initial_context=opening["context"],
+                effort=opening["effort"], listed_effort=opening["listed_effort"], pin_route=True,
+                persona_tool_allow=getattr(session._active_persona, "tool_allow", None),
+                required_check=check, limits=limits, trace=trace, recording=recording,
+                interactive=DarwinInteractiveHost(
+                    manager, session._show_darwin_update, session._darwin_usage_tally,
+                    session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
+                ),
+                **{key: opening["options"][key]
+                   for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},
+            )
+        if result.response and (payload := recording.recover_completion()) is not None:
+            await recording.complete(payload)
+            if required_check_failed(payload.get("required_check")):
+                exit_code = EXIT_REQUIRED_CHECK_FAILED
+            else:
+                exit_code = 0
+            return _render(payload)
+        reason = result.termination_reason
+        if trace is not None and reason in HOST_STOP_MESSAGES:
+            trace.darwin_stop(reason)
+        message = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
+        if result.breaker_reason:
+            message += f"\n{BREAKER_LABELS[result.breaker_reason]}."
+        if reason in ("effect_outcome_unknown", "effect_checkpoint_failed", "attempt_checkpoint_failed") and result.error:
+            message += f"\n{result.error}"
+        if result.provider_failure:
+            from wairu.sessions.provider_failure import format_provider_failure
+
+            message += f"\n{format_provider_failure(result.provider_failure)}"
+        return _UnavailableReply(f"{message}\nUse /recovery to inspect the recorded turn.")
+    except DarwinUnavailable as exc:
+        return _UnavailableReply(str(exc))
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        exit_code = 130
+        raise
+    finally:
+        session._darwin_attempts = list(recording.attempts.values())
+        if trace is not None:
+            await trace.aclose(exit_code)

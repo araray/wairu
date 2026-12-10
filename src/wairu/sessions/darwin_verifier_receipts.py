@@ -22,6 +22,7 @@ class DarwinVerifierReceipts:
         self.writer = JournalWriter(default_journal(), workspace, parent, _CATEGORY, stream.hex)
         self.event: dict | None = None
         self.opening: dict | None = None
+        self.opened_at = ""
         self.opening_seq = 0
 
     @property
@@ -31,6 +32,7 @@ class DarwinVerifierReceipts:
     def load(self) -> None:
         writer = self.writer
         self.event = self.opening = None
+        self.opened_at = ""
         self.opening_seq = writer.tail = 0
         try:
             with writer.journal.transaction() as db:
@@ -53,6 +55,7 @@ class DarwinVerifierReceipts:
         if opening["kind"] != _READY or opening["body"].get("version") != 1:
             raise ValueError("Unsupported Darwin verifier receipt.")
         self.event, self.opening, self.opening_seq = event, opening["body"], opening_seq
+        self.opened_at = opening["at"]
         writer.tail = event["seq"]
 
     async def _append(self, kind: str, body: dict) -> int:

@@ -2009,7 +2009,7 @@ class REPLCommandHandler:
     async def _cmd_resolve_shell(self, args: str) -> bool:
         return await self._run_recovery_command("resolve-shell", args)
 
-    @command("resume-turn", help="Reopen the pending recorded turn in this terminal")
+    @command("resume-turn", options=("--retry-provider-at",), help="Reopen the pending recorded turn in this terminal")
     async def _cmd_resume_turn(self, args: str) -> bool:
         return await self._run_recovery_command("resume-turn", args)
 

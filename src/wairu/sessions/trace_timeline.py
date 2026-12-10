@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
-from wairu.sessions.darwin_recording import DARWIN_RECORDING, find_darwin_recording
+from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
 from wairu.sessions.context_retry_evidence import (
     format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
 )
@@ -795,7 +795,7 @@ def inspect_local_timeline(paths: list[Path], *, turn_id: str | None = None, par
 
     limit = 16
     saved = recorded_turn_captures(journal, workspace, turn, parent=parent, limit=limit + 1)
-    category = DARWIN_RECORDING if parent is None and find_darwin_recording(turn) is not None else "coding"
+    category = DARWIN_RECORDING if find_darwin_recording(turn, include_interactive=True) is not None else "coding"
     captures, unavailable = [], []
     for item in reversed(saved[:limit]):
         try:
@@ -828,9 +828,10 @@ def conversation_timeline_turn(journal, workspace, conversation: str | None) -> 
             if turn is None or conversation_parent(db, workspace, turn) != conversation:
                 row = db.execute(
                     f"""SELECT s.id FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-                        WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                        WHERE s.workspace=? AND s.parent=?
+                          AND (({INTERACTIVE_TURN}) OR (s.category=? AND opening.kind='darwin.opened'))
                         ORDER BY opening.rowid DESC LIMIT 1""",
-                    (workspace, conversation),
+                    (workspace, conversation, INTERACTIVE_DARWIN_RECORDING),
                 ).fetchone()
                 turn = row["id"] if row else None
     except (FileNotFoundError, UninitializedJournal):
