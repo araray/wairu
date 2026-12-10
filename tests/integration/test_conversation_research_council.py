@@ -264,3 +264,30 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
                              [], reuse_evidence=True)
         finally:
             await session.cleanup()
+
+
+async def test_unavailable_research_store_keeps_coding_tools_available(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    blocked_store = tmp_path / "archive-file"
+    blocked_store.write_text("not a directory")
+    model = ConversationModel()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f"\n[wairu.research]\nhost_store_dir = {json.dumps(str(blocked_store))}\n")
+        session = REPLSession(config_path=config, provider="deepseek", model=fixture.MODEL,
+                              engine="lite", enable_tui=False, record_turns=True)
+        await session.initialize()
+        try:
+            assert session._tool_dispatcher is not None
+            names = {tool.name for tool in session._plugin_registry.get_all_tools()}
+            assert "read_file" in names
+            assert names.isdisjoint({"web_fetch", "web_search", "research_read"})
+            warning = next(message for message in caplog.messages if "Web tools disabled" in message)
+            assert str(blocked_store) not in warning
+            assert not model.requests
+        finally:
+            await session.cleanup()

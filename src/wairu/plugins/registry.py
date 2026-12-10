@@ -456,10 +456,18 @@ def inject_llmcore_into_plugins(
             )
     if injected:
         logger.debug("Injected LLMCore into %d plugin(s)", injected)
-    if session_id is not None:
-        configure_host_research(
-            registry.get("web"), getattr(llmcore, "config", None), session_id, store_dir=research_store_dir,
-        )
+    if session_id is not None and registry.is_enabled("web"):
+        try:
+            configure_host_research(
+                registry.get("web"), getattr(llmcore, "config", None), session_id, store_dir=research_store_dir,
+            )
+        except Exception as exc:
+            registry.disable("web")
+            logger.warning(
+                "Web tools disabled for this session. Research setup failed (%s). "
+                "Check wairu.research.host_store_dir and the llmcore research settings.",
+                type(exc).__name__,
+            )
     return injected
 
 
