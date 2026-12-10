@@ -4372,6 +4372,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
     from replacement_interactive import Peer
+    from wairu.plugins.text_edits import byte_revision
     from wairu.sessions.journal import JournalWriter, SessionJournal
     from wairu.sessions.swarm_parent import coding_parent_start
     from wairu.sessions.swarm_worktrees import worktree_binding_digest
@@ -4379,6 +4380,8 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
     origin, checkout = tmp_path / "origin", tmp_path / "assignment"
     origin.mkdir()
     (origin / "answer.txt").write_text("original\n")
+    if restart and checked:
+        (origin / "notes.txt").write_text("earlier note\n")
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
@@ -4388,7 +4391,11 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
     first = "Delegate the required update of answer.txt."
     follow = "Ask the same writer to finish its assigned update."
     instruction = "Continue your unchanged assignment and update the answer now."
-    consultation = "Have the Council assess the verified patch."
+    consultations = {
+        "Have the Council assess the verified patch.": "whole",
+        "Have the Council assess each granted file patch.": "files",
+        "Have the Council assess only the verified repair.": "repair",
+    }
 
     class Script:
         def __init__(self):
@@ -4399,7 +4406,8 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             self.writer_calls = 0
             self.observer_calls = 0
             self.reviewed = []
-            self.council_result = None
+            self.council_results = {}
+            self.saw_scoped_prior_finding = False
 
         def answer(self, body):
             messages = body["messages"]
@@ -4407,36 +4415,56 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             names = {tool["function"]["name"] for tool in body.get("tools") or ()}
             if any(fixture.TITLE in user for user in users):
                 return "Foreground required edit"
-            if consultation in users:
-                if pair := fixture.native_feedback(messages, "draft-review"):
+            consultation = next((user for user in reversed(users) if user in consultations), None)
+            if consultation:
+                mode = consultations[consultation]
+                call = f"draft-review-{mode}"
+                if pair := fixture.native_feedback(messages, call):
                     result = json.loads(pair[-1][1])
                     assert result["source_coverage"]["basis"] == "verified_swarm_draft"
                     assert result["source_coverage"]["verification"]["check"] == "confirmed-answer"
-                    assert "+confirmed update" not in pair[-1][1]
-                    self.council_result = result
-                    return "COUNCIL_REVIEWED_DRAFT"
+                    assert "+confirmed update" not in pair[-1][1] and "+private note" not in pair[-1][1]
+                    self.council_results[mode] = result
+                    return f"COUNCIL_REVIEWED_DRAFT_{mode.upper()}"
                 assert "agent_council" in names
-                return "draft-review", "agent_council", {"question": consultation, "deliverables": ["Patch"]}
+                return call, "agent_council", {"question": consultation, "deliverables": ["Patch"]}
             try:
                 brief = json.loads(users[-1])
             except (ValueError, IndexError, TypeError):
                 brief = {}
             if isinstance(brief, dict) and "source_passages" in brief:
+                mode = consultations[brief["question"]]
                 finding = {"finding": "The patch has a passing verifier.", "uncertainty": "Other behavior may differ.",
                            "objection": "A narrow check has limited reach.", "verification": "Inspect the cited edit.",
                            "brief_quote": "", "source_citation": None}
                 if entries := brief["source_passages"]:
                     [entry] = entries
                     assert entry["source"] == "swarm-draft.patch"
-                    [line] = [row["line"] for row in entry["lines"] if row["text"] == "+confirmed update"]
-                    assert "later edit" not in json.dumps(entry) and "unverified update" not in json.dumps(entry)
-                    assert brief["swarm_draft"]["verification"]["check"] == "confirmed-answer"
-                    assert "batch" not in brief["swarm_draft"]
+                    draft = brief["swarm_draft"]
+                    path = draft.get("selected_paths", ["answer.txt"])[0]
+                    expected = "+private note" if path == "notes.txt" else "+confirmed update"
+                    [line] = [row["line"] for row in entry["lines"] if row["text"] == expected]
+                    wire = json.dumps(messages)
+                    assert "later edit" not in wire and draft["verification"]["check"] == "confirmed-answer"
+                    assert "batch" not in draft
+                    if mode == "files":
+                        assert draft["omitted_changed_files"] == 1
+                        assert ("+private note" if path == "answer.txt" else "+confirmed update") not in wire
+                        own = "answer-scope-finding" if path == "answer.txt" else "note-scope-finding"
+                        other = "note-scope-finding" if path == "answer.txt" else "answer-scope-finding"
+                        if own in wire:
+                            self.saw_scoped_prior_finding = True
+                        assert other not in wire
+                        finding["finding"] = f"{own}: the patch has a passing verifier."
+                    if mode == "repair":
+                        assert draft["failed_check"]["state"] == "failed" and "-unverified update" in wire
+                        assert "+private note" not in wire
                     finding["source_citation"] = {"entry_id": entry["entry_id"], "line": line}
-                    self.reviewed.append("with patch")
+                    self.reviewed.append((mode, path))
                 else:
                     assert "swarm_draft" not in brief and "+confirmed update" not in json.dumps(messages)
-                    self.reviewed.append("without patch")
+                    assert "+private note" not in json.dumps(messages)
+                    self.reviewed.append((mode, "no patch"))
                 return json.dumps({"findings": {"Patch": finding}})
             parent = next((user for user in reversed(users) if user in (first, follow)), None)
             if parent:
@@ -4477,6 +4505,14 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             if (restart or any(instruction in user for user in users)) and "Wairu has recorded no successful edit" in users[-1]:
                 assert "patch_file" in names
                 assert "run_command" not in names
+                if restart and checked:
+                    assert "patch_files" in names
+                    return "foreground-edit", "patch_files", {"files": [
+                        {"path": "notes.txt", "expected_revision": byte_revision(b"earlier note\n"),
+                         "edits": [{"old": "earlier note", "new": "private note"}]},
+                        {"path": "answer.txt", "expected_revision": byte_revision(b"original\n"),
+                         "edits": [{"old": "original", "new": "unverified update"}]},
+                    ]}
                 return "foreground-edit", "patch_file", {
                     "path": "answer.txt", "old_string": "original",
                     "new_string": "unverified update" if checked else "confirmed update",
@@ -4503,6 +4539,8 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                 profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                               '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
                               '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
+                              f'seats=["reader=deepseek:{fixture.MODEL}","observer=deepseek:{fixture.MODEL}"]\n'
+                              '[wairu.council.presets.scoped]\nrevision=1\nmax_rounds=2\norder="fixed"\n'
                               f'seats=["reader=deepseek:{fixture.MODEL}","observer=deepseek:{fixture.MODEL}"]\n')
         launch = [str(host), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
                   "--model", fixture.MODEL]
@@ -4522,7 +4560,8 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                     str(invocations)]
             path.write_text(f"version=1\n[[checks]]\nname=\"confirmed-answer\"\nargv={json.dumps(argv)}\ntimeout_seconds=10\n")
             verifier = ("--require-verification", "--verifier-profile", str(path))
-        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt", *verifier)
+        owns = ("--owns", "notes.txt") if restart and checked else ()
+        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt", *owns, *verifier)
         script.assignment = assignment["assignment"]
         grant = f"/swarm on --worktree {script.assignment} --require-edit {script.assignment}"
         if checked:
@@ -4583,20 +4622,45 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                     peer.send(f"/swarm result {batch['id']} 2\r".encode())
                     peer.terminal(b"Verified draft selector")
                     budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "512")["budget_id"]
-                    peer.send((f"/council tool on release --budget {budget} --consultation --automatic "
-                               f"--cite-draft reader={selector}\r").encode())
-                    peer.terminal(b"Verified Swarm draft pinned")
-                    (checkout / "answer.txt").write_text("later edit\n")
-                    peer.send(consultation.encode() + b"\r")
-                    peer.terminal(b"COUNCIL_REVIEWED_DRAFT")
+                    enable = (f"/council tool on release --budget {budget} --consultation --automatic "
+                              f"--cite-draft reader={selector}")
+                    peer.send((enable + " --draft-path observer=notes.txt\r").encode())
+                    peer.terminal(b"seat with an exact --cite-draft grant")
+                    scopes = {
+                        "whole": "",
+                        "files": f" --cite-draft observer={selector} --draft-path reader=answer.txt --draft-path observer=notes.txt",
+                        "repair": " --repair-only",
+                    }
+                    grant_messages = {
+                        "whole": b"Verified Swarm draft pinned",
+                        "files": b"File selection is scoped per seat",
+                        "repair": b"Comparison starts at the verified failed draft",
+                    }
+                    for question, mode in consultations.items():
+                        command = enable.replace("tool on release", "tool on scoped", 1) if mode == "files" else enable
+                        peer.send((command + scopes[mode] + "\r").encode())
+                        if peer.terminal(grant_messages[mode], b"Enter runs it") == b"Enter runs it":
+                            peer.send(b"\r")
+                            peer.terminal(grant_messages[mode])
+                        (checkout / "answer.txt").write_text("later edit\n")
+                        peer.send(question.encode() + b"\r")
+                        peer.terminal(f"COUNCIL_REVIEWED_DRAFT_{mode.upper()}".encode())
+                        child = script.council_results[mode]["council_id"]
+                        opened = journal.events(str(origin), "council", child, limit=1)[0]["body"]
+                        packet = opened["source_packet"]
+                        assert packet["draft"]["receipt"] == receipt and packet["draft"]["batch"] == batch["id"]
+                        if mode != "whole":
+                            memo = cli("council", "memo", child, "--format", "json")["recorded_swarm_draft"]
+                            assert memo["seat_grants"] == packet["seats"] and memo["patch_scopes"] == packet["draft"]["patch_scopes"]
+                        with pytest.raises(ValueError, match="private Council scope"):
+                            require_consultation_packet(packet, packet["sha256"], conversation=uuid4().hex)
                     (checkout / "answer.txt").write_text("confirmed update\n")
-                    assert sorted(script.reviewed) == ["with patch", "without patch"]
-                    assert script.council_result is not None
-                    child = script.council_result["council_id"]
-                    packet = journal.events(str(origin), "council", child, limit=1)[0]["body"]["source_packet"]
-                    assert packet["draft"]["receipt"] == receipt and packet["draft"]["batch"] == batch["id"]
-                    with pytest.raises(ValueError, match="private Council scope"):
-                        require_consultation_packet(packet, packet["sha256"], conversation=uuid4().hex)
+                    assert sorted(script.reviewed) == [
+                        ("files", "answer.txt"), ("files", "answer.txt"), ("files", "notes.txt"), ("files", "notes.txt"),
+                        ("repair", "answer.txt"), ("repair", "no patch"),
+                        ("whole", "answer.txt"), ("whole", "no patch"),
+                    ]
+                    assert script.saw_scoped_prior_finding
 
         assert not script.failures and script.observer_calls == 1
         assert script.writer_calls == (3 if restart else 5) + int(checked)

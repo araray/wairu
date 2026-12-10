@@ -239,6 +239,8 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
             report["stop_reason"] = memo["stop_reason"]
         if packet and (draft := packet.get("draft")):
             report["recorded_swarm_draft"] = {key: value for key, value in draft.items() if key != "conversation_sha256"}
+            if "patch_scopes" in draft:
+                report["recorded_swarm_draft"]["seat_grants"] = packet["seats"]
         report["rounds"] = [{"round": number, "seal_seq": sequence, "status": seal["decision"]["status"],
                               "role_findings": bounded_findings(seal["decision"]["seats"], contract, source_packet=packet)}
                              for number, (sequence, seal) in enumerate(seals, 1)]
@@ -736,6 +738,19 @@ def format_council_memo(report: dict) -> str:
                           f"Batch `{draft['batch']}` · member {draft['member']} · generation {draft['generation']} · "
                           f"result #{draft['receipt']}",
                           f"Draft `{draft['head']}` · {_md(draft['verification']['check'])} passed"))
+            if repair := draft.get("repair_base"):
+                failure = repair["failure"]
+                lines.append(f"Repair starts at `{failure['draft_commit']}` · {_md(failure['check'])} failed "
+                             f"(exit {repair['exit_code']})")
+            if scopes := draft.get("patch_scopes"):
+                for seat, entries in draft["seat_grants"].items():
+                    for entry in entries:
+                        scope = scopes[entry]
+                        lines.extend(("", f"**{_md(seat)}** · patch `{scope['patch_sha256']}`"))
+                        if paths := scope["paths"]:
+                            lines.extend(f"- Included `{_md(path)}`" for path in paths["selected"])
+                            if omitted := paths["omitted"]:
+                                lines.append(f"- {len(omitted)} changed files omitted")
         for row in report["rounds"]:
             lines.extend(("", f"## Round {row['round']} · {row['status']}"))
             for finding in row["role_findings"]:

@@ -60,22 +60,24 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         f"[--cite-receipt SEAT=RECEIPT#RANK, {RESEARCH_SELECTOR}, {CONVERSATION_RESEARCH_SELECTOR}, "
         f"or {CONVERSATION_SWARM_RESEARCH_SELECTOR}] "
         "[--cite-draft SEAT=BATCH/MEMBER@GENERATION#RESULT] "
+        "[--draft-path SEAT=PATH] [--repair-only] "
         "[--require-source-citations] [--parent-evidence-bytes N], or /council tool off."
     )
     if len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget":
         raise ValueError(usage)
     flags, citations, receipts, drafts, source_ref = set(), [], [], [], None
+    draft_paths = []
     parent_evidence_bytes = None
     remaining = iter(arguments[4:])
     for option in remaining:
-        if option in {"--automatic", "--consultation", "--require-source-citations"} and option not in flags:
+        if option in {"--automatic", "--consultation", "--require-source-citations", "--repair-only"} and option not in flags:
             flags.add(option)
         elif option == "--parent-evidence-bytes" and parent_evidence_bytes is None:
             try:
                 parent_evidence_bytes = int(next(remaining, ""))
             except ValueError:
                 raise ValueError("Use --parent-evidence-bytes with a nonnegative integer.") from None
-        elif option in {"--cite", "--cite-receipt", "--cite-draft"} or (option == "--source-ref" and source_ref is None):
+        elif option in {"--cite", "--cite-receipt", "--cite-draft", "--draft-path"} or (option == "--source-ref" and source_ref is None):
             value = next(remaining, "")
             if not value or value.startswith("--"):
                 raise ValueError(usage)
@@ -85,6 +87,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 receipts.append(value)
             elif option == "--cite-draft":
                 drafts.append(value)
+            elif option == "--draft-path":
+                draft_paths.append(value)
             else:
                 source_ref = value
         else:
@@ -129,9 +133,15 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             "council_tool_search_receipts": [spec for spec in receipts if not research_receipt(spec)],
             "council_tool_research_receipts": [spec for spec in receipts if research_receipt(spec)],
             "council_tool_draft_receipts": drafts,
+            "council_tool_draft_paths": [],
+            "council_tool_draft_repair_only": False,
         }
         if not citations:
             coordination["council_tool_source_ref"] = "HEAD"
+    if draft_paths:
+        coordination = {**coordination, "council_tool_draft_paths": draft_paths}
+    if "--repair-only" in flags:
+        coordination = {**coordination, "council_tool_draft_repair_only": True}
     if source_ref is not None:
         coordination = {**coordination, "council_tool_source_ref": source_ref}
         if not coordination.get("council_tool_citations"):
@@ -185,6 +195,10 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     if packet:
         if limits["council_tool_draft_receipts"]:
             source_note = f" Verified Swarm draft pinned in packet {packet['sha256'][:12]}."
+            if limits["council_tool_draft_repair_only"]:
+                source_note += " Comparison starts at the verified failed draft."
+            if limits["council_tool_draft_paths"]:
+                source_note += " File selection is scoped per seat."
         elif limits["council_tool_research_receipts"]:
             source_note = f" Archived web evidence pinned in packet {packet['sha256'][:12]}."
         elif packet["commit"]:

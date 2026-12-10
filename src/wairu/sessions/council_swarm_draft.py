@@ -12,6 +12,7 @@ from wairu.sessions.swarm_draft_checks import (
     passing_draft_in,
     preceding_failed_draft_in,
     read_failed_draft_in,
+    valid_draft_repair_pin,
     valid_verified_draft,
 )
 from wairu.sessions.swarm_submissions import admitted_draft_check, bound_verifications
@@ -20,6 +21,8 @@ from wairu.sessions.swarm_worktrees import member_worktrees, worker_settlement
 from wairu.sessions.worktrees import Worktrees
 
 DRAFT_SCHEMA = "wairu.council.swarm-draft-passages.v1"
+SCOPED_DRAFT_SCHEMA = "wairu.council.swarm-draft-passages.v2"
+DRAFT_SCHEMAS = (DRAFT_SCHEMA, SCOPED_DRAFT_SCHEMA)
 DRAFT_PATH = "swarm-draft.patch"
 SWARM_DRAFT_EVIDENCE = "wairu.council.swarm-draft.v1"
 SWARM_DRAFT_QUESTION = (
@@ -148,21 +151,22 @@ def _repair_check_metadata(turn, failure, diagnostics):
     }
 
 
-def _load_swarm_draft(selector, journal, workspace, repair_only):
+def _load_swarm_draft(selection, journal, workspace, repair_only, *, conversation=None):
     workspace = str(Path(workspace or Path.cwd()).resolve())
     journal = journal if journal is not None else default_journal()
-    selection = parse_draft_selector(selector)
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            draft, opening, _, _, _ = read_verified_draft_in(db, journal, workspace, selection, repair_only=repair_only)
+            draft, opening, _, _, _ = read_verified_draft_in(
+                db, journal, workspace, selection, repair_only=repair_only, conversation=conversation,
+            )
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded Swarm journal in this workspace.") from None
     return workspace, journal, selection[0], opening, draft
 
 
 def inspect_swarm_draft_files(selector, *, journal=None, workspace=None, repair_only=False):
-    workspace, journal, batch, _, draft = _load_swarm_draft(selector, journal, workspace, repair_only)
+    workspace, journal, batch, _, draft = _load_swarm_draft(parse_draft_selector(selector), journal, workspace, repair_only)
     worktrees = Worktrees(journal, Path(workspace))
     failure = draft.get("repair_base", {}).get("failure")
     paths = worktrees.swarm_draft_review_paths(
@@ -174,7 +178,7 @@ def inspect_swarm_draft_files(selector, *, journal=None, workspace=None, repair_
 def freeze_swarm_draft(selector, *, journal=None, workspace=None, repair_only=False, paths=()):
     from wairu.sessions.swarm_assignments import recorded_worker_prompt
 
-    workspace, journal, batch, opening, draft = _load_swarm_draft(selector, journal, workspace, repair_only)
+    workspace, journal, batch, opening, draft = _load_swarm_draft(parse_draft_selector(selector), journal, workspace, repair_only)
     member = draft["member"]
     assignment = recorded_worker_prompt(opening, opening["items"][member - 1], member)
     draft.update(assignment=assignment, assignment_sha256=sha256(assignment.encode()).hexdigest())
@@ -224,8 +228,8 @@ def _draft_entry(text, commit):
     return _file_entry(passage_type()(DRAFT_PATH, commit, 0, len(text.encode()), text))
 
 
-def freeze_foreground_draft(specs, seats, conversation):
-    """Freeze one exact patch and grant it only to explicitly named seats."""
+def freeze_foreground_draft(specs, seats, conversation, *, repair_only=False, paths=(), max_bytes=None):
+    """Freeze each authorized patch from the same verified draft in the owner conversation."""
     if not conversation:
         raise ValueError("A verified draft grant requires its original conversation.")
     grants, selected = {seat: [] for seat in seats}, set()
@@ -239,45 +243,133 @@ def freeze_foreground_draft(specs, seats, conversation):
             raise ValueError("Review one verified draft per private Council grant.")
         selected.add(seat)
         selection = candidate
-    workspace = str(Path.cwd().resolve())
-    journal = default_journal()
-    try:
-        with journal.transaction() as db:
-            db.execute("BEGIN")
-            draft, _, _, _, _ = read_verified_draft_in(db, journal, workspace, selection, conversation=conversation)
-    except (FileNotFoundError, UninitializedJournal):
-        raise ValueError("No recorded Swarm journal in this workspace.") from None
-    worktrees = Worktrees(journal, Path(workspace))
-    text = worktrees.review_swarm_draft(draft["worktree"], draft["base"], draft["head"], draft["verification"]["run"])
-    if not text:
-        raise ValueError("The verified candidate has no textual changes to review.")
-    entry = _draft_entry(text, draft["head"])
-    entry_id = entry["entry_id"]
+    if selection is None:
+        raise ValueError("Choose at least one private Council draft grant.")
+    file_grants = _foreground_file_grants(paths, selected)
+    workspace, journal, batch, _, draft = _load_swarm_draft(
+        selection, None, None, repair_only, conversation=conversation,
+    )
+    draft.update(batch=batch, conversation_sha256=contract_digest({"conversation": conversation}))
+    scoped = bool(paths or repair_only)
+    entries, scopes, prepared = {}, {}, {}
+    total_patch_bytes = 0
+    for seat in grants:
+        if seat not in selected:
+            continue
+        files = tuple(sorted(file_grants.get(seat, ())))
+        if files not in prepared:
+            review = dict(draft)
+            attach_verified_diff(journal, workspace, review, paths=files)
+            if not review["diff"]:
+                raise ValueError("The verified candidate has no textual changes to review.")
+            entry = _draft_entry(review["diff"], draft["head"])
+            entry_id = entry["entry_id"]
+            metadata = {"paths": review.get("path_scope"), "patch_sha256": review["diff_sha256"]}
+            if entry_id not in entries:
+                total_patch_bytes += entry["end"]
+                if max_bytes is not None and total_patch_bytes > max_bytes:
+                    raise ValueError("The private Council source packet exceeds its configured byte allowance.")
+                entries[entry_id] = entry
+                scopes[entry_id] = metadata
+            elif scopes[entry_id] != metadata:
+                # Selecting every changed file yields the identical full patch.
+                prior = scopes[entry_id]["paths"]
+                current = metadata["paths"]
+                if (prior is not None and prior["omitted"]) or (current is not None and current["omitted"]):
+                    raise ValueError("Two private draft scopes resolve to the same patch with different coverage.")
+                scopes[entry_id]["paths"] = None
+            prepared[files] = entry_id
+        grants[seat] = [prepared[files]]
     packet = {
-        "schema": DRAFT_SCHEMA, "commit": draft["head"], "order": [entry_id], "entries": {entry_id: entry},
-        "seats": {seat: [entry_id] if seat in selected else [] for seat in grants},
-        "draft": {**draft, "batch": selection[0], "conversation_sha256": contract_digest({"conversation": conversation})},
+        "schema": SCOPED_DRAFT_SCHEMA if scoped else DRAFT_SCHEMA,
+        "commit": draft["head"], "order": list(entries), "entries": entries, "seats": grants,
+        "draft": {**draft, "patch_scopes": scopes} if scoped else draft,
     }
     return {**packet, "sha256": contract_digest(packet)}
+
+
+def _foreground_file_grants(paths, selected):
+    grants = {}
+    for item in paths:
+        if not isinstance(item, str):
+            raise ValueError("Use --draft-path SEAT=PATH for a seat with an exact --cite-draft grant.")
+        seat, separator, path = item.partition("=")
+        if not separator or seat not in selected or not path:
+            raise ValueError("Use --draft-path SEAT=PATH for a seat with an exact --cite-draft grant.")
+        files = grants.setdefault(seat, set())
+        if path in files:
+            raise ValueError(f"Draft path {path!r} is repeated for seat {seat!r}.")
+        files.add(path)
+    return grants
+
+
+def _valid_path_scope(scope):
+    if scope is None:
+        return True
+    if not isinstance(scope, dict) or scope.keys() != {"selected", "omitted"}:
+        return False
+    selected, omitted = scope["selected"], scope["omitted"]
+    if not isinstance(selected, list) or not selected or not isinstance(omitted, list):
+        return False
+    paths = [*selected, *omitted]
+    return all(isinstance(path, str) and bool(path) and "\0" not in path for path in paths) and len(set(paths)) == len(paths)
+
+
+def _valid_private_repair_base(repair, head):
+    fields = {"batch_id", "member", "generation", "turn", "failure", "exit_code"}
+    return (
+        isinstance(repair, dict) and fields <= repair.keys() <= fields | {"result_receipt", "checks", "counters"}
+        and all(isinstance(repair[key], str) and re.fullmatch(r"[a-f0-9]{32}", repair[key]) for key in ("batch_id", "turn"))
+        and all(type(repair[key]) is int and repair[key] > 0 for key in ("member", "generation"))
+        and ("result_receipt" not in repair or (type(repair["result_receipt"]) is int and repair["result_receipt"] > 0))
+        and type(repair["exit_code"]) is int and repair["exit_code"] != 0
+        and valid_draft_repair_pin(repair["failure"]) and len(repair["failure"]["draft_commit"]) == len(head)
+    )
 
 
 def require_foreground_draft_packet(packet, conversation):
     """Validate the sealed patch and worker identity again on replay."""
     draft = packet["draft"]
-    if (not isinstance(draft, dict) or draft.keys() != {
-        "member", "generation", "receipt", "worktree", "base", "head", "verification", "batch", "conversation_sha256",
-    } or not conversation or draft["conversation_sha256"] != contract_digest({"conversation": conversation})
+    scoped = packet["schema"] == SCOPED_DRAFT_SCHEMA
+    required = {"member", "generation", "receipt", "worktree", "base", "head", "verification", "batch", "conversation_sha256"}
+    if scoped:
+        required.add("patch_scopes")
+    allowed = required | ({"repair_base"} if scoped else set())
+    if (not isinstance(draft, dict) or not required <= draft.keys() <= allowed
+        or not conversation or draft["conversation_sha256"] != contract_digest({"conversation": conversation})
         or any(type(draft[key]) is not int or draft[key] < 1 for key in ("member", "generation", "receipt"))
         or any(not isinstance(draft[key], str) or not re.fullmatch(r"[a-f0-9]{32}", draft[key])
                for key in ("batch", "worktree"))
         or not valid_verified_draft(draft["verification"])
         or draft["head"] != draft["verification"]["draft_commit"] or packet["commit"] != draft["head"]
         or not isinstance(draft["base"], str) or len(draft["base"]) != len(draft["head"])
-        or not re.fullmatch(r"[a-f0-9]+", draft["base"]) or len(packet["order"]) != 1):
+        or not re.fullmatch(r"[a-f0-9]+", draft["base"])
+        or (not scoped and len(packet["order"]) != 1)
+        or any(len(entries) > 1 for entries in packet["seats"].values())
+        or ("repair_base" in draft and not _valid_private_repair_base(draft["repair_base"], draft["head"]))):
         raise ValueError("The verified draft differs from its private Council scope.")
-    entry_id = packet["order"][0]
-    entry = packet["entries"][entry_id]
-    text = entry.get("text")
-    if (not isinstance(text, str) or not text or entry != _draft_entry(text, packet["commit"])
-            or entry["entry_id"] != entry_id or not _SHA256.fullmatch(entry["content_sha256"])):
-        raise ValueError("The private Council patch differs from its recorded passage.")
+    scopes = draft.get("patch_scopes")
+    if scoped and (not isinstance(scopes, dict) or scopes.keys() != packet["entries"].keys()):
+        raise ValueError("The private Council draft patch scopes differ from their passages.")
+    for entry_id, entry in packet["entries"].items():
+        text = entry.get("text")
+        if (not isinstance(text, str) or not text or entry != _draft_entry(text, packet["commit"])
+                or entry["entry_id"] != entry_id or not _SHA256.fullmatch(entry["content_sha256"])):
+            raise ValueError("The private Council patch differs from its recorded passage.")
+        if scoped:
+            scope = scopes[entry_id]
+            if (not isinstance(scope, dict) or scope.keys() != {"paths", "patch_sha256"}
+                    or scope["patch_sha256"] != entry["content_sha256"] or not _valid_path_scope(scope["paths"])):
+                raise ValueError("A private Council draft patch differs from its recorded file scope.")
+
+
+def draft_passage_scope(draft, entry_id):
+    """Project one grant without revealing omitted paths or other seats' grants."""
+    scope = draft.get("patch_scopes", {}).get(entry_id)
+    if scope is None:
+        return {}
+    return {
+        "patch_sha256": scope["patch_sha256"],
+        **({"selected_paths": paths["selected"], "omitted_changed_files": len(paths["omitted"])}
+           if (paths := scope["paths"]) is not None else {}),
+    }

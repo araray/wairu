@@ -239,7 +239,10 @@ class LocalCouncilConsult:
                 raise ValueError("This consultation already used its admitted request.")
             sources = {}
             if admission.source_sha256:
+                from wairu.sessions.council_swarm_draft import draft_passage_scope
+
                 packet = self._recorded_launch["source_packet"]
+                draft = packet.get("draft")
                 fields = ("source", "start", "end") if packet["commit"] else ("source", "start", "end", "revision")
 
                 def review_source(entry_id):
@@ -247,13 +250,14 @@ class LocalCouncilConsult:
                     return {
                         **{key: entry[key] for key in fields},
                         **(research_passage_reference(entry) if entry.get("origin") == "research" else {}),
+                        **(draft_passage_scope(draft, entry_id) if draft else {}),
                     }
 
                 sources = {**({"source_commit": packet["commit"]} if packet["commit"] else {}), "source_grants": {
                     seat: [review_source(entry) for entry in entries]
                     for seat, entries in packet["seats"].items() if entries
                 }}
-                if draft := packet.get("draft"):
+                if draft:
                     sources["source_draft"] = {key: value for key, value in draft.items() if key != "conversation_sha256"}
             return {"question": question, admission.labels_field: list(options), "budget": admission.budget_id,
                     "roster": admission.roster_sha256, **sources,
@@ -274,8 +278,12 @@ class LocalCouncilConsult:
             packet = (self._recorded_launch or {}).get("source_packet")
             if research_protocol(packet) is not None:
                 source_note = " The owner has supplied scoped evidence that includes archived web passages."
-            elif packet and packet.get("draft"):
+            elif packet and (draft := packet.get("draft")):
                 source_note = " The owner has granted selected seats the verified patch and check from a saved Swarm result."
+                if draft.get("repair_base"):
+                    source_note += " The comparison starts at the saved failed draft."
+                if any(scope["paths"] is not None for scope in draft.get("patch_scopes", {}).values()):
+                    source_note += " File grants are pinned per seat. Scope the question to the admitted evidence."
             else:
                 kind = "workspace" if packet is not None and packet["commit"] is None else "committed"
                 source_note = f" The owner has supplied scoped {kind} excerpts the seats can cite."

@@ -34,18 +34,18 @@ class FindingCitationRequired(ValueError):
 
 def require_consultation_packet(packet, digest, seats=None, *, require_source_citations=False, conversation=None):
     from wairu.sessions.council_sources import GIT_SCHEMA, WORKSPACE_SCHEMA, verify_research_packet
-    from wairu.sessions.council_swarm_draft import DRAFT_SCHEMA, require_foreground_draft_packet
+    from wairu.sessions.council_swarm_draft import DRAFT_SCHEMAS, require_foreground_draft_packet
     from wairu.sessions.journal import contract_digest
 
     fields = {"schema", "commit", "order", "entries", "seats", "sha256"}
     schema = packet.get("schema") if isinstance(packet, dict) else None
     if schema == WORKSPACE_SCHEMA:
         fields.add("code_receipts")
-    if schema == DRAFT_SCHEMA:
+    if schema in DRAFT_SCHEMAS:
         fields.add("draft")
     if isinstance(packet, dict) and packet.get("research") is True:
         fields.add("research")
-    if (schema not in (GIT_SCHEMA, WORKSPACE_SCHEMA, RESEARCH_SCHEMA, DRAFT_SCHEMA)
+    if (schema not in (GIT_SCHEMA, WORKSPACE_SCHEMA, RESEARCH_SCHEMA, *DRAFT_SCHEMAS)
             or packet.keys() != fields or digest != packet["sha256"]
             or digest != contract_digest({key: value for key, value in packet.items() if key != "sha256"})):
         raise ValueError("The private Council source packet changed or has an unsupported scope")
@@ -83,7 +83,7 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
             raise ValueError("Invalid line range in the private Council source packet")
     if workspace:
         _verify_workspace_ranked_grants(packet)
-    if schema == DRAFT_SCHEMA:
+    if schema in DRAFT_SCHEMAS:
         require_foreground_draft_packet(packet, conversation)
     if require_source_citations:
         from wairu.sessions.council_sources import citation_line_fields
@@ -506,13 +506,15 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
         "Use the shown bytes to assess the finding, identify extrapolation and state what you still need to verify."
     ) if parent_evidence_bytes else ""
     archive_only = packet.get("schema") == RESEARCH_SCHEMA
-    from wairu.sessions.council_swarm_draft import DRAFT_SCHEMA
+    from wairu.sessions.council_swarm_draft import DRAFT_SCHEMAS, draft_passage_scope
 
-    draft = packet["draft"] if packet.get("schema") == DRAFT_SCHEMA else None
+    draft = packet["draft"] if packet.get("schema") in DRAFT_SCHEMAS else None
     if packet.get("research"):
         basis = {"basis": "selected_mixed_ranges"}
     elif draft:
         basis = {"basis": "verified_swarm_draft", "verification": draft["verification"]}
+        if repair := draft.get("repair_base"):
+            basis["comparison_base"] = repair["failure"]["draft_commit"]
     elif archive_only:
         basis = {"basis": "selected_research_passages"}
     else:
@@ -541,8 +543,8 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
             **basis,
             **({"commit": packet["commit"]} if packet["commit"] else {}),
             "final_round": final_round,
-            "ranges": [{"range_id": number, **source_range(packet["entries"][key])}
-                       for key, number in range_ids.items()],
+            "ranges": [{"range_id": number, **source_range(packet["entries"][key]),
+                        **(draft_passage_scope(draft, key) if draft else {})} for key, number in range_ids.items()],
             **({"parent_evidence": parent_evidence} if parent_evidence is not None else {}),
         },
         "synthesis_guidance": location_guidance + "Uncited findings are hypotheses. " + scope_guidance + evidence_guidance,

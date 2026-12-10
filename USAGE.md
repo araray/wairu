@@ -6235,6 +6235,15 @@ same evidence through Council recovery, even after later checkout edits.
 The source byte allowance applies. Use a dedicated grant for the patch
 and use `--require-source-citations` when every seat receives it.
 
+Repeat `--draft-path SEAT=PATH` to grant specific changed file patches
+to that seat. Each named seat needs its own `--cite-draft` for the
+same result. Add `--repair-only` to compare from the verified failed
+snapshot to the passing draft. For saved profiles, use
+`council_tool_draft_paths` and `council_tool_draft_repair_only` under
+`[wairu.coordination]`. Council's approval and private memo identify
+each seat's patch. Later rounds respect the same source grants when
+sharing findings across seats.
+
 Add `--require-source-citations` to `/council tool on` to require one
 verified line citation per finding. In a headless or interactive profile, set
 `[wairu.coordination] council_tool_require_source_citations = true`.

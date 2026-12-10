@@ -53,6 +53,8 @@ def private_council_limits(config, preset):
     search_receipts = limits["council_tool_search_receipts"]
     research_receipts = limits["council_tool_research_receipts"]
     draft_receipts = limits["council_tool_draft_receipts"]
+    draft_paths = limits["council_tool_draft_paths"]
+    repair_only = limits["council_tool_draft_repair_only"]
     source_grants = citations or search_receipts or research_receipts or draft_receipts
     require_source_citations = limits["council_tool_require_source_citations"]
     if type(require_source_citations) is not bool:
@@ -65,7 +67,8 @@ def private_council_limits(config, preset):
     ref = limits["council_tool_source_ref"]
     source_bytes = limits["council_tool_source_bytes"]
     if (any(not isinstance(items, list) or any(not isinstance(item, str) or not item.isprintable() for item in items)
-            for items in (citations, search_receipts, research_receipts, draft_receipts))
+            for items in (citations, search_receipts, research_receipts, draft_receipts, draft_paths))
+            or type(repair_only) is not bool
             or not isinstance(ref, str) or not ref.strip() or not ref.isprintable()
             or type(source_bytes) is not int or not 0 < source_bytes <= 65_536):
         raise ValueError("Invalid private Council source configuration")
@@ -79,6 +82,8 @@ def private_council_limits(config, preset):
         raise ValueError("Choose either committed Council source ranges or workspace search receipts.")
     if draft_receipts and (citations or search_receipts or research_receipts or ref != "HEAD"):
         raise ValueError("Use a dedicated private Council grant for the verified draft.")
+    if (draft_paths or repair_only) and not draft_receipts:
+        raise ValueError("Private Council draft paths and repair scope require an exact draft receipt grant.")
     parent_evidence_bytes = limits["council_tool_parent_evidence_bytes"]
     parent_evidence_lines = limits["council_tool_parent_evidence_context_lines"]
     if (type(parent_evidence_bytes) is not int or not 0 <= parent_evidence_bytes <= source_bytes
@@ -107,7 +112,10 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
     if drafts:
         import asyncio
 
-        packet = await asyncio.to_thread(freeze_foreground_draft, drafts, names, conversation)
+        packet = await asyncio.to_thread(
+            freeze_foreground_draft, drafts, names, conversation, repair_only=limits["council_tool_draft_repair_only"],
+            paths=limits["council_tool_draft_paths"], max_bytes=limits["council_tool_source_bytes"],
+        )
     else:
         packet = await scan_evidence_in_thread(
             freeze_evidence, citations, None, None, names,

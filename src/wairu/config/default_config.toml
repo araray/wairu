@@ -590,6 +590,9 @@ council_tool_search_receipts = []
 # Seat-scoped native Swarm archive reads, in SEAT=research:BATCH/TURN/RESULT form.
 council_tool_research_receipts = []
 council_tool_draft_receipts = []
+# Optional exact patch paths for seats granted a draft, in SEAT=PATH form.
+council_tool_draft_paths = []
+council_tool_draft_repair_only = false
 council_tool_require_source_citations = false
 # Prompt-only guidance for required citations. Zero leaves the standard prompt in place.
 council_tool_prompt_finding_words = 0
