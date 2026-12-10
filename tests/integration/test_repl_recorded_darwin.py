@@ -340,6 +340,7 @@ main()
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
                            + f"repl_stream_native_decisions = {str(streams).lower()}\n"
                            + "repl_correct_edit_prefixes = true\n"
+                           + ("tool_argument_feedback = false\n" if boundary == "corrected-before-guard" else "")
                            + "\n[wairu.hooks]\npre_tool = "
                            + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",

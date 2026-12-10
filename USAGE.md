@@ -13205,6 +13205,7 @@ repl_record_turns = true
 # repl_diagnostic_prefix_bytes = 16384
 # repl_diagnostic_read_hints = true
 # repl_correct_read_prefixes = true
+# repl_correct_edit_prefixes = true
 ```
 
 With this profile, Darwin saves the task, original context, provider
@@ -13273,6 +13274,16 @@ Both settings default to `tool_argument_feedback`, which is enabled by
 default. Set `repl_diagnostic_read_hints` or `repl_correct_read_prefixes`
 to `false` to disable either behavior for new recorded turns. A resumed
 turn keeps its opening settings.
+
+Recorded Darwin can also correct a repeated launch-directory prefix
+on a built-in local `patch_file` or `edit_file` proposal. The original
+path must be missing. The corrected path must already name an
+authorized regular file where the exact edit applies. The review
+shows both paths and the pinned diff. The correction keeps the
+normal pre-tool checks and requires your approval. If the original
+path appears or the corrected preview changes, Wairu stops recovery.
+Set `repl_correct_edit_prefixes = false` to keep the retry hint for new
+turns. The setting defaults to `tool_argument_feedback`.
 
 For a task whose delivery condition is a passing verifier on named
 file edits, set both options in the recorded Darwin profile.

@@ -1245,7 +1245,7 @@ def build_darwin_tool_handler(
     native_edit = local_edit(tool_def)
     native_batch = name == PATCH_FILES and tool_def.execution_target != "remote" and bound_patch(tool_def) is not None
     resolve_edit_path = None
-    if tool_argument_feedback and native_edit and name in ("patch_file", "edit_file"):
+    if native_edit and name in ("patch_file", "edit_file"):
         resolve_edit_path = partial(implementation.__self__._resolve, write=True)
     correctable_edit = resolve_edit_path is not None and getattr(implementation.__self__, "worker_checkout", None) is None
 
@@ -1291,17 +1291,19 @@ def build_darwin_tool_handler(
         edit_path = None
         saved_correction = approvals.path_correction if approvals is not None else None
         path = arguments.get("path")
+        may_correct = (correctable_edit and pending_decision and usage.correct_edit_prefixes
+                       and (name != "patch_file" or arguments.get("old_string")))
         if saved_correction is not None and (not correctable_edit or not isinstance(path, str)):
             raise DarwinStop("approval_changed", "The saved patch path correction is unavailable.")
-        if (not restored_review or saved_correction) and resolve_edit_path is not None and isinstance(path, str):
+        if (resolve_edit_path is not None and isinstance(path, str) and (
+                saved_correction is not None or (not restored_review and (may_correct or tool_argument_feedback)))):
             suggested = await asyncio.to_thread(repeated_workspace_path, path, resolve_edit_path, kind="file")
-            if saved_correction or (suggested is not None and correctable_edit and pending_decision
-                                    and usage.correct_edit_prefixes and (name != "patch_file" or arguments.get("old_string"))):
+            if saved_correction is not None or (suggested is not None and may_correct):
                 effective = await approvals.correct_edit_path(tool_def, arguments, suggested)
                 if effective is not None:
                     arguments = effective
                     edit_path = suggested
-            if suggested is not None and edit_path is None:
+            if suggested is not None and edit_path is None and tool_argument_feedback:
                 _emit_outcome(on_outcome, name, False, False, {"success": False, "error_code": WORKSPACE_PATH_PREFIX})
                 return _rejected_arguments(
                     f"The path repeats the workspace folder name. Retry {name} with path {json.dumps(suggested)}. "
