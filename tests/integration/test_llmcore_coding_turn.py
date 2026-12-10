@@ -552,7 +552,7 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     config.write_text(
         config.read_text().replace("skip_validation=true", "skip_validation=false")
         .replace('[llmcore]', '[llmcore]\nprovider_retry_base_delay_seconds=0.0')
-        + '\n[providers.fixture]\ntype="openai"\n'
+        + '\n[providers.fixture]\ntype="openai"\n[wairu.project]\nscoped_instructions=true\n'
     )
     provider.get_supported_parameters.return_value = {"effort": {"enum": ["high"]}}
     monkeypatch.setattr(LLMCore, "get_chat_model_card", lambda *args: SimpleNamespace(
@@ -579,13 +579,22 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     monkeypatch.setattr(ProviderManager, "chat_completion_with_retry", observed_retry)
     monkeypatch.setattr(LLMCore, "record_agent_usage", save_usage)
     (tmp_path / "target.txt").write_text("check result\n")
+    instruction_file = tmp_path / "WAIRU.md"
+    private_instruction = "Report only what the fixture check establishes."
+    changed_instruction = "A later edit to the workspace guidance."
+    instruction_file.write_text(private_instruction + "\n")
 
-    async def respond(*, model, effort, **kwargs):
+    async def respond(*, model, effort, context, **kwargs):
         assert model == "team/reasoner" and effort == "high"
         assert "temperature" not in kwargs
         phase = phases[-1]
+        if phase in {"cognitive.plan", "cognitive.think", "cognitive.finalize"}:
+            [user] = [message for message in context if message.role == "user"]
+            assert user.content.count(private_instruction) == 1
+            assert changed_instruction not in user.content
         usage = {"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 3}}
         if phase == "cognitive.think":
+            instruction_file.write_text(changed_instruction + "\n")
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "type": "function", "id": "read-once",
                 "function": {"name": "read_file", "arguments": '{"path":"target.txt"}'},
@@ -636,7 +645,7 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     assert failed["provider_request"] == retried["provider_request"]
     assert retried["route_ordinal"] == 2 and retried["prompt_tokens"] == 100
     evidence = capture.read_text()
-    assert private_prompt not in evidence and "Retry this request" not in evidence
+    assert private_prompt not in evidence and private_instruction not in evidence and "Retry this request" not in evidence
     assert "check result\n" not in evidence
     shown = CliRunner().invoke(app, ["trace", "show", str(capture), "--tree"])
     assert shown.exit_code == 0, shown.output
