@@ -24,6 +24,7 @@ GOAL_DIAGNOSTICS = "diagnostics"
 _COUNTER_NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _REPORT_BYTES = 8192
 MAX_DIAGNOSTIC_SOURCE_BYTES = 8192
+DEFAULT_DIAGNOSTIC_SOURCE_BYTES = 1024
 DEFAULT_DIAGNOSTIC_CONTEXT_LINES = 2
 DEFAULT_DIAGNOSTIC_BYTES = 2048
 MIN_DIAGNOSTIC_BYTES = 128
@@ -174,6 +175,13 @@ def read_profile(path: Path) -> dict:
         document = tomllib.loads(raw.decode())
     except ValueError as exc:
         raise ValueError(f"Invalid verifier profile: {exc}") from exc
+    if isinstance(checks := document.get("checks"), list):
+        # Freeze the effective default at admission. Validation must continue
+        # to accept earlier recorded profiles whose missing field meant zero.
+        document["checks"] = [
+            {"diagnostic_source_bytes": DEFAULT_DIAGNOSTIC_SOURCE_BYTES, **check}
+            if isinstance(check, dict) else check for check in checks
+        ]
     payload = _profile_payload(document)
     return {**payload, "sha256": contract_digest(payload)}
 

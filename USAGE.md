@@ -10522,9 +10522,10 @@ With a nonzero opening allowance, leave room for the omission marker
 and at least one tail byte. The profile pins these settings for draft
 checks, goal feedback and later review of recorded failures.
 
-For a Swarm writer, set `diagnostic_source_bytes` on a named check to
-attach exact source around a reported failure. The default is `0`
-and the limit is `8192` UTF-8 bytes. Set `diagnostic_context_lines` to
+For a Swarm writer, new verifier profiles allow up to `1024` UTF-8
+bytes of checked source around a reported failure. Set
+`diagnostic_source_bytes` on a named check to change that allowance,
+up to `8192` bytes. Use `0` to disable excerpts. Set `diagnostic_context_lines` to
 choose how many surrounding lines to include on each side, from `0`
 to `20`. It defaults to `2`. Wairu reads only files successfully
 edited in the round and matches the excerpt to the checked revision.

@@ -1,9 +1,32 @@
 from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
     valid_diagnostic_source,
 )
 from wairu.sessions.swarm_worktrees import WorkerCheckout
+from wairu.sessions.worktree_verifiers import read_profile, validate_profile
+
+
+def test_new_profiles_pin_default_source_excerpts_and_keep_legacy_profiles(tmp_path):
+    path = tmp_path / "checks.toml"
+    original = 'version=1\n[[checks]]\nname="check"\nargv=["/check"]\ntimeout_seconds=10\n'
+    legacy = {"version": 1, "checks": [{"name": "check", "argv": ["/check"], "timeout_seconds": 10}]}
+    recorded = {**legacy, "sha256": contract_digest(legacy)}
+    validate_profile(recorded)
+    assert "diagnostic_source_bytes" not in recorded["checks"][0]
+
+    path.write_text(original + "diagnostic_context_lines=3\n")
+    profile = read_profile(path)
+    validate_profile(profile)
+    assert profile["checks"][0] == {
+        **legacy["checks"][0], "diagnostic_source_bytes": 1024, "diagnostic_context_lines": 3,
+    }
+    assert profile["sha256"] != recorded["sha256"]
+
+    path.write_text(original + "diagnostic_source_bytes=0\n")
+    validate_profile(disabled := read_profile(path))
+    assert disabled["checks"][0]["diagnostic_source_bytes"] == 0
 
 
 def test_failed_check_quotes_only_exact_checked_post_images(tmp_path):

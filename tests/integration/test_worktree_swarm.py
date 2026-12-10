@@ -2468,7 +2468,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
     timeout = 30 if case == "watch" else 10
     profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds={timeout}\n'
                        f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n'
-                       + ("diagnostic_source_bytes=512\n" if diagnostic_source else "")
+                       + ("diagnostic_source_bytes=512\n" if case == "resume" else "")
                        + ("diagnostic_head_bytes=383\ndiagnostic_bytes=6144\n" if verbose_failure else "")
                        + ('report="counters-v1"\n' if check_base else ""))
 
