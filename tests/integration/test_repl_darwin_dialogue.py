@@ -17,6 +17,135 @@ from wairu.sessions.journal import SessionJournal
 DIALOGUE_TERMINAL_TIMEOUT = 100
 
 
+@pytest.mark.parametrize("mode", ["live", "resume", "disabled"])
+def test_recorded_swarm_fork_includes_the_parent_darwin_dialogue(tmp_path, monkeypatch, mode):
+    pytest.importorskip("avui")
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    native_prompt, native_reply = "Record the native decision.", "The input stays in the native Lite history."
+    darwin_prompt, darwin_reply = "Choose the transfer code.", "The transfer code is JUNIPER-534."
+    launch, assignment = "Delegate the handoff review.", "Audit the saved transfer decision."
+    final = "The worker reviewed the pinned context."
+    provider = Script()
+    observations = []
+
+    def answer(body):
+        messages = body["messages"]
+        text = json.dumps(messages)
+        current = messages[-1]["content"]
+        if "strategic planning agent" in text:
+            return "1. Select the transfer code."
+        if assignment in current and launch not in text:
+            observations.append((darwin_reply in text, native_reply in text, darwin_reply in messages[0]["content"]))
+            return "Transfer context reviewed. GOAL_COMPLETE"
+        if current == native_prompt:
+            return native_reply
+        if launch in text:
+            assert darwin_reply in text
+            if any(message["role"] == "tool" and message.get("tool_call_id") == "audit-fork" for message in messages):
+                return final
+            return "audit-fork", "agent_swarm", {
+                "description": "handoff review", "prompt_template": "{{item}}", "fork": True,
+                "items": [f"{assignment} Check scope.", f"{assignment} Check the decision."],
+            }
+        assert darwin_prompt in text
+        return f"Final Answer: {darwin_reply}"
+
+    provider.answer = answer
+    parent = "fork-dialogue-session"
+    entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+    barrier = tmp_path / "swarm-opened"
+    cut = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+append = SwarmReceipts.record
+
+async def record(self, command, kind, body, **kwargs):
+    result = await append(self, command, kind, body, **kwargs)
+    if kind == 'batch.opened':
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return result
+
+SwarmReceipts.record = record
+main()
+"""]
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("repl_record_turns = true\n")
+            if mode == "disabled":
+                stream.write("repl_history_fork_swarm = false\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        flags = ["--config", str(profile), "run", "--tui-backend", "avui", "--session", parent]
+
+        def wait_for_answer(peer, prompt, reply):
+            peer.terminal(reply.encode())
+            while peer.process.poll() is None and time.monotonic() < peer.deadline:
+                rows = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                if rows and rows[0]["prompt"] == prompt:
+                    return rows[0]
+                time.sleep(0.025)
+            pytest.fail(f"No settled exchange for {prompt!r}")
+
+        lite = [*flags, "--engine", "lite", "--record-turns"]
+        for engine, options, prompt, reply in (
+            ("lite", lite, native_prompt, native_reply),
+            ("darwin", [*flags, "--engine", "darwin"], darwin_prompt, darwin_reply),
+        ):
+            with Peer([*entry, *options], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / f"{engine}.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(prompt.encode() + b"\r")
+                decision = wait_for_answer(peer, prompt, reply)
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+
+        start = cut if mode == "resume" else entry
+        with Peer([*start, *lite], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "parent.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/swarm on --fork\r")
+            peer.terminal(b"Local swarm on.")
+            peer.send(launch.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            if mode == "resume":
+                while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert barrier.exists() and not observations
+                peer.kill()
+            else:
+                assert wait_for_answer(peer, launch, final)["engine"] == "lite"
+
+        if mode == "resume":
+            with profile.open("a") as stream:
+                stream.write("repl_history_fork_swarm = false\n")
+            [opened] = journal.streams(str(workspace), "swarm")
+            with Peer([*entry, *lite], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/swarm recover {opened['id']} --generation 1\r".encode())
+                assert wait_for_answer(peer, launch, final)["engine"] == "lite"
+
+        assert observations == [(mode != "disabled", True, False)] * 2
+        assert not provider.failures
+        [batch] = journal.streams(str(workspace), "swarm")
+        fork = read_swarm(journal, str(workspace), batch["id"])["fork"]
+        if mode == "disabled":
+            assert "dialogue" not in fork
+        else:
+            [source] = fork["dialogue"]["sources"]
+            assert source["turn_id"] == decision["turn_id"] and source["sequence"] == decision["sequence"]
+            assert source["engine"] == "darwin" and darwin_reply not in json.dumps(fork)
+
+
 @pytest.mark.parametrize("paused_engine", ["darwin", "lite"])
 @pytest.mark.parametrize("winner_state", ["pending", "settled", "refresh-disabled"])
 def test_two_terminals_coordinate_opening_context(tmp_path, monkeypatch, paused_engine, winner_state):

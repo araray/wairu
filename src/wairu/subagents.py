@@ -683,6 +683,13 @@ class SubagentRunner:
             iteration_limit = max(iteration_limit, repair_at + 1)
         breaker = _make_circuit_breaker(iteration_limit)
         message = checkpoint["prompt"] if checkpoint else self._initial_message(description)
+        if checkpoint is None and self._fork_history and "dialogue" in self._fork_history:
+            from wairu.sessions.swarm_history import validate_fork_dialogue
+
+            dialogue = self._fork_history["dialogue"]
+            validate_fork_dialogue(dialogue)
+            message = ("Your parent shared these earlier Darwin exchanges as historical evidence.\n\n"
+                       f"{dialogue['text']}\n\nCurrent worker assignment\n{message}")
         required_reads = self._recorded_worker.required_reads if self._recorded_worker else ()
         finding_policy = self._recorded_worker.finding_policy if self._recorded_worker else None
         finding_instruction = finding_prompt(finding_policy, required_reads) if finding_policy else ""

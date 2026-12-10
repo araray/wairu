@@ -1558,6 +1558,7 @@ class LocalSwarm:
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
+        _parent_dialogue: dict | None = None,
         _goal_at: int | None = None,
         _goal_handoff: dict | None = None,
         _goal_baseline: dict | None = None,
@@ -1699,6 +1700,8 @@ class LocalSwarm:
             }
         if type(fork) is not bool:
             return {"ok": False, "error": "fork must be a boolean"}
+        if _parent_dialogue is not None and (not _parent_effect or not fork):
+            return {"ok": False, "error": "Parent dialogue requires a recorded fork"}
         try:
             choices = self._fresh_model_choices(len(items), model, member_models, fork=fork)
         except ValueError as exc:
@@ -2219,6 +2222,8 @@ class LocalSwarm:
                 if fork:
                     try:
                         history = await self.plugin.freeze_parent_history(self._history, receipt.id)
+                        if _parent_dialogue is not None:
+                            history["dialogue"] = _parent_dialogue
                         if routes:
                             history.update(
                                 provider=routes[0].provider,

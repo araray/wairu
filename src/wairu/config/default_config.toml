@@ -193,6 +193,7 @@ repl_history_bytes = 8192
 # repl_history_recall_candidates = 96
 # repl_history_recall_bytes = 2048
 # repl_history_recall_min_score = 0.6
+# repl_history_fork_swarm = true  # Share admitted Darwin dialogue with explicitly forked Swarm workers.
 # Configure the recorded conversation reader for both engines.
 # [wairu.history]
 # lookup = true

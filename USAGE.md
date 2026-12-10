@@ -13271,6 +13271,13 @@ turn. The `[wairu.history]` settings `lookup`, `lookup_candidates`,
 page length and encoded exchange bytes. The owner's `/history` commands
 remain available when the model tool is disabled.
 
+With `/swarm on --fork`, a recorded Lite turn can also share the
+earlier Darwin exchanges already included in that turn's prompt.
+Workers receive them as historical evidence alongside the native
+Lite history and their independent assignments. Set
+`[wairu.darwin].repl_history_fork_swarm = false` to keep future forks
+to native Lite history. A resumed batch uses its saved evidence.
+
 If another terminal finishes a turn in the conversation while Wairu
 prepares your prompt, Wairu rebuilds the prompt using the newer dialogue
 before sending it. `[wairu.history].admission_refresh_retries` defaults

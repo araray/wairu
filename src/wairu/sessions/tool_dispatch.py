@@ -7576,10 +7576,14 @@ class ToolDispatcher:
             arguments = call["arguments"]
             if any(name.startswith("_") for name in arguments):
                 return {"success": False, "result": None, "error": "Internal swarm arguments are unavailable to the model"}
+            from wairu.sessions.swarm_history import parent_fork_dialogue
+
+            dialogue = parent_fork_dialogue(receipts.opened) if arguments.get("fork") is True else None
             outcome = await _run_tool_invocation(
                 lambda: source.run(
                     **arguments, _parent_effect=effect, _parent_tool_step=receipts.steps[effect["step"]],
                     _approved_routes=effect.get("reviewed_routes"),
+                    **({"_parent_dialogue": dialogue} if dialogue else {}),
                 ),
                 call["name"],
             )

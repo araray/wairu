@@ -321,6 +321,11 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
         raise ValueError("Swarm batch is outside the recorded parent call")
     if opened is not None:
         scope = parent_scope["swarm_scope"]
+        if history := opened.get("fork"):
+            from wairu.sessions.swarm_history import parent_fork_dialogue
+
+            if history.get("dialogue") != parent_fork_dialogue(parent_scope):
+                raise ValueError("The Swarm fork dialogue differs from the recorded parent")
         if reviewed := effect.get("reviewed_routes"):
             request = db.execute(
                 "SELECT body FROM events WHERE stream=? AND command=? AND seq<?",

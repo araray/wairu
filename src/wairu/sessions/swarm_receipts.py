@@ -24,6 +24,7 @@ from wairu.sessions.swarm_nested import (
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_evidence import valid_read_evidence, verify_member_read_result
 from wairu.sessions.swarm_findings import findings_pass, member_finding_policy, valid_finding_report
+from wairu.sessions.swarm_history import public_fork_history
 from wairu.sessions.swarm_memory import owner_swarm_feedback, validate_member_memory
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import (
@@ -1397,7 +1398,7 @@ def read_swarm(
         **({"model_comparison": True} if opened.get("model_comparison") else {}),
         **({"member_control": controls} if controls else {}),
         **({"budget_id": opened["budget_id"]} if "budget_id" in opened else {}),
-        **({"fork": opened["fork"]} if "fork" in opened else {}),
+        **({"fork": public_fork_history(opened["fork"])} if "fork" in opened else {}),
         **(
             {"routes": RouteScheduler(journal, workspace).snapshot(batch, generation)}
             if opened.get("route_schedule") == 1

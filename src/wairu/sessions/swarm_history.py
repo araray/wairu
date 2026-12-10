@@ -6,6 +6,7 @@ import inspect
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from wairu.sessions.darwin_dialogue import dialogue_metadata, validate_dialogue
 from wairu.sessions.journal import contract_digest
 
 
@@ -22,6 +23,37 @@ def content_digest(messages: list[Any]) -> str:
             ]
         }
     )
+
+
+def validate_fork_dialogue(dialogue: dict) -> None:
+    if (not isinstance(dialogue, dict) or dialogue.keys() != {"text", "receipt"}
+            or not isinstance(dialogue["text"], str) or not dialogue["text"].strip()):
+        raise ValueError("The inherited parent dialogue is invalid")
+    receipt = dialogue["receipt"]
+    validate_dialogue(receipt, dialogue["text"])
+    if (not isinstance(receipt, dict) or receipt["offset"] != 0
+            or not isinstance(sources := receipt.get("sources"), list) or not sources
+            or any(not isinstance(item, dict) or item.get("engine") != "darwin" for item in sources)):
+        raise ValueError("The inherited dialogue must contain the parent's admitted Darwin exchanges")
+
+
+def parent_fork_dialogue(opened: dict) -> dict | None:
+    if "swarm_fork_dialogue" not in opened:
+        return None
+    if opened["swarm_fork_dialogue"] is not True or not opened.get("swarm_scope", {}).get("allow_fork"):
+        raise ValueError("Parent dialogue requires a recorded Swarm fork grant")
+    dialogue = {"text": opened.get("options", {}).get("request_guidance"), "receipt": opened.get("prior_dialogue")}
+    validate_fork_dialogue(dialogue)
+    return dialogue
+
+
+def public_fork_history(history: dict) -> dict:
+    summary = {key: value for key, value in history.items() if key != "dialogue"}
+    if "dialogue" in history:
+        dialogue = history["dialogue"]
+        validate_fork_dialogue(dialogue)
+        summary["dialogue"] = dialogue_metadata(dialogue["receipt"])
+    return summary
 
 
 @dataclass(frozen=True)

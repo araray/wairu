@@ -14,7 +14,7 @@ DEFAULT_HISTORY_TURNS = 6
 DEFAULT_HISTORY_BYTES = 8192
 DIALOGUE_POLICY_KEYS = frozenset({
     "repl_history_turns", "repl_history_bytes", "repl_history_recall_turns", "repl_history_recall_candidates",
-    "repl_history_recall_bytes", "repl_history_recall_min_score",
+    "repl_history_recall_bytes", "repl_history_recall_min_score", "repl_history_fork_swarm",
 })
 _DIALOGUE_HEADER = (
     "Earlier settled dialogue in chronological order. Use later evidence when a fact changes. "

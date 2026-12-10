@@ -2266,6 +2266,12 @@ class REPLSession:
                 if dialogue is not None:
                     instruction_options["prior_dialogue"] = dialogue
                     options = {**options, "request_guidance": text or ""}
+                if text and swarm_scope and swarm_scope["allow_fork"]:
+                    share_dialogue = self._wairu_config_section("darwin").get("repl_history_fork_swarm", True)
+                    if type(share_dialogue) is not bool:
+                        raise ValueError("[wairu.darwin].repl_history_fork_swarm must be a boolean.")
+                    if share_dialogue:
+                        instruction_options["swarm_fork_dialogue"] = True
                 if not planning and (lookup := await self._dialogue_lookup_admission(
                     receipts.journal, receipts.workspace, receipts.parent,
                 )) is not None:

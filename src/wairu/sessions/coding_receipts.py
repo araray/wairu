@@ -1344,6 +1344,10 @@ class CodingReceipts(JournalWriter):
                 if version not in _INTERACTIVE_VERSIONS or "background_reply" in body:
                     raise ValueError("Prior dialogue requires an interactive operator turn")
                 validate_dialogue(body["prior_dialogue"], body["options"].get("request_guidance"))
+            if "swarm_fork_dialogue" in body:
+                from wairu.sessions.swarm_history import parent_fork_dialogue
+
+                parent_fork_dialogue(body)
             if "dialogue_lookup" in body:
                 from wairu.sessions.dialogue_lookup import DialogueLookupPolicy
 
