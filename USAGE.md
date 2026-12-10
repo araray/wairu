@@ -13214,6 +13214,8 @@ records the unknown outcome and releases the conversation for new prompts.
 ```toml
 [wairu.darwin]
 repl_record_turns = true
+# repl_history_turns = 6
+# repl_history_bytes = 8192
 # repl_stream_native_decisions = true
 # repl_stream_decision_bytes = 2097152
 # repl_share_approvals = true
@@ -13234,6 +13236,14 @@ Reopen the same launch directory and session with
 inspect the pending turn, then `/resume-turn` to continue. A verified
 post-image protects the matching approved edit from re-execution.
 The saved verifier still asks for separate shell approval.
+
+New recorded Darwin turns carry recent settled prompt-and-reply pairs
+from the same workspace and conversation. Matching recorded Lite
+exchanges can carry over when you switch to Darwin. Set either history
+limit to zero to disable this context on new turns. Recovery keeps the
+context already saved with a pending turn. `wairu turn show TURN_ID`
+reports source turn IDs, bytes and clipping. `/export-md` includes
+settled Darwin replies after you reopen the conversation.
 
 If the terminal stopped with a native file edit open for review,
 `/resume-turn` reopens the same proposal without a model request.

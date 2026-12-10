@@ -323,6 +323,11 @@ class DarwinRecording:
                 "started", "interrupted", "unconfirmed",
             ) else None,
             "pending_verifier": self.extra.get("pending_verifier", False),
+            **({"prior_dialogue": {
+                "sha256": dialogue["sha256"], "sources": dialogue["sources"],
+                "bytes": dialogue["bytes"],
+                "omitted_sensitive_pairs": dialogue["omitted_sensitive_pairs"],
+            }} if (dialogue := self.opening.get("prior_dialogue")) else {}),
             **({"pending_approval": {"tool": approval["act"]["action"]["name"],
                                     "decision": approval["decision"]}}
                if (approval := self.extra.get("pending_approval")) else {}),

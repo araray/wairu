@@ -37,6 +37,17 @@ def count_prompts(rows) -> int:
     return sum(row["role"] == "user" and row.get("kind") != "steering" for row in rows)
 
 
+def recorded_darwin_rows(turns: Iterable[dict]) -> Iterable[dict]:
+    for turn in turns:
+        yield {**_row("user", turn["prompt"], turn["asked_at"]), "turn_id": turn["turn_id"]}
+        reply = {**_row("assistant", turn["response"], turn["answered_at"]), "turn_id": turn["turn_id"]}
+        if status := turn.get("verification"):
+            reply["required_check"] = {"status": status}
+            if status != "passed":
+                reply["kind"] = "diagnostic"
+        yield reply
+
+
 def recorded_turn_rows(turn: dict) -> Iterable[dict]:
     prompt = background_answer_text(turn["prompt"]) if turn["background"] else turn["prompt"]
     row = _row("user", prompt, turn["asked_at"])

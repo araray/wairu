@@ -330,11 +330,12 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
             return json.dumps({"choice": "SQLite", "rationale": recommendation,
                                "strongest_objection": "A new dependency.", "verification": "Test rollback."})
         if "strategic planning agent" in messages:
-            phases.append("plan")
+            if close_prompt not in messages:
+                phases.append("plan")
             return "1. Inspect the admitted advice.\n2. Report the result."
         names = {tool["function"]["name"] for tool in body.get("tools", [])}
         if close_prompt in messages:
-            assert "agent_council" not in names
+            assert "agent_council" not in names and final in messages
             return "Final Answer: The private Council tool is closed."
         if cut == "deny" and issued:
             assert not reviewed

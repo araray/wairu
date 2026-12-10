@@ -6,6 +6,13 @@ from pathlib import Path
 
 from wairu.sessions.compiler_feedback import DEFAULT_COMPILER_PREFIX_BYTES, MAX_COMPILER_PREFIX_BYTES
 from wairu.sessions.darwin_check import DarwinCompletionCheck
+from wairu.sessions.darwin_dialogue import (
+    DEFAULT_HISTORY_BYTES,
+    DEFAULT_HISTORY_TURNS,
+    bind_dialogue,
+    capture_dialogue,
+    validate_dialogue,
+)
 from wairu.sessions.darwin_edit_gate import DarwinEditGate
 from wairu.sessions.darwin_headless import (
     DarwinHeadlessLimits,
@@ -103,6 +110,12 @@ async def start_recorded_darwin(
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
 ) -> str:
     cfg = session._wairu_config_section("darwin")
+    history_turns = cfg.get("repl_history_turns", DEFAULT_HISTORY_TURNS)
+    history_bytes = cfg.get("repl_history_bytes", DEFAULT_HISTORY_BYTES)
+    if type(history_turns) is not int or not 0 <= history_turns <= 100:
+        raise ValueError("[wairu.darwin].repl_history_turns must be an integer from 0 to 100.")
+    if type(history_bytes) is not int or not 0 <= history_bytes <= 131072:
+        raise ValueError("[wairu.darwin].repl_history_bytes must be an integer from 0 to 131072.")
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {})}
     share_reviews = cfg.get("repl_share_approvals", False)
@@ -159,6 +172,16 @@ async def start_recorded_darwin(
         if await session._pending_recorded_turn():
             raise ValueError("A recorded turn is pending. Use /recovery before sending another prompt.")
         recording = DarwinRecording.create(interactive_parent=session.session_id)
+        writer = recording.writer
+        dialogue = await asyncio.to_thread(
+            capture_dialogue, writer.journal, writer.workspace, writer.parent, session.llmcore_session_id, session._llmcore,
+            turns=history_turns, byte_limit=history_bytes,
+        )
+        if (dialogue and dialogue["text"]
+                and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
+            raise ValueError("The installed llmcore cannot carry prior dialogue into recorded Darwin decisions.")
+        if dialogue is not None:
+            context, dialogue = bind_dialogue(context, dialogue)
         source = _live_council(session)
         council_scope = source.recorded_scope() if source is not None and source.remaining_calls else None
         swarm = getattr(session, "_swarm", None)
@@ -175,6 +198,7 @@ async def start_recorded_darwin(
             "options": options, "verifier_arguments": verifier.arguments if verifier else None,
             "max_model_attempts": limits.max_model_attempts if limits else None,
             **({"verify_after_edits": paths} if paths else {}),
+            **({"prior_dialogue": dialogue} if dialogue is not None else {}),
             **({"private_council_scope": council_scope} if council_scope else {}),
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
         }, route, limits.timeout_seconds if limits else None, version=version)
@@ -243,6 +267,7 @@ async def _drive(session, manager, recording, route, check) -> str:
     from wairu.sessions.trace_catalog import index_capture
 
     opening = recording.opening
+    validate_dialogue(opening)
     tools = session._plugin_registry.get_all_tools() if session._plugin_registry is not None else ()
     limits = DarwinHeadlessLimits(opening["max_model_attempts"], None)
     attempts = JournalWriter(recording.writer.journal, str(Path.cwd().resolve()), session.session_id, DARWIN_ATTEMPTS)

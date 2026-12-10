@@ -184,6 +184,10 @@ repl_record_verifier = false
 
 # Persist the whole interactive Darwin turn, including approved native effects.
 repl_record_turns = false
+# Carry recent settled prompt/reply pairs into a new recorded Darwin turn.
+# Set either value to zero to disable this context.
+repl_history_turns = 6
+repl_history_bytes = 8192
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
 # Pin the corrected path and diff before reviewing an unambiguous local edit.

@@ -5271,7 +5271,8 @@ class REPLSession:
     async def _rebuild_transcript_from_llmcore(self, *, limit: int | None = None, before_turn: str | None = None) -> None:
         """Reopen the display transcript without changing the model history."""
         from wairu.integrations.grimoire_runtime import bundled_runtime
-        from wairu.repl.transcript import count_prompts, project_transcript, recorded_turn_rows
+        from wairu.repl.transcript import count_prompts, project_transcript, recorded_darwin_rows, recorded_turn_rows
+        from wairu.sessions.darwin_dialogue import read_dialogue
         from wairu.sessions.session_history import recorded_display_turns, recorded_transcript_ranges
 
         if callable(rebound := getattr(self._ui, "conversation_rebound", None)):
@@ -5301,35 +5302,40 @@ class REPLSession:
                     imported = getattr(self, "_legacy_import", None)
                     history = imported["history"] if imported and self.llmcore_session_id == self.session_id else ()
                     self._transcript = [*history, *(row for turn in turns for row in recorded_turn_rows(turn))]
-                    if self._transcript:
-                        self._turn_count = count_prompts(self._transcript)
-            return
-
-        messages = (getattr(chat_session, "messages", None) or [])[:limit]
-        if not messages:
-            return
-        continuations = {bundled_runtime().render("wairu/turn/continuation_direct_answer").strip()}
-        if self._grimoire_runtime is not None:
-            continuations.add(self._grimoire_runtime.render("wairu/turn/continuation_direct_answer").strip())
-        ranges, storage = [], None
-        try:
-            ranges = await asyncio.to_thread(
-                recorded_transcript_ranges, default_journal(), workspace, self.session_id, self.llmcore_session_id,
+        elif messages := (getattr(chat_session, "messages", None) or [])[:limit]:
+            continuations = {bundled_runtime().render("wairu/turn/continuation_direct_answer").strip()}
+            if self._grimoire_runtime is not None:
+                continuations.add(self._grimoire_runtime.render("wairu/turn/continuation_direct_answer").strip())
+            ranges, storage = [], None
+            try:
+                ranges = await asyncio.to_thread(
+                    recorded_transcript_ranges, default_journal(), workspace, self.session_id, self.llmcore_session_id,
+                )
+                if ranges:
+                    storage = storage_binding(self._llmcore)
+            except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
+                logger.debug("Recorded display ranges unavailable for %s: %s", self.session_id, exc)
+            self._transcript = await asyncio.to_thread(
+                project_transcript, messages, ranges, storage=storage, continuations=continuations,
             )
-            if ranges:
-                storage = storage_binding(self._llmcore)
-        except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
-            logger.debug("Recorded display ranges unavailable for %s: %s", self.session_id, exc)
-        self._transcript = await asyncio.to_thread(
-            project_transcript, messages, ranges, storage=storage, continuations=continuations,
-        )
 
+        if limit is None and before_turn is None:
+            try:
+                prior_darwin = await asyncio.to_thread(
+                    read_dialogue, default_journal(), workspace, self.session_id, limit=-1,
+                )
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.debug("Recorded Darwin display transcript unavailable (%s)", type(exc).__name__)
+            else:
+                if prior_darwin:
+                    self._transcript.extend(recorded_darwin_rows(reversed(prior_darwin)))
+                    self._transcript.sort(key=lambda row: str(row.get("timestamp") or ""))
         if self._transcript:
             self._turn_count = count_prompts(self._transcript)
             logger.info(
-                "Restored %d transcript message(s) from llmcore session %s",
+                "Restored %d transcript message(s) for conversation %s",
                 len(self._transcript),
-                self.llmcore_session_id,
+                self.session_id,
             )
 
     async def _save_session(self) -> bool:
