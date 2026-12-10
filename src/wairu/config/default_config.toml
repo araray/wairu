@@ -291,6 +291,7 @@ tool_loop = "coding"
 # worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
 # worker_retry_buffered_once = false  # opt in to one resend after an unconfirmed buffered vLLM worker reply
 # worker_feedback_assignment_bytes = 0  # Repeat a complete recorded Lite assignment beside native tool feedback up to this UTF-8 size. Zero disables it.
+# worker_feedback_guidance_after_bytes = 512  # Keep extra native continuation guidance request-local above this size. Zero disables it.
 # checked_draft_summary_retry = true  # one tools-disabled retry after a checked Lite draft's summary is cut off
 # repair_failed_draft_after_cutoff = true  # use the failed check in the next admitted Lite worker iteration
 # native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite worker retries

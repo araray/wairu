@@ -1155,7 +1155,7 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
     "zero-anchor", "zero-stale-restart", "zero-disabled", "zero-different-path",
     "zero-missing-restart", "zero-missing-disabled", "zero-missing-different-path", "zero-missing-unowned",
     "zero-blob-revision",
-    "zero-multi-revision-restart", "zero-multi-revision-read-restart",
+    "zero-multi-revision-restart", "zero-multi-revision-read-restart", "zero-multi-revision-inline-read-restart",
     "zero-multi-revision-applied-restart", "zero-multi-revision-applied-drift-restart",
     "zero-multi-revision-installed-restart", "zero-multi-revision-partial-restart",
     "zero-multi-revision-duplicate", "zero-multi-revision-different-path",
@@ -1176,7 +1176,9 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     zero_opening = case.startswith("zero-")
     phase_offset = 2 if zero_opening else 0
     multi_revision = case.startswith("zero-multi-revision-")
-    read_restart = case == "zero-multi-revision-read-restart"
+    read_restart = case in {"zero-multi-revision-read-restart", "zero-multi-revision-inline-read-restart"}
+    projected_guidance = case == "zero-multi-revision-read-restart"
+    operator_notice = "Keep both current revisions tied to the approved edit."
     applied_restart = case.startswith("zero-multi-revision-applied-")
     applied_drift = case == "zero-multi-revision-applied-drift-restart"
     installed_restart = case == "zero-multi-revision-installed-restart"
@@ -1297,6 +1299,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 read = json.loads(pair[-1][1])
                 if multi_revision:
                     assert "The one-time read is complete" in json.dumps(messages[-2:])
+                    if read_restart:
+                        assert operator_notice in messages[-1]["content"]
                     first, second = read["results"]
                     assert first["lines"] == ["1|Another file in the ordinary workspace."]
                     assert second["lines"] == ["2|Exact existing anchor."]
@@ -1318,6 +1322,9 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             if multi_revision:
                 pair = fixture.native_feedback(messages, "fixed")
                 result = json.loads(pair[-1][1])
+                if read_restart:
+                    earlier_queries = [row["content"] for row in messages[:-1] if row["role"] == "user"]
+                    assert any("The one-time read is complete" in text for text in earlier_queries) != projected_guidance
                 if partial_restart:
                     assert "The corrected patch was applied" not in json.dumps(messages[-2:])
                     assert result["status"] == "stopped" and result["recovery"] == "observed"
@@ -1342,7 +1349,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                            f"focused_revision_read_retry={str(not (stale and disabled)).lower()}\n"
                            f"focused_batch_anchor_read_retry={str(case != 'batch-anchor-disabled').lower()}\n"
                            "focused_batch_revision_read_retry=true\n"
-                           "[wairu.subagents]\nrequired_edit_retry_turns=1\nmax_tool_rounds_per_iteration=5\n"
+                           + (f"worker_feedback_guidance_after_bytes={int(projected_guidance)}\n" if read_restart else "")
+                           + "[wairu.subagents]\nrequired_edit_retry_turns=1\nmax_tool_rounds_per_iteration=5\n"
                            + ("[wairu.plugins.files]\nbatch_reads=true\n" if multi_revision else ""))
         checkout = tmp_path / "writer"
 
@@ -1380,9 +1388,18 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             option = ("focused_batch_revision_read_retry" if multi_revision else
                       "focused_batch_anchor_read_retry" if batch_anchor else f"{repair}_retry")
             profile.write_text(profile.read_text().replace(f"{option}=true", f"{option}=false"))
+            if read_restart:
+                profile.write_text(profile.read_text().replace(
+                    f"worker_feedback_guidance_after_bytes={int(projected_guidance)}",
+                    f"worker_feedback_guidance_after_bytes={int(not projected_guidance)}",
+                ))
             _, [batch], _ = cli("swarm", "list")
             _, recovery, _ = cli("swarm", "recovery", batch["id"])
             assert recovery["workers"][0]["retry_unknown"] is False
+            if read_restart:
+                code, _, error = cli("swarm", "steer", batch["id"], operator_notice, "--member", "1",
+                                     "--generation", "1", "--parent", recovery["session_id"])
+                assert code == 0, error
             if applied_drift:
                 (checkout / "other.txt").write_text("Changed by the operator after the patch.\n")
             code, result, error = cli("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
@@ -1418,6 +1435,18 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             other_text.replace("Another file", "Updated file") if complete and batch_edit else other_text
         )
         assert (origin / "other.txt").read_text() == other_text
+        if read_restart:
+            session = tmp_path / "sessions" / f"{member['result']['session_id']}.json"
+            saved = json.loads(session.read_text())
+            user_queries = [row["content"] for row in saved["messages"] if row["role"] == "user"]
+            assert any("The one-time read is complete" in text for text in user_queries) != projected_guidance
+            assert any("Update the second line of assigned.txt." in text for text in user_queries)
+            assert sum(operator_notice in text for text in user_queries) == 1
+            assert [message["state"] for message in member["messages"]] == ["delivered"]
+            code, timeline, error = cli("swarm", "timeline", result["batch_id"])
+            assert code == 0, error
+            shifted = [row["feedback_guidance_bytes"] for row in timeline["worker_events"] if "feedback_guidance_bytes" in row]
+            assert bool(shifted) == projected_guidance
 
 
 @pytest.mark.parametrize("case", [

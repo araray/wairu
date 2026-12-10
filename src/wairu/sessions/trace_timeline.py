@@ -86,6 +86,7 @@ from wairu.sessions.trace_worker_inputs import (
     verify_worker_input_basis,
     worker_route_inputs,
 )
+from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
 _RECEIPT_TARGETS = {
     "attempt.reconciled": "attempt.reconciled",
@@ -463,6 +464,9 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
         if kind in ("attempt.started", "attempt.owner_retry", "attempt.retry_transport", "attempt.capacity_retry"):
             if type(timeout := body.get("http_read_timeout")) is int and 0 < timeout <= 2**31 - 1:
                 entry["http_read_timeout"] = timeout
+        if (kind == "attempt.started" and type(size := body.get("feedback_guidance_bytes")) is int
+                and 0 < size <= MAX_GUIDANCE_BYTES):
+            entry["feedback_guidance_bytes"] = size
         if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
             entry.update(context_pressure_fields(body))
         if kind == WORKER_TOKENIZER_FALLBACK_EVENT:
@@ -1004,6 +1008,8 @@ def format_timeline_entry(entry):
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
+    if "feedback_guidance_bytes" in entry:
+        lines.append(f"  Request-local tool feedback guidance · {entry['feedback_guidance_bytes']:,} B")
     if offload:
         lines.append(f"  {format_feedback_offload(offload)}")
     if page := entry.get("saved_text_page"):

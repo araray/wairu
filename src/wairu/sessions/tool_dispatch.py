@@ -5515,6 +5515,7 @@ class ToolDispatcher:
                     self._recorder.receipt("feedback.tool_schemas_compacted", schema_recovery["sequence"])
             prepared_options = options
             attempt_text = request_text
+            feedback_guidance_bytes = 0
             guarded_input = None
             worker_guidance = []
             if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.steering:
@@ -5582,7 +5583,6 @@ class ToolDispatcher:
                     guidance = worker_assignment_guidance(prepared_options.get("request_guidance"), task)
                     if len(guidance.encode("utf-8")) <= MAX_GUIDANCE_BYTES:
                         prepared_options = {**prepared_options, "request_guidance": guidance}
-            worker_options = prepared_options if worker_turn and reactive else None
             participant_inputs = {}
             if selection := receipts.opened.get("participant_guidance"):
                 from wairu.sessions.participant_guidance import render_participant_guidance
@@ -5618,6 +5618,24 @@ class ToolDispatcher:
                             "context_instructions_overflow", "Participant advice and required guidance exceed the provider input allowance",
                         )
                     prepared_options = {**prepared_options, "request_guidance": participant_text}
+            if (worker_turn and step and (threshold := receipts.opened.get("feedback_guidance_after_bytes"))
+                    and prepared_options.get("required_tool_result_ids") and len(request_text.encode()) > threshold):
+                # Only this host-generated suffix is transient. The ordinary
+                # continuation and any delivered inbox text stay in the saved query.
+                prefix = self._continuation + "\n\n"
+                if request_text.startswith(prefix) and attempt_text.startswith(request_text):
+                    suffix = request_text[len(prefix):]
+                    prior_guidance = prepared_options.get("request_guidance")
+                    guidance = f"{prior_guidance}\n\n{suffix}" if prior_guidance else suffix
+                    if len(guidance.encode()) <= MAX_GUIDANCE_BYTES:
+                        if not supports_request_guidance(self._llmcore):
+                            raise UnsettledTurn(
+                                "contract_changed", "The recorded worker requires native request guidance",
+                            )
+                        attempt_text = self._continuation + attempt_text[len(request_text):]
+                        prepared_options = {**prepared_options, "request_guidance": guidance}
+                        feedback_guidance_bytes = len(suffix.encode())
+            worker_options = prepared_options if worker_turn and reactive else None
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
@@ -5778,6 +5796,7 @@ class ToolDispatcher:
                     **({"tool_inventory": inventory_receipt} if inventory_receipt is not None else {}),
                     **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
                     **({"guarded_input": guarded_input} if guarded_input is not None else {}),
+                    **({"feedback_guidance_bytes": feedback_guidance_bytes} if feedback_guidance_bytes else {}),
                     **({"peer_input": peer_input} if peer_input is not None else {}),
                     **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
                     **({"http_read_timeout": read_timeout} if read_timeout is not None else {}),

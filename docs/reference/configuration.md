@@ -263,6 +263,12 @@ sets `continuation_threshold_tokens` to a positive integer or to
 threshold. Rolling thresholds still govern compaction within a turn.
 A resumed worker uses the policy already saved with its assignment.
 
+Set `wairu.protocol.worker_feedback_guidance_after_bytes` to control
+when a recorded Lite worktree worker moves appended native
+tool-feedback reminders into request-local guidance. The default
+trigger is 512 UTF-8 bytes. Zero keeps the complete reminder in the
+saved conversation. A resumed turn uses its original setting.
+
 For the built-in direct managed worktree follow-up policy, Wairu allows
 8,192 UTF-8 bytes of numbered source in the opening history handoff. When
 a saved check identifies a failing line, Wairu prioritizes exact saved

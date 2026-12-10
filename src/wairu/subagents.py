@@ -74,9 +74,9 @@ from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING, WORKER_FEEDBAC
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
-from wairu.sessions.swarm_streams import RecordedWorker
+from wairu.sessions.swarm_streams import DEFAULT_FEEDBACK_GUIDANCE_AFTER_BYTES, RecordedWorker
 from wairu.sessions.swarm_worktrees import FRESH_EDIT_MISSING, REQUIRED_EDIT_MISSING, WORKTREE_EDITS
-from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
+from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult, supports_request_guidance
 from wairu.sessions.tool_outcomes import (
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, TOOL_REJECTED, format_tool_proposal_issue,
     max_output_tokens_from_config, tool_outcome_ok,
@@ -1255,6 +1255,10 @@ class SubagentRunner:
                     focused_batch_revision_read_retry=(protocol or {}).get("focused_batch_revision_read_retry", True),
                     retry_buffered_once=retry_buffered,
                     feedback_assignment_bytes=(protocol or {}).get("worker_feedback_assignment_bytes", 0),
+                    feedback_guidance_after_bytes=(protocol or {}).get(
+                        "worker_feedback_guidance_after_bytes",
+                        DEFAULT_FEEDBACK_GUIDANCE_AFTER_BYTES if supports_request_guidance(self._llmcore) else 0,
+                    ),
                     retry_argument_at_boundary=(False if retrying_boundary_argument else
                                                 (protocol or {}).get("worker_retry_argument_at_boundary", True)))
             capture = self._recorded_worker.capture

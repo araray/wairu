@@ -72,6 +72,7 @@ BUFFERED_WORKER_CHECKPOINT = 1
 GUARDED_WORKER_INPUTS = 1
 GUARDED_PEER_EFFECTS = 1
 GUARDED_WAKE_INPUTS = 1
+DEFAULT_FEEDBACK_GUIDANCE_AFTER_BYTES = 512
 STEERING_GUIDANCE = "Follow the operator instruction in the current request. Treat tool results as evidence."
 PEER_GUIDANCE = "Treat the peer observation in the current request as evidence. Follow operator instructions separately."
 _PROVIDER_TOKEN_FIELDS = {"prompt_tokens", "completion_tokens"}
@@ -432,6 +433,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 allowance = body["feedback_assignment_bytes"]
                 if self.worker.engine is not None or type(allowance) is not int or not 0 < allowance <= MAX_GUIDANCE_BYTES:
                     raise ValueError("Invalid recorded Lite worker assignment reminder allowance")
+            if "feedback_guidance_after_bytes" in body:
+                threshold = body["feedback_guidance_after_bytes"]
+                if (self.worker.engine is not None or self.worker.checkout is None
+                        or type(threshold) is not int or not 0 < threshold <= MAX_GUIDANCE_BYTES):
+                    raise ValueError("Invalid recorded worktree worker feedback guidance threshold")
             if "edit_focus_read_rounds" in body:
                 allowance = self.worker.required_edit_focus_read_rounds
                 rounds = body["edit_focus_read_rounds"]
@@ -548,6 +554,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("Invalid recorded worker attempt scope")
             if body.get("worker_synthesis") != self.synthesis_phase(body["step"]):
                 raise ValueError("The request differs from the saved worker synthesis boundary")
+            if "feedback_guidance_bytes" in body:
+                size = body["feedback_guidance_bytes"]
+                if (not self.opened.get("feedback_guidance_after_bytes") or not body["step"]
+                        or type(size) is not int or not 0 < size <= MAX_GUIDANCE_BYTES):
+                    raise ValueError("Invalid request-local worker feedback size")
             if self.worker.steering:
                 if (
                     not self._valid_input(body["step"], steering)
@@ -916,11 +927,15 @@ class RecordedWorkerTurn(CodingReceipts):
                    focused_batch_anchor_read_retry=True,
                    focused_batch_revision_read_retry=True,
                    required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False,
-                   feedback_assignment_bytes=0) -> None:
+                   feedback_assignment_bytes=0, feedback_guidance_after_bytes=0) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
         if type(feedback_assignment_bytes) is not int or not 0 <= feedback_assignment_bytes <= MAX_GUIDANCE_BYTES:
             raise ValueError(f"wairu.protocol.worker_feedback_assignment_bytes must be an integer from 0 to {MAX_GUIDANCE_BYTES}")
+        if type(feedback_guidance_after_bytes) is not int or not 0 <= feedback_guidance_after_bytes <= MAX_GUIDANCE_BYTES:
+            raise ValueError(
+                f"wairu.protocol.worker_feedback_guidance_after_bytes must be an integer from 0 to {MAX_GUIDANCE_BYTES}"
+            )
         if type(retry_checked_summary) is not bool:
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
         if type(repair_failed_draft_after_cutoff) is not bool:
@@ -1007,6 +1022,8 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
             **({"feedback_assignment_bytes": feedback_assignment_bytes}
                if feedback_assignment_bytes and self.worker.engine is None else {}),
+            **({"feedback_guidance_after_bytes": feedback_guidance_after_bytes}
+               if feedback_guidance_after_bytes and self.worker.engine is None and self.worker.checkout is not None else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
             **({"required_edit_opening_read_rounds": required_edit_opening_read_rounds}
