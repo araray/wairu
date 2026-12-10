@@ -29,7 +29,7 @@ from wairu.sessions.conversation_index import install_conversation_index
 _VERSION = 1
 _BUSY_CODES = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 _DEFAULT_WRITE_TIMEOUT = 5.0
-_DEFAULT_MAX_WRITE_WAIT = 30.0
+_DEFAULT_MAX_WRITE_WAIT = 60.0
 _MAX_WRITE_WAIT_ENV = "WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS"
 _writer_locks = WeakValueDictionary()
 _writer_locks_guard = threading.Lock()
