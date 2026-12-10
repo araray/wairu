@@ -1861,7 +1861,7 @@ class AutonomousSession:
         approval now runs AFTER pre_tool/moderation — a vetoed or
         moderation-blocked call no longer queues a pending approval.
         """
-        from wairu.sessions.darwin_stream import build_darwin_tool_handler
+        from wairu.sessions.darwin_stream import build_darwin_tool_handler, tool_argument_feedback_enabled
 
         return build_darwin_tool_handler(
             tool_def,
@@ -1869,6 +1869,7 @@ class AutonomousSession:
             hooks=lambda: self._hook_runner,
             moderation=lambda: self._moderation_guard,
             approval=self._darwin_approval_strategy,
+            tool_argument_feedback=tool_argument_feedback_enabled(self._wairu_config_section("darwin")),
             # F9: stash the raw structured result — the one place it is
             # still a dict (llmcore stringifies + truncates the return
             # value) — so tool-exec records keep the shape source

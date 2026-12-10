@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from wairu.sessions.tool_outcomes import format_tool_proposal_issue, valid_tool_proposal_issue
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 TOOL_CALL_LABELS = {
@@ -35,6 +36,14 @@ def validate_hook_observation(hook, kind):
                                                    or not -2**31 <= hook["exit_code"] < 2**32))):
         raise ValueError("Invalid tool hook observation")
     return hook
+
+
+def validate_argument_issue(issue, kind):
+    if (kind != "call.blocked" or not valid_tool_proposal_issue(issue)
+            or issue["code"] != "argument_schema" or issue["call"] != 1
+            or ("tool" in issue and issue["tool"] not in PUBLIC_TOOLS)):
+        raise ValueError("Invalid tool argument issue")
+    return issue
 
 
 def observed_call(row):
@@ -70,6 +79,7 @@ class ToolTraceCall:
     last_observation: str = ""
     boundaries: dict[str, TraceBoundary | None] = field(default_factory=dict)
     hooks: dict[str, dict] = field(default_factory=dict)
+    argument_issue: dict | None = None
 
     def observe(self, row, gaps):
         self.last_observation = kind = row["kind"]
@@ -78,6 +88,8 @@ class ToolTraceCall:
         self.boundaries[kind] = TraceBoundary.read(row, gaps) if kind not in self.boundaries else None
         if hook := row.get("hook"):
             self.hooks[hook["phase"]] = hook
+        if issue := row.get("argument_issue"):
+            self.argument_issue = issue
 
     def _interval(self, opening, endings):
         start = self.boundaries.get(opening)
@@ -101,6 +113,7 @@ class ToolTraceCall:
             "call": self.call, "tool": self.tool, "last_observation": self.last_observation,
             **self.timings(),
             **({"hooks": list(self.hooks.values())} if self.hooks else {}),
+            **({"argument_issue": self.argument_issue} if self.argument_issue is not None else {}),
         }
 
 
@@ -116,6 +129,8 @@ def tool_call_timings(call: dict) -> list[str]:
         decision = (" · tool allowed" if hook["allowed"] else " · tool denied") if hook["phase"] == "pre_tool" else ""
         code = f" · exit {hook['exit_code']}" if hook["exit_code"] is not None else ""
         lines.append(f"{phase} {states[hook['state']]}{decision}{code} · {hook['elapsed_ns'] / 1_000_000:,.1f} ms")
+    if issue := call.get("argument_issue"):
+        lines.append(format_tool_proposal_issue(issue, include_position=False))
     return lines
 
 

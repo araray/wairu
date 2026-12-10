@@ -271,7 +271,7 @@ def allow_tool_proposal_repair(policy: int | None, rejections: dict[int, dict], 
     return fields(first).isdisjoint(fields(second))
 
 
-def format_tool_proposal_issue(issue: dict) -> str:
+def format_tool_proposal_issue(issue: dict, *, include_position: bool = True) -> str:
     if violations := issue.get("violations"):
         details = []
         for row in violations:
@@ -287,8 +287,11 @@ def format_tool_proposal_issue(issue: dict) -> str:
             else:
                 container = f"`{path}`" if path else "the arguments"
                 details.append(f"Additional values in {container} must each have JSON type `{row['expected']}`.")
-        return f"Call {issue['call']} used `{issue['tool']}` with invalid arguments. " + " ".join(details)
-    return f"Call {issue['call']} {_TOOL_PROPOSAL_ISSUES[issue['code']]}."
+        heading = f"Call {issue['call']} used" if include_position else "Invalid arguments for"
+        suffix = " with invalid arguments" if include_position else ""
+        return f"{heading} `{issue['tool']}`{suffix}. " + " ".join(details)
+    subject = f"Call {issue['call']}" if include_position else "The tool proposal"
+    return f"{subject} {_TOOL_PROPOSAL_ISSUES[issue['code']]}."
 
 
 def format_tool_argument_contract(schema: dict) -> str | None:
@@ -899,6 +902,8 @@ def recorded_tool_result_state(tool: str, result: dict, *, executed: bool, denie
 def tool_outcome_status(outcome: dict) -> str:
     if (state := outcome.get("state")) in ("detached", "unconfirmed"):
         return state
+    if outcome.get("error_code") == "invalid_args":
+        return "error"
     if not outcome["approved"]:
         return "denied"
     return "success" if outcome["ok"] else "error"

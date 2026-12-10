@@ -57,7 +57,14 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
     target = workspace / "candidate.txt"
     target.write_text("BEFORE\n")
     effect_settled = tmp_path / "effect-settled"
+    guard_calls = tmp_path / "guard-calls"
     opening_trace, resumed_trace = tmp_path / "opening.jsonl", tmp_path / "resume.jsonl"
+    guard = tmp_path / "guard.py"
+    guard.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "if os.environ['WAIRU_TOOL_NAME'] == 'patch_file':\n"
+        f"    with Path({str(guard_calls)!r}).open('a') as f: print('patch admitted', file=f)\n"
+    )
     hook = tmp_path / "hook.py"
     hook.write_text(
         "import json, os, sys, time\nfrom pathlib import Path\n"
@@ -75,23 +82,40 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
     )
     tool = {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
     provider = Script()
+    first_proposal = True
+    malformed_value = "fixture-malformed-value-withheld-from-diagnostics"
+    retry_evidence = []
 
     def answer(body):
-        if "strategic planning agent" in json.dumps(body):
+        nonlocal first_proposal
+        messages = json.dumps(body)
+        if "strategic planning agent" in messages:
             return "1. Patch the fixture.\n2. Verify the fixture."
+        if not body.get("tools"):
+            return "Continue to the next tool decision."
+        if first_proposal:
+            first_proposal = False
+            return "malformed-patch", "patch_file", {"path": target.name, "unsupported": malformed_value}
+        if "`old_string` is required." not in messages or "`new_string` is required." not in messages:
+            return "Final Answer: The patch could not be corrected."
+        retry_evidence.append(True)
         return "patch", "patch_file", tool
 
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
-        profile.write_text(profile.read_text() + '\n[wairu.hooks]\npost_tool=' + json.dumps([sys.executable, "-B", str(hook)]) + '\n')
+        profile.write_text(profile.read_text() + "\n[wairu.hooks]\n"
+                           + "pre_tool=" + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
+                           + "post_tool=" + json.dumps([sys.executable, "-B", str(hook)]) + "\n")
         options = ["--engine", "darwin", "--record-turn", "--allowed-tools", "patch_file,run_command",
                    "--require-check", f"{sys.executable} -B ../verify.py", "--output-format", "jsonl",
                    "--trace-file", str(opening_trace), "--trace-http", "--trace-context",
                    "-p", "Repair and verify the fixture."]
 
         turn = cut(workspace, env, profile, options, effect_settled.is_file)
+        assert retry_evidence == [True]
         assert target.read_text() == "AFTER\n"
+        assert guard_calls.read_text() == "patch admitted\n"
         before = invoke(workspace, env, profile, "turn", "show", turn)
         status = json.loads(before.stdout)
         assert status["effect"]["state"] == "succeeded"
@@ -137,7 +161,15 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
         (str(opening_trace), False), (str(resumed_trace), True),
     ]
     assert observed["darwin"]["native_effects"] == payload["native_effects"]
-    patch = next(row for row in observed["captures"][0]["tool_calls"] if row["tool"] == "patch_file")
+    blocked, patch = [row for row in observed["captures"][0]["tool_calls"] if row["tool"] == "patch_file"]
+    assert blocked["last_observation"] == "call.blocked" and blocked["approval_wait_ns"] is None
+    assert blocked["argument_issue"] == {
+        "code": "argument_schema", "call": 1, "tool": "patch_file", "violations": [
+            {"path": ["new_string"], "rule": "required"},
+            {"path": ["old_string"], "rule": "required"},
+        ],
+    }
+    assert malformed_value not in timeline.stdout and malformed_value not in opening_trace.read_text()
     assert patch["last_observation"] == "effect.started"
     assert patch["invocation_ns"] is None
     attempts = [row for row in observed["events"] if row["kind"] == "attempt.started"]
@@ -151,6 +183,7 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
     assert tree.returncode == 0 and "Darwin turn timeline · 2 captures" in tree.stdout
     assert "Darwin iterations" in tree.stdout and "HTTP exchange 1" in tree.stdout
     assert "patch_file · succeeded · recovered" in tree.stdout
+    assert "`old_string` is required." in tree.stdout
 
     moved = opening_trace.rename(tmp_path / "original.jsonl")
     opening_trace.write_bytes(moved.read_bytes())

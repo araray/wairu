@@ -171,6 +171,10 @@ headless_max_iterations = 10
 # Bound the checkpoint's model-visible diagnostic bytes per output stream.
 # headless_check_diagnostic_bytes = 2048
 
+# Return declared argument names, constraints and safe retry guidance for
+# rejected tool calls. The guidance never authorizes or runs a corrected call.
+tool_argument_feedback = true
+
 # Bypass llmcore's internal VALIDATE safety phase for Darwin tool calls
 # (default true).  Wairu governs its plugin tools at the bridged handler —
 # HITL approval, moderation, the persona allowlist, and pre/post-tool hooks —

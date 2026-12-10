@@ -135,6 +135,7 @@ async def run_headless_darwin_turn(
     inline_images: Sequence[dict[str, Any]] = (),
     required_check: DarwinCompletionCheck | None = None,
     recording: DarwinRecording | None = None,
+    tool_argument_feedback: bool = True,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -312,6 +313,7 @@ async def run_headless_darwin_turn(
             approval=_policy_approval_strategy,
             on_outcome=publish,
             track_effect=(lambda: not required_check.active) if required_check is not None and tool_def is verifier else None,
+            tool_argument_feedback=tool_argument_feedback,
         )
 
     if tools:

@@ -2217,7 +2217,7 @@ async def _run_headless_darwin(
         DarwinUnavailable,
         run_headless_darwin_turn,
     )
-    from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE
+    from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE, tool_argument_feedback_enabled
     from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
 
     def _as_bool(value: Any, default: bool) -> bool:
@@ -2228,6 +2228,11 @@ async def _run_headless_darwin(
         return default
 
     skip_validation = _as_bool(darwin_config.get("skip_validation"), default=True)
+    try:
+        argument_feedback = tool_argument_feedback_enabled(darwin_config)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return True, EXIT_FATAL
     try:
         max_iterations = max(
             1, int(darwin_config.get("headless_max_iterations", darwin_config.get("repl_max_iterations", 10)))
@@ -2263,6 +2268,7 @@ async def _run_headless_darwin(
                 persona_tool_allow=persona_tool_allow,
                 pin_route=pin_route,
                 limits=limits,
+                tool_argument_feedback=argument_feedback,
                 claim_interrupt=claim_interrupt,
                 **({"initial_context": initial_context} if initial_context else {}),
                 **({"inline_images": attachments} if attachments else {}),

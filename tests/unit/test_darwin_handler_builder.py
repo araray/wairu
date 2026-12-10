@@ -100,7 +100,8 @@ class TestFixedOrder:
         "arguments",
         [{}, {"path": ["private-data"]}, {"path": "target", "extra": True}, {"path": "target", "limit": float("nan")}],
     )
-    async def test_invalid_arguments_do_not_reach_hooks_or_approval(self, arguments):
+    @pytest.mark.parametrize("feedback", [True, False])
+    async def test_invalid_arguments_do_not_reach_hooks_or_approval(self, arguments, feedback):
         recorder = _Recorder()
         persona, hooks, guard, approval, record = _instrumented_stages(recorder)
         tool = _make_tool(recorder, requires_approval=True)
@@ -119,12 +120,19 @@ class TestFixedOrder:
             approval=approval,
             recorder=record,
             on_outcome=outcomes.append,
+            tool_argument_feedback=feedback,
         )
         with pytest.raises(ValueError, match=r"argument schema|non-JSON arguments") as rejected:
             await handler(**arguments)
         assert "private-data" not in str(rejected.value)
         assert recorder.events == ["persona"]
-        assert outcomes == [{"name": "probe", "approved": False, "ok": False}]
+        [failure] = outcomes
+        expected = {"name": "probe", "approved": False, "ok": False}
+        if feedback:
+            assert failure.pop("error_code") == "invalid_args"
+            assert failure.pop("argument_issue")["code"] == "argument_schema"
+        assert failure == expected
+        assert ("`path` (string)" in str(rejected.value)) is feedback
 
         assert await handler(path="target") == {"out": "fine"}
         assert recorder.events[2:] == ["pre_tool", "moderation", "approval", "persona", "execute", "record", "post_tool"]
@@ -534,6 +542,7 @@ class TestFlySurface:
         from wairu.sessions.manager import AutonomousSession
 
         session = AutonomousSession.__new__(AutonomousSession)
+        session._runtime_config = {}
         session._approved_tools = set()
         session._deferred_tool_approvals = DeferredToolApprovals()
         session._hook_runner = None

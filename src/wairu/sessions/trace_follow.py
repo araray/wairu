@@ -211,6 +211,8 @@ def _follow_record(row, projection):
         frame["tool"] = call.tool
         if "hook" in row:
             frame["hook"] = row["hook"]
+        if "argument_issue" in row:
+            frame["argument_issue"] = row["argument_issue"]
         if kind == "call.proposed" and "catalog" in row:
             frame["catalog"] = row["catalog"]
         frame.update({key: value for key, value in call.timings().items() if value is not None})

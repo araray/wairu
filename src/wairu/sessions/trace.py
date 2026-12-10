@@ -84,6 +84,7 @@ from wairu.sessions.trace_tool_calls import (
     describe_tool_call,
     observed_call,
     tool_call_timings,
+    validate_argument_issue,
     validate_hook_observation,
 )
 from wairu.sessions.trace_tool_catalog import WIRE_TOOL_CATALOG, make_tool_catalog_probe
@@ -806,6 +807,7 @@ class TraceRecorder:
         tool: str | None = None, proposal_sequence: int | None = None, approval_sequence: int | None = None,
         effect_sequence: int | None = None,
         hook: dict | None = None,
+        argument_issue: dict | None = None,
     ):
         fields = {}
         if self._turn and journal_seq is not None:
@@ -818,6 +820,10 @@ class TraceRecorder:
                 fields["effect_sequence"] = effect_sequence
         if hook is not None:
             fields["hook"] = validate_hook_observation(hook, kind)
+        if argument_issue is not None:
+            if "tool" in argument_issue and argument_issue["tool"] not in PUBLIC_TOOLS:
+                argument_issue = {key: argument_issue[key] for key in ("code", "call")}
+            fields["argument_issue"] = validate_argument_issue(argument_issue, kind)
         self._event(kind, attempt=self._attempt, call=call, **fields)
 
     def receipt(self, kind: str, journal_seq: int) -> None:
@@ -1186,6 +1192,10 @@ class TraceProjection:
             if call is None:
                 raise ValueError("Tool hook observations require a call number")
             validate_hook_observation(row["hook"], kind)
+        if "argument_issue" in row:
+            if call is None:
+                raise ValueError("Tool argument issues require a call number")
+            validate_argument_issue(row["argument_issue"], kind)
         if call is not None:
             if call not in self.tool_calls:
                 if len(self.tool_calls) >= RECENT_TOOL_CALLS:

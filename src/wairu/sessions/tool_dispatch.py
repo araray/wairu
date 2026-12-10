@@ -1580,7 +1580,10 @@ def validate_tool_arguments(
             message = f"{label} violates its argument schema ({error.validator})"
             violations = []
             if schema_limits:
-                from llmcore.context.tool_feedback import MAX_TOOL_SCHEMA_VIOLATIONS
+                try:
+                    from llmcore.context.tool_feedback import MAX_TOOL_SCHEMA_VIOLATIONS
+                except ImportError:
+                    raise _ArgumentSchemaError(message, violations) from None
 
                 by_path = {
                     (json.dumps(item["path"]), item["rule"]): item
@@ -1599,6 +1602,16 @@ class _ToolProposalError(ValueError):
     def __init__(self, message, code, call):
         super().__init__(message)
         self.issue = {"code": code, "call": call}
+
+
+def argument_schema_issue(error: ValueError, tool: str, *, call: int = 1) -> dict:
+    """Project declared schema constraints without retaining proposed arguments."""
+    issue = {"code": "argument_schema", "call": call}
+    if isinstance(error, _ArgumentSchemaError) and error.violations:
+        detailed = {**issue, "tool": tool, "violations": error.violations}
+        if valid_tool_proposal_issue(detailed):
+            return detailed
+    return issue
 
 
 def _validate_exclusive_group(calls, exclusive):
@@ -1637,10 +1650,7 @@ def _validate_coding_group(
                                     schema_limits=schema_limits, schema_fields=schema_fields)
         except ValueError as exc:
             error = _ToolProposalError(str(exc), "argument_schema", position)
-            if isinstance(exc, _ArgumentSchemaError) and exc.violations:
-                detail = {**error.issue, "tool": call["name"], "violations": exc.violations}
-                if valid_tool_proposal_issue(detail):
-                    error.issue = detail
+            error.issue = argument_schema_issue(exc, call["name"], call=position)
             raise error from exc
         if len(patch_read_paths) > 1 and call["name"] == "read_file_ranges":
             ranges = arguments["ranges"]

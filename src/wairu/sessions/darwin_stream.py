@@ -52,6 +52,9 @@ from typing import TYPE_CHECKING, Any, Optional
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, attempt_budget_cost, attempt_total_tokens
 from wairu.sessions.hooks import check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.tool_outcomes import (
+    format_nested_tool_argument_contract,
+    format_tool_argument_contract,
+    format_tool_proposal_issue,
     shell_detached,
     shell_exit_label,
     shell_result_summary,
@@ -82,9 +85,11 @@ class _HostToolCall:
     settled: bool = False
     ref: int | None = None
 
-    def event(self, kind: str, *, hook=None) -> None:
+    def event(self, kind: str, *, hook=None, argument_issue=None) -> None:
         if self.trace is not None and self.ref is not None:
             fields = {"hook": hook} if hook is not None else {}
+            if argument_issue is not None:
+                fields["argument_issue"] = argument_issue
             self.trace.tool_event(kind, self.ref, **fields)
 
 
@@ -875,6 +880,7 @@ def _emit_outcome(
     denied: bool = False,
     unconfirmed: bool = False,
     hook=None,
+    argument_issue: dict | None = None,
 ) -> None:
     """Publish one outcome per invocation without tool arguments or output."""
     active = _host_tool_outcome.get()
@@ -883,7 +889,7 @@ def _emit_outcome(
         active.succeeded = ok or detached
         active.settled = True
         if not approved:
-            active.event("call.denied" if denied else "call.blocked", hook=hook)
+            active.event("call.denied" if denied else "call.blocked", hook=hook, argument_issue=argument_issue)
         elif detached:
             active.event("effect.detached", hook=hook)
         elif unconfirmed or (execution is not None and (
@@ -901,11 +907,31 @@ def _emit_outcome(
         if execution is not None:
             outcome.update(tool_error_summary(execution))
             outcome.update(shell_result_summary(name, execution))
+        if argument_issue is not None:
+            outcome.update(error_code="invalid_args", argument_issue=argument_issue)
         if unconfirmed:
             outcome["state"] = "unconfirmed"
         on_outcome(outcome)
     except Exception as exc:  # pragma: no cover - telemetry must not kill tools
         logger.debug("Darwin tool outcome callback failed: %s", exc)
+
+
+def tool_argument_feedback_enabled(config: dict) -> bool:
+    enabled = config.get("tool_argument_feedback", True)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.darwin].tool_argument_feedback must be a boolean.")
+    return enabled
+
+
+def _argument_retry_message(error: ValueError, issue: dict, schema: dict) -> str:
+    violations = issue.get("violations", ())
+    details = (
+        f"{error}.",
+        format_tool_proposal_issue(issue, include_position=False) if violations else None,
+        format_tool_argument_contract(schema),
+        format_nested_tool_argument_contract(schema, violations),
+    )
+    return " ".join(part for part in details if part)
 
 
 async def _bind_reviewed_edit(
@@ -936,6 +962,7 @@ def build_darwin_tool_handler(
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
     track_effect: Callable[[], bool] | None = None,
+    tool_argument_feedback: bool = True,
 ) -> Callable[..., Awaitable[Any]]:
     """Build THE llmcore implementation for one bridged Wairu tool (W4).
 
@@ -990,6 +1017,7 @@ def build_darwin_tool_handler(
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
         _is_builtin_shell,
+        argument_schema_issue,
         execute_tool,
         tool_argument_schema,
         validate_tool_arguments,
@@ -1029,10 +1057,22 @@ def build_darwin_tool_handler(
         risk = metadata["risk_level"]
         require_authority()
         try:
-            validate_tool_arguments(arguments, schema, label=f"Tool '{name}'")
-        except ValueError:
-            _emit_outcome(on_outcome, name, False, False)
-            raise
+            validate_tool_arguments(arguments, schema, label=f"Tool '{name}'",
+                                    schema_limits=tool_argument_feedback, schema_fields=tool_argument_feedback)
+        except ValueError as error:
+            if not tool_argument_feedback:
+                _emit_outcome(on_outcome, name, False, False)
+                raise
+            issue = argument_schema_issue(error, name)
+            _emit_outcome(on_outcome, name, False, False, argument_issue=issue)
+            message = _argument_retry_message(error, issue, schema)
+            if _host_tool_outcome.get() is None:
+                raise ValueError(message) from None
+            try:
+                from llmcore.models import ToolFailure
+            except ImportError:
+                raise ValueError(message) from None
+            return ToolFailure(message, kind="invalid_arguments")
         arguments = deepcopy(arguments)
         effects = usage.effects if usage is not None and not idempotent else None
         if effects is not None and track_effect is not None and not track_effect():

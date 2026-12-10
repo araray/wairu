@@ -3922,7 +3922,7 @@ class REPLSession:
         interactively with the F3 diff-preview ``ApprovalContext``; a "no"
         raises ``PermissionError('... denied by user')``.
         """
-        from wairu.sessions.darwin_stream import build_darwin_tool_handler
+        from wairu.sessions.darwin_stream import build_darwin_tool_handler, tool_argument_feedback_enabled
 
         def _persona_allow() -> Optional[list[str]]:
             persona = self._active_persona
@@ -3938,6 +3938,7 @@ class REPLSession:
             moderation=lambda: self._moderation_guard,
             approval=self._repl_darwin_approval_strategy,
             on_outcome=show_outcome,
+            tool_argument_feedback=tool_argument_feedback_enabled(self._wairu_config_section("darwin")),
         )
 
     async def _repl_darwin_approval_strategy(
