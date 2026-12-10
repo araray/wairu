@@ -38,8 +38,9 @@ from wairu.sessions.swarm_submissions import (
 from wairu.sessions.tasks import ConversationTasks
 
 
-@pytest.mark.parametrize("native", [False, True], ids=["buffered", "native"])
-def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_path, monkeypatch, native):
+@pytest.mark.parametrize(("native", "incomplete"), [(False, False), (True, False), (True, True)],
+                         ids=["buffered", "native", "native-incomplete"])
+def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_path, monkeypatch, native, incomplete):
     from wairu.sessions.swarm_live import read_swarm_live
     from wairu.sessions.swarm_streams import OPERATOR_WORKER_STREAM
 
@@ -66,6 +67,8 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
                     held.set()
                     if not release.wait(60):
                         raise ValueError("The sibling was never released")
+                    if incomplete:
+                        return "The formatter reference is missing. NEEDS_ESCALATION"
                     return "The formatter needs a snapshot test. GOAL_COMPLETE"
 
                 return finish
@@ -120,7 +123,10 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
         while (state := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
             assert time.monotonic() < deadline
             time.sleep(.025)
-        assert state["state"] == "exited" and state["returncode"] == 0
+        assert state["state"] == "exited" and state["returncode"] == int(incomplete)
+        roster = read_swarm(journal, str(tmp_path), job["swarm_batch"])
+        assert roster["state"] == ("partial" if incomplete else "completed")
+        assert [row["state"] for row in roster["members"]] == ["completed", "failed" if incomplete else "completed"]
     assert len(script.requests) == 3 and not script.failures
 
 

@@ -22,6 +22,65 @@ FOLLOW_ID = "941eebe7-fd61-4e74-93b5-c05a7a1a0637"
 ROLE = "wairu/subagents/roles/regression"
 
 
+def test_swarm_cli_can_require_all_workers_to_complete(tmp_path):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires an installed Wairu entry point")
+
+    class Reviewer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            prompt = body["messages"][-1]["content"]
+            if "Inspect the missing fixture" in prompt:
+                return "The requested fixture is missing. NEEDS_ESCALATION"
+            return "The fixture review is complete. GOAL_COMPLETE"
+
+    script = Reviewer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+
+        def cli(*args, expected=0):
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], "swarm", *args], env, workspace, 45)
+            assert code == expected and not expired and not script.failures, (out, err, script.failures)
+            return json.loads(out), err.decode()
+
+        route = f"deepseek:{fixture.MODEL}"
+        run = ("run", "--model", route, "--request-id", REQUEST_ID,
+               "--task", "Inspect the available fixture.", "--task", "Inspect the missing fixture.")
+        first, _ = cli(*run)
+        assert first["state"] == "partial"
+        assert [row["state"] for row in first["members"]] == ["completed", "failed"]
+        strict, error = cli(*run, "--require-complete", expected=1)
+        assert strict["batch_id"] == first["batch_id"] and strict["submission_reused"] is True
+        assert strict["members"] == first["members"]
+        assert "Worker 2" in error and "failed" in error and first["batch_id"] in error
+        assert len(script.requests) == 2
+        status, _ = cli("status", first["batch_id"])
+        assert status["state"] == "partial" and status["generation"] == 1
+
+        follow, error = cli(
+            "follow", first["members"][0]["agent_id"], "Inspect the missing fixture again.",
+            "--require-complete", expected=1,
+        )
+        assert follow["state"] == "partial" and follow["members"][0]["state"] == "failed"
+        assert "Worker 1" in error and follow["batch_id"] in error
+
+        success, error = cli("run", "--model", route, "--task", "Inspect the available fixture.",
+                             "--require-complete")
+        assert success["state"] == "completed"
+        assert "did not complete" not in error
+    assert len(script.requests) == 4
+
+
 @pytest.mark.parametrize("pending_retry", [False, True], ids=["new", "authorized"])
 def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_path, pending_retry):
     from benchmarks import replacement as fixture

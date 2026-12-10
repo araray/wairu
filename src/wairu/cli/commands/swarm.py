@@ -79,6 +79,9 @@ _WorkerTraceDir = Annotated[Path | None, typer.Option(
 _WorkerTraceBodies = Annotated[int | None, typer.Option(
     "--trace-http-bodies", min=1, max=1440, metavar="MINUTES", help="Retain private worker HTTP bodies for this duration.",
 )]
+_RequireComplete = Annotated[bool, typer.Option(
+    "--require-complete", help="Return exit status 1 unless every reviewer completed.",
+)]
 app.add_typer(board_app, name="board")
 capacity_app = typer.Typer(help="Set route concurrency and shared provider quotas.")
 app.add_typer(capacity_app, name="capacity")
@@ -309,6 +312,19 @@ def _submit_operator(
     return {**report, "submission_reused": reused}
 
 
+def _emit_operator_report(report, *, require_complete):
+    typer.echo(json.dumps(report))
+    if not require_complete:
+        return
+    incomplete = [row for row in report["members"] if row["state"] != "completed"]
+    if report["state"] == "completed" and report["members"] and not incomplete:
+        return
+    typer.echo(f"Swarm {report['batch_id']} did not complete all workers ({report['state']}).", err=True)
+    for member in incomplete:
+        typer.echo(f"Worker {member['ordinal']} · {member['state'].replace('_', ' ')}", err=True)
+    raise typer.Exit(1)
+
+
 @app.command("run")
 def run_swarm(
     ctx: typer.Context,
@@ -377,6 +393,7 @@ def run_swarm(
     key_from_dotenv: _KeySource = None,
     trace_dir: _WorkerTraceDir = None,
     trace_http_bodies: _WorkerTraceBodies = None,
+    require_complete: _RequireComplete = False,
 ) -> None:
     """Run literal or templated assignments, a JSON manifest, or tracked Git reviews."""
     from wairu.sessions.swarm_changes import capture_git_review, git_review_selector
@@ -508,7 +525,9 @@ def run_swarm(
                                   key_from_dotenv=key_from_dotenv, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(report))
+    # The detached supervisor already supplies a pinned submission. Its
+    # process outcome should agree with the batch, including on reuse.
+    _emit_operator_report(report, require_complete=require_complete or expected_submission is not None)
 
 
 @app.command("follow")
@@ -534,6 +553,7 @@ def follow_worker(
     key_from_dotenv: _KeySource = None,
     trace_dir: _WorkerTraceDir = None,
     trace_http_bodies: _WorkerTraceBodies = None,
+    require_complete: _RequireComplete = False,
 ) -> None:
     """Give a saved operator worker a new assignment under its original grant."""
     try:
@@ -547,7 +567,7 @@ def follow_worker(
                                   key_from_dotenv=key_from_dotenv, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(report))
+    _emit_operator_report(report, require_complete=require_complete)
 
 
 @app.command("resume")
