@@ -1677,6 +1677,14 @@ Use `/swarm on` for a grant that stays active across turns. A one-turn task
 reuses an existing grant, including its roles and routes. Use `/swarm task TEXT`
 when the task starts with a swarm subcommand such as `status`.
 
+In interactive Darwin, enable `[wairu.darwin].repl_record_turns` to use
+either command. Darwin records the approved launch and sends workers their
+own assignments. If the parent stops, `/recovery` shows the batch ID.
+Use `/swarm recover BATCH` for a saved launch before workers opened, or add
+`--generation G` for an open batch. Then use `/resume-turn` to continue
+the original conversation. A sealed batch is available to `/resume-turn`
+directly. Full worker reports remain available under `/swarm result`.
+
 Use `wairu index build --keyword-only --collection review --foreground` to publish a local code index,
 then `/swarm on --code-index review` before asking independent read-only
 workers to review code. Each approved batch pins one generation. Workers use

@@ -19,7 +19,7 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.trace import inspect_trace
 
 
-@pytest.mark.parametrize("cut", ["live", "parent", "partial", "seal"])
+@pytest.mark.parametrize("cut", ["live", "one-turn", "parent", "partial", "seal"])
 def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
     from wairu.sessions.darwin_recording import find_darwin_recording
@@ -71,7 +71,7 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         if worker_calls[path] == 1:
             assert "read_file_lines" in names
             proposal = f"read-{path}", "read_file_lines", {"path": path, "offset": 1, "limit": 1}
-            if cut == "live":
+            if cut in {"live", "one-turn"}:
                 if all(worker_calls.values()):
                     workers_started.set()
 
@@ -94,7 +94,7 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         with profile.open("a") as stream:
             stream.write("repl_record_turns = true\nrepl_max_iterations = 6\n"
-                         f"[wairu.subagents]\nmax_parallel = {2 if cut == 'live' else 1}\n")
+                         f"[wairu.subagents]\nmax_parallel = {2 if cut in {'live', 'one-turn'} else 1}\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
@@ -120,15 +120,19 @@ async def record(self, command, kind, body, **kwargs):
 JournalWriter.record = record
 main()
 """]
-        with Peer([*(entry if cut == "live" else fault), *options], env, workspace, 55, tmp_path / "owner.log") as peer:
+        live = cut in {"live", "one-turn"}
+        with Peer([*(entry if live else fault), *options], env, workspace, 55, tmp_path / "owner.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(b"/swarm on\r")
-            peer.terminal(b"Local swarm on.")
-            peer.send(prompt.encode() + b"\r")
+            if cut == "one-turn":
+                peer.send(f"/swarm task {prompt}\r".encode())
+            else:
+                peer.send(b"/swarm on\r")
+                peer.terminal(b"Local swarm on.")
+                peer.send(prompt.encode() + b"\r")
             peer.terminal(b"/allow 1")
             assert not any(worker_calls.values())
             peer.send(b"/allow 1\r")
-            if cut == "live":
+            if live:
                 peer.terminal(final.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
@@ -137,7 +141,7 @@ main()
                     time.sleep(0.025)
                 assert barrier.is_file()
                 peer.kill()
-        if cut != "live":
+        if not live:
             expected = {"parent": [0, 0], "partial": [2, 0], "seal": [2, 2]}
             assert list(worker_calls.values()) == expected[cut]
             with journal.transaction() as db:
