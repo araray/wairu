@@ -16,10 +16,10 @@ _PENDING = (_READY, _ADMITTED)
 class DarwinVerifierReceipts:
     """Keep the synthesized answer and terminal check on one journal cursor."""
 
-    def __init__(self, parent: str):
-        workspace = str(Path.cwd().resolve())
+    def __init__(self, parent: str, *, journal=None, workspace=None):
+        workspace = str(Path.cwd().resolve()) if workspace is None else workspace
         stream = uuid5(NAMESPACE_URL, f"wairu:{_CATEGORY}:{contract_digest({'workspace': workspace, 'parent': parent})}")
-        self.writer = JournalWriter(default_journal(), workspace, parent, _CATEGORY, stream.hex)
+        self.writer = JournalWriter(default_journal() if journal is None else journal, workspace, parent, _CATEGORY, stream.hex)
         self.event: dict | None = None
         self.opening: dict | None = None
         self.opened_at = ""

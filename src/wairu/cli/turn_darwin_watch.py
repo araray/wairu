@@ -6,6 +6,8 @@ from time import sleep
 
 from wairu.cli.turn_trace_watch import TurnTraceWatch
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
+from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_darwin_turn import DARWIN_SHELL_EXIT, format_darwin_shell_exit
@@ -122,6 +124,8 @@ class DarwinWatch:
 
 def watch_darwin_turn(recording, emit, *, schema, after, once, captures, recorded_captures):
     writer = recording.writer
+    coordinator = (DarwinVerifierReceipts(writer.parent, journal=writer.journal, workspace=writer.workspace).writer
+                   if writer.category == INTERACTIVE_DARWIN_RECORDING else writer)
     projection = DarwinWatch(recording)
     tail = projection.tail()
     if not 0 <= after <= tail:
@@ -146,7 +150,7 @@ def watch_darwin_turn(recording, emit, *, schema, after, once, captures, recorde
         elif recording.abandoned:
             state = "abandoned"
         else:
-            state = "active" if writer.claimed() else "idle"
+            state = "active" if coordinator.claimed() else "idle"
         if published != (writer.tail, state):
             emit({**base, "type": "watch.state", "through_seq": writer.tail, "state": state})
             published = writer.tail, state

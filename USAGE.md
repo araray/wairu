@@ -5103,6 +5103,13 @@ stays open while a turn is idle, follows a resumed coordinator, and ends when
 the turn closes, archives, or finishes cancelling. It shows receipt timings
 and outcomes while keeping prompt text, tool arguments, and output private.
 
+Recorded Darwin turns also show native decisions, approvals, model calls,
+shell exits and required verifier results. A shell exit appears at its
+original journal sequence with any saved compiler locations. A recovered
+effect can appear later with the same effect identity. Add
+`--recorded-captures` to match provider and HTTP observations to their
+committed Darwin calls across terminal restarts.
+
 While a model request is unsettled, the watch reports its age and the latest
 observed provider phase, HTTP exchange, and first visible text timing. Its
 `watch.model` samples use `attempt_at` to identify the request and `through_seq`
