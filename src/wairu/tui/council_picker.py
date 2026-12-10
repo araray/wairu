@@ -1611,8 +1611,7 @@ class CouncilPicker:
                               "\n".join(f"{file['path']} · {file['state']}" for file in edit["files"]),
                               edit["diff"]))
             if self.swarm_draft:
-                draft = swarm["draft"]
-                lines.extend(("", *format_draft_review(draft), "", _escape_terminal_controls(draft["diff"])))
+                lines.extend(("", *format_draft_review(swarm["draft"])))
             if self.worktree_evidence:
                 lines.extend(("", *worktree_council_summary(self.worktree_evidence), "",
                               _escape_terminal_controls(self.worktree_evidence["diff"])))
@@ -1621,7 +1620,7 @@ class CouncilPicker:
                     label = "workspace snapshot" if self.source_workspace else (
                         f"Git {packet['commit']}" if packet["commit"] else "recorded Git revisions"
                     )
-                    label_kind = "Source passages" if self.cite else "Worker evidence"
+                    label_kind = "Source passages" if self.cite or self.required_cite else "Worker evidence"
                     lines.extend(("", f"{label_kind} · {label}"))
                 if self.research_grants:
                     lines.extend(("", "Research evidence · archived passages by seat"))
@@ -1641,6 +1640,8 @@ class CouncilPicker:
                             if check := origin.get("checked_finding"):
                                 lines.append(f"  Checked quotation · {check['id']} · line {check['line']}"
                                              f" · result #{check['result_sequence']}")
+            if self.swarm_draft:
+                lines.extend(("", _escape_terminal_controls(swarm["draft"]["diff"])))
             command = shlex.join(args)
             choices = [
                 ("Edit brief", self.brief),
