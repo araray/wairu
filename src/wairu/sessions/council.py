@@ -2312,6 +2312,8 @@ async def deliberate(
         pending_retry = previous.undispatched_retry or {}
         saved_timeout = pending_retry.get("http_read_timeout")
         if retry_read_timeout is not None or saved_timeout is not None:
+            if getattr(llm, "supports_single_attempt_chat_read_timeout", False) is not True:
+                raise ValueError("This llmcore build cannot guarantee a single read-timeout retry")
             pending = next(
                 (request for request in previous.unconfirmed() if request["started_seq"] == retry_request),
                 pending_retry.get("request"),

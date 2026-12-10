@@ -374,8 +374,9 @@ async def test_interactive_council_tool_uses_the_inspected_preset_budget_and_con
 @pytest.mark.parametrize("structured_ballots", [False, True])
 @pytest.mark.parametrize("rendered_tokenizer", [False, True])
 @pytest.mark.parametrize("reserve_output_context", [False, True])
+@pytest.mark.parametrize("output_fit", ["answer_first", "proportional"])
 def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
-    tmp_path, monkeypatch, structured_ballots, rendered_tokenizer, reserve_output_context,
+    tmp_path, monkeypatch, structured_ballots, rendered_tokenizer, reserve_output_context, output_fit,
 ):
     from llmcore.models import Message, Role
 
@@ -434,6 +435,8 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
         "--max-output-tokens", "10000", "--reasoning-tokens", "2000",
         "--record",
     ]
+    if output_fit == "proportional":
+        command.extend(("--output-budget-fit", output_fit))
     if not structured_ballots:
         command.append("--prompt-ballots")
     numbered = structured_ballots and rendered_tokenizer
@@ -445,12 +448,17 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
     assert [source["source"] for source in contexts["m1"]["source_passages"]] == ["first.txt"]
     assert [source["source"] for source in contexts["m2"]["source_passages"]] == ["second.txt"]
     limits = {target: (kwargs["max_tokens"], kwargs["thinking_token_budget"]) for _, target, kwargs in client.calls}
-    if rendered_tokenizer:
+    if output_fit == "answer_first":
+        first = (11000, 1000) if rendered_tokenizer and not reserve_output_context else (10500, 500)
+        second = (8000, 0) if rendered_tokenizer else (9000, 0)
+        assert limits == {"p:m1": first, "q:m2": second}
+    elif rendered_tokenizer:
         assert limits == {"p:m1": (10500, 1750) if reserve_output_context else (11000, 1833),
                           "q:m2": (8000, 1333)}
     else:
         assert limits == {"p:m1": (10500, 1750), "q:m2": (9000, 1500)}
     memo = json.loads(result.stdout)
+    assert memo["generation_policy"]["output_budget_fit"] == output_fit
     basis = "provider_tokenizer" if rendered_tokenizer else "local_estimate"
     assert [row["request_context"]["basis"] for row in memo["seats"]] == [basis, basis]
     assert memo["generation_policy"].get("reserve_output_context", False) is reserve_output_context
