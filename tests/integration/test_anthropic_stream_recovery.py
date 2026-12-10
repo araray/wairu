@@ -9,7 +9,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
-from types import SimpleNamespace
 
 import pytest
 
@@ -76,6 +75,112 @@ def completion(body, answer, *, interrupt_edit=False):
     if interrupt_edit and not isinstance(answer, str) and answer[1] == "edit_file":
         events.pop()
     return "text/event-stream", encode_events(events)
+
+
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+def test_recorded_messages_output_cutoff_recovers_without_replaying_a_partial_edit(tmp_path, transport):
+    pytest.importorskip("anthropic")
+    entrypoint = Path(sys.executable).with_name("wairu")
+    if not entrypoint.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+    read = ("toolu_prior_read", "read_file_lines", {"path": "quote.py"})
+    edit = ("toolu_cutoff_edit", "edit_file", {"path": "quote.py", "edits": [
+        {"old": replacement.ORIGINAL, "new": replacement.EXPECTED},
+    ]})
+
+    def exchange(body):
+        [assistant] = [
+            message for message in body["messages"]
+            if message["role"] == "assistant" and any(block.get("id") == read[0] for block in message["content"])
+        ]
+        [feedback] = [
+            block for message in body["messages"] if message["role"] == "user"
+            for block in message["content"] if block.get("tool_use_id") == read[0]
+        ]
+        return assistant, feedback
+
+    def answer(body):
+        assert body["model"] == MODEL and body["max_tokens"] == 8192 and body["stream"] is True
+        assert body["output_config"]["effort"] == "high"
+        step = len(script.requests)
+        if step == 1:
+            return read
+        assistant, feedback = exchange(body)
+        assert assistant["content"] == [
+            *signed_blocks(read[0]), {"type": "tool_use", "id": read[0], "name": read[1], "input": read[2]},
+        ]
+        assert feedback["type"] == "tool_result" and replacement.OLD in feedback["content"]
+        if step == 2:
+            return edit
+        assert step == 3 and exchange(body) == exchange(script.requests[1]["body"])
+        rendered = json.dumps(body["messages"])
+        assert not body.get("tools") and edit[0] not in rendered
+        assert "Do not repeat any action" in rendered
+        return "The source was read. The edit remains unfinished."
+
+    def respond(body, result):
+        if result != edit:
+            return completion(body, result)
+        events = message_events(result)
+        fragments = [event for event in events if event.get("delta", {}).get("type") == "input_json_delta"]
+        fragments[-1]["delta"]["partial_json"] = fragments[-1]["delta"]["partial_json"].split('"old"', 1)[0]
+        events[-2]["delta"]["stop_reason"] = "max_tokens"
+        events[-2]["usage"]["output_tokens"] = 8192
+        return "text/event-stream", encode_events(events)
+
+    script.answer = answer
+    bootstrap = """
+import os
+import runpy
+import sys
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def cut_after_provider_save(self, kind, key, **body):
+    if kind == "attempt.settled" and body.get("truncated_tool_stream") is True:
+        os._exit(73)
+    return await record(self, kind, key, **body)
+CodingReceipts.add = cut_after_provider_save
+runpy.run_path(sys.argv.pop(1), run_name="__main__")
+"""
+    with replacement.serve(script, messages=respond) as endpoint:
+        env, profile = configure(tmp_path, endpoint, transport)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+        ))
+        options = [
+            "--config", str(profile), "--model", f"anthropic:{MODEL}", "--effort", "high", "--engine", "lite",
+            "--allowed-tools", "edit_file", "--output-format", "jsonl",
+        ]
+
+        def cli(command, args, expected):
+            code, expired, output, error = replacement.invoke(command, args, env, workspace, 55)
+            assert code == expected and not expired and not script.failures, (output, error, script.failures)
+            return [json.loads(line) for line in output.splitlines()]
+
+        cli(sys.executable, ["-B", "-c", bootstrap, str(entrypoint), *options, "--pin-task", "-p", replacement.PROMPT], 73)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+        profile.write_text(profile.read_text().replace("max_output_tokens=8192", "max_output_tokens=256"))
+        frames = cli(entrypoint, [*options, "--resume-turn", turn["id"]], 8)
+        [cutoff] = [event for event in frames if event["type"] == "model.settled" and event.get("truncated_tool_stream")]
+        assert cutoff["recovered"] is True and cutoff["finish_reason"] == "length" and cutoff["step"] == 1
+        assert frames[-1]["status"] == "incomplete" and frames[-1]["result"]["truncated_tool_stream"] is True
+        assert "The source was read." in frames[-1]["result"]["response"]
+        [usage] = cli(entrypoint, ["--config", str(profile), "turn", "usage", turn["id"], "--attempts", "--json"], 0)
+        [meter] = [row for row in usage["requests"] if row.get("truncated_tool_stream")]
+        assert meter["request_sequence"] == cutoff["attempt_at"] and meter["usage"]["source"] == "provider-reported"
+        assert meter["usage"]["fields"]["completion_tokens"] == 8192
+    assert len(script.requests) == 3 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    events = journal.events(str(workspace), "coding", turn["id"])
+    [effect] = [event["body"] for event in events if event["kind"] == "effect.started"]
+    assert effect["call_id"] == read[0] and effect["step"] == 0
 
 
 class MessagesCodingScript(replacement.CodingScript):
