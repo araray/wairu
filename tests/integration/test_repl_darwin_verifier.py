@@ -317,7 +317,7 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     assert len(provider.requests) == attempts and not provider.failures
 
 
-@pytest.mark.parametrize("boundary", ["repair", "approval-cut", "exit-cut", "stale", "denied"])
+@pytest.mark.parametrize("boundary", ["repair", "approval-cut", "exit-cut", "failed-exit-cut", "stale", "denied", "partial"])
 def test_recorded_darwin_verifies_exact_named_edits_before_synthesis(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -343,8 +343,11 @@ def test_recorded_darwin_verifies_exact_named_edits_before_synthesis(tmp_path, m
         "    raise SystemExit(7)\n"
     )
     command = f"{shlex.quote(sys.executable)} -B ../verifier.py"
+    repairing = boundary in ("repair", "failed-exit-cut")
+    exit_cut = boundary in ("exit-cut", "failed-exit-cut")
     start = [str(entry)]
-    if boundary == "exit-cut":
+    if exit_cut:
+        cut_status = "failed" if repairing else "passed"
         start = [sys.executable, "-B", "-c", f"""
 import asyncio
 from pathlib import Path
@@ -353,7 +356,7 @@ from wairu.sessions.darwin_recording import DarwinRecording
 write = DarwinRecording.checkpoint
 async def checkpoint(self, *, extra, **kwargs):
     await write(self, extra=extra, **kwargs)
-    if extra.get("edit_verdict", {{}}).get("report", {{}}).get("status") == "passed":
+    if extra.get("edit_verdict", {{}}).get("report", {{}}).get("status") == {cut_status!r}:
         Path({str(cut)!r}).touch()
         await asyncio.sleep(30)
 DarwinRecording.checkpoint = checkpoint
@@ -373,11 +376,13 @@ main()
             return "first-edit", "patch_file", {"path": "first.txt", "old_string": "BEFORE", "new_string": "READY"}
         if decisions == ["first"]:
             assert not ledger.exists()
+            if boundary == "partial":
+                return "Final Answer: The edit is complete."
             decisions.append("second")
             return "second-edit", "patch_file", {
-                "path": "second.txt", "old_string": "BEFORE", "new_string": "WRONG" if boundary == "repair" else "READY",
+                "path": "second.txt", "old_string": "BEFORE", "new_string": "WRONG" if repairing else "READY",
             }
-        if boundary == "repair":
+        if repairing:
             assert "WRONG_CANDIDATE_REVISION" in messages
             assert ledger.read_text().splitlines() == ["WRONG"]
             if decisions == ["first", "second"]:
@@ -390,6 +395,18 @@ main()
 
     provider.answer = answer
     delivered = b"Verified native edits to first.txt, second.txt."
+
+    def approve_repair(peer, number):
+        peer.terminal(f"/allow {number}".encode())
+        peer.terminal(b"+READY")
+        assert ledger.read_text().splitlines() == ["WRONG"]
+        peer.send(f"/allow {number}\r".encode())
+        peer.terminal(f"/allow {number + 1}".encode())
+        peer.terminal(b"verifier.py")
+        attempts = len(provider.requests)
+        peer.send(f"/allow {number + 1}\r".encode())
+        return attempts
+
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
@@ -405,6 +422,14 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
             peer.send(b"Repair the two files and deliver the verified result.\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
+            if boundary == "partial":
+                peer.terminal(b"Required shell check missing")
+                peer.terminal(b"The required verifier did not confirm edits")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+                assert (workspace / "second.txt").read_text() == "BEFORE\n" and not ledger.exists()
+                assert len(provider.requests) == 3 and not provider.failures
+                return
             peer.terminal(b"/allow 2")
             assert not ledger.exists() and (workspace / "second.txt").read_text() == "BEFORE\n"
             peer.send(b"/allow 2\r")
@@ -423,26 +448,19 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                 peer.terminal(b"Required shell check denied")
             else:
                 peer.send(b"/allow 3\r")
-                if boundary == "exit-cut":
+                if exit_cut:
                     while not cut.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                         time.sleep(0.025)
                     assert cut.is_file()
                     peer.kill()
                 else:
-                    peer.terminal(b"/allow 4")
-                    peer.terminal(b"+READY")
-                    assert ledger.read_text().splitlines() == ["WRONG"]
-                    peer.send(b"/allow 4\r")
-                    peer.terminal(b"/allow 5")
-                    peer.terminal(b"verifier.py")
-                    attempts = len(provider.requests)
-                    peer.send(b"/allow 5\r")
+                    attempts = approve_repair(peer, 4)
                     peer.terminal(b"Required shell check passed")
                     peer.terminal(delivered)
-            if boundary not in ("approval-cut", "exit-cut"):
+            if boundary != "approval-cut" and not exit_cut:
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
-        if boundary in ("approval-cut", "exit-cut"):
+        if boundary == "approval-cut" or exit_cut:
             if boundary == "exit-cut":
                 profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
             with Peer([str(entry), *options], env, workspace, 45, tmp_path / "resumed.log") as peer:
@@ -453,11 +471,16 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                     peer.terminal(b"verifier.py")
                     assert not ledger.exists()
                     peer.send(b"/allow 1\r")
+                if boundary == "failed-exit-cut":
+                    attempts = approve_repair(peer, 1)
                 peer.terminal(b"Required shell check passed")
                 peer.terminal(delivered)
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
         assert len(provider.requests) == attempts and not provider.failures
 
-    grades = {"repair": ["WRONG", "READY"], "approval-cut": ["READY"], "exit-cut": ["READY"], "stale": [], "denied": []}
+    grades = {
+        "repair": ["WRONG", "READY"], "failed-exit-cut": ["WRONG", "READY"],
+        "approval-cut": ["READY"], "exit-cut": ["READY"], "stale": [], "denied": [],
+    }
     assert (ledger.read_text().splitlines() if ledger.exists() else []) == grades[boundary]

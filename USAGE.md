@@ -13221,6 +13221,21 @@ command covered until a recorded file edit changes the workspace.
 If the command was admitted and the exit is still unknown,
 `/recovery` shows the effect for inspection before you continue.
 
+For a task whose delivery condition is a passing verifier on named
+file edits, set both options in the recorded Darwin profile.
+
+```toml
+[wairu.darwin]
+repl_record_turns = true
+repl_finish_on_verified_edits = ["src/engine.cpp"]
+```
+
+Start Darwin with `--require-check COMMAND` or set the command with
+`/verify COMMAND` before the turn. Wairu waits for approved native
+edits to all named paths and asks for separate shell approval. A failed
+check feeds diagnostics into the remaining turn. A passing check on
+the confirmed file images completes delivery without another model call.
+
 An unconfirmed provider attempt requires
 `/resume-turn --retry-provider-at NUMBER`. An unconfirmed tool hook or
 an edit whose post-image changed requires inspection. The abandon cursor
