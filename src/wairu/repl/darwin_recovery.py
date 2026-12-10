@@ -218,7 +218,7 @@ async def start_recorded_darwin(
 
 async def resume_recorded_darwin(session, recording, *, retry_provider_at: int | None = None) -> str:
     with DarwinVerifierReceipts(session.session_id).writer.claim():
-        latest = await asyncio.to_thread(latest_interactive_darwin, session.session_id)
+        latest = await asyncio.to_thread(latest_interactive_darwin, session.session_id, prefer_pending=True)
         if latest is None or latest.writer.id != recording.writer.id:
             raise ValueError("The recorded turn changed. Refresh /recovery before continuing.")
         if latest.abandoned:
@@ -258,7 +258,7 @@ async def recover_recorded_darwin_swarm(session, batch, **options):
     from wairu.sessions.darwin_swarm import recover_darwin_swarm
 
     with DarwinVerifierReceipts(session.session_id).writer.claim():
-        recording = await asyncio.to_thread(latest_interactive_darwin, session.session_id)
+        recording = await asyncio.to_thread(latest_interactive_darwin, session.session_id, prefer_pending=True)
         if recording is None or not recording.pending or session._swarm is None or session._llmcore is None:
             raise ValueError("Reopen the original pending Darwin conversation to recover its Swarm.")
         if (recording.opening["authority"] != _authority(session)

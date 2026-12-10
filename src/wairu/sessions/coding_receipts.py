@@ -28,7 +28,7 @@ from wairu.sessions.coding_program_contract import (
 )
 from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.context_retry_evidence import native_context_api
-from wairu.sessions.conversation_index import conversation_positions
+from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
 from wairu.sessions.provider_failure import unconfirmed_buffered_failure
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
@@ -417,6 +417,12 @@ def pending_interactive(journal, workspace, parent):
             return pending_interactive_in(db, workspace, parent)
     except (FileNotFoundError, UninitializedJournal):
         return None
+
+
+def require_idle_recorded_conversation(db, workspace, parent):
+    pending = pending_interactive_in(db, workspace, parent) or pending_interactive_darwin_in(db, workspace, parent)
+    if pending:
+        raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}. Use /recovery to inspect it.")
 
 
 def _archive_binding(db, workspace, parent, current, *, fallback=False):
@@ -3492,8 +3498,7 @@ class CodingReceipts(JournalWriter):
             submission = None
 
         def require_idle(db):
-            if pending := pending_interactive_in(db, self.workspace, self.parent):
-                raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}")
+            require_idle_recorded_conversation(db, self.workspace, self.parent)
             if selection := body.get("participant_guidance"):
                 from wairu.sessions.participant_guidance import bind_participant_guidance
 

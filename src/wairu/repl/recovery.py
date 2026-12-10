@@ -484,7 +484,7 @@ class TurnRecovery:
         if await self._pending() is not None:
             return None
         receipts = await load()
-        turn = await asyncio.to_thread(latest_interactive_darwin, self._session.session_id)
+        turn = await asyncio.to_thread(latest_interactive_darwin, self._session.session_id, prefer_pending=True)
         if fields[:1] == ["skip-hook"]:
             if (len(fields) not in (2, 3) or (len(fields) == 3 and fields[2] != "--resume")
                     or not (cursor := re.fullmatch(r"([0-9a-f]{8})/([1-9][0-9]{0,17})", fields[1]))):

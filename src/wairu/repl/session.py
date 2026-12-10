@@ -1084,7 +1084,7 @@ class REPLSession:
         except UnsettledTurn as e:
             if renderer is not None:
                 renderer.stop()
-            if e.state == "conversation_history_changed" and submission is None:
+            if e.state in {"active_turn", "conversation_history_changed"} and submission is None:
                 self._turn_count -= 1
                 self._transcript.pop()
                 if selected_skill is None:
@@ -1127,7 +1127,8 @@ class REPLSession:
         if pending is None and (self._requested_session or recording):
             from wairu.sessions.darwin_recording import latest_interactive_darwin
 
-            if (turn := await asyncio.to_thread(latest_interactive_darwin, self.session_id)) is not None and turn.pending:
+            turn = await asyncio.to_thread(latest_interactive_darwin, self.session_id, prefer_pending=True)
+            if turn is not None and turn.pending:
                 return turn.writer.id
             receipts = await self._darwin_verifier_receipts()
             if receipts.pending:
@@ -4119,6 +4120,8 @@ class REPLSession:
                     },
                     display_prompt=display_prompt,
                 )
+            except UnsettledTurn:
+                raise
             except ValueError as exc:
                 return _UnavailableReply(str(exc))
 

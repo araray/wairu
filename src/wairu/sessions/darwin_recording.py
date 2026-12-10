@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from wairu.sessions.compiler_feedback import valid_compiler_locations
+from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pending_interactive_darwin_in
 from wairu.sessions.darwin_attempts import read_fly_attempts
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
@@ -15,7 +16,6 @@ from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest, default_journal
 
 DARWIN_RECORDING = "darwin-headless"
-INTERACTIVE_DARWIN_RECORDING = "darwin-interactive"
 DARWIN_COORDINATION_RECORDING_VERSION = 2
 DARWIN_COORDINATION_OBSERVATION_VERSION = 3
 DARWIN_COORDINATION_HOOK_VERSION = 4
@@ -59,19 +59,22 @@ def find_darwin_recording(turn_id: str | None, *, include_interactive: bool = Fa
     return DarwinRecording(JournalWriter(journal, workspace, row["parent"], row["category"], turn_id))
 
 
-def latest_interactive_darwin(parent: str):
+def latest_interactive_darwin(parent: str, *, prefer_pending: bool = False):
     journal, workspace = default_journal(), str(Path.cwd().resolve())
     try:
         with journal.transaction() as db:
-            row = db.execute(
-                "SELECT id FROM streams WHERE workspace=? AND parent=? AND category=? ORDER BY rowid DESC LIMIT 1",
-                (workspace, parent, INTERACTIVE_DARWIN_RECORDING),
-            ).fetchone()
+            turn_id = pending_interactive_darwin_in(db, workspace, parent) if prefer_pending else None
+            if turn_id is None:
+                row = db.execute(
+                    "SELECT id FROM streams WHERE workspace=? AND parent=? AND category=? ORDER BY rowid DESC LIMIT 1",
+                    (workspace, parent, INTERACTIVE_DARWIN_RECORDING),
+                ).fetchone()
+                turn_id = row["id"] if row else None
     except (FileNotFoundError, UninitializedJournal):
         return None
-    if row is None:
+    if turn_id is None:
         return None
-    turn = DarwinRecording(JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING, row["id"]))
+    turn = DarwinRecording(JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING, turn_id))
     turn.load()
     return turn
 
@@ -232,15 +235,20 @@ class DarwinRecording:
             shell_exit["compiler_locations"] = locations
         self.shell_exits[effect["id"]] = shell_exit
 
-    async def _append(self, kind: str, body: dict):
-        sequence = await self.writer.record(str(self.writer.tail + 1), kind, body)
+    async def _append(self, kind: str, body: dict, *, before_insert=None):
+        sequence = await self.writer.record(str(self.writer.tail + 1), kind, body, before_insert=before_insert)
         self._apply(sequence, kind, body)
 
     async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1):
+        def require_idle(db):
+            from wairu.sessions.coding_receipts import require_idle_recorded_conversation
+
+            require_idle_recorded_conversation(db, self.writer.workspace, self.writer.parent)
+
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,
-        })
+        }, before_insert=require_idle if self.writer.category == INTERACTIVE_DARWIN_RECORDING else None)
 
     async def checkpoint(self, *, session_id: str, extra: dict, tokens_used=0, cost_usd=0.0):
         if session_id != self.session_id:

@@ -1,10 +1,23 @@
 """Append-order index over recorded interactive turns in a workspace."""
 
 _INDEX = "coding_conversation_events"
+INTERACTIVE_DARWIN_RECORDING = "darwin-interactive"
 INTERACTIVE_TURN = """
     s.category='coding' AND s.parent<>'' AND opening.kind='turn.opened'
     AND json_extract(opening.body,'$.parent_session')=s.parent
 """
+
+
+def pending_interactive_darwin_in(db, workspace, parent):
+    row = db.execute(
+        """SELECT id FROM streams WHERE workspace=? AND parent=? AND category=?
+           AND EXISTS(SELECT 1 FROM events WHERE stream=streams.id AND seq=1 AND kind='darwin.opened')
+           AND NOT EXISTS(SELECT 1 FROM events WHERE stream=streams.id
+                          AND kind IN ('darwin.completed', 'darwin.abandoned'))
+           ORDER BY rowid DESC LIMIT 1""",
+        (workspace, parent, INTERACTIVE_DARWIN_RECORDING),
+    ).fetchone()
+    return row["id"] if row else None
 
 
 def has_conversation_index(db):

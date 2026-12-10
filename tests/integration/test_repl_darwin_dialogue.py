@@ -17,6 +17,108 @@ from wairu.sessions.journal import SessionJournal
 DIALOGUE_TERMINAL_TIMEOUT = 100
 
 
+@pytest.mark.parametrize("paused_engine", ["darwin", "lite"])
+def test_two_terminals_cannot_open_the_same_recorded_conversation(tmp_path, monkeypatch, paused_engine):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+    winner_engine = "lite" if paused_engine == "darwin" else "darwin"
+    parent = "shared-conversation"
+    winner_prompt = "Answer the admitted request."
+    winner_reply = "The admitted request completed."
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        assert winner_prompt in messages
+        if "strategic planning agent" in messages:
+            return "1. Answer the request."
+        return f"Final Answer: {winner_reply}" if winner_engine == "darwin" else winner_reply
+
+    provider.answer = answer
+
+    def terminal_command(engine, profile, *, before_open):
+        event = "turn.opened" if engine == "lite" else "darwin.opened"
+        gate, release = tmp_path / f"{engine}.gate", tmp_path / f"{engine}.release"
+        source = f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+append = JournalWriter.record
+
+async def record(self, command, kind, body, **kwargs):
+    if kind != {event!r}:
+        return await append(self, command, kind, body, **kwargs)
+    if not {before_open!r}:
+        sequence = await append(self, command, kind, body, **kwargs)
+    gate = Path({str(gate)!r})
+    outgoing = gate.with_suffix('.tmp')
+    outgoing.write_text(self.id)
+    outgoing.replace(gate)
+    while not Path({str(release)!r}).exists():
+        await asyncio.sleep(0.025)
+    if {before_open!r}:
+        sequence = await append(self, command, kind, body, **kwargs)
+    return sequence
+
+JournalWriter.record = record
+main()
+"""
+        argv = [sys.executable, "-c", source, "--config", str(profile), "run", "--tui-backend", "avui",
+                "--session", parent, "--engine", engine]
+        if engine == "lite":
+            argv.append("--record-turns")
+        return argv, gate, release
+
+    def wait_at_gate(peer, gate):
+        while not gate.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+            time.sleep(0.025)
+        assert gate.exists(), peer.log
+        return gate.read_text()
+
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("repl_record_turns = true\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        paused, paused_gate, paused_release = terminal_command(paused_engine, profile, before_open=True)
+        winner, winner_gate, winner_release = terminal_command(winner_engine, profile, before_open=False)
+        with (
+            Peer(paused, env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "paused.log") as stopping,
+            Peer(winner, env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "winner.log") as proceeding,
+        ):
+            stopping.terminal(b"Enter sends")
+            proceeding.terminal(b"Enter sends")
+            stopping.send(b"Do not admit this request twice.\r")
+            paused_id = wait_at_gate(stopping, paused_gate)
+            proceeding.send(winner_prompt.encode() + b"\r")
+            winner_id = wait_at_gate(proceeding, winner_gate)
+
+            paused_release.touch()
+            denied = b"Resume the pending recorded turn"
+            assert stopping.terminal(denied, b"Recorded coding turn", b"Recorded Darwin turn") == denied
+            stopping.terminal(winner_id.encode())
+            assert b"Draft kept in the composer" in stopping.log.read_bytes()
+            assert not provider.requests
+            paused_category = "coding" if paused_engine == "lite" else "darwin-interactive"
+            assert all(row["id"] != paused_id for row in journal.streams(str(workspace), paused_category))
+
+            winner_release.touch()
+            proceeding.terminal(winner_reply.encode())
+            while (not read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                   and proceeding.process.poll() is None and time.monotonic() < proceeding.deadline):
+                time.sleep(0.025)
+            [settled] = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+            assert settled["engine"] == winner_engine
+            assert provider.requests and not provider.failures
+
+
 @pytest.mark.parametrize("source_engine", ["darwin", "lite"])
 def test_followup_uses_the_same_dialogue_after_a_process_cut(tmp_path, monkeypatch, source_engine):
     pytest.importorskip("avui")
