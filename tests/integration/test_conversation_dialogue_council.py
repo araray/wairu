@@ -18,8 +18,8 @@ from wairu.sessions.spending import BudgetLedger
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("restart", [False, True], ids=["live", "reopen"])
-async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(tmp_path, monkeypatch, capsys, restart):
+@pytest.mark.parametrize("scenario", ["live", "reopen", "darwin-to-lite"])
+async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(tmp_path, monkeypatch, capsys, scenario):
     workspace = tmp_path / "repo"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
@@ -30,6 +30,7 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
     provider = Script()
     briefs = []
     result = None
+    earlier_engine = "darwin" if scenario == "darwin-to-lite" else "lite"
 
     def answer(body):
         nonlocal result
@@ -39,8 +40,11 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             assert source_text not in json.dumps(result, ensure_ascii=False)
             return "The Council finished the review."
         last = messages[-1].get("content")
-        if last == earlier:
-            return source_text
+        if "strategic planning agent" in json.dumps(messages):
+            return "1. Record the user's prior decision."
+        if last == earlier or (earlier_engine == "darwin" and isinstance(last, str)
+                               and not last.lstrip().startswith("{") and earlier in last):
+            return f"Final Answer: {source_text}" if earlier_engine == "darwin" else source_text
         if last == prompt:
             return "consult", "agent_council", {"question": question, "deliverables": ["Check"]}
         brief = json.loads(last)
@@ -78,17 +82,27 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
         }))
         with config.open("a") as file:
             file.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+                       '[agents.reflection]\nmode="on_failure"\n'
+                       '[agents.convergence]\nrequire_final_answer=true\n'
+                       '[wairu.darwin]\nrepl_record_turns=true\nrepl_history_turns=0\n'
                        '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
                        '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
                        f'seats=["reader=deepseek:{fixture.MODEL}","observer=deepseek:{fixture.MODEL}"]\n')
         source_session = REPLSession(config_path=config, provider="deepseek", model=fixture.MODEL,
-                                     engine="lite", enable_tui=False, record_turns=True)
+                                     engine=earlier_engine, enable_tui=False, record_turns=earlier_engine == "lite")
         await source_session.initialize()
         try:
             await source_session.process_input(earlier)
             journal = default_journal()
             [exchange] = read_dialogue(journal, str(workspace), source_session.session_id, limit=1,
                                        all_native_sessions=True)
+            assert exchange["engine"] == earlier_engine
+            if scenario == "darwin-to-lite":
+                conversation = source_session.session_id
+                await source_session.cleanup()
+                source_session = REPLSession(config_path=config, provider="deepseek", model=fixture.MODEL,
+                                             session_id=conversation, engine="lite", enable_tui=False, record_turns=True)
+                await source_session.initialize()
             budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
             turn, sequence = exchange["turn_id"], exchange["sequence"]
             await source_session.process_input(f"/history read {turn}")
@@ -105,7 +119,7 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             assert "text" not in grant
             prompts = AsyncMock(return_value="y")
             monkeypatch.setattr(source_session._prompt_session, "prompt_async", prompts)
-            if restart:
+            if scenario == "reopen":
                 class Interrupted(BaseException):
                     pass
 
@@ -153,7 +167,7 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             assert source_session.get_transcript()[-1]["content"] == "The Council finished the review."
             assert not provider.failures and sorted(map(len, briefs)) == [0, 1]
             [scope] = result["source_coverage"]["ranges"]
-            assert (scope["turn_id"], scope["closing_sequence"], scope["engine"]) == (turn, sequence, "lite")
+            assert (scope["turn_id"], scope["closing_sequence"], scope["engine"]) == (turn, sequence, earlier_engine)
             memo = read_council_memo(journal, str(workspace), result["council_id"])
             assert memo["rounds"][0]["status"] == "consulted"
             findings = {row["seat"]: row for row in memo["rounds"][0]["role_findings"]}

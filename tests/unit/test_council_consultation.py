@@ -164,7 +164,7 @@ def test_consultation_preserves_earlier_citations_without_overstating_final_deli
     pytest.importorskip("semantiscan")
     first = _file_entry(passage_type()("recover.txt", "a" * 40, 0, 6, "check\n"))
     second = _file_entry(passage_type()("recover.txt", "a" * 40, 6, 11, "pass\n"))
-    packet = {"commit": "b" * 40, "entries": {row["entry_id"]: row for row in (first, second)}}
+    packet = {"schema": GIT_SCHEMA, "commit": "b" * 40, "entries": {row["entry_id"]: row for row in (first, second)}}
     first_id, second_id = packet["entries"]
     packet.update(order=[first_id, second_id], seats={"Analyst": [first_id], "Verifier": [second_id], "Observer": []})
     contract = consultation_contract(["Check"], 128, 2, "c" * 64)
@@ -232,7 +232,7 @@ def test_parent_evidence_keeps_exact_bytes_and_prefers_cited_line_when_space_is_
     entry_id = source["entry_id"]
     entries = {entry_id: source}
     names = ["analyst", "peer", "verifier"]
-    packet = {"commit": "a" * 40, "entries": entries, "order": [entry_id],
+    packet = {"schema": GIT_SCHEMA, "commit": "a" * 40, "entries": entries, "order": [entry_id],
               "seats": dict.fromkeys(names, [entry_id])}
     contract = consultation_contract(["Check"], 128, 3, "b" * 64)
     question = "What if an acknowledgment is missing?"
