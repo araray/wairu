@@ -13154,6 +13154,13 @@ The terminal reports the shell verdict before showing the answer. A failed,
 denied or unconfirmed verifier marks the turn incomplete. For a trace, pass
 `--trace-dir DIR`. The verification call appears in its terminal iteration.
 
+When Darwin stalls on progress, it can spend one final synthesis request on
+the work it already completed. The same operator approval still governs
+the verifier. Hard iteration, time and cost stops keep their own limits.
+Set `[wairu.darwin].repl_synthesis_on_progress_stall = false` to disable
+the synthesis attempt. A stopped turn shows the specific circuit breaker
+cause in the terminal and in an enabled trace.
+
 To keep the terminal verifier through a process restart, add this to the
 profile.
 

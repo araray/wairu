@@ -3920,6 +3920,7 @@ class REPLSession:
             stream_cognitive_updates,
         )
         from wairu.sessions.journal import JournalWriter
+        from wairu.sessions.trace_darwin import BREAKER_LABELS, circuit_breaker_reason
         from wairu.workspace_instructions import workspace_guidance_as_context
 
         section = self._wairu_config_section("darwin")
@@ -3935,6 +3936,9 @@ class REPLSession:
         native_decision_prompt = section.get("repl_native_decision_prompt", True)
         if type(native_decision_prompt) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_native_decision_prompt must be a boolean.")
+        stall_synthesis = section.get("repl_synthesis_on_progress_stall", True)
+        if type(stall_synthesis) is not bool:
+            return _UnavailableReply("[wairu.darwin].repl_synthesis_on_progress_stall must be a boolean.")
 
         guidance = self._project_snapshot.instructions
         if request_guidance:
@@ -3985,6 +3989,7 @@ class REPLSession:
         else:
             console.print(f"[dim]{note} → darwin engine[/dim]")
         final_reason: Optional[str] = None
+        breaker_reason = None
         self._darwin_usage_turn = self._turn_count
         self._darwin_usage_tally.begin_turn()
         self._darwin_attempts = []
@@ -4022,6 +4027,7 @@ class REPLSession:
             usage=usage,
             tool_allow=tool_allow,
             native_decision_prompt=native_decision_prompt,
+            synthesis_on_progress_stall=stall_synthesis,
             before_publish=verify_before_publish if verifier is not None else None,
         )
         # The legacy cycle can act before its first update. Only pre-cycle
@@ -4044,6 +4050,7 @@ class REPLSession:
                                 console.print(line)
                         if update.get("is_final"):
                             final_reason = update.get("termination_reason") or final_reason
+                            breaker_reason = circuit_breaker_reason(update)
         except DarwinStop as stop:
             return _UnavailableReply(stop.detail)
         except Exception as e:
@@ -4083,11 +4090,14 @@ class REPLSession:
 
         reason = getattr(state, "termination_reason", None) or final_reason
         logger.info("Darwin turn interrupted (termination_reason=%s)", reason)
+        diagnostic = DARWIN_INTERRUPTED_MESSAGE
+        if breaker_reason is not None:
+            diagnostic += f"\n{BREAKER_LABELS[breaker_reason]}."
         if usage.failure:
             from wairu.sessions.provider_failure import format_provider_failure
 
-            return _UnavailableReply(f"{DARWIN_INTERRUPTED_MESSAGE}\n{format_provider_failure(usage.failure)}")
-        return _UnavailableReply(DARWIN_INTERRUPTED_MESSAGE)
+            diagnostic += f"\n{format_provider_failure(usage.failure)}"
+        return _UnavailableReply(diagnostic)
 
     def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.

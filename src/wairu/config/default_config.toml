@@ -182,9 +182,10 @@ repl_native_decision_prompt = true
 # Retain the answer and required verifier boundary for /recovery and /resume-turn.
 repl_record_verifier = false
 
-# A progress-only circuit break can spend the remaining budget on terminal
-# synthesis. Required verification still runs before publishing the answer.
+# A progress-only circuit break can use the remaining cycle time for
+# terminal synthesis. The required verifier runs before answer publication.
 headless_synthesis_on_progress_stall = true
+repl_synthesis_on_progress_stall = true
 
 # Bypass llmcore's internal VALIDATE safety phase for Darwin tool calls
 # (default true).  Wairu governs its plugin tools at the bridged handler —
