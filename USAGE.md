@@ -13199,6 +13199,8 @@ records the unknown outcome and releases the conversation for new prompts.
 repl_record_turns = true
 # repl_stream_native_decisions = true
 # repl_stream_decision_bytes = 2097152
+# repl_share_approvals = true
+# repl_shared_approval_bytes = 65536
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
 # repl_diagnostic_context_lines = 2
@@ -13227,6 +13229,28 @@ If the model's native file action settled before review opened,
 preview without repeating planning or the model's choice. A settled
 pre-tool hook keeps its original outcome. The review still needs your
 approval before the file changes.
+
+To review an exact recorded Darwin proposal from another terminal,
+set `repl_share_approvals = true` in the recorded profile. Start
+`wairu host --socket SOCKET` in the same launch directory and
+inspect the offer from that workspace. The socket directory must
+be private to your user.
+
+```bash
+wairu turn review TURN_ID --socket SOCKET
+wairu turn review TURN_ID --socket SOCKET --approve REVIEW_ID
+wairu turn review TURN_ID --socket SOCKET --deny REVIEW_ID
+```
+
+Use the `review_id` from the displayed file diff or ordinary
+local shell review. An inspection-only host uses `--read-only`.
+The first decision from either terminal settles the offer. If the
+original terminal is gone, reopen its session and use `/resume-turn`
+to consume the saved decision. The companion records approval.
+The Darwin owner checks the current file revision or shell scope
+before it executes. The required final verifier keeps its own
+approval path. Reviews outside the shared workspace or above
+`repl_shared_approval_bytes` stay in the owning terminal.
 
 Set `repl_stream_native_decisions = true` to receive native tool
 decisions over a verified stream on a supported provider route. Wairu
