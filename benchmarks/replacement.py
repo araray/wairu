@@ -143,6 +143,47 @@ def grade(workspace, before, *, expected_artifacts=()):
     }
 
 
+def grade_live(workspace, before):
+    """Check the permitted edit and quote behavior without prescribing an expression."""
+    after = snapshot(workspace)
+    changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+    original = before["quote.py"]
+    edited = after.get("quote.py", {})
+    scope = changed == ["quote.py"] and edited.get("mode") == original["mode"] and "sha256" in edited
+    cases = [(unit, quantity, discount)
+             for unit in (0, 1, 3, 12, 99, 10**9, 10**18)
+             for quantity in (0, 1, 2, 3, 7, 32)
+             for discount in (0, 1, 2, 3, 9, 99, 10**9, 10**18)]
+    expected = [max(0, unit - discount) * quantity for unit, quantity, discount in cases]
+    passed = False
+    if scope:
+        # The candidate is model-authored. Run its code with only the read-only
+        # fixture and interpreter available, under an independent deadline.
+        python = Path(sys._base_executable).resolve()
+        command = ["bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent", "--dev", "/dev", "--proc", "/proc"]
+        roots = dict.fromkeys((Path("/usr"), Path("/lib"), Path("/lib64"), Path(sys.base_prefix).resolve(), workspace))
+        for root in roots:
+            if root.exists():
+                command.extend(("--ro-bind", str(root), str(root)))
+        command.extend(("--chdir", str(workspace), str(python), "-I", "-B", "-c",
+                        "import json, runpy, sys\n"
+                        "cases = json.load(sys.stdin)\n"
+                        "quote = runpy.run_path('quote.py')['quote']\n"
+                        "print(json.dumps([quote(*row) for row in cases]))\n"))
+        try:
+            checked = subprocess.run(command, env={"PATH": os.defpath}, input=json.dumps(cases),
+                                     text=True, capture_output=True, timeout=8, check=True)
+            actual = json.loads(checked.stdout)
+            passed = isinstance(actual, list) and all(type(value) is int for value in actual) and actual == expected
+        except (subprocess.SubprocessError, ValueError):
+            pass
+    return {
+        "changed": changed, "within_edit_scope": scope,
+        "scoped_exact_edit": scope and edited["sha256"] == hashlib.sha256(EXPECTED.encode()).hexdigest(),
+        "held_out_pass": passed, "held_out_cases": len(cases), "before": before, "after": after,
+    }
+
+
 def git_state(workspace):
     return {
         "head": git(workspace, "rev-parse", "HEAD").strip(),
