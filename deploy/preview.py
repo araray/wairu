@@ -38,7 +38,7 @@ SOURCES = {
     "grimoire": Source("3748aed16a304621f825d9327a439fa1dd1c50b7"),
     "llmcore": Source("454eee420b466fee72cdd01c9a46fd1276207061",
                       extras="anthropic,chromadb,kimi,openai,openrouter,sandbox-docker"),
-    "semantiscan": Source("749e694b86af02d4601b15eb3875769422edc5ad"),
+    "semantiscan": Source("37d4b639ce1ad6f6009249b7ad42dddec34bdaa1"),
     "wairu": Source("HEAD", extras="acp,index-evidence,mcp"),
 }
 

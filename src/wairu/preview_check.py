@@ -159,6 +159,23 @@ def _indexed_evidence() -> bool:
     )
 
 
+def _indexed_opening_context() -> bool:
+    from semantiscan.retrieval.keyword_snapshot import keyword_line_window
+
+    lines = ["def load_project_config():", "    return None", "",
+             "def loadProjectConfig():", "    return True"]
+    return keyword_line_window("loadProjectConfig", lines, max_lines=3) == (2, 5)
+
+
+def _persona_memory() -> bool:
+    from semantiscan.memory.persona import PersonaGitSource, PersonaMemory, PersonaProposalSource
+
+    return all(callable(api) for api in (
+        PersonaMemory.preview, PersonaMemory.erase, PersonaMemory.resolve_revisions,
+        PersonaGitSource.from_record, PersonaProposalSource.from_record,
+    ))
+
+
 def _managed_docker() -> bool:
     from docker import DockerClient
     from llmcore.agents.sandbox.managed_docker import DockerManagedExecution
@@ -265,6 +282,8 @@ def preview_report() -> dict:
             ("recorded_request_observers", _recorded_request_observers),
             ("avui_workflow", _terminal),
             ("exact_index_apis", _indexed_evidence),
+            ("indexed_opening_context", _indexed_opening_context),
+            ("persona_memory", _persona_memory),
             ("mcp_sdk", _mcp),
             ("acp_editor", _acp_editor),
             ("managed_docker", _managed_docker),
