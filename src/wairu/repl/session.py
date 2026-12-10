@@ -3861,6 +3861,7 @@ class REPLSession:
             effort=self.reasoning_effort if route is None else None,
             listed_effort=listed_effort,
             usage=usage,
+            tool_allow=getattr(self._active_persona, "tool_allow", None),
         )
         # The legacy cycle can act before its first update. Only pre-cycle
         # setup can establish that switching to Lite is safe.

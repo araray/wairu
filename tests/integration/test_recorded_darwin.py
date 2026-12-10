@@ -53,6 +53,55 @@ headless_max_model_attempts = 12
     return env, profile
 
 
+@pytest.mark.parametrize("allowed", [["read_file_lines"], []], ids=["read-only", "no-tools"])
+def test_recorded_darwin_provider_catalog_follows_the_persona(tmp_path, allowed):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "datum.txt"
+    trace = tmp_path / "role.trace.jsonl"
+    target.write_text("private-probe-value\n")
+    provider = Script()
+    decisions = []
+
+    def answer(body):
+        messages = json.dumps(body)
+        if "strategic planning agent" in messages:
+            return "1. Inspect the problem.\n2. Answer."
+        schemas = [tool["function"]["name"] for tool in body.get("tools", [])]
+        if allowed and not schemas:
+            return "Continue to the next decision."
+        decisions.append((schemas, messages))
+        if allowed and len(decisions) == 1:
+            return "disallowed", "write_file", {"path": target.name, "content": "changed"}
+        if allowed and len(decisions) == 2:
+            return "allowed", "read_file_lines", {"path": target.name, "offset": 1, "limit": 1}
+        return "Final Answer: Scope checked."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        profile.write_text(profile.read_text() + '\n[wairu.persona]\ndefault = "scope-fixture"\n'
+                           + '[wairu.personas.scope-fixture]\ntool_allow = ' + json.dumps(allowed) + "\n")
+        run = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--output-format", "json",
+                     "--permission-mode", "approve-all", "--trace-file", str(trace), "--trace-http", "--trace-context",
+                     "-p", "Answer from the permitted workspace evidence.")
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert target.read_text() == "private-probe-value\n"
+        result = json.loads(run.stdout)
+        assert result["response"] == "Scope checked." and result["native_effects"] == []
+        assert [schemas for schemas, _ in decisions] == [allowed] * (3 if allowed else 1)
+        assert "write_file" not in decisions[0][1]
+        if allowed:
+            assert "private-probe-value" in decisions[2][1]
+        assert provider.failures == []
+    catalogs = [row["wire_tool_catalog"] for line in trace.read_text().splitlines()
+                if "wire_tool_catalog" in (row := json.loads(line))]
+    assert catalogs and all(row["state"] == "observed" and row["additional_count"] == 0 for row in catalogs)
+    offered = [row for row in catalogs if row["wire_count"]]
+    assert len(offered) == (3 if allowed else 0)
+    assert all(row["checks"] == [{"tool": allowed[0], "status": "matched", "position": 1}] for row in offered)
+
+
 @pytest.mark.parametrize("mode", ["enabled", "disabled", "cap"])
 def test_recorded_darwin_finalizes_progress_stall_within_the_original_limits(tmp_path, mode):
     workspace = tmp_path / "checkout"

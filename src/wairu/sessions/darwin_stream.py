@@ -262,7 +262,7 @@ class _MeteredDarwinProviderManager:
                 raise DarwinStop("image_unavailable")
             kwargs["context"] = messages
         with trace.attempt(len(kwargs.get("tools") or ()), 0, 0, darwin_phase=phase) if trace else nullcontext():
-            options = trace.darwin_provider_options() if trace else {}
+            options = trace.darwin_provider_options(tool_catalog=kwargs.get("tools") or ()) if trace else {}
             observer = options.get("attempt_observer")
             if usage.observer_factory is not None:
                 observer = usage.observer_factory(observer)
@@ -326,12 +326,21 @@ def keep_wairu_tool_catalog(manager: Any) -> bool:
 
     registry.load_default_tools = retain_host_tools
     registry.execute_tool = execute_host_tool
+    if callable(getattr(type(registry), "restrict_tool_catalog", None)):
+        registry.registered_activities_only = True
     cycle = cognitive_cycle_of(manager)
     provider_manager = getattr(cycle, "provider_manager", None)
     if callable(getattr(type(provider_manager), "chat_completion_with_retry", None)):
         cycle.provider_manager = _MeteredDarwinProviderManager(provider_manager)
         return True
     return False
+
+
+def darwin_tool_catalog_scope(manager: Any, tool_allow: Iterable[str] | None):
+    """Apply the admitted persona to the engine's currently visible tools."""
+    registry = getattr(manager, "_tool_manager", None)
+    restrict = getattr(registry, "restrict_tool_catalog", None)
+    return restrict(tool_allow) if tool_allow is not None and callable(restrict) else nullcontext()
 
 
 # ---------------------------------------------------------------------------
@@ -772,6 +781,7 @@ async def stream_cognitive_updates(
     usage: DarwinUsage | None = None,
     before_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     synthesis_on_progress_stall: bool | None = None,
+    tool_allow: Iterable[str] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -802,6 +812,8 @@ async def stream_cognitive_updates(
         before_publish: Optional host work to run at the completed update boundary.
         synthesis_on_progress_stall: Optional per-run override of the engine's
             terminal synthesis policy for progress stalls.
+        tool_allow: Admitted persona tool names. An empty iterable admits
+            no tools, and `None` leaves the catalog unrestricted.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -854,12 +866,14 @@ async def stream_cognitive_updates(
     iterations = getattr(agent_state, "iterations", ())
     last_iteration = iterations[-1] if iterations else None
     trace = usage.trace if usage is not None else None
+    admitted_tools = None if tool_allow is None else frozenset(tool_allow)
     async with aclosing(cycle.run_streaming(**kwargs)) as updates:
         while True:
             mark = trace.mark_darwin_iteration() if trace is not None else None
             with usage.track(agent_state) if usage is not None else nullcontext():
                 try:
-                    update = await anext(updates)
+                    with darwin_tool_catalog_scope(manager, admitted_tools):
+                        update = await anext(updates)
                 except StopAsyncIteration:
                     return
                 normalized = normalize_streaming_update(update)

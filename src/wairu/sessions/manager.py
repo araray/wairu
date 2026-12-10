@@ -2299,7 +2299,7 @@ class AutonomousSession:
         if self._darwin_manager is None:
             return self._darwin_unavailable_result()
 
-        from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, record_darwin_usage
+        from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, darwin_tool_catalog_scope, record_darwin_usage
 
         usage = DarwinUsage(admission=lambda: self._admit_darwin(usage.summary()), effects=self._darwin_effects,
                             fly_attempts=self._darwin_attempts)
@@ -2329,7 +2329,9 @@ class AutonomousSession:
             previous_iteration = self._agent_state.iteration_count
 
             try:
-                with usage.track(self._agent_state):
+                with usage.track(self._agent_state), darwin_tool_catalog_scope(
+                    self._darwin_manager, self._persona_tool_allow()
+                ):
                     usage.admit()
                     result = await self._darwin_manager.run(**run_kwargs)
                 result_agent_state = self._result_value(result, "agent_state", None)
@@ -2613,6 +2615,7 @@ class AutonomousSession:
             persona=self._persona_llmcore_id(),
             skip_validation=skip_validation,
             usage=usage,
+            tool_allow=self._persona_tool_allow(),
         )
         self._deferred_tool_approvals.begin_attempt()
         try:

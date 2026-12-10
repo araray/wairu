@@ -424,6 +424,7 @@ async def run_headless_darwin_turn(
         usage=usage,
         before_publish=verify_before_publish if required_check is not None or recording is not None else None,
         synthesis_on_progress_stall=synthesis_on_progress_stall,
+        tool_allow=persona_tool_allow,
     )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:

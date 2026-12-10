@@ -540,10 +540,12 @@ class TraceRecorder:
             **({"usage_source": source} if source in ("provider", "estimate", "unclassified", "ledger") else {}),
         )
 
-    def darwin_provider_options(self):
+    def darwin_provider_options(self, *, tool_catalog=None):
         if self._schema not in _ATTEMPT_SCHEMAS:
             return {}
-        return self._observation_options({"attempt": self._attempt}, None, context_supported=True)
+        return self._observation_options(
+            {"attempt": self._attempt}, None, context_supported=True, tool_catalog=tool_catalog,
+        )
 
     @property
     def captures_council_inputs(self) -> bool:
