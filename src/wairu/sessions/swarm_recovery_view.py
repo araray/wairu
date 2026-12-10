@@ -416,6 +416,9 @@ def format_swarm_recovery(report: dict) -> str:
         if draft := worker.get("checked_draft"):
             lines.append(f"  Saved check {draft['state']} · edit receipt #{draft['edit_receipt']}")
             lines.append(f"  {draft['inspect']}")
+            if draft["state"] == "timed_out":
+                lines.append("  Recover the saved revision and run its verifier without resending to the model.")
+                lines.append("  Add --verifier-profile FILE to pin a replacement profile in the new worktree.")
         elif patch := worker.get("export_patch"):
             lines.append(f"  Export confirmed edits · {patch}")
     pending_members = {worker["ordinal"] for worker in report["workers"] if _can_check_saved_reply(worker)}

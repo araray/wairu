@@ -1198,13 +1198,18 @@ def recover_draft(
     run: str | None = typer.Option(None, "--run", help="Select an exact verifier run ID from the worker timeline."),
     output: bool = typer.Option(False, "--output", help="Include the bounded diagnostic saved by the verifier."),
     worktree: Path | None = typer.Option(None, "--worktree", help="Seed a fresh managed assignment at this path."),
+    verifier_profile: Path | None = typer.Option(
+        None, "--verifier-profile", help="Pin a replacement profile in the new worktree after a verifier timeout.",
+    ),
 ) -> None:
     """Inspect or recover a retained checked edit from a worktree writer."""
     from wairu.sessions.swarm_draft_recovery import recover_checked_draft
+    from wairu.sessions.worktree_verifiers import read_profile
 
     try:
+        profile = read_profile(verifier_profile) if verifier_profile is not None else None
         report = recover_checked_draft(default_journal(), Path.cwd().resolve(), batch_id, member,
-                                      run=run, output=output, worktree=worktree)
+                                      run=run, output=output, worktree=worktree, verification_profile=profile)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))

@@ -98,7 +98,7 @@ def _valid_recovered_draft(provenance):
             and provenance["stream_origin"] <= provenance["generation"]
             and all(isinstance(value := provenance[key], str) and _OID.fullmatch(value) for key in commits)
             and isinstance(digest := provenance["evidence_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", digest)
-            and provenance["state"] in ("passed", "failed")
+            and provenance["state"] in ("passed", "failed", "timed_out")
             and isinstance(provenance["check"], str) and bool(provenance["check"]))
 
 
@@ -582,10 +582,16 @@ class Worktrees:
                 **({"tower_id": tower_id} if tower_id is not None else {}),
             )
 
-    def recover_draft(self, path: Path, provenance: dict) -> dict:
-        """Provision a clean assignment from a verified, retained draft commit."""
+    def recover_draft(self, path: Path, provenance: dict, *, verification_profile: dict | None = None) -> dict:
+        """Provision a clean assignment from a retained draft with a settled check."""
         if not _valid_recovered_draft(provenance) or path.is_symlink():
             raise ValueError("Choose an unused worktree directory and a valid checked draft")
+        if verification_profile is not None:
+            if provenance["state"] != "timed_out":
+                raise ValueError("A replacement verifier profile requires a timed-out draft check")
+            validate_profile(verification_profile)
+            if not profile_has_draft_check(verification_profile, provenance["check"]):
+                raise ValueError("The replacement profile must include the original draft check")
         path = path.resolve()
         source_id = provenance["assignment"]
         assignment = uuid.uuid5(uuid.NAMESPACE_URL,
@@ -597,6 +603,8 @@ class Worktrees:
                       if key in source}
             if not profile_has_draft_check(policy.get("verification_profile"), provenance["check"]):
                 raise ValueError("The source verifier is not in the original assignment's pinned profile")
+            if verification_profile is not None:
+                policy["verification_profile"] = verification_profile
             base = provenance["draft_commit"]
             review_base = source.get("recovered_draft", {}).get("review_base", source["base"])
             if provenance["review_base"] != review_base:
@@ -608,6 +616,8 @@ class Worktrees:
                 prior = events[0]["body"]
                 if prior.get("recovered_draft") != provenance or prior["path"] != str(path):
                     raise ValueError("The existing recovered assignment differs from the requested draft")
+                if prior["verification_profile"] != policy["verification_profile"]:
+                    raise ValueError("The existing recovered assignment uses a different verifier profile")
                 if len(events) == 1:
                     self._provision_reserved(prior)
                 return self.show(assignment)

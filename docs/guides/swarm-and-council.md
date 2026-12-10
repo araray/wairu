@@ -211,6 +211,20 @@ directories that change the managed checkout's seal. If the checkout
 has changed, use `swarm recover-draft BATCH_ID MEMBER --worktree DIR` to
 continue from the retained checked draft in a fresh assignment.
 
+When a verifier times out, recover the saved revision and run its checks
+without another model request. Use `--run` to select the exact check
+shown by `swarm recovery`. If the original deadline was too short, pin
+a replacement profile in the new assignment.
+
+```sh
+wairu-next swarm recover-draft BATCH_ID MEMBER --run RUN_ID --worktree DIR --verifier-profile PROFILE.toml
+wairu-next worktree verify-profile ASSIGNMENT --base TARGET_HEAD --head HEAD
+```
+
+Use `assignment`, `target_head` and `head` from the recovered worktree.
+Omit `--verifier-profile` to keep the original profile. Review uses the
+new verifier receipt and retains the original timeout as provenance.
+
 Use `swarm run --draft-check 1=@all` to require every command from
 position 1's pinned verifier profile. Each runs in a fresh snapshot of
 the same draft. The worker sees every outcome and the first failing

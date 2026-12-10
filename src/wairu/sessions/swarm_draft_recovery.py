@@ -17,9 +17,12 @@ from wairu.sessions.worktrees import Worktrees, _git
 
 def recover_checked_draft(
     journal, workspace: Path, batch: str, member: int, *,
-    run: str | None = None, output=False, worktree: Path | None = None, require_recoverable=False,
+    run: str | None = None, output=False, worktree: Path | None = None,
+    verification_profile: dict | None = None, require_recoverable=False,
 ):
     batch = UUID(batch).hex
+    if verification_profile is not None and worktree is None:
+        raise ValueError("A replacement verifier profile requires a new managed worktree")
     if run is not None:
         try:
             run = UUID(run).hex
@@ -42,10 +45,11 @@ def recover_checked_draft(
                 provenance["workspace"] = receipt.workspace
                 provenance["review_base"] = original.get("recovered_draft", {}).get("review_base", original["base"])
                 provenance["evidence_sha256"] = contract_digest(draft)
-                assignment = manager.recover_draft(worktree, provenance)
+                assignment = manager.recover_draft(worktree, provenance, verification_profile=verification_profile)
                 report["worktree"] = {key: assignment[key] for key in (
                     "assignment", "path", "target", "target_head", "branch", "base", "head", "owned_paths", "state", "dirty",
-                )} | {"draft_check": provenance["check"], "review_base": provenance["review_base"]}
+                )} | {"draft_check": provenance["check"], "review_base": provenance["review_base"],
+                      "verification_profile_sha256": assignment["verification_profile"]["sha256"]}
             return report
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded swarm journal in this workspace") from None
@@ -83,13 +87,11 @@ def _checked_draft(receipt, manager, member, *, run, output, require_recoverable
         check = draft["evidence"]
         diagnostics = check.get("diagnostics", {})
         exit_code = diagnostics.get("exit_code")
-        if check["state"] not in ("passed", "failed") or type(exit_code) is not int or (
-            (exit_code == 0) != (check["state"] == "passed")
-        ):
-            message = "The selected edited draft has no settled verifier exit" if run else (
-                "The latest edited draft has no settled verifier exit"
-            )
-            raise ValueError(message)
+        exited = (check["state"] in ("passed", "failed") and type(exit_code) is int
+                  and (exit_code == 0) == (check["state"] == "passed"))
+        if not exited and check["state"] != "timed_out":
+            selection = "selected" if run else "latest"
+            raise ValueError(f"The {selection} edited draft has no settled verifier exit or timeout")
         check_generation = admission.get("worker_generation")
         if type(check_generation) is not int or starts.get((member, check_generation), {}).get("origin") != origin:
             raise ValueError("The draft check has no matching worker generation")

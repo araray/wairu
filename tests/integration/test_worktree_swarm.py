@@ -5184,6 +5184,105 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert len(script.council_packets) == 2
 
 
+def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.worktrees import Worktrees
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    profile = tmp_path / "verifier.toml"
+    replacement = tmp_path / "replacement.toml"
+    argv = [sys.executable, "-B", "-c", "import time; from pathlib import Path; time.sleep(2); "
+            "assert Path('source.txt').read_text() == 'verified\\n'"]
+    verifier = f'version=1\n[[checks]]\nname="acceptance"\ntimeout_seconds=1\nargv={json.dumps(argv)}\n'
+    profile.write_text(verifier)
+    replacement.write_text(verifier.replace("timeout_seconds=1", "timeout_seconds=15"))
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if edit := fixture.native_feedback(messages, "edit"):
+                assert json.loads(edit[-1][1])["draft_check"]["state"] == "timed_out"
+                return "Wrote the assigned bytes. GOAL_COMPLETE"
+            if read := fixture.native_feedback(messages, "read"):
+                return "edit", "patch_file", {
+                    "path": "source.txt", "old_string": "original", "new_string": "verified",
+                    "expected_revision": json.loads(read[-1][1])["revision"],
+                }
+            return "read", "read_file_lines", {"path": "source.txt"}
+
+    script = Writer()
+    cli = Path(sys.executable).with_name("wairu")
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        with Path(flags[1]).open("a") as config:
+            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+
+        def run(*args, error=None):
+            status, expired, out, err = fixture.invoke(cli, [*flags[:2], *args], env, origin, 70)
+            assert not expired and not script.failures, (out, err, script.failures)
+            if error is not None:
+                assert status == 2 and error in err.decode(), (out, err)
+                return None
+            assert status == 0, (out, err)
+            return json.loads(out)
+
+        original = run("worktree", "create", str(tmp_path / "writer"), "--target", "main",
+                       "--owns", "source.txt", "--verifier-profile", str(profile))
+        first = run("swarm", "run", "--task", "Write the verified text.", "--model", f"deepseek:{fixture.MODEL}",
+                    "--worktree", f"1={original['assignment']}", "--require-edit", "1", "--draft-check", "1=acceptance")
+        assert first["members"][0]["state"] == "failed"
+        requests = len(script.requests)
+        advice = run("swarm", "recovery", first["batch_id"], "--member", "1")
+        assert advice["workers"][0]["checked_draft"]["state"] == "timed_out"
+        assert any(choice["action"] == "recover_draft" and not choice["retry_unknown"] for choice in advice["choices"])
+        recover = ("swarm", "recover-draft", first["batch_id"], "1")
+        source = run(*recover, "--output")
+        assert source["check"]["state"] == source["diagnostics"]["state"] == "timed_out"
+        assert source["verifier"]["profile_sha256"] == original["verification_profile"]["sha256"]
+
+        destination = tmp_path / "recovered"
+        recovery = (*recover, "--run", source["check"]["run"], "--worktree", str(destination))
+        chosen = run(*recovery, "--verifier-profile", str(replacement))["worktree"]
+        assert chosen["base"] == chosen["head"] == source["check"]["draft_commit"]
+        assert chosen["review_base"] == chosen["target_head"] == original["base"]
+        assert chosen["verification_profile_sha256"] != source["verifier"]["profile_sha256"]
+        assert chosen["owned_paths"] == ["source.txt"]
+        assert (destination / "source.txt").read_text() == "verified\n"
+        assert run(*recovery, "--verifier-profile", str(replacement))["worktree"] == chosen
+        run(*recovery, error="uses a different verifier")
+
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        manager = Worktrees(journal, origin)
+        identity = (chosen["assignment"], chosen["target_head"], chosen["head"])
+        with pytest.raises(ValueError, match="verification|verifier"):
+            manager.council_packet(*identity, [], pin=False)
+        verified = run("worktree", "verify-profile", chosen["assignment"],
+                       "--base", chosen["target_head"], "--head", chosen["head"])
+        assert verified["state"] == "passed"
+        assert verified["head"] == source["check"]["draft_commit"]
+        [check] = verified["checks"]
+        assert check["name"] == "acceptance"
+        packet = manager.council_packet(*identity, [check["seq"]], pin=False)
+        assert packet["recovered_draft"]["state"] == "timed_out"
+        assert packet["recovered_draft"]["run"] == source["check"]["run"]
+        assert packet["verifications"][0]["state"] == "passed"
+        assert packet["profile_sha256"] == chosen["verification_profile_sha256"]
+        assert run(*recover)["check"] == source["check"]
+        assert len(script.requests) == requests == 3
+        assert (origin / "source.txt").read_text() == "original\n"
+
+
 @pytest.mark.parametrize("profile_default", [False, True], ids=["explicit", "profile-default"])
 def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, profile_default):
     from benchmarks import replacement as fixture
