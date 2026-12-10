@@ -8644,6 +8644,13 @@ provider instance, adapter and endpoint. Environment and configured keys
 keep precedence. A running conversation can refresh its existing client
 with `/login` or `/logout`.
 
+An OpenAI-compatible gateway uses its own credential. For an instance
+named `work`, use `WORK_API_KEY`, configure `api_key_env_var`, or save
+the key with `wairu auth add work`. The `openai` instance can use
+`OPENAI_API_KEY` with its configured OpenAI proxy. An instance declared
+with `type = "groq"` uses Groq's default endpoint unless the profile
+sets a different URL.
+
 Use `--env-file` with `--env-var` to import or replace a saved key from one
 exact dotenv entry. The importer decodes that entry literally and saves its
 value in the system keyring for the selected provider and destination. It
