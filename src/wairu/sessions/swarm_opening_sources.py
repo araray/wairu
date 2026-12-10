@@ -157,6 +157,22 @@ def _verified_edit_revision(checkout, path, editor_roots, revision, size):
     return False
 
 
+def _check_opening_size(ordinal, selection, needed, member_limit, batch_limit, batch_bytes, *, minimum=False):
+    remaining = batch_limit - batch_bytes
+    if needed <= min(member_limit, remaining):
+        return
+    limit = (f"the writer limit is {member_limit:,} bytes (wairu.subagents.opening_source_max_bytes)"
+             if member_limit <= remaining else
+             f"{remaining:,} bytes remain in the {batch_limit:,}-byte batch limit "
+             "(wairu.subagents.opening_source_batch_max_bytes)")
+    amount = f"at least {needed:,}" if minimum else f"{needed:,}"
+    source = f"{selection.path}:{selection.first}-{selection.last}"
+    raise ValueError(
+        f"Opening sources for fresh writer {ordinal} through {source} require {amount} rendered bytes. "
+        f"Reduce the selected ranges. In this profile, {limit}."
+    )
+
+
 async def capture_opening_sources(specs, mounts, offset, config, catalog):
     from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
@@ -178,8 +194,8 @@ async def capture_opening_sources(specs, mounts, offset, config, catalog):
         previous = None
         for selection in ranges:
             path, first, last = selection.path, selection.first, selection.last
-            if last - first + 1 > min(per_member, per_batch - batch_bytes) // 4:
-                raise ValueError("Opening source ranges exceed the configured context byte limit")
+            _check_opening_size(ordinal, selection, 4 * (last - first + 1), per_member, per_batch, batch_bytes,
+                                minimum=True)
             if previous != path:
                 commit, blob, data = await read_committed_blob(
                     checkout.worktrees.origin, base, path, max_bytes=blob_limit,
@@ -207,8 +223,7 @@ async def capture_opening_sources(specs, mounts, offset, config, catalog):
                 entry["retrieval"] = selection.retrieval
             entries.append(entry)
             member_bytes = len(opening_source_prompt(entries).encode("utf-8"))
-            if member_bytes > per_member or batch_bytes + member_bytes > per_batch:
-                raise ValueError("Opening source ranges exceed the configured context byte limit")
+            _check_opening_size(ordinal, selection, member_bytes, per_member, per_batch, batch_bytes)
         for entry in entries:
             revision = candidate_revisions.pop(entry["path"], None)
             if revision is None:
@@ -222,7 +237,18 @@ async def capture_opening_sources(specs, mounts, offset, config, catalog):
                 del entry["expected_revision"]
         rendered = opening_source_prompt(entries)
         if redact_known_secrets(rendered) != rendered:
-            raise ValueError("An opening source range contains a value covered by transcript redaction")
+            for entry in entries:
+                excerpt = opening_source_prompt([entry])
+                if redact_known_secrets(excerpt) != excerpt:
+                    source = redact_known_secrets(f"{entry['path']}:{entry['first']}-{entry['last']}")
+                    raise ValueError(
+                        f"Transcript redaction rejected opening source {source} for fresh writer {ordinal}. "
+                        "Select a different range."
+                    )
+            raise ValueError(
+                f"Transcript redaction rejected the combined opening sources for fresh writer {ordinal}. "
+                "Select different ranges."
+            )
         snapshot[str(ordinal + offset)] = entries
         batch_bytes += member_bytes
     return snapshot
