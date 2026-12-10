@@ -210,6 +210,7 @@ async def run_headless_darwin_turn(
         register_plugin_tools,
         stream_cognitive_updates,
         streaming_available,
+        supports_native_decision_stream,
         terminal_mode_from_termination_reason,
     )
 
@@ -263,6 +264,7 @@ async def run_headless_darwin_turn(
 
     effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = None
     correct_read_prefixes = False
+    native_decision_stream_bytes = None
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
@@ -310,6 +312,12 @@ async def run_headless_darwin_turn(
         if interactive is not None:
             supports_act_resume = getattr(cycle, "supports_act_resume", False) is True
             supports_decision_resume = getattr(cycle, "supports_native_decision_resume", False) is True
+            if (native_decision_stream_bytes := darwin_config.get("repl_stream_decision_bytes")) is not None:
+                if type(native_decision_stream_bytes) is not int or native_decision_stream_bytes < 1:
+                    raise ValueError("The recorded Darwin stream byte limit is invalid.")
+                if not (supports_act_resume and supports_decision_resume
+                        and supports_native_decision_stream(llmcore, llmcore.get_provider(provider), model)):
+                    raise DarwinUnavailable("The saved Darwin route needs native stream verification and decision recovery.")
             if earlier.get("pending_approval") and not supports_act_resume:
                 raise DarwinUnavailable("The installed llmcore cannot reopen the saved native proposal.")
             if earlier.get("pending_native_decision") and not (supports_act_resume and supports_decision_resume):
@@ -450,6 +458,7 @@ async def run_headless_darwin_turn(
         required_check=required_check,
         approvals=approvals,
         correct_read_prefixes=correct_read_prefixes,
+        native_decision_stream_bytes=native_decision_stream_bytes,
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
     )

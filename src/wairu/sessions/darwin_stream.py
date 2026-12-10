@@ -126,6 +126,7 @@ ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable["MutationPreview | 
 DARWIN_INTERRUPTED_MESSAGE = (
     "Darwin stopped before returning an answer. Check for effects from this turn before retrying."
 )
+DEFAULT_NATIVE_DECISION_STREAM_BYTES = 2 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +188,62 @@ class DarwinStop(BaseException):
         self.detail = detail
 
 
+def supports_native_decision_stream(client: Any, provider: Any, model: str) -> bool:
+    # Use llmcore's adapter/endpoint check, including provider-specific aliases.
+    can_seal = getattr(client, "_can_seal_native_stream", None)
+    return callable(can_seal) and can_seal(provider, model)
+
+
+async def _collect_native_decision(provider: Any, stream: AsyncIterator, observation: Any, byte_limit: int) -> dict:
+    """Drain and verify a native stream before exposing a decision to Darwin."""
+    from llmcore.routing.reservations import reported_token_counts
+    from llmcore.sessions.completion import NativeStreamEvidence, StreamCompletionUnconfirmed
+
+    evidence = NativeStreamEvidence(
+        allow_tools=True, allow_usage_trailer=getattr(provider, "supports_usage_trailer_replay", False) is True,
+    )
+    content: list[str] = []
+    usage = None
+    size = 0
+    with observation.consume_stream() if observation is not None else nullcontext():
+        try:
+            async with aclosing(stream):
+                async for chunk in stream:
+                    if observation is not None:
+                        observation.observe_chunk(chunk)
+                    text = provider.extract_delta_content(chunk) or ""
+                    counts = reported_token_counts(chunk)
+                    evidence.observe(chunk, text, reported_usage=counts is not None)
+                    if evidence.invalid:
+                        raise StreamCompletionUnconfirmed("Invalid stream frame")
+                    if choices := chunk.get("choices"):
+                        delta = choices[0].get("delta") or {}
+                        if fragments := delta.get("tool_calls"):
+                            size += len(json.dumps(fragments, ensure_ascii=False).encode("utf-8"))
+                    size += len(text.encode("utf-8"))
+                    if size > byte_limit:
+                        raise StreamCompletionUnconfirmed("Native decision exceeds its byte limit")
+                    if text:
+                        content.append(text)
+                    if counts is not None:
+                        usage = chunk["usage"]
+            reason, calls = evidence.require_terminal()
+            if reason == "length" or evidence.tool_rejection is not None:
+                raise StreamCompletionUnconfirmed("Incomplete native decision")
+        except Exception as exc:
+            # An opened stream may have been billed. Unwind past the SDK's
+            # normal model retries and require an explicit journal-bound resend.
+            raise DarwinStop("native_stream_unconfirmed") from exc
+    message = {"role": "assistant", "content": "".join(content)}
+    if calls is not None:
+        message["tool_calls"] = calls
+    return {
+        "id": evidence.response_id, "model": evidence.reported_model,
+        "choices": [{"index": 0, "finish_reason": reason, "message": message}],
+        **({"usage": usage} if usage is not None else {}),
+    }
+
+
 class _MeteredDarwinProvider:
     def __init__(self, provider: Any, usage: DarwinUsage, instance: str | None, request: Any, phase: str,
                  *, checkpoint_result: Callable[[Any], dict] | None = None):
@@ -201,6 +258,13 @@ class _MeteredDarwinProvider:
         return getattr(self._provider, name)
 
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
+        native_budget = self._usage.native_decision_stream_bytes if (
+            self._phase == "think" and kwargs.get("stream", False) is False and kwargs.get("tools")
+        ) else None
+        wire_kwargs = kwargs
+        if native_budget is not None:
+            options = getattr(self._provider, "stream_receipt_options", None)
+            wire_kwargs = {**kwargs, **(options() if callable(options) else {}), "stream": True}
         self._usage.admit_model_attempt()
         checkpoint = self._usage.fly_attempts
         number = None
@@ -214,14 +278,17 @@ class _MeteredDarwinProvider:
         failure = None
         try:
             if self._request is None:
-                response = await self._provider.chat_completion(model=model, **kwargs)
+                reply = await self._provider.chat_completion(model=model, **wire_kwargs)
             else:
                 from llmcore.routing.scheduling import call_provider
 
-                response = await call_provider(
+                reply = await call_provider(
                     self._provider, schedule=None, model=model, instance=self._instance,
-                    observations=self._request, **kwargs,
+                    observations=self._request, **wire_kwargs,
                 )
+            response = reply if native_budget is None else await _collect_native_decision(
+                self._provider, reply, self._request.latest if self._request is not None else None, native_budget,
+            )
             return response
         except BaseException as exc:
             failure = exc
@@ -507,6 +574,7 @@ class DarwinUsage:
         on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
         approvals: DarwinApprovalRecorder | None = None,
         correct_read_prefixes: bool = False,
+        native_decision_stream_bytes: int | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -522,6 +590,7 @@ class DarwinUsage:
         self.on_tool_outcome = on_tool_outcome
         self.approvals = approvals
         self.correct_read_prefixes = correct_read_prefixes
+        self.native_decision_stream_bytes = native_decision_stream_bytes
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0

@@ -245,7 +245,9 @@ def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tm
         assert saved["usage"]["model_attempts"] == 2 and not provider.failures
 
 
-@pytest.mark.parametrize("boundary", ["waiting", "changed", "denied", "provider-response", "guard-allowed", "guard-denied"])
+@pytest.mark.parametrize("boundary", [
+    "waiting", "changed", "denied", "provider-response", "stream-response", "guard-allowed", "guard-denied",
+])
 def test_avui_restores_exact_native_edit_before_dispatch(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -261,7 +263,8 @@ def test_avui_restores_exact_native_edit_before_dispatch(tmp_path, monkeypatch, 
     barrier, guard_log = tmp_path / "denial", tmp_path / "guards"
     guard = tmp_path / "guard.py"
     denied_by_guard = boundary == "guard-denied"
-    before_review = boundary in {"provider-response", "guard-allowed", "guard-denied"}
+    before_guard = boundary in {"provider-response", "stream-response"}
+    before_review = before_guard or boundary in {"guard-allowed", "guard-denied"}
     guard.write_text(
         "import os\nfrom pathlib import Path\n"
         f"with Path({str(guard_log)!r}).open('a') as out: print(os.environ['WAIRU_TOOL_NAME'], file=out)\n"
@@ -283,7 +286,7 @@ DarwinApprovalRecorder.deny = pause
 main()
 """]
     elif before_review:
-        condition = ("'pre_tool' not in decision" if boundary == "provider-response" else "'pre_tool' in decision")
+        condition = "'pre_tool' not in decision" if before_guard else "'pre_tool' in decision"
         first = [sys.executable, "-c", f"""
 import asyncio
 from pathlib import Path
@@ -326,7 +329,9 @@ main()
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        streams = boundary == "stream-response"
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+                           + f"repl_stream_native_decisions = {str(streams).lower()}\n"
                            + "\n[wairu.hooks]\npre_tool = "
                            + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
@@ -344,10 +349,18 @@ main()
                     time.sleep(0.025)
                 assert barrier.is_file()
             assert file.read_text() == "BEFORE\n"
-            assert guard_log.exists() == (boundary != "provider-response")
+            assert guard_log.exists() == (not before_guard)
             peer.kill()
         before = len(provider.requests)
         assert decisions == ["plan", "patch"]
+        assert [body.get("stream", False) for body in provider.requests] == [False, streams]
+        if streams:
+            [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            saved = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
+            assert saved["usage"]["total_tokens"] == 50
+            # A saved turn keeps its transport setting across profile edits.
+            profile.write_text(profile.read_text().replace("repl_stream_native_decisions = true",
+                                                            "repl_stream_native_decisions = false"))
         if boundary == "changed":
             file.write_text("BEFORE\nUNRELATED CHANGE\n")
         with Peer([str(entry), *options], env, workspace, 45, tmp_path / "resumed.log") as peer:
@@ -355,7 +368,7 @@ main()
             peer.send(b"/recovery\r")
             peer.terminal(b"Saved decision patch_file from model attempt 2" if before_review else b"Saved proposal patch_file")
             peer.send(b"/resume-turn\r")
-            if boundary in {"waiting", "provider-response", "guard-allowed"}:
+            if boundary in {"waiting", "provider-response", "stream-response", "guard-allowed"}:
                 peer.terminal(b"/allow 1")
                 peer.terminal(b"+AFTER-EXACT")
                 assert len(provider.requests) == before
@@ -372,8 +385,69 @@ main()
                 assert file.read_text() == "BEFORE\n"
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+        if streams:
+            assert provider.requests[-1]["stream"] is True
         assert not provider.failures
     assert guard_log.read_text().splitlines() == ["patch_file"]
+
+
+@pytest.mark.parametrize("failure", ["truncated", "byte-limit"])
+def test_avui_fences_unconfirmed_darwin_native_stream(tmp_path, monkeypatch, failure):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    file = workspace / "candidate.txt"
+    file.write_text("BEFORE\n")
+    provider = Script()
+    completion = replacement.completion
+
+    def break_stream(body, answer):
+        content_type, payload = completion(body, answer)
+        if failure == "truncated" and body.get("stream"):
+            first = json.loads(payload.split("\n\n", 1)[0].removeprefix("data: "))
+            call = first["choices"][0]["delta"]["tool_calls"][0]
+            call["function"]["arguments"] = '{"path":'
+            return content_type, "data: " + json.dumps(first) + "\n\n"
+        return content_type, payload
+
+    def answer(body):
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Correct the candidate.\n2. Report the result."
+        return "incomplete-edit", "patch_file", {"path": file.name, "old_string": "BEFORE", "new_string": "AFTER"}
+
+    monkeypatch.setattr(replacement, "completion", break_stream)
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_stream_native_decisions = true\n"
+                           + ("repl_stream_decision_bytes = 8\n" if failure == "byte-limit" else ""))
+        command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "unconfirmed-stream"]
+        with Peer(command, env, workspace, 45, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Edit the candidate and report it.\r")
+            assert peer.terminal(b"verified decision", b"/allow 1") == b"verified decision"
+            peer.kill()
+        with Peer(command, env, workspace, 45, tmp_path / "restored.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Darwin model attempt 2 is unconfirmed")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert [body.get("stream", False) for body in provider.requests] == [False, True]
+        assert not provider.failures
+        [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        saved = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
+        assert saved["pending_provider_at"] == 2 and saved["native_effects_count"] == 0
+        assert "pending_native_decision" not in saved and "pending_approval" not in saved
+        assert file.read_text() == "BEFORE\n"
 
 
 @pytest.mark.parametrize("boundary", [

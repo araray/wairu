@@ -13,7 +13,13 @@ from wairu.sessions.darwin_headless import (
     run_headless_darwin_turn,
 )
 from wairu.sessions.darwin_recording import DarwinRecording, latest_interactive_darwin, snapshot_limits
-from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE, cognitive_cycle_of, darwin_model_calls_metered
+from wairu.sessions.darwin_stream import (
+    DARWIN_INTERRUPTED_MESSAGE,
+    DEFAULT_NATIVE_DECISION_STREAM_BYTES,
+    cognitive_cycle_of,
+    darwin_model_calls_metered,
+    supports_native_decision_stream,
+)
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, contract_digest
@@ -81,6 +87,15 @@ async def start_recorded_darwin(
             and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
         raise ValueError("The installed llmcore cannot carry saved workspace guidance into Darwin decisions.")
     route = FlyDarwinRoute.from_client(session._llmcore, provider, model)
+    if cfg.get("repl_stream_native_decisions") is True:
+        if getattr(cognitive_cycle_of(manager), "supports_native_decision_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot recover streamed Darwin tool decisions.")
+        if not supports_native_decision_stream(session._llmcore, session._llmcore.get_provider(route.provider), route.model):
+            raise ValueError("Select a Darwin route with verifiable native streams or disable repl_stream_native_decisions.")
+        limit = cfg.get("repl_stream_decision_bytes", DEFAULT_NATIVE_DECISION_STREAM_BYTES)
+        if type(limit) is not int or limit < 1:
+            raise ValueError("[wairu.darwin].repl_stream_decision_bytes must be a positive integer.")
+        darwin_config["repl_stream_decision_bytes"] = limit
     with DarwinVerifierReceipts(session.session_id).writer.claim():
         if await session._pending_recorded_turn():
             raise ValueError("A recorded turn is pending. Use /recovery before sending another prompt.")

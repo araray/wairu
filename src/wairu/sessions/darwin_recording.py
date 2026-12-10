@@ -241,7 +241,9 @@ class DarwinRecording:
             "state": "abandoned" if self.abandoned else "open" if self.pending else "completed",
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
-            "pending_provider_at": latest["number"] if latest and latest["outcome"] in ("started", "interrupted") else None,
+            "pending_provider_at": latest["number"] if latest and latest["outcome"] in (
+                "started", "interrupted", "unconfirmed",
+            ) else None,
             "pending_verifier": self.extra.get("pending_verifier", False),
             **({"pending_approval": {"tool": approval["act"]["action"]["name"],
                                     "decision": approval["decision"]}}
@@ -269,7 +271,7 @@ class DarwinRecording:
         if hook := self.extra.get("pending_tool_hook"):
             raise ValueError(f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects.")
         latest = self.attempts.get(len(self.attempts))
-        pending = latest if latest and latest.get("outcome") in ("started", "interrupted") else None
+        pending = latest if latest and latest.get("outcome") in ("started", "interrupted", "unconfirmed") else None
         if pending is not None and retry_provider_at != pending["number"]:
             resume = ("/resume-turn" if self.writer.category == INTERACTIVE_DARWIN_RECORDING
                       else f"--resume-turn {self.writer.id}")

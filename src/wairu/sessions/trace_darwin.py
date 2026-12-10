@@ -21,6 +21,7 @@ HOST_STOP_MESSAGES = {
     "deadline": "Darwin reached its cycle deadline.",
     "image_unavailable": "Darwin could not deliver the required image. Select a direct model with known vision support.",
     "model_attempt_limit": "Darwin reached its model attempt limit.",
+    "native_stream_unconfirmed": "The Darwin stream did not finish with a verified decision.",
     "limits_unavailable": "Darwin could not enforce the configured headless limits.",
     "operator_interrupt": "Darwin was interrupted by the operator.",
     "verification_unavailable": "Darwin could not start with the required local verifier.",

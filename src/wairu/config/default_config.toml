@@ -187,6 +187,11 @@ repl_record_turns = false
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
 
+# Receive native THINK decisions through verified streams on supported routes.
+# An interrupted stream requires explicit retry of its recorded attempt.
+repl_stream_native_decisions = false
+repl_stream_decision_bytes = 2097152
+
 # A progress-only circuit break can use the remaining cycle time for
 # terminal synthesis. The required verifier runs before answer publication.
 headless_synthesis_on_progress_stall = true

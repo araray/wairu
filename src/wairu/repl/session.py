@@ -3948,6 +3948,11 @@ class REPLSession:
         record_turn = section.get("repl_record_turns", False)
         if type(record_turn) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_record_turns must be a boolean.")
+        stream_decisions = section.get("repl_stream_native_decisions", False)
+        if type(stream_decisions) is not bool:
+            return _UnavailableReply("[wairu.darwin].repl_stream_native_decisions must be a boolean.")
+        if stream_decisions and not record_turn:
+            return _UnavailableReply("Enable recorded Darwin turns to use repl_stream_native_decisions.")
         if section.get("repl_finish_on_verified_edits") and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to use repl_finish_on_verified_edits.")
 
