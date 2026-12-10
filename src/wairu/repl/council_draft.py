@@ -18,7 +18,8 @@ _USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option T
           '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION[#RECEIPT] ...] '
           '[--budget ID]. To choose findings before writing the question, use /council ask --finding BATCH:MEMBER@GENERATION. '
           'For committed work, use /council ask --worktree ID [--verification SEQ]. '
-          'For a checked writer, use /council ask --swarm-draft BATCH/MEMBER@GENERATION[#RESULT] [--repair-only].')
+          'For a checked writer, use /council ask --swarm-draft BATCH/MEMBER@GENERATION[#RESULT] '
+          '[--repair-only] [--draft-path PATH ...].')
 
 DRAFT_OPTIONS = {
     "--question": (1, False, "Set the decision question"),
@@ -33,6 +34,7 @@ DRAFT_OPTIONS = {
     "--finding": (1, True, "Select a saved finding as BATCH:MEMBER@GENERATION[#RECEIPT]"),
     "--swarm-draft": (1, False, "Review a checked writer as BATCH/MEMBER@GENERATION[#RESULT]"),
     "--repair-only": (0, False, "Review changes since the failed draft check"),
+    "--draft-path": (1, True, "Include an exact changed file in the checked draft review"),
     "--worktree": (1, False, "Choose a committed managed worktree"),
     "--base": (1, False, "Target commit shown in the worktree diff"),
     "--head": (1, False, "Candidate commit shown in the worktree diff"),
@@ -63,6 +65,7 @@ class CouncilDraft:
     review_between_rounds: bool = False
     swarm_draft: str | None = None
     repair_only: bool = False
+    draft_paths: tuple[str, ...] = ()
 
 
 def swarm_council_draft(refs):
@@ -84,7 +87,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
     worktree, base, head, verifications = None, None, None, ()
     cite, require_citations = (), False
     max_rounds, review_between_rounds = None, False
-    swarm_draft, repair_only, checked_question = None, False, ""
+    swarm_draft, repair_only, draft_paths, checked_question = None, False, (), ""
     pending_question = False
     if question.startswith("--"):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -100,10 +103,13 @@ def parse_council_draft(text: str) -> CouncilDraft:
             raise ValueError(_USAGE) from exc
         worktree, base, head = args.worktree, args.base, args.head
         swarm_draft, repair_only = args.swarm_draft, args.repair_only
+        draft_paths = tuple(args.draft_path or ())
         if rest or (args.question is not None and args.question_file is not None):
             raise ValueError(_USAGE)
         if repair_only and not swarm_draft:
             raise ValueError("--repair-only requires --swarm-draft.")
+        if draft_paths and not swarm_draft:
+            raise ValueError("--draft-path requires --swarm-draft.")
         pending_question = args.question is None and args.question_file is None and bool(args.finding)
         if args.question is None and args.question_file is None and not (worktree or swarm_draft or pending_question):
             raise ValueError(_USAGE)
@@ -123,13 +129,12 @@ def parse_council_draft(text: str) -> CouncilDraft:
             if worktree or batch or findings:
                 raise ValueError("Choose one checked Swarm draft or another evidence source.")
             from wairu.sessions.council_swarm_draft import (
-                SWARM_DRAFT_QUESTION,
-                SWARM_REPAIR_QUESTION,
                 parse_draft_selector,
+                swarm_draft_question,
             )
 
             parse_draft_selector(swarm_draft)
-            checked_question = SWARM_REPAIR_QUESTION if repair_only else SWARM_DRAFT_QUESTION
+            checked_question = swarm_draft_question(repair_only, scoped=bool(draft_paths))
         if (base is None) != (head is None) or (not worktree and (base is not None or args.verification)):
             raise ValueError("Use --base and --head together with --worktree. Only worktrees accept --verification.")
         try:
@@ -174,7 +179,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
         swarm_evidence=batch, members=members, findings=findings, worktree=worktree, base=base, head=head,
         verifications=verifications, cite=cite, require_citations=require_citations,
         max_rounds=max_rounds, review_between_rounds=review_between_rounds,
-        swarm_draft=swarm_draft, repair_only=repair_only,
+        swarm_draft=swarm_draft, repair_only=repair_only, draft_paths=draft_paths,
     )
 
 

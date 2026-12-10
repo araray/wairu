@@ -1782,6 +1782,13 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
             assert script.council_packets[-1]["diff_sha256"] == info["diff_sha256"]
             memo = run("council", "memo", review["council_id"], "--format", "json")
             assert memo["recorded_swarm_draft"] == {"batch_id": roster["batch_id"], **summary}
+            inventory = run("council", "draft-files", draft_args[3])
+            assert inventory["paths"] == ["source.txt"] and inventory["head"] == summary["head"]
+            scoped = run(*draft_args, "--draft-path", "source.txt", "--cite", "reviewer=source.txt:1-1", "--preview-roster")
+            evidence = scoped["evidence_preview"]
+            assert evidence["swarm"]["draft"]["path_scope"] == {"selected": ["source.txt"], "omitted": []}
+            assert evidence["sources"]["commit"] == summary["head"]
+            assert evidence["sha256"] != inspected["evidence_preview"]["sha256"] and len(script.council_packets) == 4
         finally:
             (spec / "spec.md").write_bytes(original_spec)
             (writer / "source.txt").write_bytes(writer_bytes)
@@ -1802,6 +1809,9 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
         code, expired, output, error = fixture.invoke(cli, [*flags[:2], *draft_args, "--repair-only", "--preview-roster"],
                                                       env, origin, 40)
         assert not expired and code == 2 and b"no recorded failed draft" in error, (output, error)
+        code, expired, output, error = fixture.invoke(cli, [*flags[:2], *draft_args, "--draft-path", "unknown.txt",
+                                                              "--preview-roster"], env, origin, 40)
+        assert not expired and code == 2 and b"absent from the selected comparison" in error, (output, error)
         assert len(script.council_packets) == 4
         reconcile = ("spec", "reconcile", coordinate)
         assert "settled Wairu landing" in refuse(*reconcile)["message"]
@@ -3086,7 +3096,7 @@ main()
                                       f'seats=["verifier=deepseek:{fixture.MODEL}","reader=deepseek:{fixture.MODEL}"]\n'
                                       '[wairu.council.presets.pair.quorum]\nminimum_votes=2\n'
                                       'minimum_model_identities=1\nminimum_serving_routes=1\n')
-                down, enter = b"\x1b[B", b"\r"
+                down, up, enter = b"\x1b[B", b"\x1b[A", b"\r"
 
                 def send_review():
                     assert len(script.repair_reviews) == 2
@@ -3099,12 +3109,16 @@ main()
                     [(b"Enter sends", f"/swarm watch {settled['batch_id']}\r".encode()),
                      (b"o Result", down + b"o"), (b"V Checked draft", b"V"),
                      (b"Preset", enter), (b"full assignment patch", down + enter),
-                     (b"changes since failed check", down * 4 + enter),
+                     (b"changes since failed check", down * 6 + enter),
+                     ((b"Choose exact draft files", b"source.txt"), down * 2 + enter),
+                     (b'[x] "source.txt"', up * 2 + enter),
+                     (b"1 selected", down * 4 + enter),
                      ((b"Start recorded vote", b"Failed draft", b"Passing draft"), send_review),
                      (b"Recommendation", b"/quit\r")], cwd=origin, dimensions=(46, 170), line_input=False,
                 )
                 assert len(script.repair_reviews) == 4 and not script.failures
                 assert all(draft["diff_sha256"] == summary["diff_sha256"] for draft in script.repair_reviews)
+                assert script.repair_reviews[-1]["path_scope"] == {"selected": ["source.txt"], "omitted": []}
         commit = ("swarm", "commit", settled["batch_id"], "1", "--json")
         run(*commit, "--apply", run(*commit)["sha256"])
         head = fixture.git(checkout, "rev-parse", "HEAD").strip()

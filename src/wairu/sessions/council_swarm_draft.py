@@ -1,5 +1,6 @@
 """Bind Council review to a worker's exact checked draft."""
 
+import json
 import re
 from hashlib import sha256
 from pathlib import Path
@@ -33,6 +34,13 @@ SWARM_REPAIR_QUESTION = (
 )
 _SELECTOR = re.compile(r"([^/]+)/([1-9][0-9]{0,8})@([1-9][0-9]{0,8})(?:#([1-9][0-9]{0,15}))?")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
+
+
+def swarm_draft_question(repair_only=False, scoped=False):
+    question = SWARM_REPAIR_QUESTION if repair_only else SWARM_DRAFT_QUESTION
+    if scoped:
+        question += " Limit the verdict to the selected file patches. Identify any missing context needed for that verdict."
+    return question
 
 
 def parse_draft_selector(selector):
@@ -88,13 +96,16 @@ def read_verified_draft_in(db, journal, workspace, selection, *, conversation=No
     return draft, opening, owner, checkpoint, before
 
 
-def attach_verified_diff(journal, workspace, draft):
+def attach_verified_diff(journal, workspace, draft, *, paths=()):
     worktrees = Worktrees(journal, Path(workspace))
     repair = draft.get("repair_base")
-    diff = worktrees.review_swarm_draft(
-        draft["worktree"], draft["base"], draft["head"], draft["verification"]["run"],
-        failed_check=repair["failure"] if repair else None,
-    )
+    revisions = draft["worktree"], draft["base"], draft["head"], draft["verification"]["run"]
+    failure = repair["failure"] if repair else None
+    if paths:
+        diff, path_scope = worktrees.review_swarm_draft_files(*revisions, paths, failed_check=failure)
+        draft["path_scope"] = path_scope
+    else:
+        diff = worktrees.review_swarm_draft(*revisions, failed_check=failure)
     if repair and not diff:
         raise ValueError("The verified repair has no textual changes to review.")
     draft.update(diff=diff, diff_sha256=sha256(diff.encode()).hexdigest())
@@ -137,26 +148,43 @@ def _repair_check_metadata(turn, failure, diagnostics):
     }
 
 
-def freeze_swarm_draft(selector, *, journal=None, workspace=None, repair_only=False):
-    from wairu.sessions.swarm_assignments import recorded_worker_prompt
-
+def _load_swarm_draft(selector, journal, workspace, repair_only):
     workspace = str(Path(workspace or Path.cwd()).resolve())
     journal = journal if journal is not None else default_journal()
     selection = parse_draft_selector(selector)
-    batch, member, _, _ = selection
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             draft, opening, _, _, _ = read_verified_draft_in(db, journal, workspace, selection, repair_only=repair_only)
-            assignment = recorded_worker_prompt(opening, opening["items"][member - 1], member)
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded Swarm journal in this workspace.") from None
+    return workspace, journal, selection[0], opening, draft
+
+
+def inspect_swarm_draft_files(selector, *, journal=None, workspace=None, repair_only=False):
+    workspace, journal, batch, _, draft = _load_swarm_draft(selector, journal, workspace, repair_only)
+    worktrees = Worktrees(journal, Path(workspace))
+    failure = draft.get("repair_base", {}).get("failure")
+    paths = worktrees.swarm_draft_review_paths(
+        draft["worktree"], draft["base"], draft["head"], draft["verification"]["run"], failed_check=failure,
+    )
+    return {"batch_id": batch, **draft, "paths": list(paths)}
+
+
+def freeze_swarm_draft(selector, *, journal=None, workspace=None, repair_only=False, paths=()):
+    from wairu.sessions.swarm_assignments import recorded_worker_prompt
+
+    workspace, journal, batch, opening, draft = _load_swarm_draft(selector, journal, workspace, repair_only)
+    member = draft["member"]
+    assignment = recorded_worker_prompt(opening, opening["items"][member - 1], member)
     draft.update(assignment=assignment, assignment_sha256=sha256(assignment.encode()).hexdigest())
-    attach_verified_diff(journal, workspace, draft)
+    attach_verified_diff(journal, workspace, draft, paths=paths)
     provenance = "Recorded worker assignment, exact Git patch and passing native draft verifier."
     if repair_only:
         provenance = ("Recorded worker assignment and exact repair patch from the sealed failed native draft "
                       "to the passing native draft. The verdict applies to this repair.")
+    if paths:
+        provenance += " Only the selected file patches are in scope. The packet identifies the omitted changed paths."
     return {
         "schema": SWARM_DRAFT_EVIDENCE, "batch_id": batch, "through_seq": draft["receipt"], "members": [],
         "provenance": provenance,
@@ -170,14 +198,22 @@ def verified_draft_metadata(draft):
 
 def format_draft_review(draft):
     repair = draft.get("repair_base")
+    scope = draft.get("path_scope")
+    if scope:
+        label = "Selected files from the repair patch" if repair else "Selected files from the assignment patch"
+    else:
+        label = "Changes since the failed check" if repair else "Full assignment patch"
     lines = [
-        "Scope · Changes since the failed check" if repair else "Scope · Full assignment patch",
+        f"Scope · {label}",
         f"Worker {draft['member']} · generation {draft['generation']} · result #{draft['receipt']}",
         f"Passing draft {draft['head']} · check {draft['verification']['check']} · run {draft['verification']['run']}",
     ]
     if repair:
         failure = repair["failure"]
         lines.append(f"Failed draft {failure['draft_commit']} · check {failure['check']} · run {failure['run']}")
+    if scope:
+        lines.extend(f"  Included · {json.dumps(path, ensure_ascii=True)}" for path in scope["selected"])
+        lines.extend(f"  Omitted · {json.dumps(path, ensure_ascii=True)}" for path in scope["omitted"])
     lines.append(f"Patch SHA-256 · {draft['diff_sha256']}")
     return lines
 

@@ -111,14 +111,14 @@ def reviewer_prompts_digest(voter_system: str, facilitator_system: str | None) -
     return contract_digest({"voter": voter_system, "facilitator": facilitator_system})
 
 
-async def _diff(origin: Path, base: str, head: str, limit: int, context_lines: int, path: str | None) -> bytes:
+async def _diff(origin: Path, base: str, head: str, limit: int, context_lines: int, paths: tuple[str, ...]) -> bytes:
     try:
         return await read_git_output(
             origin, "-c", "core.quotePath=true", "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
             "--no-color", "--no-relative", "--full-index", "--src-prefix=a/", "--dst-prefix=b/",
             f"--unified={context_lines}",
             "--diff-algorithm=myers", "--no-indent-heuristic", "--submodule=short", "--ignore-submodules=none",
-            base, head, "--", *([path] if path is not None else []), limit=limit,
+            base, head, "--", *paths, limit=limit,
         )
     except GitOutputLimit as exc:
         raise WorktreeReviewSize(f"The complete worktree diff exceeds {_limit_label(limit)}") from exc
@@ -128,10 +128,13 @@ async def _diff(origin: Path, base: str, head: str, limit: int, context_lines: i
         raise ValueError("Git could not produce the selected worktree diff") from exc
 
 
-def review_patch(origin: Path, base: str, head: str, *, limits=None, path: str | None = None,
+def review_patch(origin: Path, base: str, head: str, *, limits=None, path: str | None = None, paths: tuple[str, ...] = (),
                  context_lines: int = MIN_REVIEW_CONTEXT_LINES) -> str:
+    if path is not None and paths:
+        raise ValueError("Choose either a single path or a sequence of paths for the review.")
     configured = worktree_review_limits(limits)
-    diff = asyncio.run(_diff(origin, base, head, configured["max_diff_bytes"], context_lines, path))
+    diff = asyncio.run(_diff(origin, base, head, configured["max_diff_bytes"], context_lines,
+                            (path,) if path is not None else paths))
     unsupported = rb"^(?:Binary files .+ differ|(?:index |(?:new |old |deleted )?file mode |(?:new |old )mode ).*\b160000)$"
     if b"\0" in diff or re.search(unsupported, diff, re.M):
         raise ValueError("This review requires a textual diff without binary or submodule changes")
@@ -139,6 +142,21 @@ def review_patch(origin: Path, base: str, head: str, *, limits=None, path: str |
         return diff.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("This review requires a UTF-8 textual diff") from exc
+
+
+def review_paths(origin: Path, base: str, head: str, *, limits=None) -> tuple[str, ...]:
+    """List the paths in the exact Git comparison under an output bound."""
+    limit = worktree_review_limits(limits)["max_packet_bytes"]
+    try:
+        names = asyncio.run(read_git_output(
+            origin, "diff", "--name-only", "-z", "--no-relative", "--no-renames", "--no-ext-diff",
+            "--ignore-submodules=none", base, head, "--", limit=limit,
+        )).removesuffix(b"\0")
+        return tuple(names.decode("utf-8").split("\0")) if names else ()
+    except GitOutputLimit as exc:
+        raise WorktreeReviewSize(f"The complete path inventory exceeds {_limit_label(limit)}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError("File selection requires UTF-8 Git paths") from exc
 
 
 def _review_check(run, check):

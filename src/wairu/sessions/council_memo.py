@@ -801,6 +801,12 @@ def format_council_memo(report: dict) -> str:
                 f"(exit {repair['exit_code']})",
                 f"Failed check `{failure['run']}` · patch SHA-256 `{draft['diff_sha256']}`",
             ))
+        if scope := draft.get("path_scope"):
+            lines.extend(("", "File-scoped review", ""))
+            lines.extend(f"- Included `{_md(path)}`" for path in scope["selected"])
+            lines.extend(f"- Omitted `{_md(path)}`" for path in scope["omitted"])
+            if not draft.get("repair_base"):
+                lines.extend(("", f"Patch SHA-256 `{draft['diff_sha256']}`"))
     if attribution := report.get("blind_swarm"):
         lines.extend(("", "## Blind swarm attribution", ""))
         findings = {row["id"]: row["summary"] for row in report["blind_findings"]}

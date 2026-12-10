@@ -56,7 +56,7 @@ from wairu.sessions.council_decision import (
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, persona_voter_catalog, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, require_citation_sources, scan_evidence_in_thread
-from wairu.sessions.council_swarm_draft import SWARM_DRAFT_QUESTION, SWARM_REPAIR_QUESTION, format_draft_review
+from wairu.sessions.council_swarm_draft import format_draft_review, inspect_swarm_draft_files, swarm_draft_question
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
@@ -133,7 +133,7 @@ class _Menu(ListView):
 class CouncilPicker:
     def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False,
                  findings=None, finding_budget=None, saved_findings=None, worker_edit=None, worktree_evidence=None,
-                 swarm_draft=None, repair_only=False, return_to="chat", recent_roster=None):
+                 swarm_draft=None, repair_only=False, draft_paths=(), return_to="chat", recent_roster=None):
         self.session = session
         self.draft_client = None
         self.section = section
@@ -159,6 +159,7 @@ class CouncilPicker:
         self.worktree_evidence = worktree_evidence
         self.swarm_draft = swarm_draft
         self.repair_only = repair_only
+        self.draft_paths = tuple(draft_paths)
         self.pause_rounds = False
         self.budget = None
         self.guarded_stream = False
@@ -220,6 +221,7 @@ class CouncilPicker:
         self.worker_edit = prior.worker_edit
         self.worktree_evidence = prior.worktree_evidence
         self.swarm_draft, self.repair_only = prior.swarm_draft, prior.repair_only
+        self.draft_paths = prior.draft_paths
         self.saved_findings = prior.saved_findings
         self.finding_rows = dict(prior.finding_rows)
         if isinstance(reason, CouncilEvidenceChanged):
@@ -803,6 +805,9 @@ class CouncilPicker:
             )
         choices.append(("Preview council", self.start_preview))
         choices.append(("Change roster", self.home if self.selected else self.custom))
+        if self.swarm_draft:
+            selection = f"{len(self.draft_paths)} selected" if self.draft_paths else "all changes"
+            choices.append((f"Draft files · {selection}", self.open_draft_files))
         if self.worktree_evidence:
             choices.append(("Committed worktree diff and checks", self.show_worktree_evidence))
         else:
@@ -837,11 +842,49 @@ class CouncilPicker:
         self.menu("Recorded worker edit", [("Back to brief", self.brief)], details=f"{scope}\n\n{edit['diff']}")
 
     def toggle_draft_scope(self):
-        previous = SWARM_REPAIR_QUESTION if self.repair_only else SWARM_DRAFT_QUESTION
+        previous = swarm_draft_question(self.repair_only, scoped=bool(self.draft_paths))
         self.repair_only = not self.repair_only
         if self.question == previous:
-            self.question = SWARM_REPAIR_QUESTION if self.repair_only else SWARM_DRAFT_QUESTION
+            self.question = swarm_draft_question(self.repair_only, scoped=bool(self.draft_paths))
         self.brief()
+
+    def open_draft_files(self):
+        self.menu("Reading checked draft paths", [])
+        self.pending = asyncio.create_task(self.load_draft_files())
+
+    async def load_draft_files(self):
+        try:
+            inventory = await asyncio.to_thread(
+                inspect_swarm_draft_files, self.swarm_draft, repair_only=self.repair_only,
+            )
+            self.draft_file_menu(tuple(inventory["paths"]))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.brief()
+            self.hint.set_text(plain_output(str(exc)))
+
+    def draft_file_menu(self, paths, cursor=0):
+        active = set(self.draft_paths)
+        choices = [("Back to brief", self.brief), ("Use all changed files", self.clear_draft_files)]
+        for index, path in enumerate(paths, len(choices)):
+            mark = "[x]" if path in active else "[ ]"
+            choices.append((f"{mark} {json.dumps(path, ensure_ascii=True)}", partial(self.toggle_draft_file, paths, path, index)))
+        self.menu("Choose exact draft files", choices)
+        self.list.move_cursor(cursor)
+
+    def toggle_draft_file(self, paths, path, index):
+        chosen = set(self.draft_paths) ^ {path}
+        self.set_draft_files(tuple(item for item in paths if item in chosen))
+        self.draft_file_menu(paths, index)
+
+    def clear_draft_files(self):
+        self.set_draft_files(())
+        self.brief()
+
+    def set_draft_files(self, paths):
+        previous = swarm_draft_question(self.repair_only, scoped=bool(self.draft_paths))
+        self.draft_paths = paths
+        if self.question == previous:
+            self.question = swarm_draft_question(self.repair_only, scoped=bool(paths))
 
     def show_worktree_evidence(self):
         packet = self.worktree_evidence
@@ -1397,11 +1440,13 @@ class CouncilPicker:
                 raise ValueError("Use a separate Council for archived research and blind Swarm findings.")
             if self.swarm_draft:
                 swarm, source_budget = await asyncio.to_thread(
-                    read_swarm_draft_evidence, self.swarm_draft, repair_only=self.repair_only,
+                    read_swarm_draft_evidence, self.swarm_draft, repair_only=self.repair_only, paths=self.draft_paths,
                 )
                 args.extend(("--swarm-draft", self.swarm_draft))
                 if self.repair_only:
                     args.append("--repair-only")
+                for path in self.draft_paths:
+                    args.extend(("--draft-path", path))
             elif self.findings:
                 selected_workers = sorted(self.findings)
                 selected, source_budget = await asyncio.to_thread(

@@ -11131,6 +11131,14 @@ preview displays the patch and its check receipts before you start
 the vote. `/council ask --swarm-draft 'BATCH/MEMBER@GENERATION#RESULT'`
 opens the same picker. Add `--repair-only` to start in repair scope.
 
+Use **Draft files** to select exact changed files from either scope.
+On the command line, `wairu council draft-files SELECTOR` lists the
+available files without preparing the diff or contacting a model.
+Repeat `--draft-path PATH` on `council run --swarm-draft SELECTOR`
+to review several files. The preview and memo show which changed files
+were included and omitted. Add numbered file passages for context
+from other files or from a patch that is too large to send in full.
+
 Press **c** in the local `/tasks` diff viewer to preview a commit of all
 settled changes from a successful writer. Press **a** to commit the listed
 files to its assignment branch. If the files or index changed after the

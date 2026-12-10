@@ -33,6 +33,7 @@ from wairu.sessions.worktree_advice import (
     pinned_council_id,
     review_packet,
     review_patch,
+    review_paths,
     with_recovered_draft,
     worktree_review_context_lines,
     worktree_review_limits,
@@ -1322,8 +1323,7 @@ class Worktrees:
             original = recovered_draft_feedback_in(db, self.journal, recovery)
         return with_recovered_draft(packet, recovery, original["exit_code"])
 
-    def review_swarm_draft(self, assignment: str, base: str, head: str, run: str, *, failed_check: dict | None = None) -> str:
-        """Read the recorded draft object under this assignment's diff limit."""
+    def _swarm_review_base(self, assignment, base, head, run, failed_check):
         manifest = self._events(assignment)[0]["body"]
         ref = f"refs/wairu/worktrees/{assignment}/draft-checks/{run}"
         if manifest["base"] != base or self._ref(ref) != head:
@@ -1333,7 +1333,31 @@ class Worktrees:
             failed_ref = f"refs/wairu/worktrees/{assignment}/draft-checks/{failed_check['run']}"
             if self._ref(failed_ref) != base:
                 raise ValueError("The exact failed draft is no longer retained.")
-        return review_patch(self.origin, base, head, limits=manifest.get("review_limits"))
+        return base, manifest.get("review_limits")
+
+    def review_swarm_draft(self, assignment: str, base: str, head: str, run: str, *, failed_check: dict | None = None) -> str:
+        """Read the recorded draft object under this assignment's diff limit."""
+        start, limits = self._swarm_review_base(assignment, base, head, run, failed_check)
+        return review_patch(self.origin, start, head, limits=limits)
+
+    def swarm_draft_review_paths(self, assignment, base, head, run, *, failed_check=None):
+        start, limits = self._swarm_review_base(assignment, base, head, run, failed_check)
+        return review_paths(self.origin, start, head, limits=limits)
+
+    def review_swarm_draft_files(self, assignment, base, head, run, paths, *, failed_check=None):
+        start, limits = self._swarm_review_base(assignment, base, head, run, failed_check)
+        changed = review_paths(self.origin, start, head, limits=limits)
+        chosen = set(paths)
+        if not chosen or len(chosen) != len(paths):
+            raise ValueError("Choose distinct changed files for the draft review.")
+        if missing := chosen.difference(changed):
+            raise ValueError(f"Draft path {min(missing)!r} is absent from the selected comparison.")
+        selected = tuple(path for path in changed if path in chosen)
+        omitted = [path for path in changed if path not in chosen]
+        if any(parent.as_posix() in chosen for path in omitted for parent in PurePosixPath(path).parents):
+            raise ValueError("Select all affected paths under a selected file-to-directory transition.")
+        diff = review_patch(self.origin, start, head, limits=limits, paths=selected)
+        return diff, {"selected": list(selected), "omitted": omitted}
 
     def review(
         self,

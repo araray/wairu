@@ -341,10 +341,10 @@ def read_spec_draft_evidence(selector: str):
     return _seal_swarm_packet(packet), budget
 
 
-def read_swarm_draft_evidence(selector: str, *, repair_only=False):
+def read_swarm_draft_evidence(selector: str, *, repair_only=False, paths=()):
     from wairu.sessions.council_swarm_draft import freeze_swarm_draft
 
-    packet, budget = freeze_swarm_draft(selector, repair_only=repair_only)
+    packet, budget = freeze_swarm_draft(selector, repair_only=repair_only, paths=paths)
     return _seal_swarm_packet(packet), budget
 
 
@@ -1279,6 +1279,7 @@ async def consult_options(
     spec_draft: str | None = None,
     swarm_draft: str | None = None,
     repair_only: bool = False,
+    draft_paths: list[str] | None = None,
     minimum_votes: int | None = None,
     required_seat: list[str] | None = None,
     minimum_serving_routes: int | None = None,
@@ -1338,6 +1339,8 @@ async def consult_options(
         raise ValueError("Choose one verified draft or another swarm or worktree evidence source.")
     if repair_only and not swarm_draft:
         raise ValueError("--repair-only requires --swarm-draft and a verified repair.")
+    if draft_paths and not swarm_draft:
+        raise ValueError("--draft-path requires --swarm-draft.")
     if swarm_edit and (swarm or finding or worktree):
         raise ValueError("Choose a recorded swarm edit, swarm findings, or a verified worktree candidate.")
     if trace_context and (trace_file is None or preview_only):
@@ -1375,7 +1378,7 @@ async def consult_options(
         raise ValueError("--worktree-focus requires the exact --base and --head")
     if draft_selector is not None:
         from wairu.sessions.council_spec_draft import SPEC_DRAFT_QUESTION
-        from wairu.sessions.council_swarm_draft import SWARM_DRAFT_QUESTION, SWARM_REPAIR_QUESTION
+        from wairu.sessions.council_swarm_draft import swarm_draft_question
 
         if option and tuple(option) != WORKTREE_REVIEW_OPTIONS:
             raise ValueError("A draft council uses the approve and changes-requested options")
@@ -1384,7 +1387,7 @@ async def consult_options(
             if spec_draft is not None:
                 question = SPEC_DRAFT_QUESTION
             else:
-                question = SWARM_REPAIR_QUESTION if repair_only else SWARM_DRAFT_QUESTION
+                question = swarm_draft_question(repair_only, scoped=bool(draft_paths))
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
@@ -1479,7 +1482,11 @@ async def consult_options(
             evidence, source_budget = await asyncio.to_thread(read_spec_draft_evidence, spec_draft)
             record = True
         if swarm_draft is not None:
-            evidence, source_budget = await asyncio.to_thread(read_swarm_draft_evidence, swarm_draft, repair_only=repair_only)
+            evidence, source_budget = await asyncio.to_thread(
+                read_swarm_draft_evidence, swarm_draft, repair_only=repair_only, paths=tuple(draft_paths or ()),
+            )
+            if draft_paths and file_passages and source_ref is None and not source_workspace:
+                source_ref = evidence["draft"]["head"]
             record = True
         if blind_swarm:
             swarm_packet = evidence
@@ -2566,6 +2573,21 @@ def index_search_revoke(search_id: str) -> None:
     typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
 
 
+@app.command("draft-files")
+def draft_files(
+    selector: str = typer.Argument(..., metavar="BATCH/MEMBER@GENERATION[#RESULT]"),
+    repair_only: bool = typer.Option(False, "--repair-only", help="List files changed since the exact failed check."),
+) -> None:
+    """List changed paths in a verified draft without preparing a patch or contacting a model."""
+    from wairu.sessions.council_swarm_draft import inspect_swarm_draft_files
+
+    try:
+        result = inspect_swarm_draft_files(selector, repair_only=repair_only)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
 @app.command("run")
 def run(
     ctx: typer.Context,
@@ -2769,6 +2791,9 @@ def run(
     ),
     repair_only: bool = typer.Option(
         False, "--repair-only", help="Review --swarm-draft from its exact failed draft to the checked repair.",
+    ),
+    draft_paths: list[str] = typer.Option(
+        [], "--draft-path", help="Include one exact changed file from --swarm-draft. Repeat to review several files.",
     ),
     worktree: str | None = typer.Option(None, "--worktree", help="Send the selected managed worktree diff to the reviewers."),
     worktree_base: str | None = typer.Option(None, "--base", help="Exact target base for the worktree review."),

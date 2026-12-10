@@ -102,6 +102,41 @@ def _registered_rows(origin):
     return registered_worktrees(worktrees._git, origin, common)
 
 
+def test_swarm_draft_file_review_resolves_exact_literal_paths(workspace, tmp_path):
+    origin, journal = workspace
+    (origin / "node").write_text("Obsolete single file.\n")
+    git(origin, "add", "node")
+    git(origin, "commit", "-qm", "Add a file that will become a directory")
+    base = git(origin, "rev-parse", "HEAD")
+    checkout = tmp_path / "writer"
+    assignment = command("create", checkout, "--target", "main")["assignment"]
+    (checkout / "node").unlink()
+    (checkout / "node").mkdir()
+    (checkout / "node/child.txt").write_text("Unselected descendant.\n")
+    (checkout / "left.txt").write_text("Selected edit.\n")
+    (checkout / "literal [?].txt").write_text("Selected literal file.\n")
+    (checkout / "literal x.txt").write_text("Unselected similar name.\n")
+    git(checkout, "add", "-A")
+    git(checkout, "commit", "-qm", "Create saved draft")
+    head = git(checkout, "rev-parse", "HEAD")
+    verifier = "a" * 32
+    coordinates = assignment, base, head, verifier
+    git(origin, "update-ref", f"refs/wairu/worktrees/{assignment}/draft-checks/{verifier}", head)
+    manager = Worktrees(journal, origin)
+    assert manager.swarm_draft_review_paths(*coordinates) == (
+        "left.txt", "literal [?].txt", "literal x.txt", "node", "node/child.txt",
+    )
+    patch, scope = manager.review_swarm_draft_files(*coordinates, ("literal [?].txt", "left.txt"))
+    assert scope == {"selected": ["left.txt", "literal [?].txt"], "omitted": ["literal x.txt", "node", "node/child.txt"]}
+    assert "Selected literal file." in patch and "Selected edit." in patch and "Unselected" not in patch
+    with pytest.raises(ValueError, match="absent from the selected comparison"):
+        manager.review_swarm_draft_files(*coordinates, ("literal *.txt",))
+    with pytest.raises(ValueError, match="file-to-directory transition"):
+        manager.review_swarm_draft_files(*coordinates, ("node",))
+    complete, _ = manager.review_swarm_draft_files(*coordinates, ("node", "node/child.txt"))
+    assert "Unselected descendant." in complete and "Obsolete single file." in complete
+
+
 def test_two_assignments_keep_the_dirty_origin_and_each_others_files(workspace, tmp_path, monkeypatch):
     origin, _ = workspace
     (origin / "left.txt").write_text("owner's staged change\n")

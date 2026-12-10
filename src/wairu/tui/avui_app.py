@@ -3422,6 +3422,7 @@ class WairuAvui:
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
                 saved_findings=saved_findings, worker_edit=worker_edit, worktree_evidence=worktree_evidence,
                 swarm_draft=swarm_draft, repair_only=initial.repair_only if initial else False,
+                draft_paths=initial.draft_paths if initial else (),
                 recent_roster=recent_roster,
                 return_to=("council memo" if from_history is not None else "saved result" if from_result is not None
                            else "swarm findings" if from_swarm_search is not None else "swarm roster" if from_batch

@@ -218,6 +218,8 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
     )
     with pytest.raises(ValueError, match="requires --swarm-draft"):
         parse_council_draft("--repair-only")
+    scoped = parse_council_draft(f"--swarm-draft '{selector}' --draft-path 'a b.py' --draft-path c.py")
+    assert scoped.draft_paths == ("a b.py", "c.py") and "selected file patches" in scoped.question
     with pytest.raises(ValueError, match="one checked Swarm draft"):
         parse_council_draft(f"--swarm-draft '{selector}' --finding a:1@2")
     for draft in ("--question Q --max-rounds 0", "--question Q --max-rounds 51"):
