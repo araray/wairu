@@ -548,7 +548,7 @@ class TaskBrowser(Stack):
                               f"/jobs read {self.retry_failure} stderr")
 
     def _render_swarm(self, previous):
-        self.title.set_text(f"Swarm {self.batch}")
+        self._show_swarm_title()
         self._menu([
             {"id": key, "label": ("[x] " if key in self.retry_marks else "")
              + plain_output(f"{node['state'].replace('_', ' ')} · {node['label']}")}
@@ -563,10 +563,6 @@ class TaskBrowser(Stack):
         elif self.launch_swarm is not None and not self.focused_launch:
             back = "Esc swarms"
         actions = [back, "Enter details"]
-        if self.result_targets:
-            actions.append("o result")
-            actions.append(f"d compare with {self.compare_ref.ordinal}@{self.compare_ref.generation}"
-                           if self.compare_ref else "d compare")
         if self.council_targets:
             actions.append("v council")
         if self.has_review_tree:
@@ -582,6 +578,8 @@ class TaskBrowser(Stack):
         actions.append("r refresh")
         if self.message_inboxes:
             actions.append("i inbox")
+        if self.result_targets:
+            actions.extend(("o result", "d compare"))
         actions.append("x assignment")
         if self.edit_targets:
             actions.append("p edits")
@@ -594,6 +592,12 @@ class TaskBrowser(Stack):
         if self.follow_targets:
             actions.append("f follow up")
         self.hint.set_text(" · ".join(actions))
+
+    def _show_swarm_title(self):
+        title = f"Swarm {self.batch}"
+        if self.compare_ref is not None:
+            title += f" · d compare with {self.compare_ref.ordinal}@{self.compare_ref.generation}"
+        self.title.set_text(title)
 
     def _worker_detail(self, position):
         detail = self.nodes.get(position, self.nodes[self.batch])["detail"]
@@ -804,14 +808,17 @@ class TaskBrowser(Stack):
             self.hint.set_text("Select a worker with a saved result.")
         elif self.operation is not None and not self.operation.done():
             self.hint.set_text("Wait for the roster to finish updating, then press d again.")
-        elif self.compare_ref is None:
-            self.compare_ref = ref
-            self.hint.set_text(f"Pinned {ref.ordinal}@{ref.generation} · press d on another saved result")
-        elif self.compare_ref == ref:
-            self.compare_ref = None
-            self.hint.set_text("Comparison selection cleared.")
-        else:
+        elif self.compare_ref is not None and self.compare_ref != ref:
             self._start(self._open_comparison, self.compare_ref, ref)
+        else:
+            if self.compare_ref is None:
+                self.compare_ref = ref
+                self.hint.set_text(f"Pinned {ref.ordinal}@{ref.generation} · press d on another saved result")
+            else:
+                self.compare_ref = None
+                self.hint.set_text("Comparison selection cleared.")
+            if self.result_page is None:
+                self._show_swarm_title()
 
     async def _open_comparison(self, left, right):
         from wairu.tui.swarm_comparison import SwarmComparison

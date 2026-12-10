@@ -2616,7 +2616,8 @@ asyncio.run(WairuAvui(session).run())
     actions = [
         (b"Enter sends", b"/tasks\r"), (b"Esc chat", b"\r"),
         (b"d compare", b"\x1b[Bd"), (b"Pinned 1@1", b"\x1b[Bd"),
-        (b"Storage suggests ship.", b"\x1b"), ((b"o result", b"d compare with 1@1"), b"\x1b"),
+        (b"Storage suggests ship.", b"\x1b"), ((b"o result", b"d compare with 1@1"), b"\x1b[Ad"),
+        (b"Comparison selection cleared.", b"\x1b"),
         (b"Esc chat", b"\x1b"),
         (b"Enter sends", f"/swarm compare {batch.id} 1@1 2@1\r".encode()),
         (b"Compare swarm reports", b"\x1b"),
