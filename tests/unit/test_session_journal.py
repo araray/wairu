@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from contextvars import ContextVar
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -519,6 +520,60 @@ def test_durable_append_waits_out_a_bounded_write_lock_holder(tmp_path):
             holder.join()
     assert done.wait(5)
     assert [row["seq"] for row in journal.events("repo", "swarm", "batch")] == [1, 2]
+
+
+@pytest.mark.parametrize(("commits", "release_at", "waited_until", "successful"), [
+    (True, 2.1, 2.1, True),
+    (False, 2.1, 1.0, False),
+    (True, 3.5, 3.0, False),
+], ids=["committing-queue", "stalled-writer", "total-limit"])
+def test_default_acquisition_renews_only_on_committed_progress(monkeypatch, commits, release_at, waited_until, successful):
+    now = 0.0
+    busy = sqlite3.OperationalError("database is locked")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    class WaitingConnection:
+        in_transaction = False
+        timeout = 0
+
+        def execute(self, statement):
+            if statement.startswith("PRAGMA busy_timeout="):
+                self.timeout = int(statement.split("=")[1]) / 1000
+            elif statement == "PRAGMA data_version":
+                version = int(now / 0.3) if commits else 1
+                return SimpleNamespace(fetchone=lambda: (version,))
+            elif statement == "BEGIN IMMEDIATE":
+                if now + self.timeout < release_at:
+                    advance(self.timeout)
+                    raise busy
+                advance(max(0, release_at - now))
+                self.in_transaction = True
+
+    monkeypatch.setattr(journal_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    connection = WaitingConnection()
+    if successful:
+        journal_module._begin_write_with_progress(connection, quiet_window=1.0, deadline=1.0, limit=3.0)
+        assert connection.in_transaction
+    else:
+        with pytest.raises(sqlite3.OperationalError) as failure:
+            journal_module._begin_write_with_progress(connection, quiet_window=1.0, deadline=1.0, limit=3.0)
+        assert failure.value is busy and not connection.in_transaction
+    assert now == pytest.approx(waited_until)
+
+
+def test_default_wait_cap_is_validated_before_creating_the_journal(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS", "inf")
+    directory = tmp_path / "journal"
+    journal = SessionJournal(directory)
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        append(journal)
+    assert not directory.exists()
+    with journal.transaction(write=True, timeout=0.5) as db:
+        assert db.in_transaction
 
 
 def test_twelve_local_writers_queue_before_starting_the_sqlite_timeout(tmp_path, monkeypatch):

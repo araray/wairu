@@ -6,6 +6,7 @@ import asyncio
 import errno
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import random
@@ -28,6 +29,8 @@ from wairu.sessions.conversation_index import install_conversation_index
 _VERSION = 1
 _BUSY_CODES = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 _DEFAULT_WRITE_TIMEOUT = 5.0
+_DEFAULT_MAX_WRITE_WAIT = 30.0
+_MAX_WRITE_WAIT_ENV = "WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS"
 _writer_locks = WeakValueDictionary()
 _writer_locks_guard = threading.Lock()
 _async_writer_locks = WeakKeyDictionary()
@@ -97,6 +100,54 @@ def _create_private_database(path: Path) -> None:
             raise OSError(errno.EINVAL, "Journal path must be a regular file", path) from None
     else:
         os.close(fd)
+
+
+def _max_write_wait() -> float:
+    try:
+        seconds = float(os.environ.get(_MAX_WRITE_WAIT_ENV, _DEFAULT_MAX_WRITE_WAIT))
+    except ValueError:
+        pass
+    else:
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    raise ValueError(f"{_MAX_WRITE_WAIT_ENV} must be a finite nonnegative number of seconds")
+
+
+def _begin_write_with_progress(db: sqlite3.Connection, quiet_window: float, deadline: float, limit: float) -> float:
+    """Wait for the SQLite writer lock while other connections commit."""
+    prior_version = None
+    wait = 0.0
+    while True:
+        before = time.monotonic()
+        db.execute(f"PRAGMA busy_timeout={int(max(0.0, min(wait, deadline - before)) * 1000)}")
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            now = time.monotonic()
+            if not _is_contention(exc) or db.in_transaction or now >= deadline:
+                raise
+        else:
+            db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.0) * 1000)}")
+            return deadline
+
+        # Version numbers are meaningful only across samples of this same
+        # connection. A busy observation is no evidence of a commit.
+        db.execute("PRAGMA busy_timeout=0")
+        try:
+            version = db.execute("PRAGMA data_version").fetchone()[0]
+        except sqlite3.OperationalError as exc:
+            if not _is_contention(exc):
+                raise
+        else:
+            if prior_version is not None and version != prior_version:
+                deadline = min(limit, time.monotonic() + quiet_window)
+            prior_version = version
+        if wait:
+            # SQLite can return immediately when waiting would deadlock.
+            delay = min(before + 0.05, deadline) - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+        wait = 0.25 * (0.5 + random.random())
 
 
 def contract_bytes(contract: dict[str, Any]) -> bytes:
@@ -220,13 +271,14 @@ class SessionJournal:
         if default_caller:
             timeout = _DEFAULT_WRITE_TIMEOUT
         if write:
+            max_wait = _max_write_wait() if default_caller else 0.0
             # Start the SQLite contention deadline at the head of the local
             # queue. Explicit timeouts still attempt SQLite within their own
             # fixed acquisition window, including nonblocking observers.
             with _local_writer_lock(self.path) if default_caller else nullcontext():
                 self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 _create_private_database(self.path)
-                db = self._acquire_write_transaction(timeout, default_caller=default_caller)
+                db = self._acquire_write_transaction(timeout, default_caller=default_caller, max_wait=max_wait)
                 try:
                     yield db
                     db.commit()
@@ -306,7 +358,7 @@ class SessionJournal:
                 return db
 
     def _acquire_write_transaction(
-        self, timeout: float, *, default_caller: bool = False
+        self, timeout: float, *, default_caller: bool, max_wait: float,
     ) -> sqlite3.Connection:
         """Open a write connection and BEGIN IMMEDIATE with bounded contention recovery.
 
@@ -315,18 +367,20 @@ class SessionJournal:
         the caller sees the connection; the callback, the yielded context
         and the commit are never replayed.
 
-        The deadline is one total acquisition budget covering the busy wait,
-        every reopen and every retry. Default callers get a bounded but
-        generous budget (1.5x the five-second busy window) so a durable
-        writer that releases after a real transaction still wins the lock;
-        an explicitly short timeout gets exactly that much total time.
+        Before BEGIN IMMEDIATE, ordinary waits use a bounded quiet window.
+        A commit observed on the waiting connection can renew that window
+        up to the total acquisition limit. Explicit timeouts retain their
+        fixed deadline across every retry and connection reopen.
 
         The schema version is read and validated while holding the write
         lock, so a competing process that commits a new schema version
         during the wait is rejected instead of yielding a connection.
         """
         uri = self.path.absolute().as_uri() + "?mode=rw"
-        deadline = time.monotonic() + (timeout * 1.5 if default_caller else timeout)
+        quiet_window = timeout * 1.5 if default_caller else timeout
+        started = time.monotonic()
+        limit = started + (max_wait or quiet_window)
+        deadline = min(started + quiet_window, limit)
         delay = 0.05
         last_contention: sqlite3.OperationalError | None = None
         while True:
@@ -348,8 +402,11 @@ class SessionJournal:
                 db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.0) * 1000)}")
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("PRAGMA synchronous=FULL")
-                db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.0) * 1000)}")
-                db.execute("BEGIN IMMEDIATE")
+                if limit > deadline:
+                    deadline = _begin_write_with_progress(db, quiet_window, deadline, limit)
+                else:
+                    db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.0) * 1000)}")
+                    db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 if version not in (0, _VERSION):
                     raise ValueError("Unsupported Wairu journal version")
