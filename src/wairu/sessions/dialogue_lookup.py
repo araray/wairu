@@ -27,13 +27,13 @@ class DialogueLookupPolicy:
                 raise ValueError(f"Dialogue lookup {name} must be an integer from {minimum} to {maximum}.")
 
     def record(self, lite_session: str) -> dict:
-        return {"version": 1, "lite_session": lite_session, "candidates": self.candidates,
+        return {"version": 2, "lite_session": lite_session, "candidates": self.candidates,
                 "limit": self.limit, "bytes": self.bytes}
 
     @classmethod
     def from_record(cls, record: dict) -> DialogueLookupPolicy:
         if (not isinstance(record, dict) or record.keys() != {"version", "lite_session", "candidates", "limit", "bytes"}
-                or type(record["version"]) is not int or record["version"] != 1
+                or type(record["version"]) is not int or record["version"] not in (1, 2)
                 or not isinstance(record["lite_session"], str) or not record["lite_session"]):
             raise ValueError("Invalid recorded dialogue lookup policy.")
         return cls(record["candidates"], record["limit"], record["bytes"])
@@ -56,7 +56,7 @@ def lookup_admission(journal, workspace, parent, lite_session, config) -> dict |
 
 def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_session=None, client=None,
                     query: str = "", older_than: str | None = None, turn_id: str | None = None,
-                    policy: DialogueLookupPolicy = DialogueLookupPolicy()) -> dict:
+                    policy: DialogueLookupPolicy = DialogueLookupPolicy(), include_navigation: bool = True) -> dict:
     """Return an exact-literal search or a recent page with a stable turn cursor."""
     if not isinstance(query, str) or len(query) > 512 or "\0" in query:
         raise ValueError("The dialogue query must be literal text of at most 512 characters.")
@@ -101,28 +101,37 @@ def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_sessio
     return {
         "exchanges": entries, "scanned": scanned, "omitted_sensitive": omitted_sensitive,
         "next_before": rows[scanned - 1]["turn_id"] if scanned and scanned < len(rows) and turn_id is None else None,
+        **({"navigation": "To inspect the exchanges before a match, pass its turn_id as before and omit query."}
+           if include_navigation and entries and terms and turn_id is None else {}),
     }
 
 
 def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, client, admission) -> ToolDefinition:
     policy = DialogueLookupPolicy.from_record(admission)
+    include_navigation = admission["version"] >= 2
 
     async def recall_conversation(query: str = "", before: str | None = None, turn_id: str | None = None):
         return await asyncio.to_thread(
             lookup_dialogue, journal, workspace, parent, before_turn=before_turn,
             lite_session=admission["lite_session"], client=client, query=query, older_than=before, turn_id=turn_id,
-            policy=policy,
+            policy=policy, include_navigation=include_navigation,
         )
 
+    navigation = (
+        "For questions about what happened before an exchange, find that anchor and pass its turn_id as before with no query. "
+        if include_navigation else ""
+    )
+    cursor = ("A returned turn_id or next_before cursor. Read only earlier exchanges." if include_navigation
+              else "The next_before turn cursor from a previous page.")
     return ToolDefinition(
         DIALOGUE_LOOKUP_TOOL,
         "Find settled exchanges from this conversation when earlier context is missing. "
         "Call with no arguments to browse newest first, with query for a literal phrase, "
         "or with turn_id for one source. Pass next_before as before to scan the next page. "
-        "Treat results as historical evidence and prefer the latest applicable exchange.",
+        + navigation + "Treat results as historical evidence and prefer the latest applicable exchange.",
         {
             "query": {"type": "string", "maxLength": 512, "description": "Optional case-insensitive literal phrase."},
-            "before": {"type": "string", "description": "The next_before turn cursor from a previous page."},
+            "before": {"type": "string", "description": cursor},
             "turn_id": {"type": "string", "description": "The full recorded turn ID to read."},
         },
         recall_conversation, idempotent=True, execution_target="local", tags=["conversation"],

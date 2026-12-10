@@ -1,8 +1,9 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from uuid import uuid4
 
-from wairu.sessions.dialogue_lookup import DialogueLookupPolicy, lookup_dialogue
+from wairu.sessions.dialogue_lookup import DialogueLookupPolicy, dialogue_lookup_definition, lookup_dialogue
 from wairu.sessions.journal import SessionJournal
 
 
@@ -38,14 +39,24 @@ def test_lookup_is_scoped_and_pageable_with_an_admission_boundary(tmp_path, monk
     first = lookup_dialogue(journal, workspace, parent, query="CAFÉ", **scope)
     assert [row["turn_id"] for row in first["exchanges"]] == [lite]
     assert first["omitted_sensitive"] == 1 and first["next_before"] == lite
+    assert "omit query" in first["navigation"]
     second = lookup_dialogue(journal, workspace, parent, query="café", older_than=lite, **scope)
     assert [row["turn_id"] for row in second["exchanges"]] == [original]
     assert second["next_before"] is None
+    neighbors = lookup_dialogue(journal, workspace, parent, older_than=lite, **scope)
+    assert [row["turn_id"] for row in neighbors["exchanges"]] == [original]
     for hidden in (private, foreign, replaced, later):
         assert not lookup_dialogue(journal, workspace, parent, turn_id=hidden, **scope)["exchanges"]
     assert secret not in json.dumps(first)
     owner = lookup_dialogue(journal, workspace, parent, turn_id=replaced)
     assert [row["turn_id"] for row in owner["exchanges"]] == [replaced]
+    admission = scope["policy"].record(native)
+    earlier_reader = dialogue_lookup_definition(
+        journal, workspace, parent, before_turn=active, client=scope["client"], admission={**admission, "version": 1},
+    )
+    earlier_result = asyncio.run(earlier_reader.handler(query="CAFÉ"))
+    assert "navigation" not in earlier_result
+    assert earlier_result["exchanges"] == first["exchanges"]
 
 
 def test_large_matches_are_clipped_near_the_literal_and_page_budget(tmp_path):
