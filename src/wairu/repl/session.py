@@ -1651,6 +1651,7 @@ class REPLSession:
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
         frozen_interactive_compaction: bool = False,
+        frozen_dialogue_policy: bool = False,
         config: dict[str, Any] | None = None,
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
@@ -1716,6 +1717,16 @@ class REPLSession:
                 wairu["swarm"] = other
             else:
                 wairu.pop("swarm", None)
+            config = {**config, "wairu": wairu}
+        if (frozen_dialogue_policy and isinstance(config, dict)
+                and isinstance(settings := config.get("wairu"), dict)
+                and isinstance(darwin := settings.get("darwin"), dict)):
+            wairu = dict(settings)
+            other = {key: value for key, value in darwin.items() if key not in {"repl_history_turns", "repl_history_bytes"}}
+            if other:
+                wairu["darwin"] = other
+            else:
+                wairu.pop("darwin", None)
             config = {**config, "wairu": wairu}
         return contract_digest({
             "config": config,
@@ -1940,6 +1951,16 @@ class REPLSession:
                 omissions.append("Later requests can use excerpts backed by complete shell output artifacts.")
             if self._recorded_budget is not None and pool is None and not routes:
                 omissions.append("The recorded spend cap can reduce the context window at send time.")
+        elif self._scoped_instructions():
+            from wairu.workspace_instructions import capture_workspace_instructions
+
+            guidance = (await asyncio.to_thread(capture_workspace_instructions, workspace))["text"] or None
+        prior, dialogue = await self._lite_prior_dialogue(workspace, guidance)
+        if prior:
+            from wairu.sessions.darwin_dialogue import lite_dialogue_guidance
+
+            guidance = lite_dialogue_guidance(guidance, prior)
+            omissions.append(f"Prior Darwin dialogue · {len(dialogue['sources'])} exchanges · {dialogue['bytes']} bytes")
         if routes and self._recorded_budget is not None:
             omissions.append("This estimate uses the local window. Guarded input limits and prices are evaluated at send time.")
         if any("saved_ref" in image for image in self._pending_attachments):
@@ -2015,6 +2036,26 @@ class REPLSession:
         return await asyncio.to_thread(
             latest_settled_history, default_journal(), str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id,
         )
+
+    async def _lite_prior_dialogue(self, workspace: Path, guidance: str | None) -> tuple[str | None, dict | None]:
+        from wairu.sessions.darwin_dialogue import bind_dialogue, capture_dialogue, dialogue_limits
+        from wairu.sessions.tool_dispatch import supports_request_guidance
+        from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+        turns, limit = dialogue_limits(self._wairu_config_section("darwin"))
+        available = MAX_GUIDANCE_BYTES - (len(guidance.encode("utf-8")) + 2 if guidance else 0)
+        if not turns or not limit or available <= 0:
+            return None, None
+        dialogue = await asyncio.to_thread(
+            capture_dialogue, default_journal(), str(workspace), self.session_id, None, self._llmcore,
+            turns=turns, byte_limit=min(limit, available),
+        )
+        if dialogue is None:
+            return None, None
+        text, receipt = bind_dialogue("", dialogue)
+        if text and not supports_request_guidance(self._llmcore):
+            raise ValueError("The installed llmcore cannot carry prior dialogue into this Lite request.")
+        return text or None, receipt
 
     async def _open_recorded_turn(
         self, display_prompt, prompt, system_prompt, options, *, history, submission=None, memory_recall=None,
@@ -2168,6 +2209,13 @@ class REPLSession:
                 instruction_options["workspace_instructions"] = await asyncio.to_thread(
                     capture_workspace_instructions, Path.cwd(),
                 )
+            if submission is None and not restricted:
+                text, dialogue = await self._lite_prior_dialogue(
+                    Path(receipts.workspace), instruction_options.get("workspace_instructions", {}).get("text"),
+                )
+                if dialogue is not None:
+                    instruction_options["prior_dialogue"] = dialogue
+                    options = {**options, "request_guidance": text or ""}
             questions = {}
             if version := self._interactive_question_version(planning):
                 questions = {"interactive_questions": True, "question_version": version}
@@ -2220,7 +2268,8 @@ class REPLSession:
                 binding=self._recorded_binding(
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
-                    offload_file_feedback=file_offload, **tool_limits,
+                    offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
+                    **tool_limits,
                 ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **steering,
@@ -2241,7 +2290,8 @@ class REPLSession:
                 **({"managed_source_binding": self._recorded_binding(
                     managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
-                    offload_file_feedback=file_offload, **tool_limits,
+                    offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
+                    **tool_limits,
                 )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
                 **({"plan_policy": planning} if planning else {}),
@@ -2571,6 +2621,7 @@ class REPLSession:
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
                            "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
+                           "frozen_dialogue_policy": "prior_dialogue" in opened,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
                            "reasoning_tokens": opened.get("reasoning_tokens", 0),
@@ -2901,6 +2952,7 @@ class REPLSession:
             with self._one_turn_swarm() if swarm_task and self._recorded_darwin_swarm() else nullcontext():
                 darwin_response = await self._maybe_run_darwin_turn(
                     task, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
+                    **({"display_prompt": user_message} if task != user_message else {}),
                 )
         if darwin_response is not None:
             if isinstance(darwin_response, _UnavailableReply):
@@ -2908,6 +2960,16 @@ class REPLSession:
             return clean_assistant_text(darwin_response)
         if not self._record_coding_turns and self.required_check is not None:
             return _UnavailableReply("Required shell verification could not be prepared for this Darwin turn.")
+        if (not self._record_coding_turns and self._llmcore is not None and submission is None
+                and spec_workflow_scope is None and participant_guidance is None):
+            from wairu.sessions.darwin_dialogue import lite_dialogue_guidance
+
+            try:
+                prior, _ = await self._lite_prior_dialogue(Path.cwd().resolve(), request_guidance)
+                if prior:
+                    request_guidance = lite_dialogue_guidance(request_guidance, prior)
+            except ValueError as exc:
+                return _UnavailableReply(str(exc))
         handoff_options = {}
         if not self._record_coding_turns and self._llmcore is not None:
             if handoff := await asyncio.to_thread(self._read_history_handoff):
@@ -3732,6 +3794,7 @@ class REPLSession:
 
     async def _maybe_run_darwin_turn(
         self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
+        display_prompt: str | None = None,
     ) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
@@ -3786,6 +3849,7 @@ class REPLSession:
             return None
         return await self._run_darwin_turn(
             message, manager, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
+            **({"display_prompt": display_prompt} if display_prompt is not None else {}),
         )
 
     async def _moderate_darwin_input(self, message: str) -> Optional[str]:
@@ -3913,6 +3977,7 @@ class REPLSession:
 
     async def _run_darwin_turn(
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
+        display_prompt: str | None = None,
     ) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
@@ -4008,6 +4073,7 @@ class REPLSession:
                         "max_iterations": max_iterations, "native_decision_prompt": native_decision_prompt,
                         "skip_validation": skip_validation, "synthesis_on_progress_stall": stall_synthesis,
                     },
+                    display_prompt=display_prompt,
                 )
             except ValueError as exc:
                 return _UnavailableReply(str(exc))
@@ -5319,10 +5385,10 @@ class REPLSession:
                 project_transcript, messages, ranges, storage=storage, continuations=continuations,
             )
 
-        if limit is None and before_turn is None:
+        if limit is None or before_turn is not None:
             try:
                 prior_darwin = await asyncio.to_thread(
-                    read_dialogue, default_journal(), workspace, self.session_id, limit=-1,
+                    read_dialogue, default_journal(), workspace, self.session_id, limit=-1, before_turn=before_turn,
                 )
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.debug("Recorded Darwin display transcript unavailable (%s)", type(exc).__name__)

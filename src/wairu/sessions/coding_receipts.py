@@ -1320,6 +1320,12 @@ class CodingReceipts(JournalWriter):
                     body["memory_recall"],
                     query=body.get("display_prompt"), prompt=body.get("prompt"), system_prompt=body.get("system_prompt"),
                 )
+            if "prior_dialogue" in body:
+                from wairu.sessions.darwin_dialogue import validate_dialogue
+
+                if version not in _INTERACTIVE_VERSIONS or "background_reply" in body:
+                    raise ValueError("Prior dialogue requires an interactive operator turn")
+                validate_dialogue(body["prior_dialogue"], body["options"].get("request_guidance"))
             self.opened = body
         elif kind == HEADLESS_PROMPT_EVENT:
             if (not self.opened.get("headless_prompt_version") or self.headless_prompt is not None
@@ -4670,6 +4676,8 @@ class CodingReceipts(JournalWriter):
                 if step is None or number < step for digest, packet in packets.items()}
 
     def status(self) -> dict[str, Any]:
+        from wairu.sessions.darwin_dialogue import dialogue_metadata
+
         participant_guidance = self.opened.get("participant_guidance", {})
         participant_sources = participant_guidance.get("sources") or self.participant_sources_before()
         recall = self.opened.get("memory_recall")
@@ -4837,6 +4845,7 @@ class CodingReceipts(JournalWriter):
             **({"headless_prompt_sequence": self.headless_prompt_sequence} if self.headless_prompt_sequence is not None else {}),
             **({"memory_recall": recall} if recall is not None else {}),
             **({"memory_recall_status": recall_status} if recall_status else {}),
+            **({"prior_dialogue": dialogue_metadata(dialogue)} if (dialogue := self.opened.get("prior_dialogue")) else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
             **{key: self.opened[key] for key in ("plan_policy", "accepted_plan") if key in self.opened},

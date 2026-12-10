@@ -7,10 +7,9 @@ from pathlib import Path
 from wairu.sessions.compiler_feedback import DEFAULT_COMPILER_PREFIX_BYTES, MAX_COMPILER_PREFIX_BYTES
 from wairu.sessions.darwin_check import DarwinCompletionCheck
 from wairu.sessions.darwin_dialogue import (
-    DEFAULT_HISTORY_BYTES,
-    DEFAULT_HISTORY_TURNS,
     bind_dialogue,
     capture_dialogue,
+    dialogue_limits,
     validate_dialogue,
 )
 from wairu.sessions.darwin_edit_gate import DarwinEditGate
@@ -108,14 +107,10 @@ def _register_coordination(session, manager, source, scope, **handler_options) -
 async def start_recorded_darwin(
     session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
+    display_prompt: str | None = None,
 ) -> str:
     cfg = session._wairu_config_section("darwin")
-    history_turns = cfg.get("repl_history_turns", DEFAULT_HISTORY_TURNS)
-    history_bytes = cfg.get("repl_history_bytes", DEFAULT_HISTORY_BYTES)
-    if type(history_turns) is not int or not 0 <= history_turns <= 100:
-        raise ValueError("[wairu.darwin].repl_history_turns must be an integer from 0 to 100.")
-    if type(history_bytes) is not int or not 0 <= history_bytes <= 131072:
-        raise ValueError("[wairu.darwin].repl_history_bytes must be an integer from 0 to 131072.")
+    history_turns, history_bytes = dialogue_limits(cfg)
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {})}
     share_reviews = cfg.get("repl_share_approvals", False)
@@ -197,6 +192,7 @@ async def start_recorded_darwin(
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
             "options": options, "verifier_arguments": verifier.arguments if verifier else None,
             "max_model_attempts": limits.max_model_attempts if limits else None,
+            **({"display_prompt": display_prompt} if display_prompt is not None else {}),
             **({"verify_after_edits": paths} if paths else {}),
             **({"prior_dialogue": dialogue} if dialogue is not None else {}),
             **({"private_council_scope": council_scope} if council_scope else {}),
@@ -267,7 +263,7 @@ async def _drive(session, manager, recording, route, check) -> str:
     from wairu.sessions.trace_catalog import index_capture
 
     opening = recording.opening
-    validate_dialogue(opening)
+    validate_dialogue(opening.get("prior_dialogue"), opening["context"])
     tools = session._plugin_registry.get_all_tools() if session._plugin_registry is not None else ()
     limits = DarwinHeadlessLimits(opening["max_model_attempts"], None)
     attempts = JournalWriter(recording.writer.journal, str(Path.cwd().resolve()), session.session_id, DARWIN_ATTEMPTS)

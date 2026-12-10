@@ -19,11 +19,10 @@ def test_dialogue_retains_both_ends_under_a_utf8_budget(monkeypatch):
     monkeypatch.setattr(darwin_dialogue, "read_dialogue", lambda *args, **kwargs: rows)
     dialogue = darwin_dialogue.capture_dialogue(None, "workspace", "parent", "lite", client, turns=3, byte_limit=480)
     context, receipt = darwin_dialogue.bind_dialogue("Current guidance π", dialogue)
-    darwin_dialogue.validate_dialogue({"context": context, "prior_dialogue": receipt})
+    darwin_dialogue.validate_dialogue(receipt, context)
     assert receipt["bytes"] <= 480 and receipt["omitted_sensitive_pairs"] == 1
     assert receipt["sources"] == [{"turn_id": "latest", "engine": "lite", "sequence": 4, "clipped": True}]
     assert all(marker in context for marker in ("front-user", "end-user", "front-reply", "end-reply", "failed"))
     assert secret not in context and "Earlier answer" not in context
     with pytest.raises(ValueError, match="dialogue changed"):
-        darwin_dialogue.validate_dialogue({"context": context.replace("front-user", "edit--user"),
-                                          "prior_dialogue": receipt})
+        darwin_dialogue.validate_dialogue(receipt, context.replace("front-user", "edit--user"))

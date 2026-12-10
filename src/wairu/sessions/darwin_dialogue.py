@@ -17,17 +17,33 @@ _DIALOGUE_HEADER = (
 _CLIPPED = "\n[Excerpt clipped]\n"
 
 
-def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str | None = None) -> list[dict]:
+def dialogue_limits(config: dict) -> tuple[int, int]:
+    turns = config.get("repl_history_turns", DEFAULT_HISTORY_TURNS)
+    size = config.get("repl_history_bytes", DEFAULT_HISTORY_BYTES)
+    if type(turns) is not int or not 0 <= turns <= 100:
+        raise ValueError("[wairu.darwin].repl_history_turns must be an integer from 0 to 100.")
+    if type(size) is not int or not 0 <= size <= 131072:
+        raise ValueError("[wairu.darwin].repl_history_bytes must be an integer from 0 to 131072.")
+    return turns, size
+
+
+def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str | None = None,
+                  before_turn: str | None = None) -> list[dict]:
     """Get the most recent real exchanges, newest first, under the owner's journal scope."""
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
 
     try:
         with journal.transaction() as db:
             rows = db.execute(f"""
+                WITH boundary AS (
+                    SELECT opening.rowid AS cutoff FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                    WHERE s.workspace=:workspace AND s.parent=:parent AND s.id=:before_turn AND {INTERACTIVE_TURN}
+                )
                 SELECT * FROM (
                     SELECT s.id AS turn_id, 'darwin' AS engine, opening.at AS asked_at,
                            closing.at AS answered_at, closing.rowid AS position, closing.seq AS sequence,
-                           json_extract(opening.body, '$.prompt') AS prompt,
+                           coalesce(json_extract(opening.body, '$.display_prompt'),
+                                    json_extract(opening.body, '$.prompt')) AS prompt,
                            json_extract(closing.body, '$.response') AS response,
                            json_extract(closing.body, '$.required_check.status') AS verification,
                            json_extract(closing.body, '$.terminal_mode') AS outcome
@@ -53,9 +69,10 @@ def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str |
                 )
                 WHERE typeof(prompt)='text' AND length(trim(prompt))>0
                   AND typeof(response)='text' AND length(trim(response))>0
+                  AND (:before_turn IS NULL OR position < (SELECT cutoff FROM boundary))
                 ORDER BY position DESC LIMIT :limit
             """, {"workspace": workspace, "parent": parent, "darwin": INTERACTIVE_DARWIN_RECORDING,
-                  "lite_session": lite_session, "limit": limit}).fetchall()
+                  "lite_session": lite_session, "limit": limit, "before_turn": before_turn}).fetchall()
             return [dict(row) for row in rows]
     except (FileNotFoundError, UninitializedJournal):
         return []
@@ -145,18 +162,30 @@ def bind_dialogue(context: str, dialogue: dict) -> tuple[str, dict]:
     return prefix + text, {**body, "sha256": contract_digest({**body, "text": text})}
 
 
-def validate_dialogue(opening: dict) -> None:
-    receipt = opening.get("prior_dialogue")
+def validate_dialogue(receipt: dict | None, context: str) -> None:
     if receipt is None:
         return
     if not isinstance(receipt, dict) or receipt.get("version") != 1:
-        raise ValueError("The recorded Darwin dialogue is invalid.")
+        raise ValueError("The recorded prior dialogue is invalid.")
     offset = receipt.get("offset")
-    context = opening["context"]
-    if type(offset) is not int or not 0 <= offset <= len(context):
-        raise ValueError("The recorded Darwin dialogue offset is invalid.")
+    if not isinstance(context, str) or type(offset) is not int or not 0 <= offset <= len(context):
+        raise ValueError("The recorded prior dialogue offset is invalid.")
     text = context[offset:]
     body = {key: value for key, value in receipt.items() if key != "sha256"}
     if (len(text.encode("utf-8")) != receipt.get("bytes")
             or contract_digest({**body, "text": text}) != receipt.get("sha256")):
-        raise ValueError("The recorded Darwin dialogue changed.")
+        raise ValueError("The recorded prior dialogue changed.")
+
+
+def dialogue_metadata(receipt: dict) -> dict:
+    return {key: receipt[key] for key in ("sha256", "sources", "bytes", "omitted_sensitive_pairs")}
+
+
+def lite_dialogue_guidance(workspace: str | None, dialogue: str | None) -> str | None:
+    """Place prior replies ahead of current worktree guidance in the prepared user query."""
+    from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+    rendered = "\n\n".join(filter(None, (dialogue, workspace)))
+    if dialogue and len(rendered.encode("utf-8")) > MAX_GUIDANCE_BYTES:
+        raise ValueError("Workspace guidance and the recorded prior dialogue exceed the request byte limit.")
+    return rendered or None

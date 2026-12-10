@@ -3639,6 +3639,12 @@ class ToolDispatcher:
                 handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
         instructions = receipts.opened.get("workspace_instructions") if receipts else None
         guidance = (instructions["text"] or None) if instructions else request_guidance
+        prior_dialogue = request_guidance if receipts and receipts.opened.get("prior_dialogue") else None
+        if prior_dialogue and instructions:
+            from wairu.sessions.darwin_dialogue import lite_dialogue_guidance
+
+            guidance = lite_dialogue_guidance(guidance, prior_dialogue)
+        guidance = guidance or None
         if (guidance or instructions) and (
             self._context_window is not None or not supports_request_guidance(self._llmcore)
         ):
@@ -4438,6 +4444,11 @@ class ToolDispatcher:
             elif cached is None:
                 if receipts and receipts.tracks_file_instructions:
                     guidance = await self._prepare_file_guidance(receipts, _round, tool_entries)
+                    if prior_dialogue:
+                        try:
+                            guidance = lite_dialogue_guidance(guidance, prior_dialogue)
+                        except ValueError as exc:
+                            raise UnsettledTurn("context_instructions_overflow", str(exc)) from exc
                 if checkpoint_round and _round == 0:
                     if not supports_request_guidance(self._llmcore):
                         raise UnsettledTurn("contract_changed", "A starting checkpoint requires native request guidance")

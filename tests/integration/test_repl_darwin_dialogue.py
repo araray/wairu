@@ -142,3 +142,154 @@ main()
         assert any(first in message and reply in message and "WORKSPACE-483" in message for message in requests)
         assert all("WORKSPACE-NEW" not in message for message in requests)
 
+
+def test_return_to_lite_with_native_history_and_resume_from_the_admitted_dialogue(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "datum.txt").write_text("Saved native observation 817.\n")
+    instructions = workspace / "AGENTS.md"
+    instructions.write_text("Before-cut guidance 221.\n")
+    parent = "roundtrip-dialogue"
+    baseline = "The native read was completed."
+    mark = "Darwin chose cedar 396."
+    recalled = "Lite retained the cedar selection."
+    final = "Darwin saw the Lite follow-up."
+    live = "Lite saw the last Darwin exchange."
+    first_lite_request = "Read the native observation."
+    followup_query = "What did Darwin choose?"
+    provider = Script()
+    phase = "baseline"
+    captured = []
+    baseline_calls = 0
+
+    def answer(body):
+        nonlocal baseline_calls
+        messages = body["messages"]
+        content = "\n".join(str(message.get("content") or "") for message in messages)
+        if phase == "baseline":
+            baseline_calls += 1
+            if baseline_calls == 1:
+                return "native-817", "read_file_lines", {"path": "datum.txt", "offset": 1, "limit": 1}
+            assert "Saved native observation 817" in json.dumps(replacement.native_feedback(messages, "native-817"))
+            return baseline
+        if "strategic planning agent" in content:
+            return "1. Recall the necessary context.\n2. Answer."
+        if phase == "darwin":
+            return f"Final Answer: {mark}"
+        if phase == "followup":
+            captured.append(messages)
+            assert content.count(mark) == 1 and content.count(baseline) == 1
+            assert "Before-cut guidance 221" in content and "After-cut guidance 529" not in content
+            assert "Saved native observation 817" in json.dumps(replacement.native_feedback(messages, "native-817"))
+            return recalled
+        if phase == "return":
+            assert content.count(mark) == 1 and content.count(recalled) == 1
+            return f"Final Answer: {final}"
+        assert phase == "live" and content.count(final) == 1
+        return live
+
+    provider.answer = answer
+    entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+    barrier = tmp_path / "lite-opening-committed"
+    cut = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+append = JournalWriter.record
+
+async def record(self, command, kind, body, **kwargs):
+    seq = await append(self, command, kind, body, **kwargs)
+    if kind == 'turn.opened':
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return seq
+
+JournalWriter.record = record
+main()
+"""]
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("repl_record_turns = true\nrepl_history_turns = 6\n"
+                         "[wairu.project]\nscoped_instructions = true\n")
+        original = profile.read_text()
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        flags = ["--config", str(profile), "run", "--tui-backend", "avui", "--session", parent]
+        lite = [*flags, "--engine", "lite", "--record-turns"]
+        darwin = [*flags, "--engine", "darwin"]
+
+        def send_and_close(options, label, prompt, reply):
+            with Peer([*entry, *options], env, workspace, 100, tmp_path / f"{label}.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(prompt.encode() + b"\r")
+                peer.terminal(reply.encode())
+                while time.monotonic() < peer.deadline and peer.process.poll() is None:
+                    settled = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                    if settled and settled[0]["response"] == reply:
+                        break
+                    time.sleep(0.05)
+                else:
+                    pytest.fail(f"The {label} answer did not settle in the journal")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=15) == 0
+
+        send_and_close(lite, "baseline", first_lite_request, baseline)
+        phase = "darwin"
+        send_and_close(darwin, "darwin", "Pick a common wood and describe the selection.", mark)
+        phase = "followup"
+        with Peer([*cut, *lite], env, workspace, 100, tmp_path / "cut.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(followup_query.encode() + b"\r")
+            while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                time.sleep(0.025)
+            assert barrier.exists()
+            peer.kill()
+        assert not captured
+        listed = invoke(workspace, env, profile, "turn", "list")
+        assert listed.returncode == 0, listed.stderr
+        turn_id = json.loads(listed.stdout)[0]["id"]
+        shown = invoke(workspace, env, profile, "turn", "show", turn_id)
+        assert shown.returncode == 0, shown.stderr
+        summary = json.loads(shown.stdout)["prior_dialogue"]
+        assert [source["engine"] for source in summary["sources"]] == ["darwin"]
+        assert mark not in shown.stdout
+
+        profile.write_text(original.replace("repl_history_turns = 6", "repl_history_turns = 0"))
+        instructions.write_text("After-cut guidance 529.\n")
+        with Peer([*entry, *lite, "--resume-turn", turn_id], env, workspace, 100, tmp_path / "resume.log") as peer:
+            peer.terminal(mark.encode())
+            peer.terminal(recalled.encode())
+            while time.monotonic() < peer.deadline and peer.process.poll() is None:
+                settled = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                if settled and settled[0]["response"] == recalled:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail("The resumed Lite answer did not settle in the journal")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        assert len(captured) == 1
+        profile.write_text(original)
+
+        phase = "return"
+        with Peer([*entry, *darwin], env, workspace, 100, tmp_path / "returned.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Check what our Lite follow-up established.\r")
+            peer.terminal(final.encode())
+            peer.send(b"/engine lite\r")
+            peer.terminal(b"Engine switched to 'lite'")
+            phase = "live"
+            peer.send(b"Keep the latest answer in mind.\r")
+            peer.terminal(live.encode())
+            peer.terminal(b"tokens:")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        assert not provider.failures and baseline_calls == 2
+

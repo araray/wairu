@@ -13239,11 +13239,15 @@ The saved verifier still asks for separate shell approval.
 
 New recorded Darwin turns carry recent settled prompt-and-reply pairs
 from the same workspace and conversation. Matching recorded Lite
-exchanges can carry over when you switch to Darwin. Set either history
-limit to zero to disable this context on new turns. Recovery keeps the
-context already saved with a pending turn. `wairu turn show TURN_ID`
-reports source turn IDs, bytes and clipping. `/export-md` includes
-settled Darwin replies after you reopen the conversation.
+exchanges carry over when you switch to Darwin. When you return to Lite,
+the recorded Darwin exchanges join the next request alongside Lite's
+native history. Use `/engine lite` in a Darwin terminal, or reopen with
+`wairu run --engine lite --record-turns --session SESSION_ID` for
+recoverable Lite turns. Set either history limit to zero to disable
+this context on new turns. Recovery keeps the original context.
+`wairu turn show TURN_ID` reports source turn IDs, bytes and clipping
+for recorded turns. `/export-md` includes the settled exchanges when
+you reopen the conversation.
 
 If the terminal stopped with a native file edit open for review,
 `/resume-turn` reopens the same proposal without a model request.
