@@ -13130,6 +13130,19 @@ The admitted prompt and settled answer are saved in full. The original
 model-attempt cap continues across restarts. If configured, the saved cycle
 deadline also counts time with the process stopped.
 
+To inspect a recorded Darwin turn across process restarts, pass a new
+`--trace-file` on each launch or resume. Add `--trace-http` to observe
+HTTP exchanges. Read the saved timeline from the original workspace.
+
+```sh
+wairu trace timeline --turn TURN_ID --tree
+```
+
+The timeline discovers registered captures for you. It shows each
+segment's iterations, tool calls and provider activity alongside the
+turn's cumulative attempts, native effects and verifier status.
+Omit `--tree` for JSON.
+
 New headless Lite turns that combine `--require-edit` and
 `--require-check` reserve the last round for the verifier when there are
 at least two rounds. Set `reserve_check_after_required_edits = false` in
