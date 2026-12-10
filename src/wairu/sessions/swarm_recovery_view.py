@@ -218,7 +218,7 @@ def _can_check_saved_reply(worker):
     return bool(worker.get("pending_guarded_reply") or worker.get("pending_buffered_reply"))
 
 
-def _checked_context_recovery(journal, workspace, batch, member, worker):
+def _checked_draft_recovery(journal, workspace, batch, member, worker):
     from wairu.sessions.swarm_draft_recovery import recover_checked_draft
 
     try:
@@ -231,14 +231,14 @@ def _checked_context_recovery(journal, workspace, batch, member, worker):
         return None
     check = draft["check"]
     command = f"wairu swarm recover-draft {shlex.quote(batch)} {member['ordinal']} --run {shlex.quote(check['run'])}"
-    worker.update(
-        action="recover_draft",
-        reason="The saved phase reached its context limit. Recover the checked draft without rerunning the writer.",
-        checked_draft={
-            "run": check["run"], "state": check["state"], "generation": draft["generation"],
-            "edit_receipt": draft["edit_receipt"], "inspect": command + " --output",
-        },
-    )
+    worker["checked_draft"] = {
+        "run": check["run"], "state": check["state"], "generation": draft["generation"],
+        "edit_receipt": draft["edit_receipt"], "inspect": command + " --output",
+    }
+    if worker["action"] is None:
+        worker["action"] = "recover_draft"
+        reason = ("The saved phase reached its context limit." if worker.get("inspect_context") else worker["reason"])
+        worker["reason"] = reason + " Recover the checked draft without rerunning the writer."
     return {"action": "recover_draft", "members": [member["ordinal"]], "retry_unknown": False,
             "command": command + " --worktree <path>"}
 
@@ -301,13 +301,19 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                 blockers.append("parent_inactive")
     if operation is None and not any(code in blockers for code in {"tower", "delegated", "workflow", "goal"}):
         blockers.append("owner_unavailable")
-    choices = []
+    choices, alternate_drafts = [], []
     if "coordinator_active" not in blockers:
         for worker in workers:
             member = roster["members"][worker["ordinal"] - 1]
-            if (worker.get("inspect_context") and member.get("draft_check")
-                    and (choice := _checked_context_recovery(journal, workspace, batch, member, worker))):
-                choices.append(choice)
+            context_stop = bool(worker.get("inspect_context"))
+            failed_writer = (
+                submission == "operator" and member["state"] == "failed" and member.get("worktree")
+                and worker["action"] in (None, "resume") and not member.get("continued_as")
+                and "stop_requested_at" not in member
+            )
+            if (member.get("draft_check") and (context_stop or failed_writer)
+                    and (choice := _checked_draft_recovery(journal, workspace, batch, member, worker))):
+                (choices if worker["action"] == "recover_draft" else alternate_drafts).append(choice)
     if operation and not blockers:
         def command_for(ordinals, fresh, unknown):
             if headless_parent:
@@ -355,7 +361,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                                    "command": f"{'wairu-next' if headless_parent else 'wairu run'} --resume-turn {parent_turn}"})
     return {
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
-        "through_seq": cursor, "blockers": blockers, "workers": workers, "choices": choices,
+        "through_seq": cursor, "blockers": blockers, "workers": workers, "choices": choices + alternate_drafts,
         **({"parent_turn": parent_turn} if parent_turn else {}),
         **({"parent_surface": "headless"} if headless_parent else {}),
     }

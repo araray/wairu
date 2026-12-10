@@ -3908,9 +3908,10 @@ Keep the edited files in their recorded state until export completes.
 Use the ordinary `swarm diff` report to inspect receipts when the
 live files have moved on.
 
-After a Darwin context stop, run `wairu swarm recovery BATCH_ID --text`.
-When Wairu can verify a retained check for the latest edit, the report
-includes its verdict and the exact `recover-draft` command. Supply a new
+After a Darwin context stop or an operator Swarm writer failure, run
+`wairu swarm recovery BATCH_ID --text`. When Wairu verifies a retained
+check for the latest edit, the report can offer its verdict and the exact
+`recover-draft` command alongside the original resume. Supply a new
 worktree path to recover the checked revision. This reuses the recorded
 check and leaves the original checkout available.
 

@@ -601,6 +601,49 @@ async def test_swarm_recovery_report_does_not_claim_or_advance_the_batch(tmp_pat
     assert read_swarm(journal, workspace, batch.id)["through_seq"] == cursor
 
 
+def test_failed_operator_writer_can_recover_the_checked_snapshot_as_an_alternative(tmp_path, monkeypatch):
+    from wairu.sessions import swarm_draft_recovery, swarm_recovery_view
+
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    batch, check_run = "a" * 32, "b" * 32
+    member = {
+        "ordinal": 1, "state": "failed", "stream_origin": 1, "worktree": {"assignment": "writer"},
+        "draft_check": {"check": "test"}, "result": {"error": "Maximum iterations exceeded"},
+    }
+    roster = {
+        "batch_id": batch, "session_id": "owner", "generation": 1, "through_seq": 8,
+        "submission": "operator", "members": [member],
+    }
+    monkeypatch.setattr(swarm_recovery_view, "read_swarm", lambda *_: roster)
+    monkeypatch.setattr(swarm_recovery_view, "batch_retries", lambda *_: [])
+
+    def retained(journal_seen, path, batch_seen, ordinal, *, require_recoverable):
+        assert (journal_seen, path, batch_seen, ordinal) == (journal, tmp_path, batch, 1)
+        assert require_recoverable
+        return {"member_result": "failed", "stream_origin": 1, "generation": 1,
+                "edit_receipt": 17, "check": {"run": check_run, "state": "failed"}}
+
+    monkeypatch.setattr(swarm_draft_recovery, "recover_checked_draft", retained)
+    read = swarm_recovery_view.read_swarm_recovery
+    report = read(journal, workspace, batch)
+    resume, recover = report["choices"]
+    assert resume["action"] == "resume"
+    assert recover["command"] == f"wairu swarm recover-draft {batch} 1 --run {check_run} --worktree <path>"
+    [worker] = report["workers"]
+    assert worker["action"] == "resume" and worker["checked_draft"]["edit_receipt"] == 17
+    assert "Saved check failed" in swarm_recovery_view.format_swarm_recovery(report)
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("The original worker has an unresolved native effect")
+
+    monkeypatch.setattr(swarm_draft_recovery, "recover_checked_draft", unavailable)
+    assert read(journal, workspace, batch)["choices"] == [resume]
+    with swarm_recovery_view.JournalWriter(journal, workspace, "owner", "swarm", batch).claim():
+        busy = read(journal, workspace, batch)
+        assert busy["blockers"] == ["coordinator_active"] and not busy["choices"]
+
+
 async def test_socket_draft_reuses_message_identity_after_lost_reply(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
