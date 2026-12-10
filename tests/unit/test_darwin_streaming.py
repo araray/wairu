@@ -1031,6 +1031,33 @@ class TestReplDarwinRouting:
         # Manager cached for later turns.
         assert session._darwin_manager is manager
 
+    async def test_workspace_guidance_admission_refuses_a_symlink(self, tmp_path, monkeypatch):
+        from wairu.repl.session import _UnavailableReply
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "other.txt").write_text("A rule outside the admitted instruction file.")
+        (tmp_path / "WAIRU.md").symlink_to("other.txt")
+        session = make_repl_session(repl_routing=True)
+        session._config["wairu"]["project"] = {"scoped_instructions": True}
+
+        response = await session._run_cognitive_cycle("Inspect the file.", listed_effort=False)
+
+        assert isinstance(response, _UnavailableReply) and "instruction source must be a regular file" in response
+        session._llmcore.create_enhanced_agent_manager.assert_not_called()
+        session._llmcore.chat.assert_not_called()
+
+    async def test_workspace_guidance_needs_the_darwin_context_contract(self):
+        from wairu.repl.session import _UnavailableReply
+
+        session = make_repl_session(repl_routing=True)
+        cycle = FakeCycle([], final_answer="")
+        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=make_darwin_manager(cycle))
+
+        response = await session._maybe_run_darwin_turn("Inspect the file.", request_guidance="Workspace rule.")
+
+        assert isinstance(response, _UnavailableReply) and "compatible llmcore" in response
+        assert cycle.calls == []
+
     async def test_no_final_answer_reports_interruption_without_replay(self):
         from wairu.repl.session import _UnavailableReply
 

@@ -909,7 +909,15 @@ selection and final synthesis. This also applies when `--engine auto`
 selects Darwin. With a compatible llmcore, `wairu-next` enables the chain
 by default. Use the same setting shown above to enable it in `wairu`.
 
-Successful built-in line reads and file edits can activate more specific rules
+The interactive Darwin engine uses the same chain alongside the active
+persona's prompt. Classic Lite also receives the chain as request guidance.
+Both take a fresh snapshot for each new turn. You can inspect Darwin
+requests from `wairu run --engine darwin` or `--engine auto` with
+`--trace-dir DIR --trace-context --trace-http`. On `auto`, the directory
+captures turns that select Darwin. Choose recorded Lite to journal the
+scope and recover it after a process restart.
+
+During recorded Lite turns, successful built-in line reads and file edits can activate more specific rules
 for the following model request. Wairu uses the resolved result path and the
 active file grant. Discovery stays inside the launch checkout. Each directory
 keeps the revision first captured during that turn, and a restart reuses already

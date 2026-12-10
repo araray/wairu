@@ -1738,12 +1738,15 @@ class REPLSession:
                 return True
         return False
 
-    def _scoped_recorded_instructions(self) -> bool:
+    def _scoped_instructions(self) -> bool:
         from wairu.workspace_instructions import scoped_instructions_enabled
 
-        return self._record_coding_turns and scoped_instructions_enabled(
+        return scoped_instructions_enabled(
             self._wairu_config_section("project"), default=self._scoped_instructions_default,
         )
+
+    def _scoped_recorded_instructions(self) -> bool:
+        return self._record_coding_turns and self._scoped_instructions()
 
     def _interactive_question_version(self, planning):
         from wairu.sessions.user_questions import BACKGROUND_QUESTION_VERSION, QUESTION_FORM_VERSION
@@ -2856,9 +2859,20 @@ class REPLSession:
             from wairu.repl.route_picker import check_selected_effort
 
             listed_effort = await check_selected_effort(self) if route is None else False
+        request_guidance = None
+        if not self._record_coding_turns and self._llmcore is not None and self._scoped_instructions():
+            from wairu.workspace_instructions import capture_workspace_instructions
+
+            try:
+                snapshot = await asyncio.to_thread(capture_workspace_instructions, Path.cwd())
+            except (OSError, ValueError) as exc:
+                return _UnavailableReply(f"Could not prepare workspace guidance. {exc}")
+            request_guidance = snapshot["text"] or None
         darwin_response = None
         if not self._record_coding_turns and not draft_images and spec_workflow_scope is None:
-            darwin_response = await self._maybe_run_darwin_turn(task, route=route, listed_effort=listed_effort)
+            darwin_response = await self._maybe_run_darwin_turn(
+                task, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
+            )
         if darwin_response is not None:
             if isinstance(darwin_response, _UnavailableReply):
                 return darwin_response
@@ -2959,6 +2973,8 @@ class REPLSession:
                 with self._one_turn_swarm() if swarm_task else nullcontext():
                     if spec_workflow_scope is not None:
                         run_kwargs["spec_workflow_scope"] = spec_workflow_scope
+                    if request_guidance:
+                        run_kwargs["request_guidance"] = request_guidance
                     turn = await self._tool_dispatcher.run_turn(message, system_prompt, **run_kwargs, **handoff_options)
                 if classic_images:
                     self.release_staged_images(images)
@@ -2986,6 +3002,11 @@ class REPLSession:
                         self._llmcore, self.provider, self.model, self.reasoning_effort, listed_effort=listed_effort,
                     )
                 chat = self._llmcore.chat
+                if request_guidance:
+                    from wairu.sessions.tool_dispatch import supports_request_guidance
+
+                    if not supports_request_guidance(self._llmcore):
+                        return _UnavailableReply("Workspace instructions require compatible llmcore preparation.")
                 with self._provider_attempts.tracking():
                     response = await chat(
                         message=task,
@@ -2995,6 +3016,7 @@ class REPLSession:
                         enable_rag=False,  # Disable RAG for simple chat
                         **manual_options,
                         **handoff_options,
+                        **({"request_guidance": request_guidance} if request_guidance else {}),
                         **self._provider_attempts.options(chat),
                     )
                     if hasattr(response, "__aiter__"):
@@ -3677,7 +3699,9 @@ class REPLSession:
     # F4: COMPLEX-turn routing to the streaming Darwin engine
     # ------------------------------------------------------------------
 
-    async def _maybe_run_darwin_turn(self, message: str, *, route=None, listed_effort: bool = False) -> Optional[str]:
+    async def _maybe_run_darwin_turn(
+        self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
+    ) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
         Consults :attr:`active_engine` (task):
@@ -3729,7 +3753,9 @@ class REPLSession:
         manager = await self._ensure_repl_darwin_manager()
         if manager is None:
             return None
-        return await self._run_darwin_turn(message, manager, route=route, listed_effort=listed_effort)
+        return await self._run_darwin_turn(
+            message, manager, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
+        )
 
     async def _moderate_darwin_input(self, message: str) -> Optional[str]:
         """Pre-flight moderation of a REPL-Darwin turn input (SF-1).
@@ -3793,7 +3819,9 @@ class REPLSession:
             self._darwin_unavailable = True
             return None
 
-    async def _run_darwin_turn(self, message: str, manager: Any, *, route=None, listed_effort: bool = False) -> Optional[str]:
+    async def _run_darwin_turn(
+        self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
+    ) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
         A fresh ``EnhancedAgentState`` is used per turn (each turn is its
@@ -3809,10 +3837,12 @@ class REPLSession:
         from wairu.sessions.darwin_stream import (
             DARWIN_INTERRUPTED_MESSAGE,
             DarwinUsage,
+            cognitive_cycle_of,
             record_darwin_usage,
             stream_cognitive_updates,
         )
         from wairu.sessions.journal import JournalWriter
+        from wairu.workspace_instructions import workspace_guidance_as_context
 
         section = self._wairu_config_section("darwin")
         # [wairu.darwin] skip_validation (default True): bypass llmcore's
@@ -3824,11 +3854,19 @@ class REPLSession:
         except (TypeError, ValueError):
             max_iterations = 10
 
+        guidance = (
+            workspace_guidance_as_context(request_guidance) if request_guidance else self._project_snapshot.instructions
+        )
+        context = "\n\n".join(filter(None, (self._persona_prompt_section(), guidance)))
+        tool_allow = getattr(self._active_persona, "tool_allow", None)
+        if context and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True:
+            return _UnavailableReply("Interactive Darwin requires compatible llmcore preparation for turn guidance.")
+
         try:
             from wairu.sessions.darwin_state import WairuDarwinState
 
             darwin_session_id = f"repl-darwin-{self.session_id}"
-            state = WairuDarwinState(goal=message, session_id=darwin_session_id)
+            state = WairuDarwinState(goal=message, session_id=darwin_session_id, context=context)
         except Exception as e:
             logger.warning(f"REPL Darwin state unavailable: {e}")
             self._darwin_unavailable = True
@@ -3861,7 +3899,7 @@ class REPLSession:
             effort=self.reasoning_effort if route is None else None,
             listed_effort=listed_effort,
             usage=usage,
-            tool_allow=getattr(self._active_persona, "tool_allow", None),
+            tool_allow=tool_allow,
         )
         # The legacy cycle can act before its first update. Only pre-cycle
         # setup can establish that switching to Lite is safe.
@@ -4271,16 +4309,15 @@ class REPLSession:
         return decision
 
     def _build_project_context_block(self) -> str:
-        """Load the F3 project context block (WAIRU.md + git state) once.
+        """Load the session's project context and informational git state.
 
-        Reads the ``[wairu.project]`` config section (missing → defaults)
-        and walks up from the working directory for the context file.
-        Best-effort: any failure degrades to no project context.
+        Scoped instruction files are captured at turn admission.
+        With scoping disabled, the legacy context file is read at startup.
         """
         try:
             self._project_snapshot = capture_project_context(
                 config=self._wairu_config_section("project"),
-                include_context_file=not self._scoped_recorded_instructions(),
+                include_context_file=not self._scoped_instructions(),
             )
             return self._project_snapshot.prompt
         except Exception as e:
