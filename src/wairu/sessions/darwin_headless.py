@@ -278,11 +278,13 @@ async def run_headless_darwin_turn(
 
         darwin_config = recording.opening["darwin_config"]
         correct_edit_prefixes = interactive is not None and darwin_config.get("repl_correct_edit_prefixes") is True
+        shared_review_bytes = darwin_config.get("repl_shared_approval_bytes") if interactive is not None else None
         runtime = contract_digest({"agents": llmcore.config.get("agents", {}), "tools": [
             {"name": tool.name, "schema": tool_argument_schema(tool), "authority": darwin_tool_metadata(tool),
              "idempotent": tool.idempotent}
             for tool in tools
-        ], **({"edit_path_correction": 1} if correct_edit_prefixes else {})})
+        ], **({"edit_path_correction": 1} if correct_edit_prefixes else {}),
+           **({"shared_darwin_reviews": 1} if shared_review_bytes is not None else {})})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(darwin_config)
@@ -336,7 +338,7 @@ async def run_headless_darwin_turn(
                 shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if supports_decision_resume else None
                 approvals = DarwinApprovalRecorder(
                     recording, checkpoint_limits, native_tools=native_tools,
-                    shell=shell, safe_shell_text=safe_shell_text,
+                    shell=shell, safe_shell_text=safe_shell_text, shared_review_bytes=shared_review_bytes,
                 )
                 act_resume = approvals.saved_action()
                 decision_resume = approvals.saved_decision()

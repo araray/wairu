@@ -3953,6 +3953,8 @@ class REPLSession:
             return _UnavailableReply("[wairu.darwin].repl_stream_native_decisions must be a boolean.")
         if stream_decisions and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to use repl_stream_native_decisions.")
+        if section.get("repl_share_approvals") and not record_turn:
+            return _UnavailableReply("Enable recorded Darwin turns to use repl_share_approvals.")
         if section.get("repl_finish_on_verified_edits") and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to use repl_finish_on_verified_edits.")
 
@@ -4172,6 +4174,7 @@ class REPLSession:
         from wairu.sessions.coding_receipts import local_edit
         from wairu.sessions.darwin_stream import (
             darwin_review_path_correction,
+            decide_darwin_tool_approval,
             deny_darwin_tool_approval,
             prepare_darwin_file_approval,
             prepare_darwin_shell_approval,
@@ -4205,15 +4208,22 @@ class REPLSession:
                 context.review_arguments = review
         if saved == "denied":
             raise PermissionError(f"Tool '{tool_def.name}' was denied at the saved approval")
+        if saved == "approved":
+            return preview
 
         displayed = deepcopy(arguments)
-        approved = await self._repl_approve_tool(tool_def, displayed, context)
+
+        async def prompt():
+            approved = await self._repl_approve_tool(tool_def, displayed, context)
+            if approved and contract_digest(displayed) != contract_digest(arguments):
+                raise PermissionError(f"Tool '{tool_def.name}' arguments changed during review")
+            return approved
+
+        approved = await decide_darwin_tool_approval(prompt, recorded=saved is not None)
         if not approved:
             if saved is not None:
                 await deny_darwin_tool_approval(tool_def.name, arguments)
             raise PermissionError(f"Tool '{tool_def.name}' denied by user")
-        if contract_digest(displayed) != contract_digest(arguments):
-            raise PermissionError(f"Tool '{tool_def.name}' arguments changed during review")
         return preview
 
     def _darwin_approval_context(self, tool_def: Any, arguments: dict) -> Optional[Any]:

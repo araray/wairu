@@ -27,6 +27,34 @@ from wairu.sessions.tool_artifacts import RANGE_LIMIT, WorkspaceOutputQuota
 app = typer.Typer(help="Inspect, approve, archive and compact recorded coding turns.")
 
 
+@app.command("review")
+def review_turn(
+    turn_id: str,
+    socket_path: Path = typer.Option(..., "--socket", help="Use this shared local Wairu host."),
+    approve: str | None = typer.Option(None, "--approve", metavar="REVIEW_ID", help="Approve the inspected Darwin review."),
+    deny: str | None = typer.Option(None, "--deny", metavar="REVIEW_ID", help="Deny the inspected Darwin review."),
+) -> None:
+    """Read or decide the exact saved Darwin review from another terminal."""
+    from wairu.host.client import attach_host
+
+    if approve is not None and deny is not None:
+        raise typer.BadParameter("Supply --approve or --deny.")
+
+    async def invoke():
+        selected = UUID(turn_id).hex
+        async with attach_host(socket_path, workspace=Path.cwd()) as client:
+            if approve is None and deny is None:
+                return await client.call("darwin.review.read", turn_id=selected)
+            return await client.call("darwin.review.decide", turn_id=selected,
+                                     review_id=approve if approve is not None else deny, approved=approve is not None)
+
+    try:
+        report = asyncio.run(invoke())
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 @app.command("attach")
 def attach_turn(
     ctx: typer.Context,

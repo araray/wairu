@@ -189,6 +189,10 @@ repl_record_turns = false
 # Pin the corrected path and diff before reviewing an unambiguous local edit.
 # repl_correct_edit_prefixes = true
 
+# Allow the workspace's companion host to review exact local proposals.
+repl_share_approvals = false
+repl_shared_approval_bytes = 65536
+
 # Receive native THINK decisions through verified streams on supported routes.
 # An interrupted stream requires explicit retry of its recorded attempt.
 repl_stream_native_decisions = false

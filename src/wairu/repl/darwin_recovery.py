@@ -13,6 +13,7 @@ from wairu.sessions.darwin_headless import (
     run_headless_darwin_turn,
 )
 from wairu.sessions.darwin_recording import DarwinRecording, latest_interactive_darwin, snapshot_limits
+from wairu.sessions.darwin_shared_review import DEFAULT_REVIEW_BYTES
 from wairu.sessions.darwin_stream import (
     DARWIN_INTERRUPTED_MESSAGE,
     DEFAULT_NATIVE_DECISION_STREAM_BYTES,
@@ -56,6 +57,14 @@ async def start_recorded_darwin(
     cfg = session._wairu_config_section("darwin")
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {})}
+    share_reviews = cfg.get("repl_share_approvals", False)
+    if type(share_reviews) is not bool:
+        raise ValueError("[wairu.darwin].repl_share_approvals must be a boolean.")
+    if share_reviews:
+        limit = cfg.get("repl_shared_approval_bytes", DEFAULT_REVIEW_BYTES)
+        if type(limit) is not int or not 1 <= limit <= DEFAULT_REVIEW_BYTES:
+            raise ValueError(f"[wairu.darwin].repl_shared_approval_bytes must be an integer from 1 to {DEFAULT_REVIEW_BYTES}.")
+        darwin_config["repl_shared_approval_bytes"] = limit
     for name in ("repl_correct_read_prefixes", "repl_correct_edit_prefixes", "repl_diagnostic_read_hints"):
         enabled = cfg.get(name, cfg.get("tool_argument_feedback", True))
         if type(enabled) is not bool:
@@ -83,6 +92,8 @@ async def start_recorded_darwin(
     snapshot_limits(darwin_config)
     if not darwin_model_calls_metered(manager):
         raise ValueError("The installed llmcore cannot record interactive Darwin model attempts.")
+    if share_reviews and getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
+        raise ValueError("The installed llmcore cannot restore shared Darwin approvals.")
     if ((context or verifier is not None)
             and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
         raise ValueError("The installed llmcore cannot carry saved workspace guidance into Darwin decisions.")

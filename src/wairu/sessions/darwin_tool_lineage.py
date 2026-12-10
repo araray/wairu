@@ -49,7 +49,7 @@ class DarwinToolLineage:
         if "pending_approval" in body and body["pending_approval"] is None:
             previous = recording.extra.get("pending_approval") or {}
             effect = body.get("darwin_effect") or {}
-            if (self.pending_review and previous.get("decision") == "waiting" and effect.get("state") == "started"
+            if (self.pending_review and previous.get("decision") in ("waiting", "approved") and effect.get("state") == "started"
                     and effect.get("signature") == self._signature and effect.get("tool") == self.pending_review["tool"]):
                 linked = {**self.pending_review, "effect_at": sequence, "effect": effect["id"]}
                 self.effects[effect["id"]] = linked

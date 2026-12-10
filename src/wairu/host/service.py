@@ -124,7 +124,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "schedule.list", "schedule.show", "schedule.history", "schedule.notifications", "schedule.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
-         "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
+         "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read", "darwin.review.read",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          TURN_PROVIDER_PHASES, TURN_PROVIDER_CLIENT_TIMING, TURN_CONTEXT_CHANGE, TURN_TOOL_PROPOSAL_ISSUES,
          TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
@@ -141,7 +141,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.peer_authority.candidates", "swarm.peer_authority.receipt",
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
-_CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interaction.decide", INTERACTION_DENIAL_REASON,
+_CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interaction.decide", "darwin.review.decide",
+            INTERACTION_DENIAL_REASON,
             "question.answer", "question.form.answer",
             "goal.queue.change",
             "goal.verified.change", "goal.verified.run.submit", "goal.verified.run.withdraw",
@@ -635,6 +636,19 @@ class HostService:
             case "interaction.decide":
                 require_fields(params, ("turn_id", "request_id", "at", "approved", "arguments_sha256"), ("denial_reason",))
                 return self._decide(params)
+            case "darwin.review.read" | "darwin.review.decide":
+                from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+                from wairu.sessions.darwin_shared_review import decide_shared_review, read_shared_review
+
+                write = method.endswith(".decide")
+                require_fields(params, ("turn_id", "review_id", "approved") if write else ("turn_id",))
+                turn_id = _stream_id(params["turn_id"], "turn_id")
+                self._scope(INTERACTIVE_DARWIN_RECORDING, turn_id)
+                if not write:
+                    return read_shared_review(self.journal, self.workspace, turn_id)
+                return decide_shared_review(self.journal, self.workspace, turn_id,
+                                            _digest(params["review_id"], "review_id"),
+                                            _boolean(params["approved"], "approved"))
             case "question.read" | "question.answer" | "question.form.read" | "question.form.answer":
                 write = method.endswith(".answer")
                 form = method.startswith("question.form.")

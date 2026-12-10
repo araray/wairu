@@ -1,5 +1,6 @@
 """Exercise journaled interactive Darwin turns at the native write boundary."""
 
+import asyncio
 import json
 import re
 import shlex
@@ -505,6 +506,127 @@ def test_avui_fences_unconfirmed_darwin_native_stream(tmp_path, monkeypatch, fai
                 assert file.read_text() == "AFTER\n"
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+        assert not provider.failures
+
+
+@pytest.mark.parametrize("boundary", ["live-file", "cold-file", "cold-shell", "cold-denial", "stale-file"])
+def test_darwin_shared_review_is_exact_after_owner_cut(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_text("BEFORE\n")
+    shell_script = workspace / "fixture.py"
+    shell_script.write_text("from pathlib import Path\nwith Path('invocations').open('a') as out: print('run', file=out)\n")
+    ledger = workspace / "invocations"
+    socket_path = tmp_path / "host.sock"
+    provider = Script()
+    shell = boundary == "cold-shell"
+    approved = boundary != "cold-denial"
+    issued = False
+
+    def answer(body):
+        nonlocal issued
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Apply the requested fixture action.\n2. Report the verified outcome."
+        if not issued:
+            issued = True
+            if shell:
+                return "single-action", "run_command", {"command": f"{sys.executable} -B {shell_script.name}"}
+            return "single-action", "patch_file", {"path": source.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        return "Final Answer: The fixture review settled."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
+            monkeypatch.setenv(key, env[key])
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n")
+        command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "shared-review"]
+
+        async def socket_ready(host, path):
+            async with ready_socket(host, path, workspace):
+                pass
+
+        def request(path, *options):
+            return invoke(workspace, env, profile, "turn", "review", turn_id, "--socket", str(path), *options)
+
+        with local_host(workspace, env["HOME"], socket_path, command=(str(entry), "host")) as host:
+            asyncio.run(socket_ready(host, socket_path))
+            with Peer(command, env, workspace, 55, tmp_path / "owner.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Apply the exact fixture action and report the result.\r")
+                peer.terminal(b"/allow 1")
+                [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+                turn_id = row["id"]
+                reply = request(socket_path)
+                assert reply.returncode == 0, reply.stderr
+                view = json.loads(reply.stdout)["review"]
+                assert view["decision"] == "waiting"
+                assert len(provider.requests) == 2 and source.read_text() == "BEFORE\n" and not ledger.exists()
+                if shell:
+                    assert view["shell"]["working_directory"] == str(workspace)
+                    assert view["shell"]["command"].endswith(" -B fixture.py")
+                else:
+                    assert view["file"]["path"] == source.name and "+AFTER" in view["file"]["diff"]
+                review_id = view["review_id"]
+                if boundary == "live-file":
+                    readonly = tmp_path / "observer.sock"
+                    with local_host(workspace, env["HOME"], readonly, "--read-only",
+                                    command=(str(entry), "host")) as observer:
+                        asyncio.run(socket_ready(observer, readonly))
+                        assert json.loads(request(readonly).stdout)["review"] == view
+                        assert request(readonly, "--approve", review_id).returncode != 0
+                    assert request(socket_path, "--approve", "0" * 64).returncode != 0
+                    decided = request(socket_path, "--approve", review_id)
+                    assert decided.returncode == 0, decided.stderr
+                    receipt = json.loads(decided.stdout)
+                    peer.terminal(b"The fixture review settled.")
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=10) == 0
+                else:
+                    peer.kill()
+            if boundary != "live-file":
+                decided = request(socket_path, "--approve" if approved else "--deny", review_id)
+                assert decided.returncode == 0, decided.stderr
+                receipt = json.loads(decided.stdout)
+                assert source.read_text() == "BEFORE\n" and not ledger.exists() and len(provider.requests) == 2
+
+        if boundary != "live-file":
+            if boundary == "stale-file":
+                source.write_text("BEFORE\nEXTERNAL CHANGE\n")
+            with Peer(command, env, workspace, 45, tmp_path / "resumed.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                marker = b"The saved patch preview is stale" if boundary == "stale-file" else b"The fixture review settled."
+                assert peer.terminal(marker, b"/allow 1") == marker
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        with local_host(workspace, env["HOME"], socket_path, command=(str(entry), "host")) as replacement_host:
+            asyncio.run(socket_ready(replacement_host, socket_path))
+            replay = request(socket_path, "--approve" if approved else "--deny", review_id)
+            assert replay.returncode == 0 and json.loads(replay.stdout) == receipt
+            assert request(socket_path, "--deny" if approved else "--approve", review_id).returncode != 0
+        assert receipt["approved"] is approved
+        if shell:
+            assert ledger.read_text().splitlines() == ["run"]
+        elif boundary == "stale-file":
+            assert source.read_text() == "BEFORE\nEXTERNAL CHANGE\n" and len(provider.requests) == 2
+        else:
+            assert source.read_text() == ("AFTER\n" if approved else "BEFORE\n")
         assert not provider.failures
 
 

@@ -3,7 +3,8 @@
 import asyncio
 from pathlib import Path
 
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, decide_shared_review, make_shared_review
+from wairu.sessions.journal import JournalConflict, contract_digest
 
 
 def reviewed_arguments(arguments: dict, receipt: dict) -> dict:
@@ -27,12 +28,14 @@ def recorded_local_shell(tool) -> bool:
 
 
 class DarwinApprovalRecorder:
-    def __init__(self, recording, snapshot_limits: dict, *, native_tools=(), shell=None, safe_shell_text=None):
+    def __init__(self, recording, snapshot_limits: dict, *, native_tools=(), shell=None, safe_shell_text=None,
+                 shared_review_bytes=None):
         self._recording = recording
         self._limits = snapshot_limits
         self._native_tools = frozenset(native_tools)
         self._shell = shell
         self._safe_shell_text = safe_shell_text
+        self._shared_review_bytes = shared_review_bytes
 
     @property
     def decision(self) -> dict | None:
@@ -161,7 +164,7 @@ class DarwinApprovalRecorder:
             raise DarwinStop("approval_changed", "The current proposal does not match the saved review.")
 
     async def prepare(self, state, name, arguments, preview) -> str:
-        return await self._prepare(state, name, arguments, _preview_digest(preview), kind="file")
+        return await self._prepare(state, name, arguments, _preview_digest(preview), kind="file", preview=preview)
 
     def _shell_review(self, tool, arguments):
         from wairu.plugins.builtin.shell import shell_execution_cwd
@@ -204,7 +207,7 @@ class DarwinApprovalRecorder:
                 raise DarwinStop("approval_changed", "Could not bind the saved shell decision to its local workspace.")
             return None, None
         review, digest, _ = scoped
-        decision = await self._prepare(state, tool.name, arguments, digest, kind="shell")
+        decision = await self._prepare(state, tool.name, arguments, digest, kind="shell", shell_review=review)
         return decision, review
 
     def shell_dispatch_cwd(self, tool, arguments) -> Path | None:
@@ -222,7 +225,7 @@ class DarwinApprovalRecorder:
                        else "The saved shell review is stale. Inspect the workspace and execution profile before continuing.")
             raise DarwinStop("approval_changed", message)
 
-    async def _prepare(self, state, name, arguments, digest, *, kind) -> str:
+    async def _prepare(self, state, name, arguments, digest, *, kind, preview=None, shell_review=None) -> str:
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
 
         from wairu.sessions.darwin_stream import DarwinStop, current_darwin_tool_link
@@ -230,9 +233,21 @@ class DarwinApprovalRecorder:
         trace_call = current_darwin_tool_link(self._recording.writer.id)
         if self.matches(state, name, arguments, effective=True):
             self._require_review(kind, digest)
-            if (self.pending["decision"] == "waiting" and trace_call is not None
+            shared = self.pending.get("shared_review")
+            if shared:
+                await self._adopt_shared_decision(shared["review_id"])
+            if (self.pending["decision"] != "denied" and trace_call is not None
                     and trace_call != self._recording.extra.get("darwin_review_trace")):
-                await self._save({"darwin_review_trace": trace_call})
+                extra = {"darwin_review_trace": trace_call}
+                try:
+                    await self._recording.checkpoint(session_id=self._recording.session_id, extra=extra)
+                except JournalConflict:
+                    if not shared or not await self._adopt_shared_decision(shared["review_id"]):
+                        raise DarwinStop("approval_changed", "The saved Darwin review changed during recovery.") from None
+                    if self.pending["decision"] == "approved":
+                        await self._save(extra)
+                except Exception as exc:
+                    raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin approval receipt.") from exc
             return self.pending["decision"]
 
         action = ActResumeCheckpoint.capture(state)
@@ -242,14 +257,63 @@ class DarwinApprovalRecorder:
         correction = decision.get("path_correction")
         if correction is not None and (kind != "file" or digest != correction["preview"]):
             raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.")
+        shared = (make_shared_review(self._recording.writer, name, arguments, digest, preview, shell_review,
+                                     self._shared_review_bytes) if self._shared_review_bytes is not None else None)
         await self._save({
             "state": state.to_resume_snapshot(**self._limits),
             "pending_approval": {"act": action.model_dump(mode="json"), "preview": digest, "decision": "waiting",
-                                 "kind": kind, **({"path_correction": correction} if correction is not None else {})},
+                                 "kind": kind, **({"path_correction": correction} if correction is not None else {}),
+                                 **({"shared_review": shared} if shared is not None else {})},
             **({"darwin_review_trace": trace_call} if trace_call is not None else {}),
             **({"pending_native_decision": None} if self.decision else {}),
         })
         return "waiting"
+
+    async def decide(self, prompt) -> bool:
+        """Use one journal decision for the local prompt and companion."""
+        shared = (self.pending or {}).get("shared_review")
+        if shared is None:
+            return await prompt()
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        review_id = shared["review_id"]
+        if await self._adopt_shared_decision(review_id):
+            return self.pending["decision"] == "approved"
+        writer = self._recording.writer
+        task = asyncio.create_task(prompt())
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=0.1)
+                if await self._adopt_shared_decision(review_id):
+                    return self.pending["decision"] == "approved"
+                if done:
+                    try:
+                        await asyncio.to_thread(decide_shared_review, writer.journal, writer.workspace,
+                                                writer.id, review_id, task.result())
+                    except JournalConflict:
+                        pass  # A companion may have committed while the prompt was open.
+                    if await self._adopt_shared_decision(review_id):
+                        return self.pending["decision"] == "approved"
+                    raise DarwinStop("approval_changed", "The Darwin review no longer has a matching decision.")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _adopt_shared_decision(self, review_id) -> bool:
+        if review_id in self._recording.shared_review_decisions:
+            return True
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        writer = self._recording.writer
+        events = await asyncio.to_thread(writer.journal.events, writer.workspace, writer.category, writer.id,
+                                         after=writer.tail, limit=1)
+        if not events:
+            return False
+        event = events[0]
+        if event["kind"] != DARWIN_REVIEW_DECIDED or event["body"].get("review_id") != review_id:
+            raise DarwinStop("approval_changed", "The shared Darwin review boundary changed.")
+        self._recording.apply_receipt(event)
+        return True
 
     async def deny(self, state, name, arguments) -> None:
         if self.matches(state, name, arguments, effective=True) and self.pending["decision"] != "denied":

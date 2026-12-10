@@ -8,6 +8,7 @@ from uuid import UUID
 
 from wairu.sessions.compiler_feedback import valid_compiler_locations
 from wairu.sessions.darwin_attempts import read_fly_attempts
+from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest, default_journal
@@ -84,6 +85,7 @@ class DarwinRecording:
         self.tool_lineage = DarwinToolLineage()
         self.file_edit_receipts: dict[str, tuple[dict, str]] = {}
         self.reviewed_shell_commands: dict[str, str] = {}
+        self.shared_review_decisions: dict[str, dict] = {}
         self.completed: dict | None = None
         self.abandoned = False
         self.retry_provider_at: int | None = None
@@ -102,14 +104,17 @@ class DarwinRecording:
         return f"{self.writer.id[:8]}/{self.writer.tail}"
 
     def load(self):
-        self._reset()
-        self.writer.tail = 0
         with self.writer.journal.transaction() as db:
             db.execute("BEGIN")
-            while page := self.writer.journal.events_in(db, self.writer.workspace, self.writer.category,
-                                                        self.writer.id, after=self.writer.tail):
-                for event in page:
-                    self.apply_receipt(event)
+            self.load_in(db)
+
+    def load_in(self, db):
+        self._reset()
+        self.writer.tail = 0
+        while page := self.writer.journal.events_in(db, self.writer.workspace, self.writer.category,
+                                                    self.writer.id, after=self.writer.tail):
+            for event in page:
+                self.apply_receipt(event)
         if not self.opening:
             raise ValueError("Darwin turn has no admission record.")
 
@@ -142,6 +147,16 @@ class DarwinRecording:
                     self._project_effect(effect, recovered=True)
                 self.tool_lineage.observe(sequence, body, self)
                 self.extra.update(body)
+            elif kind == DARWIN_REVIEW_DECIDED and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
+                pending = self.extra.get("pending_approval") or {}
+                review_id = body.get("review_id")
+                if (body.keys() != {"review_id", "approved"} or type(body["approved"]) is not bool
+                        or not isinstance(review_id, str) or pending.get("decision") != "waiting"
+                        or (pending.get("shared_review") or {}).get("review_id") != review_id
+                        or review_id in self.shared_review_decisions):
+                    raise ValueError("The Darwin approval decision does not match its pending review")
+                self.extra["pending_approval"] = {**pending, "decision": "approved" if body["approved"] else "denied"}
+                self.shared_review_decisions[review_id] = {"turn_id": self.writer.id, "sequence": sequence, **body}
             elif kind == "darwin.completed":
                 self.completed = body
             elif kind == "darwin.abandoned" and self.writer.category == INTERACTIVE_DARWIN_RECORDING:

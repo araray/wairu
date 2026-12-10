@@ -7,6 +7,7 @@ from time import sleep
 from wairu.cli.turn_trace_watch import TurnTraceWatch
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
 from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.trace_context import PUBLIC_TOOLS
@@ -58,6 +59,11 @@ class DarwinWatch:
         previous = recording.extra.copy()
         body = event["body"]
         recording.apply_receipt(event)
+        if event["kind"] == DARWIN_REVIEW_DECIDED:
+            approval = recording.extra["pending_approval"]
+            lineage = recording.tool_lineage
+            return [{"type": "darwin.approval", "tool": _tool_name(approval["act"]["action"]["name"]),
+                     "state": approval["decision"], **lineage.coordinates(lineage.pending_review)}]
         if event["kind"] != "darwin.checkpoint":
             return [{"type": event["kind"]}]
         return [*self._attempts(body), *self._boundaries(body, previous), *self._effects(body, event["seq"])]
@@ -93,7 +99,8 @@ class DarwinWatch:
                 yield {"type": "darwin.approval", "tool": _tool_name(approval["act"]["action"]["name"]), "state": decision,
                        **lineage.coordinates(lineage.pending_review)}
         elif body.get("darwin_review_trace") and (review := self.recording.tool_lineage.pending_review):
-            yield {"type": "darwin.approval", "state": "waiting", "reopened": True, **review}
+            state = self.recording.extra["pending_approval"]["decision"]
+            yield {"type": "darwin.approval", "state": state, "reopened": True, **review}
         if (hook := body.get("pending_tool_hook")) and hook != previous.get("pending_tool_hook"):
             if hook["phase"] in ("pre_tool", "post_tool"):
                 yield {"type": "darwin.hook_started", "tool": _tool_name(hook["tool"]), "phase": hook["phase"]}

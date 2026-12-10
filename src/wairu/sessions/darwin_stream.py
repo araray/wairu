@@ -1125,6 +1125,13 @@ async def deny_darwin_tool_approval(name, arguments) -> None:
         await usage.approvals.deny(_workspace_state.get(), name, arguments)
 
 
+async def decide_darwin_tool_approval(prompt, *, recorded):
+    usage = _usage_observer.get()
+    if recorded and usage is not None and usage.approvals is not None:
+        return await usage.approvals.decide(prompt)
+    return await prompt()
+
+
 def _argument_retry_message(error: ValueError, issue: dict, schema: dict) -> str:
     violations = issue.get("violations", ())
     details = (
