@@ -78,7 +78,8 @@ def completion(body, answer, *, interrupt_edit=False):
 
 
 @pytest.mark.parametrize("transport", ["sdk", "httpx"])
-def test_recorded_messages_output_cutoff_recovers_without_replaying_a_partial_edit(tmp_path, transport):
+@pytest.mark.parametrize("provider", ["anthropic", "commandcode"])
+def test_recorded_messages_output_cutoff_recovers_without_replaying_a_partial_edit(tmp_path, transport, provider):
     pytest.importorskip("anthropic")
     entrypoint = Path(sys.executable).with_name("wairu")
     if not entrypoint.is_file():
@@ -146,15 +147,22 @@ async def cut_after_provider_save(self, kind, key, **body):
 CodingReceipts.add = cut_after_provider_save
 runpy.run_path(sys.argv.pop(1), run_name="__main__")
 """
-    with replacement.serve(script, messages=respond) as endpoint:
+    catalog = [{"id": MODEL, "owned_by": provider, "supported_endpoints": ["/messages"]}]
+    with replacement.serve(script, messages=respond, catalog=catalog) as endpoint:
         env, profile = configure(tmp_path, endpoint, transport)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
-        profile.write_text(profile.read_text().replace(
+        config = profile.read_text().replace(
             "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
-        ))
+        )
+        if provider == "commandcode":
+            env["COMMANDCODE_API_KEY"] = replacement.KEY
+            config = config.replace("[providers.anthropic]", "[providers.commandcode]").replace(
+                f'backend="{transport}"\ncapability_lookup=false', f'transport="{transport}"\nmax_retries=0',
+            )
+        profile.write_text(config)
         options = [
-            "--config", str(profile), "--model", f"anthropic:{MODEL}", "--effort", "high", "--engine", "lite",
+            "--config", str(profile), "--model", f"{provider}:{MODEL}", "--effort", "high", "--engine", "lite",
             "--allowed-tools", "edit_file", "--output-format", "jsonl",
         ]
 

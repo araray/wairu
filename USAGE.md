@@ -196,9 +196,10 @@ Direct OpenAI Responses supports that recorded headless path when
 `response.incomplete` reports `max_output_tokens` and its final snapshot
 agrees with the streamed response. Claude Messages supports it when the
 content blocks close, the stream reports `max_tokens`, and `message_stop`
-arrives. Both SDK and direct HTTP transports can recover the saved cutoff.
-A disconnect or conflicting terminal leaves the request unconfirmed for
-explicit recovery.
+arrives. This works with the direct Anthropic provider and the Command
+Code Messages route, using either the SDK or direct HTTP. A disconnect
+or conflicting terminal leaves the request unconfirmed for explicit
+recovery.
 
 On a compatible llmcore build, native tool results attach to the assistant
 message that requested them. A reviewer can read a file, read it again after

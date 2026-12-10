@@ -21,6 +21,23 @@ from wairu.repl.commands import CommandSpec, REPLCommandHandler
 from wairu.sessions.journal import default_journal
 
 
+def test_commandcode_route_scope_preserves_default_and_binds_messages_preference():
+    from wairu.repl.model_catalog import provider_config_scope, require_provider_scopes
+
+    gateway = {"type": "commandcode", "transport": "httpx"}
+    config = {"providers": {"gateway": gateway}}
+    client = SimpleNamespace(config=config)
+    old_scope = provider_config_scope(client, "gateway")
+    gateway["messages_api"] = "exclusive"
+    assert provider_config_scope(client, "gateway") == old_scope
+    gateway["messages_api"] = "all"
+    with pytest.raises(ValueError, match="different provider configuration"):
+        require_provider_scopes(config, {"gateway": old_scope})
+    preferred_scope = provider_config_scope(client, "gateway")
+    gateway["messages_api"] = "ALL"
+    require_provider_scopes(config, {"gateway": preferred_scope})
+
+
 def test_saved_catalog_is_advisory_profile_data_and_credential_changes_fence_old_writes(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     profile = cache_profile(tmp_path / "one.toml")

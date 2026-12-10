@@ -160,6 +160,8 @@ def _catalog_scope(name, settings):
         policy = {key: settings[key] for key in _OPENROUTER_POLICY if settings.get(key)}
         if policy:
             scope.append(json.dumps(policy, default=str, sort_keys=True))
+    if adapter == "commandcode" and str(settings.get("messages_api")).lower() == "all":
+        scope.append({"messages_api": "all"})
     return hashlib.sha256(json.dumps(scope, default=str).encode()).hexdigest()
 
 
