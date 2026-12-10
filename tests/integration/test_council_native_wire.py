@@ -130,7 +130,8 @@ def test_council_retries_only_the_seat_that_timed_out_reading_the_provider(tmp_p
         return delayed_ballot if body["model"] == slow and not recovered.is_set() else ballot
 
     script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=answer)
-    with replacement.serve(script) as endpoint:
+    catalog = [{"id": model, "root": model, "max_model_len": 32768} for model in (slow, fast)]
+    with replacement.serve(script, catalog=catalog if override_timeout else None) as endpoint:
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         env["GPUAI_API_KEY"] = replacement.KEY
         profile = tmp_path / "gpuai.toml"
@@ -228,6 +229,11 @@ main()
             [retry_start] = [event["body"] for event in events if event["kind"] == "seat.started"
                              and event["body"].get("attempt") == 2]
             assert retry_start["http_read_timeout"] == 8
+            timeline = invoke("timeline", identifier)
+            assert timeline.returncode == 0, timeline.stderr
+            [start] = [event for event in json.loads(timeline.stdout)["events"]
+                       if event["kind"] == "seat.started" and event.get("attempt") == 2]
+            assert start["http_read_timeout"] == 8 and start["prior_start_sequence"] == pending["started_seq"]
         assert not script.failures
 
 
