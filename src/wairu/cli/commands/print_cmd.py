@@ -241,6 +241,7 @@ def print_command(
     tool_round_limit: int | None = None,
     tool_schema_budget_override: int | None = None,
     require_check: str | None = None,
+    require_edit: list[str] | None = None,
     reserve_check_round: bool = False,
     check_tail_lines: int | None = None,
     check_timeout: int | None = None,
@@ -311,6 +312,19 @@ def print_command(
             print("Error: --require-check requires a nonempty command of at most 8192 characters.", file=sys.stderr)
             return EXIT_FATAL
         record_turn |= resume_turn is None
+    required_edit_paths = None
+    if require_edit:
+        from wairu.sessions.required_edits import prepare_edit_paths
+
+        if resume_turn is not None or preview_context or engine not in (None, "lite"):
+            print("Error: --require-edit requires a new recorded Lite turn.", file=sys.stderr)
+            return EXIT_FATAL
+        try:
+            required_edit_paths = prepare_edit_paths(Path.cwd(), require_edit)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_FATAL
+        engine, record_turn = "lite", True
     # On --resume-turn these three become assertions of the exact values saved
     # in the recorded opening; no new check fields are computed from live config.
     if reserve_check_round and resume_turn is None and (require_check is None or preview_context):
@@ -469,6 +483,8 @@ def print_command(
             protocol_section if resume_turn is None else {}, override=tool_schema_budget_override,
         )
         max_tool_rounds = max_tool_rounds_from_config(round_settings, recorded=record_turn and resume_turn is None)
+        if required_edit_paths and not max_tool_rounds:
+            raise ValueError("--require-edit needs at least one tool round.")
         if reserve_check_round and resume_turn is None:
             if spec_workflow_scope is not None and "required_check" in spec_workflow_scope:
                 check_fields["verifier_only_run_command"] = True
@@ -974,6 +990,7 @@ def print_command(
                         **({"pool_name": pool} if pool is not None else {}),
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
+                        **({"required_edit_paths": required_edit_paths} if required_edit_paths else {}),
                         **({"reserve_check_round": True} if reserve_check_round else {}),
                         **check_fields,
                         **({"pin_task": True} if pin_task else {}),
@@ -1818,6 +1835,7 @@ def _provider_retry_hint(turn_id, through_seq: int) -> str:
 
 
 async def _record_headless_result(receipts, payload):
+    from wairu.sessions.required_edits import required_edits_report
     from wairu.sessions.turn_steering import require_steering_drained
 
     payload["turn_id"] = receipts.id
@@ -1826,6 +1844,8 @@ async def _record_headless_result(receipts, payload):
         payload["budget_id"] = receipts.budget_id
     if receipts.pool_name:
         payload["pool"] = receipts.pool_name
+    if edits := required_edits_report(receipts):
+        payload["required_edits"] = edits
     if check := required_check_report(receipts):
         payload["required_check"] = check
         item = receipts.opened.get("spec_workflow_scope", {}).get("verification_item", {})
@@ -1869,12 +1889,17 @@ def _emit_headless(
     *, empty_catalog_rejection: bool = False,
 ) -> int:
     from wairu.spec_verification import spec_completion_failed, spec_completion_notices
+    from wairu.sessions.required_edits import EXIT_REQUIRED_EDIT_MISSING, required_edit_notice
 
     validation = payload.get("response_validation", {})
     invalid = validation.get("status") == "invalid_response"
     if invalid:
         print(f"Response validation failed ({validation['reason']})", file=sys.stderr)
     check = payload.get("required_check")
+    edits = payload.get("required_edits")
+    missing_edits = edits and edits["status"] == "missing"
+    if missing_edits:
+        print(required_edit_notice(edits), file=sys.stderr)
     spec_check = payload.get("spec_verification")
     if check and check["status"] != "passed":
         print(f"Required shell check {check['status'].replace('_', ' ')}.", file=sys.stderr)
@@ -1916,6 +1941,8 @@ def _emit_headless(
         stop_code = EXIT_OK
     if stop_code == EXIT_TOOL_REJECTED and empty_catalog_rejection and check and check["status"] == "failed":
         return EXIT_REQUIRED_CHECK_FAILED
+    if stop_code == EXIT_OK and missing_edits:
+        return EXIT_REQUIRED_EDIT_MISSING
     if stop_code == EXIT_OK and (spec_completion_failed(spec_check) or (check and check["status"] != "passed")):
         return EXIT_REQUIRED_CHECK_FAILED
     if empty_response:

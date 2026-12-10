@@ -134,6 +134,14 @@ tool round.
 `/status` shows the limit for new turns. Recorded turns resume with their
 original limit and keep the existing approval and spending rules.
 
+Use `--require-edit PATH` with `wairu run` or `wairu -p` to require a
+settled native edit to an exact workspace file. Repeat the option for
+each file. The option enables Lite recording and uses the normal tool
+approval rules. If the model answers before making the required changes,
+Wairu requests one correction within the turn's tool budget. A missing
+edit marks the outcome incomplete and returns exit code 11 in headless
+mode. `--require-check COMMAND` can also require a passing verifier.
+
 When a tool group settles at the limit, Wairu asks for a final answer with
 tools disabled. That request asks the model to report verified results and
 any remaining work. The terminal displays the limit when reached. Headless

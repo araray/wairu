@@ -156,6 +156,7 @@ from wairu.sessions.session_plans import (
     valid_pin,
 )
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
+from wairu.sessions.required_edits import edit_reminder_paths, required_edits_report, valid_edit_paths
 from wairu.sessions.swarm_index import INDEX_READER, MOUNTED_SEARCH_PROOF
 from wairu.sessions.swarm_source import REVIEW_FILE_READER
 from wairu.sessions.swarm_job_notices import notice_tip, valid_notice_selection
@@ -611,6 +612,7 @@ class CodingReceipts(JournalWriter):
         self.response_schema: ResponseSchema | None = None
         self.response_repair: dict[str, Any] | None = None
         self.check_reminder_step: int | None = None
+        self.edit_reminder_step: int | None = None
         self.checkpoints: dict[int, int] = {}
         self.before_completion: int | None = None
         self.checkpoint_allocations: dict[int, dict[str, int]] = {}
@@ -692,6 +694,11 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if "required_edit_paths" in body and (
+                self.stream_category != "coding" or not valid_edit_paths(body["required_edit_paths"])
+                or type(limit := body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)) is not int or limit < 1
+            ):
+                raise ValueError("Invalid required edit paths")
             if "spec_workflow_scope" in body:
                 from wairu.spec_scope import validate_spec_scope
 
@@ -1383,6 +1390,16 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded structured response repair")
             self.response_repair = body
+        elif kind == "edit.reminder":
+            step = body.get("step")
+            previous = self.steps.get(max(self.steps, default=-1))
+            if (type(step) is not int or self.edit_reminder_step is not None or self.inflight is not None
+                    or self.closed or self.cancelled
+                    or not previous or step != previous["step"] + 1 or not previous.get("history")
+                    or not (missing := edit_reminder_paths(self, step, previous))
+                    or body != {"step": step, "paths": missing}):
+                raise ValueError("Invalid recorded required-edit reminder")
+            self.edit_reminder_step = step
         elif kind == "check.checkpoint":
             step = body.get("step")
             candidate = self.check_checkpoint_candidate(step, recorded=body)
@@ -2795,6 +2812,8 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("A cancelled turn cannot settle a final response")
             if self.check_reminder_step is not None and self.check_reminder_step not in self.steps:
                 raise ValueError("The required-check reminder has no settled reply")
+            if self.edit_reminder_step is not None and self.edit_reminder_step not in self.steps:
+                raise ValueError("The required-edit reminder has no settled reply")
             if self.checkpoints.keys() - self.steps.keys():
                 raise ValueError("The early verification checkpoint has no settled reply")
             if self.check_finish is not None and self.check_finish["step"] not in self.steps:
@@ -2804,6 +2823,8 @@ class CodingReceipts(JournalWriter):
                 self._check_structured_result(body)
             if body.get("required_check") != required_check_report(self):
                 raise ValueError("The required check outcome differs from its shell receipt")
+            if body.get("required_edits") != required_edits_report(self):
+                raise ValueError("The required edits differ from the settled file receipts")
             if "spec_workflow_scope" in self.opened or "spec_verification" in body:
                 from wairu.spec_verification import valid_spec_completion
 
@@ -3829,6 +3850,8 @@ class CodingReceipts(JournalWriter):
                 or (step - 1 in self.checkpoints and self.before_completion != step - 1)
                 or not self._settled_tool_group(step - 1)):
             return None
+        if (edits := required_edits_report(self)) and edits["missing"]:
+            return None
         check = required_check_report(self)
         if check and check["status"] == "passed" and check["step"] == step - 1:
             return {"step": step, "result_sequence": check["result_sequence"]}
@@ -4712,6 +4735,7 @@ class CodingReceipts(JournalWriter):
             ]} if self.opened.get("headless_review") else {}),
             **({"headless_review_only": self.opened["headless_review_only"]} if "headless_review_only" in self.opened else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
+            **({"required_edits": edits} if (edits := required_edits_report(self)) else {}),
             **({"spec_verification": self.closed["spec_verification"]}
                if self.closed and "spec_verification" in self.closed else {}),
             **self.checkpoint_status_fields(),

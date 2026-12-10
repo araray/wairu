@@ -380,6 +380,9 @@ def main_callback(
         None, "--require-check", metavar="COMMAND",
         help="Require a successful recorded local shell exit for this exact command. Enables Lite recording.",
     ),
+    require_edit: list[str] = typer.Option(
+        [], "--require-edit", metavar="PATH", help="Require a settled native edit to this workspace file. Repeat for each file.",
+    ),
     reserve_check_round: bool = typer.Option(
         False, "--reserve-check-round", help="Keep the final tool round for --require-check in a new Lite turn.",
     ),
@@ -488,6 +491,10 @@ def main_callback(
     if require_check is not None:
         if ctx.invoked_subcommand is not None:
             raise typer.BadParameter("Place --require-check after the run subcommand, or use it with --print.")
+        record_turn |= print_prompt is not None
+    if require_edit:
+        if ctx.invoked_subcommand is not None:
+            raise typer.BadParameter("Place --require-edit after the run subcommand, or use it with --print.")
         record_turn |= print_prompt is not None
     # On --resume-turn these three become assertions of the exact values saved
     # in the recorded turn opening; print_command compares them after load.
@@ -619,6 +626,7 @@ def main_callback(
                 output_format=output_format,
                 **({"response_schema_path": response_schema} if response_schema is not None else {}),
                 **({"require_check": require_check} if require_check is not None else {}),
+                **({"require_edit": require_edit} if require_edit else {}),
                 **({"reserve_check_round": True} if reserve_check_round else {}),
                 **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
                 **({"check_timeout": check_timeout} if check_timeout is not None else {}),
@@ -663,6 +671,7 @@ def main_callback(
             **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
             **({"tool_schema_budget_override": tool_schema_budget} if tool_schema_budget is not None else {}),
             **({"required_check": require_check} if require_check is not None else {}),
+            **({"require_edit": require_edit} if require_edit else {}),
             **({"reserve_check_round": True} if reserve_check_round else {}),
             **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
             **({"continue_session": True} if continue_session else {}),
@@ -1089,6 +1098,9 @@ def run(
     require_check: str | None = typer.Option(
         None, "--require-check", metavar="COMMAND", help="Require this local verifier for new coding turns and enable recording.",
     ),
+    require_edit: list[str] = typer.Option(
+        [], "--require-edit", metavar="PATH", help="Require a settled native edit to this workspace file. Repeat for each file.",
+    ),
     reserve_check_round: bool = typer.Option(
         False, "--reserve-check-round", help="Keep the final tool round for --require-check in new Lite turns.",
     ),
@@ -1143,7 +1155,7 @@ def run(
     early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
     next_profile = (ctx.obj or {}).get("next_profile", False)
     recording = record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
-    if require_check is not None:
+    if require_check is not None or require_edit:
         recording = True
     reopening_conversation = continue_session or resume_session is not None
     if record_turns is False and resume_turn is not None:
@@ -1194,6 +1206,7 @@ def run(
         **({"tool_schema_budget_override": tool_schema_budget} if tool_schema_budget is not None else {}),
         **({"response_schema": schema} if schema is not None else {}),
         **({"required_check": require_check} if require_check is not None else {}),
+        **({"require_edit": require_edit} if require_edit else {}),
         **({"reserve_check_round": True} if reserve_check_round else {}),
         **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
         **trace_options,

@@ -456,6 +456,10 @@ def recorded_reply_notices(result: dict):
         yield OUTPUT_LIMIT_NOTICE
     if check := result.get("required_check"):
         yield f"Required shell check {required_check_summary(check)}."
+    if edits := result.get("required_edits"):
+        from wairu.sessions.required_edits import required_edit_notice
+
+        yield required_edit_notice(edits)
     if spec := result.get("spec_verification"):
         from wairu.spec_verification import spec_completion_notices
 

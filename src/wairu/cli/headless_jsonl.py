@@ -23,6 +23,7 @@ from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.process_usage import recorded_shell_usage
 from wairu.sessions.recorded_provider import live_model_activity, provider_activity_fields
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+from wairu.sessions.required_edits import EXIT_REQUIRED_EDIT_MISSING
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
 from wairu.sessions.test_output import observed_test_output
 from wairu.sessions.tool_outcomes import (
@@ -216,6 +217,7 @@ class HeadlessJsonl:
             EXIT_TOOL_REJECTED: "invalid_tool_proposal",
             EXIT_OUTPUT_TRUNCATED: "incomplete",
             EXIT_REQUIRED_CHECK_FAILED: "required_check_failed",
+            EXIT_REQUIRED_EDIT_MISSING: "required_edit_missing",
             EXIT_PROGRAM_APPROVAL_REQUIRED: "approval_required", 130: "interrupted",
         }
         fields = {"status": statuses.get(exit_code, "error"), "exit_code": exit_code}
@@ -227,7 +229,7 @@ class HeadlessJsonl:
             fields.update(self.credential_failure)
         if self.payload is not None and (exit_code in (
             0, 1, EXIT_INVALID_RESPONSE, EXIT_TOOL_STALLED, EXIT_TOOL_REJECTED, EXIT_OUTPUT_TRUNCATED,
-            EXIT_REQUIRED_CHECK_FAILED,
+            EXIT_REQUIRED_CHECK_FAILED, EXIT_REQUIRED_EDIT_MISSING,
         ) or (exit_code == 130 and self.cancellation is None)):
             fields.update(result=self.payload, replayed=self.replayed)
         if exit_code == EXIT_PROGRAM_APPROVAL_REQUIRED:

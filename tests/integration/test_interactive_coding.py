@@ -1479,7 +1479,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
         home = Path(env["HOME"])
         command = [str(entry), "--config", str(tmp_path / "wairu.toml")]
         classic_command = [str(classic_entry), *command[1:], "run", "--engine", "lite", "--record-turns",
-                           "--tui-backend", "avui"]
+                           "--tui-backend", "avui", "--require-edit", "answer.py", "--require-edit", "sibling.py"]
         with Peer(classic_command, env, tmp_path, 45, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Update both fixture files.\r")
@@ -1525,6 +1525,11 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
     assert settled.results[stale]["result"]["error_code"] == "stale_target"
     assert 'reviewed versions for ["answer.py"]' in settled.results[stale]["result"]["error"]
     assert settled.approvals[fresh]["approved"] and settled.results[fresh]["executed"]
+    assert settled.closed["required_edits"] == {
+        "status": "passed", "missing": [], "edits": [
+            {"path": name, "result_sequence": settled.result_sequences[fresh]} for name in ("answer.py", "sibling.py")
+        ],
+    }
     assert len(script.requests) == 8 and not script.failures
     assert all(scoped_rule not in json.dumps(req["body"]["messages"]) for req in script.requests[:-1])
 

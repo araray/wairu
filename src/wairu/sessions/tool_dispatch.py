@@ -3467,6 +3467,7 @@ class ToolDispatcher:
 
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
         from wairu.plugins.builtin.files import symbol_suggestion_scope
+        from wairu.sessions.required_edits import edit_reminder, edit_reminder_paths, edit_requirement, required_edits_report
         from wairu.sessions.required_check import (
             CHECK_FINISH_PROMPT,
             CHECK_REMINDER_PROMPT,
@@ -3495,6 +3496,9 @@ class ToolDispatcher:
         check_reminder_enabled = bool(
             self.coding_loop and receipts and receipts.opened.get("version") in CHECK_REMINDER_VERSIONS
         )
+        edit_paths = receipts.opened.get("required_edit_paths") if receipts else None
+        if edit_paths:
+            system_prompt = f"{system_prompt}\n\n{edit_requirement(edit_paths)}"
         if receipts and receipts.stream_category == "coding":
             if "max_tool_rounds" in receipts.opened or "tool_limit_synthesis" in receipts.opened:
                 admitted = receipts.tool_round_limit
@@ -4154,6 +4158,7 @@ class ToolDispatcher:
                 cached = receipts.steps[start]
                 cut_off = output_redraft and output_limited_answer(cached)
                 if (cached["calls"] or cached.get("tool_rejection") or worker_turn or follow_input
+                        or (edit_paths and cached.get("history") is not None)
                         or (check_reminder_enabled and cached.get("history") is not None)
                         or cut_off or empty_tool_synthesis(cached, receipts.empty_synthesis_limit,
                                                          recognize_cutoff=recognize_cutoff)) and not recovered:
@@ -4459,9 +4464,12 @@ class ToolDispatcher:
                 self._observe_result_ids = tuple(pending_reads)
                 provisional_check = (check_tool is not None and check_step is None and bool(llmcore_tools)
                                      and _round + 1 < max_tool_rounds and check_reminder_needed(receipts))
+                provisional_edit = (edit_paths and bool(llmcore_tools) and not verifier_round and not tool_stall
+                                    and _round + 1 < ordinary_round_limit and receipts.edit_reminder_step is None
+                                    and required_edits_report(receipts)["status"] == "missing")
                 hidden_preview = tool_stall is not None or response_schema is not None or _round == redraft_step
                 # A verifier can supersede early answers. Release tool text after the group settles.
-                deferred_check_text = (checkpoint_round or provisional_check) and not hidden_preview
+                deferred_check_text = (checkpoint_round or provisional_check or provisional_edit) and not hidden_preview
                 self._suppress_model_text = hidden_preview or deferred_check_text
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
@@ -4739,11 +4747,16 @@ class ToolDispatcher:
                 from wairu.sessions.swarm_draft_checks import checked_summary_prompt
 
                 redraft = checked_summary_prompt(checked_summary)
-            needs_check = (check_tool is not None and not checkpoint_round
+            missing_edits = required_edits_report(receipts)["missing"] if edit_paths else []
+            edit_repair = edit_reminder_paths(receipts, _round + 1, candidate) if (
+                missing_edits and llmcore_tools and not verifier_round and not redraft
+            ) else []
+            needs_check = (check_tool is not None and not checkpoint_round and not missing_edits
                            and check_step in (None, _round + 1) and not tool_calls
                            and not rejected_round and not tool_stall and not redraft and not tool_rejection
                            and llmcore_tools and _round + 1 < max_tool_rounds and check_reminder_needed(receipts))
-            if saved_answer_only and (tool_calls or rejected_round or tool_rejection or redraft or needs_check or checkpoint_round):
+            if saved_answer_only and (tool_calls or rejected_round or tool_rejection or redraft
+                                      or edit_repair or needs_check or checkpoint_round):
                 raise SavedAnswerNeedsReview
             tool_route = None
             if tool_calls:
@@ -4825,10 +4838,10 @@ class ToolDispatcher:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage, binding.get("model_usage"))
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
-                elif (tool_calls or tool_rejection or follow_input or response_schema or redraft or needs_check
+                elif (tool_calls or tool_rejection or follow_input or response_schema or redraft or edit_repair or needs_check
                       or checkpoint_round) and reply is None:
                     history = await self._history_digest()
-                if receipts.interactive and not tool_calls and not rejected_round and not checkpoint_round:
+                if receipts.interactive and not tool_calls and not rejected_round and not checkpoint_round and not edit_repair:
                     from wairu.sessions.session_forks import capture_fork_boundary
 
                     boundary = await capture_fork_boundary(
@@ -4851,7 +4864,7 @@ class ToolDispatcher:
                         )} if worker_turn else {}),
                         runtime=runtime_digest,
                         history=history if (tool_calls or tool_rejection or worker_turn or follow_input
-                                            or response_schema or redraft or needs_check or checkpoint_round) else None,
+                                            or response_schema or redraft or edit_repair or needs_check or checkpoint_round) else None,
                         **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
                         **({"tool_rejection": tool_rejection} if tool_rejection else {}),
                         **({"unexpected_response_tool_call": True} if unexpected_response_call else {}),
@@ -4895,6 +4908,11 @@ class ToolDispatcher:
                     request_text, request_options = CHECKPOINT_NO_RESULT_PROMPT, {}
                     if repair_guidance := checkpoint_repair_prompt(receipts, _round + 1):
                         request_text += f"\n\n{repair_guidance}"
+                    continue
+                if edit_repair:
+                    if receipts.edit_reminder_step is None:
+                        await receipts.add("edit.reminder", str(_round + 1), step=_round + 1, paths=edit_repair)
+                    request_text, request_options = edit_reminder(edit_repair), {}
                     continue
                 if needs_check:
                     if check_step is None:

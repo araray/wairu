@@ -99,6 +99,7 @@ from wairu.sessions.tool_outcomes import (
     offload_shell_feedback_from_config, reasoning_tokens_from_config, recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
+from wairu.sessions.required_edits import required_edits_report
 from wairu.spec_verification import observe_spec_completion, spec_completion_failed
 from wairu.tui.components import (
     StreamRenderer,
@@ -284,6 +285,7 @@ class REPLSession:
         batch_reads_default: bool = False,
         tool_round_limit: int | None = None,
         required_check: RequiredCheckOverride = None,
+        required_edit_paths: list[str] | None = None,
         route_sources: dict[str, str] | None = None,
         tool_schema_budget_override: int | None = None,
     ):
@@ -293,6 +295,7 @@ class REPLSession:
         self.turn_recovery = TurnRecovery(self)
         self.response_schema = response_schema
         self._required_check_override = required_check
+        self._required_edit_paths = required_edit_paths
         if isinstance(required_check, str):
             required_check = RequiredCheckSelection(required_check) if required_check else False
         self._required_check_selection = required_check or None
@@ -2017,6 +2020,10 @@ class REPLSession:
             planning = plan_pin(plan)
             accepted = plan.get("execution")
             max_tool_rounds = self.tool_round_limit
+            if self._required_edit_paths:
+                if planning or not max_tool_rounds:
+                    raise UnsettledTurn("required_edit_unavailable", "Required edits need an editing turn with file tools.")
+                response_fields["required_edit_paths"] = self._required_edit_paths
             if spec_check := (spec_workflow_scope or {}).get("required_check"):
                 if planning or max_tool_rounds < 2:
                     raise UnsettledTurn("invalid_spec_verifier", "A verified spec implementation needs editing mode and at least two tool rounds.")
@@ -2613,10 +2620,12 @@ class REPLSession:
                     raise ValueError("The structured turn produced no validated outcome")
                 answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
                 check = required_check_report(receipts)
+                edits = required_edits_report(receipts)
+                missing_edits = edits and edits["status"] == "missing"
                 verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item")
                 spec = await asyncio.to_thread(observe_spec_completion, receipts, check) if check and verification else None
                 incomplete = (turn.tool_stop or turn.output_truncated or required_check_failed(check)
-                              or spec_completion_failed(spec))
+                              or missing_edits or spec_completion_failed(spec))
 
                 def close_turn(db):
                     if receipts.steering_enabled:
@@ -2632,6 +2641,7 @@ class REPLSession:
                         "turn.closed", "", turn_id=receipts.id, session_id=self.llmcore_session_id, **answer,
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
                         **({"required_check": check} if check else {}),
+                        **({"required_edits": edits} if edits else {}),
                         **({"spec_verification": spec} if spec is not None else {}),
                         **receipts.question_markers,
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
@@ -2678,6 +2688,7 @@ class REPLSession:
             return _UnavailableReply(response_failure_text(reason))
         response = closing["response"]
         if (closing.get("tool_stop") or closing.get("output_truncated") or required_check_failed(closing.get("required_check"))
+                or closing.get("required_edits", {}).get("status") == "missing"
                 or spec_completion_failed(closing.get("spec_verification"))):
             return _UnavailableReply(response)
         return response

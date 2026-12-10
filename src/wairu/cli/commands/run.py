@@ -155,6 +155,7 @@ def run_command(
     tool_round_limit: int | None = None,
     tool_schema_budget_override: int | None = None,
     required_check: str | None = None,
+    require_edit: list[str] | None = None,
     reserve_check_round: bool = False,
     check_tail_lines: int | None = None,
 ) -> None:
@@ -201,6 +202,18 @@ def run_command(
                 raise ConfigurationError("--reserve-check-round needs at least two tool rounds.")
         if reserve_check_round or check_tail_lines is not None:
             check_selection = RequiredCheckSelection(required_check, reserve_check_round, check_tail_lines)
+        engine, record_turns = "lite", True
+    required_edit_paths = None
+    if require_edit:
+        from wairu.sessions.required_edits import prepare_edit_paths
+
+        if (resume_turn is not None or record_turns is False or tool_round_limit == 0
+                or (engine is not None and normalize_engine(engine) != "lite")):
+            raise ConfigurationError("--require-edit requires new recorded Lite turns with file tools.")
+        try:
+            required_edit_paths = prepare_edit_paths(Path.cwd(), require_edit)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ConfigurationError(str(exc)) from exc
         engine, record_turns = "lite", True
     from wairu.router import is_auto_model
 
@@ -366,6 +379,7 @@ def run_command(
                 **({"pool": pool} if pool is not None else {}),
                 **({"response_schema": response_schema} if response_schema is not None else {}),
                 **({"required_check": check_selection} if check_selection is not None else {}),
+                **({"required_edit_paths": required_edit_paths} if required_edit_paths else {}),
                 **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
                 **({"tool_schema_budget_override": tool_schema_budget_override}
                    if tool_schema_budget_override is not None else {}),
@@ -484,6 +498,7 @@ async def _prepare_interactive(
     tool_round_limit: int | None = None,
     tool_schema_budget_override: int | None = None,
     required_check: RequiredCheckOverride = None,
+    required_edit_paths: list[str] | None = None,
     staging: bool = False,
 ) -> _ReadyConversation:
     """Build an interactive session before it takes over the terminal."""
@@ -745,6 +760,7 @@ async def _prepare_interactive(
         **({"batch_reads_default": True} if batch_reads_default else {}),
         **({"response_schema": response_schema} if response_schema is not None else {}),
         **({"required_check": required_check} if required_check is not None else {}),
+        **({"required_edit_paths": required_edit_paths} if required_edit_paths else {}),
         **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
         **({"tool_schema_budget_override": tool_schema_budget_override} if tool_schema_budget_override is not None else {}),
         **({"resume_turn": receipts} if receipts else {}),

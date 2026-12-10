@@ -445,6 +445,28 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     async def respond(*, context, tools, **kwargs):
         append_line("requests", "request")
+        if (workspace / "required-edit-case").exists():
+            mode = (workspace / "required-edit-case").read_text()
+            feedback = [message for message in context if message.role == "tool"]
+            action = None
+            if mode == "verifier-only" and not feedback:
+                action = ("verify", "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"})
+            elif context[-1].content.startswith("Continue the task. The host has no settled net edit"):
+                assert '["answer.py"]' in context[-1].content
+                assert any(tool.name == "patch_file" for tool in tools)
+                if mode == "apply":
+                    action = ("corrected", "patch_file", {"path": "answer.py", "old_string": "value = 1",
+                                                         "new_string": "value = 2"})
+            if action:
+                ident, name, arguments = action
+                return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": ident, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }]}}
+            if mode == "apply" and feedback:
+                assert feedback[-1].tool_call_id == "corrected" and json.loads(feedback[-1].content)["replaced"] == 1
+                return {"message": {"role": "assistant", "content": "Applied the native edit."}}
+            return {"message": {"role": "assistant", "content": "Here is the change I would make."}}
         if historic_shell_schema and tools:
             shell = next(t for t in tools if t.name == "run_command")
             assert shell.description == "Execute a shell command and return stdout/stderr"
@@ -1565,12 +1587,14 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
-    if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish", "second-check-result", "check-text-read"}:
+    if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish", "second-check-result",
+                 "check-text-read", "edit-reminder"}:
         original_add = CodingReceipts.add
 
         async def stop_after_check_boundary(self, kind, *args, **kwargs):
             await original_add(self, kind, *args, **kwargs)
             if ((crash == "check-reminder" and kind == "check.reminder")
+                    or (crash == "edit-reminder" and kind == "edit.reminder")
                     or (crash == "check-checkpoint" and kind == "check.checkpoint")
                     or (crash == "check-finish" and kind == "check.finish")
                     or (crash == "check-text-read" and kind == "tool.result" and kwargs["result"].get("local_text_read"))
@@ -1837,6 +1861,48 @@ def test_headless_fresh_default_is_pinned_across_a_restart(workspace):
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     turn.load()
     assert turn.status()["max_tool_rounds"] == 8
+
+
+@pytest.mark.parametrize("mode", ["apply", "missing", "verifier-only"])
+def test_required_edit_repairs_prose_once_and_grades_settled_edits(workspace, mode):
+    from wairu.sessions.required_edits import EXIT_REQUIRED_EDIT_MISSING
+
+    (workspace / "required-edit-case").write_text(mode)
+    flags = ["--require-edit", "answer.py", "-p", PROMPT]
+    if mode == "verifier-only":
+        (workspace / "verify.py").write_text("print('The unrelated verifier passed.')\n")
+        flags += ["--require-check", f"{shlex.quote(sys.executable)} verify.py"]
+    if mode == "apply":
+        saved = interrupted(workspace, "edit-reminder", launch_options=("--require-edit", "answer.py"))
+        assert saved.edit_reminder_step == 1 and saved.opened["required_edit_paths"] == ["answer.py"]
+        assert not saved.results and (workspace / "requests").read_text().splitlines() == ["request"]
+        flags = ["--resume-turn", saved.id]
+
+    code, result, stderr = run_host(workspace, flags)
+
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+    turn.load()
+    assert turn.edit_reminder_step == (2 if mode == "verifier-only" else 1)
+    assert turn.closed == result
+    if mode == "apply":
+        assert code == 0 and result["response"] == "Applied the native edit.", (result, stderr)
+        key = turn.call_key(1, "corrected")
+        assert result["required_edits"] == {
+            "status": "passed", "missing": [],
+            "edits": [{"path": "answer.py", "result_sequence": turn.result_sequences[key]}],
+        }
+        assert (workspace / "answer.py").read_text() == "value = 2\n"
+    else:
+        assert code == EXIT_REQUIRED_EDIT_MISSING, (result, stderr)
+        assert result["required_edits"] == {"status": "missing", "missing": ["answer.py"], "edits": []}
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+        if mode == "verifier-only":
+            assert result["required_check"]["status"] == "passed"
+    count = len((workspace / "requests").read_text().splitlines())
+    assert count == (2 if mode == "missing" else 3)
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    assert len((workspace / "requests").read_text().splitlines()) == count
 
 
 @pytest.mark.parametrize("answer", ["Inspected the file. The edit is pending.", ""])

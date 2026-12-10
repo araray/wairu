@@ -18,6 +18,7 @@ from wairu.sessions.required_check import (
     required_check_summary,
 )
 from wairu.sessions.shell_recovery import resolvable_shell_effect
+from wairu.sessions.required_edits import required_edit_notice, required_edits_report
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.tool_outcomes import rejected_proposal_notice
 from wairu.sessions.turn_cancellation import cancellation_requested_in
@@ -168,6 +169,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         snapshot["pause"] = pause
     if check := required_check_report(turn, pending=turn.closed is None):
         snapshot["required_check"] = check
+    if edits := required_edits_report(turn):
+        snapshot["required_edits"] = edits
     if turn.closed and (spec := spec_completion_summary(turn.closed.get("spec_verification"))):
         snapshot["spec_verification"] = spec
     snapshot.update(turn.checkpoint_status_fields())
@@ -235,6 +238,7 @@ _PHASE_LABELS = {
 def describe_recovery_phase(snapshot):
     phase = snapshot.get("phase", "provider" if snapshot.get("recovery") else "ready")
     if phase == "closed" and (required_check_failed(snapshot.get("required_check"))
+                              or snapshot.get("required_edits", {}).get("status") == "missing"
                               or spec_completion_failed(snapshot.get("spec_verification"))):
         return "Turn closed · verification incomplete"
     if snapshot.get("saved_reply"):
@@ -393,6 +397,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     lines = [f"Turn {ident} · review through #{at}", describe_recovery_phase(snapshot)]
     if check := snapshot.get("required_check"):
         lines.append(f"Required shell check · {required_check_summary(check)}")
+    if edits := snapshot.get("required_edits"):
+        lines.append(required_edit_notice(edits))
     if spec := snapshot.get("spec_verification"):
         lines.extend(spec_completion_notices(spec, show_verdict=not check or check["status"] == "passed"))
     if notice := rejected_proposal_notice(snapshot):
