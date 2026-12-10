@@ -499,6 +499,7 @@ class DarwinUsage:
         required_check: DarwinCompletionCheck | None = None,
         on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
         approvals: DarwinApprovalRecorder | None = None,
+        correct_read_prefixes: bool = False,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -513,6 +514,7 @@ class DarwinUsage:
         self.required_check = required_check
         self.on_tool_outcome = on_tool_outcome
         self.approvals = approvals
+        self.correct_read_prefixes = correct_read_prefixes
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
@@ -984,6 +986,8 @@ def _emit_outcome(
         if execution is not None:
             outcome.update(tool_error_summary({**execution, "tool_name": name}))
             outcome.update(shell_result_summary(name, execution))
+            if corrections := execution.get("read_path_corrections"):
+                outcome["read_path_corrections"] = corrections
         if argument_issue is not None:
             outcome.update(error_code="invalid_args", argument_issue=argument_issue)
         if unconfirmed:
@@ -1134,6 +1138,7 @@ def build_darwin_tool_handler(
     from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope, repeated_workspace_path
     from wairu.sessions.batch_patch import bound_patch
     from wairu.sessions.coding_receipts import local_edit
+    from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
         _is_builtin_shell,
@@ -1202,6 +1207,9 @@ def build_darwin_tool_handler(
                     "Keep the intended edit arguments and submit the corrected call for review."
                 )
         arguments = deepcopy(arguments)
+        read_paths = []
+        if usage is not None and usage.correct_read_prefixes and (resolver := workspace_read_resolver(tool_def)):
+            arguments, read_paths = await asyncio.to_thread(correct_workspace_reads, name, arguments, resolver)
         check = usage.required_check if usage is not None else None
         if check is not None:
             try:
@@ -1307,6 +1315,7 @@ def build_darwin_tool_handler(
                         approval = shell_approval if not has_post_hook else None
                         await effects.observe_shell_exit(
                             receipt, payload, **({"approval": approval} if approval is not None else {}),
+                            **({"command": arguments["command"]} if shell_cwd is not None else {}),
                         )
 
                     token = shell_exit_receipt.set(record_exit)
@@ -1327,6 +1336,10 @@ def build_darwin_tool_handler(
         returned = bool(result.get("success"))
         ok = tool_outcome_ok(name, result)
         structured = result.get("result")
+        if read_paths:
+            result["read_path_corrections"] = len(read_paths)
+            if isinstance(structured, dict):
+                structured["read_path_resolution"] = read_paths
         if returned and isinstance(structured, dict) and (
             (native_edit and isinstance(structured.get("revision"), str))
             or (native_batch and structured.get("status") == "applied")
@@ -1375,7 +1388,8 @@ def build_darwin_tool_handler(
             error = f"Command {shell_exit_label(details)}"
         elif "state" in details:
             error = f"Command {details['state']}"
-        return {"error": error, "ok": False, **details, "result": structured}
+        guidance = effects.shell_source_read_feedback(receipt) if shell_cwd is not None else {}
+        return {"error": error, "ok": False, **details, **guidance, "result": structured}
 
     return handler
 

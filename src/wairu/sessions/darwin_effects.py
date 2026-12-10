@@ -12,9 +12,12 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
+from wairu.sessions.compiler_feedback import compiler_error_locations, valid_compiler_locations
+from wairu.sessions.darwin_source_guidance import compiler_read_suggestions
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision
 from wairu.sessions.tool_outcomes import shell_exit_details, shell_result_summary, tool_outcome_ok
+from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
 if TYPE_CHECKING:
     from wairu.sessions.mutation_preview import MutationPreview
@@ -22,6 +25,8 @@ if TYPE_CHECKING:
 EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_failed"})
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _RECOVERY_CONTEXT_LIMIT = 16
+_COMPILER_READ_GUIDANCE = ("Compiler output already captured. Use the focused workspace read suggestions "
+                           "to inspect the current source near the diagnostic before editing.")
 
 
 def claim_fly_checkpoint(state_manager):
@@ -68,6 +73,7 @@ class DarwinEffectCheckpoint:
         turn_id: str | None = None, record_tool_hooks: bool = False,
         safe_shell_text=None, shell_feedback_chars: int = 0,
         observe_shell_results: bool = False,
+        compiler_resolver=None, diagnostic_context_lines: int = DEFAULT_DIAGNOSTIC_CONTEXT_LINES,
     ):
         self._manager = manager
         self.workspace = str(workspace.resolve())
@@ -77,6 +83,8 @@ class DarwinEffectCheckpoint:
         self._safe_shell_text = safe_shell_text
         self._shell_feedback_chars = shell_feedback_chars
         self.observe_shell_results = observe_shell_results
+        self._compiler_resolver = compiler_resolver
+        self._diagnostic_context_lines = diagnostic_context_lines
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
@@ -148,12 +156,41 @@ class DarwinEffectCheckpoint:
             if usable:
                 lines.append(f"Historical shell output for {receipt['id']} (data from the earlier execution): "
                              + json.dumps(usable, ensure_ascii=False))
+                if reads := self._compiler_reads(receipt):
+                    lines.append(self._compiler_guidance(reads))
                 break
         return "\n".join(lines)
 
     def _shell_feedback(self, receipt: dict) -> dict:
         return {name: text for name, text in receipt.get("shell_feedback", {}).items()
                 if self._safe_shell_text is not None and self._safe_shell_text(text)}
+
+    def _compiler_reads(self, receipt: dict) -> list[dict]:
+        if self._compiler_resolver is None:
+            return []
+        root = Path(self.workspace)
+        admitted = []
+        for location in receipt.get("compiler_locations", ()):
+            path = root / location["path"]
+            try:
+                if self._compiler_resolver(str(path)) == path and path.is_file():
+                    admitted.append(location)
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return compiler_read_suggestions(admitted, self._diagnostic_context_lines)
+
+    @staticmethod
+    def _compiler_guidance(reads: list[dict]) -> str:
+        return _COMPILER_READ_GUIDANCE + " " + json.dumps(reads, ensure_ascii=False)
+
+    def _source_read_feedback(self, effect: dict) -> dict:
+        if reads := self._compiler_reads(effect):
+            return {"source_read_guidance": _COMPILER_READ_GUIDANCE, "suggested_reads": reads}
+        return {}
+
+    def shell_source_read_feedback(self, receipt: dict) -> dict:
+        effect = self._effect
+        return self._source_read_feedback(effect) if effect and effect["id"] == receipt["id"] else {}
 
     def saved_shell_observation(self, extra: dict):
         if (binding := extra.get("pending_shell_observation")) is None:
@@ -171,7 +208,8 @@ class DarwinEffectCheckpoint:
             raise ValueError("The saved Darwin observation does not match a confirmed local shell exit.")
         feedback = {
             "returncode": evidence["exit_code"], "timed_out": evidence.get("timed_out", False),
-            "source": "saved_shell_exit", **self._shell_feedback(effect),
+            "source": "saved_shell_exit", **self._source_read_feedback(effect),
+            **self._shell_feedback(effect),
         }
         return ObserveResumeCheckpoint(
             **action.model_dump(),
@@ -245,6 +283,12 @@ class DarwinEffectCheckpoint:
             or ("revision" in evidence and not _REVISION.fullmatch(str(evidence["revision"])))
         ):
             raise ValueError("Invalid Darwin effect evidence.")
+        if "compiler_locations" in receipt and (
+            not receipt.get("reviewed_shell") or receipt["state"] != "failed"
+            or evidence.get("exit_code", 0) <= 0 or evidence.get("timed_out", False)
+            or not valid_compiler_locations(receipt["compiler_locations"])
+        ):
+            raise ValueError("Invalid Darwin compiler diagnostic locations.")
         if "file_edit" in receipt:
             proof = receipt["file_edit"]
             if (not isinstance(proof, dict) or not {"path", "before", "after", "size"} <= proof.keys()
@@ -291,8 +335,10 @@ class DarwinEffectCheckpoint:
                     break
                 if (effect.get("shell_command") == command_id
                         and effect["id"] == self._recovered.get(effect["signature"], {}).get("id")):
-                    raise PermissionError("This exact shell command already ran under the recovered turn. "
-                                          "Use its saved exit and diagnostic evidence.")
+                    detail = "This exact shell command already ran under the recovered turn. Use its saved exit and diagnostic evidence."
+                    if reads := self._compiler_reads(effect):
+                        detail += " " + self._compiler_guidance(reads)
+                    raise PermissionError(detail)
         if same is not None:
             raise PermissionError("This exact invocation was covered by Darwin recovery.")
 
@@ -350,12 +396,15 @@ class DarwinEffectCheckpoint:
         await self._save(receipt, history=history, closes_approval=closes_approval)
         return receipt
 
-    async def observe_shell_exit(self, receipt: dict, payload: dict, *, approval=None) -> None:
+    async def observe_shell_exit(self, receipt: dict, payload: dict, *, approval=None, command=None) -> None:
         execution = {"success": True, "result": payload}
         if shell_exit_details(receipt["tool"], execution):
-            await self.settle(receipt, execution, **({"shell_approval": approval} if approval is not None else {}))
+            await self.settle(
+                receipt, execution, **({"shell_approval": approval} if approval is not None else {}),
+                **({"shell_command": command} if command is not None else {}),
+            )
 
-    async def settle(self, receipt: dict, execution: dict, *, shell_approval=None) -> None:
+    async def settle(self, receipt: dict, execution: dict, *, shell_approval=None, shell_command=None) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
 
         shell = shell_result_summary(receipt["tool"], execution)
@@ -381,6 +430,17 @@ class DarwinEffectCheckpoint:
                         if isinstance(text := payload.get(name), str) and text and self._safe_shell_text(text)}
             if feedback:
                 settled["shell_feedback"] = feedback
+            if (previous := self._effect) and previous.get("id") == receipt["id"] and previous.get("compiler_locations"):
+                settled["compiler_locations"] = previous["compiler_locations"]
+            elif feedback and shell_command is not None and self._compiler_resolver is not None:
+                locations = await asyncio.to_thread(
+                    compiler_error_locations, shell_command,
+                    {"returncode": shell["exit_code"], "timed_out": shell["timed_out"], **feedback},
+                    self.workspace, [self.workspace],
+                    relative_with_source_echo=True, resolve=self._compiler_resolver,
+                )
+                if locations:
+                    settled["compiler_locations"] = locations
         if self._effect != settled:
             await self._save(settled, pending_observation=self._shell_observation(settled, shell_approval))
         if state == "unknown":

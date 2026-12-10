@@ -1,6 +1,10 @@
+from functools import partial
+
 import pytest
 
+from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.compiler_feedback import compiler_error_locations, valid_compiler_locations
+from wairu.sessions.darwin_source_guidance import correct_workspace_reads
 from wairu.sessions.source_read_advice import (
     CAT_ADVICE_VERSION,
     SED_GREP_ADVICE_VERSION,
@@ -135,3 +139,50 @@ def test_compiler_feedback_keeps_only_complete_scoped_source_locations(tmp_path)
                                     retained_prefixes=retained) == []
     assert valid_compiler_locations(expected)
     assert not valid_compiler_locations([{**expected[0], "path": "subdir/./engine.cpp"}])
+
+
+def test_wrapped_compiler_read_hint_needs_source_echo_and_read_grant(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    for name in ("repair.cpp", "mismatched.cpp", "denied.cpp", "bare.cpp"):
+        (workspace / name).touch()
+    command = "python -B diagnose.py"
+    failed = {"returncode": 1, "stderr": (
+        "repair.cpp:4:2: error: valid hint\n  4 | name\t= value;\n"
+        "mismatched.cpp:5: error: different line\n  6 | return;\n"
+        "denied.cpp:7: error: outside read grant\n  7 | return;\n"
+        "bare.cpp:8: error: no echoed line\n"
+    )}
+    allowed_dirs = [str(workspace)]
+    resolve = partial(resolve_workspace_path, allowed_dirs=[str(workspace / "repair.cpp")])
+    assert compiler_error_locations(command, failed, workspace, allowed_dirs) == []
+    assert [row["path"] for row in compiler_error_locations(
+        command, failed, workspace, allowed_dirs, relative_with_source_echo=True,
+    )] == ["repair.cpp", "denied.cpp"]
+    assert compiler_error_locations(command, failed, workspace, allowed_dirs,
+                                    relative_with_source_echo=True, resolve=resolve) == [
+        {"path": "repair.cpp", "line": 4, "column": 2},
+    ]
+
+
+def test_read_prefix_correction_preserves_existing_paths_revisions_and_cursors(tmp_path, monkeypatch):
+    workspace = tmp_path / "checkout"
+    (workspace / "checkout").mkdir(parents=True)
+    monkeypatch.chdir(workspace)
+    for name in ("repair.cpp", "ambiguous.cpp", "checkout/ambiguous.cpp"):
+        (workspace / name).touch()
+    outside = tmp_path / "outside.cpp"
+    outside.touch()
+    (workspace / "linked.cpp").symlink_to(outside)
+    resolve = partial(resolve_workspace_path, allowed_dirs=[str(workspace)])
+    request = {"ranges": [
+        {"path": "checkout/repair.cpp", "offset": 3, "limit": 1, "expected_revision": "sha256:" + "1" * 64},
+        {"path": "checkout/ambiguous.cpp"},
+        {"path": "checkout/linked.cpp"},
+    ]}
+    corrected, proof = correct_workspace_reads("read_file_ranges", request, resolve)
+    assert proof == [{"requested_path": "checkout/repair.cpp", "path": "repair.cpp", "range": 1}]
+    assert request["ranges"][0]["path"] == "checkout/repair.cpp"
+    assert corrected["ranges"] == [{**request["ranges"][0], "path": "repair.cpp"}, *request["ranges"][1:]]
+    grep = {"path": "checkout/repair.cpp", "pattern": "needle", "cursor": "opaque-cursor"}
+    assert correct_workspace_reads("grep", grep, resolve) == (grep, [])

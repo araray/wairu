@@ -18,6 +18,7 @@ from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary
 from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
+from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
 
 def _authority(session) -> str:
@@ -48,6 +49,15 @@ async def start_recorded_darwin(
     cfg = session._wairu_config_section("darwin")
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {})}
+    for name in ("repl_correct_read_prefixes", "repl_diagnostic_read_hints"):
+        enabled = cfg.get(name, cfg.get("tool_argument_feedback", True))
+        if type(enabled) is not bool:
+            raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
+        darwin_config[name] = enabled
+    radius = cfg.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES)
+    if type(radius) is not int or not 0 <= radius <= 20:
+        raise ValueError("[wairu.darwin].repl_diagnostic_context_lines must be a whole number from 0 to 20.")
+    darwin_config["repl_diagnostic_context_lines"] = radius
     paths = cfg.get("repl_finish_on_verified_edits", [])
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
         raise ValueError("[wairu.darwin].repl_finish_on_verified_edits must be a list of workspace file paths.")

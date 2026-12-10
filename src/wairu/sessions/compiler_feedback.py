@@ -45,6 +45,7 @@ _HEADER = re.compile(
     r"(?:(?:fatal\s+)?error):\s"
 )
 _PATH_TEXT = re.compile(r"[A-Za-z0-9_./ +,@-]{1,256}\Z")
+_SOURCE_ECHO = re.compile(r"^\s*(?P<line>[1-9][0-9]{0,7})\s*\|\s*(?P<text>\S.*)")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _COMPILER_NAMES = frozenset({"gcc", "g++", "cc", "c++", "clang", "clang++"})
 
@@ -105,7 +106,7 @@ def _bounded_sources(payload: dict, retained_prefixes: Any) -> list[str]:
     return sources
 
 
-def _resolve_location(raw: str, root: Path, allowed_dirs: list[str], trust_relative: bool):
+def _resolve_location(raw: str, root: Path, allowed_dirs: list[str], trust_relative: bool, resolve=None):
     if not _syntactic_path(raw):
         return None
     if not trust_relative and not raw.startswith("/"):
@@ -114,6 +115,8 @@ def _resolve_location(raw: str, root: Path, allowed_dirs: list[str], trust_relat
     target = candidate if candidate.is_absolute() else root / candidate
     try:
         resolved = resolve_workspace_path(str(target), allowed_dirs)
+        if resolve is not None and resolve(str(target)) != resolved:
+            return None
         if not resolved.is_relative_to(root) or not resolved.is_file():
             return None
         relative = resolved.relative_to(root).as_posix()
@@ -131,6 +134,8 @@ def compiler_error_locations(
     allowed_dirs: list[str],
     *,
     retained_prefixes: Any = None,
+    relative_with_source_echo: bool = False,
+    resolve=None,
 ) -> list[dict]:
     """Return the first useful compiler error locations from failed shell output.
 
@@ -142,6 +147,10 @@ def compiler_error_locations(
         allowed_dirs: Shell grant directories.
         retained_prefixes: Optional ``{stream_name: bytes}`` verified prefixes
             of the retained output artifacts.
+
+        relative_with_source_echo: Admit a relative wrapper location as a
+            read suggestion when the diagnostic echoes that numbered source line.
+        resolve: Optional resolver for the consumer's admitted file read.
 
     Returns:
         At most :data:`MAX_COMPILER_LOCATIONS` distinct
@@ -158,13 +167,19 @@ def compiler_error_locations(
         return []
     locations: dict[tuple[str, int, int | None], dict] = {}
     for source in _bounded_sources(payload, retained_prefixes):
-        for line in source.splitlines():
+        lines = source.splitlines()
+        for index, line in enumerate(lines):
             if _CONTROL.search(line.replace("\t", "")):
                 continue
             match = _HEADER.match(line)
             if not match:
                 continue
-            relative = _resolve_location(match["path"], root, allowed_dirs, trust_relative)
+            has_echo = False
+            if relative_with_source_echo and not trust_relative and index + 1 < len(lines):
+                echo = _SOURCE_ECHO.match(lines[index + 1])
+                has_echo = (echo is not None and echo["line"] == match["line"]
+                            and not _CONTROL.search(echo["text"].replace("\t", "")))
+            relative = _resolve_location(match["path"], root, allowed_dirs, trust_relative or has_echo, resolve)
             if relative is None:
                 continue
             entry = {

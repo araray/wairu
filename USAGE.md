@@ -13186,6 +13186,9 @@ records the unknown outcome and releases the conversation for new prompts.
 repl_record_turns = true
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
+# repl_diagnostic_context_lines = 2
+# repl_diagnostic_read_hints = true
+# repl_correct_read_prefixes = true
 ```
 
 With this profile, Darwin saves the task, original context, provider
@@ -13220,6 +13223,21 @@ Changing output or timeout options leaves the recovered
 command covered until a recorded file edit changes the workspace.
 If the command was admitted and the exit is still unknown,
 `/recovery` shows the effect for inspection before you continue.
+
+When a failed local C or C++ build reports a usable source location,
+Darwin receives a suggestion for a short numbered read. A relative
+location from a wrapper needs a matching numbered source line in the
+diagnostic. The normal read tool checks access and revision when the
+model requests the range. `repl_diagnostic_context_lines` controls the
+number of neighboring lines on either side, from 0 to 20.
+
+For a built-in local read, Wairu can remove a repeated launch-directory
+prefix when the original path is missing and the corrected path exists
+under the tool's grants. Hooks and the tool receive the corrected path.
+Both settings default to `tool_argument_feedback`, which is enabled by
+default. Set `repl_diagnostic_read_hints` or `repl_correct_read_prefixes`
+to `false` to disable either behavior for new recorded turns. A resumed
+turn keeps its opening settings.
 
 For a task whose delivery condition is a passing verifier on named
 file edits, set both options in the recorded Darwin profile.

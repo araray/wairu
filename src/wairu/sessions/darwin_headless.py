@@ -262,6 +262,7 @@ async def run_headless_darwin_turn(
             initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
     effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = None
+    correct_read_prefixes = False
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
@@ -270,6 +271,7 @@ async def run_headless_darwin_turn(
         from wairu.sessions.darwin_stream import darwin_tool_metadata
         from wairu.sessions.journal import contract_digest
         from wairu.sessions.tool_dispatch import tool_argument_schema
+        from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
         runtime = contract_digest({"agents": llmcore.config.get("agents", {}), "tools": [
             {"name": tool.name, "schema": tool_argument_schema(tool), "authority": darwin_tool_metadata(tool),
@@ -278,21 +280,31 @@ async def run_headless_darwin_turn(
         ]})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
-        checkpoint_limits = snapshot_limits(recording.opening["darwin_config"])
+        darwin_config = recording.opening["darwin_config"]
+        checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
         supports_observe_resume = interactive is not None and getattr(cycle, "supports_observe_resume", False) is True
         if earlier.get("pending_shell_observation") and not supports_observe_resume:
             raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin result.")
-        safe_shell_text = None
+        safe_shell_text = compiler_resolver = None
         if interactive is not None:
+            from wairu.sessions.darwin_source_guidance import workspace_read_resolver
             from wairu.sessions.saved_commands import shell_evidence_allowed
 
             safe_shell_text = partial(shell_evidence_allowed, llmcore)
+            correct_read_prefixes = darwin_config.get("repl_correct_read_prefixes") is True
+            if (darwin_config.get("repl_diagnostic_read_hints") is True
+                    and (persona_tool_allow is None or "read_file_lines" in persona_tool_allow)):
+                reader = next((tool for tool in tools if tool.name == "read_file_lines"), None)
+                if reader is not None:
+                    compiler_resolver = workspace_read_resolver(reader)
         effects = DarwinEffectCheckpoint(
             recording, Path(recording.writer.workspace), session_id,
             turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
             safe_shell_text=safe_shell_text, shell_feedback_chars=checkpoint_limits["max_observation_chars"],
             observe_shell_results=supports_observe_resume,
+            compiler_resolver=compiler_resolver,
+            diagnostic_context_lines=darwin_config.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES),
         )
         if interactive is not None:
             supports_act_resume = getattr(cycle, "supports_act_resume", False) is True
@@ -436,6 +448,7 @@ async def run_headless_darwin_turn(
         max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
         required_check=required_check,
         approvals=approvals,
+        correct_read_prefixes=correct_read_prefixes,
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
     )
