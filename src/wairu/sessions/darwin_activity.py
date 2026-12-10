@@ -1,6 +1,7 @@
 """Project committed Darwin receipts without exposing prompts, arguments or output."""
 
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
+from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.trace_context import PUBLIC_TOOLS
@@ -57,6 +58,11 @@ class DarwinWatch:
             lineage = recording.tool_lineage
             return [{"type": "darwin.approval", "tool": _tool_name(approval["act"]["action"]["name"]),
                      "state": approval["decision"], **lineage.coordinates(lineage.pending_review)}]
+        if event["kind"] == DARWIN_HOOK_SKIPPED:
+            skipped = recording.skipped_coordination_hooks[body["reviewed_at"]]
+            return [{"type": "darwin.hook_skipped", **{key: skipped[key] for key in (
+                "tool", "phase", "effect", "state", "outcome", "reviewed_at",
+            )}}]
         if event["kind"] != "darwin.checkpoint":
             return [{"type": event["kind"]}]
         return [*self._attempts(body), *self._boundaries(body, previous), *self._effects(body, event["seq"])]

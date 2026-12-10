@@ -33,8 +33,14 @@ def _capture_post_tool(tmp_path, workspace, profile):
     return recorded
 
 
+def _recorded_darwin_status(workspace, env, profile):
+    [turn] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+    return json.loads(invoke(workspace, env, profile, "turn", "show", turn["id"]).stdout)
+
+
 @pytest.mark.parametrize("cut", [
     "live", "one-turn", "decision", "review", "parent", "partial", "seal", "worker-failure", "failed-post-hook",
+    "failed-skip-hook",
 ])
 def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -55,7 +61,9 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         (workspace / path).write_text(value + "\n")
     provider = Script()
     prompt = "Delegate the two independent checks and report the results."
-    failed_worker = cut in {"worker-failure", "failed-post-hook"}
+    skipping = cut == "failed-skip-hook"
+    with_hook = cut in {"failed-post-hook", "failed-skip-hook"}
+    failed_worker = cut == "worker-failure" or with_hook
     final = "One worker failed and the other read was verified." if failed_worker else "Both delegated reads were verified."
     assignment = "Inspect the assigned file "
     worker_calls = {path: 0 for path in values}
@@ -78,7 +86,8 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
                 if not verified:
                     phases.append("observe")
                 assert "Executed agent_swarm" in text and "Historical Swarm result" not in text
-                if cut in {"parent", "partial", "seal", "failed-post-hook"}:
+                assert ("The operator skipped an interrupted coordination post-tool hook" in text) == skipping
+                if with_hook or cut in {"parent", "partial", "seal"}:
                     assert "agent_swarm" not in names
                 verified = True
                 if "You are a reflective AI agent" in text:
@@ -124,7 +133,7 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         with profile.open("a") as stream:
             stream.write("repl_record_turns = true\nrepl_max_iterations = 6\nrepl_share_approvals = true\n"
                          f"[wairu.subagents]\nmax_parallel = {2 if cut in {'live', 'one-turn'} else 1}\n")
-        if cut == "failed-post-hook":
+        if with_hook:
             ran_hook = _capture_post_tool(tmp_path, workspace, profile)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
@@ -139,6 +148,10 @@ from wairu.sessions.journal import JournalWriter
 append = JournalWriter.record
 
 async def record(self, command, kind, body, **kwargs):
+    if ({skipping!r} and kind == "darwin.checkpoint" and body.get("pending_tool_hook", 0) is None
+            and body.get("pending_coordination_post_hook", 0) is None):
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
     sequence = await append(self, command, kind, body, **kwargs)
     effect = body.get("darwin_effect") or {{}}
     proposal = (body.get("pending_native_decision") or {{}}).get("proposal", {{}})
@@ -201,8 +214,8 @@ main()
                 assert peer.process.wait(timeout=10) == 0
         elif not live:
             expected = {"parent": [0, 0], "partial": [2, 0], "seal": [2, 2]}
-            if cut == "failed-post-hook":
-                assert not ran_hook.exists()
+            if with_hook:
+                assert ran_hook.exists() is skipping
                 assert worker_calls["alpha.txt"] >= 1 and worker_calls["beta.txt"] == 2
                 settled_requests = dict(worker_calls)
             else:
@@ -227,7 +240,13 @@ main()
                     peer.send(f"/swarm recover {batch}{generation}\r".encode())
                     peer.terminal(values["beta.txt"].encode())
                 peer.send(b"/resume-turn\r")
-                peer.terminal(final.encode())
+                if skipping:
+                    peer.terminal(b"hook for agent_swarm has an unknown outcome")
+                    status = _recorded_darwin_status(workspace, env, profile)
+                    assert status["skippable_post_tool_hook"]["tool"] == "agent_swarm"
+                    cursor = f"{status['turn_id'][:8]}/{status['through_seq']}"
+                    peer.send(f"/recovery skip-hook {cursor} --resume\r".encode())
+                assert peer.terminal(final.encode(), b"/allow 1") == final.encode()
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
 
@@ -259,16 +278,18 @@ main()
         assert worker_calls["alpha.txt"] >= 1 and worker_calls["beta.txt"] == 2
     else:
         assert list(worker_calls.values()) == [2, 2] and usage["usage_samples"] == 4
-    if cut == "failed-post-hook":
+    if with_hook:
         assert worker_calls == settled_requests
         [payload] = [json.loads(line) for line in ran_hook.read_text().splitlines()]
         assert payload["tool"] == "agent_swarm" and payload["success"] is False and payload["risk"] == "high"
         assert values["beta.txt"] in payload["result"]
+    if skipping:
+        assert recording.status()["last_skipped_post_tool_hook"]["effect"] == parent["effect"]
 
 
 @pytest.mark.parametrize("cut", [
     "live", "review", "deny", "parent", "seat", "memo", "automatic-memo",
-    "before-post-hook", "during-post-hook", "post-hook",
+    "before-post-hook", "during-post-hook", "post-hook", "skip-hook-repl", "skip-hook-cli",
 ])
 def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -295,7 +316,9 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     delivered = False
     phases = []
     automatic = cut == "automatic-memo"
-    with_hook = cut in {"before-post-hook", "during-post-hook", "post-hook"}
+    skipping = cut in {"skip-hook-repl", "skip-hook-cli"}
+    interrupted_hook = skipping or cut == "during-post-hook"
+    with_hook = interrupted_hook or cut in {"before-post-hook", "post-hook"}
 
     def answer(body):
         nonlocal issued, delivered
@@ -323,6 +346,7 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
             if not delivered:
                 phases.append("observe")
             assert "Executed agent_council" in messages and "Historical private Council result" not in messages
+            assert ("The operator skipped an interrupted coordination post-tool hook" in messages) == skipping
             if cut not in {"live", "review"}:
                 assert "agent_council" not in names
             delivered = True
@@ -381,7 +405,7 @@ append = JournalWriter.record
 async def record(self, command, kind, body, **kwargs):
     settles_hook = (kind == "darwin.checkpoint" and body.get("pending_tool_hook", 0) is None
                     and body.get("pending_coordination_post_hook", 0) is None)
-    if {cut!r} == "during-post-hook" and settles_hook:
+    if {interrupted_hook!r} and settles_hook:
         Path({str(barrier)!r}).touch()
         await asyncio.Event().wait()
     sequence = await append(self, command, kind, body, **kwargs)
@@ -422,6 +446,11 @@ main()
                 assert barrier.is_file()
                 if with_hook:
                     assert ran_hook.exists() is (cut != "before-post-hook")
+                if cut == "skip-hook-cli":
+                    status = _recorded_darwin_status(workspace, env, profile)
+                    refused = invoke(workspace, env, profile, "turn", "skip-hook", status["turn_id"],
+                                     "--at", str(status["through_seq"]))
+                    assert refused.returncode != 0 and "coordinator" in refused.stderr.lower()
                 peer.kill()
             elif cut == "live":
                 peer.terminal(final.encode())
@@ -457,6 +486,10 @@ main()
                 ).fetchall()
             child = saved["child"]
             if cut == "before-post-hook":
+                status = _recorded_darwin_status(workspace, env, profile)
+                refused = invoke(workspace, env, profile, "turn", "skip-hook", status["turn_id"],
+                                 "--at", str(status["through_seq"]))
+                assert refused.returncode != 0 and "no interrupted" in refused.stderr
                 request_count = len(provider.requests)
                 with Peer([*instrumented, *options], env, workspace, 45, tmp_path / "first-resume.log") as peer:
                     peer.terminal(b"Enter sends")
@@ -480,11 +513,37 @@ main()
                     assert reviewed == set(seats)
                 request_count = len(provider.requests)
                 peer.send(b"/resume-turn\r")
-                if cut == "during-post-hook":
+                if interrupted_hook:
                     peer.terminal(b"hook for agent_council has an unknown outcome")
                     assert len(provider.requests) == request_count
-                else:
+                if skipping:
+                    status = _recorded_darwin_status(workspace, env, profile)
+                    reviewed_at = status["through_seq"]
+                    turn_id = status["turn_id"]
+                    cursor = f"{turn_id[:8]}/{reviewed_at}"
+                    assert status["skippable_post_tool_hook"]["tool"] == "agent_council"
+                    peer.send(b"/recovery\r")
+                    peer.terminal(f"/recovery skip-hook {cursor}".encode())
+                    if cut == "skip-hook-cli":
+                        def skip(at):
+                            return invoke(workspace, env, profile, "turn", "skip-hook", turn_id, "--at", str(at))
+
+                        refused = skip(reviewed_at - 1)
+                        assert refused.returncode != 0 and "Recorded turn changed" in refused.stderr
+                        first = skip(reviewed_at)
+                        assert first.returncode == 0, first.stderr
+                        receipt = json.loads(first.stdout)
+                        assert receipt["reviewed_at"] == reviewed_at and receipt["sequence"] == reviewed_at + 1
+                        assert receipt["state"] == "skipped" and receipt["outcome"] == "unknown"
+                        assert json.loads(skip(reviewed_at).stdout) == receipt
+                        assert len(provider.requests) == request_count
+                        peer.send(b"/resume-turn\r")
+                    else:
+                        peer.send(f"/recovery skip-hook {cursor} --resume\r".encode())
+                if cut != "during-post-hook":
                     assert peer.terminal(final.encode(), b"/allow 1") == final.encode()
+                if cut == "skip-hook-cli":
+                    assert json.loads(skip(reviewed_at).stdout) == receipt
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
 
@@ -532,8 +591,17 @@ main()
         assert observed == {"type": "darwin.observation_committed", "effect": effect["invocation"],
                             "tool": "agent_council", "iteration": 1}
         assert [event["type"] for event in events if event.get("phase") == "post_tool"] == [
-            "darwin.hook_started", "darwin.hook_settled",
+            "darwin.hook_started", "darwin.hook_skipped" if skipping else "darwin.hook_settled",
         ]
+    if skipping:
+        [skipped] = parent.skipped_coordination_hooks.values()
+        assert skipped["effect"] == effect["invocation"] and skipped["reviewed_at"] == reviewed_at
+        assert parent.status()["last_skipped_post_tool_hook"] == skipped
+        [frame] = [event for event in events if event["type"] == "darwin.hook_skipped"]
+        assert frame["effect"] == effect["invocation"] and frame["outcome"] == "unknown"
+        timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", effect["turn"], "--tree")
+        assert timeline.returncode == 0, timeline.stderr
+        assert f"Journal #{skipped['sequence']} · Post-tool hook skipped · outcome unknown" in timeline.stdout
 
 
 @pytest.mark.parametrize("boundary", ["post-image", "changed-after-write", "pre-tool-hook"])

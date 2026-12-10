@@ -607,6 +607,24 @@ def resolve_mcp(
     typer.echo(json.dumps(receipt, ensure_ascii=False))
 
 
+@app.command("skip-hook")
+def skip_hook(
+    turn_id: str,
+    at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from turn show."),
+) -> None:
+    """Skip an interrupted coordination post-tool hook and keep its outcome unknown."""
+    from wairu.sessions.darwin_recording import find_darwin_recording
+
+    try:
+        turn = find_darwin_recording(UUID(turn_id).hex, include_interactive=True)
+        if turn is None:
+            raise ValueError("No recorded Darwin turn in this workspace.")
+        receipt = asyncio.run(turn.skip_coordination_hook(at))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt))
+
+
 @app.command("resolve-shell")
 def resolve_shell(
     turn_id: str,

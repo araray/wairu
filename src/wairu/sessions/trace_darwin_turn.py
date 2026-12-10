@@ -1,7 +1,12 @@
 """Join bound Darwin captures to saved adapter attempts in a recorded turn."""
 
 from wairu.sessions.compiler_feedback import compiler_location_lines
-from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+from wairu.sessions.darwin_recording import (
+    DARWIN_HOOK_SKIPPED,
+    DARWIN_RECORDING,
+    INTERACTIVE_DARWIN_RECORDING,
+    DarwinRecording,
+)
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.tool_outcomes import shell_exit_label
 
@@ -50,6 +55,9 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
             "outcome": "failed" if exit_receipt["exit_code"] or exit_receipt["timed_out"] else "succeeded",
             "shell_exit": exit_receipt, "recovered": effect["recovered"], **lineage,
         })
+    for skipped in recording.skipped_coordination_hooks.values():
+        lineage = recording.tool_lineage.coordinates(recording.tool_lineage.effects.get(skipped["effect"]))
+        events.append({"kind": DARWIN_HOOK_SKIPPED, **skipped, **lineage})
     if recording.completed is not None:
         events.append({"sequence": recording.writer.tail, "kind": "turn.closed"})
 

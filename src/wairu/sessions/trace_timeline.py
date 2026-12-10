@@ -11,7 +11,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
-from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
+from wairu.sessions.darwin_recording import (
+    DARWIN_HOOK_SKIPPED,
+    DARWIN_RECORDING,
+    INTERACTIVE_DARWIN_RECORDING,
+    find_darwin_recording,
+)
 from wairu.sessions.context_retry_evidence import (
     format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
 )
@@ -149,7 +154,7 @@ _CODING_LABELS = {
     "turn.resumed": "Turn resumed",
     "turn.archived": "Turn archived",
 }
-_LABELS = {**_CODING_LABELS, **COUNCIL_LABELS}
+_LABELS = {**_CODING_LABELS, **COUNCIL_LABELS, DARWIN_HOOK_SKIPPED: "Post-tool hook skipped · outcome unknown"}
 _OBSERVATIONS = {
     **_LABELS,
     ACCOUNTING_LOOKUP: "OpenRouter accounting lookup",

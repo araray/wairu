@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from uuid import UUID
@@ -18,6 +19,11 @@ INTERACTIVE_DARWIN_RECORDING = "darwin-interactive"
 DARWIN_COORDINATION_RECORDING_VERSION = 2
 DARWIN_COORDINATION_OBSERVATION_VERSION = 3
 DARWIN_COORDINATION_HOOK_VERSION = 4
+DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
+SKIPPED_COORDINATION_HOOK_GUIDANCE = (
+    "The operator skipped an interrupted coordination post-tool hook. Its outcome remains unknown. "
+    "Continue from the saved child result and check any work that depends on the hook."
+)
 
 
 def snapshot_limits(config: dict) -> dict[str, int]:
@@ -89,6 +95,7 @@ class DarwinRecording:
         self.file_edit_receipts: dict[str, tuple[dict, str]] = {}
         self.reviewed_shell_commands: dict[str, str] = {}
         self.shared_review_decisions: dict[str, dict] = {}
+        self.skipped_coordination_hooks: dict[int, dict] = {}
         self.completed: dict | None = None
         self.abandoned = False
         self.retry_provider_at: int | None = None
@@ -165,6 +172,15 @@ class DarwinRecording:
                     raise ValueError("The Darwin approval decision does not match its pending review")
                 self.extra["pending_approval"] = {**pending, "decision": "approved" if body["approved"] else "denied"}
                 self.shared_review_decisions[review_id] = {"turn_id": self.writer.id, "sequence": sequence, **body}
+            elif kind == DARWIN_HOOK_SKIPPED:
+                target = self.coordination_hook_to_skip
+                if target is None or body != {**target, "reviewed_at": sequence - 1}:
+                    raise ValueError("The Darwin hook skip does not match its interrupted invocation.")
+                self.skipped_coordination_hooks[body["reviewed_at"]] = {
+                    **body, "turn_id": self.writer.id, "sequence": sequence,
+                    "state": "skipped", "outcome": "unknown",
+                }
+                self.extra.update(pending_tool_hook=None, pending_coordination_post_hook=None)
             elif kind == "darwin.completed":
                 self.completed = body
             elif kind == "darwin.abandoned" and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
@@ -233,6 +249,43 @@ class DarwinRecording:
             raise ValueError("Recorded turn changed. Use /recovery to review the current cursor.")
         await self._append("darwin.abandoned", {})
 
+    @property
+    def coordination_hook_to_skip(self) -> dict | None:
+        if (self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending
+                or self.opening.get("version") != DARWIN_COORDINATION_HOOK_VERSION):
+            return None
+        post_hook = self.extra.get("pending_coordination_post_hook")
+        observation = self.extra.get("pending_coordination_observation")
+        if not post_hook or not observation or post_hook["effect"] != observation["effect"]:
+            return None
+        name = observation["act"]["action"]["name"]
+        effect = self.native_effects.get(observation["effect"], {})
+        child_field = {"agent_council": "council_id", "agent_swarm": "swarm_id"}.get(name)
+        if (self.extra.get("pending_tool_hook") != {"phase": "post_tool", "tool": name}
+                or effect.get("tool") != name or effect.get("state") not in ("succeeded", "failed")
+                or child_field is None or not effect.get(child_field)):
+            return None
+        return {"effect": observation["effect"], "tool": name, "phase": "post_tool"}
+
+    async def skip_coordination_hook(self, at: int) -> dict:
+        """Keep the child effect and allow observation after an explicit owner decision."""
+        from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+
+        if type(at) is not int or at < 1:
+            raise ValueError("Use the reviewed Darwin journal sequence.")
+        writer = self.writer
+        coordinator = DarwinVerifierReceipts(writer.parent, journal=writer.journal, workspace=writer.workspace).writer
+        with coordinator.claim():
+            await asyncio.to_thread(self.load)
+            if saved := self.skipped_coordination_hooks.get(at):
+                return saved
+            if writer.tail != at:
+                raise ValueError("Recorded turn changed. Refresh recovery before skipping the hook.")
+            if (target := self.coordination_hook_to_skip) is None:
+                raise ValueError("This turn has no interrupted coordination post-tool hook to skip.")
+            await self._append(DARWIN_HOOK_SKIPPED, {**target, "reviewed_at": at})
+            return self.skipped_coordination_hooks[at]
+
     def recover_completion(self) -> dict | None:
         from wairu.repl.session import clean_assistant_text
         from wairu.sessions.darwin_stream import terminal_mode_from_termination_reason
@@ -285,6 +338,9 @@ class DarwinRecording:
             }} if (observation := self.extra.get("pending_coordination_observation")) else {}),
             **({"last_shell_exit": last_shell_exit} if last_shell_exit else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
+            **({"skippable_post_tool_hook": target} if (target := self.coordination_hook_to_skip) else {}),
+            **({"last_skipped_post_tool_hook": next(reversed(self.skipped_coordination_hooks.values()))}
+               if self.skipped_coordination_hooks else {}),
             "required_check": self.extra.get("check_report"),
             **({"edit_gate": {"paths": paths, "status": verifier.get("report", {}).get("status", "waiting"),
                              "candidate_sha256": verifier.get("candidate_sha256")}}

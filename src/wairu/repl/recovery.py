@@ -479,12 +479,24 @@ class TurnRecovery:
 
         fields = args.split()
         retry = fields[:1] == ["--retry-provider-at"] and name == "resume-turn"
-        if fields and not retry and (name != "recovery" or fields[0] not in {"pick", "route", "abandon"}):
+        if fields and not retry and (name != "recovery" or fields[0] not in {"pick", "route", "abandon", "skip-hook"}):
             return None
         if await self._pending() is not None:
             return None
         receipts = await load()
         turn = await asyncio.to_thread(latest_interactive_darwin, self._session.session_id)
+        if fields[:1] == ["skip-hook"]:
+            if (len(fields) not in (2, 3) or (len(fields) == 3 and fields[2] != "--resume")
+                    or not (cursor := re.fullmatch(r"([0-9a-f]{8})/([1-9][0-9]{0,17})", fields[1]))):
+                raise ValueError("Use /recovery skip-hook CURSOR [--resume] from the recorded turn report.")
+            if turn is None or cursor[1] != turn.writer.id[:8]:
+                raise ValueError("Recorded turn changed. Refresh /recovery before skipping the hook.")
+            result = await turn.skip_coordination_hook(int(cursor[2]))
+            notice = f"Skipped the interrupted post-tool hook for {result['tool']}. Its outcome remains unknown."
+            if len(fields) == 3:
+                self._session._recorded_notice(notice)
+                return await resume_recorded_darwin(self._session, turn)
+            return notice + " Use /resume-turn to continue from the saved result."
         if turn is not None and (turn.pending or (
             self._session.active_engine == "darwin" and not receipts.pending and turn.opened_at >= receipts.opened_at
         )):
@@ -556,6 +568,8 @@ class TurnRecovery:
             lines.append(f"Saved {observation['tool']} call · its result belongs to iteration {observation['iteration']}.")
             if observation.get("post_tool_pending"):
                 lines.append("Saved post-tool hook · its settlement precedes the tool result.")
+        if skipped := status.get("last_skipped_post_tool_hook"):
+            lines.append(f"Post-tool hook for {skipped['tool']} skipped at #{skipped['sequence']} · outcome unknown.")
         if shell_exit := status.get("last_shell_exit"):
             lines.extend(format_darwin_shell_exit(shell_exit))
         if gate := status.get("edit_gate"):
@@ -569,6 +583,8 @@ class TurnRecovery:
                 lines.append("The verifier outcome is unknown. Inspect effects before abandoning the turn.")
             elif hook := status.get("pending_tool_hook"):
                 lines.append(f"The {hook['phase']} hook for {hook['tool']} has an unknown outcome.")
+                if status.get("skippable_post_tool_hook"):
+                    lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
             elif number := status["pending_provider_at"]:
                 lines.append(f"Model attempt {number} is unconfirmed. Use /resume-turn --retry-provider-at {number} "
                              "to authorize another request.")
