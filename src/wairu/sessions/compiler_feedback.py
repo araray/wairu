@@ -25,13 +25,18 @@ from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.source_read_advice import _literal_tokens
 
 __all__ = [
+    "CompilerDiagnosticPrefix",
+    "DEFAULT_COMPILER_PREFIX_BYTES",
     "MAX_COMPILER_LOCATIONS",
+    "MAX_COMPILER_PREFIX_BYTES",
     "compiler_error_locations",
     "compiler_location_lines",
     "valid_compiler_locations",
 ]
 
 MAX_COMPILER_LOCATIONS = 4
+DEFAULT_COMPILER_PREFIX_BYTES = 16 * 1024
+MAX_COMPILER_PREFIX_BYTES = 128 * 1024
 _SOURCE_SCAN_CHARS = 131072
 _MAX_BOUND = 99999999
 _SOURCE_EXTENSIONS = frozenset({
@@ -48,6 +53,34 @@ _PATH_TEXT = re.compile(r"[A-Za-z0-9_./ +,@-]{1,256}\Z")
 _SOURCE_ECHO = re.compile(r"^\s*(?P<line>[1-9][0-9]{0,7})\s*\|\s*(?P<text>\S.*)")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _COMPILER_NAMES = frozenset({"gcc", "g++", "cc", "c++", "clang", "clang++"})
+
+
+class CompilerDiagnosticPrefix:
+    """Bounded shell sink used only for extracting diagnostic coordinates."""
+
+    def __init__(self, limit: int):
+        if type(limit) is not int or not 0 <= limit <= MAX_COMPILER_PREFIX_BYTES:
+            raise ValueError("Invalid compiler diagnostic prefix limit.")
+        self.limit = limit
+        self._buffers = {1: bytearray(), 2: bytearray()}
+
+    def append(self, descriptor: int, data: bytes) -> None:
+        buffer = self._buffers[descriptor]
+        if remaining := self.limit - len(buffer):
+            buffer.extend(data[:remaining])
+
+    def publish(self, truncated: tuple[bool, bool]) -> dict:
+        # The preview and artifacts returned by the shell never expose this sink.
+        return {}
+
+    def take(self) -> dict[str, str]:
+        prefixes = {}
+        for descriptor, name in ((1, "stdout"), (2, "stderr")):
+            buffer = self._buffers[descriptor]
+            if buffer:
+                prefixes[name] = buffer.decode("utf-8", errors="replace")
+                buffer.clear()
+        return prefixes
 
 
 def _direct_compiler(command: Any) -> bool:

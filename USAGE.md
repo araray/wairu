@@ -13187,6 +13187,7 @@ repl_record_turns = true
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
 # repl_diagnostic_context_lines = 2
+# repl_diagnostic_prefix_bytes = 16384
 # repl_diagnostic_read_hints = true
 # repl_correct_read_prefixes = true
 ```
@@ -13230,6 +13231,11 @@ location from a wrapper needs a matching numbered source line in the
 diagnostic. The normal read tool checks access and revision when the
 model requests the range. `repl_diagnostic_context_lines` controls the
 number of neighboring lines on either side, from 0 to 20.
+If the output preview drops an early error, Wairu can still extract its
+location from the beginning of each approved shell pipe. The per-pipe
+limit `repl_diagnostic_prefix_bytes` defaults to 16 KiB. Use `0` for
+preview-only diagnostics or a value up to 131,072 for a longer scan.
+Wairu saves the eligible coordinates and discards the prefix bytes.
 
 For a built-in local read, Wairu can remove a repeated launch-directory
 prefix when the original path is missing and the corrected path exists

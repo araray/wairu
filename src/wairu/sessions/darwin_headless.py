@@ -305,6 +305,7 @@ async def run_headless_darwin_turn(
             observe_shell_results=supports_observe_resume,
             compiler_resolver=compiler_resolver,
             diagnostic_context_lines=darwin_config.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES),
+            diagnostic_prefix_bytes=darwin_config.get("repl_diagnostic_prefix_bytes", 0),
         )
         if interactive is not None:
             supports_act_resume = getattr(cycle, "supports_act_resume", False) is True

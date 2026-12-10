@@ -1309,20 +1309,27 @@ def build_darwin_tool_handler(
         try:
             with read_path_hint_scope(tool_argument_feedback):
                 if receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
-                    from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt
+                    from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt, shell_output_sink
+
+                    compiler_prefix = (effects.compiler_prefix_capture()
+                                       if shell_cwd is not None and shell_output_sink.get() is None else None)
 
                     async def record_exit(payload: dict) -> None:
                         approval = shell_approval if not has_post_hook else None
                         await effects.observe_shell_exit(
                             receipt, payload, **({"approval": approval} if approval is not None else {}),
                             **({"command": arguments["command"]} if shell_cwd is not None else {}),
+                            **({"compiler_prefix": compiler_prefix} if compiler_prefix is not None else {}),
                         )
 
                     token = shell_exit_receipt.set(record_exit)
                     cwd_token = shell_execution_cwd.set(shell_cwd) if shell_cwd is not None else None
+                    output_token = shell_output_sink.set(compiler_prefix) if compiler_prefix is not None else None
                     try:
                         result = await execute_tool(tool_def, execution_arguments)
                     finally:
+                        if output_token is not None:
+                            shell_output_sink.reset(output_token)
                         if cwd_token is not None:
                             shell_execution_cwd.reset(cwd_token)
                         shell_exit_receipt.reset(token)

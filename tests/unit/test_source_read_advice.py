@@ -3,7 +3,7 @@ from functools import partial
 import pytest
 
 from wairu.plugins.workspace import resolve_workspace_path
-from wairu.sessions.compiler_feedback import compiler_error_locations, valid_compiler_locations
+from wairu.sessions.compiler_feedback import CompilerDiagnosticPrefix, compiler_error_locations, valid_compiler_locations
 from wairu.sessions.darwin_source_guidance import correct_workspace_reads
 from wairu.sessions.source_read_advice import (
     CAT_ADVICE_VERSION,
@@ -163,6 +163,16 @@ def test_wrapped_compiler_read_hint_needs_source_echo_and_read_grant(tmp_path):
                                     relative_with_source_echo=True, resolve=resolve) == [
         {"path": "repair.cpp", "line": 4, "column": 2},
     ]
+
+
+def test_compiler_prefix_capture_bounds_each_pipe_without_publishing_raw_bytes():
+    capture = CompilerDiagnosticPrefix(8)
+    capture.append(2, b"line\nho")
+    capture.append(1, b"stdout\nmore progress")
+    capture.append(2, b"st noise\n")
+    assert capture.publish((True, True)) == {}
+    assert capture.take() == {"stdout": "stdout\nm", "stderr": "line\nho" + "s"}
+    assert capture.take() == {}
 
 
 def test_read_prefix_correction_preserves_existing_paths_revisions_and_cursors(tmp_path, monkeypatch):

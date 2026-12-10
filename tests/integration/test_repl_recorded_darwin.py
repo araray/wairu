@@ -376,7 +376,7 @@ main()
 
 @pytest.mark.parametrize("boundary", [
     "provider-response", "waiting", "denied", "directory-changed", "admitted", "settled", "settled-success", "filtered-exit",
-    "settled-post-hook", "settled-compiler", "live-compiler",
+    "settled-post-hook", "settled-compiler", "live-compiler", "settled-compiler-tail",
 ])
 def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
@@ -393,11 +393,25 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     fixture = workspace / "job.py"
     secret_marker = "--token synthetic-credential-do-not-save"
     diagnostic = "RECOVERED_CHECK_FAILURE"
-    compiler = boundary in {"settled-compiler", "live-compiler"}
+    compiler_tail = boundary == "settled-compiler-tail"
+    compiler = boundary in {"settled-compiler", "live-compiler", "settled-compiler-tail"}
     live_compiler = boundary == "live-compiler"
     if compiler:
         (workspace / "candidate.cpp").write_text("// outside page\n\nint main() {\nBROKEN_SOURCE_LINE\n}\n")
         diagnostic = "candidate.cpp:4:1: error: wrapped compiler failure\n  4 | BROKEN_SOURCE_LINE"
+    if compiler_tail:
+        (workspace / "private.cpp").touch()
+        # The stdout prefix includes a credential-shaped string and a second
+        # otherwise eligible location. Only the separate stderr hint may survive.
+        wrapped_output = (
+            f"print({secret_marker!r})\n"
+            "print('private.cpp:3:1: error: private fixture\\n  3 | valid source')\n"
+            "for i in range(128): print('build progress: compiling objects and preparing targets; ' * 5)\n"
+            "for i in range(128): print('compiler progress: more messages from pending compilation; ' * 5, file=sys.stderr)\n"
+            "print('BUILD_TAIL_VISIBLE', file=sys.stderr)\n"
+        )
+    else:
+        wrapped_output = ""
     running_delay = ""
     if boundary == "admitted":
         running_delay = (
@@ -410,6 +424,7 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
         f"with Path({str(ledger)!r}).open('a') as file: print(Path.cwd(), file=file)\n"
         f"{running_delay}"
         f"print({(secret_marker if boundary == 'filtered-exit' else diagnostic)!r}, file=sys.stderr)\n"
+        f"{wrapped_output}"
         f"raise SystemExit({0 if boundary == 'settled-success' else 7})\n"
     )
     guard = tmp_path / "guard.py"
@@ -436,6 +451,7 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
         "filtered-exit": '(extra.get("darwin_effect") or {}).get("state") == "failed"',
         "settled-post-hook": 'bool(extra.get("pending_shell_observation"))',
         "settled-compiler": 'bool(extra.get("pending_shell_observation"))',
+        "settled-compiler-tail": 'bool(extra.get("pending_shell_observation"))',
     }.get(boundary)
     first = [str(entry)]
     if condition:
@@ -456,13 +472,17 @@ main()
     provider = Script()
     proposals = []
     phases = []
-    saved_exit = boundary in {"settled", "settled-success", "filtered-exit", "settled-post-hook", "settled-compiler"}
+    saved_exit = boundary in {
+        "settled", "settled-success", "filtered-exit", "settled-post-hook", "settled-compiler", "settled-compiler-tail",
+    }
 
     def assert_saved_feedback(messages):
         assert "saved_shell_exit" in messages
         code = 0 if boundary == "settled-success" else 7
         assert re.search(r'\breturncode[\\"]+:\s*' + str(code) + r"\b", messages)
-        assert (diagnostic.splitlines()[0] in messages) == (boundary != "filtered-exit")
+        assert (diagnostic.splitlines()[0] in messages) == (boundary != "filtered-exit" and not compiler_tail)
+        if compiler_tail:
+            assert "BUILD_TAIL_VISIBLE" in messages and "private.cpp" not in messages
         assert secret_marker not in messages
 
     def answer(body):
@@ -508,6 +528,7 @@ main()
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
                            + ("repl_diagnostic_context_lines = 1\n" if compiler else "")
+                           + ("repl_diagnostic_prefix_bytes = 2048\n" if compiler_tail else "")
                            + "\n[wairu.hooks]\npre_tool = "
                            + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
                            + (f"post_tool = {json.dumps([sys.executable, '-B', str(post)])}\n"
@@ -528,11 +549,22 @@ main()
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
+            if compiler_tail:
+                from wairu.sessions.darwin_recording import latest_interactive_darwin
+
+                with monkeypatch.context() as snapshot:
+                    snapshot.chdir(workspace)
+                    snapshot.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+                    receipt = latest_interactive_darwin("shell-recovery").extra["darwin_effect"]
+                assert "BUILD_TAIL_VISIBLE" in receipt["shell_feedback"]["stderr"]
+                assert diagnostic.splitlines()[0] not in receipt["shell_feedback"]["stderr"]
+                assert receipt.get("compiler_locations") == [{"path": "candidate.cpp", "line": 4, "column": 1}]
             if live_compiler:
                 peer.terminal(b"Shell turn settled.")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
                 assert phases[:3] == ["plan", "think", "reflect"]
+                assert phases.count("reflect") == 1
                 assert proposals == ["native", "read"] and not provider.failures
                 assert ledger.read_text().splitlines() == [str(workspace)]
                 assert guard_log.read_text().splitlines() == ["guard", "candidate.cpp"]
@@ -548,7 +580,7 @@ main()
             profile.write_text(profile.read_text().replace(
                 "repl_diagnostic_context_lines = 1\n",
                 "repl_diagnostic_context_lines = 7\nrepl_correct_read_prefixes = false\nrepl_diagnostic_read_hints = false\n",
-            ))
+            ).replace("repl_diagnostic_prefix_bytes = 2048\n", "repl_diagnostic_prefix_bytes = 0\n"))
         if boundary == "directory-changed":
             workspace.rename(tmp_path / "prior-checkout")
             workspace.mkdir()
@@ -586,6 +618,7 @@ main()
     assert guard_log.read_text().splitlines() == (["guard", "candidate.cpp"] if compiler else ["guard"])
     if compiler:
         assert proposals == ["native", "read"]
+        assert phases.count("reflect") == 1
     if boundary == "settled-post-hook":
         assert post_log.read_text().splitlines() == ["post"]
     if boundary in ("provider-response", "waiting", "admitted") or saved_exit:

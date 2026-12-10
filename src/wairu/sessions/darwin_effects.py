@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
-from wairu.sessions.compiler_feedback import compiler_error_locations, valid_compiler_locations
+from wairu.sessions.compiler_feedback import CompilerDiagnosticPrefix, compiler_error_locations, valid_compiler_locations
 from wairu.sessions.darwin_source_guidance import compiler_read_suggestions
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision
@@ -74,6 +74,7 @@ class DarwinEffectCheckpoint:
         safe_shell_text=None, shell_feedback_chars: int = 0,
         observe_shell_results: bool = False,
         compiler_resolver=None, diagnostic_context_lines: int = DEFAULT_DIAGNOSTIC_CONTEXT_LINES,
+        diagnostic_prefix_bytes: int = 0,
     ):
         self._manager = manager
         self.workspace = str(workspace.resolve())
@@ -85,6 +86,7 @@ class DarwinEffectCheckpoint:
         self.observe_shell_results = observe_shell_results
         self._compiler_resolver = compiler_resolver
         self._diagnostic_context_lines = diagnostic_context_lines
+        self._diagnostic_prefix_bytes = diagnostic_prefix_bytes
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
@@ -153,11 +155,13 @@ class DarwinEffectCheckpoint:
             ))
         for receipt in reversed(receipts):
             usable = self._shell_feedback(receipt)
+            reads = self._compiler_reads(receipt)
             if usable:
                 lines.append(f"Historical shell output for {receipt['id']} (data from the earlier execution): "
                              + json.dumps(usable, ensure_ascii=False))
-                if reads := self._compiler_reads(receipt):
-                    lines.append(self._compiler_guidance(reads))
+            if reads:
+                lines.append(self._compiler_guidance(reads))
+            if usable or reads:
                 break
         return "\n".join(lines)
 
@@ -396,15 +400,22 @@ class DarwinEffectCheckpoint:
         await self._save(receipt, history=history, closes_approval=closes_approval)
         return receipt
 
-    async def observe_shell_exit(self, receipt: dict, payload: dict, *, approval=None, command=None) -> None:
+    def compiler_prefix_capture(self) -> CompilerDiagnosticPrefix | None:
+        if self._compiler_resolver is not None and self._safe_shell_text is not None and self._diagnostic_prefix_bytes:
+            return CompilerDiagnosticPrefix(self._diagnostic_prefix_bytes)
+        return None
+
+    async def observe_shell_exit(self, receipt: dict, payload: dict, *, approval=None, command=None, compiler_prefix=None) -> None:
         execution = {"success": True, "result": payload}
         if shell_exit_details(receipt["tool"], execution):
             await self.settle(
                 receipt, execution, **({"shell_approval": approval} if approval is not None else {}),
                 **({"shell_command": command} if command is not None else {}),
+                **({"compiler_prefix": compiler_prefix} if compiler_prefix is not None else {}),
             )
 
-    async def settle(self, receipt: dict, execution: dict, *, shell_approval=None, shell_command=None) -> None:
+    async def settle(self, receipt: dict, execution: dict, *, shell_approval=None, shell_command=None,
+                     compiler_prefix: CompilerDiagnosticPrefix | None = None) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
 
         shell = shell_result_summary(receipt["tool"], execution)
@@ -423,21 +434,24 @@ class DarwinEffectCheckpoint:
         else:
             state = "unknown"
         settled = {**receipt, "state": state, "evidence": evidence}
-        if (receipt.get("reviewed_shell") and self._shell_feedback_chars and self._safe_shell_text is not None
+        if (receipt.get("reviewed_shell") and self._safe_shell_text is not None
                 and "exit_code" in shell and isinstance(payload, dict)):
             limit = self._shell_feedback_chars
             feedback = {name: text[-limit:] for name in ("stdout", "stderr")
-                        if isinstance(text := payload.get(name), str) and text and self._safe_shell_text(text)}
+                        if limit and isinstance(text := payload.get(name), str) and text and self._safe_shell_text(text)}
             if feedback:
                 settled["shell_feedback"] = feedback
             if (previous := self._effect) and previous.get("id") == receipt["id"] and previous.get("compiler_locations"):
                 settled["compiler_locations"] = previous["compiler_locations"]
-            elif feedback and shell_command is not None and self._compiler_resolver is not None:
+            elif (shell_command is not None and self._compiler_resolver is not None
+                  and shell["exit_code"] > 0 and not shell["timed_out"]):
+                prefixes = {name: text for name, text in compiler_prefix.take().items()
+                            if self._safe_shell_text(text)} if compiler_prefix is not None else {}
                 locations = await asyncio.to_thread(
                     compiler_error_locations, shell_command,
                     {"returncode": shell["exit_code"], "timed_out": shell["timed_out"], **feedback},
                     self.workspace, [self.workspace],
-                    relative_with_source_echo=True, resolve=self._compiler_resolver,
+                    retained_prefixes=prefixes, relative_with_source_echo=True, resolve=self._compiler_resolver,
                 )
                 if locations:
                     settled["compiler_locations"] = locations

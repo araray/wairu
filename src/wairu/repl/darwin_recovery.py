@@ -3,6 +3,7 @@
 import asyncio
 from pathlib import Path
 
+from wairu.sessions.compiler_feedback import DEFAULT_COMPILER_PREFIX_BYTES, MAX_COMPILER_PREFIX_BYTES
 from wairu.sessions.darwin_check import DarwinCompletionCheck
 from wairu.sessions.darwin_edit_gate import DarwinEditGate
 from wairu.sessions.darwin_headless import (
@@ -58,6 +59,10 @@ async def start_recorded_darwin(
     if type(radius) is not int or not 0 <= radius <= 20:
         raise ValueError("[wairu.darwin].repl_diagnostic_context_lines must be a whole number from 0 to 20.")
     darwin_config["repl_diagnostic_context_lines"] = radius
+    prefix_bytes = cfg.get("repl_diagnostic_prefix_bytes", DEFAULT_COMPILER_PREFIX_BYTES)
+    if type(prefix_bytes) is not int or not 0 <= prefix_bytes <= MAX_COMPILER_PREFIX_BYTES:
+        raise ValueError(f"[wairu.darwin].repl_diagnostic_prefix_bytes must be an integer from 0 to {MAX_COMPILER_PREFIX_BYTES}.")
+    darwin_config["repl_diagnostic_prefix_bytes"] = prefix_bytes
     paths = cfg.get("repl_finish_on_verified_edits", [])
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
         raise ValueError("[wairu.darwin].repl_finish_on_verified_edits must be a list of workspace file paths.")

@@ -8901,7 +8901,7 @@ class ToolDispatcher:
         if workspace_matches and policy in SHELL_WORKSPACE_FEEDBACK_POLICIES:
             payload = shell_workspace_feedback(arguments["command"], payload, Path(receipts.workspace), shell.allowed_dirs)
         if workspace_matches and policy in COMPILER_ERROR_LOCATIONS_POLICIES:
-            from wairu.sessions.compiler_feedback import compiler_error_locations
+            from wairu.sessions.compiler_feedback import DEFAULT_COMPILER_PREFIX_BYTES, compiler_error_locations
 
             if (type(payload.get("returncode")) is int and payload["returncode"] > 0
                     and payload.get("timed_out") is False):
@@ -8916,7 +8916,7 @@ class ToolDispatcher:
                             or type(offset) is not int or offset != 0):
                         continue
                     try:
-                        prefix = read_artifact(receipts.output_directory, record, 0, min(size, 16384))
+                        prefix = read_artifact(receipts.output_directory, record, 0, min(size, DEFAULT_COMPILER_PREFIX_BYTES))
                     except (OSError, ValueError):
                         continue
                     if prefix:
