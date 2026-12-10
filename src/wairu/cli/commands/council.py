@@ -1330,8 +1330,10 @@ async def consult_options(
         raise ValueError("--cite-required-reads requires --blind-swarm and a selected finding.")
     if cite_finding and not blind_swarm:
         raise ValueError("--cite-finding requires --blind-swarm and a selected finding.")
-    draft_selector = spec_draft or swarm_draft
-    if (spec_draft and swarm_draft) or (draft_selector and (swarm or finding or worktree or swarm_edit or member)):
+    draft_selector = spec_draft if spec_draft is not None else swarm_draft
+    if ((spec_draft is not None and swarm_draft is not None)
+            or (draft_selector is not None and (swarm or finding or worktree or swarm_edit))
+            or (swarm_draft is not None and member)):
         raise ValueError("Choose one verified draft or another swarm or worktree evidence source.")
     if swarm_edit and (swarm or finding or worktree):
         raise ValueError("Choose a recorded swarm edit, swarm findings, or a verified worktree candidate.")
@@ -1376,7 +1378,7 @@ async def consult_options(
             raise ValueError("A draft council uses the approve and changes-requested options")
         option = list(WORKTREE_REVIEW_OPTIONS)
         if question is None and question_file is None:
-            question = SPEC_DRAFT_QUESTION if spec_draft else SWARM_DRAFT_QUESTION
+            question = SPEC_DRAFT_QUESTION if spec_draft is not None else SWARM_DRAFT_QUESTION
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
@@ -1467,8 +1469,8 @@ async def consult_options(
         if swarm_edit:
             evidence, source_budget = await asyncio.to_thread(read_swarm_edit_evidence, swarm_edit)
             record = True
-        if draft_selector:
-            read_draft = read_spec_draft_evidence if spec_draft else read_swarm_draft_evidence
+        if draft_selector is not None:
+            read_draft = read_spec_draft_evidence if spec_draft is not None else read_swarm_draft_evidence
             evidence, source_budget = await asyncio.to_thread(read_draft, draft_selector)
             record = True
         if blind_swarm:
@@ -1485,10 +1487,10 @@ async def consult_options(
                 **({"focus": focused_paths} if focused_paths else {}),
             )
     except ValueError as exc:
-        if expected_evidence is not None and (blind_swarm or swarm_edit or draft_selector or worktree):
+        if expected_evidence is not None and (blind_swarm or swarm_edit or draft_selector is not None or worktree):
             raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
         raise
-    if blind_swarm or swarm_edit or draft_selector:
+    if blind_swarm or swarm_edit or draft_selector is not None:
         budget = bind_swarm_budget(budget, source_budget)
     if guarded_stream and not budget:
         raise ValueError("--guarded-stream requires --budget")

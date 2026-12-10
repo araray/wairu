@@ -1769,7 +1769,8 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
             assert result["review_evidence"]["draft"]["verification"] == roster["members"][0]["result"]["verified_draft"]
             assert all(row["diff_sha256"] == info["diff_sha256"] for row in script.council_packets)
             draft_args = ("council", "run", "--swarm-draft", f"{roster['batch_id']}/1@1#{info['receipt']}",
-                          "--seat", f"reviewer=deepseek:{fixture.MODEL}", "--seat", f"checker=deepseek:{fixture.MODEL}")
+                          "--seat", f"reviewer=deepseek:{fixture.MODEL}", "--seat", f"checker=deepseek:{fixture.MODEL}",
+                          "--min-votes", "2", "--min-model-identities", "1", "--min-serving-routes", "1")
             inspected = run(*draft_args, "--preview-roster")
             summary = inspected["evidence_preview"]["swarm"]["draft"]
             assert summary == {key: info[key] for key in summary}
@@ -1792,10 +1793,12 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
 
         batch = roster["batch_id"]
         coordinate = f"{batch}/1@1"
-        rejected = refuse("council", "run", "--swarm-draft", coordinate + "#99999", "--seat",
-                          f"reviewer=deepseek:{fixture.MODEL}", "--seat", f"checker=deepseek:{fixture.MODEL}",
-                          "--preview-roster")
-        assert "exact result receipt" in rejected["message"] and len(script.council_packets) == 4
+        for selector, message in ((coordinate + "#99999", b"exact result receipt"), ("", b"writer selector")):
+            command = ["council", "run", f"--swarm-draft={selector}", "--seat", f"reviewer=deepseek:{fixture.MODEL}",
+                       "--seat", f"checker=deepseek:{fixture.MODEL}", "--preview-roster"]
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *command], env, origin, 40)
+            assert not expired and code == 2 and message in error, (output, error)
+            assert len(script.council_packets) == 4
         reconcile = ("spec", "reconcile", coordinate)
         assert "settled Wairu landing" in refuse(*reconcile)["message"]
         assert (spec / "tasks.md").read_bytes() == checklist
