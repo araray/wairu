@@ -22,6 +22,8 @@ from wairu.sessions.council_consultation import (
 from wairu.sessions.council_research import RESEARCH_SELECTOR, research_receipt
 from wairu.sessions.journal import contract_digest
 
+DARWIN_COUNCIL_EFFECT = "wairu.private-council.darwin.v1"
+
 
 class CouncilDeliveryRevoked(ValueError):
     """The live grant closed before the parent delivery was authorized."""
@@ -199,13 +201,12 @@ class PrivateCouncilCall:
 
     def require_opening(self, db, writer, budget, *, source_packet=None):
         self.require_current(db, writer.workspace)
-        row = db.execute(
-            "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='turn.opened'", (self.effect["turn"],),
-        ).fetchone()
-        scope = json.loads(row["body"]).get("private_council_scope") if row else None
+        scope = parent_council_scope(db, self.effect)
         if (scope is None or contract_digest(scope) != self.effect["scope"]
                 or (scope.get("launch") or {}).get("source_packet") != source_packet):
             raise ValueError("The private Council source packet differs from its parent grant")
+        if scope.get("budget_id") != budget:
+            raise ValueError("The private Council budget differs from its parent grant")
         if self.resumed_parent_at is not None:
             from wairu.sessions.council_usage import council_owner_prefix
             from wairu.sessions.spending import BudgetLedger
@@ -282,7 +283,44 @@ def council_effect(turn, step, call):
     return {**identity, "call_id": call["id"], "child": contract_digest(identity)[:32]}
 
 
+def darwin_council_effect(recording, invocation: str, arguments: dict) -> dict:
+    scope = recording.opening["private_council_scope"]
+    identity = {
+        "schema": DARWIN_COUNCIL_EFFECT,
+        "parent": recording.writer.parent,
+        "turn": recording.writer.id,
+        "invocation": invocation,
+        "arguments": contract_digest(arguments),
+        "scope": contract_digest(scope),
+        "activation": scope["activation"],
+    }
+    return {**identity, "child": contract_digest(identity)[:32]}
+
+
+def parent_council_scope(db, effect):
+    kind = "darwin.opened" if effect["schema"] == DARWIN_COUNCIL_EFFECT else "turn.opened"
+    row = db.execute(
+        "SELECT body FROM events WHERE stream=? AND seq=1 AND kind=?", (effect["turn"], kind),
+    ).fetchone()
+    return json.loads(row["body"]).get("private_council_scope") if row else None
+
+
 def require_parent_effect(db, workspace, effect):
+    if effect["schema"] == DARWIN_COUNCIL_EFFECT:
+        from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+
+        original = db.execute(
+            """SELECT json_extract(e.body, '$.darwin_effect.private_council') AS proof
+               FROM streams AS s JOIN events AS e ON e.stream=s.id
+               WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=?
+                 AND e.kind='darwin.checkpoint' AND json_extract(e.body, '$.darwin_effect.id')=?
+                 AND json_extract(e.body, '$.darwin_effect.state')='started'
+               ORDER BY e.seq LIMIT 1""",
+            (effect["turn"], workspace, INTERACTIVE_DARWIN_RECORDING, effect["parent"], effect["invocation"]),
+        ).fetchone()
+        if original is None or original["proof"] is None or json.loads(original["proof"]) != effect:
+            raise ValueError("The private Council child has no matching parent effect")
+        return
     original = db.execute(
         """SELECT e.body FROM streams AS s JOIN events AS e ON e.stream=s.id
            WHERE s.id=? AND s.workspace=? AND s.category='coding' AND s.parent=?
@@ -295,6 +333,16 @@ def require_parent_effect(db, workspace, effect):
 
 
 def parent_accepts_delivery(db, workspace, effect):
+    if effect["schema"] == DARWIN_COUNCIL_EFFECT:
+        latest = db.execute(
+            """SELECT kind, body FROM events WHERE stream=? AND (
+                 kind IN ('darwin.completed', 'darwin.abandoned')
+                 OR (kind='darwin.checkpoint' AND json_type(body, '$.darwin_effect') IS NOT NULL))
+               ORDER BY seq DESC LIMIT 1""", (effect["turn"],),
+        ).fetchone()
+        return bool(latest is not None and latest["kind"] == "darwin.checkpoint" and
+                    (active := json.loads(latest["body"]).get("darwin_effect")) and
+                    active["state"] == "started" and active.get("private_council") == effect)
     from wairu.sessions.turn_cancellation import cancellation_requested_in
 
     return not cancellation_requested_in(db, workspace, effect["turn"]) and db.execute(
@@ -307,14 +355,14 @@ def parent_accepts_delivery(db, workspace, effect):
     ).fetchone() is None
 
 
-def _check_opening(turn, call, effect, opened):
-    admission = admission_from_scope(turn.opened["private_council_scope"])
-    question, options = _parse_arguments(call["arguments"], admission)
+def _check_opening(scope, arguments, effect, opened):
+    admission = admission_from_scope(scope)
+    question, options = _parse_arguments(arguments, admission)
     consultation = admission.consultation(options)
     if (opened.get("private_council") != effect
             or opened.get("question") != question or opened.get("options") != ([] if consultation else list(options))
             or opened.get("consultation") != consultation
-            or opened.get("source_packet") != (turn.opened["private_council_scope"].get("launch") or {}).get("source_packet")
+            or opened.get("source_packet") != (scope.get("launch") or {}).get("source_packet")
             or opened.get("budget_id") != admission.budget_id
             or bool((opened.get("preset") or {}).get("seat_memory")) != admission.owner_memory
             or (opened.get("preset") or {}).get("sha256") != admission.preset_sha256
@@ -341,7 +389,7 @@ def admit_owner_resume(writer, saved):
     call = next((row for row in turn.steps[step]["calls"] if row["id"] == effect["call_id"]), None)
     if call is None or effect != council_effect(turn, step, call):
         raise ValueError("The saved private Council invocation changed")
-    _check_opening(turn, call, effect, saved.opened)
+    _check_opening(turn.opened["private_council_scope"], call["arguments"], effect, saved.opened)
     if saved.active_question() != saved.opened["question"]:
         raise ValueError("A private Council uses its original question and evidence")
     return grant
@@ -420,25 +468,41 @@ def recorded_council_result(turn, step, call, effect):
     """Return the exact authorized memo projection, or an explicit incomplete state."""
     if effect != council_effect(turn, step, call):
         raise ValueError("The saved private Council invocation changed")
-    with turn.journal.transaction() as db:
+    return _recorded_council_result(
+        turn.journal, turn.workspace, turn.opened["private_council_scope"], call["arguments"], effect,
+    )
+
+
+def darwin_council_result(recording, receipt):
+    effect = receipt["private_council"]
+    arguments = receipt["council_arguments"]
+    if effect != darwin_council_effect(recording, receipt["id"], arguments):
+        raise ValueError("The saved private Council invocation changed")
+    return _recorded_council_result(
+        recording.writer.journal, recording.writer.workspace, recording.opening["private_council_scope"],
+        arguments, effect,
+    )
+
+
+def _recorded_council_result(journal, workspace, scope, arguments, effect):
+    with journal.transaction() as db:
         db.execute("BEGIN")
-        require_parent_effect(db, turn.workspace, effect)
+        require_parent_effect(db, workspace, effect)
         stream = db.execute("SELECT workspace, category, parent FROM streams WHERE id=?", (effect["child"],)).fetchone()
         if stream is None:
             return "unopened", None
-        if tuple(stream) != (turn.workspace, "council", f"session/{effect['parent']}"):
+        if tuple(stream) != (workspace, "council", f"session/{effect['parent']}"):
             raise ValueError("The private Council stream belongs to a different workspace or session")
         first = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq LIMIT 1", (effect["child"],)).fetchone()
         last = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq DESC LIMIT 1", (effect["child"],)).fetchone()
-        if (last is not None and last["kind"] == "council.closed"
-                and turn.opened["private_council_scope"].get("source_projection")):
-            events = list(turn.journal.replay_in(db, turn.workspace, "council", effect["child"]))
+        if last is not None and last["kind"] == "council.closed" and scope.get("source_projection"):
+            events = list(journal.replay_in(db, workspace, "council", effect["child"]))
         else:
             events = None
     if first is None or first["kind"] != "council.opened":
         raise ValueError("The private Council has no opening")
     opened = json.loads(first["body"])
-    admission, options = _check_opening(turn, call, effect, opened)
+    admission, options = _check_opening(scope, arguments, effect, opened)
     if last["kind"] != "council.closed":
         return "open", None
     memo = json.loads(last["body"])

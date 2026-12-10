@@ -1179,6 +1179,7 @@ def build_darwin_tool_handler(
     hooks: Optional[Callable[[], Any]] = None,
     moderation: Optional[Callable[[], Any]] = None,
     approval: Optional[ApprovalStrategy] = None,
+    private_council=None,
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
     tool_argument_feedback: bool = True,
@@ -1239,7 +1240,9 @@ def build_darwin_tool_handler(
         TOOL_NOT_ALLOWED_ERROR,
         _is_builtin_shell,
         argument_schema_issue,
+        execute_source_tool,
         execute_tool,
+        tool_failure,
         tool_argument_schema,
         validate_tool_arguments,
     )
@@ -1330,6 +1333,10 @@ def build_darwin_tool_handler(
         active_check = check if check is not None and check.active and name == "run_command" else None
         checkpoint = usage.effects if usage is not None and active_check is None else None
         effects = checkpoint if not idempotent else None
+        if private_council is not None:
+            if effects is None:
+                raise PermissionError("The private Council requires a recorded Darwin turn.")
+            private_council.review_arguments(arguments)
         hook_checkpoint = checkpoint if checkpoint is not None and checkpoint.record_tool_hooks else None
         if effects is not None:
             effects.check(name, arguments)
@@ -1419,13 +1426,25 @@ def build_darwin_tool_handler(
                 **({"closes_approval": True} if closes_approval else {}),
                 **({"reviewed_shell": True} if shell_cwd is not None else {}),
                 **({"trace_call": link} if link is not None else {}),
+                **({"council_scope": private_council.recorded_scope()} if private_council is not None else {}),
             )
         if active is not None:
             active.effect_started = True
             active.event("effect.started", hook=pre_tool.trace_fields("pre_tool") if pre_tool is not None else None)
         try:
             with read_path_hint_scope(tool_argument_feedback):
-                if receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
+                if private_council is not None:
+                    result = await execute_source_tool(
+                        private_council, name, execution_arguments, private_council_effect=receipt["private_council"],
+                    )
+                    state, payload = await effects.council_result(receipt)
+                    if state == "delivered":
+                        result = {"success": True, "result": payload}
+                    elif state == "withheld":
+                        result = tool_failure("council_delivery_withheld", "The private Council closed before delivery.")
+                    elif result["success"]:
+                        raise DarwinStop("effect_outcome_unknown", effects.review_message(receipt, turn_id=effects.turn_id))
+                elif receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
                     from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt, shell_output_sink
 
                     compiler_prefix = (effects.compiler_prefix_capture()

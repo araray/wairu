@@ -2136,6 +2136,8 @@ class REPLSession:
             restricted = spec_workflow_scope is not None or participant_guidance is not None
             swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning and not restricted else None
             council = getattr(self, "_agent_council", None)
+            if getattr(self, "_agent_council_engine", "lite") != "lite":
+                council = None
             private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
@@ -3969,7 +3971,7 @@ class REPLSession:
                 "For a specific range of source lines, prefer a tool that can read that range when available.\n\n"
                 + workspace_guidance_as_context(request_guidance)
             )
-        tool_allow = getattr(self._active_persona, "tool_allow", None)
+        tool_allow = self._darwin_tool_allow(manager)
         verifier = receipts = None
         if command := self.required_check:
             from wairu.sessions.darwin_check import DarwinCompletionCheck
@@ -4136,7 +4138,18 @@ class REPLSession:
             else:
                 console.print(line)
 
-    def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
+    def _darwin_tool_allow(self, manager, *, private_council=False):
+        from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL
+
+        allowed = getattr(self._active_persona, "tool_allow", None)
+        registry = getattr(manager, "_tool_manager", None)
+        if not private_council and callable(names := getattr(registry, "get_tool_names", None)):
+            loaded = names()
+            if COUNCIL_CONSULT_TOOL in loaded:
+                return tuple(name for name in (loaded if allowed is None else allowed) if name != COUNCIL_CONSULT_TOOL)
+        return allowed
+
+    def _make_repl_darwin_tool_handler(self, tool_def: Any, *, private_council=None) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.
 
         W4: a thin wrapper over the ONE
@@ -4155,18 +4168,24 @@ class REPLSession:
         def show_outcome(outcome: dict[str, Any]) -> None:
             self._on_tool_activity(outcome["name"], outcome, tool_outcome_status(outcome))
 
+        approval = self._repl_darwin_approval_strategy
+        if private_council is not None:
+            from functools import partial
+
+            approval = partial(approval, private_council=private_council)
         return build_darwin_tool_handler(
             tool_def,
             persona_allow=_persona_allow,
             hooks=lambda: self._hook_runner,
             moderation=lambda: self._moderation_guard,
-            approval=self._repl_darwin_approval_strategy,
+            approval=approval,
+            private_council=private_council,
             on_outcome=show_outcome,
             tool_argument_feedback=tool_argument_feedback_enabled(self._wairu_config_section("darwin")),
         )
 
     async def _repl_darwin_approval_strategy(
-        self, tool_def: Any, arguments: dict[str, Any]
+        self, tool_def: Any, arguments: dict[str, Any], *, private_council=None,
     ) -> "MutationPreview | None":
         """Review the proposal and return the displayed preview for native edits."""
         from copy import deepcopy
@@ -4184,7 +4203,12 @@ class REPLSession:
         context = await asyncio.to_thread(self._darwin_approval_context, tool_def, arguments)
         preview = None
         saved = None
-        if local_edit(tool_def):
+        if private_council is not None:
+            from wairu.sessions.tool_dispatch import ApprovalContext
+
+            context = ApprovalContext(tool_def.name, str(tool_def.risk_level),
+                                      review_arguments=private_council.review_arguments(arguments))
+        elif local_edit(tool_def):
             preview = context.preview if context is not None else None
             if preview is None or preview.error or preview.proposed_revision is None:
                 await prepare_darwin_file_approval(tool_def.name, arguments, None)

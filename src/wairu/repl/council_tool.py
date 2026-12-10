@@ -47,6 +47,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         if prior is not None:
             prior.revoke()
             session._agent_council = None
+            session._agent_council_engine = None
             if session._tool_dispatcher is not None:
                 session._tool_dispatcher.remove_source(prior)
         return "Private Council tool disabled."
@@ -107,8 +108,11 @@ async def council_tool_command(session, arguments: list[str]) -> str:
 
     dispatcher = session._tool_dispatcher
     client = session._llmcore
-    if dispatcher is None or client is None or session.active_engine != "lite":
-        raise ValueError("Select a working Lite model before enabling the private Council tool.")
+    engine = session.active_engine
+    if dispatcher is None or client is None or engine not in {"lite", "darwin"}:
+        raise ValueError("Select a working Lite or Darwin model before enabling the private Council tool.")
+    if engine == "darwin" and session._wairu_config_section("darwin").get("repl_record_turns") is not True:
+        raise ValueError("Enable [wairu.darwin] repl_record_turns for the private Council tool.")
     source_session = session.session_id
     workspace = Path.cwd().resolve()
     automatic = "--automatic" in flags
@@ -177,7 +181,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
 
     async def consult(grant, question, options, effect=None, authorize=None):
         if (session.session_id != grant.session_id or Path.cwd().resolve() != workspace
-                or session._tool_dispatcher is not dispatcher or session._llmcore is not client or session.active_engine != "lite"):
+                or session._tool_dispatcher is not dispatcher or session._llmcore is not client
+                or session.active_engine != engine):
             raise ValueError("The private Council admission belongs to a different session or workspace.")
         return await consult_options(
             **run_options(question, options, grant.consultation(options)), expected_roster=grant.roster_sha256,
@@ -191,7 +196,9 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         prior.revoke()
         dispatcher.remove_source(prior)
     session._agent_council = source
-    dispatcher.add_source(source)
+    session._agent_council_engine = engine
+    if engine == "lite":
+        dispatcher.add_source(source)
     consent = "automatic within this named budget" if automatic else "approve each consultation"
     source_note = ""
     if packet:

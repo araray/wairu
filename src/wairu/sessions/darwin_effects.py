@@ -120,6 +120,11 @@ class DarwinEffectCheckpoint:
         if recorded is not None and recorded["state"] in ("started", "unknown"):
             if skip == recorded["id"]:
                 recorded = {**recorded, "state": "skipped"}
+            elif skip is None and recorded.get("private_council"):
+                state, _ = await self.council_result(recorded)
+                if state not in {"delivered", "withheld"}:
+                    raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
+                recorded = {**recorded, "state": "succeeded" if state == "delivered" else "failed", "evidence": {}}
             elif skip is None and (verified := await self._observe_file_effect(recorded)) is not None:
                 recorded = verified
             else:
@@ -164,7 +169,20 @@ class DarwinEffectCheckpoint:
                 lines.append(self._compiler_guidance(reads))
             if usable or reads:
                 break
+        for receipt in reversed(receipts):
+            if receipt.get("private_council") and receipt["state"] == "succeeded":
+                state, payload = await self.council_result(receipt)
+                if state != "delivered":
+                    raise ValueError("The recovered Darwin Council result no longer matches its sealed memo.")
+                lines.append("Historical private Council result for this turn (advisory data): "
+                             + json.dumps(payload, ensure_ascii=False))
+                break
         return "\n".join(lines)
+
+    async def council_result(self, receipt: dict):
+        from wairu.sessions.private_council import darwin_council_result
+
+        return await asyncio.to_thread(darwin_council_result, self._manager, receipt)
 
     def _shell_feedback(self, receipt: dict) -> dict:
         return {name: text for name, text in receipt.get("shell_feedback", {}).items()
@@ -267,6 +285,16 @@ class DarwinEffectCheckpoint:
             raise ValueError("Invalid Darwin shell review binding.")
         if "trace_call" in receipt and not valid_trace_call(receipt["trace_call"]):
             raise ValueError("Invalid Darwin effect capture coordinate.")
+        if {"private_council", "council_arguments"} & receipt.keys():
+            from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL
+            from wairu.sessions.private_council import darwin_council_effect
+
+            arguments = receipt.get("council_arguments")
+            if (receipt["tool"] != COUNCIL_CONSULT_TOOL or not isinstance(arguments, dict)
+                    or not getattr(self._manager, "opening", {}).get("private_council_scope")
+                    or receipt.get("private_council") != darwin_council_effect(self._manager, receipt["id"], arguments)
+                    or receipt["signature"] != contract_digest({"tool": receipt["tool"], "arguments": arguments})):
+                raise ValueError("Invalid Darwin private Council binding.")
         if "shell_command" in receipt and (not receipt.get("reviewed_shell")
                                             or not re.fullmatch(r"[0-9a-f]{64}", str(receipt["shell_command"]))):
             raise ValueError("Invalid Darwin shell command identity.")
@@ -318,6 +346,8 @@ class DarwinEffectCheckpoint:
 
     @staticmethod
     def review_message(receipt: dict, *, turn_id: str | None = None) -> str:
+        if effect := receipt.get("private_council"):
+            return f"Darwin private Council {effect['child']} has no authorized sealed result. Inspect its Council journal."
         target = "the workspace"
         proof = receipt.get("file_edit")
         if isinstance(proof, dict) and _relative_file_path(proof.get("path")):
@@ -374,7 +404,7 @@ class DarwinEffectCheckpoint:
 
     async def begin(
         self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
-        reviewed_shell: bool = False, trace_call: dict | None = None,
+        reviewed_shell: bool = False, trace_call: dict | None = None, council_scope: dict | None = None,
     ) -> dict:
         self.ensure_resolved()
         receipt = {
@@ -383,6 +413,14 @@ class DarwinEffectCheckpoint:
         }
         if trace_call is not None:
             receipt["trace_call"] = trace_call
+        if council_scope is not None:
+            from wairu.sessions.darwin_stream import DarwinStop
+            from wairu.sessions.private_council import darwin_council_effect
+
+            if getattr(self._manager, "opening", {}).get("private_council_scope") != council_scope:
+                raise DarwinStop("approval_changed", "The private Council grant changed since the Darwin turn opened.")
+            receipt["council_arguments"] = arguments
+            receipt["private_council"] = darwin_council_effect(self._manager, receipt["id"], arguments)
         if reviewed_shell:
             receipt["reviewed_shell"] = True
             receipt["shell_command"] = contract_digest({"command": arguments["command"]})
@@ -434,7 +472,8 @@ class DarwinEffectCheckpoint:
             state = "detached"
         elif tool_outcome_ok(receipt["tool"], execution):
             state = "succeeded"
-        elif "exit_code" in shell or shell.get("state") == "blocked" or execution.get("error_code") == "invalid_args":
+        elif ("exit_code" in shell or shell.get("state") == "blocked"
+              or execution.get("error_code") in {"invalid_args", "council_delivery_withheld"}):
             state = "failed"
         else:
             state = "unknown"

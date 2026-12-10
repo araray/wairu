@@ -19,6 +19,145 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.trace import inspect_trace
 
 
+@pytest.mark.parametrize("cut_after_seal", [False, True], ids=["live", "cold"])
+def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut_after_seal):
+    pytest.importorskip("avui")
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.spending import BudgetLedger
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+    seats = ("council-analyst", "council-reviewer")
+    reviewed = set()
+    prompt = "Use private Council advice to decide how to store the recovery journal."
+    question = "Which journal format tolerates interrupted writes?"
+    recommendation = "Stable transactional writes."
+    final = "The verified Council recommends SQLite."
+    close_prompt = "Confirm that the private Council tool is closed."
+    issued = False
+    delivered = False
+
+    def answer(body):
+        nonlocal issued, delivered
+        messages = json.dumps(body["messages"])
+        if body["model"] in seats:
+            assert question in messages and prompt not in messages
+            assert body["model"] not in reviewed
+            reviewed.add(body["model"])
+            return json.dumps({"choice": "SQLite", "rationale": recommendation,
+                               "strongest_objection": "A new dependency.", "verification": "Test rollback."})
+        if "strategic planning agent" in messages:
+            return "1. Inspect the admitted advice.\n2. Report the result."
+        names = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if close_prompt in messages:
+            assert "agent_council" not in names
+            return "Final Answer: The private Council tool is closed."
+        if recommendation in messages:
+            delivered = True
+            if "You are a reflective AI agent" in messages:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return f"Final Answer: {final}"
+        assert not issued and "agent_council" in names
+        issued = True
+        return "consult-storage", "agent_council", {"question": question, "options": ["SQLite", "JSON"]}
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(1_000_000, 256)
+        cards = tmp_path / "cards"
+        (cards / "deepseek").mkdir(parents=True)
+        for model in seats:
+            (cards / "deepseek" / f"{model}.json").write_text(json.dumps({
+                "provider": "deepseek", "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
+                "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+            }))
+        with profile.open("a") as stream:
+            stream.write(f"""repl_record_turns = true
+repl_max_iterations = 6
+[model_cards]
+user_cards_path = {json.dumps(str(cards))}
+[wairu.council]
+max_output_tokens = 256
+[wairu.council.presets.recovery]
+revision = 1
+seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
+""")
+        entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "private-darwin-council"]
+        barrier = tmp_path / "council-sealed"
+        instrumented = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+append = JournalWriter.record
+
+async def record(self, command, kind, body, **kwargs):
+    sequence = await append(self, command, kind, body, **kwargs)
+    if kind == "council.closed":
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return sequence
+
+JournalWriter.record = record
+main()
+"""]
+        with Peer([*(instrumented if cut_after_seal else entry), *options], env, workspace, 45,
+                  tmp_path / "owner.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/council tool on recovery --budget {budget}\r".encode())
+            peer.terminal(b"Private Council tool enabled")
+            peer.send(prompt.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            assert reviewed == set()
+            peer.send(b"/allow 1\r")
+            if cut_after_seal:
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert barrier.is_file()
+                peer.kill()
+            else:
+                peer.terminal(final.encode())
+                peer.send(b"/council tool off\r")
+                peer.terminal(b"Private Council tool disabled")
+                peer.send(close_prompt.encode() + b"\r")
+                peer.terminal(b"The private Council tool is closed.")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        if cut_after_seal:
+            assert not delivered and reviewed == set(seats)
+            with Peer([*entry, *options], env, workspace, 45, tmp_path / "resume.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+
+    assert not provider.failures and issued and delivered and reviewed == set(seats)
+    with journal.transaction() as db:
+        [council] = db.execute("SELECT id, parent FROM streams WHERE category='council'").fetchall()
+        opened, *_, closed = list(journal.replay_in(db, str(workspace), "council", council["id"]))
+    effect = opened["body"]["private_council"]
+    assert effect["child"] == council["id"] and council["parent"] == f"session/{effect['parent']}"
+    assert closed["body"]["private_delivery"] == "authorized"
+    parent = find_darwin_recording(effect["turn"], include_interactive=True, journal=journal, workspace=str(workspace))
+    parent.load()
+    assert parent.completed["response"] == final
+    assert parent.native_effects[effect["invocation"]]["state"] == "succeeded"
+
+
 @pytest.mark.parametrize("boundary", ["post-image", "changed-after-write", "pre-tool-hook"])
 def test_avui_recovers_a_darwin_patch_after_the_write_before_receipt(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")

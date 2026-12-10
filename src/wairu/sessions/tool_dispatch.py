@@ -1917,6 +1917,7 @@ async def execute_source_tool(
     tool_name: str,
     arguments: dict[str, Any],
     *,
+    private_council_effect: dict | None = None,
     retry_policy: Optional[RetryPolicy] = None,
 ) -> dict[str, Any]:
     """Execute a tool through a :class:`~wairu.plugins.sources.ToolSource`.
@@ -1938,7 +1939,9 @@ async def execute_source_tool(
         ``error`` and ``error_code`` keys.
     """
     return await _run_tool_invocation(
-        lambda: source.execute(tool_name, arguments),
+        lambda: source.execute(
+            tool_name, arguments, **({"effect": private_council_effect} if private_council_effect is not None else {}),
+        ),
         tool_name,
         retry_policy=retry_policy,
     )
