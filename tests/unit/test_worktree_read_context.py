@@ -1,11 +1,16 @@
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 from llmcore.context.history_handoff import HistoryHandoff, history_handoff_digest
 from llmcore.models import ChatSession, Message, Role
 
-from wairu.sessions.automatic_compaction import _rendered_opening_pressure, _rendered_replacement_pressure
+from wairu.sessions.automatic_compaction import (
+    _bounded_worktree_opening,
+    _rendered_opening_pressure,
+    _rendered_replacement_pressure,
+)
 from wairu.sessions.coding_handoff import (
     HandoffSizeExceeded,
     _archive_extract,
@@ -20,6 +25,7 @@ from wairu.sessions.headless_compaction import (
     worker_rolling_policy,
 )
 from wairu.sessions.swarm_compaction import (
+    DEFAULT_WORKTREE_CONTINUATION_HANDOFF_BYTES,
     DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES,
     DEFAULT_WORKTREE_ROLLING_TOKENS,
     default_worker_compaction_policy,
@@ -299,6 +305,21 @@ async def test_worker_handoff_archives_complete_groups_when_owned_pages_exceed_t
     assert {quote["result_for"] for quote in retained} == {
         call["id"] for quote in quotes for call in quote.get("calls", ())
     }
+    first_page = messages[2].id
+    build = partial(
+        _literal_proposal, session, messages, review, worker_evidence=True, compact_worker_reads=True,
+        worktree_read_pages={first_page: pages[first_page]}, coalesce_worktree_history=True,
+        bounded_worktree_evidence=True, archive_worker_history=True,
+    )
+    limit = 24_500
+    with pytest.raises(HandoffSizeExceeded) as overflow:
+        await build(handoff_byte_limit=limit)
+    compacted, compact_quotes = await _bounded_worktree_opening(build, limit)
+    assert limit < len(compacted["text"].encode()) <= overflow.value.minimum_bytes < len(body["text"].encode())
+    assert [row["source"] for row in compact_quotes] == [m.id for m in messages[:3]]
+    assert compact_quotes[0]["text"] == instruction.content
+    assert compact_quotes[-1]["numbered_read"] == pages[first_page]
+    assert compacted["source_ids"] == review["source_ids"]
     policy = worker_compaction_policy({"auto": "literal"})
     assert validate_worker_compaction_policy(policy)["worktree_archive_overflow"] is True
     assert "worktree_archive_overflow" not in worker_compaction_policy({
@@ -439,6 +460,20 @@ def test_tokenizer_deadline_is_pinned_and_pooled_workers_use_local_sizing():
             worker_compaction_policy({**settings, "rolling_tokenizer_timeout_ms": invalid})
     pooled = SimpleNamespace(worker=SimpleNamespace(route=CodingPool("review", [], "configured")))
     assert worker_history_tokenizer(object(), pooled, {}) is None
+
+
+def test_worktree_followup_handoff_allowance_is_configurable_and_pinned():
+    settings = {"auto": "literal", "worktree_continuation_page_bytes": 4096}
+    policy = worker_compaction_policy(settings)
+    assert policy["worktree_continuation_handoff_bytes"] == DEFAULT_WORKTREE_CONTINUATION_HANDOFF_BYTES
+    legacy = {key: value for key, value in policy.items() if key != "worktree_continuation_handoff_bytes"}
+    assert validate_worker_compaction_policy(legacy) == legacy
+    for limit in (0, 8192):
+        configured = worker_compaction_policy({**settings, "worktree_continuation_handoff_bytes": limit})
+        assert validate_worker_compaction_policy(configured)["worktree_continuation_handoff_bytes"] == limit
+    for limit in (-1, True, 4095, 2**31):
+        with pytest.raises(ValueError, match="worktree_continuation_handoff_bytes"):
+            worker_compaction_policy({**settings, "worktree_continuation_handoff_bytes": limit})
 
 
 @pytest.mark.asyncio

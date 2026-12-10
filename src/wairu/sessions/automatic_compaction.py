@@ -423,6 +423,22 @@ async def _fit_literal_opening(body, excerpts, result, *, build, measure, attemp
     return body, excerpts, {**result, "opening_fit_probes": probes} if probes else result
 
 
+async def _bounded_worktree_opening(build, limit):
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    if limit:
+        try:
+            return await build(handoff_byte_limit=limit)
+        except HandoffSizeExceeded as exc:
+            minimum = exc.minimum_bytes
+        if minimum is not None and limit < minimum < MAX_HANDOFF_BYTES:
+            try:
+                return await build(handoff_byte_limit=minimum)
+            except HandoffSizeExceeded:
+                pass
+    return await build()
+
+
 async def _automatic_candidate(client, receipts, policy, measure, source, state, *, session, tools=(), replacement=None):
     from llmcore.context import history_handoff_digest
     from llmcore.exceptions import LLMCoreError
@@ -477,6 +493,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
 
             protected_reads = await asyncio.to_thread(required_read_excerpts, worker, covered, excerpt_limit)
         archive = exact_pages is not None and policy.get("worktree_archive_overflow", False)
+        handoff_limit = policy.get("worktree_continuation_handoff_bytes", 0) if archive and page_limit else 0
         reference_limit = policy.get("research_reference_bytes", 0) if worker is not None else 0
         research_footer, reference_count = "", 0
         if reference_limit:
@@ -495,7 +512,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             bounded_worktree_evidence=bool(page_limit),
             research_footer=research_footer,
         )
-        body, excerpts = await build_literal()
+        body, excerpts = await _bounded_worktree_opening(build_literal, handoff_limit)
     except JournalConflict:
         raise
     except HandoffSizeExceeded:
@@ -536,6 +553,9 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         return {"outcome": outcome, **result}
     if reference_limit:
         result["research_references"] = reference_count
+    if handoff_limit:
+        result["continuation_handoff_limit_bytes"] = handoff_limit
+        result["handoff_bytes"] = len(body["text"].encode())
     if exact_pages is not None:
         result["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
     if page_limit:

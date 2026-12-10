@@ -278,6 +278,13 @@ With a positive allowance, repeated batch reread arguments share one
 copy per handoff. Set `worktree_coalesce_batch_cursors = false` to render
 each copy inline. The timeline reports how many copies were reused.
 
+The entire opening handoff also has a 16,384-byte target when numbered
+source is bounded and archival is enabled. Set
+`worktree_continuation_handoff_bytes` to use another target, at least as
+large as the numbered source allowance, or to `0` to disable the target.
+Wairu can exceed it to keep original instructions and selected numbered
+source. The timeline shows the target and the actual handoff size.
+
 When every Lite worker in a managed worktree batch has a pinned direct
 route that supports tokenization and sets `rendered_chat_tokenizer = true`
 in its provider profile, the default rolling policy measures the rendered

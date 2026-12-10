@@ -18,6 +18,7 @@ WORKTREE_CONTINUATION_EVIDENCE = 1
 DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
 DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
+DEFAULT_WORKTREE_CONTINUATION_HANDOFF_BYTES = 16384
 DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS = 5000
 DEFAULT_OPENING_FIT_ATTEMPTS = 3
 MAX_OPENING_FIT_ATTEMPTS = 8
@@ -100,6 +101,16 @@ def _base_policy(settings):
             raise ValueError("worktree_archive_overflow requires literal Swarm compaction and a boolean")
         if archive:
             policy["worktree_archive_overflow"] = True
+    if "worktree_continuation_handoff_bytes" in settings:
+        from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+        limit = settings["worktree_continuation_handoff_bytes"]
+        pages = (policy or {}).get("worktree_continuation_page_bytes")
+        if (not pages or not settings.get("worktree_archive_overflow", True) or type(limit) is not int
+                or (limit != 0 and not pages <= limit <= MAX_HANDOFF_BYTES)):
+            raise ValueError("worktree_continuation_handoff_bytes needs literal worktree archival "
+                             "and must be zero or between the page allowance and handoff maximum")
+        policy["worktree_continuation_handoff_bytes"] = limit
     if "opening_fit_attempts" in settings:
         attempts = settings["opening_fit_attempts"]
         if (policy is None or policy["auto"] != "literal" or policy.get("opening_tokenizer") != "provider"
@@ -134,6 +145,8 @@ def worker_compaction_policy(settings):
         policy["worktree_archive_overflow"] = True
         if policy.get("opening_tokenizer") == "provider":
             policy.setdefault("opening_fit_attempts", DEFAULT_OPENING_FIT_ATTEMPTS)
+        if pages := policy.get("worktree_continuation_page_bytes"):
+            policy.setdefault("worktree_continuation_handoff_bytes", max(DEFAULT_WORKTREE_CONTINUATION_HANDOFF_BYTES, pages))
     continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
     if "worktree_continuation_page_bytes" in policy:
         continuation = SHARED_BATCH_CURSOR_HISTORY if share_cursors else BATCHED_WORKTREE_HISTORY

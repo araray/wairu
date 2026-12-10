@@ -1834,11 +1834,18 @@ class CodingReceipts(JournalWriter):
             initial = self.opened.get("history_handoff")
             fit_probes = body.get("opening_fit_probes")
             prompt_budget = body.get("budget")
+            handoff_limit = body.get("continuation_handoff_limit_bytes")
             if (
                 not self.opened.get("compaction") or self.context_pressure is not None
                 or self.steps or self.inflight is not None or self.rejections
                 or not isinstance(body.get("outcome"), str)
                 or not valid_opening_pressure_bytes(self.opened["compaction"], body)
+                or ({"continuation_handoff_limit_bytes", "handoff_bytes"} & body.keys() and (
+                    self.stream_category != "swarm-turn" or pin is None
+                    or type(handoff_limit) is not int or handoff_limit <= 0
+                    or handoff_limit != self.opened["compaction"].get("worktree_continuation_handoff_bytes")
+                    or type(size := body.get("handoff_bytes")) is not int or not 0 < size < 2**53
+                ))
                 or ("research_references" in body and (
                     self.stream_category != "swarm-turn" or pin is None
                     or type(refs := body["research_references"]) is not int

@@ -63,8 +63,9 @@ _BATCH_CURSOR_ALIAS_NOTICE = (
 
 
 class HandoffSizeExceeded(ValueError):
-    def __init__(self):
+    def __init__(self, *, minimum_bytes=None):
         super().__init__("The extract exceeds the handoff limit. Keep more recent messages.")
+        self.minimum_bytes = minimum_bytes
 
 
 @dataclass(frozen=True)
@@ -448,11 +449,13 @@ def _archive_extract(
             preferred.update(options.get("worktree_read_pages") or {})
         newest_first.sort(key=lambda span: not any(message.id in preferred for message in span))
 
-    def fit(remaining):
+    protected_bytes = sum(row_bytes[message.id] for message in sources if message.id in reserved)
+
+    def fit(overhead):
         selected = set(reserved)
-        remaining -= sum(row_bytes[message.id] for message in sources if message.id in reserved)
+        remaining = byte_limit - overhead - protected_bytes
         if remaining < 0:
-            raise HandoffSizeExceeded()
+            raise HandoffSizeExceeded(minimum_bytes=overhead + protected_bytes)
         for span in newest_first:
             optional = sum(row_bytes[message.id] for message in span if message.id not in reserved)
             if optional <= remaining:
@@ -462,9 +465,12 @@ def _archive_extract(
 
     header_bytes += pointer_bytes
     prefix_notes = (archive_notice,) if archive_notice else ()
+    prefix_bytes = sum(1 + len(note.encode()) for note in prefix_notes)
+    if byte_limit < header_bytes + protected_bytes + prefix_bytes:
+        raise HandoffSizeExceeded(minimum_bytes=header_bytes + protected_bytes + prefix_bytes)
     selected, note_bytes = set(), 0
     for _ in range(8):
-        candidate = fit(byte_limit - header_bytes - note_bytes)
+        candidate = fit(header_bytes + note_bytes)
         grouped = [saved_command_refs[message.id] for message in sources
                    if message.id not in candidate and message.id in saved_command_refs]
         notes = (*prefix_notes, *_grouped_evidence_notes(options, grouped))
@@ -474,12 +480,12 @@ def _archive_extract(
         selected, note_bytes = candidate, updated
     else:
         # Keep the notices authoritative: budget them before the oldest group.
-        selected, note_bytes = fit(byte_limit - header_bytes), 0
+        selected, note_bytes = fit(header_bytes), 0
         grouped = [saved_command_refs[message.id] for message in sources
                    if message.id not in selected and message.id in saved_command_refs]
         notes = (*prefix_notes, *_grouped_evidence_notes(options, grouped))
         note_bytes = sum(1 + len(note.encode()) for note in notes)
-        candidate = fit(byte_limit - header_bytes - note_bytes)
+        candidate = fit(header_bytes + note_bytes)
         if all(message.id in candidate for message in sources if message.id in selected):
             selected = candidate
     if not selected:
@@ -898,23 +904,33 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     except HandoffSizeExceeded:
         if not archive_worker_history:
             raise
+        protected = (
+            frozenset(required_read_excerpts or ()) | frozenset(worktree_read_excerpts or ())
+            | frozenset(worktree_read_ranges or ())
+        )
+        if bounded_worktree_evidence and handoff_byte_limit is not None:
+            protected |= frozenset(worktree_read_pages or ())
         # Render each retained worktree page independently so it cannot refer
         # to a page whose native group was archived.
-        literal, excerpts = await asyncio.to_thread(
-            _archive_extract, covered, budget, worker_evidence=worker_evidence,
-            worktree_read_pages={source: page for source, page in (worktree_read_pages or {}).items()
-                                 if source not in (required_read_excerpts or {})},
-            worktree_read_excerpts=worktree_read_excerpts, worktree_read_ranges=worktree_read_ranges,
-            coalesce_batch_cursors=coalesce_batch_cursors,
-            bounded_worktree_evidence=bounded_worktree_evidence,
-            alias_repeated_user_text=coalesce_worktree_history,
-            required_read_excerpts=required_read_excerpts,
-            exact_tool_feedback=(frozenset(required_read_excerpts or ()) | frozenset(worktree_read_excerpts or ())
-                                 | frozenset(worktree_read_ranges or ())),
-            archive_notice=WORKTREE_ARCHIVE_NOTICE,
-            prioritize_worktree_reads=handoff_byte_limit is not None,
-            **excerpt_limits,
-        )
+        try:
+            literal, excerpts = await asyncio.to_thread(
+                _archive_extract, covered, budget, worker_evidence=worker_evidence,
+                worktree_read_pages={source: page for source, page in (worktree_read_pages or {}).items()
+                                     if source not in (required_read_excerpts or {})},
+                worktree_read_excerpts=worktree_read_excerpts, worktree_read_ranges=worktree_read_ranges,
+                coalesce_batch_cursors=coalesce_batch_cursors,
+                bounded_worktree_evidence=bounded_worktree_evidence,
+                alias_repeated_user_text=coalesce_worktree_history,
+                required_read_excerpts=required_read_excerpts,
+                exact_tool_feedback=protected,
+                archive_notice=WORKTREE_ARCHIVE_NOTICE,
+                prioritize_worktree_reads=handoff_byte_limit is not None,
+                **excerpt_limits,
+            )
+        except HandoffSizeExceeded as exc:
+            if exc.minimum_bytes is None or not suffix:
+                raise
+            raise HandoffSizeExceeded(minimum_bytes=exc.minimum_bytes + len(suffix.encode())) from exc
     literal += suffix
     estimate = await _local_estimate(covered, literal, images=len(images))
     body = {**review, "text": literal, "estimate": estimate}

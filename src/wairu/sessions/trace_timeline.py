@@ -1073,6 +1073,9 @@ def format_timeline_entry(entry):
                     lines.append(f"  {label.capitalize()} · {entry[field]} {basis} {unit}")
         if "exact_read_pages" in entry:
             lines.append(f"  Exact numbered pages · {entry['exact_read_pages']}")
+        if "handoff_bytes" in entry and "continuation_handoff_limit_bytes" in entry:
+            lines.append(f"  Follow-up handoff · {entry['handoff_bytes']:,} B · "
+                         f"{entry['continuation_handoff_limit_bytes']:,} B target")
         if "numbered_read_excerpts" in entry:
             lines.append(f"  Numbered excerpts · {entry['numbered_read_excerpts']} · "
                          f"{entry.get('read_evidence_bytes', 0):,} B total source evidence")

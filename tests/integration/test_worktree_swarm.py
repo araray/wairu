@@ -4055,7 +4055,11 @@ main()
             base_profile = config.read_text().split("\n[wairu.swarm_compaction]", 1)[0] + "\n"
             if mode != "literal":
                 base_profile += ('[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\n'
-                                 "rolling_threshold_tokens=24000\nworktree_continuation_page_bytes=8192\n")
+                                 "rolling_threshold_tokens=24000\n")
+                if mode == "literal-tuned":
+                    base_profile += "worktree_continuation_page_bytes=1400\nworktree_continuation_handoff_bytes=6000\n"
+                else:
+                    base_profile += "worktree_continuation_page_bytes=8192\n"
                 if mode == "literal-relative":
                     base_profile += "continuation_threshold_tokens=false\n"
             config.write_text(base_profile)
@@ -4080,6 +4084,9 @@ main()
             else:
                 assert pressure["outcome"] == "compacted" and pressure["exact_read_pages"] == 1
                 assert pressure["watermark_tokens"] == DEFAULT_CONTINUATION_TOKENS
+                target = 6000 if mode == "literal-tuned" else 16384
+                assert pressure["continuation_handoff_limit_bytes"] == target
+                assert 0 < pressure["handoff_bytes"] <= target
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
