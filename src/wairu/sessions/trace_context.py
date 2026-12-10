@@ -85,7 +85,7 @@ def context_pressure_fields(body):
     """Expose compaction measurements without the saved handoff."""
     from wairu.sessions.headless_compaction import WORKER_TOKENIZER_FALLBACK_REASONS
 
-    return {
+    fields = {
         **{key: value for key in ("outcome", "summary_outcome")
            if isinstance(value := body.get(key), str) and value in _PRESSURE_OUTCOMES},
         **({"method": body["method"]} if body.get("method") in ("local", "provider") else {}),
@@ -94,13 +94,18 @@ def context_pressure_fields(body):
         **{key: value for key in ("before_tokens", "after_tokens", "watermark_tokens", "media_tokens", "exact_read_pages",
                                   "numbered_read_excerpts", "read_evidence_bytes", "batch_cursor_aliases",
                                   "before_bytes", "after_bytes", "watermark_bytes", "tokenizer_window", "required_read_rows",
-                                  "research_references", "handoff_bytes", "continuation_handoff_limit_bytes",
+                                  "research_references", "handoff_bytes", "handoff_source_messages",
+                                  "continuation_handoff_limit_bytes",
                                   "prior_provider_prompt_tokens", "opening_fit_probes")
            if _count(value := body.get(key))},
         **({"saved_text_read_count": len(reads)} if isinstance(reads := body.get("saved_text_reads"), list) else {}),
         **({"saved_command_count": len(commands)} if isinstance(commands := body.get("saved_commands"), list) else {}),
         **({"retired_read_count": len(retired)} if isinstance(retired := body.get("retired_read_sources"), list) else {}),
     }
+    # Rolling cuts already retain the exact handoff on the decision itself.
+    if isinstance(text := body.get("text"), str) and isinstance(sources := body.get("source_ids"), list) and sources:
+        fields.update(handoff_bytes=len(text.encode()), handoff_source_messages=len(sources))
+    return fields
 
 
 def manifest_fields(manifest):

@@ -3824,6 +3824,8 @@ main()
         timeline = json.loads(output)["worker_events"]
         cut_entry = next(row for row in timeline if row["sequence"] == cut["seq"])
         assert cut_entry["exact_read_pages"] == 1
+        assert cut_entry["handoff_bytes"] == len(cut["body"]["text"].encode())
+        assert cut_entry["handoff_source_messages"] == len(cut["body"]["source_ids"])
         if policy == "reported":
             assert cut_entry["prior_provider_prompt_tokens"] == 25_000
         assert sum(row.get("retired_read_count", 0) for row in timeline) == 1
@@ -4023,6 +4025,8 @@ main()
                             if row["kind"] == "context.pressure" and row["body"]["outcome"] == "compacted"]
         assert cut["body"]["exact_read_pages"] == 1
         assert cut["body"]["after_tokens"] < cut["body"]["before_tokens"]
+        assert cut["body"]["handoff_bytes"] > 0 and cut["body"]["handoff_source_messages"] > 0
+        assert "continuation_handoff_limit_bytes" not in cut["body"]
         if rendered:
             expected_counts = [34_464, 33_200, 4_800] if mode == "provider-fit" else [34_464, 4_800]
             assert tokenizer_counts == expected_counts

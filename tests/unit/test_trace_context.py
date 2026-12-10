@@ -10,8 +10,10 @@ from wairu.sessions import trace
 from wairu.sessions.trace import inspect_trace, inspect_trace_command
 from wairu.sessions.trace_ancestry import inspect_ancestry
 from wairu.sessions.trace_context import (
-    compare_contexts, context_packing_rows, context_progression, format_context_diff, validate_manifest,
+    compare_contexts, context_packing_rows, context_pressure_fields, context_progression, format_context_diff,
+    validate_manifest,
 )
+from wairu.sessions.trace_timeline import format_timeline_entry
 
 
 def manifest(messages, tools, *, total=None, omitted=None, budget=None, truncated=None):
@@ -37,6 +39,13 @@ def report(before, after):
             for identifier, evidence in zip("ab", (before, after), strict=True)
         ],
     }
+
+
+def test_history_handoff_metrics_report_exact_bytes_without_quote_text():
+    pressure = context_pressure_fields({"outcome": "compacted", "text": "café", "source_ids": ["first", "second"]})
+    assert pressure == {"outcome": "compacted", "handoff_bytes": 5, "handoff_source_messages": 2}
+    entry = {"kind": "context.pressure", "sequence": 2, **pressure}
+    assert "History handoff · 5 B · 2 saved messages" in format_timeline_entry(entry)
 
 
 def test_ancestry_requires_same_capture_identity_and_exact_covered_count():

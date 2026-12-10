@@ -1840,11 +1840,13 @@ class CodingReceipts(JournalWriter):
                 or self.steps or self.inflight is not None or self.rejections
                 or not isinstance(body.get("outcome"), str)
                 or not valid_opening_pressure_bytes(self.opened["compaction"], body)
-                or ({"continuation_handoff_limit_bytes", "handoff_bytes"} & body.keys() and (
+                or any(pin is None or type(body[field]) is not int or not 0 < body[field] < 2**53
+                       for field in ("handoff_bytes", "handoff_source_messages") if field in body)
+                or ("continuation_handoff_limit_bytes" in body and (
                     self.stream_category != "swarm-turn" or pin is None
                     or type(handoff_limit) is not int or handoff_limit <= 0
                     or handoff_limit != self.opened["compaction"].get("worktree_continuation_handoff_bytes")
-                    or type(size := body.get("handoff_bytes")) is not int or not 0 < size < 2**53
+                    or "handoff_bytes" not in body
                 ))
                 or ("research_references" in body and (
                     self.stream_category != "swarm-turn" or pin is None

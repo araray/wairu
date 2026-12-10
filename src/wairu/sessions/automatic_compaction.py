@@ -551,11 +551,11 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
     outcome = _replacement_outcome(result)
     if outcome != "compacted":
         return {"outcome": outcome, **result}
+    result.update(handoff_bytes=len(body["text"].encode()), handoff_source_messages=len(body["source_ids"]))
     if reference_limit:
         result["research_references"] = reference_count
     if handoff_limit:
         result["continuation_handoff_limit_bytes"] = handoff_limit
-        result["handoff_bytes"] = len(body["text"].encode())
     if exact_pages is not None:
         result["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
     if page_limit:
