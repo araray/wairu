@@ -1801,16 +1801,25 @@ main()
         assert len(script.requests) == 6 and not script.failures
 
 
-@pytest.mark.parametrize("mode", ["reject-inaccurate", "recover-correction", "budget-exhausted", "prose-envelope"])
+@pytest.mark.parametrize("mode", [
+    "reject-inaccurate", "recover-correction", "budget-exhausted", "prose-envelope",
+    "reject-expected-value", "recover-expected-value",
+])
 def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, monkeypatch):
     from benchmarks import replacement
     from wairu.sessions.swarm_findings import finding_counts
     from wairu.sessions.swarm_retry import SAVED_FINDING_CHECK
 
     pytest.importorskip("semantiscan.indexing.passages")
-    recover = mode != "reject-inaccurate"
+    recover = not mode.startswith("reject-")
     guarded = mode == "budget-exhausted"
     prose = mode == "prose-envelope"
+    computed = mode.endswith("expected-value")
+    question = "What is the default limit plus eight?" if computed else "What is the default limit?"
+    value_contract = {"expected_value": 108} if computed else {"literal": "100"}
+    incorrect_value = 50 if computed else "50"
+    correct_value = 108 if computed else "100"
+    value_issue = "expected_value_mismatch" if computed else "literal_not_verified"
     workspace = tmp_path / "work"
     workspace.mkdir()
     source = workspace / "api.txt"
@@ -1821,7 +1830,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
         "correction_excerpt_bytes": 1024,
         **({"allow_surrounding_prose": True} if prose else {}),
         "checks": [
-            {"id": "default", "question": "What is the default limit?", "ranges": [1], "literal": "100"},
+            {"id": "default", "question": question, "ranges": [1], **value_contract},
             {"id": "ceiling", "question": "What is the largest limit?", "ranges": [1], "literal": "500"},
             {"id": "digest", "question": "How is the verifier called?", "ranges": [2], "literal": "verify_digests=False"},
         ],
@@ -1850,19 +1859,24 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                     ballot["citations"] = [{"field": "rationale", "entry_id": grants[0]["entry_id"], "line": 1}]
                 return json.dumps(ballot)
             if step == 1:
-                assert "Required findings for this assignment" in query and "What is the default limit?" in query
+                assert "Required findings for this assignment" in query and question in query
                 assert '"literal":"100"' not in query
+                if computed:
+                    assert 'Include "value" as a JSON integer.' in query
+                    assert "expected_value" not in json.dumps(messages) and "108" not in query
                 return "read-source", "read_file_lines", {"path": "api.txt", "offset": 1, "limit": 3}
             if step == 2:
                 assert replacement.native_feedback(messages, "read-source")
-                result = [finding("default", "50", 1, 1, ', 100)'), ceiling,
+                result = [finding("default", incorrect_value, 1, 1, ', 100)'), ceiling,
                           finding("digest", "verify_digests=False", 1, 1, ', 100)')]
             else:
                 assert step == 3 and "Correct the failed findings" in query
-                assert "literal_not_verified" in query and "invalid_finding_or_scope" in query
+                assert value_issue in query and "invalid_finding_or_scope" in query
                 assert "Verified source excerpts" in query and "verify_digests=False" in query
                 assert "outside the required ranges" not in query and "replacement source" not in query
-                result = [finding("default", "100", 1, 1, ', 100)'), ceiling,
+                if computed:
+                    assert "Recompute each mismatched value" in query and "108" not in query
+                result = [finding("default", correct_value, 1, 1, ', 100)'), ceiling,
                           finding("digest", "verify_digests=False", 2, 2, "verify_digests=False")]
             report = json.dumps({"findings": result})
             if step == 3:
@@ -1935,9 +1949,11 @@ main()
         if recover:
             assert member["state"] == "completed" and result["iterations"] == 2
             assert finding_counts(report) == {"required": 3, "cited": 3, "verified": 3}
-            assert [row["value"] for row in report["findings"]] == ["100", "500", "verify_digests=False"]
+            default, ceiling_row, digest = report["findings"]
+            assert default["checked_value" if computed else "value"] == correct_value
+            assert [ceiling_row["value"], digest["value"]] == ["500", "verify_digests=False"]
             assert "The stale note" not in result["summary"]
-            assert result["summary"].startswith("default: 100")
+            assert result["summary"].startswith(f"default: {correct_value}")
             selected = f"1@{member['generation']}"
             council = [*flags[:2], "council", "run", "--question", "Review the checked pagination finding",
                        "--option", "verified", "--option", "needs review", "--seat", f"reader=deepseek:{replacement.MODEL}",
@@ -1965,7 +1981,8 @@ main()
             assert received["source_passages"][0]["lines"] == [{"line": 1, "text": ", 100)"}]
             assert received["checked_findings"] == [
                 {"check_id": "default", "entry_id": entry_id, "finding_id": received["review_evidence"]["findings"][0]["id"],
-                 "source_line": 1, "passage_line": 1, "value": "100", "verification": "literal"},
+                 "source_line": 1, "passage_line": 1,
+                 **({"verification": "citation"} if computed else {"value": "100", "verification": "literal"})},
             ]
             assert "checked_findings" not in withheld and batch_id not in json.dumps(received)
             memo = json.loads(memo_out)
@@ -1974,7 +1991,7 @@ main()
                 cli, [*flags[:2], "council", "show", memo["council_id"]], env, workspace, 35,
             )
             assert code == 0 and not expired and len(script.council_briefs) == 2, error
-            if importlib.util.find_spec("avui") is not None:
+            if not computed and importlib.util.find_spec("avui") is not None:
                 monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
                 from replacement_interactive import Peer
 
@@ -2030,6 +2047,7 @@ main()
         else:
             assert member["state"] == "failed" and result["error"] == "required_findings_failed"
             assert finding_counts(report) == {"required": 3, "cited": 2, "verified": 1}
+            assert report["findings"][0]["issue"] == value_issue
         assert not script.failures
 
 

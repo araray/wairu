@@ -147,8 +147,15 @@ Range numbers are one-based in the order you passed the required reads.
 Use `--require-read` for base or head ranges in a committed Git review.
 The worker cites an exact quotation on an absolute source line within a
 permitted range. For a repeated quotation it can supply the zero-based
-UTF-8 `byte_offset` on that line. An optional `literal` fixes the required
-value. Without a literal, the checked citation supports an advisory claim.
+UTF-8 `byte_offset` on that line. Use `literal` when the answer must
+appear verbatim in the quote. Use `expected_value` for an independently
+computed answer such as the result of a function. For example, a question
+asking for the default limit plus eight can use `"expected_value": 108`
+in place of `literal`. Supported types are a JSON Boolean, a safe integer
+or a nonblank single-line string of up to 512 characters. Wairu gives the
+worker the answer type and keeps the expected answer in the recorded
+contract. A check with neither field verifies the citation and records the
+claim as advisory.
 
 Wairu checks the answer using the same Semantiscan passage verifier as
 Council. The worker can send a JSON object or a final JSON code block.
@@ -157,7 +164,9 @@ the next eligible iteration receives the failed checks and approved
 excerpts from recorded reads. `correction_excerpt_bytes` controls those
 excerpts. The worker keeps its original iteration limit, deadline and
 budget. Read `finding_evidence` in the member result or inspect the counts
-with `wairu-next swarm timeline BATCH_ID --member 1`.
+with `wairu-next swarm timeline BATCH_ID --member 1`. An exact quote
+with a wrong value counts as cited and leaves the check unverified. A
+passing computed answer appears as `checked_value` in the report.
 
 The command prints a JSON report including `batch_id`. Follow and read it:
 

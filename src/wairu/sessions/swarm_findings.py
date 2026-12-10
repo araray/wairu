@@ -17,11 +17,22 @@ MAX_REPORT_BYTES = 32_768
 _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
 _FENCED_REPORT = re.compile(r"^```(?:json)?[ \t]*\n(.*?)\n```\Z", re.MULTILINE | re.DOTALL)
 _COMPLETION_NOTE = re.compile(rf"\n[ \t]*{GOAL_COMPLETE}[ \t]*:[ \t]*[^\r\n]+\Z", re.IGNORECASE)
+_VALUE_TYPES = {bool: "boolean", int: "integer", str: "string"}
 
 
 def _text(value, maximum):
     return (isinstance(value, str) and bool(value.strip()) and len(value) <= maximum
             and all(char.isprintable() or char == "\t" for char in value))
+
+
+def _expected_value(value):
+    if type(value) is int:
+        return -(2**53 - 1) <= value <= 2**53 - 1
+    return type(value) is bool or _text(value, MAX_QUOTE)
+
+
+def _matches_expected(actual, expected):
+    return type(actual) is type(expected) and actual == expected
 
 
 def validate_member_findings(value, reads):
@@ -40,7 +51,7 @@ def validate_member_findings(value, reads):
         seen = set()
         for check in checks:
             if (not isinstance(check, dict)
-                    or check.keys() - {"literal"} != {"id", "question", "ranges"}
+                    or check.keys() - {"literal", "expected_value"} != {"id", "question", "ranges"}
                     or not isinstance(key := check["id"], str) or not _CHECK_ID.fullmatch(key) or key in seen
                     or not _text(check["question"], MAX_QUOTE)
                     or not isinstance(indices := check["ranges"], list) or not indices
@@ -48,6 +59,8 @@ def validate_member_findings(value, reads):
                     or len(set(indices)) != len(indices)
                     or ("literal" in check and not _text(check["literal"], MAX_QUOTE))):
                 raise ValueError("Use a unique finding id, a question, and distinct one-based required read ranges")
+            if "expected_value" in check and ("literal" in check or not _expected_value(check["expected_value"])):
+                raise ValueError("Use either a source literal or an expected JSON boolean, safe integer, or short string")
             seen.add(key)
     return value
 
@@ -66,16 +79,19 @@ def finding_prompt(policy, ranges, review=None):
     scope = [{"range": index, "path": row["path"], "revision": row["revision"], "lines": [row["start"], row["end"]],
               **({"side": row["committed_source"]["side"]} if "committed_source" in row else {})}
              for index, row in enumerate(ranges, 1)]
+    typed_checks = any("expected_value" in check for check in policy["checks"])
     lines = [
         "Required findings for this assignment.",
         "Finish with one JSON object (a final JSON code block also works), then " + GOAL_COMPLETE + " on its own line.",
         'Use {"findings":[{"id":"...", "claim":"...", "citation":{"range":1, "line":42, "quote":"exact source text"}}]}.',
         'Use only "id", "claim", "citation" and, when the check requests an exact value, "value" in each finding.',
-        'Copy each requested "value" exactly from within its citation quote.',
+        ('Copy source-literal values from their quotes. Derive typed values from the assignment and its source evidence.'
+         if typed_checks else 'Copy each requested "value" exactly from within its citation quote.'),
         "The line number is absolute. Copy the quote from the numbered reader without its line-number prefix.",
         'For a repeated quote, add "byte_offset" to its citation with the zero-based UTF-8 byte offset on the line.',
         f"Every finding must include a citation and a short claim. Limit each claim and quote to {MAX_QUOTE} characters on one line.",
-        "Wairu verifies the source citation and any required literal. The claim is advisory.",
+        ("Wairu checks the citation and any required value. The claim is advisory."
+         if typed_checks else "Wairu verifies the source citation and any required literal. The claim is advisory."),
         "Include every finding ID once. Required reads still have to be confirmed.",
         "Required source ranges: " + _dump(scope),
         "Checks to answer:",
@@ -87,6 +103,8 @@ def finding_prompt(policy, ranges, review=None):
             statement += ' Include "value".'
             if check["literal"] == check["literal"].strip():
                 statement += ' Omit leading and trailing whitespace in "value".'
+        elif "expected_value" in check:
+            statement += f' Include "value" as a JSON {_VALUE_TYPES[type(check["expected_value"])]}.'
         lines.append(statement)
     if review is not None:
         # Successful findings are valid answer examples. Keep ledger fields and
@@ -94,11 +112,16 @@ def finding_prompt(policy, ranges, review=None):
         saved = []
         for row in review["findings"]:
             fields = ("id", "issue", "correction") if "issue" in row else _FINDING_KEYS
-            saved.append({key: row[key] for key in fields if key in row})
+            projected = {key: row[key] for key in fields if key in row}
+            if "issue" not in row and "checked_value" in row:
+                projected["value"] = row["checked_value"]
+            saved.append(projected)
         lines.extend((
             "The preceding report did not satisfy the checks. Correct the failed findings and keep the accepted ones.",
             "Saved checks: " + _dump(saved),
         ))
+        if typed_checks and any(row.get("issue") == "expected_value_mismatch" for row in saved):
+            lines.append("Recompute each mismatched value from the assignment and its source evidence.")
         if any(isinstance(row, dict) and "correction" in row for row in review["findings"]):
             lines.append("Each correction names a rejected field and its problem. allowed_ranges lists the range"
                          " numbers that finding may cite; lines are the absolute first and last line of a range.")
@@ -301,6 +324,13 @@ def _binding(source_type, finding, check, ranges, available):
         ):
             return {**accepted, "issue": "literal_not_verified"}
         accepted["value"] = literal
+    elif "expected_value" in check:
+        expected = check["expected_value"]
+        if "value" not in finding or type(finding["value"]) is not type(expected):
+            return {**accepted, "issue": "expected_value_type"}
+        if not _matches_expected(finding["value"], expected):
+            return {**accepted, "issue": "expected_value_mismatch"}
+        accepted["checked_value"] = finding["value"]
     return accepted
 
 
@@ -348,9 +378,22 @@ def finding_summary(report):
             continue
         cite = row["citation"]
         location = f"range {cite['range']}, line {cite['line']}"
-        outcome = row["value"] if "value" in row else f"Advisory claim: {row['claim']}"
+        if "checked_value" in row:
+            outcome = _dump(row["checked_value"])
+        else:
+            outcome = row["value"] if "value" in row else f"Advisory claim: {row['claim']}"
         lines.append(f"{row['id']}: {outcome} ({location})")
     return "\n".join(lines)
+
+
+def _valid_checked_value(row, check):
+    if "expected_value" not in check:
+        return "checked_value" not in row
+    if "value" in row:
+        return False
+    if "issue" in row:
+        return "checked_value" not in row
+    return _matches_expected(row.get("checked_value"), check["expected_value"])
 
 
 def valid_finding_report(report, policy, response=None):
@@ -365,4 +408,6 @@ def valid_finding_report(report, policy, response=None):
             == [check["id"] for check in policy["checks"]]
             and all("issue" in row or ("citation" in row and "read_receipts" in row) for row in report["findings"])
             and all("correction" not in row or _valid_correction(row) for row in report["findings"])
+            and all(_valid_checked_value(row, check)
+                    for row, check in zip(report["findings"], policy["checks"], strict=True))
             and sum(len(contract_bytes(item)) for item in report["excerpts"]) <= policy["correction_excerpt_bytes"])

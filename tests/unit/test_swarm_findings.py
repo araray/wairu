@@ -12,9 +12,12 @@ from wairu.sessions.swarm_findings import (
     _complete_row,
     _report,
     finding_completion,
+    finding_counts,
     finding_prompt,
+    finding_summary,
     findings_pass,
     valid_finding_report,
+    validate_member_findings,
 )
 
 _RANGES = [{"path": "api.py", "revision": "sha256:fixture", "start": 10, "end": 12},
@@ -110,6 +113,56 @@ def test_literal_verification_uses_exact_utf8_occurrence_and_token_boundary():
     verified = bind()
     assert verified["value"] == "100" and verified["line_byte_offset"] == offset
     assert verified["read_receipts"] == ["read-id"] and "issue" not in verified
+
+
+@pytest.mark.parametrize("value", [None, 1.0, 2**53, -(2**53), [], {}, " "])
+def test_required_expected_value_rejects_unsupported_types(value):
+    check = {"id": "limit", "question": "Compute the increment.", "ranges": [2], "expected_value": value}
+    with pytest.raises(ValueError, match="expected JSON"):
+        validate_member_findings([{**_POLICY, "checks": [check]}], [_RANGES])
+    with pytest.raises(ValueError, match="expected JSON"):
+        validate_member_findings([{**_POLICY, "checks": [{**check, "expected_value": 1, "literal": "1"}]}], [_RANGES])
+
+
+@pytest.mark.parametrize("expected,wrong,other_type", [(108, 50, "108"), (False, True, 0),
+                                                       ("accepted-value", "wrong-value", True)])
+def test_expected_value_requires_the_exact_type_and_independent_source_quote(expected, wrong, other_type):
+    passages = pytest.importorskip("semantiscan.indexing.passages")
+    check = {"id": "limit", "question": "Compute the effective limit.", "ranges": [2], "expected_value": expected}
+    policy = {**_POLICY, "checks": [check]}
+    assert validate_member_findings([policy], [_RANGES]) == [policy]
+    prompt = finding_prompt(policy, _RANGES)
+    assert "expected_value" not in prompt and json.dumps(expected) not in prompt
+    available = {(2, 40): (["read-id"], "limit = increment()")}
+    finding = {"id": "limit", "claim": "Computed from the declared function.",
+               "citation": {"range": 2, "line": 40, "quote": "increment()"}}
+
+    def bind(answer):
+        return _binding(passages.SourcePassage, answer, check, _RANGES, available)
+
+    def review(result):
+        return {**_review([result]), "contract": contract_digest(policy)}
+
+    assert bind(finding)["issue"] == "expected_value_type"
+    assert bind({**finding, "value": other_type})["issue"] == "expected_value_type"
+    rejected = bind({**finding, "value": wrong})
+    assert rejected["issue"] == "expected_value_mismatch"
+    assert finding_counts(review(rejected)) == {"required": 1, "cited": 1, "verified": 0}
+    assert not findings_pass(review(rejected)) and valid_finding_report(review(rejected), policy, "report")
+    correction = finding_prompt(policy, _RANGES, review(rejected))
+    assert "Recompute each mismatched value" in correction and json.dumps(expected) not in correction
+    assert _saved_checks(correction) == [{"id": "limit", "issue": "expected_value_mismatch"}]
+    incorrect_quote = {**finding["citation"], "quote": "no matching quote"}
+    assert bind({**finding, "value": expected, "citation": incorrect_quote})["issue"] == "quote_not_verified"
+
+    accepted = bind({**finding, "value": expected})
+    assert accepted["checked_value"] == expected and "value" not in accepted
+    assert findings_pass(review(accepted)) and valid_finding_report(review(accepted), policy, "report")
+    assert finding_summary(review(accepted)).startswith(f"limit: {json.dumps(expected)}")
+    assert _saved_checks(finding_prompt(policy, _RANGES, review(accepted))) == [{**finding, "value": expected}]
+    assert not valid_finding_report(review({**accepted, "checked_value": other_type}), policy)
+    assert not valid_finding_report(review({**accepted, "value": expected}), policy)
+    assert not valid_finding_report(review({**rejected, "value": expected}), policy)
 
 
 def test_wrong_line_correction_gives_absolute_bounds_and_admits_nothing():
