@@ -52,6 +52,10 @@ def require_worker_context_recovery(client, turn):
     route = turn.worker.route
     if route is None:
         raise UnsettledTurn("context_recovery_unavailable", "Worker context recovery needs an exact admitted route")
+    if not turn.worker.guarded and callable(preview := getattr(client, "can_record_context_stream", None)):
+        if not preview(target=route.target):
+            raise UnsettledTurn("context_recovery_unavailable", "An admitted worker route cannot report a definitive context rejection")
+        return
     instances = {offer["instance"] for offer in turn.pool.offers} if turn.pool else {route.instance}
     capability = "supports_guarded_context_recovery" if turn.worker.guarded else "supports_native_stream_context_recovery"
     if any(getattr(client.get_provider(instance), capability, False) is not True for instance in instances):

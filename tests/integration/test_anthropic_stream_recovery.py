@@ -342,7 +342,10 @@ def buffered_completion(_body, answer):
 
 
 @pytest.mark.parametrize("reject_retry", [False, True], ids=["resume", "second-rejection"])
-def test_scheduled_swarm_reuses_a_saved_messages_context_retry(tmp_path, reject_retry):
+@pytest.mark.parametrize(("provider", "transport"), [
+    ("anthropic", "sdk"), ("anthropic", "httpx"), ("commandcode", "sdk"), ("commandcode", "httpx"),
+])
+def test_scheduled_swarm_reuses_a_saved_messages_context_retry(tmp_path, reject_retry, provider, transport):
     from llmcore.context.native_input import ANTHROPIC_MESSAGES_API, measure_native_input
 
     pytest.importorskip("anthropic")
@@ -368,6 +371,7 @@ def test_scheduled_swarm_reuses_a_saved_messages_context_retry(tmp_path, reject_
     def answer(body):
         step = len(script.requests)
         assert body["model"] == MODEL and body["stream"] is True
+        assert (body.get("output_config") or {}).get("effort") == "high"
         assert assignment in json.dumps(body["messages"])
         if step == 1:
             return "toolu_archive", "read_file_lines", {"path": "archive.txt", "limit": 1}
@@ -389,49 +393,55 @@ def test_scheduled_swarm_reuses_a_saved_messages_context_retry(tmp_path, reject_
     bootstrap = """
 import os
 import sys
-import httpx2
+import importlib
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
-forward = httpx2.AsyncHTTPTransport.handle_async_request
-fixture_endpoint = sys.argv[1]
-async def local_fixture(self, request):
-    assert request.url.host == "api.anthropic.com"
-    forwarded = httpx2.Request(request.method, fixture_endpoint + request.url.path, content=await request.aread(),
-                               headers={"content-type": "application/json"})
-    return await forward(self, forwarded)
-
-httpx2.AsyncHTTPTransport.handle_async_request = local_fixture
-if sys.argv[2] == "cut":
+fixture_endpoint, mode, provider, wire_transport = sys.argv[1:5]
+if provider == "anthropic":
+    http = importlib.import_module("httpx2" if wire_transport == "sdk" else "httpx")
+    forward = http.AsyncHTTPTransport.handle_async_request
+    async def local_fixture(self, request):
+        assert request.url.host == "api.anthropic.com"
+        forwarded = http.Request(request.method, fixture_endpoint + request.url.path, content=await request.aread(),
+                                 headers={"content-type": "application/json"})
+        return await forward(self, forwarded)
+    http.AsyncHTTPTransport.handle_async_request = local_fixture
+if mode == "cut":
     record = RecordedWorkerTurn.add
     async def stop_after_retry(self, kind, *args, **kwargs):
         await record(self, kind, *args, **kwargs)
         if kind == "context.retry.prepared":
             os._exit(74)
     RecordedWorkerTurn.add = stop_after_retry
-del sys.argv[1:3]
+del sys.argv[1:5]
 main()
 """
     entrypoint = Path(sys.executable).with_name("wairu")
-    with replacement.serve(script, messages=completion) as endpoint:
-        env, profile = configure(tmp_path, endpoint, "sdk")
+    catalog = [{"id": MODEL, "owned_by": provider, "supported_endpoints": ["/messages"]}]
+    with replacement.serve(script, messages=completion, catalog=catalog) as endpoint:
+        base_url = endpoint if provider == "anthropic" else f"{endpoint}/provider"
+        env, profile = configure(tmp_path, base_url, transport, provider=provider)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
-        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}"\n', "") + (
+        config = profile.read_text()
+        if provider == "anthropic":
+            config = config.replace(f'base_url="{endpoint}"\n', "")
+        profile.write_text(config + (
             '\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\nthreshold=0.99\n'
         ))
 
         def cli(*args, mode=None, expected=0):
             flags = ["--config", str(profile), "swarm", *args]
             if mode:
-                flags = ["-B", "-c", bootstrap, endpoint, mode, *flags]
+                flags = ["-B", "-c", bootstrap, endpoint, mode, provider, transport, *flags]
             code, expired, output, error = replacement.invoke(
                 sys.executable if mode else entrypoint, flags, env, workspace, 55,
             )
             assert code == expected and not expired and not script.failures, (output, error, len(script.requests), script.failures)
             return json.loads(output) if output else None
 
-        cli("run", "--task", assignment, "--model", f"anthropic:{MODEL}", "--stream",
+        cli("run", "--task", assignment, "--model", f"{provider}:{MODEL}?effort=high", "--stream",
             "--require-workspace-read", "current.txt:1-1", mode="cut", expected=74)
         assert len(script.requests) == 3
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -446,8 +456,12 @@ main()
         outcome = cli("resume", batch["id"], "--generation", "1", "--member", "1", mode="resume",
                       expected=1 if reject_retry else 0)
         assert len(script.requests) == 4
+        expected_path = "/v1/messages" if provider == "anthropic" else "/provider/v1/messages"
+        assert [request["path"] for request in script.requests] == [expected_path] * 4
         assert outcome["members"][0]["state"] == ("failed" if reject_retry else "completed")
         rows = journal.events(str(workspace), "swarm-turn", turn["id"])
+        [first_rejection, *_] = [row["body"]["rejection"] for row in rows if row["kind"] == "attempt.context_rejected"]
+        assert first_rejection["provider"] == provider and first_rejection["context_window"] == 200000
         assert sum(row["kind"] == "tool.result" for row in rows) == 2
         assert not [row for row in rows if row["kind"] == "attempt.owner_retry"]
         [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
@@ -465,6 +479,7 @@ main()
             [published] = journal.events(str(workspace), "coding-context", handoff["id"])
             assert published["body"] == retry["body"]["handoff"]
         (tmp_path / "scheduled-messages-recovery.json").write_text(json.dumps({
+            "provider": provider, "transport": transport, "effort": "high",
             "native_api": before["context_api"], "retry_rejected": reject_retry,
             "original_input_bytes": before["input_bytes"],
             "retry_input_bytes": measure_native_input(script.requests[-1]["body"], api=ANTHROPIC_MESSAGES_API)[1],

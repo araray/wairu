@@ -7,8 +7,8 @@ REQUEST_CHANGED = "The coding request changed after the context rejection"
 MANDATORY_INPUT_OVERFLOW = "The context retry still exceeded mandatory input"
 
 _NATIVE_APIS = {
-    "responses": ("openai", "Responses API"),
-    "anthropic_messages": ("anthropic", "Messages API"),
+    "responses": (("openai",), "Responses API"),
+    "anthropic_messages": (("anthropic", "commandcode"), "Messages API"),
 }
 _LEGACY_CODES = {
     RETRY_EXHAUSTED: "retry_exhausted",
@@ -31,7 +31,7 @@ def record_context_rejection(receipt):
 
 def native_context_api(rejection):
     api = rejection.get("api")
-    if isinstance(api, str) and api in _NATIVE_APIS and rejection.get("provider") == _NATIVE_APIS[api][0]:
+    if isinstance(api, str) and api in _NATIVE_APIS and rejection.get("provider") in _NATIVE_APIS[api][0]:
         return api
     return None
 
