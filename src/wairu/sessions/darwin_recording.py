@@ -8,7 +8,7 @@ from uuid import UUID
 
 from wairu.sessions.darwin_attempts import read_fly_attempts
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
-from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
+from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest, default_journal
 
 DARWIN_RECORDING = "darwin-headless"
 INTERACTIVE_DARWIN_RECORDING = "darwin-interactive"
@@ -78,6 +78,7 @@ class DarwinRecording:
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
         self.native_effects: dict[str, dict] = {}
+        self.reviewed_shell_commands: dict[str, str] = {}
         self.completed: dict | None = None
         self.abandoned = False
         self.retry_provider_at: int | None = None
@@ -138,6 +139,14 @@ class DarwinRecording:
             raise ValueError("Invalid Darwin turn receipt ordering.")
 
     def _project_effect(self, effect: dict, *, recovered: bool) -> None:
+        if effect.get("reviewed_shell") and effect["state"] == "started" and "shell_command" not in effect:
+            approval = self.extra.get("pending_approval") or {}
+            action = approval.get("act", {}).get("action", {})
+            if (approval.get("kind") == "shell" and action.get("name") == "run_command"
+                    and isinstance(arguments := action.get("arguments"), dict)
+                    and isinstance(command := arguments.get("command"), str)
+                    and effect.get("signature") == contract_digest({"tool": "run_command", "arguments": arguments})):
+                self.reviewed_shell_commands[effect["id"]] = contract_digest({"command": command})
         self.native_effects[effect["id"]] = {
             **{key: effect[key] for key in ("id", "tool", "state")},
             "recovered": recovered,

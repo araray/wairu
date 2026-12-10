@@ -91,6 +91,15 @@ class DarwinEffectCheckpoint:
             self._validate(receipt)
         if any(receipt["state"] in ("started", "unknown") for receipt in earlier):
             raise ValueError("Invalid recovered Darwin effect checkpoint.")
+        if legacy := getattr(self._manager, "reviewed_shell_commands", None):
+            def restore_identity(receipt):
+                if (receipt.get("reviewed_shell") and "shell_command" not in receipt
+                        and (command := legacy.get(receipt["id"]))):
+                    return {**receipt, "shell_command": command}
+                return receipt
+            recorded = restore_identity(recorded) if recorded is not None else None
+            history = [restore_identity(receipt) for receipt in history]
+            recovered = [restore_identity(receipt) for receipt in recovered]
         return recorded, history, recovered
 
     async def restore(self, extra: dict, skip: str | None = None) -> str:
