@@ -12522,6 +12522,14 @@ A limit stop exits 1. JSON contains `termination_reason` as
 `model_attempt_limit`, `deadline`, or `limits_unavailable` and keeps recorded
 usage and settled tool outcomes.
 
+After a progress-only circuit break, headless Darwin can use its remaining
+budget to synthesize an answer from the settled observations. An explicitly
+required verifier still runs before Wairu publishes that answer. The result
+uses `progress_stall_finalized`. Set
+`headless_synthesis_on_progress_stall = false` in `[wairu.darwin]` to use
+the stop behavior. Supported llmcore builds enable the headless policy by
+default.
+
 Press Ctrl+C during headless Darwin to stop the active cycle. Wairu exits 130
 and reports `operator_interrupt` with observed usage and tool outcomes in JSON
 and JSONL. The trace links the stop to the model and tool calls that preceded
