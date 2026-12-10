@@ -6155,8 +6155,10 @@ guidance identifies the issue without quoting the rejected response.
 The previous ballot stays invalid. Set `include_prior_citation_feedback = false`
 under `[wairu.council]` or use `--no-prior-citation-feedback` for a single run.
 
-To let the primary assistant consult an existing preset during ordinary Lite
-chat, enter `/council tool on PRESET --budget ID`. Wairu previews and pins the
+To let the primary assistant consult an existing preset during ordinary
+chat, enter `/council tool on PRESET --budget ID`. In Darwin, enable
+`repl_record_turns = true` under `[wairu.darwin]` before starting the
+session. Wairu previews and pins the
 roster before exposing `agent_council`. The assistant supplies a focused
 decision question and alternatives. Its tool arguments cannot change the
 preset, model destinations, or budget. Wairu asks before each consultation
@@ -6170,8 +6172,13 @@ the grant. It applies to ordinary execution turns in this live conversation.
 The tool returns a bounded decision memo. Open the recorded details with
 `/council show ID` or use the explicit Council commands directly.
 
+If recorded Darwin stops after saving a Council launch, `/recovery` shows
+the child ID. Use `/council resume ID` for an unfinished Council, then
+`/resume-turn` to carry the sealed result into the original turn. If the memo
+is already sealed, `/resume-turn` can recover its advice directly.
+
 For open-ended advice, enable `/council tool on PRESET --budget ID --consultation`
-in a recorded Lite conversation. Set `[wairu.coordination] council_tool_mode =
+in a recorded conversation. Set `[wairu.coordination] council_tool_mode =
 "consultation"` in a profile to use that mode for both interactive and headless
 grants. The tool accepts a question and named deliverables such as `failure
 hypotheses` and `validation checks`. Each seat contributes a finding, an

@@ -347,7 +347,8 @@ class DarwinEffectCheckpoint:
     @staticmethod
     def review_message(receipt: dict, *, turn_id: str | None = None) -> str:
         if effect := receipt.get("private_council"):
-            return f"Darwin private Council {effect['child']} has no authorized sealed result. Inspect its Council journal."
+            return (f"Darwin private Council {effect['child']} has no authorized sealed result. "
+                    f"Inspect it with /council show {effect['child']} or resume it before /resume-turn.")
         target = "the workspace"
         proof = receipt.get("file_edit")
         if isinstance(proof, dict) and _relative_file_path(proof.get("path")):

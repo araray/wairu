@@ -180,6 +180,7 @@ class DarwinRecording:
             self.file_edit_receipts[effect["id"]] = (image, effect["state"])
         self.native_effects[effect["id"]] = {
             **{key: effect[key] for key in ("id", "tool", "state")},
+            **({"council_id": council["child"]} if (council := effect.get("private_council")) else {}),
             "recovered": recovered,
         }
 
@@ -274,7 +275,10 @@ class DarwinRecording:
             **({"edit_gate": {"paths": paths, "status": verifier.get("report", {}).get("status", "waiting"),
                              "candidate_sha256": verifier.get("candidate_sha256")}}
                if (paths := self.opening.get("verify_after_edits")) else {}),
-            "effect": {key: effect[key] for key in ("id", "tool", "state")} if effect else None,
+            "effect": ({
+                **{key: effect[key] for key in ("id", "tool", "state")},
+                **({"council_id": council["child"]} if (council := effect.get("private_council")) else {}),
+            } if effect else None),
             "native_effects_count": len(self.native_effects),
         }
 

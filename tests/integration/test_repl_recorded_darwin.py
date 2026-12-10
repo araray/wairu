@@ -19,8 +19,8 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.trace import inspect_trace
 
 
-@pytest.mark.parametrize("cut_after_seal", [False, True], ids=["live", "cold"])
-def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut_after_seal):
+@pytest.mark.parametrize("cut", ["live", "parent", "seat", "memo"])
+def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
     from wairu.sessions.darwin_recording import find_darwin_recording
     from wairu.sessions.journal import SessionJournal
@@ -90,12 +90,13 @@ user_cards_path = {json.dumps(str(cards))}
 max_output_tokens = 256
 [wairu.council.presets.recovery]
 revision = 1
+order = "fixed"
 seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
 """)
         entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "private-darwin-council"]
-        barrier = tmp_path / "council-sealed"
+        barrier = tmp_path / "council-barrier"
         instrumented = [sys.executable, "-c", f"""
 import asyncio
 from pathlib import Path
@@ -106,7 +107,11 @@ append = JournalWriter.record
 
 async def record(self, command, kind, body, **kwargs):
     sequence = await append(self, command, kind, body, **kwargs)
-    if kind == "council.closed":
+    effect = body.get("darwin_effect") or {{}}
+    if ({cut!r} == "parent" and kind == "darwin.checkpoint" and effect.get("private_council")
+            and effect["state"] == "started"
+            or {cut!r} == "seat" and kind == "seat.returned"
+            or {cut!r} == "memo" and kind == "council.closed"):
         Path({str(barrier)!r}).touch()
         await asyncio.Event().wait()
     return sequence
@@ -114,7 +119,7 @@ async def record(self, command, kind, body, **kwargs):
 JournalWriter.record = record
 main()
 """]
-        with Peer([*(instrumented if cut_after_seal else entry), *options], env, workspace, 45,
+        with Peer([*(instrumented if cut != "live" else entry), *options], env, workspace, 45,
                   tmp_path / "owner.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(f"/council tool on recovery --budget {budget}\r".encode())
@@ -123,7 +128,7 @@ main()
             peer.terminal(b"/allow 1")
             assert reviewed == set()
             peer.send(b"/allow 1\r")
-            if cut_after_seal:
+            if cut != "live":
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
@@ -136,10 +141,28 @@ main()
                 peer.terminal(b"The private Council tool is closed.")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
-        if cut_after_seal:
-            assert not delivered and reviewed == set(seats)
+        if cut != "live":
+            seen = {"parent": set(), "seat": {seats[0]}, "memo": set(seats)}
+            assert not delivered and reviewed == seen[cut]
+            with journal.transaction() as db:
+                [saved] = db.execute(
+                    """SELECT json_extract(body, '$.darwin_effect.private_council.child') AS child
+                       FROM events WHERE kind='darwin.checkpoint'
+                         AND json_extract(body, '$.darwin_effect.state')='started'
+                         AND json_extract(body, '$.darwin_effect.private_council.child') IS NOT NULL""",
+                ).fetchall()
+            child = saved["child"]
             with Peer([*entry, *options], env, workspace, 45, tmp_path / "resume.log") as peer:
                 peer.terminal(b"Enter sends")
+                if cut != "memo":
+                    peer.send(b"/recovery\r")
+                    peer.terminal(f"Private Council {child}".encode())
+                    peer.send(b"/resume-turn\r")
+                    peer.terminal(b"has no authorized sealed result")
+                    assert reviewed == seen[cut]
+                    peer.send(f"/council resume {child}\r".encode())
+                    peer.terminal(b"Recommendation")
+                    assert reviewed == set(seats)
                 peer.send(b"/resume-turn\r")
                 peer.terminal(final.encode())
                 peer.send(b"/quit\r")
@@ -152,10 +175,13 @@ main()
     effect = opened["body"]["private_council"]
     assert effect["child"] == council["id"] and council["parent"] == f"session/{effect['parent']}"
     assert closed["body"]["private_delivery"] == "authorized"
+    attempts = ledger.status(budget, attempts=True, owner_prefix=f"council/{council['id']}/")["attempts"]
+    assert [attempt["state"] for attempt in attempts] == ["settled", "settled"]
     parent = find_darwin_recording(effect["turn"], include_interactive=True, journal=journal, workspace=str(workspace))
     parent.load()
     assert parent.completed["response"] == final
     assert parent.native_effects[effect["invocation"]]["state"] == "succeeded"
+    assert parent.native_effects[effect["invocation"]]["council_id"] == council["id"]
 
 
 @pytest.mark.parametrize("boundary", ["post-image", "changed-after-write", "pre-tool-hook"])

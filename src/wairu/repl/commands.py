@@ -2137,7 +2137,7 @@ class REPLCommandHandler:
               "/council audits ID [--round N] [--seat NAME]    Find saved ballot audits\n"
               "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions\n"
               "/council rank ID    Review and rank independent first-round ballots\n"
-              "/council tool on PRESET --budget ID    Let the Lite assistant consult a named Council\n"
+              "/council tool on PRESET --budget ID    Let the assistant consult a named Council\n"
               "/council preview-memory PRESET 'QUESTION'    Inspect a trained seat's private lesson selection\n"
               "/council tool [status|off]    Read or revoke the current admission\n"
               "/council watch ID    Read current seat and provider activity"),

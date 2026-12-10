@@ -201,7 +201,7 @@ class PrivateCouncilCall:
 
     def require_opening(self, db, writer, budget, *, source_packet=None):
         self.require_current(db, writer.workspace)
-        scope = parent_council_scope(db, self.effect)
+        scope = _parent_council_scope(db, self.effect)
         if (scope is None or contract_digest(scope) != self.effect["scope"]
                 or (scope.get("launch") or {}).get("source_packet") != source_packet):
             raise ValueError("The private Council source packet differs from its parent grant")
@@ -297,7 +297,7 @@ def darwin_council_effect(recording, invocation: str, arguments: dict) -> dict:
     return {**identity, "child": contract_digest(identity)[:32]}
 
 
-def parent_council_scope(db, effect):
+def _parent_council_scope(db, effect):
     kind = "darwin.opened" if effect["schema"] == DARWIN_COUNCIL_EFFECT else "turn.opened"
     row = db.execute(
         "SELECT body FROM events WHERE stream=? AND seq=1 AND kind=?", (effect["turn"], kind),
@@ -371,6 +371,20 @@ def _check_opening(scope, arguments, effect, opened):
     return admission, options
 
 
+def _darwin_parent_call(db, journal, workspace, effect):
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.journal import JournalWriter
+
+    turn = DarwinRecording(JournalWriter(journal, workspace, effect["parent"], INTERACTIVE_DARWIN_RECORDING, effect["turn"]))
+    turn.load_in(db)
+    receipt = turn.extra.get("darwin_effect") or {}
+    arguments = receipt.get("council_arguments")
+    if (not isinstance(arguments, dict) or receipt.get("private_council") != effect
+            or effect != darwin_council_effect(turn, receipt["id"], arguments)):
+        raise ValueError("The saved private Council invocation changed")
+    return turn.opening["private_council_scope"], arguments
+
+
 def admit_owner_resume(writer, saved):
     """Join an explicit owner command to the still-pending parent and pinned brief."""
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -378,18 +392,22 @@ def admit_owner_resume(writer, saved):
     effect = saved.opened["private_council"]
     if effect["child"] != writer.id or writer.parent != f"session/{effect['parent']}":
         raise ValueError("Resume the private Council from its original conversation")
-    parent = "" if effect.get("headless") else effect["parent"]
-    turn = CodingReceipts(writer.journal, writer.workspace, effect["turn"], parent=parent)
     grant = PrivateCouncilCall(effect, resumed_from=saved.events[-1]["seq"])
     with writer.journal.transaction() as db:
         db.execute("BEGIN")
         grant.require_current(db, writer.workspace)
-        turn.load_in(db)
-    step = effect["step"]
-    call = next((row for row in turn.steps[step]["calls"] if row["id"] == effect["call_id"]), None)
-    if call is None or effect != council_effect(turn, step, call):
-        raise ValueError("The saved private Council invocation changed")
-    _check_opening(turn.opened["private_council_scope"], call["arguments"], effect, saved.opened)
+        if effect["schema"] == DARWIN_COUNCIL_EFFECT:
+            scope, arguments = _darwin_parent_call(db, writer.journal, writer.workspace, effect)
+        else:
+            parent = "" if effect.get("headless") else effect["parent"]
+            turn = CodingReceipts(writer.journal, writer.workspace, effect["turn"], parent=parent)
+            turn.load_in(db)
+            step = effect["step"]
+            call = next((row for row in turn.steps[step]["calls"] if row["id"] == effect["call_id"]), None)
+            if call is None or effect != council_effect(turn, step, call):
+                raise ValueError("The saved private Council invocation changed")
+            scope, arguments = turn.opened["private_council_scope"], call["arguments"]
+    _check_opening(scope, arguments, effect, saved.opened)
     if saved.active_question() != saved.opened["question"]:
         raise ValueError("A private Council uses its original question and evidence")
     return grant
@@ -404,6 +422,28 @@ class UnopenedPrivateCouncil:
     launch: dict | None
 
 
+def _unopened_darwin_council(db, journal, workspace, owner, child):
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+
+    row = db.execute(
+        """SELECT e.seq, json_extract(e.body, '$.darwin_effect.private_council') AS proof
+           FROM streams AS s JOIN events AS e ON e.stream=s.id
+           WHERE s.workspace=? AND s.category=? AND s.parent=? AND e.kind='darwin.checkpoint'
+             AND json_extract(e.body, '$.darwin_effect.state')='started'
+             AND json_extract(e.body, '$.darwin_effect.private_council.child')=?
+           ORDER BY e.seq LIMIT 1""", (workspace, INTERACTIVE_DARWIN_RECORDING, owner, child),
+    ).fetchone()
+    if row is None:
+        return None
+    effect = json.loads(row["proof"])
+    grant = PrivateCouncilCall(effect, resumed_parent_at=row["seq"])
+    grant.require_current(db, workspace)
+    scope, arguments = _darwin_parent_call(db, journal, workspace, effect)
+    admission = admission_from_scope(scope)
+    question, options = _parse_arguments(arguments, admission)
+    return UnopenedPrivateCouncil(grant, admission, question, options, scope.get("launch"))
+
+
 def unopened_private_council(journal, workspace, owner, child, *, parent_turn=None):
     """Find a pending recorded call whose child stream has never opened."""
     from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
@@ -414,6 +454,8 @@ def unopened_private_council(journal, workspace, owner, child, *, parent_turn=No
             db.execute("BEGIN")
             if db.execute("SELECT 1 FROM streams WHERE id=?", (child,)).fetchone() is not None:
                 return None
+            if parent_turn is None and (pending := _unopened_darwin_council(db, journal, workspace, owner, child)):
+                return pending
             parent = parent_turn if parent_turn is not None else pending_interactive_in(db, workspace, owner)
             if parent is None:
                 return None

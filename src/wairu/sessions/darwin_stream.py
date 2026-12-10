@@ -1410,6 +1410,10 @@ def build_darwin_tool_handler(
         receipt = None
         shell_cwd = None
         shell_approval = None
+        council_scope = None
+        if private_council is not None and (council_scope := private_council.recorded_scope()) is None:
+            _emit_outcome(on_outcome, name, False, False, denied=True)
+            raise PermissionError("The private Council grant closed before dispatch.")
         has_post_hook = getattr(runner, "has_post_tool", False)
         if effects is not None:
             tool_hooks = getattr(runner, "has_pre_tool", False) or has_post_hook
@@ -1426,7 +1430,7 @@ def build_darwin_tool_handler(
                 **({"closes_approval": True} if closes_approval else {}),
                 **({"reviewed_shell": True} if shell_cwd is not None else {}),
                 **({"trace_call": link} if link is not None else {}),
-                **({"council_scope": private_council.recorded_scope()} if private_council is not None else {}),
+                **({"council_scope": council_scope} if council_scope is not None else {}),
             )
         if active is not None:
             active.effect_started = True

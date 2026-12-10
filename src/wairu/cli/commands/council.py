@@ -1304,10 +1304,13 @@ async def consult_options(
     private_call: PrivateCouncilCall | None = None,
     consultation: dict | None = None,
     private_source_packet: dict | None = None,
+    private_generation_policy: dict | None = None,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
     require_citations = require_citations or bool(required_cite)
+    if private_generation_policy is not None and (private_call is None or private_call.resumed_parent_at is None):
+        raise ValueError("Saved private generation settings require an approved parent invocation")
     if consultation is not None and required_cite:
         raise ValueError("Required rationale passages apply to Council ballots")
     worktrees = None
@@ -1584,20 +1587,16 @@ async def consult_options(
     # Worktree review uses the token assumptions in its already pinned roster.
     if policy is None:
         max_parallel = council_parallelism(max_parallel, settings=council_config)
-        generation_policy = council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
-                                                      context_preflight, structured_ballots, line_citations,
-                                                      settings=council_config,
-                                                      output_budget_fit=output_budget_fit,
-                                                      require_citations=require_citations,
-                                                      prior_ballot_field_bytes=prior_ballot_field_bytes,
-                                                      ballot_field_chars=ballot_field_chars,
-                                                      ballot_max_citations=ballot_max_citations,
-                                                      include_prior_citation_feedback=include_prior_citation_feedback,
-                                                      include_prior_output_feedback=include_prior_output_feedback,
-                                                      enforce_output_budget=enforce_output_budget,
-                                                      stop_on_transport_failure=stop_on_transport_failure,
-                                                      stop_after_stable_rounds=stop_after_stable_rounds,
-                                                      hold_read_timeouts=hold_read_timeouts if can_hold_read_timeouts else False)
+        generation_policy = private_generation_policy or council_generation_policy(
+            max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots,
+            line_citations, settings=council_config, output_budget_fit=output_budget_fit,
+            require_citations=require_citations, prior_ballot_field_bytes=prior_ballot_field_bytes,
+            ballot_field_chars=ballot_field_chars, ballot_max_citations=ballot_max_citations,
+            include_prior_citation_feedback=include_prior_citation_feedback,
+            include_prior_output_feedback=include_prior_output_feedback, enforce_output_budget=enforce_output_budget,
+            stop_on_transport_failure=stop_on_transport_failure, stop_after_stable_rounds=stop_after_stable_rounds,
+            hold_read_timeouts=hold_read_timeouts if can_hold_read_timeouts else False,
+        )
         if source_packet and generation_policy.get("line_citations"):
             from wairu.sessions.council_sources import require_display_windows
 

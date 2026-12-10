@@ -15,17 +15,18 @@ def _consultation_options(session, question, options, budget, preset, seat_secon
 
 async def resume_unopened_council(session, pending, **trace_options):
     from wairu.cli.commands.council import consult_options
-    from wairu.sessions.private_council import restore_private_launch
+    from wairu.sessions.private_council import DARWIN_COUNCIL_EFFECT, restore_private_launch
 
-    if session.active_engine != "lite":
-        raise ValueError("Reopen the original recorded turn in Lite to resume its private Council")
+    engine = "darwin" if pending.call.effect["schema"] == DARWIN_COUNCIL_EFFECT else "lite"
+    if session.active_engine != engine:
+        raise ValueError(f"Switch to {engine} to resume this private Council in its original conversation")
     preset, seat_seconds, generation = restore_private_launch(pending)
     members = (*preset.seats, *([preset.facilitator] if preset.facilitator else []))
     return await consult_options(
         **_consultation_options(session, pending.question, pending.options, pending.admission.budget_id,
                                 preset, seat_seconds, members, consultation=pending.admission.consultation(pending.options)),
         expected_roster=pending.admission.roster_sha256, private_call=pending.call,
-        private_source_packet=pending.launch.get("source_packet"), **generation, **trace_options,
+        private_source_packet=pending.launch.get("source_packet"), private_generation_policy=generation, **trace_options,
     )
 
 
