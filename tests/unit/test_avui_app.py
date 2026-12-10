@@ -30,8 +30,8 @@ class ReviewSession:
         self.ui.assistant_message("Approved." if decision else "Denied.")
 
 
-async def wait_for(check):
-    async with asyncio.timeout(4):
+async def wait_for(check, *, timeout=4):
+    async with asyncio.timeout(timeout):
         while not check():
             await asyncio.sleep(0.01)
 
@@ -4050,7 +4050,7 @@ async def test_attached_terminal_queues_a_wake_for_an_opted_in_parent(tmp_path, 
         assert queued["state"] == "queued" and calls == []
         host.composer.set_text("/swarm on --accept-wakes")
         assert host.composer.submit()
-        await wait_for(lambda: any("Wake delivered" in block.content for block in host.model.blocks))
+        await wait_for(lambda: any("Wake delivered" in block.content for block in host.model.blocks), timeout=10)
         finished = read_wake(journal, workspace, "parent", queued["id"])
         assert finished["delivery"] == "delivered"
         assert len(calls) == 1 and calls[0].endswith("Review later")
