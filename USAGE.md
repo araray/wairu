@@ -13256,6 +13256,10 @@ review covers one launch. The commands `/swarm recover BATCH` and
 When its report is sealed, `/resume-turn` continues from the original
 Council or Swarm tool result. Use `/recovery` to see its pending
 iteration, or `wairu turn watch TURN_ID` to follow the recorded result.
+This also applies to calls made with `/council tool on ... --automatic`.
+If a configured post-tool hook is still due at recovery, Wairu runs it
+before continuing the turn. An interrupted hook with an unknown outcome
+pauses recovery for inspection.
 
 To review an exact recorded Darwin proposal from another terminal,
 set `repl_share_approvals = true` in the recorded profile. Start
