@@ -13259,7 +13259,15 @@ iteration, or `wairu turn watch TURN_ID` to follow the recorded result.
 This also applies to calls made with `/council tool on ... --automatic`.
 If a configured post-tool hook is still due at recovery, Wairu runs it
 before continuing the turn. An interrupted hook with an unknown outcome
-pauses recovery for inspection.
+pauses recovery for inspection. After checking its effects, use
+`/recovery skip-hook CURSOR --resume` with the cursor shown by `/recovery`.
+The journal keeps the hook outcome unknown and Darwin continues from the
+saved Council or Swarm result.
+
+From a separate terminal in the same workspace, read `through_seq` from
+`wairu turn show TURN_ID` and run
+`wairu turn skip-hook TURN_ID --at SEQUENCE`. This records the decision.
+Continue the conversation with `/resume-turn`.
 
 To review an exact recorded Darwin proposal from another terminal,
 set `repl_share_approvals = true` in the recorded profile. Start
