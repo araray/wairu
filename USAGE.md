@@ -13247,6 +13247,12 @@ preview without repeating planning or the model's choice. A settled
 pre-tool hook keeps its original outcome. The review still needs your
 approval before the file changes.
 
+If a per-call Council or Swarm proposal was pending, `/resume-turn`
+reopens its original review in the same conversation. An approval or
+denial already saved applies to that call. A recovered Swarm or Council
+review covers one launch. The commands `/swarm recover BATCH` and
+`/council resume ID` apply once the launch is recorded.
+
 To review an exact recorded Darwin proposal from another terminal,
 set `repl_share_approvals = true` in the recorded profile. Start
 `wairu host --socket SOCKET` in the same launch directory and
