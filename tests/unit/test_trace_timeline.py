@@ -97,6 +97,41 @@ def test_timeline_by_turn_discovers_bound_captures_and_keeps_the_journal(tmp_pat
     assert result.exit_code == 2 and "same recorded coding turn" in result.output
 
 
+def test_darwin_timeline_uses_original_exit_checkpoint_and_safe_location_rows(tmp_path):
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.trace_darwin_turn import inspect_darwin_turn_timeline
+
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    turn = "b" * 32
+    common = {"stream": turn, "workspace": workspace, "parent": "owner", "category": INTERACTIVE_DARWIN_RECORDING}
+    route = FlyDarwinRoute("fixture", "model", "f" * 64)
+    journal.append(**common, expected_tail=0, command="open", kind="darwin.opened",
+                   body={"version": 1, "darwin_route": route.to_dict()})
+    effect = {"id": "e" * 32, "tool": "run_command", "state": "failed", "reviewed_shell": True,
+              "evidence": {"exit_code": 1, "timed_out": False},
+              "compiler_locations": [{"path": "engine.cpp", "line": 7, "column": None}],
+              "shell_feedback": {"stderr": "PRIVATE BUILD OUTPUT"}}
+    journal.append(**common, expected_tail=1, command="exit", kind="darwin.checkpoint", body={"darwin_effect": effect})
+    journal.append(**common, expected_tail=2, command="resume", kind="darwin.checkpoint",
+                   body={"darwin_recovered_effects": [effect]})
+    later = {**effect, "id": "f" * 32, "compiler_locations": [{"path": "/private.cpp", "line": 4, "column": 1}]}
+    journal.append(**common, expected_tail=3, command="invalid-location", kind="darwin.checkpoint",
+                   body={"darwin_effect": later})
+    unknown = {**effect, "id": "a" * 32, "state": "unknown"}
+    journal.append(**common, expected_tail=4, command="unknown", kind="darwin.checkpoint", body={"darwin_effect": unknown})
+    report = inspect_darwin_turn_timeline(journal, workspace, turn, [], describe_http=None)
+    opened, original, later = report["events"]
+    assert opened["kind"] == "turn.opened"
+    assert original["kind"] == "darwin.shell_exit" and original["recovered"]
+    assert original["sequence"] == 2 and later["sequence"] == 4
+    assert original["shell_exit"]["compiler_locations"] == effect["compiler_locations"]
+    assert "compiler_locations" not in later["shell_exit"]
+    assert "engine.cpp:7" in format_timeline(report)
+    assert "PRIVATE BUILD OUTPUT" not in json.dumps(report) and "/private.cpp" not in json.dumps(report)
+
+
 def test_timeline_requires_one_turn_and_canonical_workspace(tmp_path, scoped_turn):
     turn, journal, workspace = scoped_turn
     first, foreign = tmp_path / "first.jsonl", tmp_path / "foreign.jsonl"

@@ -13236,6 +13236,10 @@ location from the beginning of each approved shell pipe. The per-pipe
 limit `repl_diagnostic_prefix_bytes` defaults to 16 KiB. Use `0` for
 preview-only diagnostics or a value up to 131,072 for a longer scan.
 Wairu saves the eligible coordinates and discards the prefix bytes.
+`/recovery` shows the last recorded local shell exit and any saved
+locations. Open `/trace timeline` to see the exit at its original
+journal entry, including after recovery. `wairu turn show TURN_ID`
+includes the same most recent exit as `last_shell_exit` in JSON.
 
 For a built-in local read, Wairu can remove a repeated launch-directory
 prefix when the original path is missing and the corrected path exists

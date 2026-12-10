@@ -3,6 +3,7 @@
 import json
 import re
 import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -535,6 +536,8 @@ main()
                               if boundary == "settled-post-hook" else ""))
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "shell-recovery"]
+        if compiler_tail:
+            options.extend(["--trace-dir", str(tmp_path / "trace")])
         with Peer([*first, *options], env, workspace, 50, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Run the requested ordinary local check once and report the outcome.\r")
@@ -555,10 +558,12 @@ main()
                 with monkeypatch.context() as snapshot:
                     snapshot.chdir(workspace)
                     snapshot.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
-                    receipt = latest_interactive_darwin("shell-recovery").extra["darwin_effect"]
+                    recorded = latest_interactive_darwin("shell-recovery")
+                    receipt = recorded.extra["darwin_effect"]
                 assert "BUILD_TAIL_VISIBLE" in receipt["shell_feedback"]["stderr"]
                 assert diagnostic.splitlines()[0] not in receipt["shell_feedback"]["stderr"]
                 assert receipt.get("compiler_locations") == [{"path": "candidate.cpp", "line": 4, "column": 1}]
+                turn_id = recorded.writer.id
             if live_compiler:
                 peer.terminal(b"Shell turn settled.")
                 peer.send(b"/quit\r")
@@ -595,6 +600,14 @@ main()
                 peer.terminal(b"Last native effect run_command")
                 if saved_exit:
                     peer.terminal(b"Saved shell exit")
+            if compiler_tail:
+                peer.terminal(b"candidate.cpp:4:1")
+                peer.send(b"/trace timeline\r")
+                peer.terminal(b"Recorded shell result")
+                peer.terminal(b"candidate.cpp:4:1")
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter sends")
+                assert len(provider.requests) == before
             peer.send(b"/resume-turn\r")
             if boundary in ("provider-response", "waiting"):
                 peer.terminal(b"/allow 1")
@@ -611,6 +624,23 @@ main()
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         assert not provider.failures
+        if compiler_tail:
+            def cli(*args):
+                return subprocess.check_output([entry, *args], env=env, cwd=workspace, text=True, timeout=20)
+
+            summary = json.loads(cli("turn", "show", turn_id))
+            timeline = cli("trace", "timeline", "--turn", turn_id)
+            report = json.loads(timeline)
+            [observed] = [row for row in report["events"] if row["kind"] == "darwin.shell_exit"]
+            assert observed["recovered"] and observed["sequence"] == observed["shell_exit"]["sequence"]
+            assert observed["shell_exit"] == summary["last_shell_exit"]
+            assert observed["shell_exit"]["compiler_locations"] == receipt["compiler_locations"]
+            assert observed["shell_exit"]["exit_code"] == 7 and not observed["shell_exit"]["timed_out"]
+            assert not any(value in timeline for value in (secret_marker, "private.cpp", "BUILD_TAIL_VISIBLE", "job.py"))
+            source = next((tmp_path / "trace").glob("*.jsonl"))
+            shared = tmp_path / "shared.jsonl"
+            cli("trace", "export", str(source), "--profile", "shareable", "--output", str(shared))
+            assert "candidate.cpp" not in shared.read_text()
     if boundary == "settled":
         assert proposals == ["native", "repeat"]
     if saved_exit:

@@ -533,6 +533,8 @@ class TurnRecovery:
         return f"{summary} Ready for shell approval. Use /resume-turn to verify the current workspace."
 
     async def _describe_recorded_darwin(self, turn, coordinator) -> str:
+        from wairu.sessions.trace_darwin_turn import format_darwin_shell_exit
+
         status = turn.status()
         lines = [
             f"Recorded Darwin turn {turn.writer.id} · {status['state']} · {status['iterations']} completed iterations",
@@ -546,6 +548,8 @@ class TurnRecovery:
             lines.append(f"Saved decision {decision['tool']} from model attempt {decision['attempt']} · before review.")
         if status.get("pending_shell_observation"):
             lines.append("Saved shell exit · ready to continue from its tool result.")
+        if shell_exit := status.get("last_shell_exit"):
+            lines.extend(format_darwin_shell_exit(shell_exit))
         if gate := status.get("edit_gate"):
             lines.append(f"Edit verifier {gate['status']} · {', '.join(gate['paths'])}.")
         if await asyncio.to_thread(coordinator.claimed):

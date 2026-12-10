@@ -1,7 +1,18 @@
 """Join bound Darwin captures to saved adapter attempts in a recorded turn."""
 
+from wairu.sessions.compiler_feedback import compiler_location_lines
 from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING, DarwinRecording
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.tool_outcomes import shell_exit_label
+
+DARWIN_SHELL_EXIT = "darwin.shell_exit"
+
+
+def format_darwin_shell_exit(shell_exit: dict) -> list[str]:
+    lines = [f"Recorded shell result · {shell_exit_label(shell_exit)} · journal #{shell_exit['sequence']}"]
+    if locations := shell_exit.get("compiler_locations"):
+        lines.append("Compiler locations · " + ", ".join(compiler_location_lines(locations)[1:]))
+    return lines
 
 
 def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe_http):
@@ -31,6 +42,13 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
                 raise ValueError("Darwin journal reuses a provider attempt identity")
             by_request[key] = (entry, receipt)
         events.append(entry)
+    for effect_id, exit_receipt in recording.shell_exits.items():
+        effect = recording.native_effects[effect_id]
+        events.append({
+            "sequence": exit_receipt["sequence"], "kind": DARWIN_SHELL_EXIT, "tool": "run_command",
+            "outcome": "failed" if exit_receipt["exit_code"] or exit_receipt["timed_out"] else "succeeded",
+            "shell_exit": exit_receipt, "recovered": effect["recovered"],
+        })
     if recording.completed is not None:
         events.append({"sequence": recording.writer.tail, "kind": "turn.closed"})
 
@@ -77,7 +95,7 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
     verifier = status.get("required_check") or {}
     return {
         "schema": "wairu.trace.timeline.v1", "turn_id": turn, "engine": "darwin",
-        "journal_tail": recording.writer.tail, "captures": segments, "events": events,
+        "journal_tail": recording.writer.tail, "captures": segments, "events": sorted(events, key=lambda row: row["sequence"]),
         "darwin": {
             "state": status["state"], "usage": status["usage"],
             "pending_provider_at": status["pending_provider_at"], "pending_verifier": status["pending_verifier"],

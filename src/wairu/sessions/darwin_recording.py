@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from uuid import UUID
 
+from wairu.sessions.compiler_feedback import valid_compiler_locations
 from wairu.sessions.darwin_attempts import read_fly_attempts
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest, default_journal
@@ -78,6 +79,7 @@ class DarwinRecording:
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
         self.native_effects: dict[str, dict] = {}
+        self.shell_exits: dict[str, dict] = {}
         self.file_edit_receipts: dict[str, tuple[dict, str]] = {}
         self.reviewed_shell_commands: dict[str, str] = {}
         self.completed: dict | None = None
@@ -127,6 +129,7 @@ class DarwinRecording:
                         self.attempts[number] = row
                 if effect := body.get("darwin_effect"):
                     self._project_effect(effect, recovered=False)
+                    self._project_shell_exit(effect, sequence)
                 for effect in body.get("darwin_recovered_effects", ()):
                     self._project_effect(effect, recovered=True)
                 self.extra.update(body)
@@ -155,6 +158,23 @@ class DarwinRecording:
             **{key: effect[key] for key in ("id", "tool", "state")},
             "recovered": recovered,
         }
+
+    def _project_shell_exit(self, effect: dict, sequence: int) -> None:
+        if (effect["id"] in self.shell_exits or effect.get("reviewed_shell") is not True
+                or effect["tool"] != "run_command" or effect["state"] not in {"succeeded", "failed"}):
+            return
+        evidence = effect.get("evidence", {})
+        if not isinstance(evidence, dict):
+            return
+        exit_code = evidence.get("exit_code")
+        timed_out = evidence.get("timed_out", False)
+        if type(exit_code) is not int or type(timed_out) is not bool:
+            return
+        shell_exit = {"effect": effect["id"], "sequence": sequence, "exit_code": exit_code, "timed_out": timed_out}
+        if (effect["state"] == "failed" and exit_code > 0 and not timed_out
+                and valid_compiler_locations(locations := effect.get("compiler_locations"))):
+            shell_exit["compiler_locations"] = locations
+        self.shell_exits[effect["id"]] = shell_exit
 
     async def _append(self, kind: str, body: dict):
         sequence = await self.writer.record(str(self.writer.tail + 1), kind, body)
@@ -205,6 +225,7 @@ class DarwinRecording:
         route = FlyDarwinRoute.from_extra(self.opening)
         latest = self.attempts.get(len(self.attempts))
         effect = self.extra.get("darwin_effect")
+        last_shell_exit = next(reversed(self.shell_exits.values()), None)
         verifier = self.extra.get("edit_verdict") or {}
         return {
             "turn_id": self.writer.id, "engine": "darwin",
@@ -221,6 +242,7 @@ class DarwinRecording:
                if (decision := self.extra.get("pending_native_decision")) else {}),
             **({"pending_shell_observation": observed["effect"]}
                if (observed := self.extra.get("pending_shell_observation")) else {}),
+            **({"last_shell_exit": last_shell_exit} if last_shell_exit else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
             "required_check": self.extra.get("check_report"),
             **({"edit_gate": {"paths": paths, "status": verifier.get("report", {}).get("status", "waiting"),

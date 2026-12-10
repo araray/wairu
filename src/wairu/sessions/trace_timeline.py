@@ -77,6 +77,7 @@ from wairu.sessions.trace_council_timeline import (
     council_route_scope,
     verify_council_mark,
 )
+from wairu.sessions.trace_darwin_turn import DARWIN_SHELL_EXIT, format_darwin_shell_exit, inspect_darwin_turn_timeline
 from wairu.sessions.trace_export import read_trace_report
 from wairu.sessions.trace_feedback import feedback_route, format_feedback_route, verify_feedback_basis
 from wairu.sessions.trace_follow import open_capture
@@ -772,8 +773,6 @@ def _inspect_timeline(captures, *, journal, workspace, stream=None, category=Non
     if len({report["run"] for report, _ in captures}) != len(captures):
         raise ValueError("Choose each trace capture once")
     if category == DARWIN_RECORDING:
-        from wairu.sessions.trace_darwin_turn import inspect_darwin_turn_timeline
-
         return inspect_darwin_turn_timeline(journal, workspace, stream, captures, describe_http=_timeline_http)
     needed = set().union(*(timeline_sequences(marks) for _, marks in captures))
     entries, receipts, tail, workflow = _journal_timeline(journal, workspace, stream, category, needed)
@@ -995,6 +994,11 @@ def format_timeline_capture(capture):
 
 
 def format_timeline_entry(entry):
+    if entry["kind"] == DARWIN_SHELL_EXIT:
+        lines = format_darwin_shell_exit(entry["shell_exit"])
+        if entry["recovered"]:
+            lines[0] += " · recovered"
+        return "\n".join(lines)
     label = ("Required check requested before completion" if entry.get("before_completion")
              else _LABELS[entry["kind"]])
     if offload := entry.get("feedback_offload"):
