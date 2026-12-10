@@ -5969,9 +5969,13 @@ keyword arguments.
 By default, an adapter with a native thinking limit receives a separate
 4,096-token reasoning allowance. Adapters with a shared generation limit use
 the answer allowance for both kinds of tokens. The roster preview shows the
-mode and requested limits for each seat. When the configured vLLM endpoint
-exposes its tokenizer, Wairu sizes the generation to the room left by the
-seat's prepared prompt and apportions the room between answer and reasoning.
+mode and requested limits for each seat. A smaller model limit or remaining
+context window reduces the separate reasoning allowance first. Set
+`[wairu.council] output_budget_fit = "proportional"` or use
+`--output-budget-fit proportional` to reduce both allowances by the same
+ratio. The default `answer_first` is also available as a per-run override.
+When the configured vLLM endpoint exposes its tokenizer, Wairu fits the limit
+against the seat's measured prompt and sends the fitted thinking budget.
 For direct seats without a spending guard, Wairu uses the fitted total as
 llmcore's context reserve and keeps the complete persona instructions and
 brief together. Set `reserve_output_context = false` under `[wairu.council]`
