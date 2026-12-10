@@ -6033,6 +6033,12 @@ prompt and output options. The seat deadline still applies. If the
 process stops after authorization, `council show` displays the saved
 command. The provider may charge for both attempts.
 
+In AVUI, enter `/council resume ID` to open the pending requests.
+Choose **Extend HTTP read timeout** for the affected seat. Enter the
+seconds to prepare the command in chat, then press Enter to send it.
+Esc returns to the request list. An already authorized retry shows its
+saved timeout and offers the original command.
+
 Set `hold_read_timeouts = true`
 under `[wairu.council]` to enable it for eligible Councils in that profile.
 Use `--seal-read-timeouts` to disable it for a new run.

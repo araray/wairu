@@ -1135,6 +1135,15 @@ def _check_direct_destination(llm: Any, target: str, revision: str) -> None:
         raise DestinationChanged()
 
 
+def _supports_read_timeout_retry(llm: Any, seat: Seat) -> bool:
+    return (
+        getattr(llm, "supports_single_attempt_chat_read_timeout", False) is True
+        and bool(seat.destination_bindings())
+        and seat.effort is None
+        and getattr(llm.get_provider(seat.instance), "supports_chat_read_timeout", False) is True
+    )
+
+
 def _record_provider_failure(record, error, *, observed_failure, timeout_scope=None):
     summary = record.get("provider_diagnostics", {"observed_routes": 0, "routes": []})
     if timeout_scope is not None:
@@ -2319,9 +2328,7 @@ async def deliberate(
                 pending_retry.get("request"),
             )
             selected = next((seat for seat in seats if pending and seat.name == pending["seat"]), None)
-            if (not hold_read_timeouts or selected is None or not selected.destination_bindings()
-                    or selected.effort is not None
-                    or getattr(llm.get_provider(selected.instance), "supports_chat_read_timeout", False) is not True):
+            if not hold_read_timeouts or selected is None or not _supports_read_timeout_retry(llm, selected):
                 raise ValueError("A retry read timeout requires a pinned direct seat with HTTP read-timeout support")
         retry_target = await previous.authorize_retry(
             writer, intent, retry_unknown_at, retry_request, http_read_timeout=retry_read_timeout,
@@ -2818,6 +2825,7 @@ async def deliberate(
             opening = {
                 "round": number, "seat": seat.name, "requested": seat.target, "brief_sha256": brief_digest,
                 **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
+                **({"read_timeout_override": True} if hold_read_timeouts and _supports_read_timeout_retry(llm, seat) else {}),
                 **({"peer_ballots": peer_ballots} if peer_ballots is not None else {}),
                 **({"voting_order_sequence": voting_order_sequence} if voting_order_sequence is not None else {}),
                 **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote or hosted or retain_reply else {}),

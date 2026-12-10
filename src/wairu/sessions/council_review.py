@@ -1051,9 +1051,13 @@ class CouncilReview:
         if (self.writer and report["unconfirmed"]
                 and (self.opened.get("generation_policy") or {}).get("hold_read_timeouts")):
             timed_out = self.read_timeout_starts(report["unconfirmed"])
+            eligible = {event["seq"] for event in self.pending_events() if event["kind"] == "seat.started"
+                        and event["body"].get("read_timeout_override") is True}
             for item in report["unconfirmed"]:
                 if item["started_seq"] in timed_out:
                     item["failure"] = READ_TRANSPORT_TIMEOUT
+                    if item["started_seq"] in eligible:
+                        item["read_timeout_override"] = True
         if retry := self.undispatched_retry:
             report["authorized_retry"] = retry
         if active is not None:

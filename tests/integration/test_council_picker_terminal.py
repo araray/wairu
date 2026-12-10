@@ -22,6 +22,8 @@ def council_http(tmp_path):
     authorizations = []
     catalog = []
     estimates = []
+    read_delay = []
+    serving_models = []
     citation_quote = []
     training_replies = []
     hold_prefix = threading.Event()
@@ -53,6 +55,8 @@ def council_http(tmp_path):
             east = self.path == "/east/v1/chat/completions"
             authorizations.append((self.path, self.headers.get("Authorization")))
             calls.append((self.path, wire))
+            if east and read_delay:
+                time.sleep(read_delay[0])
             if hold_ballots.is_set():
                 if len(calls) >= 2:
                     ballots_waiting.set()
@@ -106,25 +110,29 @@ def council_http(tmp_path):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
-            self.send_json(
-                {
-                    "id": "test-completion",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": wire["model"],
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "stop",
-                            "message": {"role": "assistant", "content": json.dumps(ballot)},
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-                }
-            )
+            completion = {
+                "id": "test-completion",
+                "object": "chat.completion",
+                "created": 1,
+                "model": wire["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": json.dumps(ballot)},
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+            try:
+                self.send_json(completion)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def do_GET(self):
-            if self.path == "/west/v1/models":
+            if serving_models and self.path in {"/east/v1/models", "/west/v1/models"}:
+                self.send_json({"object": "list", "data": serving_models})
+            elif self.path == "/west/v1/models":
                 catalog.append(self.headers.get("Authorization"))
                 self.send_json({"object": "list", "data": [
                     {"id": "deepseek-team/reviewer-v2", "object": "model", "created": 1, "owned_by": "fixture"},
@@ -189,6 +197,7 @@ def council_http(tmp_path):
             hold_ballots=hold_ballots, ballots_waiting=ballots_waiting,
             citation_quote=citation_quote,
             training_replies=training_replies,
+            read_delay=read_delay, serving_models=serving_models,
         )
     finally:
         release_prefix.set()
@@ -349,6 +358,79 @@ def test_terminal_stages_one_council_retry_and_fences_a_changed_cursor(tmp_path,
     final = council_http.cli(*show)
     assert final["status"] == "awaiting_owner" and final["votes"] == {"A": 1, "B": 1}
     assert council_http.calls[3:] == [("/west/v1/chat/completions", start["/west/v1/chat/completions"])]
+
+
+def test_terminal_edits_one_council_read_timeout(tmp_path, council_http, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    profile = tmp_path / "wairu.toml"
+    profile.write_text(
+        profile.read_text()
+        .replace('[llmcore]\n', '[llmcore]\nprovider_retry_max_attempts=1\n')
+        .replace('type="kimi"', 'type="vllm"\ntransport="httpx"\ntimeout=1\nfallback_context_length=32768')
+        .replace('type="deepseek"', 'type="vllm"\ntransport="httpx"\ntimeout=1\nfallback_context_length=32768')
+    )
+    council_http.serving_models.extend({"id": model, "root": model, "max_model_len": 32768}
+                                       for model in ("moonshot-v1-8k", "deepseek-chat"))
+    council_http.read_delay.append(2.5)
+    command = [*council_http.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner"]
+    opening = (b'/council run --question "Ship?" --option A --option B '
+               b'--seat reader=aa-kimi/moonshot-v1-8k --seat critic=ab-deep/deepseek-chat '
+               b'--hold-read-timeouts --prompt-ballots\r')
+
+    with Peer(command, council_http.env, tmp_path, 100, tmp_path / "retry-timeout.terminal") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(opening)
+        peer.terminal(b"provider read timed out")
+        [entry] = council_http.cli("council", "list")
+        identifier = entry["id"]
+        show = ("council", "show", identifier)
+        observed = council_http.cli(*show)
+        [request] = observed["unconfirmed"]
+        assert request["seat"] == "reader" and len(council_http.calls) == 2
+        before = dict(council_http.calls)
+
+        peer.send(f"/council resume {identifier}\r".encode())
+        peer.terminal(b"Extend HTTP read timeout for reader")
+        peer.send(b"\x1b[B\r")
+        peer.terminal(b"Read timeout in seconds")
+        peer.send(b"0\r")
+        peer.terminal(b"positive whole number of seconds")
+        peer.send(b"\x1b")
+        peer.terminal(b"Extend HTTP read timeout for reader")
+        assert len(council_http.calls) == 2
+        peer.send(b"\r")
+        peer.terminal(b"Read timeout in seconds")
+        peer.send(b"8\r")
+        peer.terminal(b"Council retry ready. Enter sends it.")
+        assert len(council_http.calls) == 2 and council_http.cli(*show)["through_seq"] == observed["through_seq"]
+        peer.send(b"\r")
+        peer.terminal(b"Recommendation")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=15) == 0
+
+    final = council_http.cli(*show)
+    assert final["votes"] == {"A": 1, "B": 1}
+    assert council_http.calls[2:] == [("/east/v1/chat/completions", before["/east/v1/chat/completions"])]
+    timeline = council_http.cli("council", "timeline", identifier)
+    [retry] = [event for event in timeline["events"] if event.get("attempt") == 2 and event["kind"] == "seat.started"]
+    assert retry["http_read_timeout"] == 8 and retry["prior_start_sequence"] == request["started_seq"]
+
+
+def test_terminal_stages_the_saved_timeout_after_authorization():
+    pytest.importorskip("avui")
+    from wairu.tui.council_retry_view import CouncilRetryView
+
+    staged = []
+    view = CouncilRetryView({
+        "council_id": "a" * 32, "through_seq": 7, "events": [], "unconfirmed": [],
+        "authorized_retry": {"through_seq": 6, "http_read_timeout": 8,
+                             "request": {"seat": "reader", "started_seq": 4, "attempt": 1}},
+    }, staged.append)
+    assert view.selection.activate_cursor()
+    assert staged == [f"/council resume {'a' * 32} --retry-unknown-at 6 --retry-request 4 --retry-read-timeout 8"]
 
 
 @pytest.mark.parametrize(("source", "drift"), [
