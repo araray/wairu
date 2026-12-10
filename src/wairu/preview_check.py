@@ -31,6 +31,13 @@ def _runtime_runes() -> bool:
     return callable(replace_wairu_runtime_runes)
 
 
+def _published_personas() -> bool:
+    from grimoire import Grimoire
+    from grimoire.personas import PersonaDraft
+
+    return callable(Grimoire.persona_catalog) and callable(PersonaDraft.model_validate)
+
+
 def _guarded_chat() -> bool:
     from llmcore.api import LLMCore
 
@@ -248,6 +255,7 @@ def preview_report() -> dict:
             ("layered_config", _layered_config),
             ("host_research", _host_research),
             ("versioned_voter_role", _roles),
+            ("published_personas", _published_personas),
             ("atomic_runtime_runes", _runtime_runes),
             ("guarded_chat", _guarded_chat),
             ("native_openai_sdk", _native_sdk),
