@@ -13151,6 +13151,11 @@ segment's iterations, tool calls and provider activity alongside the
 turn's cumulative attempts, native effects and verifier status.
 Omit `--tree` for JSON.
 
+Darwin advertises the current persona's `tool_allow` catalog. Set the
+list to `[]` for a text-only role. With `--trace-context` and
+`--trace-http`, Wairu can check which allowed schemas reached a
+compatible provider request without storing that request's body.
+
 When a Darwin tool call has invalid arguments, Wairu returns declared
 field requirements to the agent so it can propose a correction. An
 invalid proposal is visible as a blocked call in the trace. Set
