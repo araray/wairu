@@ -98,6 +98,40 @@ async def test_grouped_swarm_start_conflict_rolls_back_the_batch(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_swarm_start_drains_an_inflight_group(tmp_path, monkeypatch):
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+
+    journal = SessionJournal(tmp_path)
+    receipt = SwarmReceipts(journal, "repo", "parent")
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    commit = receipt._commit_member_starts
+
+    def hold(events, tail):
+        assert len(events) == 2
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(15)
+        return commit(events, tail)
+
+    monkeypatch.setattr(receipt, "_commit_member_starts", hold)
+    async with receipt._lock:
+        leader = asyncio.create_task(receipt.member_event(1, None, start_batch_size=2))
+        follower = asyncio.create_task(receipt.member_event(2, None, start_batch_size=2))
+        await asyncio.sleep(0)
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        leader.cancel()
+        await asyncio.sleep(0)
+        assert not leader.done() and not follower.done() and receipt.tail == 0
+    finally:
+        release.set()
+        outcomes = await asyncio.gather(leader, follower, return_exceptions=True)
+    assert isinstance(outcomes[0], asyncio.CancelledError) and outcomes[1] is None
+    assert receipt.tail == 2
+    assert [row["body"]["ordinal"] for row in journal.events("repo", "swarm", receipt.id)] == [1, 2]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("database_error", [False, True])
 async def test_grouped_appends_preserve_fences_and_durable_tails(tmp_path, monkeypatch, database_error):
     journal = SessionJournal(tmp_path)
