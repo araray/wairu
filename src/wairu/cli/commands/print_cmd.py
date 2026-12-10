@@ -479,7 +479,9 @@ def print_command(
         keep_coding_journal_open = keep_coding_journal_open_from_config(protocol_section)
         offload_policy = offload_shell_feedback_from_config(protocol_section)
         offload_shell_feedback = record_turn and offload_policy
-        offload_file_feedback = record_turn and resume_turn is None and offload_file_feedback_from_config(protocol_section)
+        offload_file_feedback = record_turn and resume_turn is None and offload_file_feedback_from_config(
+            protocol_section, required_edits=bool(required_edit_paths),
+        )
         tool_schema_budget = tool_schema_budget_from_config(
             protocol_section if resume_turn is None else {}, override=tool_schema_budget_override,
         )

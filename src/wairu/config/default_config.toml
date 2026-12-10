@@ -313,6 +313,9 @@ tool_loop = "coding"
 
 # Keep excerpts of large recorded whole-file reads in the model context.
 # Use read_saved_text to reopen the original result from the turn journal.
+# When omitted, new headless --require-edit turns shorten a required file's
+# result only when its saved content contains an identifier from the prompt.
+# Set false to keep full inline feedback, or true for general excerpts.
 # offload_file_feedback = true
 
 # Stream recorded interactive coding turns on supported direct native routes.

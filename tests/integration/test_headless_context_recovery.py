@@ -905,6 +905,78 @@ def test_saved_numbered_windows_use_absolute_lines_and_byte_limits():
     assert "error" in _numbered_window(evidence, 40, 8, None)
 
 
+@pytest.mark.parametrize("mode", ["matched-anchor", "unmatched-anchor", "ambiguous-anchor", "explicit-inline"])
+def test_required_edit_uses_recoverable_large_file_feedback(tmp_path, mode):
+    import wairu
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    before, after = "selected = before", "selected = after"
+    original = "a" * 5000 + "\ndef select_example():\n    " + before + "\n" + "b" * 5000 + "\n"
+    if mode == "ambiguous-anchor":
+        original += "select_example()\n"
+    target.write_text(original)
+    offload = mode == "matched-anchor"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            request = len(self.requests)
+            if request == 1:
+                return "source", "read_file", {"path": target.name}
+            if request == 2:
+                _, reply = fixture.native_feedback(messages, "source")
+                if offload:
+                    data = json.loads(reply[1])
+                    fragment = data["focus"]
+                    assert fragment["match"] == "select_example" and fragment["first_line"] == 2
+                    assert fragment["text"].startswith(f"def select_example():\n    {before}\n")
+                    assert fragment["text"] in original and len(reply[1].encode()) < 5000
+                    assert data["path"] == target.name and data["available_bytes"] > 10000
+                    return "reopen", "read_saved_text", {"ref": data["saved_text"], "match": before, "limit": 100}
+                assert before in reply[1] and len(reply[1].encode()) > 10000
+            if offload and request == 3:
+                _, reopened = fixture.native_feedback(messages, "reopen")
+                assert json.loads(reopened[1])["data"].startswith(before)
+            if request == (3 if offload else 2):
+                return "edit", "patch_file", {"path": target.name, "old_string": before, "new_string": after}
+            _, reply = fixture.native_feedback(messages, "edit")
+            assert json.loads(reply[1])["replaced"] == 1
+            return "Corrected the requested line."
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parent.parent)
+        profile = Path(flags[1])
+        base = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"').replace(
+            "[providers.deepseek]", "[providers.openrouter]",
+        )
+        profile.write_text(base + "offload_file_feedback=false\n" if mode == "explicit-inline" else base)
+        selected = "missing_example" if mode == "unmatched-anchor" else "select_example"
+        code, expired, output, error = fixture.invoke(
+            sys.executable,
+            ["-c", "from wairu.cli.main import main; main()", *flags[:2],
+             "--output-format", "jsonl", "--model", f"openrouter:{fixture.MODEL}",
+             "--allowed-tools", "read_file,read_saved_text,patch_file", "--require-edit", target.name, "-p",
+             f"Change the selected line in {selected} in answer.txt."],
+            env, workspace, 45,
+        )
+    assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+    frames = [json.loads(line) for line in output.splitlines()]
+    [result] = [row["result"] for row in frames if row["type"] == "result"]
+    assert result["required_edits"]["status"] == "passed"
+    assert target.read_text() == original.replace(before, after)
+    count = sum(row["type"] == "context.feedback_offloaded" for row in frames)
+    assert count == (1 if offload else 0)
+
+
 @pytest.mark.parametrize("policy", [True, 2, 3], ids=["legacy-offset", "literal-seek", "repeat-seek"])
 def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, policy):
     from benchmarks import replacement as fixture
@@ -991,7 +1063,7 @@ next_main()
     if not repeated:
         cut = (
             "from wairu.cli.commands import print_cmd\n"
-            f"print_cmd.offload_file_feedback_from_config = lambda section: {policy!r}\n"
+            f"print_cmd.offload_file_feedback_from_config = lambda section, **options: {policy!r}\n"
             + cut
         )
     script = Script()

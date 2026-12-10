@@ -4889,7 +4889,12 @@ the final ordinary round also use normal shell handling.
 
 #### Keep large file reads out of later requests
 
-Enable whole-file feedback offload for new recorded Lite turns.
+New headless Lite turns using `--require-edit` can send an excerpt from a
+large read of the required file when the prompt names an identifier found
+in that file. The excerpt starts near the exact name and carries the saved
+selector. Set `offload_file_feedback = false` to keep full results inline.
+To use general head and tail excerpts on any eligible recorded Lite turn,
+use this configuration.
 
 ```toml
 [wairu.protocol]
