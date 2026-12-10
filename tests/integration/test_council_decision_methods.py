@@ -22,8 +22,14 @@ CRITIC = "deepseek-reasoner"
 FACILITATOR = "deepseek-v4-pro"
 
 
-@pytest.mark.parametrize("preflight_only", [False, True])
-def test_benchmark_keeps_configured_preflight_separate_from_dispatch(tmp_path, monkeypatch, preflight_only):
+@pytest.mark.parametrize(("diagnostic", "classification"), [
+    (None, None),
+    ((b"", b"Provider openrouter lacks guarded transport (fixture-credential)"), "guarded_transport_unavailable"),
+    ((b"Initialization failed: Invalid storage configuration.\nfixture-credential", b""), "invalid_storage_configuration"),
+    ((b"", b"Invalid value: OpenRouter did not publish reasoning efforts for this model\nfixture-credential"),
+     "reasoning_effort_catalog_unavailable"),
+], ids=["preflight-only", "transport", "storage", "effort"])
+def test_benchmark_keeps_configured_preflight_separate_from_dispatch(tmp_path, monkeypatch, diagnostic, classification):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import council_decisions as benchmark
 
@@ -31,6 +37,7 @@ def test_benchmark_keeps_configured_preflight_separate_from_dispatch(tmp_path, m
     host_home.mkdir()
     monkeypatch.setenv("HOME", str(host_home))
     monkeypatch.setenv("BENCHMARK_PROVIDER_TOKEN", "fixture-credential")
+    preflight_only = diagnostic is None
     output = tmp_path / "reports"
     profile = tmp_path / "explicit.toml"
     profile.touch()
@@ -55,7 +62,7 @@ def test_benchmark_keeps_configured_preflight_separate_from_dispatch(tmp_path, m
         assert flags[2:4] == ["council", "run"] and flags[-1] == "--preview-roster"
         method = flags[flags.index("--method") + 1]
         if not preflight_only and workspace.parent.name == cases[-1].name and method == "facilitated":
-            return 2, False, b"", b"Provider openrouter lacks guarded transport (fixture-credential)"
+            return 2, False, *diagnostic
         preview = {
             "roster_preview": {
                 "sha256": "roster", "max_model_calls": 1, "available_nusd": 100,
@@ -81,7 +88,7 @@ def test_benchmark_keeps_configured_preflight_separate_from_dispatch(tmp_path, m
     else:
         [refused] = [arm for arm in arms if arm["state"] == "setup_failed"]
         assert refused["method"] == "facilitated"
-        assert refused["preview_command"]["failure"] == "guarded_transport_unavailable"
+        assert refused["preview_command"]["failure"] == classification
         assert sum(row["state"] == "not_started" for row in arms) == 7
 
 

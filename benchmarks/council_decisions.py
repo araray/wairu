@@ -194,7 +194,7 @@ def run_arm(row, plan, evidence, verified, directory, cli):
     return cards
 
 
-def command_failure(exit_code, timed_out, payload, stderr):
+def command_failure(exit_code, timed_out, payload, stdout, stderr):
     if timed_out:
         return "timeout"
     if payload is not None:
@@ -202,7 +202,11 @@ def command_failure(exit_code, timed_out, payload, stderr):
     if exit_code:
         # Keep actionable classes and discard raw CLI output, which can include
         # configuration details or a provider response.
-        detail = b" ".join(stderr.lower().split())
+        detail = b" ".join((stdout + b"\n" + stderr).lower().split())
+        if b"invalid storage configuration" in detail:
+            return "invalid_storage_configuration"
+        if b"did not publish reasoning efforts" in detail:
+            return "reasoning_effort_catalog_unavailable"
         if b"lacks guarded transport" in detail:
             return "guarded_transport_unavailable"
         if b"guarded streams require a native chat completions adapter" in detail:
@@ -248,7 +252,7 @@ def prepare_case(args, case, routes, seed):
             metrics = {
                 "exit_code": exit_code, "timed_out": timed_out, "wall_s": round(perf_counter() - started, 3),
             }
-            if failure := command_failure(exit_code, timed_out, payload, stderr):
+            if failure := command_failure(exit_code, timed_out, payload, stdout, stderr):
                 metrics["failure"] = failure
             return payload, metrics
 
@@ -279,7 +283,7 @@ def finish_case(report, plans, evidence, directory, cli, *, dispatch, refusal=No
             row.update(state="not_started", preview_error=refusal)
         write_json(directory / "progress.json", report)
         reason = (row.get("preview_error") or row.get("preview_command", {}).get("failure")
-                  or row["budget_command"].get("failure"))
+                  or row["budget_command"].get("failure") or row.get("run_command", {}).get("failure"))
         message = f"{report['case']} · {row['method']} · {row['state']}"
         print(f"{message} · {reason}" if reason else message, file=sys.stderr, flush=True)
     arms = [row for row in report["arms"] if "council_id" in row]
