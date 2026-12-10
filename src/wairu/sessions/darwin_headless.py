@@ -124,6 +124,7 @@ class DarwinInteractiveHost:
     observer_factory: Callable[..., Any]
     attempt_writer: JournalWriter
     native_decision_prompt: bool
+    verifier_post_hook: bool = False
 
 
 async def run_headless_darwin_turn(
@@ -257,9 +258,10 @@ async def run_headless_darwin_turn(
             required_check.bind_native_shell(tools)
         except ValueError as exc:
             raise DarwinUnavailable(str(exc)) from exc
-        initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
+        if recording is None or not recording.opening.get("verify_after_edits"):
+            initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
-    effects = attempts = approvals = act_resume = decision_resume = observe_resume = None
+    effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = None
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
@@ -326,7 +328,16 @@ async def run_headless_darwin_turn(
             await recording.checkpoint(session_id=session_id, extra={"authorized_provider_retry": recording.retry_provider_at})
         if required_check is not None:
             required_check.report.update(earlier.get("check_report", {}))
-            initial_context = "\n\n".join(filter(None, (initial_context, earlier.get("check_feedback"))))
+        if recording.opening.get("verify_after_edits"):
+            from wairu.sessions.darwin_edit_gate import DarwinEditGate
+
+            if interactive is None or required_check is None:
+                raise DarwinUnavailable("Verified edits require a recorded Darwin terminal and its saved verifier.")
+            edit_gate = DarwinEditGate(recording)
+            initial_context = "\n\n".join(filter(None, (initial_context, edit_gate.guidance())))
+    decision_context = initial_context
+    if recording is not None and required_check is not None:
+        initial_context = "\n\n".join(filter(None, (initial_context, earlier.get("check_feedback"))))
 
     def publish(outcome):
         executed.append(outcome)
@@ -395,7 +406,8 @@ async def run_headless_darwin_turn(
 
     prior_iterations = earlier.get("iteration", 0)
     iterations = prior_iterations
-    if iterations >= max_iterations and not state.final_answer:
+    exhausted = iterations >= max_iterations and not state.final_answer
+    if exhausted and edit_gate is None:
         return DarwinHeadlessResult("", iterations, "interrupted", termination_reason="max_iterations")
     final_error: Optional[str] = None
     final_reason: Optional[str] = None
@@ -433,6 +445,38 @@ async def run_headless_darwin_turn(
     if getattr(convergence, "forced_finalize_enabled", False) and 0 < finalize_reserve < max_iterations:
         checkpoint_room = max(checkpoint_room, finalize_reserve + 1)
 
+    async def verify_edits(iteration: int, *, final: bool = False) -> bool:
+        candidate = await edit_gate.candidate()
+        if candidate is not None and not edit_gate.attempted(candidate):
+            feedback = await edit_gate.verify(
+                candidate, required_check, manager._tool_manager, executed, iteration,
+                post_hook=interactive.verifier_post_hook,
+            )
+            state.invalidate_workspace_reads()
+            if not await edit_gate.confirm(candidate):
+                feedback += "\nThe named file images changed during verification. The saved result does not cover the current files."
+            state.context = "\n\n".join(filter(None, (decision_context, feedback)))
+        if await edit_gate.close_from_pass():
+            settled = recording.extra
+            state.final_answer = settled["state"]["final_answer"]
+            state.termination_reason = settled["state"]["termination_reason"]
+            required_check.report.update(settled["check_report"])
+            return True
+        verdict = edit_gate.verdict.get("report", {}) if candidate is not None and edit_gate.attempted(candidate) else {}
+        if verdict.get("status") == "passed":
+            verdict = {}  # The byte check failed after the shell exit.
+        if final or verdict.get("status") in ("denied", "blocked"):
+            state.final_answer = "The required verifier did not confirm edits to " + ", ".join(edit_gate.paths) + "."
+            required_check.report = verdict or {"status": "missing", "command_sha256": required_check.report["command_sha256"]}
+            snapshot = state.to_resume_snapshot(**checkpoint_limits)
+            snapshot["final_answer"] = state.final_answer
+            await recording.checkpoint(session_id=session_id, extra={
+                "state": snapshot, "iteration": iteration, "final_ready": True, "terminal_verified": True,
+                "check_report": dict(required_check.report),
+            })
+            return True
+        return False
+
     async def verify_before_publish(update: dict[str, Any]) -> None:
         iteration = prior_iterations + update["darwin_iteration"]
         if recording is not None:
@@ -448,6 +492,11 @@ async def run_headless_darwin_turn(
                    and state.iteration_count >= pending["act"]["iteration"] else {}),
             })
         if required_check is None:
+            return
+        if edit_gate is not None:
+            if await verify_edits(iteration, final=bool(update["is_final"] and state.final_answer)):
+                update.update(is_final=True, is_complete=True, status="complete",
+                              termination_reason=state.termination_reason, edit_gate_finished=True)
             return
         if update["is_final"]:
             if state.final_answer and not earlier.get("terminal_verified"):
@@ -495,16 +544,23 @@ async def run_headless_darwin_turn(
     cycle_timeout = asyncio.timeout_at(deadline)
     try:
         async with cycle_timeout, aclosing(updates):
-            async for update in updates:
-                iterations = max(iterations, prior_iterations + int(update.get("darwin_iteration", 0) or 0))
-                if interactive is not None:
-                    interactive.show_update({**update, "darwin_iteration": iterations, "max_iterations": max_iterations})
-                if update.get("is_final"):
-                    from wairu.sessions.trace_darwin import circuit_breaker_reason
+            finished = False
+            if edit_gate is not None and not any((act_resume, decision_resume, observe_resume)):
+                with usage.track(state):
+                    finished = await verify_edits(prior_iterations, final=exhausted)
+            if not finished and not exhausted:
+                async for update in updates:
+                    iterations = max(iterations, prior_iterations + int(update.get("darwin_iteration", 0) or 0))
+                    if interactive is not None:
+                        interactive.show_update({**update, "darwin_iteration": iterations, "max_iterations": max_iterations})
+                    if update.get("is_final"):
+                        from wairu.sessions.trace_darwin import circuit_breaker_reason
 
-                    final_error = update.get("error")
-                    final_reason = update.get("termination_reason") or final_reason
-                    breaker_reason = circuit_breaker_reason(update)
+                        final_error = update.get("error")
+                        final_reason = update.get("termination_reason") or final_reason
+                        breaker_reason = circuit_breaker_reason(update)
+                    if update.get("edit_gate_finished"):
+                        break
     except DarwinStop as stop:
         host_stop = stop.reason
         final_error = stop.detail or None

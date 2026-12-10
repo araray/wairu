@@ -39,6 +39,7 @@ class DarwinCompletionCheck:
         self._on_checkpoint = on_checkpoint
         self._active_report: dict | None = None
         self._before_effect: Callable[[], Awaitable[None]] | None = None
+        self._confirm_candidate: Callable[[], Awaitable[None]] | None = None
         self._effect_admitted = False
         self._verifier = None
         self.report = {"status": "missing", "command_sha256": contract_digest({"command": arguments["command"]})}
@@ -81,6 +82,8 @@ class DarwinCompletionCheck:
         )
 
     async def admit_effect(self) -> None:
+        if self._confirm_candidate is not None:
+            await self._confirm_candidate()
         if not self._effect_admitted:
             if self._before_effect is not None:
                 await self._before_effect()
@@ -101,6 +104,7 @@ class DarwinCompletionCheck:
         self, tool_manager, session_id: str, *, iteration: int | None = None,
         before_effect: Callable[[], Awaitable[None]] | None = None,
         on_exit: Callable[[dict, str], Awaitable[None]] | None = None,
+        confirm_candidate: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         from llmcore.models import ToolCall
 
@@ -135,6 +139,7 @@ class DarwinCompletionCheck:
 
         self._active_report = report
         self._before_effect = before_effect
+        self._confirm_candidate = confirm_candidate
         self._effect_admitted = False
         report["status"] = "unconfirmed"
         token = shell_exit_receipt.set(settled)
@@ -149,6 +154,7 @@ class DarwinCompletionCheck:
             shell_exit_receipt.reset(token)
             self._active_report = None
             self._before_effect = None
+            self._confirm_candidate = None
         if iteration is None:
             return ""
         if self._on_checkpoint is not None:
@@ -158,6 +164,7 @@ class DarwinCompletionCheck:
     async def run_recorded(
         self, tool_manager, session_id: str, *, checkpoint: Callable[[dict], Awaitable[None]],
         tool_calls: list[dict], iteration: int | None = None,
+        confirm_candidate: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         """Save evidence before entering an effect and again at a native exit."""
         from wairu.sessions.darwin_stream import DarwinStop
@@ -187,6 +194,7 @@ class DarwinCompletionCheck:
 
         feedback = await self.run(
             tool_manager, session_id, iteration=iteration, before_effect=admit_effect, on_exit=record_exit,
+            **({"confirm_candidate": confirm_candidate} if confirm_candidate is not None else {}),
         )
         status = self.report if iteration is None else self.report["checkpoint"]
         if status["status"] == "unconfirmed" and pending:

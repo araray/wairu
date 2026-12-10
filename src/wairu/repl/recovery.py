@@ -546,6 +546,8 @@ class TurnRecovery:
             lines.append(f"Saved decision {decision['tool']} from model attempt {decision['attempt']} · before review.")
         if status.get("pending_shell_observation"):
             lines.append("Saved shell exit · ready to continue from its tool result.")
+        if gate := status.get("edit_gate"):
+            lines.append(f"Edit verifier {gate['status']} · {', '.join(gate['paths'])}.")
         if await asyncio.to_thread(coordinator.claimed):
             lines.append("The current terminal still owns this turn.")
         elif status["state"] == "completed":

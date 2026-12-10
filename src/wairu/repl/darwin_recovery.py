@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 
 from wairu.sessions.darwin_check import DarwinCompletionCheck
+from wairu.sessions.darwin_edit_gate import DarwinEditGate
 from wairu.sessions.darwin_headless import (
     DarwinHeadlessLimits,
     DarwinInteractiveHost,
@@ -47,6 +48,17 @@ async def start_recorded_darwin(
     cfg = session._wairu_config_section("darwin")
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {})}
+    paths = cfg.get("repl_finish_on_verified_edits", [])
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise ValueError("[wairu.darwin].repl_finish_on_verified_edits must be a list of workspace file paths.")
+    if paths:
+        from wairu.sessions.required_edits import prepare_edit_paths
+
+        if verifier is None:
+            raise ValueError("Set a required shell check for repl_finish_on_verified_edits.")
+        if getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot record native edits for verified delivery.")
+        paths = prepare_edit_paths(Path.cwd(), paths)
     snapshot_limits(darwin_config)
     if not darwin_model_calls_metered(manager):
         raise ValueError("The installed llmcore cannot record interactive Darwin model attempts.")
@@ -63,6 +75,7 @@ async def start_recorded_darwin(
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
             "options": options, "verifier_arguments": verifier.arguments if verifier else None,
             "max_model_attempts": limits.max_model_attempts if limits else None,
+            **({"verify_after_edits": paths} if paths else {}),
         }, route, limits.timeout_seconds if limits else None)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
@@ -79,7 +92,15 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
             latest.assert_can_resume(retry_provider_at)
         if latest.completed is not None:
             return _render(latest.completed)
+        if latest.opening.get("verify_after_edits"):
+            gate = DarwinEditGate(latest)
+            if await gate.close_from_pass():
+                if (payload := latest.recover_completion()) is not None:
+                    await latest.complete(payload)
+                    return _render(payload)
         if (payload := latest.recover_completion()) is not None:
+            if payload["termination_reason"] == "verified_edits":
+                raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
             await latest.complete(payload)
             return _render(payload)
         if session._llmcore is None:
@@ -124,6 +145,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 interactive=DarwinInteractiveHost(
                     manager, session._show_darwin_update, session._darwin_usage_tally,
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
+                    verifier_post_hook=getattr(session._hook_runner, "has_post_tool", False),
                 ),
                 **{key: opening["options"][key]
                    for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},

@@ -78,6 +78,7 @@ class DarwinRecording:
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
         self.native_effects: dict[str, dict] = {}
+        self.file_edit_receipts: dict[str, tuple[dict, str]] = {}
         self.reviewed_shell_commands: dict[str, str] = {}
         self.completed: dict | None = None
         self.abandoned = False
@@ -147,6 +148,9 @@ class DarwinRecording:
                     and isinstance(command := arguments.get("command"), str)
                     and effect.get("signature") == contract_digest({"tool": "run_command", "arguments": arguments})):
                 self.reviewed_shell_commands[effect["id"]] = contract_digest({"command": command})
+        if ((image := effect.get("file_edit")) and effect["state"] in ("succeeded", "failed")
+                and effect.get("evidence", {}).get("revision") == image["after"]):
+            self.file_edit_receipts[effect["id"]] = (image, effect["state"])
         self.native_effects[effect["id"]] = {
             **{key: effect[key] for key in ("id", "tool", "state")},
             "recovered": recovered,
@@ -201,6 +205,7 @@ class DarwinRecording:
         route = FlyDarwinRoute.from_extra(self.opening)
         latest = self.attempts.get(len(self.attempts))
         effect = self.extra.get("darwin_effect")
+        verifier = self.extra.get("edit_verdict") or {}
         return {
             "turn_id": self.writer.id, "engine": "darwin",
             "state": "abandoned" if self.abandoned else "open" if self.pending else "completed",
@@ -218,6 +223,9 @@ class DarwinRecording:
                if (observed := self.extra.get("pending_shell_observation")) else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
             "required_check": self.extra.get("check_report"),
+            **({"edit_gate": {"paths": paths, "status": verifier.get("report", {}).get("status", "waiting"),
+                             "candidate_sha256": verifier.get("candidate_sha256")}}
+               if (paths := self.opening.get("verify_after_edits")) else {}),
             "effect": {key: effect[key] for key in ("id", "tool", "state")} if effect else None,
             "native_effects_count": len(self.native_effects),
         }
