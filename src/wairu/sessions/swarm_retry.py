@@ -193,13 +193,17 @@ def can_restart_rejected_reader(roster: dict, member: dict) -> bool:
     )
 
 
-def needs_fresh_reader(roster: dict, member: dict) -> bool:
+def fresh_reader_reason(roster: dict, member: dict) -> str | None:
+    if not roster.get("worker_checkpoint") or member.get("worktree"):
+        return None
     state = (member.get("result") or {}).get("recovery_state")
-    return bool(
-        roster.get("worker_checkpoint") and not member.get("worktree")
-        and (state in {"worker_source_changed", "worker_read_unverifiable"}
-             or (state == "history_changed" and member.get("pending_buffered_reply")))
-    )
+    if state == "provider_retry_changed":
+        return "The original request input or provider configuration changed. Restart this read-only worker with its saved assignment."
+    if state == "history_changed" and member.get("pending_buffered_reply"):
+        return "The saved session differs from the original request. Restore that session or restart this read-only worker."
+    if state in {"worker_source_changed", "worker_read_unverifiable"}:
+        return "Saved reads need fresh evidence. Start a new child session."
+    return None
 
 
 def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):

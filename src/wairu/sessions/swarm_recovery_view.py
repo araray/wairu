@@ -34,7 +34,7 @@ from wairu.sessions.swarm_retry import (
     batch_retries,
     can_restart_rejected_reader,
     foreground_retry_mode,
-    needs_fresh_reader,
+    fresh_reader_reason,
     needs_replay_authority,
     retry_candidate,
     settled_missing_edit,
@@ -121,13 +121,9 @@ def _worker_action(roster, member, *, findings_required=False):
     pending = member.get("pending_guarded_reply")
     buffered_attempt = member.get("pending_buffered_reply")
     pending_buffered = False
-    if needs_fresh_reader(roster, member):
+    if restart_reason := fresh_reader_reason(roster, member):
         action = "restart"
-        reason = (
-            "The saved session differs from the original request. Restore that session or restart this read-only worker."
-            if result.get("recovery_state") == "history_changed"
-            else "Saved reads need fresh evidence. Start a new child session."
-        )
+        reason = restart_reason
     elif member.get("dispatch_state") == SAVED_ACCOUNTING_REPLY or result.get("recovery_state") == WORKER_ACCOUNTING_PENDING:
         action = "resume"
         reason = "The OpenRouter reply is saved. Resume to verify the original charge and recover the reply."
