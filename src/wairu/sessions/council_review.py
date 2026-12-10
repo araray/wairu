@@ -1050,14 +1050,10 @@ class CouncilReview:
         }
         if (self.writer and report["unconfirmed"]
                 and (self.opened.get("generation_policy") or {}).get("hold_read_timeouts")):
-            from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
-
-            first_pending = min(item["started_seq"] for item in report["unconfirmed"])
-            with self.writer.journal.transaction() as db:
-                outcomes = provider_outcomes_for_turn_in(db, self.council_id, council=True, after_attempt=first_pending - 1)
+            timed_out = self.read_timeout_starts(report["unconfirmed"])
             for item in report["unconfirmed"]:
-                if (failure := outcomes.get(item["started_seq"], {}).get("failure")) == READ_TRANSPORT_TIMEOUT:
-                    item["failure"] = failure
+                if item["started_seq"] in timed_out:
+                    item["failure"] = READ_TRANSPORT_TIMEOUT
         if retry := self.undispatched_retry:
             report["authorized_retry"] = retry
         if active is not None:
@@ -1296,8 +1292,21 @@ class CouncilReview:
         last = self.events[-1]
         body = last["body"]
         if last["kind"] == "owner.retry_authorized" and body.get("selected_request"):
-            return {"through_seq": body["through_seq"], "request": body["requests"][0]}
+            return {"through_seq": body["through_seq"], "request": body["requests"][0],
+                    **({"http_read_timeout": body["http_read_timeout"]} if "http_read_timeout" in body else {})}
         return None
+
+    def read_timeout_starts(self, requests):
+        from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
+
+        starts = {item["started_seq"] for item in requests if item["role"] == "seat"}
+        if not starts or self.writer is None:
+            return set()
+        with self.writer.journal.transaction() as db:
+            outcomes = provider_outcomes_for_turn_in(
+                db, self.council_id, council=True, after_attempt=min(starts) - 1,
+            )
+        return {start for start in starts if outcomes.get(start, {}).get("failure") == READ_TRANSPORT_TIMEOUT}
 
     def attempt_numbers(self) -> dict[tuple[str, str | None], int]:
         numbers = {}
@@ -1347,11 +1356,14 @@ class CouncilReview:
 
     async def authorize_retry(
         self, writer: JournalWriter, intent: dict | None, cursor: int | None, request: int | None = None,
+        *, http_read_timeout: int | None = None,
     ) -> tuple[str, str | None] | None:
         from wairu.sessions.openrouter_recovery import COUNCIL_PHASE_RETRY, council_phase_retry
 
         pending = self.unconfirmed()
         if cursor is None:
+            if (self.undispatched_retry or {}).get("http_read_timeout"):
+                raise ValueError("Resume the recorded read timeout retry with its original cursor and selected request")
             if request is not None:
                 raise ValueError("--retry-request requires --retry-unknown-at")
             if pending:
@@ -1371,6 +1383,8 @@ class CouncilReview:
             if event["kind"] == "owner.retry_authorized" and event["body"]["through_seq"] == cursor:
                 if event["body"].get("selected_request") != request:
                     raise ValueError("Retry selection changed. Inspect the new cursor.")
+                if http_read_timeout is not None and event["body"].get("http_read_timeout") != http_read_timeout:
+                    raise ValueError("Retry read timeout changed. Use the timeout from the recorded retry.")
                 if request is not None:
                     if event["seq"] != writer.tail:
                         raise ValueError("Stale retry cursor. Inspect the current outcome before retrying.")
@@ -1383,6 +1397,13 @@ class CouncilReview:
                 return
         if cursor != writer.tail or not pending:
             raise ValueError("Stale retry cursor or no unconfirmed requests")
+        if http_read_timeout is not None and (
+            type(http_read_timeout) is not int or not 0 < http_read_timeout <= 2**31 - 1
+            or not (self.opened.get("generation_policy") or {}).get("hold_read_timeouts")
+            or request is None
+            or request not in await asyncio.to_thread(self.read_timeout_starts, pending)
+        ):
+            raise ValueError("A retry read timeout requires a selected seat with a recorded provider read timeout")
         if request is not None:
             phase = await asyncio.to_thread(council_phase_retry, self, pending, request, cursor)
             if phase:
@@ -1404,6 +1425,8 @@ class CouncilReview:
         }
         if request is not None:
             body["selected_request"] = request
+        if http_read_timeout is not None:
+            body["http_read_timeout"] = http_read_timeout
         if active := self.active_boundary():
             body.update(round=active["round"], brief_revision=active["brief_revision"])
         await writer.record(f"retry-{cursor}", "owner.retry_authorized", body)

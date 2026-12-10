@@ -108,12 +108,14 @@ def test_retry_ballots_keeps_cited_vote_and_dispatches_only_the_replacement(tmp_
         assert invoke(*args) == recovered and len(script.requests) == 3 and not script.failures
 
 
-def test_council_retries_only_the_seat_that_timed_out_reading_the_provider(tmp_path):
+@pytest.mark.parametrize("override_timeout", [False, True])
+def test_council_retries_only_the_seat_that_timed_out_reading_the_provider(tmp_path, override_timeout):
     from types import SimpleNamespace
 
     from wairu.cli.commands.council import format_memo
 
     slow, fast = "gpuai/qwen3.8-flash", "gpuai/gpt-oss-120b"
+    adapter = "vllm" if override_timeout else "gpuai"
     recovered = Event()
     ballot = json.dumps({
         "choice": "A", "rationale": "Evidence supports A.", "strongest_objection": "A has a cost.",
@@ -121,7 +123,7 @@ def test_council_retries_only_the_seat_that_timed_out_reading_the_provider(tmp_p
     })
 
     def delayed_ballot():
-        recovered.wait(6)
+        recovered.wait(2.5 if override_timeout else 6)
         return ballot
 
     def answer(body):
@@ -133,10 +135,11 @@ def test_council_retries_only_the_seat_that_timed_out_reading_the_provider(tmp_p
         env["GPUAI_API_KEY"] = replacement.KEY
         profile = tmp_path / "gpuai.toml"
         profile.write_text(
-            '[llmcore]\ndefault_provider="gpuai"\n'
+            '[llmcore]\ndefault_provider="gpuai"\nprovider_retry_max_attempts=1\n'
             + "".join(
-                f'[providers.{name}]\ntype="gpuai"\nbase_url="{endpoint}/v1"\n'
+                f'[providers.{name}]\ntype="{adapter}"\nbase_url="{endpoint}/v1"\n'
                 f'default_model="{model}"\ntransport="httpx"\ntimeout=1\nmax_retries=0\n'
+                + ('fallback_context_length=32768\n' if override_timeout else '')
                 for name, model in (("gpuai", slow), ("peer", fast))
             )
             + '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
@@ -172,21 +175,59 @@ def test_council_retries_only_the_seat_that_timed_out_reading_the_provider(tmp_p
         assert not any(event["kind"] == "round.sealed" for event in state["events"])
         assert sorted(row["body"]["model"] for row in script.requests) == sorted([fast, slow])
 
-        recovered.set()
+        if not override_timeout:
+            recovered.set()
         observe = invoke("resume", identifier)
         assert observe.returncode != 0 and "unconfirmed outcome" in observe.stderr, observe.stderr
         selected = ["--retry-request", str(pending["started_seq"])]
         stale = invoke("resume", identifier, "--retry-unknown-at", str(state["through_seq"] - 1), *selected)
         assert stale.returncode != 0 and len(script.requests) == 2, (stale.stdout, stale.stderr)
 
-        resume = invoke("resume", identifier, "--retry-unknown-at", str(state["through_seq"]), *selected)
+        command = ("resume", identifier, "--retry-unknown-at", str(state["through_seq"]), *selected)
+        if override_timeout:
+            missing_cursor = invoke("resume", identifier, "--retry-read-timeout", "8")
+            assert missing_cursor.returncode == 2 and "--retry-request" in missing_cursor.stderr
+            assert len(script.requests) == 2
+
+            cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.council_review import CouncilReview
+
+original = CouncilReview.authorize_retry
+async def stop_after_authorization(self, *args, **kwargs):
+    await original(self, *args, **kwargs)
+    os._exit(74)
+
+CouncilReview.authorize_retry = stop_after_authorization
+main()
+"""
+            code, expired, out, err = replacement.invoke(
+                sys.executable, ["-I", "-B", "-c", cut, "--config", str(profile), "council",
+                                 *command, "--retry-read-timeout", "8"], env, tmp_path, 30,
+            )
+            assert code == 74 and not expired and len(script.requests) == 2, (out, err, script.failures)
+            waiting = json.loads(invoke("show", identifier).stdout)
+            assert waiting["authorized_retry"]["http_read_timeout"] == 8
+            assert "--retry-read-timeout 8" in format_memo(waiting)
+            changed = invoke(*command, "--retry-read-timeout", "7")
+            assert changed.returncode == 2 and "read timeout" in changed.stderr
+            assert len(script.requests) == 2
+
+        resume = invoke(*command)
         assert resume.returncode == 0, (resume.stdout, resume.stderr, script.failures)
         final = json.loads(resume.stdout)
         assert final["recommendation"] == "A"
         assert all(row["status"] == "voted" for row in final["seats"])
         assert [row["body"]["model"] for row in script.requests].count(fast) == 1
         original, retry = [row["body"] for row in script.requests if row["body"]["model"] == slow]
-        assert retry["messages"] == original["messages"]
+        assert retry == original
+        if override_timeout:
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            events = journal.events(str(tmp_path), "council", identifier)
+            [retry_start] = [event["body"] for event in events if event["kind"] == "seat.started"
+                             and event["body"].get("attempt") == 2]
+            assert retry_start["http_read_timeout"] == 8
         assert not script.failures
 
 

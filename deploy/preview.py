@@ -36,7 +36,7 @@ SOURCES = {
     "avui": Source("5ccfccd065758a47a5c83e4a8c344b61dedfb4bc", "python"),
     "confy": Source("fe2f29b56cea17dddedd726e2383b29332546d34"),
     "grimoire": Source("f140f596e30f568f9b7987edfdd51d7a072e7bcd"),
-    "llmcore": Source("1e211c3cf6cfe4c434f64e6eeb32372e303ea191",
+    "llmcore": Source("6db6fa9f2b70539915967ec18c4fa70dd5f75155",
                       extras="anthropic,chromadb,kimi,openai,openrouter,sandbox-docker"),
     "semantiscan": Source("749e694b86af02d4601b15eb3875769422edc5ad"),
     "wairu": Source("HEAD", extras="acp,index-evidence,mcp"),

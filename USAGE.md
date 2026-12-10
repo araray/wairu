@@ -6026,8 +6026,14 @@ timeout. Wairu records the Council and keeps any completed votes. Use
 wairu council resume ID --retry-unknown-at CURSOR --retry-request STARTED_SEQ
 ```
 
-This resends one request to its saved model and route. The provider may
-charge for the original request and the retry. Set `hold_read_timeouts = true`
+For a pinned route with per-request read-timeout support, add
+`--retry-read-timeout SECONDS` to that command. Wairu records the override
+before dispatch and sends one HTTP request with the original model,
+prompt and output options. The seat deadline still applies. If the
+process stops after authorization, `council show` displays the saved
+command. The provider may charge for both attempts.
+
+Set `hold_read_timeouts = true`
 under `[wairu.council]` to enable it for eligible Councils in that profile.
 Use `--seal-read-timeouts` to disable it for a new run.
 

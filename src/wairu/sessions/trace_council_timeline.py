@@ -162,6 +162,8 @@ class CouncilTimeline:
                 at, prior = retry
                 key = "queue_recovery_sequence" if self.entries[at]["kind"] == "owner.queue_recovered" else "retry_sequence"
                 entry[key], entry["prior_start_sequence"] = at, prior
+                if (timeout := self.entries[at].get("http_read_timeout")) is not None and body.get("http_read_timeout") == timeout:
+                    entry["http_read_timeout"] = timeout
             self.starts[scope] = sequence
             return
         if phase == "returned" and (start := self.starts.get(scope)) is not None:
@@ -272,6 +274,8 @@ class CouncilTimeline:
         if kind in {"owner.decided", "owner.pause_resolved"}:
             self.owner_boundaries[(entry.get("round"), entry.get("brief_revision"))] = sequence
         if kind in {"owner.retry_authorized", "owner.pause_resolved", "owner.queue_recovered"}:
+            if kind == "owner.retry_authorized" and _positive(timeout := body.get("http_read_timeout")):
+                entry["http_read_timeout"] = timeout
             for pending in body.get("requests", ()):
                 self._authorize(entry, pending)
 

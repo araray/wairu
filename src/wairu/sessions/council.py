@@ -1194,6 +1194,7 @@ async def _ask(
     provider_capture=None,
     started_at: int | None = None,
     response_format: dict | None = None,
+    http_read_timeout: int | None = None,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
     deadline = asyncio.timeout(seat_seconds)
@@ -1284,6 +1285,7 @@ async def _ask(
                 **({"stream": True} if guarded_stream else {}),
                 **({"request_schedule": schedule} if schedule else {}),
                 **({"expected_destinations": destinations} if destinations and guard is not None else {}),
+                **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
                 **observation,
             )
             if (seat.openrouter_quote and type(started_at) is int
@@ -1716,6 +1718,7 @@ async def deliberate(
     intent: dict | None = None,
     retry_unknown_at: int | None = None,
     retry_request: int | None = None,
+    retry_read_timeout: int | None = None,
     source_packet: dict | None = None,
     source_refresh: dict | None = None,
     expected_roster: str | None = None,
@@ -2177,7 +2180,7 @@ async def deliberate(
                     order=order, knowledge=knowledge, guarded_stream=guarded_stream, quorum=quorum,
                     evidence_requests=evidence_requests, decision_method=decision_method,
                     decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
-                    bind_destinations=True if binding_required else (None if expected_roster or ballot_retry else False),
+                    bind_destinations=True if binding_required else (None if expected_roster or ballot_retry or hold_read_timeouts else False),
                     expected=expected_roster, live_efforts=live_efforts, require_citations=require_citations,
                     max_parallel=max_parallel, required_rationale=required_rationale, carried_seats=retry_ballots,
                 )
@@ -2197,7 +2200,7 @@ async def deliberate(
                 llm, [seat for seat in seats if seat.name in review_seats], facilitator if not source_refresh else None,
             )
             optional_destination = (
-                None if previous is None and recorded_rounds and not pause_between_rounds
+                None if previous is None and ((recorded_rounds and not pause_between_rounds) or hold_read_timeouts)
                 and callable(getattr(llm, "preview_chat_destination", None)) else False
             )
             pinned = [
@@ -2241,6 +2244,7 @@ async def deliberate(
     prior_agenda_sequence = None
     attempts = {}
     retry_target = None
+    retry_timeout = None
     previous_records = []
     if previous and intent:
         seal = previous.seals[-1]["body"]
@@ -2305,7 +2309,23 @@ async def deliberate(
                 "owner.pause_resolved", number=first_round, revision=revision, journal_seq=writer.tail,
             )
         tail = writer.tail
-        retry_target = await previous.authorize_retry(writer, intent, retry_unknown_at, retry_request)
+        pending_retry = previous.undispatched_retry or {}
+        saved_timeout = pending_retry.get("http_read_timeout")
+        if retry_read_timeout is not None or saved_timeout is not None:
+            pending = next(
+                (request for request in previous.unconfirmed() if request["started_seq"] == retry_request),
+                pending_retry.get("request"),
+            )
+            selected = next((seat for seat in seats if pending and seat.name == pending["seat"]), None)
+            if (not hold_read_timeouts or selected is None or not selected.destination_bindings()
+                    or selected.effort is not None
+                    or getattr(llm.get_provider(selected.instance), "supports_chat_read_timeout", False) is not True):
+                raise ValueError("A retry read timeout requires a pinned direct seat with HTTP read-timeout support")
+        retry_target = await previous.authorize_retry(
+            writer, intent, retry_unknown_at, retry_request, http_read_timeout=retry_read_timeout,
+        )
+        if retry_target:
+            retry_timeout = (previous.undispatched_retry or {}).get("http_read_timeout")
         if trace and writer.tail != tail:
             trace.council_event(
                 previous.events[-1]["kind"],
@@ -2743,6 +2763,7 @@ async def deliberate(
         async with limit:
             attempt = attempts.get(("seat", seat.name), 1)
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
+            http_read_timeout = retry_timeout if number == first_round and retry_target == ("seat", seat.name) else None
             hosted = seat.engine == "darwin"
             hosted_managed = hosted and bool(seat.openrouter_quote)
             pins = []
@@ -2794,6 +2815,7 @@ async def deliberate(
                                 and not (seat.pool or seat.openrouter_quote or hosted or memory))
             opening = {
                 "round": number, "seat": seat.name, "requested": seat.target, "brief_sha256": brief_digest,
+                **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
                 **({"peer_ballots": peer_ballots} if peer_ballots is not None else {}),
                 **({"voting_order_sequence": voting_order_sequence} if voting_order_sequence is not None else {}),
                 **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote or hosted or retain_reply else {}),
@@ -2907,6 +2929,7 @@ async def deliberate(
                                     writer, number - 1, source, start_kind=start_kind,
                                 ) if writer else None),
                                 started_at=source if writer else None, response_format=schema,
+                                http_read_timeout=http_read_timeout,
                                 trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                                              "attempt": attempt, "seat": ordinals[seat.name],
                                              **({"phase_sequence": source} if hosted else {})},

@@ -1871,6 +1871,7 @@ async def resume_options(
     pause_seq: int | None = None,
     reuse_late_ballots: bool = False,
     retry_request: int | None = None,
+    retry_read_timeout: int | None = None,
     review_unknown: bool = False,
     parent_turn: str | None = None,
     session=None,
@@ -1880,6 +1881,8 @@ async def resume_options(
     """Recover the already admitted round, preserving every sealed owner boundary."""
     if retry_request is not None and (retry_unknown_at is None or pause_seq is not None):
         raise ValueError("--retry-request requires --retry-unknown-at and a resume without --pause-seq")
+    if retry_read_timeout is not None and retry_request is None:
+        raise ValueError("--retry-read-timeout requires --retry-request and --retry-unknown-at")
     if reuse_late_ballots and pause_seq is None:
         raise ValueError("--reuse-late-ballots requires the observed --pause-seq")
     trace_options = {"trace_context": trace_context, "trace_http": trace_http, "trace_http_bodies": trace_http_bodies}
@@ -1916,7 +1919,8 @@ async def resume_options(
     )
     return await _continue_council(
         council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control,
-        **trace_options, pinned_writer=writer, retry_request=retry_request, review_unknown=review_unknown,
+        **trace_options, pinned_writer=writer, retry_request=retry_request,
+        retry_read_timeout=retry_read_timeout, review_unknown=review_unknown,
         headless_parent_turn=parent_turn,
     )
 
@@ -1963,7 +1967,7 @@ async def _close_council(
 async def _continue_council(
     council_id, intent, retry_unknown_at, trace_file, session, config, control=None, *,
     trace_context=False, trace_http=False, trace_http_bodies=None, pinned_writer=None, retry_request=None,
-    review_unknown=False, headless_parent_turn=None,
+    retry_read_timeout=None, review_unknown=False, headless_parent_turn=None,
 ):
     if trace_context and trace_file is None:
         raise ValueError("--trace-context requires --trace-file")
@@ -2178,6 +2182,7 @@ async def _continue_council(
                 intent=intent,
                 retry_unknown_at=retry_unknown_at,
                 retry_request=retry_request,
+                retry_read_timeout=retry_read_timeout,
                 expected_roster=(opened["roster_preview"]["sha256"]
                                  if saved.profiled_worktree or saved.finding_owned or private_call else None),
                 **({"private_call": private_call} if private_call else {}),
@@ -2246,6 +2251,10 @@ def resume(
     retry_request: int | None = typer.Option(
         None, "--retry-request", min=1, metavar="STARTED_SEQ",
         help="Retry the unconfirmed seat or managed Darwin phase with this start sequence.",
+    ),
+    retry_read_timeout: int | None = typer.Option(
+        None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",
+        help="Override the HTTP read timeout for one pinned Lite seat that timed out reading.",
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
@@ -2978,6 +2987,9 @@ def format_memo(report: dict) -> str:
                 command.extend(("--retry-unknown-at", str(receipt["through_seq"]),
                                 "--retry-request", str(selected)))
                 lines.append(f"Request #{selected} · retry authorized, dispatch pending")
+                if timeout := receipt.get("http_read_timeout"):
+                    lines.append(f"Retry HTTP read timeout · {timeout}s")
+                    command.extend(("--retry-read-timeout", str(timeout)))
             elif report.get("unconfirmed") and not saved_replies:
                 pending = report["unconfirmed"]
                 phase = pending[0].get("phase") if len(pending) == 1 else None
