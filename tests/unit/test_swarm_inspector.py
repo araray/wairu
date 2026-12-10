@@ -634,6 +634,31 @@ def test_failed_operator_writer_can_recover_the_checked_snapshot_as_an_alternati
     assert worker["action"] == "resume" and worker["checked_draft"]["edit_receipt"] == 17
     assert "Saved check failed" in swarm_recovery_view.format_swarm_recovery(report)
 
+    member["agent_id"] = "writer"
+    member["result"].update(transcript=["saved conversation"], failed_draft={"failure": {"run": check_run}})
+    member["messages"] = [{"sequence": 9, "state": "parked", "attempts": []}]
+    monkeypatch.setattr(swarm_recovery_view, "operator_manifest",
+                        lambda *_: {"operator_submission": {"version": 4}})
+    report = read(journal, workspace, batch)
+    assert report["workers"][0]["parked_instructions"] == [9]
+    assert report["choices"][:2] == [resume, recover]
+    assert report["choices"][2] == {
+        "action": "withdraw", "members": [1], "sequence": 9, "retry_unknown": False,
+        "command": f"wairu swarm withdraw {batch} 9 --member 1 --generation 1 --parent owner",
+    }
+    assert "Parked instructions #9 block follow-up" in swarm_recovery_view.format_swarm_recovery(report)
+    message = member["messages"][0]
+    message["source"] = {"kind": "peer"}
+    assert read(journal, workspace, batch)["choices"] == [resume, recover]
+    del message["source"]
+    message.update(state="unconfirmed", attempts=[{"generation": 1, "state": "unconfirmed"}])
+    unknown, retained_choice = read(journal, workspace, batch)["choices"]
+    assert unknown["action"] == "resume" and unknown["retry_unknown"]
+    assert retained_choice == recover
+    message.update(state="withdrawn", attempts=[])
+    assert read(journal, workspace, batch)["choices"][0]["action"] == "follow"
+    member["result"] = {"error": "Maximum iterations exceeded"}
+
     def unavailable(*args, **kwargs):
         raise ValueError("The original worker has an unresolved native effect")
 

@@ -218,6 +218,20 @@ def _can_check_saved_reply(worker):
     return bool(worker.get("pending_guarded_reply") or worker.get("pending_buffered_reply"))
 
 
+def _parked_writer_instructions(member):
+    from wairu.sessions.swarm_follow_up import can_follow_review
+
+    pending = [message for message in member.get("messages", ()) if message["state"] not in ("delivered", "withdrawn")]
+    if (not pending or not (member.get("result") or {}).get("failed_draft")
+            or not member.get("agent_id")
+            or not can_follow_review({**member, "messages": ()}, allow_failed_draft=True)):
+        return []
+    if any(message["state"] != "parked" or message.get("attempts")
+           or message.get("source") or message.get("wake_id") for message in pending):
+        return []
+    return [message["sequence"] for message in pending]
+
+
 def _checked_draft_recovery(journal, workspace, batch, member, worker):
     from wairu.sessions.swarm_draft_recovery import recover_checked_draft
 
@@ -301,7 +315,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                 blockers.append("parent_inactive")
     if operation is None and not any(code in blockers for code in {"tower", "delegated", "workflow", "goal"}):
         blockers.append("owner_unavailable")
-    choices, alternate_drafts = [], []
+    choices, alternate_drafts, withdrawals = [], [], []
     if "coordinator_active" not in blockers:
         for worker in workers:
             member = roster["members"][worker["ordinal"] - 1]
@@ -314,6 +328,17 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
             if (member.get("draft_check") and (context_stop or failed_writer)
                     and (choice := _checked_draft_recovery(journal, workspace, batch, member, worker))):
                 (choices if worker["action"] == "recover_draft" else alternate_drafts).append(choice)
+            if failed_writer and not blockers and (sequences := _parked_writer_instructions(member)):
+                if opening is None:
+                    opening = operator_manifest(journal, workspace, batch)
+                marker = (opening or {}).get("operator_submission")
+                if marker and marker["version"] != 2:
+                    worker["parked_instructions"] = sequences
+                    for sequence in sequences:
+                        command = (f"wairu swarm withdraw {batch} {sequence} --member {worker['ordinal']} "
+                                   f"--generation {generation} --parent {shlex.quote(owner)}")
+                        withdrawals.append({"action": "withdraw", "members": [worker["ordinal"]],
+                                            "sequence": sequence, "retry_unknown": False, "command": command})
     if operation and not blockers:
         def command_for(ordinals, fresh, unknown):
             if headless_parent:
@@ -361,7 +386,8 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                                    "command": f"{'wairu-next' if headless_parent else 'wairu run'} --resume-turn {parent_turn}"})
     return {
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
-        "through_seq": cursor, "blockers": blockers, "workers": workers, "choices": choices + alternate_drafts,
+        "through_seq": cursor, "blockers": blockers, "workers": workers,
+        "choices": choices + alternate_drafts + withdrawals,
         **({"parent_turn": parent_turn} if parent_turn else {}),
         **({"parent_surface": "headless"} if headless_parent else {}),
     }
@@ -378,6 +404,9 @@ def format_swarm_recovery(report: dict) -> str:
         unknown = " · another provider charge is possible" if worker.get("retry_unknown") else ""
         lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{pending}{unknown}")
         lines.append(f"  {worker['reason']}")
+        if sequences := worker.get("parked_instructions"):
+            receipts = ", ".join(f"#{sequence}" for sequence in sequences)
+            lines.append(f"  Parked instructions {receipts} block follow-up with the saved writer.")
         if command := worker.get("inspect_rejection"):
             lines.append(f"  {command}")
         if command := worker.get("inspect_context"):
@@ -397,6 +426,8 @@ def format_swarm_recovery(report: dict) -> str:
             lines.append("Replace <instruction> with a quoted instruction for the saved worker.")
         elif choice["action"] == "recover_draft":
             lines.append("Replace <path> with a new managed worktree path for the checked revision.")
+        elif choice["action"] == "withdraw":
+            lines.append("Withdraw this unsent instruction only if you intend to discard it. Refresh recovery to follow up.")
         elif pending_members.intersection(choice["members"]):
             lines.append("Authorize another provider request and possible charge." if choice["retry_unknown"]
                          else "Resume to check for the saved reply without authorizing another send.")

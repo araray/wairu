@@ -3915,6 +3915,13 @@ check for the latest edit, the report can offer its verdict and the exact
 worktree path to recover the checked revision. This reuses the recorded
 check and leaves the original checkout available.
 
+A parked operator instruction can block a follow-up with the original
+writer. When those unsent instructions can be withdrawn, recovery lists
+their receipt numbers and the exact `swarm withdraw` commands. Withdraw
+only the instructions you intend to discard, then refresh recovery to
+open a follow-up with the same writer and its saved check. Withdrawal
+retains the instruction and its disposition in the journal.
+
 Add `--worktree NEW_DIRECTORY` to provision a clean assignment at that exact
 draft. The original batch must be idle and the selected writer must have no
 unresolved native effect. The latest-draft shortcut also requires every
