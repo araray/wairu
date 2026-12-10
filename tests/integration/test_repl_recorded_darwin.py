@@ -371,3 +371,135 @@ main()
             assert peer.process.wait(timeout=10) == 0
         assert not provider.failures
     assert guard_log.read_text().splitlines() == ["patch_file"]
+
+
+@pytest.mark.parametrize("boundary", [
+    "provider-response", "waiting", "denied", "directory-changed", "admitted", "settled", "filtered-exit",
+])
+def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    barrier, ledger, guard_log = (tmp_path / name for name in ("cut", "runs", "guards"))
+    fixture = workspace / "job.py"
+    secret_marker = "--token synthetic-credential-do-not-save"
+    diagnostic = "RECOVERED_CHECK_FAILURE"
+    fixture.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as file: print(Path.cwd(), file=file)\n"
+        f"print({(secret_marker if boundary == 'filtered-exit' else diagnostic)!r}, file=sys.stderr)\n"
+        "raise SystemExit(7)\n"
+    )
+    guard = tmp_path / "guard.py"
+    guard.write_text(f"from pathlib import Path\nwith Path({str(guard_log)!r}).open('a') as file: print('guard', file=file)\n")
+    command = f"{shlex.quote(sys.executable)} -B job.py"
+    arguments = {"command": command, "timeout": 11, "output_tail_lines": 2}
+    condition = {
+        "provider-response": 'bool(extra.get("pending_native_decision")) and "darwin_model_attempts" in extra',
+        "denied": '(extra.get("pending_approval") or {}).get("decision") == "denied"',
+        "admitted": '(extra.get("darwin_effect") or {}).get("state") == "started"',
+        "settled": '(extra.get("darwin_effect") or {}).get("state") == "failed"',
+        "filtered-exit": '(extra.get("darwin_effect") or {}).get("state") == "failed"',
+    }.get(boundary)
+    first = [str(entry)]
+    if condition:
+        first = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+checkpoint = DarwinRecording.checkpoint
+async def pause(self, *, extra, **kwargs):
+    await checkpoint(self, extra=extra, **kwargs)
+    if {condition}:
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(35)
+DarwinRecording.checkpoint = pause
+main()
+"""]
+    provider = Script()
+    proposals = []
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            assert not proposals
+            return "1. Run the requested local check.\n2. Report its observed outcome."
+        if not proposals:
+            proposals.append("native")
+            return "shell-provider-call", "run_command", arguments
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+        if boundary in ("settled", "filtered-exit"):
+            assert "exit_code=7" in messages
+            assert (diagnostic in messages) == (boundary == "settled")
+            assert secret_marker not in messages
+        return "Final Answer: Shell turn settled."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+                           + "\n[wairu.hooks]\npre_tool = "
+                           + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "shell-recovery"]
+        with Peer([*first, *options], env, workspace, 50, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Run the requested ordinary local check once and report the outcome.\r")
+            if boundary != "provider-response":
+                peer.terminal(b"/allow 1")
+                peer.terminal(b"working_directory")
+                if boundary in ("admitted", "settled", "filtered-exit"):
+                    peer.send(b"/allow 1\r")
+                elif boundary == "denied":
+                    peer.send(b"/deny 1\r")
+            if condition:
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert barrier.is_file()
+            assert ledger.exists() == (boundary in ("settled", "filtered-exit"))
+            assert guard_log.exists() == (boundary != "provider-response")
+            peer.kill()
+        before = len(provider.requests)
+        assert proposals == ["native"] and before == 2
+        if boundary == "directory-changed":
+            workspace.rename(tmp_path / "prior-checkout")
+            workspace.mkdir()
+        with Peer([str(entry), *options], env, workspace, 50, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            if boundary == "provider-response":
+                peer.terminal(b"Saved decision run_command from model attempt 2")
+            elif boundary in ("waiting", "directory-changed", "denied"):
+                peer.terminal(b"Saved proposal run_command")
+            else:
+                peer.terminal(b"Last native effect run_command")
+            peer.send(b"/resume-turn\r")
+            if boundary in ("provider-response", "waiting"):
+                peer.terminal(b"/allow 1")
+                peer.terminal(b"working_directory")
+                assert len(provider.requests) == before and not ledger.exists()
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"Shell turn settled.")
+            elif boundary in ("denied", "settled", "filtered-exit"):
+                assert peer.terminal(b"Shell turn settled.", b"/allow 1") == b"Shell turn settled."
+            else:
+                marker = b"The saved shell review is stale" if boundary == "directory-changed" else b"has an unknown outcome"
+                peer.terminal(marker)
+                assert len(provider.requests) == before and not ledger.exists()
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert not provider.failures
+    assert guard_log.read_text().splitlines() == ["guard"]
+    if boundary in ("provider-response", "waiting", "settled", "filtered-exit"):
+        assert ledger.read_text().splitlines() == [str(workspace)]
+    else:
+        assert not ledger.exists()

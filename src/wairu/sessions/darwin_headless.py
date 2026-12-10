@@ -46,6 +46,7 @@ import math
 import time
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
@@ -275,11 +276,17 @@ async def run_headless_darwin_turn(
         ]})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
+        checkpoint_limits = snapshot_limits(recording.opening["darwin_config"])
+        safe_shell_text = None
+        if interactive is not None:
+            from wairu.sessions.saved_commands import shell_evidence_allowed
+
+            safe_shell_text = partial(shell_evidence_allowed, llmcore)
         effects = DarwinEffectCheckpoint(
             recording, Path(recording.writer.workspace), session_id,
             turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
+            safe_shell_text=safe_shell_text, shell_feedback_chars=checkpoint_limits["max_observation_chars"],
         )
-        checkpoint_limits = snapshot_limits(recording.opening["darwin_config"])
         if interactive is not None:
             cycle = cognitive_cycle_of(manager)
             supports_act_resume = getattr(cycle, "supports_act_resume", False) is True
@@ -289,7 +296,7 @@ async def run_headless_darwin_turn(
             if earlier.get("pending_native_decision") and not (supports_act_resume and supports_decision_resume):
                 raise DarwinUnavailable("The installed llmcore cannot reopen the saved Darwin decision.")
             if supports_act_resume:
-                from wairu.sessions.darwin_approval import DarwinApprovalRecorder
+                from wairu.sessions.darwin_approval import DarwinApprovalRecorder, recorded_local_shell
 
                 native_tools = ()
                 if supports_decision_resume:
@@ -297,7 +304,11 @@ async def run_headless_darwin_turn(
 
                     native_tools = tuple(tool.name for tool in tools
                                          if local_edit(tool) and darwin_tool_metadata(tool)["requires_approval"])
-                approvals = DarwinApprovalRecorder(recording, checkpoint_limits, native_tools=native_tools)
+                shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if supports_decision_resume else None
+                approvals = DarwinApprovalRecorder(
+                    recording, checkpoint_limits, native_tools=native_tools,
+                    shell=shell, safe_shell_text=safe_shell_text,
+                )
                 act_resume = approvals.saved_action()
                 decision_resume = approvals.saved_decision()
         if "runtime" not in earlier:

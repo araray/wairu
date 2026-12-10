@@ -1012,7 +1012,15 @@ async def prepare_darwin_file_approval(name, arguments, preview) -> str | None:
     return await usage.approvals.prepare(state, name, arguments, preview)
 
 
-async def deny_darwin_file_approval(name, arguments) -> None:
+async def prepare_darwin_shell_approval(tool, arguments):
+    usage = _usage_observer.get()
+    if (usage is None or usage.approvals is None or tool.name != "run_command"
+            or (usage.required_check is not None and usage.required_check.active)):
+        return None, None
+    return await usage.approvals.prepare_shell(_workspace_state.get(), tool, arguments)
+
+
+async def deny_darwin_tool_approval(name, arguments) -> None:
     usage = _usage_observer.get()
     if usage is not None and usage.approvals is not None:
         await usage.approvals.deny(_workspace_state.get(), name, arguments)
@@ -1265,14 +1273,18 @@ def build_darwin_tool_handler(
         if active_check is not None:
             await active_check.admit_effect()
         receipt = None
+        shell_cwd = None
         if effects is not None:
             tool_hooks = runner is not None and (getattr(runner, "has_pre_tool", False)
                                                 or getattr(runner, "has_post_tool", False))
             # Recorded hooks establish the order: the pre-hook settled before
             # the preview and the post-hook starts after the native receipt.
+            if approvals is not None:
+                shell_cwd = approvals.shell_dispatch_cwd(tool_def, arguments)
             receipt = await effects.begin(
                 name, arguments, None if tool_hooks and hook_checkpoint is None else preview,
                 **({"closes_approval": True} if approvals is not None and approvals.pending else {}),
+                **({"reviewed_shell": True} if shell_cwd is not None else {}),
             )
         if active is not None:
             active.effect_started = True
@@ -1280,15 +1292,18 @@ def build_darwin_tool_handler(
         try:
             with read_path_hint_scope(tool_argument_feedback):
                 if receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
-                    from wairu.plugins.builtin.shell import shell_exit_receipt
+                    from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt
 
                     async def record_exit(payload: dict) -> None:
                         await effects.observe_shell_exit(receipt, payload)
 
                     token = shell_exit_receipt.set(record_exit)
+                    cwd_token = shell_execution_cwd.set(shell_cwd) if shell_cwd is not None else None
                     try:
                         result = await execute_tool(tool_def, execution_arguments)
                     finally:
+                        if cwd_token is not None:
+                            shell_execution_cwd.reset(cwd_token)
                         shell_exit_receipt.reset(token)
                 else:
                     result = await execute_tool(tool_def, execution_arguments)

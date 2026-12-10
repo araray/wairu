@@ -66,12 +66,15 @@ class DarwinEffectCheckpoint:
     def __init__(
         self, manager: Any, workspace: Path, session_id: str, *,
         turn_id: str | None = None, record_tool_hooks: bool = False,
+        safe_shell_text=None, shell_feedback_chars: int = 0,
     ):
         self._manager = manager
         self.workspace = str(workspace.resolve())
         self.session_id = session_id
         self.turn_id = turn_id
         self.record_tool_hooks = record_tool_hooks
+        self._safe_shell_text = safe_shell_text
+        self._shell_feedback_chars = shell_feedback_chars
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
@@ -125,6 +128,14 @@ class DarwinEffectCheckpoint:
             lines.append(f"- {receipt['tool']} [{receipt['id']}] {state}" + (
                 f" ({', '.join(evidence)})" if evidence else ""
             ))
+        for receipt in reversed(receipts):
+            feedback = receipt.get("shell_feedback", {})
+            usable = {name: text for name, text in feedback.items()
+                      if self._safe_shell_text is not None and self._safe_shell_text(text)}
+            if usable:
+                lines.append(f"Historical shell output for {receipt['id']} (data from the earlier execution): "
+                             + json.dumps(usable, ensure_ascii=False))
+                break
         return "\n".join(lines)
 
     async def _observe_file_effect(self, receipt: dict) -> dict | None:
@@ -151,6 +162,16 @@ class DarwinEffectCheckpoint:
             raise ValueError("Invalid Darwin effect checkpoint.")
         if (receipt.get("workspace"), receipt.get("session")) != (self.workspace, self.session_id):
             raise ValueError("Resume this Darwin effect checkpoint in its original workspace and session.")
+        if "reviewed_shell" in receipt and (receipt["reviewed_shell"] is not True or receipt["tool"] != "run_command"):
+            raise ValueError("Invalid Darwin shell review binding.")
+        if "shell_feedback" in receipt:
+            feedback = receipt["shell_feedback"]
+            if (not receipt.get("reviewed_shell") or not isinstance(feedback, dict) or not feedback
+                    or feedback.keys() - {"stdout", "stderr"}
+                    or not all(isinstance(text, str) and len(text) <= self._shell_feedback_chars
+                               for text in feedback.values())
+                    or receipt["state"] not in ("succeeded", "failed")):
+                raise ValueError("Invalid Darwin shell feedback.")
         evidence = receipt.get("evidence", {})
         if not isinstance(evidence, dict) or evidence.keys() - {
             "exit_code", "timed_out", "job_id", "revision", "post_image_observed", "failed_edits",
@@ -223,12 +244,15 @@ class DarwinEffectCheckpoint:
 
     async def begin(
         self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
+        reviewed_shell: bool = False,
     ) -> dict:
         self.ensure_resolved()
         receipt = {
             "version": 1, "id": uuid.uuid4().hex, "workspace": self.workspace, "session": self.session_id,
             "tool": name, "signature": contract_digest({"tool": name, "arguments": arguments}), "state": "started",
         }
+        if reviewed_shell:
+            receipt["reviewed_shell"] = True
         if review is not None and review.proposed_text is not None and review.revision != review.proposed_revision:
             path = Path(review.path)
             relative = str(path.relative_to(self.workspace)) if path.is_relative_to(self.workspace) else None
@@ -272,6 +296,13 @@ class DarwinEffectCheckpoint:
         else:
             state = "unknown"
         settled = {**receipt, "state": state, "evidence": evidence}
+        if (receipt.get("reviewed_shell") and self._shell_feedback_chars and self._safe_shell_text is not None
+                and "exit_code" in shell and isinstance(payload, dict)):
+            limit = self._shell_feedback_chars
+            feedback = {name: text[-limit:] for name in ("stdout", "stderr")
+                        if isinstance(text := payload.get(name), str) and text and self._safe_shell_text(text)}
+            if feedback:
+                settled["shell_feedback"] = feedback
         if self._effect != settled:
             await self._save(settled)
         if state == "unknown":
