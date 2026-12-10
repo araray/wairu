@@ -540,7 +540,10 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
     assert "private fixture value" not in capture.read_text()
 
 
-def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, monkeypatch, darwin_provider):
+@pytest.mark.parametrize("with_image", [False, True])
+def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, monkeypatch, darwin_provider, with_image):
+    from base64 import b64decode
+
     from llmcore.api import LLMCore
     from llmcore.exceptions import ProviderError
     from llmcore.providers.manager import ProviderManager
@@ -555,8 +558,9 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
         + '\n[providers.fixture]\ntype="openai"\n[wairu.project]\nscoped_instructions=true\n'
     )
     provider.get_supported_parameters.return_value = {"effort": {"enum": ["high"]}}
+    provider.supports_inline_chat_image_data = True
     monkeypatch.setattr(LLMCore, "get_chat_model_card", lambda *args: SimpleNamespace(
-        model_type="chat", capabilities=SimpleNamespace(reasoning=True),
+        model_type="chat", capabilities=SimpleNamespace(reasoning=True, vision=True),
     ))
     retry = ProviderManager.chat_completion_with_retry
     phases = []
@@ -583,6 +587,14 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     private_instruction = "Report only what the fixture check establishes."
     changed_instruction = "A later edit to the workspace guidance."
     instruction_file.write_text(private_instruction + "\n")
+    image_flags = []
+    images = []
+    if with_image:
+        data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWioAAAAASUVORK5CYII="
+        image = tmp_path / "fixture.png"
+        image.write_bytes(b64decode(data))
+        image_flags = ["--image", str(image)]
+        images = [{"data": data, "media_type": "image/png"}]
 
     async def respond(*, model, effort, context, **kwargs):
         assert model == "team/reasoner" and effort == "high"
@@ -592,6 +604,9 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
             [user] = [message for message in context if message.role == "user"]
             assert user.content.count(private_instruction) == 1
             assert changed_instruction not in user.content
+            assert user.metadata.get("inline_images", []) == images
+        else:
+            assert not any(message.metadata.get("inline_images") for message in context)
         usage = {"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 3}}
         if phase == "cognitive.think":
             instruction_file.write_text(changed_instruction + "\n")
@@ -617,6 +632,7 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     result = CliRunner().invoke(app, [
         "--config", str(config), "-p", private_prompt, "--trace-file", str(capture),
         "--engine", "darwin", "--model", "fixture:team/reasoner", "--effort", "high", "--output-format", "json",
+        *image_flags,
     ])
     assert result.exit_code == 0, (result.output, phases, failures)
     output = json.loads(result.stdout)
@@ -646,6 +662,8 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     assert retried["route_ordinal"] == 2 and retried["prompt_tokens"] == 100
     evidence = capture.read_text()
     assert private_prompt not in evidence and private_instruction not in evidence and "Retry this request" not in evidence
+    if with_image:
+        assert data not in evidence and str(image) not in evidence
     assert "check result\n" not in evidence
     shown = CliRunner().invoke(app, ["trace", "show", str(capture), "--tree"])
     assert shown.exit_code == 0, shown.output
@@ -1122,6 +1140,80 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
         assert reply.encode() in saved.read_bytes() and replacement.KEY.encode() not in saved.read_bytes()
     else:
         assert "http_bodies" not in report
+
+
+@pytest.mark.parametrize(("engine", "vision"), [("darwin", True), ("auto", True), ("darwin", False)])
+def test_headless_darwin_preserves_required_image_on_native_requests(tmp_path, engine, vision):
+    from base64 import b64decode
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.trace import inspect_trace
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "source.txt").write_text("Fixture file evidence.\n")
+    image = workspace / "fixture.png"
+    encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWioAAAAASUVORK5CYII="
+    image.write_bytes(b64decode(encoded))
+    prompt = "First read source.txt, then compare it with the attached screenshot."
+    script = Script()
+
+    def answer(_body):
+        if len(script.requests) == 1:
+            image.unlink()
+            return "1. Read the target.\n2. Give the comparison."
+        if len(script.requests) == 2:
+            return "read-source", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+        return "Final Answer: Reviewed the fixture evidence."
+
+    script.answer = answer
+    model = "gpt-4.1-mini" if vision else "gpt-3.5-turbo"
+    capture = tmp_path / "trace.jsonl"
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(
+            profile.read_text().replace(replacement.MODEL, model)
+            .replace('default_provider="deepseek"', 'default_provider="openai"')
+            .replace('[providers.deepseek]', '[providers.openai]\ntransport="httpx"')
+            .replace('thinking="disabled"', 'responses_api="never"')
+        )
+        code, timeout, stdout, stderr = replacement.invoke(entry, [
+            "--config", str(profile), "--engine", engine, "--image", str(image), "-p", prompt,
+            "--output-format", "json", "--trace-file", str(capture), "--trace-http", "--trace-context",
+        ], env, workspace, 45)
+    assert not timeout and not script.failures, (stdout, stderr, script.failures)
+    result = json.loads(stdout)
+    report = inspect_trace(capture, include_context=True)
+    assert result["engine"] == "darwin"
+    assert report["closed"] and report["exit_code"] == code and report["missing_events"] == 0
+    if not vision:
+        assert code == 1 and result["termination_reason"] == "image_unavailable"
+        assert result["response"] == "" and not result["tool_calls"] and not script.requests
+        assert report["darwin_timeline"]["host_stop"]["reason"] == "image_unavailable"
+        return
+    assert code == 0, (stdout, stderr)
+    assert result["tool_calls"] == [{"name": "read_file_lines", "approved": True, "ok": True}]
+    assert result["response"] == "Reviewed the fixture evidence."
+    phases_with_images = []
+    for attempt, request in zip(report["provider_attempts"], script.requests, strict=True):
+        images = [
+            part["image_url"]["url"]
+            for message in request["body"]["messages"] if isinstance(message["content"], list)
+            for part in message["content"] if part["type"] == "image_url"
+        ]
+        if attempt["darwin_phase"] in {"plan", "think", "finalize"}:
+            assert images == [f"data:image/png;base64,{encoded}"]
+            assert prompt in json.dumps(request["body"]["messages"])
+            phases_with_images.append(attempt["darwin_phase"])
+        else:
+            assert not images
+    assert phases_with_images[0] == "plan" and phases_with_images.count("think") >= 2
+    assert encoded not in capture.read_text() and str(image) not in capture.read_text()
 
 
 @pytest.fixture

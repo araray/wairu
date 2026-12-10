@@ -9,6 +9,7 @@ UPDATE_FIELDS = ("after_sequence", "duration_ns", "iteration", "limit", "progres
 STOP_FIELDS = ("reason",)
 HOST_STOP_MESSAGES = {
     "deadline": "Darwin reached its cycle deadline.",
+    "image_unavailable": "Darwin could not deliver the required image. Select a direct model with known vision support.",
     "model_attempt_limit": "Darwin reached its model attempt limit.",
     "limits_unavailable": "Darwin could not enforce the configured headless limits.",
     "operator_interrupt": "Darwin was interrupted by the operator.",

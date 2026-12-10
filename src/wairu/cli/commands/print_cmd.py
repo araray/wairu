@@ -2133,14 +2133,6 @@ async def _run_headless_darwin(
     from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE
     from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
 
-    if attachments:
-        # The cognitive cycle takes a text goal; image attachments have no
-        # seam here.  Note it rather than silently dropping them.
-        print(
-            "Note: --image is ignored by the darwin engine (lite supports it).",
-            file=sys.stderr,
-        )
-
     def _as_bool(value: Any, default: bool) -> bool:
         if isinstance(value, bool):
             return value
@@ -2176,6 +2168,7 @@ async def _run_headless_darwin(
                 limits=limits,
                 claim_interrupt=claim_interrupt,
                 **({"initial_context": initial_context} if initial_context else {}),
+                **({"inline_images": attachments} if attachments else {}),
                 **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
                 **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
                 **({"trace": recorder} if recorder is not None else {}),
@@ -2185,11 +2178,12 @@ async def _run_headless_darwin(
                 raise
             result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="operator_interrupt")
         except DarwinUnavailable as e:
-            if limits is None:
+            if limits is None and not attachments:
                 logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
                 return False, EXIT_OK
-            logger.warning("Bounded headless Darwin unavailable (%s)", e)
-            result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="limits_unavailable")
+            logger.warning("Headless Darwin unavailable (%s)", e)
+            reason = "image_unavailable" if attachments else "limits_unavailable"
+            result = DarwinHeadlessResult("", 0, "interrupted", termination_reason=reason)
 
     response = clean_assistant_text(result.response)
     failure = getattr(result, "provider_failure", None)

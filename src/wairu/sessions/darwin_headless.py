@@ -126,6 +126,7 @@ async def run_headless_darwin_turn(
     claim_interrupt: Callable[[], bool] | None = None,
     trace: TraceRecorder | None = None,
     initial_context: str = "",
+    inline_images: Sequence[dict[str, Any]] = (),
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -160,6 +161,7 @@ async def run_headless_darwin_turn(
         claim_interrupt: Identify and consume the CLI's SIGINT cancellation.
         trace: Optional semantic recorder for provider and tool observations.
         initial_context: Captured workspace guidance carried separately from the goal.
+        inline_images: Required local image snapshots on the selected direct vision route.
 
     Returns:
         A :class:`DarwinHeadlessResult`.
@@ -180,6 +182,21 @@ async def run_headless_darwin_turn(
         terminal_mode_from_termination_reason,
     )
 
+    if inline_images:
+        from wairu.sessions.handoff_images import require_vision_model, validate_draft_images
+
+        provider = provider or llmcore.config.get("llmcore.default_provider")
+        if not provider:
+            raise DarwinUnavailable("Select a direct vision provider for the image")
+        try:
+            model = require_vision_model(llmcore, provider, model)
+            if any(set(image) != {"data", "media_type"} for image in inline_images):
+                raise ValueError("Darwin requires self-contained local image data")
+            validate_draft_images(inline_images)
+        except ValueError as exc:
+            raise DarwinUnavailable(str(exc)) from exc
+        pin_route = True
+
     factory = getattr(llmcore, "create_enhanced_agent_manager", None)
     if factory is None:
         raise DarwinUnavailable("LLMCore does not expose create_enhanced_agent_manager()")
@@ -196,6 +213,8 @@ async def run_headless_darwin_turn(
         raise DarwinUnavailable("The installed llmcore cannot carry workspace instructions into Darwin decisions")
     if limits and not model_calls_wrapped:
         raise DarwinUnavailable("llmcore cognitive-cycle model admission unavailable")
+    if inline_images and not model_calls_wrapped:
+        raise DarwinUnavailable("llmcore cognitive-cycle image admission unavailable")
 
     executed: list[dict[str, Any]] = []
 
@@ -268,6 +287,7 @@ async def run_headless_darwin_turn(
     usage = DarwinUsage(
         trace=trace, admission=check_deadline if deadline is not None else None,
         max_model_attempts=limits.max_model_attempts if limits else None,
+        inline_images=inline_images,
     )
     updates = stream_cognitive_updates(
         manager,

@@ -12409,6 +12409,12 @@ wairu -p "list the TODOs in src/" --output-format json
 wairu -p "describe this screenshot" --image ./shot.png --provider openai --model gpt-4o
 ```
 
+Headless Darwin sends the same image through planning, tool selection
+and final synthesis. Set `--engine darwin`, or let `--engine auto`
+select it for the task. Choose a direct route with an adapter and a
+model card that declare vision support. An unavailable route ends the
+turn before a model request and reports `image_unavailable`.
+
 JSON output is a single object:
 
 ```json

@@ -237,6 +237,20 @@ class _MeteredDarwinProviderManager:
         usage.require_model_capacity()
         trace = usage.trace
         phase = kwargs.get("operation", "").removeprefix("cognitive.")
+        if usage.inline_images and phase in {"plan", "think", "think.activity", "finalize"}:
+            messages = list(kwargs["context"])
+            for index in range(len(messages) - 1, -1, -1):
+                message = messages[index]
+                if message.role == "user":
+                    if "content_parts" in message.metadata or message.metadata.get("inline_images"):
+                        raise DarwinStop("image_unavailable")
+                    messages[index] = message.model_copy(update={"metadata": {
+                        **message.metadata, "inline_images": [dict(image) for image in usage.inline_images],
+                    }})
+                    break
+            else:
+                raise DarwinStop("image_unavailable")
+            kwargs["context"] = messages
         with trace.attempt(len(kwargs.get("tools") or ()), 0, 0, darwin_phase=phase) if trace else nullcontext():
             options = trace.darwin_provider_options() if trace else {}
             observer = options.get("attempt_observer")
@@ -447,6 +461,7 @@ class DarwinUsage:
         attempt_writer: JournalWriter | None = None,
         max_model_attempts: int | None = None,
         fly_attempts: FlyDarwinAttempts | None = None,
+        inline_images: Sequence[dict[str, Any]] = (),
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -457,6 +472,7 @@ class DarwinUsage:
         self.effects = effects
         self.attempt_writer = attempt_writer
         self.fly_attempts = fly_attempts
+        self.inline_images = tuple(dict(image) for image in inline_images)
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
