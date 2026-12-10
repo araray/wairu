@@ -370,6 +370,13 @@ def valid_failed_draft(seal):
             and _valid_checkpoint(seal["checkpoint"]) and valid_draft_repair_pin(seal["failure"]))
 
 
+def _failed_draft_edit(row):
+    edit = _event_body(row, label="failed draft edit")
+    if not edit["executed"] or not edit["result"]["success"] or edit["result"]["tool_name"] not in _EDITS:
+        raise ValueError("The failed draft has no matching settled edit")
+    return edit
+
+
 def read_failed_draft_in(db, workspace, seal, source, *, publisher=None):
     """Read a sealed failure from its exact edit and verify its evidence digest."""
     turn, failure = seal["turn"], seal["failure"]
@@ -392,9 +399,7 @@ def read_failed_draft_in(db, workspace, seal, source, *, publisher=None):
         admitted = bound_verifications(manifest.get("operator_submission", {})).get(str(ordinal), {})
         if admitted != {"verification": source, "recheck": True, "draft_failure": seal}:
             raise ValueError("The failed draft belongs to another writer")
-    edit = _event_body(row, label="failed draft edit")
-    if not edit["executed"] or not edit["result"]["success"] or edit["result"]["tool_name"] not in _EDITS:
-        raise ValueError("The failed draft has no matching settled edit")
+    edit = _failed_draft_edit(row)
     evidence = draft_check_at(db, workspace, turn, edit["step"], edit["result"]["call_id"], source, output=True)
     admission = db.execute("SELECT kind,body,digest FROM events WHERE stream=? AND seq=1 AND kind='draft_check.admitted'",
                            (failure["run"],)).fetchone()
@@ -405,6 +410,46 @@ def read_failed_draft_in(db, workspace, seal, source, *, publisher=None):
     if checkpoint != seal["checkpoint"] or draft_repair_pin(repair) != failure:
         raise ValueError("The failed draft evidence differs from the saved writer result")
     return evidence
+
+
+def preceding_failed_draft_in(db, receipt, member, origin, source, passing_run):
+    """Find the immediately preceding edited check in the same writer attempt."""
+    row = db.execute("""
+        SELECT admitted.kind, admitted.body, admitted.digest, passing.rowid AS before_event
+        FROM streams turn JOIN events opening ON opening.stream=turn.id AND opening.seq=1
+        JOIN streams run ON run.parent=turn.id AND run.workspace=turn.workspace AND run.category=?
+        JOIN events admitted ON admitted.stream=run.id AND admitted.seq=1 AND admitted.kind='draft_check.admitted'
+        JOIN events passing ON passing.stream=? AND passing.seq=1 AND passing.kind='draft_check.admitted'
+        WHERE turn.workspace=? AND turn.parent=? AND turn.category='swarm-turn'
+          AND json_extract(opening.body,'$.worker.batch')=?
+          AND json_extract(opening.body,'$.worker.member')=?
+          AND json_extract(opening.body,'$.worker.origin')=?
+          AND json_extract(admitted.body,'$.step') >= 0 AND admitted.rowid < passing.rowid
+        ORDER BY json_extract(opening.body,'$.worker.iteration') DESC,
+                 json_extract(admitted.body,'$.step') DESC LIMIT 1
+        """, (_CATEGORY, passing_run, receipt.workspace, receipt.parent, receipt.id, member, origin)).fetchone()
+    if row is None:
+        return None
+    admitted = _event_body(row, label="preceding draft check admission")
+    turn, step = admitted["turn"], admitted["step"]
+    if not admitted["calls"]:
+        raise ValueError("The preceding failed draft has no admitted edit")
+    call = admitted["calls"][-1]
+    checked = draft_check_at(db, receipt.workspace, turn, step, call, source, output=True)
+    if not checked or checked["state"] != "failed" or not checked["diagnostics"]["exit_code"]:
+        return None
+    edit = db.execute("""
+        SELECT e.kind,e.body,e.digest,e.seq FROM events e
+        WHERE e.stream=? AND e.kind='tool.result' AND e.rowid < ?
+          AND json_extract(e.body,'$.step')=? AND json_extract(e.body,'$.result.call_id')=?
+          AND EXISTS(SELECT 1 FROM events settled WHERE settled.stream=? AND settled.seq=2
+                     AND settled.kind='draft_check.settled' AND settled.rowid < ?)
+        """, (turn, row["before_event"], step, call, checked["run"], row["before_event"])).fetchone()
+    if edit is None:
+        raise ValueError("The preceding failed draft's saved edit is unavailable")
+    _failed_draft_edit(edit)
+    repair = {"evidence": checked, "checkpoint": admitted["checkpoint"], "edit_receipt": edit["seq"]}
+    return turn, draft_repair_pin(repair), checked["diagnostics"]
 
 
 def passing_draft_in(db, receipt, member, origin, source, *, before_event=None):

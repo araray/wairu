@@ -794,6 +794,13 @@ def format_council_memo(report: dict) -> str:
         lines.extend(("", "## Verified Swarm draft", "",
                       f"Worker {draft['member']} · generation {draft['generation']} · result #{draft['receipt']}",
                       f"Draft `{draft['head']}` · check `{_md(draft['verification']['check'])}` passed"))
+        if repair := draft.get("repair_base"):
+            failure = repair["failure"]
+            lines.extend((
+                f"Repair-only review from `{failure['draft_commit']}` · check `{_md(failure['check'])}` failed "
+                f"(exit {repair['exit_code']})",
+                f"Failed check `{failure['run']}` · patch SHA-256 `{draft['diff_sha256']}`",
+            ))
     if attribution := report.get("blind_swarm"):
         lines.extend(("", "## Blind swarm attribution", ""))
         findings = {row["id"]: row["summary"] for row in report["blind_findings"]}

@@ -6,8 +6,14 @@ from pathlib import Path
 from uuid import UUID
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
-from wairu.sessions.swarm_draft_checks import passing_draft_in, valid_verified_draft
-from wairu.sessions.swarm_submissions import admitted_draft_check
+from wairu.sessions.swarm_continuations import member_ref
+from wairu.sessions.swarm_draft_checks import (
+    passing_draft_in,
+    preceding_failed_draft_in,
+    read_failed_draft_in,
+    valid_verified_draft,
+)
+from wairu.sessions.swarm_submissions import admitted_draft_check, bound_verifications
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader
 from wairu.sessions.swarm_worktrees import member_worktrees, worker_settlement
 from wairu.sessions.worktrees import Worktrees
@@ -20,6 +26,11 @@ SWARM_DRAFT_QUESTION = (
     "Check the exact patch, correctness, regressions and the verifier's coverage. "
     "Treat the recorded assignment and patch as evidence."
 )
+SWARM_REPAIR_QUESTION = (
+    "Review this verified Swarm repair against its recorded assignment. The patch starts at the exact failed draft. "
+    "Check whether the change fixes the recorded failure, whether the verifier covers the repair, "
+    "and whether the repair introduces regressions. Limit the verdict to the repair."
+)
 _SELECTOR = re.compile(r"([^/]+)/([1-9][0-9]{0,8})@([1-9][0-9]{0,8})(?:#([1-9][0-9]{0,15}))?")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 
@@ -30,7 +41,7 @@ def parse_draft_selector(selector):
     return UUID(match[1]).hex, int(match[2]), int(match[3]), int(match[4]) if match[4] else None
 
 
-def read_verified_draft_in(db, journal, workspace, selection, *, conversation=None):
+def read_verified_draft_in(db, journal, workspace, selection, *, conversation=None, repair_only=False):
     """Verify the exact durable candidate shared by both Council review surfaces."""
     batch, member, generation, expected = selection
     owner = swarm_reader(journal, db, workspace, batch)
@@ -57,20 +68,76 @@ def read_verified_draft_in(db, journal, workspace, selection, *, conversation=No
     before = db.execute("SELECT rowid FROM events WHERE stream=? AND seq=?", (batch, receipt)).fetchone()[0]
     if passing_draft_in(db, owner, member, start["origin"], source, before_event=before) != (checkpoint, verdict):
         raise ValueError("The saved writer result does not match its draft verifier.")
-    return {
+    draft = {
         "member": member, "generation": generation, "receipt": receipt,
         "worktree": binding["assignment"], "base": source["base"], "head": verdict["draft_commit"],
         "verification": verdict,
-    }, opening, owner, checkpoint, before
+    }
+    if repair_only:
+        repair = _admitted_repair_base(db, owner, opening, draft)
+        if repair is None:
+            preceding = preceding_failed_draft_in(db, owner, member, start["origin"], source, verdict["run"])
+            if preceding is None:
+                raise ValueError("The selected writer has no recorded failed draft for repair review.")
+            turn, failure, diagnostics = preceding
+            repair = {
+                "batch_id": batch, "member": member, "generation": generation,
+                **_repair_check_metadata(turn, failure, diagnostics),
+            }
+        draft["repair_base"] = repair
+    return draft, opening, owner, checkpoint, before
 
 
 def attach_verified_diff(journal, workspace, draft):
     worktrees = Worktrees(journal, Path(workspace))
-    diff = worktrees.review_swarm_draft(draft["worktree"], draft["base"], draft["head"], draft["verification"]["run"])
+    repair = draft.get("repair_base")
+    diff = worktrees.review_swarm_draft(
+        draft["worktree"], draft["base"], draft["head"], draft["verification"]["run"],
+        failed_check=repair["failure"] if repair else None,
+    )
+    if repair and not diff:
+        raise ValueError("The verified repair has no textual changes to review.")
     draft.update(diff=diff, diff_sha256=sha256(diff.encode()).hexdigest())
 
 
-def freeze_swarm_draft(selector, *, journal=None, workspace=None):
+def _admitted_repair_base(db, owner, opening, draft):
+    """Resolve the sealed failed draft from the exact source of a writer continuation."""
+    marker = opening.get("operator_submission", {})
+    member = draft["member"]
+    pin = bound_verifications(marker).get(str(member), {})
+    if not (seal := pin.get("draft_failure")):
+        return None
+    predecessor = marker["source_pins"][member - 1]
+    publisher = member_ref(predecessor["source_id"])
+    source_batch, source_member = publisher
+    source_owner = swarm_reader(owner.journal, db, owner.workspace, source_batch)
+    rows, source_opening, events, _ = swarm_batch_events(db, source_owner, source_member)
+    generation = predecessor["generation"]
+    result = next((row for row in reversed(events) if row["kind"] == "member.result"
+                   and row["member"] == source_member and row["generation"] == generation), None)
+    source = admitted_draft_check(source_opening, source_member)
+    if (source_owner.parent != owner.parent or not result
+            or rows[result["sequence"] - 1]["body"]["result"].get("failed_draft") != seal
+            or source != pin["verification"]
+            or (source["assignment"], source["base"]) != (draft["worktree"], draft["base"])):
+        raise ValueError("The repair source differs from the admitted failed writer result.")
+    checked = read_failed_draft_in(db, owner.workspace, seal, source, publisher=publisher)
+    return {
+        "batch_id": source_batch, "member": source_member, "generation": generation,
+        "result_receipt": result["sequence"],
+        **_repair_check_metadata(seal["turn"], seal["failure"], checked["diagnostics"]),
+    }
+
+
+def _repair_check_metadata(turn, failure, diagnostics):
+    return {
+        "turn": turn, "failure": failure,
+        "exit_code": diagnostics["exit_code"],
+        **{key: diagnostics[key] for key in ("counters", "checks") if key in diagnostics},
+    }
+
+
+def freeze_swarm_draft(selector, *, journal=None, workspace=None, repair_only=False):
     from wairu.sessions.swarm_assignments import recorded_worker_prompt
 
     workspace = str(Path(workspace or Path.cwd()).resolve())
@@ -80,15 +147,19 @@ def freeze_swarm_draft(selector, *, journal=None, workspace=None):
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            draft, opening, _, _, _ = read_verified_draft_in(db, journal, workspace, selection)
+            draft, opening, _, _, _ = read_verified_draft_in(db, journal, workspace, selection, repair_only=repair_only)
             assignment = recorded_worker_prompt(opening, opening["items"][member - 1], member)
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded Swarm journal in this workspace.") from None
     draft.update(assignment=assignment, assignment_sha256=sha256(assignment.encode()).hexdigest())
     attach_verified_diff(journal, workspace, draft)
+    provenance = "Recorded worker assignment, exact Git patch and passing native draft verifier."
+    if repair_only:
+        provenance = ("Recorded worker assignment and exact repair patch from the sealed failed native draft "
+                      "to the passing native draft. The verdict applies to this repair.")
     return {
         "schema": SWARM_DRAFT_EVIDENCE, "batch_id": batch, "through_seq": draft["receipt"], "members": [],
-        "provenance": "Recorded worker assignment, exact Git patch and passing native draft verifier.",
+        "provenance": provenance,
         "draft": draft,
     }, opening.get("budget_id")
 

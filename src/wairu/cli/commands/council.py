@@ -341,10 +341,10 @@ def read_spec_draft_evidence(selector: str):
     return _seal_swarm_packet(packet), budget
 
 
-def read_swarm_draft_evidence(selector: str):
+def read_swarm_draft_evidence(selector: str, *, repair_only=False):
     from wairu.sessions.council_swarm_draft import freeze_swarm_draft
 
-    packet, budget = freeze_swarm_draft(selector)
+    packet, budget = freeze_swarm_draft(selector, repair_only=repair_only)
     return _seal_swarm_packet(packet), budget
 
 
@@ -1278,6 +1278,7 @@ async def consult_options(
     swarm_edit: str | None = None,
     spec_draft: str | None = None,
     swarm_draft: str | None = None,
+    repair_only: bool = False,
     minimum_votes: int | None = None,
     required_seat: list[str] | None = None,
     minimum_serving_routes: int | None = None,
@@ -1335,6 +1336,8 @@ async def consult_options(
             or (draft_selector is not None and (swarm or finding or worktree or swarm_edit))
             or (swarm_draft is not None and member)):
         raise ValueError("Choose one verified draft or another swarm or worktree evidence source.")
+    if repair_only and not swarm_draft:
+        raise ValueError("--repair-only requires --swarm-draft and a verified repair.")
     if swarm_edit and (swarm or finding or worktree):
         raise ValueError("Choose a recorded swarm edit, swarm findings, or a verified worktree candidate.")
     if trace_context and (trace_file is None or preview_only):
@@ -1372,13 +1375,16 @@ async def consult_options(
         raise ValueError("--worktree-focus requires the exact --base and --head")
     if draft_selector is not None:
         from wairu.sessions.council_spec_draft import SPEC_DRAFT_QUESTION
-        from wairu.sessions.council_swarm_draft import SWARM_DRAFT_QUESTION
+        from wairu.sessions.council_swarm_draft import SWARM_DRAFT_QUESTION, SWARM_REPAIR_QUESTION
 
         if option and tuple(option) != WORKTREE_REVIEW_OPTIONS:
             raise ValueError("A draft council uses the approve and changes-requested options")
         option = list(WORKTREE_REVIEW_OPTIONS)
         if question is None and question_file is None:
-            question = SPEC_DRAFT_QUESTION if spec_draft is not None else SWARM_DRAFT_QUESTION
+            if spec_draft is not None:
+                question = SPEC_DRAFT_QUESTION
+            else:
+                question = SWARM_REPAIR_QUESTION if repair_only else SWARM_DRAFT_QUESTION
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
@@ -1469,9 +1475,11 @@ async def consult_options(
         if swarm_edit:
             evidence, source_budget = await asyncio.to_thread(read_swarm_edit_evidence, swarm_edit)
             record = True
-        if draft_selector is not None:
-            read_draft = read_spec_draft_evidence if spec_draft is not None else read_swarm_draft_evidence
-            evidence, source_budget = await asyncio.to_thread(read_draft, draft_selector)
+        if spec_draft is not None:
+            evidence, source_budget = await asyncio.to_thread(read_spec_draft_evidence, spec_draft)
+            record = True
+        if swarm_draft is not None:
+            evidence, source_budget = await asyncio.to_thread(read_swarm_draft_evidence, swarm_draft, repair_only=repair_only)
             record = True
         if blind_swarm:
             swarm_packet = evidence
@@ -2758,6 +2766,9 @@ def run(
     swarm_draft: str | None = typer.Option(
         None, "--swarm-draft", metavar="BATCH/MEMBER@GENERATION[#RESULT]",
         help="Review a Swarm writer's saved assignment, verified draft patch and check.",
+    ),
+    repair_only: bool = typer.Option(
+        False, "--repair-only", help="Review --swarm-draft from its exact failed draft to the checked repair.",
     ),
     worktree: str | None = typer.Option(None, "--worktree", help="Send the selected managed worktree diff to the reviewers."),
     worktree_base: str | None = typer.Option(None, "--base", help="Exact target base for the worktree review."),

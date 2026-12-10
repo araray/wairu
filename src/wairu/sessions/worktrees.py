@@ -1322,12 +1322,17 @@ class Worktrees:
             original = recovered_draft_feedback_in(db, self.journal, recovery)
         return with_recovered_draft(packet, recovery, original["exit_code"])
 
-    def review_swarm_draft(self, assignment: str, base: str, head: str, run: str) -> str:
+    def review_swarm_draft(self, assignment: str, base: str, head: str, run: str, *, failed_check: dict | None = None) -> str:
         """Read the recorded draft object under this assignment's diff limit."""
         manifest = self._events(assignment)[0]["body"]
         ref = f"refs/wairu/worktrees/{assignment}/draft-checks/{run}"
         if manifest["base"] != base or self._ref(ref) != head:
             raise ValueError("The exact verified draft is no longer retained.")
+        if failed_check is not None:
+            base = failed_check["draft_commit"]
+            failed_ref = f"refs/wairu/worktrees/{assignment}/draft-checks/{failed_check['run']}"
+            if self._ref(failed_ref) != base:
+                raise ValueError("The exact failed draft is no longer retained.")
         return review_patch(self.origin, base, head, limits=manifest.get("review_limits"))
 
     def review(

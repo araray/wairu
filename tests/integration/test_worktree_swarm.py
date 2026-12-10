@@ -1799,6 +1799,10 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
             code, expired, output, error = fixture.invoke(cli, [*flags[:2], *command], env, origin, 40)
             assert not expired and code == 2 and message in error, (output, error)
             assert len(script.council_packets) == 4
+        code, expired, output, error = fixture.invoke(cli, [*flags[:2], *draft_args, "--repair-only", "--preview-roster"],
+                                                      env, origin, 40)
+        assert not expired and code == 2 and b"no recorded failed draft" in error, (output, error)
+        assert len(script.council_packets) == 4
         reconcile = ("spec", "reconcile", coordinate)
         assert "settled Wairu landing" in refuse(*reconcile)["message"]
         assert (spec / "tasks.md").read_bytes() == checklist
@@ -2533,9 +2537,22 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
         def __init__(self):
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
+            self.repair_reviews = []
 
         def answer(self, body):
             messages = body["messages"]
+            if not body.get("tools") and messages[-1]["content"].startswith("{"):
+                evidence = json.loads(messages[-1]["content"])["review_evidence"]
+                draft = evidence["draft"]
+                assert draft["repair_base"]["failure"]["run"] == self.failed["run"]
+                assert self.failed["draft_commit"] == draft["repair_base"]["failure"]["draft_commit"]
+                assert draft["repair_base"]["exit_code"] == 9 and draft["verification"]["state"] == "passed"
+                assert "-incomplete\n+verified" in draft["diff"] and "-original" not in draft["diff"]
+                assert secret not in messages[-1]["content"]
+                self.repair_reviews.append(draft)
+                return json.dumps({"choice": "approve", "rationale": "The required text is now verified.",
+                                   "strongest_objection": "Only the named verifier was run.",
+                                   "verification": "The pinned check passed."})
             step = len(self.requests) - 1
             if step == 0:
                 system = messages[0]["content"]
@@ -3031,6 +3048,35 @@ main()
         assert replay["submission_reused"] and replay["batch_id"] == started["batch_id"]
         assert len(script.requests) == (7 if case == "incomplete" else 6 if follow_failure else 3 if check_base else 5)
         assert count.read_text().splitlines() == ["checked"] * (3 if case == "incomplete" else 2)
+        if case in {"automatic", "follow-required"}:
+            args = ("council", "run", "--swarm-draft", f"{settled['batch_id']}/1@{settled['generation']}",
+                    "--seat", f"verifier=deepseek:{fixture.MODEL}", "--seat", f"reader=deepseek:{fixture.MODEL}",
+                    "--min-votes", "2", "--min-model-identities", "1", "--min-serving-routes", "1")
+            expected = run(*args, "--preview-roster")["evidence_preview"]
+            preview = run(*args, "--repair-only", "--preview-roster")
+            evidence = preview["evidence_preview"]
+            summary = evidence["swarm"]["draft"]
+            repair = summary["repair_base"]
+            assert "diff" not in summary and "assignment" not in summary
+            assert repair["failure"]["run"] == script.failed["run"] and summary["verification"] == verified
+            assert summary["base"] == base and summary["diff_sha256"] != expected["swarm"]["draft"]["diff_sha256"]
+            assert ("result_receipt" in repair) is follow_failure
+            assert not script.repair_reviews
+            assert "Council evidence changed since preview" in run(
+                *args, "--repair-only", "--expect-evidence", expected["sha256"], status=2,
+            )
+            failed_ref = f"refs/wairu/worktrees/{assignment}/draft-checks/{script.failed['run']}"
+            fixture.git(origin, "update-ref", "-d", failed_ref)
+            try:
+                assert "exact failed draft is no longer retained" in run(*args, "--repair-only", "--preview-roster", status=2)
+                assert not script.repair_reviews
+            finally:
+                fixture.git(origin, "update-ref", failed_ref, script.failed["draft_commit"])
+            decision = run(*args, "--repair-only", "--expect-evidence", evidence["sha256"],
+                           "--expect-roster", preview["roster_preview"]["sha256"])
+            assert decision["recommendation"] == "approve" and len(script.repair_reviews) == 2
+            memo = run("council", "memo", decision["council_id"], "--format", "json")
+            assert memo["recorded_swarm_draft"] == {"batch_id": settled["batch_id"], **summary}
         commit = ("swarm", "commit", settled["batch_id"], "1", "--json")
         run(*commit, "--apply", run(*commit)["sha256"])
         head = fixture.git(checkout, "rev-parse", "HEAD").strip()

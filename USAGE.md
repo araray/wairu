@@ -11118,6 +11118,12 @@ binds the writer's passing check and the exact saved Git patch. Use
 `--preview-roster` to inspect the receipt and evidence digest before
 voting. The private Council memo identifies the draft and check.
 
+Add `--repair-only` to review the change from the failed checked draft
+to the passing draft. This works for a continuation bound to a failed
+check and for a writer that fixed a failed check in the same attempt.
+The preview and memo identify both checks. Use the full draft review
+for a verdict on the entire assignment.
+
 Press **c** in the local `/tasks` diff viewer to preview a commit of all
 settled changes from a successful writer. Press **a** to commit the listed
 files to its assignment branch. If the files or index changed after the
