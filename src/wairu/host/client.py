@@ -1004,6 +1004,29 @@ class HostClient:
         """Inspect admission and settlement of an existing steering command."""
         return await self.call("turn.steer.status", turn_id=turn_id, command_id=command_id)
 
+    async def darwin_activity(self, turn_id: str, *, after: int = 0) -> dict[str, Any]:
+        page = await self.call("darwin.turn.follow", turn_id=turn_id, after=after)
+        through, cursor, more = (page.get(key) for key in ("through_seq", "next_after", "has_more"))
+        if (page.get("turn_id") != turn_id or type(through) is not int or type(cursor) is not int
+                or not after <= cursor <= through or type(more) is not bool or more != (cursor < through)
+                or through > after and cursor == after or page.get("state") not in ("open", "closed", "abandoned")
+                or not isinstance(page.get("records"), list) or type(page.get("local_review")) is not bool):
+            raise HostConnectionError("The host returned inconsistent Darwin activity coordinates")
+        position = after
+        for row in page["records"]:
+            if (not isinstance(row, dict) or type(row.get("seq")) is not int or not position < row["seq"] <= cursor
+                    or not isinstance(row.get("at"), str) or not isinstance(row.get("events"), list)
+                    or not all(isinstance(event, dict) and isinstance(event.get("type"), str) for event in row["events"])):
+                raise HostConnectionError("The host returned an invalid Darwin activity receipt")
+            position = row["seq"]
+        review = page.get("review")
+        if review is not None and (
+                more or not isinstance(review, dict) or type(review.get("seq")) is not int or not 0 < review["seq"] <= cursor
+                or not isinstance(review.get("request_id"), str) or not _SHA256.fullmatch(review["request_id"])
+                or not isinstance(review.get("tool"), str)):
+            raise HostConnectionError("The host returned invalid Darwin review coordinates")
+        return page
+
     async def provider_recovery(self, turn_id: str) -> dict[str, Any]:
         """Inspect the reviewed cursor and unsettled attempt for a recorded turn."""
         return await self.call("turn.provider_retry.inspect", turn_id=turn_id)

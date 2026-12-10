@@ -630,6 +630,135 @@ def test_darwin_shared_review_is_exact_after_owner_cut(tmp_path, monkeypatch, bo
         assert not provider.failures
 
 
+@pytest.mark.parametrize("cut_listener", [False, True], ids=["live", "lost-decision-reply"])
+def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_listener):
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_text("BEFORE\n")
+    provider = Script()
+    socket_path, readonly = tmp_path / "host.sock", tmp_path / "readonly.sock"
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Apply the approved fixture edit.\n2. Report its outcome."
+        if len(provider.requests) == 2:
+            return "native-edit", "patch_file", {"path": source.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        return "Final Answer: The attached review settled."
+
+    provider.answer = answer
+    launcher = (str(entry), "host")
+    if cut_listener:
+        launcher = (sys.executable, "-B", "-c", """
+import json
+import os
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+reply = HostConnection.reply
+def cut_after_commit(self, frame):
+    result = reply(self, frame)
+    if json.loads(frame).get("method") == "darwin.review.decide" and "result" in json.loads(result):
+        os._exit(0)
+    return result
+HostConnection.reply = cut_after_commit
+main()
+""", "host")
+
+    async def page(process, path, turn, **options):
+        async with ready_socket(process, path, workspace) as client:
+            return await client.call("darwin.turn.follow", turn_id=turn, **options)
+
+    with replacement.serve(provider) as endpoint, ExitStack() as resources:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
+            monkeypatch.setenv(key, env[key])
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n")
+        owner_command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                         "--session", "shared-darwin-avui"]
+        host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=launcher))
+        owner = resources.enter_context(Peer(owner_command, env, workspace, 60, tmp_path / "owner.log"))
+        owner.terminal(b"Enter sends")
+        owner.send(b"Apply the exact fixture edit and report its outcome.\r")
+        owner.terminal(b"/allow 1")
+        [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        turn_id = row["id"]
+        first = asyncio.run(page(host, socket_path, turn_id, after=0, limit=2))
+        assert first["has_more"] and first["review"] is None
+        following = asyncio.run(page(host, socket_path, turn_id, after=first["next_after"]))
+        review_at = following["review"]["seq"]
+        assert following["owner_active"] and "+AFTER" not in json.dumps(following)
+
+        attach = [str(entry), "turn", "attach", turn_id, "--socket"]
+        companion_env = {**env, "XDG_DATA_HOME": str(tmp_path / "companion-data")}
+        if cut_listener:
+            owner.kill()
+        else:
+            with local_host(workspace, env["HOME"], readonly, "--read-only",
+                            command=(str(entry), "host")) as listener:
+                asyncio.run(page(listener, readonly, turn_id))
+                with Peer([*attach, str(readonly)], companion_env, workspace, 40, tmp_path / "readonly.log") as viewer:
+                    viewer.terminal(b"Approval waiting")
+                    viewer.send(b"\x1br")
+                    viewer.terminal(b"+AFTER")
+                    viewer.terminal(b"Read-only")
+                    viewer.send(b"\x1ba")
+                    assert source.read_text() == "BEFORE\n"
+                    viewer.kill()
+
+        with Peer([*attach, str(socket_path)], companion_env, workspace, 55, tmp_path / "attachment.log") as viewer:
+            viewer.terminal(b"Approval waiting")
+            viewer.send(b"\x1br")
+            viewer.terminal(b"+AFTER")
+            viewer.terminal(b"Alt+A allow")
+            viewer.send(b"\x1ba")
+            if cut_listener:
+                assert host.wait(timeout=10) == 0
+                viewer.terminal(b"Decision reply unavailable")
+                with local_host(workspace, env["HOME"], socket_path, "--read-only",
+                                command=(str(entry), "host")) as replacement_host:
+                    resumed = asyncio.run(page(replacement_host, socket_path, turn_id, after=following["next_after"]))
+                    assert all(event["seq"] > following["next_after"] for event in resumed["records"])
+                    assert any(event.get("state") == "approved" and event.get("review_at") == review_at
+                               for record in resumed["records"] for event in record["events"])
+                    viewer.send(b"\x1ba")
+                    viewer.terminal(b"Approval confirmed")
+                assert source.read_text() == "BEFORE\n" and len(provider.requests) == 2
+            else:
+                viewer.terminal(b"Decision recorded")
+                owner.terminal(b"The attached review settled.")
+                owner.send(b"/quit\r")
+                assert owner.process.wait(timeout=10) == 0
+            viewer.send(b"/quit\r")
+            assert viewer.process.wait(timeout=10) == 0
+
+        if cut_listener:
+            with Peer(owner_command, env, workspace, 40, tmp_path / "resumed.log") as successor:
+                successor.terminal(b"Enter sends")
+                successor.send(b"/resume-turn\r")
+                marker = b"The attached review settled."
+                assert successor.terminal(marker, b"/allow 1") == marker
+                successor.send(b"/quit\r")
+                assert successor.process.wait(timeout=10) == 0
+        shown = invoke(workspace, env, profile, "turn", "show", turn_id, "--events")
+        [decision] = [event for event in json.loads(shown.stdout) if event["kind"] == "darwin.review.decided"]
+        assert decision["body"]["approved"] is True
+        assert source.read_text() == "AFTER\n" and not provider.failures
+        assert not (Path(companion_env["XDG_DATA_HOME"]) / "wairu" / "journal").exists()
+
+
 @pytest.mark.parametrize("boundary", [
     "provider-response", "waiting", "denied", "directory-changed", "admitted", "settled", "settled-success", "filtered-exit",
     "settled-post-hook", "settled-compiler", "live-compiler", "settled-compiler-tail",

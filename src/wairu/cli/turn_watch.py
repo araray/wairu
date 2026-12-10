@@ -344,7 +344,7 @@ def format_watch_record(record):
 
         return plain_output(format_trace_watch(record))
     if record.get("engine") == "darwin" and record["type"] == "receipt":
-        from wairu.cli.turn_darwin_watch import format_darwin_receipt
+        from wairu.sessions.darwin_activity import format_darwin_receipt
 
         return plain_output(format_darwin_receipt(record))
     if record["type"] == "watch.steering":

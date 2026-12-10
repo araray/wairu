@@ -124,7 +124,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "schedule.list", "schedule.show", "schedule.history", "schedule.notifications", "schedule.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
-         "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read", "darwin.review.read",
+         "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
+         "darwin.review.read", "darwin.turn.follow",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          TURN_PROVIDER_PHASES, TURN_PROVIDER_CLIENT_TIMING, TURN_CONTEXT_CHANGE, TURN_TOOL_PROPOSAL_ISSUES,
          TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
@@ -235,6 +236,7 @@ class HostService:
         self.capabilities = reads if read_only else reads + _CONTROL
         self._view: tuple[str, str, bytes] | None = None
         self._artifact_transfer: ArtifactTransfer | None = None
+        self._darwin_feed = None
 
     def for_connection(self):
         return HostService(self.journal, self.workspace, read_only=self.read_only, config_path=self.config_path)
@@ -636,16 +638,28 @@ class HostService:
             case "interaction.decide":
                 require_fields(params, ("turn_id", "request_id", "at", "approved", "arguments_sha256"), ("denial_reason",))
                 return self._decide(params)
+            case "darwin.turn.follow":
+                from wairu.host.darwin_feed import DarwinFeed
+
+                require_fields(params, ("turn_id",), ("after", "limit"))
+                turn_id = _stream_id(params["turn_id"], "turn_id")
+                after = _number(params.get("after", 0), "after", 0)
+                limit = _number(params.get("limit", 32), "limit", 1, 32)
+                if self._darwin_feed is None:
+                    self._darwin_feed = DarwinFeed(self.journal, self.workspace)
+                return self._darwin_feed.read(turn_id, after=after, limit=limit)
             case "darwin.review.read" | "darwin.review.decide":
                 from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
                 from wairu.sessions.darwin_shared_review import decide_shared_review, read_shared_review
 
                 write = method.endswith(".decide")
-                require_fields(params, ("turn_id", "review_id", "approved") if write else ("turn_id",))
+                require_fields(params, ("turn_id", "review_id", "approved") if write else ("turn_id",),
+                               () if write else ("review_id",))
                 turn_id = _stream_id(params["turn_id"], "turn_id")
                 self._scope(INTERACTIVE_DARWIN_RECORDING, turn_id)
                 if not write:
-                    return read_shared_review(self.journal, self.workspace, turn_id)
+                    review_id = _digest(params["review_id"], "review_id") if "review_id" in params else None
+                    return read_shared_review(self.journal, self.workspace, turn_id, review_id=review_id)
                 return decide_shared_review(self.journal, self.workspace, turn_id,
                                             _digest(params["review_id"], "review_id"),
                                             _boolean(params["approved"], "approved"))

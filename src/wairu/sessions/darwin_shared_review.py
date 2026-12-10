@@ -40,7 +40,7 @@ def load_review_turn(journal, workspace, turn_id, db):
     return turn
 
 
-def read_shared_review(journal, workspace, turn_id):
+def read_shared_review(journal, workspace, turn_id, *, review_id=None):
     with journal.transaction() as db:
         db.execute("BEGIN")
         turn = load_review_turn(journal, workspace, turn_id, db)
@@ -51,6 +51,8 @@ def read_shared_review(journal, workspace, turn_id):
         result["review"] = {**review, "decision": pending["decision"]}
     if turn.shared_review_decisions:
         result["last_decision"] = next(reversed(turn.shared_review_decisions.values()))
+    if review_id is not None:
+        result["decision"] = turn.shared_review_decisions.get(review_id)
     return result
 
 

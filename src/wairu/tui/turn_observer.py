@@ -22,10 +22,11 @@ from avui.widgets import (
 )
 
 from wairu.host.client import attach_host, interaction_arguments
-from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
+from wairu.host.job_access import HostJobAccess, JobNotices, plain_output, run_job_command
 from wairu.host.protocol import INTERACTION_DENIAL_REASON, TRANSCRIPT_WINDOW_LIMIT, HostError
 from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.conversation_goals import format_conversation_goal, format_upcoming_goals, parse_upcoming_goal
+from wairu.sessions.darwin_activity import format_darwin_receipt
 from wairu.sessions.goal_run_requests import format_goal_run_request, parse_goal_run_control
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.required_check import required_check_failed
@@ -65,12 +66,24 @@ def _question_method(question, action):
     return f"question.form.{action}" if "questions" in question else f"question.{action}"
 
 
+def _review_details(title, arguments, diff):
+    text = json.dumps(arguments, indent=2)
+    if diff:
+        if any(ch != "\n" and not ch.isprintable() for ch in diff):
+            diff = "\n".join(json.dumps(line) for line in diff.split("\n"))
+        text += f"\n{diff}"
+    if len(title.encode("utf-8")) + 1 + len(text.encode("utf-8")) > _APPROVAL_BYTES or text.count("\n") >= 4096:
+        raise ValueError("Approval details exceed the terminal review limit")
+    return text
+
+
 class TurnObserver:
     def __init__(self, endpoint, workspace, turn_id, *, conversation=False, backend=None, config_path=None):
         self.endpoint = endpoint
         self.workspace = workspace
         self.turn_id = turn_id
         self.conversation = conversation
+        self.darwin = False if conversation else None
         self.cursor = 0
         self.opened_transcript = False
         self.opening_through = None
@@ -309,6 +322,10 @@ class TurnObserver:
         while True:
             try:
                 async with attach_host(self.endpoint, workspace=self.workspace, request_timeout=3) as client:
+                    if self.darwin is not False and "darwin.turn.follow" in client.hello["capabilities"]:
+                        await self._follow_darwin(client)
+                    if self.darwin is True:
+                        raise HostError("unavailable", "Shared host does not offer Darwin activity")
                     if method not in client.hello["capabilities"]:
                         self.status.set_text("Shared host does not offer the requested transcript")
                         return
@@ -428,6 +445,41 @@ class TurnObserver:
             finally:
                 self.client = None
 
+    async def _follow_darwin(self, client):
+        try:
+            page = await client.darwin_activity(self.turn_id, after=self.cursor)
+        except HostError as exc:
+            if self.darwin is not None or exc.error["code"] != "not_found":
+                raise
+            self.darwin = False
+            return
+        self.darwin = True
+        self.client = client
+        previous_status = None
+        writable = "darwin.review.decide" in client.hello["capabilities"]
+        self.help.set_text(self.approval_hint if writable else "Alt+R or /review · Read-only host · /notices · Ctrl+Q")
+        while True:
+            for row in page["records"]:
+                text = format_darwin_receipt({**row, "sequence": row["seq"]})
+                stamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
+                self.model.append_block(TranscriptRole.SYSTEM, plain_output(text), stamp)
+            self.cursor = page["next_after"]
+            if not page["has_more"]:
+                state = self.latest_state = page["state"]
+                review = page["review"]
+                self.pending = {review["seq"]: review} if review else {}
+                self._sync_approval_notices()
+                status = f"Shared Darwin · {state}"
+                if state == "open":
+                    status += " · owner active" if page["owner_active"] else " · owner offline"
+                if page["local_review"]:
+                    status += " · review in the owning terminal"
+                if status != previous_status and not self.action:
+                    self.status.set_text(self.approval_message or status)
+                    previous_status = status
+                await asyncio.sleep(0.5)
+            page = await client.darwin_activity(self.turn_id, after=self.cursor)
+
     def _interrupt_foreground(self):
         if self.theme_picker is not None:
             asyncio.get_running_loop().call_soon(self.theme_picker.restore)
@@ -477,6 +529,10 @@ class TurnObserver:
                     raise ValueError("Use /notices")
                 if not self.notices.open_history():
                     raise ValueError("Notification history unavailable")
+            elif command == "/theme":
+                await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
+            elif self.darwin and command not in ("/review", "/allow", "/deny"):
+                raise ValueError("Use /review, /allow SEQUENCE, /deny SEQUENCE, or /quit")
             elif command == "/history" and not rest:
                 await self._open_history()
             elif command == "/text":
@@ -494,8 +550,6 @@ class TurnObserver:
                 await self._goal_command(draft.split(maxsplit=2)[1:])
             elif command == "/schedule":
                 await self._schedule_command(draft.split(maxsplit=1)[1] if rest else "")
-            elif command == "/theme":
-                await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
             elif command == "/status" and rest[:1] == ["attempts"]:
                 await self._open_attempts(rest[1:])
             elif command == "/cancel" and not rest:
@@ -565,7 +619,7 @@ class TurnObserver:
         if self.client is None:
             raise ValueError("Wait for the shared host to reconnect")
         if method not in self.client.hello["capabilities"]:
-            if method in ("interaction.decide", "job.stop", "job.detach"):
+            if method in ("interaction.decide", "darwin.review.decide", "job.stop", "job.detach"):
                 raise ValueError("Shared host is read-only")
             if method == "turn.submit":
                 raise ValueError("Prompt submission unavailable on this host")
@@ -1364,12 +1418,24 @@ class TurnObserver:
     async def _read_approval(self, seq):
         if self.unconfirmed is not None:
             raise ValueError("Repeat the unconfirmed decision to check its receipt first")
-        client = self._connected("interaction.read")
+        client = self._connected("darwin.review.read" if self.darwin else "interaction.read")
         if seq not in self.pending:
             raise ValueError("Select a pending approval")
         request = self.pending[seq]
         turn_id, request_id = request.get("turn_id", self.turn_id), request["request_id"]
         self.review = None
+        if self.darwin:
+            page = await client.call("darwin.review.read", turn_id=turn_id)
+            view = page.get("review") or {}
+            if (self.pending.get(seq) != request or page.get("turn_id") != turn_id
+                    or view.get("review_id") != request_id or view.get("at") != seq
+                    or view.get("tool") != request["tool"] or view.get("decision") != "waiting"):
+                raise ValueError("Approval has changed. Wait for the activity to refresh")
+            title = f"{view['tool']} review {seq}"
+            file = view.get("file") or {}
+            text = _review_details(title, view.get("shell") or view["arguments"], file.get("diff"))
+            pin = (seq, turn_id, request_id, None, seq)
+            return title, text, pin, "darwin.review.decide" in client.hello["capabilities"]
         record = await client.call("interaction.read", turn_id=turn_id, request_id=request_id)
         if (
             self.pending.get(seq) is not request or record.get("state") != "pending" or record["sequence"] != request["seq"]
@@ -1377,50 +1443,79 @@ class TurnObserver:
         ):
             raise ValueError("Approval has changed. Wait for the transcript to refresh")
         review = interaction_arguments(record)
-        title, text = f"{record['tool']} review {seq}", json.dumps(review, indent=2)
-        if diff := record.get("diff"):
-            if any(ch != "\n" and not ch.isprintable() for ch in diff):
-                diff = "\n".join(json.dumps(line) for line in diff.split("\n"))
-            text += f"\n{diff}"
-        if len(title.encode("utf-8")) + 1 + len(text.encode("utf-8")) > _APPROVAL_BYTES or text.count("\n") >= 4096:
-            raise ValueError("Approval details exceed the terminal review limit")
+        title = f"{record['tool']} review {seq}"
+        text = _review_details(title, review, record.get("diff"))
         pin = (seq, turn_id, request_id, record["arguments_sha256"], record["through_seq"])
         return title, text, pin, "interaction.decide" in client.hello["capabilities"]
 
     async def _decide(self, seq, approved, *, reason=None):
-        client = self._connected("interaction.decide")
+        method = "darwin.review.decide" if self.darwin else "interaction.decide"
+        recovering_darwin = self.darwin and self.unconfirmed is not None
+        client = None if recovering_darwin else self._connected(method)
         if self.review is None or self.review[0] != seq:
             raise ValueError(f"Use /review {seq} before deciding")
         if reason is not None:
             from wairu.sessions.tool_outcomes import normalize_denial_reason
 
-            if INTERACTION_DENIAL_REASON not in client.hello["capabilities"]:
+            if self.darwin or INTERACTION_DENIAL_REASON not in client.hello["capabilities"]:
                 raise ValueError("The connected host does not support denial reasons")
             reason = normalize_denial_reason(reason)
         choice = (approved, reason)
         if self.unconfirmed is not None and choice != self.unconfirmed:
             raise ValueError("Repeat the same decision to confirm its receipt")
         _, turn_id, request_id, digest, at = self.review
-        intent = {"turn_id": turn_id, "request_id": request_id, "arguments_sha256": digest, "at": at, "approved": approved}
+        intent = {"turn_id": turn_id, "approved": approved}
+        if self.darwin:
+            intent["review_id"] = request_id
+        else:
+            intent.update(request_id=request_id, arguments_sha256=digest, at=at)
         if reason is not None:
             intent["denial_reason"] = reason
-        try:
-            receipt = await client.call("interaction.decide", **intent)
-        except OSError as exc:
-            self.unconfirmed = choice
-            receipt = await self._recover_decision(intent)
+        if recovering_darwin:
+            receipt = await self._recover_darwin_decision(intent)
             if receipt is None:
-                raise ValueError("Decision reply unavailable. Repeat the same decision after reconnecting") from exc
+                raise ValueError("Decision reply unavailable. Repeat the same decision after reconnecting")
             label = "Approval confirmed" if receipt["approved"] else "Denial confirmed"
-        except HostError as exc:
-            if exc.error["code"] in ("conflict", "not_found"):
-                self.review = self.unconfirmed = None
-            raise
         else:
-            label = "Decision recorded"
+            try:
+                receipt = await client.call(method, **intent)
+            except OSError as exc:
+                self.unconfirmed = choice
+                receipt = await (self._recover_darwin_decision(intent) if self.darwin else self._recover_decision(intent))
+                if receipt is None:
+                    raise ValueError("Decision reply unavailable. Repeat the same decision after reconnecting") from exc
+                label = "Approval confirmed" if receipt["approved"] else "Denial confirmed"
+            except HostError as exc:
+                if exc.error["code"] in ("conflict", "not_found"):
+                    self.review = self.unconfirmed = None
+                raise
+            else:
+                label = "Decision recorded"
+        if self.darwin and (
+                any(receipt.get(key) != value for key, value in intent.items())
+                or type(receipt.get("approved")) is not bool
+                or type(receipt.get("sequence")) is not int or receipt["sequence"] <= at):
+            raise ValueError("The host returned a different Darwin decision")
         self.review = self.unconfirmed = None
         self.approval_message = f"{label} · sequence {receipt['sequence']}"
         self.status.set_text(self.approval_message)
+
+    async def _recover_darwin_decision(self, intent):
+        target = {key: intent[key] for key in ("turn_id", "review_id")}
+        try:
+            async with attach_host(self.endpoint, workspace=self.workspace, request_timeout=3) as client:
+                if "darwin.turn.follow" not in client.hello["capabilities"]:
+                    return None
+                report = await client.call("darwin.review.read", **target)
+                if report.get("turn_id") != target["turn_id"]:
+                    return None
+                if receipt := report.get("decision"):
+                    return receipt
+                if ("darwin.review.decide" in client.hello["capabilities"]
+                        and (report.get("review") or {}).get("review_id") == target["review_id"]):
+                    return await client.call("darwin.review.decide", **intent)
+        except (OSError, HostError):
+            return None
 
     async def _recover_decision(self, intent):
         """Check the receipt first and retry only the original pending review."""
