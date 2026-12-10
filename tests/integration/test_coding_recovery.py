@@ -5800,6 +5800,16 @@ def test_recover_a_saved_model_reply_without_resending_or_repeating_tools(worksp
     turn.load()
     assert turn.inflight == step and step not in turn.steps
     assert len((workspace / "requests").read_text().splitlines()) == step + 1
+    if step == 3:
+        shell_result = next(turn.result_sequences[key] for key, value in turn.results.items()
+                            if value["result"]["tool_name"] == "run_command")
+        code, recovery, _ = run_host(workspace, ["turn", "recovery", turn.id], output_format="text")
+        assert code == 0 and f"wairu turn receipt {turn.id} {shell_result} --output" in recovery
+        assert "file checked" not in recovery
+        code, recorded, _ = run_host(workspace, ["turn", "receipt", turn.id, str(shell_result), "--output", "--json"])
+        assert code == 0 and recorded["exit_code"] == 0 and "file checked" in recorded["output"]["text"]
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+        assert (workspace / "checks").read_text() == "file checked\n"
     session_file = workspace / "sessions" / f"headless-{turn.id}.json"
     assistant_id = ChatSession.model_validate_json(session_file.read_text()).messages[-1].id
     resume = ["--resume-turn", turn.id]

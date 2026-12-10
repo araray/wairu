@@ -1317,7 +1317,9 @@ their start. Inspect proposals awaiting approval in their approval view.
 A file's confirmed post-image describes the saved edit result.
 Shell checks show an exit code, timeout, or unconfirmed outcome as recorded.
 Use `/diff TURN_ID` and `/tools checks TURN_ID` to inspect the underlying
-diffs and command output.
+diffs and command output. The CLI recovery report prints a `wairu turn receipt`
+command for the latest visible shell result. Run it to read the redacted saved
+output before deciding whether to authorize a resend.
 
 In either terminal, `/recovery pick` opens the report with actions for the
 current turn. The classic terminal uses a numbered menu. Pressing Enter on a

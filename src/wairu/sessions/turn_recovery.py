@@ -356,6 +356,11 @@ def _recorded_work_lines(work, turn_id, surface):
         commands.append(f"{command} {turn_id} --operation {edits[-1]['operation']}")
     if surface in {"owner", "picker"} and (checks := work["checks"]):
         commands.append(f"/tools checks {turn_id} {checks[-1]['number']}")
+    if surface == "cli":
+        result = next((row["result_sequence"] for row in reversed(work["checks"])
+                       if row["result_sequence"] is not None), None)
+        if result is not None:
+            commands.append(f"wairu turn receipt {turn_id} {result} --output")
     if commands:
         lines.append("Details · " + " · ".join(commands))
     return lines
