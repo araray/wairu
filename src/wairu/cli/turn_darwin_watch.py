@@ -48,6 +48,11 @@ class DarwinWatch:
                 return {"attempt_at": self.recording.attempt_sequences[number], "model_call": number}
         return {}
 
+    def tool_trace_link(self, run, frame):
+        return self.recording.tool_lineage.trace_link(
+            run, frame["call"], frame.get("tool"), effect=frame["type"].startswith("effect."),
+        )
+
     def consume(self, event):
         recording = self.recording
         previous = recording.extra.copy()
@@ -84,7 +89,11 @@ class DarwinWatch:
         if (approval := body.get("pending_approval")) and approval != previous.get("pending_approval"):
             decision = approval["decision"]
             if decision in ("waiting", "denied"):
-                yield {"type": "darwin.approval", "tool": _tool_name(approval["act"]["action"]["name"]), "state": decision}
+                lineage = self.recording.tool_lineage
+                yield {"type": "darwin.approval", "tool": _tool_name(approval["act"]["action"]["name"]), "state": decision,
+                       **lineage.coordinates(lineage.pending_review)}
+        elif body.get("darwin_review_trace") and (review := self.recording.tool_lineage.pending_review):
+            yield {"type": "darwin.approval", "state": "waiting", "reopened": True, **review}
         if (hook := body.get("pending_tool_hook")) and hook != previous.get("pending_tool_hook"):
             if hook["phase"] in ("pre_tool", "post_tool"):
                 yield {"type": "darwin.hook_started", "tool": _tool_name(hook["tool"]), "phase": hook["phase"]}
@@ -113,11 +122,13 @@ class DarwinWatch:
             effect = recording.native_effects[identity]
             previous = self.effects.get(identity)
             self.effects[identity] = effect
+            lineage = recording.tool_lineage
+            linked = lineage.coordinates(lineage.effects.get(identity))
             if (shell_exit := recording.shell_exits.get(identity)) is not None and shell_exit["sequence"] == sequence:
-                yield {"type": DARWIN_SHELL_EXIT, "shell_exit": shell_exit}
+                yield {"type": DARWIN_SHELL_EXIT, "shell_exit": shell_exit, **linked}
             elif effect != previous and effect["state"] in _EFFECT_STATES:
                 yield {"type": "darwin.effect", "effect": identity, "tool": _tool_name(effect["tool"]),
-                       "state": effect["state"], "recovered": effect["recovered"]}
+                       "state": effect["state"], "recovered": effect["recovered"], **linked}
         if (saved := body.get("pending_shell_observation")) and saved != previous.get("pending_shell_observation"):
             yield {"type": "darwin.observation_ready", "effect": saved["effect"]}
 

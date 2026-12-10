@@ -102,6 +102,13 @@ class _HostToolCall:
 # beside its transport result for the duration of this invocation.
 _host_tool_outcome: ContextVar[_HostToolCall | None] = ContextVar("darwin_host_tool_outcome", default=None)
 
+
+def current_darwin_tool_link(turn_id: str) -> dict | None:
+    if (call := _host_tool_outcome.get()) and call.trace is not None and call.ref is not None:
+        return call.trace.darwin_tool_link(turn_id, call.ref)
+    return None
+
+
 #: W4 — the approval strategy contract of :func:`build_darwin_tool_handler`.
 #: Invoked ONLY for ``requires_approval`` tools, with the exact call about
 #: to execute; it RETURNS to approve and RAISES ``PermissionError`` (with the
@@ -1298,10 +1305,13 @@ def build_darwin_tool_handler(
                 shell_cwd = approvals.shell_dispatch_cwd(tool_def, arguments)
             if shell_cwd is not None and effects.observe_shell_results:
                 shell_approval = approvals.saved_action()
+            closes_approval = approvals is not None and approvals.pending is not None
+            link = current_darwin_tool_link(effects.turn_id) if closes_approval and effects.turn_id else None
             receipt = await effects.begin(
                 name, arguments, None if tool_hooks and hook_checkpoint is None else preview,
-                **({"closes_approval": True} if approvals is not None and approvals.pending else {}),
+                **({"closes_approval": True} if closes_approval else {}),
                 **({"reviewed_shell": True} if shell_cwd is not None else {}),
+                **({"trace_call": link} if link is not None else {}),
             )
         if active is not None:
             active.effect_started = True

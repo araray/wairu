@@ -8,6 +8,7 @@ from uuid import UUID
 
 from wairu.sessions.compiler_feedback import valid_compiler_locations
 from wairu.sessions.darwin_attempts import read_fly_attempts
+from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest, default_journal
 
@@ -80,6 +81,7 @@ class DarwinRecording:
         self.attempt_sequences: dict[int, int] = {}
         self.native_effects: dict[str, dict] = {}
         self.shell_exits: dict[str, dict] = {}
+        self.tool_lineage = DarwinToolLineage()
         self.file_edit_receipts: dict[str, tuple[dict, str]] = {}
         self.reviewed_shell_commands: dict[str, str] = {}
         self.completed: dict | None = None
@@ -138,6 +140,7 @@ class DarwinRecording:
                     self._project_shell_exit(effect, sequence)
                 for effect in body.get("darwin_recovered_effects", ()):
                     self._project_effect(effect, recovered=True)
+                self.tool_lineage.observe(sequence, body, self)
                 self.extra.update(body)
             elif kind == "darwin.completed":
                 self.completed = body

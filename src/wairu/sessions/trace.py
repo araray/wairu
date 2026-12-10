@@ -367,6 +367,11 @@ class TraceRecorder:
             return None
         return {"run": self._run, "request": request.id, "ordinal": request.ordinal + 1}
 
+    def darwin_tool_link(self, turn_id: str, call: int) -> dict | None:
+        if self._darwin_timeline and turn_id == self._turn:
+            return {"run": self._run, "call": call}
+        return None
+
     def _record(self, kind, **fields):
         self._seq += 1
         return {

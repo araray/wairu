@@ -47,10 +47,15 @@ class _CaptureFeed:
                 continue
             if self.darwin:
                 link = {}
-                if self.follower.binding is not None and frame["type"] in {"provider.observation", "provider.transport"}:
-                    if (route := self.follower.projection.provider_projection.attempts.get(frame.get("provider_attempt"))):
-                        link = journal_view.trace_link(self.run_id, route)
-                        if not link and not final and journal_view.tail() > cursor:
+                if self.follower.binding is not None:
+                    kind = frame["type"]
+                    if kind in TOOL_CALL_LABELS:
+                        link = journal_view.tool_trace_link(self.run_id, frame)
+                    elif kind in {"provider.observation", "provider.transport"}:
+                        if route := self.follower.projection.provider_projection.attempts.get(frame.get("provider_attempt")):
+                            link = journal_view.trace_link(self.run_id, route)
+                    if not link and not final and (kind in TOOL_CALL_LABELS or kind.startswith("provider.")):
+                        if journal_view.tail() > cursor:
                             return
             else:
                 if proposal is not None:
@@ -135,6 +140,8 @@ def format_trace_watch(record):
     if record["link"] == "verified":
         if "model_call" in record:
             where = f"Darwin call {record['model_call']} · journal #{record['attempt_at']}"
+        elif "review_at" in record:
+            where = f"Darwin review #{record['review_at']}"
         else:
             where = f"Request #{record['attempt_at']}"
     parts = [where, f"{prefix} · trace #{frame['trace_seq']}"]
@@ -145,6 +152,8 @@ def format_trace_watch(record):
         return " · ".join([*parts, "Saved reply handed off for OpenRouter accounting"])
     if kind in TOOL_CALL_LABELS:
         parts.append(f"Call {frame['call']} · {frame.get('tool', 'other')} · {TOOL_CALL_LABELS[kind]}")
+        parts.extend(f"{label} #{record[field]}" for field, label in (("review_at", "Review"), ("effect_at", "Effect"))
+                     if field in record and (field != "review_at" or "model_call" in record))
         if catalog := frame.get("catalog"):
             parts.append(catalog.replace("_", " "))
         parts.extend(tool_call_timings({"approval_wait_ns": None, "invocation_ns": None, **frame,

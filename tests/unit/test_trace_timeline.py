@@ -132,6 +132,33 @@ def test_darwin_timeline_uses_original_exit_checkpoint_and_safe_location_rows(tm
     assert "PRIVATE BUILD OUTPUT" not in json.dumps(report) and "/private.cpp" not in json.dumps(report)
 
 
+@pytest.mark.parametrize("same_iteration", [True, False])
+def test_darwin_review_links_exact_decision_and_separates_capture_dispatch(same_iteration):
+    from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
+    from wairu.sessions.journal import contract_digest
+
+    original, resumed = "a" * 32, "b" * 32
+    action = {"id": "tool-wire-id", "name": "patch_file", "arguments": {"path": "private source.py"}}
+    proposal = {"action": action, "iteration": 8, "session_id": "session"}
+    review = {"act": {**proposal, "iteration": 8 if same_iteration else 9}, "decision": "waiting"}
+    recording = SimpleNamespace(extra={"pending_native_decision": {"proposal": proposal, "attempt": 3}},
+                                attempts={3: {"phase": "think", "outcome": "completed"}}, attempt_sequences={3: 6})
+    lineage = DarwinToolLineage()
+    lineage.observe(7, {"pending_approval": review, "darwin_review_trace": {"run": original, "call": 1}}, recording)
+    recording.extra = {"pending_approval": review}
+    lineage.observe(10, {"darwin_review_trace": {"run": resumed, "call": 1}}, recording)
+    signature = contract_digest({"tool": action["name"], "arguments": action["arguments"]})
+    lineage.observe(11, {"pending_approval": None, "darwin_effect": {
+        "id": "effect", "tool": action["name"], "state": "started", "signature": signature,
+        "trace_call": {"run": resumed, "call": 1},
+    }}, recording)
+    origin = {"review_at": 7, **({"model_call": 3, "attempt_at": 6} if same_iteration else {})}
+    assert lineage.trace_link(original, 1, "patch_file") == origin
+    assert lineage.trace_link(original, 1, "patch_file", effect=True) == {}
+    assert lineage.trace_link(resumed, 1, "patch_file", effect=True) == {**origin, "effect_at": 11, "effect": "effect"}
+    assert lineage.trace_link(resumed, 1, "edit_file", effect=True) == {}
+
+
 def test_timeline_requires_one_turn_and_canonical_workspace(tmp_path, scoped_turn):
     turn, journal, workspace = scoped_turn
     first, foreign = tmp_path / "first.jsonl", tmp_path / "foreign.jsonl"

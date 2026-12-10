@@ -179,10 +179,14 @@ class DarwinApprovalRecorder:
     async def _prepare(self, state, name, arguments, digest, *, kind) -> str:
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
 
-        from wairu.sessions.darwin_stream import DarwinStop
+        from wairu.sessions.darwin_stream import DarwinStop, current_darwin_tool_link
 
+        trace_call = current_darwin_tool_link(self._recording.writer.id)
         if self.matches(state, name, arguments):
             self._require_review(kind, digest)
+            if (self.pending["decision"] == "waiting" and trace_call is not None
+                    and trace_call != self._recording.extra.get("darwin_review_trace")):
+                await self._save({"darwin_review_trace": trace_call})
             return self.pending["decision"]
 
         action = ActResumeCheckpoint.capture(state)
@@ -192,6 +196,7 @@ class DarwinApprovalRecorder:
             "state": state.to_resume_snapshot(**self._limits),
             "pending_approval": {"act": action.model_dump(mode="json"), "preview": digest, "decision": "waiting",
                                  "kind": kind},
+            **({"darwin_review_trace": trace_call} if trace_call is not None else {}),
             **({"pending_native_decision": None} if self.decision else {}),
         })
         return "waiting"

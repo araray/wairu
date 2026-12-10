@@ -44,10 +44,11 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
         events.append(entry)
     for effect_id, exit_receipt in recording.shell_exits.items():
         effect = recording.native_effects[effect_id]
+        lineage = recording.tool_lineage.coordinates(recording.tool_lineage.effects.get(effect_id))
         events.append({
             "sequence": exit_receipt["sequence"], "kind": DARWIN_SHELL_EXIT, "tool": "run_command",
             "outcome": "failed" if exit_receipt["exit_code"] or exit_receipt["timed_out"] else "succeeded",
-            "shell_exit": exit_receipt, "recovered": effect["recovered"],
+            "shell_exit": exit_receipt, "recovered": effect["recovered"], **lineage,
         })
     if recording.completed is not None:
         events.append({"sequence": recording.writer.tail, "kind": "turn.closed"})
@@ -79,6 +80,12 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
                 "capture": number, "kind": "attempt.started", "routes": [observed],
             })
         counts = report.get("provider_capture", {})
+        calls = []
+        for call in report.get("tool_calls", ()):
+            link = (recording.tool_lineage.trace_link(run, call["call"], call["tool"],
+                                                     effect=call["last_observation"].startswith("effect."))
+                    if registered else {})
+            calls.append({**call, **({"journal": link} if link else {})})
         segments.append({
             "number": number, "run": run, "closed": report["closed"], "registered": registered,
             **({"path": report["registered_path"]} if registered else {}),
@@ -89,7 +96,7 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
             "unlinked_routes": unlinked, "unavailable_links": [],
             "unlinked_http_attempts": len(report.get("unlinked_http_attempts", ())),
             "darwin_timeline": report["darwin_timeline"],
-            "tool_calls": report.get("tool_calls", []),
+            "tool_calls": calls,
         })
     status = recording.status()
     verifier = status.get("required_check") or {}

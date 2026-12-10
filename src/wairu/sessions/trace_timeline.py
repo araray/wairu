@@ -989,6 +989,13 @@ def format_timeline_capture(capture):
             lines.append("  Showing the latest 12 observed tool calls")
         for call in calls[-12:]:
             lines.append(f"  {describe_tool_call(call)}")
+            if link := call.get("journal"):
+                details = [f"Review #{link['review_at']}"]
+                if "model_call" in link:
+                    details.insert(0, f"Darwin model call {link['model_call']} · request #{link['attempt_at']}")
+                if "effect_at" in link:
+                    details.append(f"Effect #{link['effect_at']}")
+                lines.append("    " + " · ".join(details))
             lines.extend(f"    {detail}" for detail in tool_call_timings(call))
     return "\n".join(lines)
 

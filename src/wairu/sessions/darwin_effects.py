@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.compiler_feedback import CompilerDiagnosticPrefix, compiler_error_locations, valid_compiler_locations
+from wairu.sessions.darwin_tool_lineage import valid_trace_call
 from wairu.sessions.darwin_source_guidance import compiler_read_suggestions
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision
@@ -264,6 +265,8 @@ class DarwinEffectCheckpoint:
             raise ValueError("Resume this Darwin effect checkpoint in its original workspace and session.")
         if "reviewed_shell" in receipt and (receipt["reviewed_shell"] is not True or receipt["tool"] != "run_command"):
             raise ValueError("Invalid Darwin shell review binding.")
+        if "trace_call" in receipt and not valid_trace_call(receipt["trace_call"]):
+            raise ValueError("Invalid Darwin effect capture coordinate.")
         if "shell_command" in receipt and (not receipt.get("reviewed_shell")
                                             or not re.fullmatch(r"[0-9a-f]{64}", str(receipt["shell_command"]))):
             raise ValueError("Invalid Darwin shell command identity.")
@@ -371,13 +374,15 @@ class DarwinEffectCheckpoint:
 
     async def begin(
         self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
-        reviewed_shell: bool = False,
+        reviewed_shell: bool = False, trace_call: dict | None = None,
     ) -> dict:
         self.ensure_resolved()
         receipt = {
             "version": 1, "id": uuid.uuid4().hex, "workspace": self.workspace, "session": self.session_id,
             "tool": name, "signature": contract_digest({"tool": name, "arguments": arguments}), "state": "started",
         }
+        if trace_call is not None:
+            receipt["trace_call"] = trace_call
         if reviewed_shell:
             receipt["reviewed_shell"] = True
             receipt["shell_command"] = contract_digest({"command": arguments["command"]})

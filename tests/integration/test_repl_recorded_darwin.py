@@ -396,6 +396,7 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     secret_marker = "--token synthetic-credential-do-not-save"
     diagnostic = "RECOVERED_CHECK_FAILURE"
     compiler_tail = boundary == "settled-compiler-tail"
+    traced_review = compiler_tail or boundary == "waiting"
     compiler = boundary in {"settled-compiler", "live-compiler", "settled-compiler-tail"}
     live_compiler = boundary == "live-compiler"
     if compiler:
@@ -537,7 +538,7 @@ main()
                               if boundary == "settled-post-hook" else ""))
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "shell-recovery"]
-        if compiler_tail:
+        if traced_review:
             options.extend(["--trace-dir", str(tmp_path / "trace")])
         with Peer([*first, *options], env, workspace, 50, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
@@ -553,18 +554,19 @@ main()
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
-            if compiler_tail:
+            if traced_review:
                 from wairu.sessions.darwin_recording import latest_interactive_darwin
 
                 with monkeypatch.context() as snapshot:
                     snapshot.chdir(workspace)
                     snapshot.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
                     recorded = latest_interactive_darwin("shell-recovery")
-                    receipt = recorded.extra["darwin_effect"]
+                turn_id = recorded.writer.id
+            if compiler_tail:
+                receipt = recorded.extra["darwin_effect"]
                 assert "BUILD_TAIL_VISIBLE" in receipt["shell_feedback"]["stderr"]
                 assert diagnostic.splitlines()[0] not in receipt["shell_feedback"]["stderr"]
                 assert receipt.get("compiler_locations") == [{"path": "candidate.cpp", "line": 4, "column": 1}]
-                turn_id = recorded.writer.id
                 watch = observers.enter_context(Peer(
                     [str(entry), "turn", "watch", turn_id, "--json", "--recorded-captures"],
                     env, workspace, 100, tmp_path / "live-watch.log", rpc=True,
@@ -632,6 +634,27 @@ main()
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         assert not provider.failures
+        if boundary == "waiting":
+            args = ["turn", "watch", turn_id, "--recorded-captures", "--json", "--once"]
+            output = subprocess.check_output([entry, *args], env=env, cwd=workspace, text=True, timeout=20)
+            rows = [json.loads(line) for line in output.splitlines()]
+            approvals = [row for row in rows if row["type"] == "watch.trace"
+                         and row["trace"]["type"] == "approval.requested" and row["trace"]["tool"] == "run_command"]
+            assert len(approvals) == 2 and len({row["capture"] for row in approvals}) == 2
+            assert all(row["link"] == "verified" and row["model_call"] == 2 for row in approvals)
+            [review_at] = {row["review_at"] for row in approvals}
+            [started] = [row for row in rows if row["type"] == "watch.trace"
+                         and row["trace"]["type"] == "effect.started"]
+            assert started["link"] == "verified" and started["review_at"] == review_at < started["effect_at"]
+            assert started["attempt_at"] < review_at and started["model_call"] == 2
+            assert "job.py" not in output
+            timeline = json.loads(subprocess.check_output(
+                [entry, "trace", "timeline", "--turn", turn_id], env=env, cwd=workspace, text=True, timeout=20,
+            ))
+            [original, resumed] = [row["tool_calls"][0]["journal"] for row in timeline["captures"]]
+            assert original["review_at"] == resumed["review_at"] == review_at
+            assert original["model_call"] == resumed["model_call"] == 2
+            assert "effect_at" not in original and resumed["effect_at"] == started["effect_at"]
         if compiler_tail:
             watch.json_until(lambda row: row.get("state") == "closed", "durable Darwin completion")
             remaining, _ = watch.process.communicate(timeout=10)
