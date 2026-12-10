@@ -55,6 +55,32 @@ def test_watch_reads_again_when_recovery_advances_a_closed_roster(monkeypatch):
     assert seen == [stale, successor]
 
 
+def test_writer_watch_counts_settled_tool_receipts_through_the_observed_cursor(tmp_path):
+    from wairu.sessions.swarm_watch import _writer_receipt_counts, format_worker_activity
+
+    journal = SessionJournal(tmp_path)
+    turn = "a" * 32
+    rows = [
+        ("attempt.started", {}),
+        ("tool.result", {"executed": True, "result": {"tool_name": "read_file_lines", "success": True}}),
+        ("tool.result", {"executed": False, "result": {"tool_name": "patch_file", "success": True}}),
+        ("tool.result", {"executed": True, "result": {"tool_name": "run_command", "success": True}}),
+        ("attempt.started", {}),
+        ("tool.result", {"executed": True, "result": {"tool_name": "patch_files", "success": True}}),
+    ]
+    for tail, (kind, body) in enumerate(rows):
+        journal.append(stream=turn, workspace="repo", parent="", category="swarm-turn",
+                       expected_tail=tail, command=str(tail), kind=kind, body=body)
+    with journal.transaction() as db:
+        pending = _writer_receipt_counts(db, turn, 5)
+        settled = _writer_receipt_counts(db, turn, 6)
+
+    assert pending == {"requests": 2, "reads": 1, "edits": 0}
+    assert settled == {"requests": 2, "reads": 1, "edits": 1}
+    _, line = format_worker_activity({"phase": "model_request", "at": 5, "writer_receipts": pending})
+    assert "Writer turn · requests 2 · read receipts 1 · edit receipts 0" in line
+
+
 def test_draft_watch_requires_the_verifier_lease_and_matching_generation(tmp_path):
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.swarm_draft_checks import _BASE_STEP, _CATEGORY, _run_id, draft_check_activity_in

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from time import monotonic, sleep, time
 
 from wairu.host.job_access import plain_output
+from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.context_retry_evidence import (
     format_context_retry_stop,
     native_context_api,
@@ -36,6 +37,7 @@ from wairu.sessions.swarm_reads import pending_required_read_proofs_in, required
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import SAVED_CAPACITY_REQUEST
 from wairu.sessions.swarm_tool_activity import proposal_rejection_label, worker_proposal_rejection
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.tool_outcomes import TOOL_REJECTED
 from wairu.sessions.trace_context import PUBLIC_TOOLS
@@ -290,6 +292,26 @@ def _worker_finding_progress(db, member, worker):
     return {"state": "pending", "required": required, "cited": 0, "verified": 0, "issue_counts": {}}
 
 
+def _writer_receipt_counts(db, turn, through):
+    counts = Counter({"requests": 0, "reads": 0, "edits": 0})
+    rows = db.execute("""
+        SELECT kind, json_extract(body,'$.result.tool_name') AS tool, count(*) AS count
+        FROM events WHERE stream=? AND seq<=? AND (
+            kind='attempt.started' OR (kind='tool.result' AND json_type(body,'$.executed')='true'
+                AND json_type(body,'$.result.success')='true' AND json_extract(body,'$.pending') IS NULL)
+        ) GROUP BY kind, tool
+    """, (turn, through))
+    edit_tools = WORKTREE_EDITS | {PATCH_FILES}
+    for row in rows:
+        if row["kind"] == "attempt.started":
+            counts["requests"] += row["count"]
+        elif row["tool"] in edit_tools:
+            counts["edits"] += row["count"]
+        elif row["tool"] in WORKTREE_TOOLS:
+            counts["reads"] += row["count"]
+    return dict(counts)
+
+
 def observe_swarm_workers(journal, workspace, roster, *, members=()):
     """Join current roster positions to generation-bound worker checkpoints."""
     batch, parent = roster["batch_id"], roster["session_id"]
@@ -316,7 +338,8 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
                 needs_proofs = member.get("required_reads") and not (member.get("result") or {}).get("read_evidence")
                 failed = member["state"] == "failed"
                 needs_findings = member.get("required_findings") and not (member.get("result") or {}).get("finding_evidence")
-                if visible or needs_proofs or failed or needs_findings:
+                writer = member.get("required_edit") is True
+                if visible or needs_proofs or failed or needs_findings or writer:
                     worker = roster_worker(journal, workspace, roster, member)
                     if (visible or failed) and (activity := worker_activity_in(
                         db, worker, member.get("draft_check"), only_terminal_diagnostic=failed,
@@ -324,6 +347,18 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
                         if historical or failed:
                             activity["historical"] = True
                         result["workers"][ordinal] = activity
+                    if writer and not (activity and activity["phase"] == "prior_generation"):
+                        if activity:
+                            turn, through = activity["turn_id"], activity["through_seq"]
+                        elif latest := latest_worker_turn(db, worker):
+                            turn, through = latest["id"], latest["tail"]
+                        else:
+                            turn, through = None, 0
+                        if through:
+                            receipts = _writer_receipt_counts(db, turn, through)
+                            result.setdefault("writer_receipts", {})[ordinal] = receipts
+                            if activity:
+                                activity["writer_receipts"] = receipts
             if coverage := _worker_read_coverage(db, member, worker, activity, active=active and not historical):
                 result.setdefault("read_coverage", {})[ordinal] = coverage
             if findings := _worker_finding_progress(db, member, worker):
@@ -366,6 +401,8 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
             row["read_coverage"] = coverage
         if findings := activity.get("finding_progress", {}).get(ordinal):
             row["finding_progress"] = findings
+        if receipts := activity.get("writer_receipts", {}).get(ordinal):
+            row["writer_receipts"] = receipts
         if member.get("generation", 1) == roster["generation"] and ordinal in routing:
             phase, detail = routing[ordinal]
             row["scheduling"] = {"state": phase, "detail": detail}
@@ -435,6 +472,8 @@ def format_worker_activity(row):
             details.append(f"check generation {generation}")
         if count := check.get("source_excerpt_count"):
             details.append(f"source excerpts {count}")
+        if receipts := row.get("writer_receipts"):
+            details.append(_writer_receipt_summary(receipts))
         return phase, " · ".join(details)
     details = [f"{phase.capitalize()} · journal #{row['at']}"]
     if proposal := row.get("tool_rejection"):
@@ -501,7 +540,14 @@ def format_worker_activity(row):
         details.extend(f"{count} {tool} {stage.replace('_', ' ')}" for (tool, stage), count in counts.items())
         if (remaining := row["pending_total"] - len(row["pending"])):
             details.append(f"{remaining} more pending")
+    if receipts := row.get("writer_receipts"):
+        details.append(_writer_receipt_summary(receipts))
     return phase, " · ".join(details)
+
+
+def _writer_receipt_summary(receipts):
+    return (f"Writer turn · requests {receipts['requests']} · "
+            f"read receipts {receipts['reads']} · edit receipts {receipts['edits']}")
 
 
 def format_read_coverage(coverage):
@@ -549,5 +595,7 @@ def format_swarm_watch(snapshot):
             _, detail = format_worker_activity(row)
             last_observed = row.get("historical") or not snapshot["coordinator_active"]
             label += " · " + ("Last observed · " if last_observed else "") + detail
+        elif receipts := member.get("writer_receipts"):
+            label += " · " + _writer_receipt_summary(receipts)
         lines.append(label)
     return plain_output("\n".join(lines))
