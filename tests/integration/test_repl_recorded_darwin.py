@@ -242,7 +242,7 @@ def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tm
         assert saved["usage"]["model_attempts"] == 2 and not provider.failures
 
 
-@pytest.mark.parametrize("boundary", ["waiting", "changed", "denied"])
+@pytest.mark.parametrize("boundary", ["waiting", "changed", "denied", "provider-response", "guard-allowed", "guard-denied"])
 def test_avui_restores_exact_native_edit_before_dispatch(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -257,9 +257,12 @@ def test_avui_restores_exact_native_edit_before_dispatch(tmp_path, monkeypatch, 
     file.write_text("BEFORE\n")
     barrier, guard_log = tmp_path / "denial", tmp_path / "guards"
     guard = tmp_path / "guard.py"
+    denied_by_guard = boundary == "guard-denied"
+    before_review = boundary in {"provider-response", "guard-allowed", "guard-denied"}
     guard.write_text(
         "import os\nfrom pathlib import Path\n"
         f"with Path({str(guard_log)!r}).open('a') as out: print(os.environ['WAIRU_TOOL_NAME'], file=out)\n"
+        f"raise SystemExit({int(denied_by_guard)})\n"
     )
     first = [str(entry)]
     if boundary == "denied":
@@ -274,6 +277,22 @@ async def pause(self, *args):
     Path({str(barrier)!r}).touch()
     await asyncio.sleep(35)
 DarwinApprovalRecorder.deny = pause
+main()
+"""]
+    elif before_review:
+        condition = ("'pre_tool' not in decision" if boundary == "provider-response" else "'pre_tool' in decision")
+        first = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+checkpoint = DarwinRecording.checkpoint
+async def pause(self, *, extra, **kwargs):
+    await checkpoint(self, extra=extra, **kwargs)
+    if (decision := extra.get("pending_native_decision")) and {condition}:
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(35)
+DarwinRecording.checkpoint = pause
 main()
 """]
     provider = Script()
@@ -294,6 +313,8 @@ main()
         decisions.append("answer")
         if boundary == "denied":
             assert "denied" in messages and file.read_text() == "BEFORE\n"
+        elif denied_by_guard:
+            assert "blocked by pre_tool hook" in messages and file.read_text() == "BEFORE\n"
         else:
             assert "AFTER-EXACT" in messages and file.read_text() == "AFTER-EXACT\n"
         return "Final Answer: The resumed proposal was settled."
@@ -310,14 +331,17 @@ main()
         with Peer([*first, *options], env, workspace, 45, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Make the exact candidate edit and report it.\r")
-            peer.terminal(b"/allow 1")
-            peer.terminal(b"+AFTER-EXACT")
-            assert file.read_text() == "BEFORE\n"
-            if boundary == "denied":
-                peer.send(b"/deny 1\r")
+            if not before_review:
+                peer.terminal(b"/allow 1")
+                peer.terminal(b"+AFTER-EXACT")
+                if boundary == "denied":
+                    peer.send(b"/deny 1\r")
+            if boundary == "denied" or before_review:
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
+            assert file.read_text() == "BEFORE\n"
+            assert guard_log.exists() == (boundary != "provider-response")
             peer.kill()
         before = len(provider.requests)
         assert decisions == ["plan", "patch"]
@@ -326,9 +350,9 @@ main()
         with Peer([str(entry), *options], env, workspace, 45, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
-            peer.terminal(b"Saved proposal patch_file")
+            peer.terminal(b"Saved decision patch_file from model attempt 2" if before_review else b"Saved proposal patch_file")
             peer.send(b"/resume-turn\r")
-            if boundary == "waiting":
+            if boundary in {"waiting", "provider-response", "guard-allowed"}:
                 peer.terminal(b"/allow 1")
                 peer.terminal(b"+AFTER-EXACT")
                 assert len(provider.requests) == before

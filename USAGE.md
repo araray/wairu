@@ -13202,6 +13202,12 @@ Check the diff and give fresh approval. A saved denial stays in force.
 If the current file yields a different preview, inspect the workspace
 and abandon the saved proposal using the cursor from `/recovery`.
 
+If the model's native file action settled before review opened,
+`/resume-turn` can validate the saved action and prepare its first
+preview without repeating planning or the model's choice. A settled
+pre-tool hook keeps its original outcome. The review still needs your
+approval before the file changes.
+
 An unconfirmed provider attempt requires
 `/resume-turn --retry-provider-at NUMBER`. An unconfirmed tool hook or
 an edit whose post-image changed requires inspection. The abandon cursor

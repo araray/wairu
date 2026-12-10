@@ -204,19 +204,21 @@ class DarwinEffectCheckpoint:
         if self._effect is not None and self._effect["state"] in ("started", "unknown"):
             raise DarwinStop("effect_outcome_unknown", self.review_message(self._effect, turn_id=self.turn_id))
 
-    async def run_tool_hook(self, phase: str, tool: str, action, *args):
+    async def run_tool_hook(self, phase: str, tool: str, action, *args, settlement=None):
         """Commit before a configured hook can start its own effects."""
         from wairu.sessions.darwin_stream import DarwinStop
 
-        async def save(pending: dict | None):
+        async def save(pending: dict | None, fields=None):
             try:
-                await self._manager.checkpoint(session_id=self.session_id, extra={"pending_tool_hook": pending})
+                await self._manager.checkpoint(
+                    session_id=self.session_id, extra={"pending_tool_hook": pending, **(fields or {})},
+                )
             except Exception as exc:
                 raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin tool hook boundary.") from exc
 
         await save({"phase": phase, "tool": tool})
         result = await action(*args)
-        await save(None)
+        await save(None, settlement(result) if settlement is not None and result is not None else None)
         return result
 
     async def begin(

@@ -127,6 +127,15 @@ def _darwin_act_resume() -> bool:
             and "act_resume" in signature(CognitiveCycle.run_streaming).parameters)
 
 
+def _darwin_native_decision_resume() -> bool:
+    from llmcore.agents.cognitive.models import NativeDecisionCheckpoint
+    from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
+
+    return (CognitiveCycle.supports_native_decision_resume is True
+            and callable(NativeDecisionCheckpoint.from_response)
+            and "decision_resume" in signature(CognitiveCycle.run_streaming).parameters)
+
+
 def _terminal() -> bool:
     from avui.backend import HeadlessBackend, HeadlessConfig
     from avui.geometry import Size
@@ -289,6 +298,7 @@ def preview_report() -> dict:
             ("recorded_tool_cutoff", _recorded_tool_cutoff),
             ("recorded_request_observers", _recorded_request_observers),
             ("darwin_act_resume", _darwin_act_resume),
+            ("darwin_native_decision_resume", _darwin_native_decision_resume),
             ("avui_workflow", _terminal),
             ("exact_index_apis", _indexed_evidence),
             ("indexed_opening_context", _indexed_opening_context),

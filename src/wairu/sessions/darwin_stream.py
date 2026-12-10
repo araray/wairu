@@ -65,7 +65,7 @@ from wairu.sessions.tool_outcomes import (
 from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
-    from llmcore.agents.cognitive.models import ActResumeCheckpoint
+    from llmcore.agents.cognitive.models import ActResumeCheckpoint, NativeDecisionCheckpoint
 
     from wairu.sessions.darwin_approval import DarwinApprovalRecorder
     from wairu.sessions.darwin_attempts import FlyDarwinAttempts
@@ -225,10 +225,14 @@ class _MeteredDarwinProvider:
                                              phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure,
                                              usage_currency=getattr(self._provider, "usage_cost_currency", None))
                 if checkpoint is not None:
-                    if response is not None and failure is None and self._checkpoint_result is not None:
-                        await checkpoint.finish(number, record, extra=self._checkpoint_result(response))
-                    else:
-                        await checkpoint.finish(number, record)
+                    extra = None
+                    if response is not None and failure is None:
+                        if self._checkpoint_result is not None:
+                            extra = self._checkpoint_result(response)
+                        elif (self._phase == "think" and kwargs.get("stream", False) is False
+                              and kwargs.get("tools") and self._usage.approvals is not None):
+                            extra = self._usage.approvals.stage_response(_workspace_state.get(), response, number)
+                    await checkpoint.finish(number, record, extra=extra)
                     self._usage.checkpointed = len(self._usage.records)
                 await self._usage.save_attempts()
             except Exception as exc:
@@ -800,6 +804,7 @@ async def stream_cognitive_updates(
     tool_allow: Iterable[str] | None = None,
     native_decision_prompt: bool | None = None,
     act_resume: ActResumeCheckpoint | None = None,
+    decision_resume: NativeDecisionCheckpoint | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -834,6 +839,7 @@ async def stream_cognitive_updates(
             no tools, and `None` leaves the catalog unrestricted.
         native_decision_prompt: Preferred prompt for native schema requests on this run.
         act_resume: The saved native proposal to continue in the first iteration.
+        decision_resume: The saved buffered decision to pass through validation.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -894,6 +900,10 @@ async def stream_cognitive_updates(
         if getattr(cycle, "supports_act_resume", False) is not True:
             raise ValueError("The installed llmcore cannot reopen the saved native proposal.")
         kwargs["act_resume"] = act_resume
+    if decision_resume is not None:
+        if getattr(cycle, "supports_native_decision_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot reopen the saved Darwin decision.")
+        kwargs["decision_resume"] = decision_resume
 
     iterations = getattr(agent_state, "iterations", ())
     last_iteration = iterations[-1] if iterations else None
@@ -1156,7 +1166,9 @@ def build_darwin_tool_handler(
         risk = metadata["risk_level"]
         require_authority()
         approvals = usage.approvals if usage is not None else None
-        restored_review = approvals is not None and approvals.matches(_workspace_state.get(), name, arguments)
+        state = _workspace_state.get()
+        restored_review = approvals is not None and approvals.matches(state, name, arguments)
+        pending_decision = approvals is not None and approvals.matches_decision(state, name, arguments)
         try:
             validate_tool_arguments(arguments, schema, label=f"Tool '{name}'",
                                     schema_limits=tool_argument_feedback, schema_fields=tool_argument_feedback)
@@ -1198,9 +1210,12 @@ def build_darwin_tool_handler(
         if restored_review:
             pre_tool = None
         elif hook_checkpoint is not None and getattr(runner, "has_pre_tool", False):
-            pre_tool = await hook_checkpoint.run_tool_hook(
-                "pre_tool", name, check_pre_tool_hook, runner, name, risk, deepcopy(arguments),
-            )
+            pre_tool = approvals.saved_pre_tool() if pending_decision else None
+            if pre_tool is None:
+                pre_tool = await hook_checkpoint.run_tool_hook(
+                    "pre_tool", name, check_pre_tool_hook, runner, name, risk, deepcopy(arguments),
+                    settlement=approvals.pre_tool_fields if pending_decision else None,
+                )
         else:
             pre_tool = await check_pre_tool_hook(runner, name, risk, deepcopy(arguments)) if runner is not None else None
         if pre_tool is not None and not pre_tool.allowed:

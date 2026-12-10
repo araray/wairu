@@ -1223,6 +1223,8 @@ def format_timeline(report: dict) -> str:
         state.append(f"Durable status · {darwin['state']} · {darwin['usage']['model_attempts']} model attempts")
         if (attempt := darwin["pending_provider_at"]) is not None:
             state.append(f"  Model attempt {attempt} · outcome unconfirmed")
+        if decision := darwin.get("pending_native_decision"):
+            state.append(f"  Native decision {decision['tool']} · model attempt {decision['attempt']} · before file review")
         if darwin["pending_verifier"]:
             state.append("  Verifier · outcome unconfirmed")
         elif verifier := darwin["verifier_status"]:
