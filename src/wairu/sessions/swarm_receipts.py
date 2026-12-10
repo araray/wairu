@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import deque
 from functools import partial
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
-from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
+from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest, drain_write
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
@@ -103,6 +104,7 @@ class SwarmReceipts(JournalWriter):
         self.generation = 1
         self.goal_at = goal_at
         self._on_receipt = on_receipt
+        self._member_starts: deque[tuple[dict, asyncio.Future[None]]] = deque()
 
     async def record(
         self, command: str, kind: str, body: dict[str, Any], *, retry_request=None,
@@ -424,14 +426,73 @@ class SwarmReceipts(JournalWriter):
         if self._on_receipt is not None:
             self._on_receipt(self.id, kind, event, sequence)
 
-    async def member_event(self, ordinal: int, result: SubagentResult | None, *, stream_origin=None, deadline=None) -> None:
+    def _commit_member_starts(self, events: list[dict], tail: int) -> list[int]:
+        sequences = []
+        with self.journal.transaction(write=True) as db:
+            for event in events:
+                sequence = self.journal.append_in_transaction(
+                    db, stream=self.id, workspace=self.workspace, parent=self.parent, category=self.category,
+                    expected_tail=tail, command=f"{event['generation']}:start-{event['ordinal']}",
+                    kind="member.started", body=event,
+                )
+                sequences.append(sequence)
+                tail = max(tail, sequence)
+        return sequences
+
+    async def _flush_member_starts(self, limit: int) -> None:
+        """Commit a ready prefix under the ordinary stream lock and cursor fence."""
+        selected = []
+        while self._member_starts and len(selected) < limit:
+            event, ready = self._member_starts.popleft()
+            if not ready.cancelled():
+                selected.append((event, ready))
+        try:
+            events = [event for event, _ in selected]
+            sequences, cancelled = await drain_write(self.journal.run_write(self._commit_member_starts, events, self.tail))
+        except Exception as exc:
+            for _, ready in selected:
+                if not ready.done():
+                    ready.set_exception(exc)
+            return
+        self.tail = max(self.tail, *sequences)
+        for (event, ready), sequence in zip(selected, sequences, strict=True):
+            try:
+                if self._on_receipt is not None:
+                    self._on_receipt(self.id, "member.started", event, sequence)
+            except Exception as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+            else:
+                if not ready.done():
+                    ready.set_result(None)
+        if cancelled:
+            raise cancelled
+
+    async def _record_grouped_member_start(self, body: dict, limit: int) -> None:
+        ready = asyncio.get_running_loop().create_future()
+        self._member_starts.append(({**body, "generation": self.generation}, ready))
+        try:
+            async with self._lock:
+                while not ready.done():
+                    await self._flush_member_starts(limit)
+            ready.result()
+        except asyncio.CancelledError:
+            if not ready.cancel() and not ready.cancelled():
+                ready.exception()
+            raise
+
+    async def member_event(self, ordinal: int, result: SubagentResult | None, *, stream_origin=None, deadline=None,
+                           start_batch_size: int = 1) -> None:
         if result is None:
             body = {"ordinal": ordinal}
             if stream_origin is not None:
                 body["stream_origin"] = stream_origin
             if deadline is not None:
                 body["deadline"] = deadline
-            await self.record(f"start-{ordinal}", "member.started", body)
+            if start_batch_size > 1:
+                await self._record_grouped_member_start(body, start_batch_size)
+            else:
+                await self.record(f"start-{ordinal}", "member.started", body)
         else:
             await self.record(
                 f"result-{ordinal}",

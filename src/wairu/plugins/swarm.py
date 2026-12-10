@@ -3247,6 +3247,7 @@ class LocalSwarm:
                     stop_at = member_deadlines.setdefault(ordinal, min(deadline, time.time() + member_timeout_seconds))
                 await receipt.member_event(
                     ordinal, None, stream_origin=stream_origins[ordinal] if stream_origins else None, deadline=stop_at,
+                    start_batch_size=self._journal_append_batch_size,
                 )
                 return stop_at
             require_edit = ordinal in required_edits

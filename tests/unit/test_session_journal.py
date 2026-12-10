@@ -34,6 +34,70 @@ def append(journal, **updates):
 
 
 @pytest.mark.asyncio
+async def test_grouped_swarm_starts_publish_ordered_durable_receipts(tmp_path, monkeypatch):
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+
+    journal = SessionJournal(tmp_path)
+    observed = []
+
+    def on_receipt(batch, kind, event, sequence):
+        with journal.transaction() as db:
+            assert db.execute("SELECT 1 FROM events WHERE stream=? AND seq=?", (batch, sequence)).fetchone()
+        observed.append((kind, sequence, event.copy()))
+
+    receipt = SwarmReceipts(journal, "repo", "parent", on_receipt=on_receipt)
+    groups = []
+    commit = receipt._commit_member_starts
+
+    def measured(events, tail):
+        groups.append(len(events))
+        return commit(events, tail)
+
+    monkeypatch.setattr(receipt, "_commit_member_starts", measured)
+    async with receipt._lock:
+        tasks = [asyncio.create_task(receipt.member_event(i, None, stream_origin=1, deadline=100 + i,
+                                                          start_batch_size=3)) for i in range(1, 8)]
+        await asyncio.sleep(0)
+        tasks[3].cancel()
+        await asyncio.sleep(0)
+        assert not observed and not journal.path.exists()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert isinstance(results[3], asyncio.CancelledError)
+    assert results[:3] + results[4:] == [None] * 6
+    assert groups == [3, 3]
+    durable = journal.events("repo", "swarm", receipt.id)
+    assert [(row["kind"], row["seq"], row["body"]) for row in durable] == observed
+    assert [row["body"]["ordinal"] for row in durable] == [1, 2, 3, 5, 6, 7]
+    assert all(row["body"]["deadline"] == 100 + row["body"]["ordinal"] for row in durable)
+    assert receipt.tail == 6
+
+    # Replaying an older start returns its own sequence and leaves the tail current.
+    await receipt.member_event(1, None, stream_origin=1, deadline=101, start_batch_size=3)
+    assert observed[-1][1] == 1 and receipt.tail == 6
+
+
+@pytest.mark.asyncio
+async def test_grouped_swarm_start_conflict_rolls_back_the_batch(tmp_path):
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+
+    journal = SessionJournal(tmp_path)
+    receipt = SwarmReceipts(journal, "repo", "parent")
+    await receipt.member_event(2, None, stream_origin=1, deadline=102)
+    async with receipt._lock:
+        tasks = [asyncio.create_task(receipt.member_event(i, None, deadline=110 + i, start_batch_size=3))
+                 for i in range(1, 4)]
+        await asyncio.sleep(0)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert all(isinstance(result, JournalConflict) for result in results)
+    [original] = journal.events("repo", "swarm", receipt.id)
+    assert original["body"]["ordinal"] == 2 and receipt.tail == original["seq"] == 1
+    await receipt.member_event(3, None, deadline=113, start_batch_size=3)
+    assert receipt.tail == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("database_error", [False, True])
 async def test_grouped_appends_preserve_fences_and_durable_tails(tmp_path, monkeypatch, database_error):
     journal = SessionJournal(tmp_path)
