@@ -50,6 +50,7 @@ class DarwinRecording:
         self.opening: dict = {}
         self.extra: dict = {}
         self.attempts: dict[int, dict] = {}
+        self.attempt_sequences: dict[int, int] = {}
         self.native_effects: dict[str, dict] = {}
         self.completed: dict | None = None
         self.retry_provider_at: int | None = None
@@ -65,13 +66,13 @@ class DarwinRecording:
             while page := self.writer.journal.events_in(db, self.writer.workspace, DARWIN_RECORDING,
                                                         self.writer.id, after=cursor):
                 for event in page:
-                    self._apply(event["kind"], event["body"])
+                    self._apply(event["seq"], event["kind"], event["body"])
                 cursor = page[-1]["seq"]
         if not self.opening:
             raise ValueError("Darwin turn has no admission record.")
         self.writer.tail = cursor
 
-    def _apply(self, kind: str, body: dict):
+    def _apply(self, sequence: int, kind: str, body: dict):
         if kind == "darwin.opened" and not self.opening and body.get("version") == 1:
             if FlyDarwinRoute.from_extra(body) is None:
                 raise ValueError("The Darwin turn has no saved route.")
@@ -79,7 +80,10 @@ class DarwinRecording:
         elif self.opening and self.completed is None:
             if kind == "darwin.checkpoint":
                 if saved := read_fly_attempts(body, self.writer.workspace, self.session_id):
-                    self.attempts.update((row["number"], row) for row in saved["recent"])
+                    for row in saved["recent"]:
+                        number = row["number"]
+                        self.attempt_sequences.setdefault(number, sequence)
+                        self.attempts[number] = row
                 if effect := body.get("darwin_effect"):
                     self._project_effect(effect, recovered=False)
                 for effect in body.get("darwin_recovered_effects", ()):
@@ -99,8 +103,8 @@ class DarwinRecording:
         }
 
     async def _append(self, kind: str, body: dict):
-        await self.writer.record(str(self.writer.tail + 1), kind, body)
-        self._apply(kind, body)
+        sequence = await self.writer.record(str(self.writer.tail + 1), kind, body)
+        self._apply(sequence, kind, body)
 
     async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None):
         await self._append("darwin.opened", {

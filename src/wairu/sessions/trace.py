@@ -262,7 +262,9 @@ class TraceRecorder:
             raise ValueError("Choose one trace boundary")
         if workflow_model is not None and (turn or council_id is not None or not provider_attempts):
             raise ValueError("Workflow model captures require their own provider trace")
-        if darwin_timeline and (not agent_turn or not provider_attempts or turn or council_id is not None or workflow_model):
+        if darwin_timeline and (
+            not agent_turn or not provider_attempts or council_id is not None or workflow_model or worker or draft_context
+        ):
             raise ValueError("Darwin iteration capture requires its own agent trace")
         self.council_id = uuid.UUID(council_id).hex if council_id is not None else None
         self.workflow_model = _workflow_model_scope(workflow_model) if workflow_model is not None else None
@@ -357,6 +359,12 @@ class TraceRecorder:
         """Identify the file opened by this writer, even if its path is replaced."""
         info = os.fstat(self._file.fileno())
         return self._run, info.st_dev, info.st_ino
+
+    def darwin_request_link(self, request) -> dict | None:
+        """Return the next adapter observation coordinate for this recorded turn."""
+        if not self._darwin_timeline or self._turn is None:
+            return None
+        return {"run": self._run, "request": request.id, "ordinal": request.ordinal + 1}
 
     def _record(self, kind, **fields):
         self._seq += 1
@@ -971,12 +979,12 @@ class TraceProjection:
             raise ValueError("Missing workflow model trace binding")
         if "darwin_timeline" in row:
             if (type(row["darwin_timeline"]) is not int or row["darwin_timeline"] != 1
-                    or row.get("boundary") != "agent_turn" or self.turn_id or self.council_id or self.workflow_model
+                    or row.get("boundary") != "agent_turn" or self.worker or self.council_id or self.workflow_model
                     or self.schema not in _ATTEMPT_SCHEMAS):
                 raise ValueError("Invalid Darwin iteration trace boundary")
             self.darwin_timeline = DarwinTimeline()
         if "draft_context_tracked" in row:
-            if (row["draft_context_tracked"] is not True or not self.turn_id
+            if (row["draft_context_tracked"] is not True or not self.turn_id or self.darwin_timeline is not None
                     or not self.context_comparison or self.worker is not None):
                 raise ValueError("Invalid tracked draft context scope")
             self.draft_context_tracked = True

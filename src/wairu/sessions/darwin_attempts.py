@@ -12,6 +12,7 @@ from wairu.sessions.usage import nonnegative_usd
 DARWIN_ATTEMPTS = "darwin_usage"
 _ATTEMPT = "provider.observed"
 _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@+\-]{0,255}")
+_TRACE_IDENTITY = re.compile(r"[0-9a-f]{32}")
 ATTEMPT_CHECKPOINT_FAILED = "attempt_checkpoint_failed"
 FLY_ATTEMPTS = "darwin_model_attempts"
 _RECENT_ATTEMPTS = 16
@@ -51,6 +52,13 @@ def _attempt_fields(record: dict) -> dict:
         fields["cost"] = cost
     if (fee := nonnegative_usd(record.get("reported_cost_usd"))) is not None:
         fields["reported_cost_usd"] = fee
+    trace = record.get("trace")
+    if (
+        isinstance(trace, dict) and trace.keys() == {"run", "request", "ordinal"}
+        and all(isinstance(trace[key], str) and _TRACE_IDENTITY.fullmatch(trace[key]) for key in ("run", "request"))
+        and type(trace["ordinal"]) is int and 0 < trace["ordinal"] < 2**63
+    ):
+        fields["trace"] = trace.copy()
     return fields
 
 
@@ -119,7 +127,7 @@ class FlyDarwinAttempts:
     def unmetered(self) -> int:
         return self._snapshot["unmetered"]
 
-    async def begin(self, provider, model, *, instance, phase) -> int:
+    async def begin(self, provider, model, *, instance, phase, trace=None) -> int:
         from wairu.sessions.darwin_stream import DarwinStop
 
         async with self._lock:
@@ -127,7 +135,9 @@ class FlyDarwinAttempts:
             if recent and recent[-1]["outcome"] == "started":
                 raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "A different Darwin model attempt is still active.")
             number = self.started + 1
-            fields = _attempt_fields({"provider": provider, "model": model, "configured_instance": instance, "phase": phase})
+            fields = _attempt_fields({
+                "provider": provider, "model": model, "configured_instance": instance, "phase": phase, "trace": trace,
+            })
             row = {"number": number, **fields, "outcome": "started"}
             recent = [*recent, row][-_RECENT_ATTEMPTS:]
             await self._save({**self._snapshot, "started": number, "unmetered": self.unmetered + 1, "recent": recent})

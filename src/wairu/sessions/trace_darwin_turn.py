@@ -1,0 +1,79 @@
+"""Join bound Darwin captures to saved adapter attempts within a headless turn."""
+
+from wairu.sessions.darwin_recording import DARWIN_RECORDING, DarwinRecording
+from wairu.sessions.journal import JournalWriter
+
+
+def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe_http):
+    recording = DarwinRecording(JournalWriter(journal, workspace, "", DARWIN_RECORDING, turn))
+    recording.load()
+    if any("darwin_timeline" not in report or report.get("turn_id") != turn for report, _ in captures):
+        raise ValueError("Every capture must identify the same recorded Darwin turn")
+
+    by_request = {}
+    events = [{"sequence": 1, "kind": "turn.opened"}]
+    for number, receipt in recording.attempts.items():
+        entry = {
+            "sequence": recording.attempt_sequences[number], "kind": "attempt.started",
+            "attempt": number, "outcome": receipt["outcome"],
+            **({"phase": receipt["phase"], "model_call": number} if "phase" in receipt else {}),
+        }
+        if link := receipt.get("trace"):
+            key = link["run"], link["request"], link["ordinal"]
+            if key in by_request:
+                raise ValueError("Darwin journal reuses a provider attempt identity")
+            by_request[key] = (entry, receipt)
+        events.append(entry)
+    if recording.completed is not None:
+        events.append({"sequence": recording.writer.tail, "kind": "turn.closed"})
+
+    segments = []
+    for number, (report, _) in enumerate(captures, 1):
+        run = report["run"]
+        unlinked = []
+        registered = "registered_path" in report
+        for index, attempt in enumerate(report.get("provider_attempts", ()), 1):
+            key = run, attempt["provider_request"], attempt["route_ordinal"]
+            observed = {
+                "number": index, "route": attempt["route_ordinal"],
+                "instance": attempt["configured_instance"] or attempt["provider"], "model": attempt["model"],
+                "outcome": attempt["outcome"],
+                **{name: attempt[name] for name in (
+                    "status_code", "native_input", "messages", "tools", "duration_ns",
+                ) if name in attempt},
+                **({"http": describe_http(attempt["http"])} if "http" in attempt else {}),
+            }
+            match = by_request.get(key) if registered else None
+            if match is None or any(
+                match[1].get(field) != attempt[field] for field in ("configured_instance", "model")
+            ):
+                unlinked.append(observed)
+                continue
+            by_request.pop(key)
+            match[0].setdefault("observed_in", []).append({
+                "capture": number, "kind": "attempt.started", "routes": [observed],
+            })
+        counts = report.get("provider_capture", {})
+        segments.append({
+            "number": number, "run": run, "closed": report["closed"], "registered": registered,
+            **({"path": report["registered_path"]} if registered else {}),
+            **({"exit_code": report["exit_code"]} if "exit_code" in report else {}),
+            "missing_file_events": report["missing_events"],
+            "missing_provider_observations": counts.get("missing_observations"),
+            "unavailable_provider_calls": len(counts.get("unavailable_calls", ())),
+            "unlinked_routes": unlinked, "unavailable_links": [],
+            "unlinked_http_attempts": len(report.get("unlinked_http_attempts", ())),
+            "darwin_timeline": report["darwin_timeline"],
+            "tool_calls": report.get("tool_calls", []),
+        })
+    status = recording.status()
+    verifier = status.get("required_check") or {}
+    return {
+        "schema": "wairu.trace.timeline.v1", "turn_id": turn, "engine": "darwin",
+        "journal_tail": recording.writer.tail, "captures": segments, "events": events,
+        "darwin": {
+            "state": status["state"], "usage": status["usage"],
+            "pending_provider_at": status["pending_provider_at"], "pending_verifier": status["pending_verifier"],
+            "native_effects": list(recording.native_effects.values()), "verifier_status": verifier.get("status"),
+        },
+    }

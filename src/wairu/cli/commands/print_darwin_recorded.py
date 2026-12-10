@@ -71,7 +71,7 @@ def run_recorded_darwin(
             if trace_file is not None:
                 recorder = TraceRecorder(
                     trace_file, provider_attempts=True, trace_context=trace_context, trace_http=trace_http,
-                    trace_http_bodies=trace_http_bodies, agent_turn=True, darwin_timeline=True,
+                    trace_http_bodies=trace_http_bodies, agent_turn=True, darwin_timeline=True, turn_id=recording.writer.id,
                 )
             exit_code = asyncio.run(_run_headless(
                 **options, output_format=output_format, stream=stream, engine="darwin", recorder=recorder,

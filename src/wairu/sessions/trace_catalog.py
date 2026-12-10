@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from wairu.sessions.conversation_index import conversation_parent
+from wairu.sessions.darwin_recording import DARWIN_RECORDING
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.trace import _worker_scope, _workflow_model_scope, format_trace, inspect_trace
 from wairu.sessions.trace_follow import TraceBinding, open_capture, start_trace_follow
@@ -32,9 +33,10 @@ def remember_capture(receipts, path, recorder):
                 raise ValueError("Trace capture has no recorded conversation")
         elif not db.execute("""
             SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-            WHERE s.workspace=? AND s.id=? AND s.parent='' AND s.category='coding'
-              AND e.kind='turn.opened' AND json_type(e.body,'$.parent_session') IS NULL
-        """, (receipts.workspace, receipts.id)).fetchone():
+            WHERE s.workspace=? AND s.id=? AND s.parent=''
+              AND ((s.category='coding' AND e.kind='turn.opened' AND json_type(e.body,'$.parent_session') IS NULL)
+                   OR (s.category=? AND e.kind='darwin.opened'))
+        """, (receipts.workspace, receipts.id, DARWIN_RECORDING)).fetchone():
             raise ValueError("Trace capture has no recorded headless turn")
         journal.append_in_transaction(
             db, stream=run, workspace=receipts.workspace, parent=parent, category=_CATEGORY,
@@ -262,10 +264,10 @@ def recorded_turn_captures(journal, workspace, turn, *, parent=None, limit):
         with journal.transaction() as db:
             db.execute("BEGIN")
             row = db.execute(
-                "SELECT parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
-                (workspace, turn),
+                "SELECT parent,category FROM streams WHERE workspace=? AND category IN ('coding',?) AND id=?",
+                (workspace, DARWIN_RECORDING, turn),
             ).fetchone()
-            if row is not None and (parent is None or row["parent"] == parent):
+            if row is not None and (parent is None or (row["category"] == "coding" and row["parent"] == parent)):
                 return _catalog(db, workspace, row["parent"], turn=turn, limit=limit)
     except (FileNotFoundError, UninitializedJournal):
         pass

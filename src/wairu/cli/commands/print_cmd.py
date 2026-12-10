@@ -1551,6 +1551,10 @@ async def _run_headless(
                 if stream:
                     stream.turn_id = darwin_recording.writer.id
                     stream.emit("turn.opened", engine="darwin")
+            if recorder is not None:
+                from wairu.sessions.trace_catalog import index_capture
+
+                await asyncio.to_thread(index_capture, darwin_recording.writer, recorder.path, recorder)
             darwin_session_start = darwin_recording.extra.get("session_start") is None
             if darwin_session_start:
                 await darwin_recording.checkpoint(session_id=session_id, extra={"session_start": "started"})

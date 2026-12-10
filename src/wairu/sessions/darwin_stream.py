@@ -186,8 +186,12 @@ class _MeteredDarwinProvider:
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
         self._usage.admit_model_attempt()
         checkpoint = self._usage.fly_attempts
-        number = await checkpoint.begin(self._provider.get_name(), model, instance=self._instance,
-                                        phase=self._phase) if checkpoint is not None else None
+        number = None
+        if checkpoint is not None:
+            trace = self._usage.trace
+            link = trace.darwin_request_link(self._request) if trace is not None and self._request is not None else None
+            number = await checkpoint.begin(self._provider.get_name(), model, instance=self._instance,
+                                            phase=self._phase, **({"trace": link} if link is not None else {}))
         started = monotonic_ns()
         response = None
         failure = None

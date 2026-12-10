@@ -57,6 +57,7 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
     target = workspace / "candidate.txt"
     target.write_text("BEFORE\n")
     effect_settled = tmp_path / "effect-settled"
+    opening_trace, resumed_trace = tmp_path / "opening.jsonl", tmp_path / "resume.jsonl"
     hook = tmp_path / "hook.py"
     hook.write_text(
         "import json, os, sys, time\nfrom pathlib import Path\n"
@@ -86,6 +87,7 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
         profile.write_text(profile.read_text() + '\n[wairu.hooks]\npost_tool=' + json.dumps([sys.executable, "-B", str(hook)]) + '\n')
         options = ["--engine", "darwin", "--record-turn", "--allowed-tools", "patch_file,run_command",
                    "--require-check", f"{sys.executable} -B ../verify.py", "--output-format", "jsonl",
+                   "--trace-file", str(opening_trace), "--trace-http", "--trace-context",
                    "-p", "Repair and verify the fixture."]
 
         turn = cut(workspace, env, profile, options, effect_settled.is_file)
@@ -110,7 +112,8 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
         profile.write_text(profile.read_text().replace(
             'default_provider="deepseek"', 'default_provider="unavailable-fixture"', 1,
         ))
-        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json",
+                         "--trace-file", str(resumed_trace), "--trace-http", "--trace-context")
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
         payload = json.loads(resumed.stdout)
         assert payload["engine"] == "darwin" and payload["turn_id"] == turn
@@ -125,6 +128,40 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
     replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
     assert replay.returncode == 0 and json.loads(replay.stdout) == payload
     assert (tmp_path / "verifications").read_text() == "AFTER\n"
+
+    timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn)
+    assert timeline.returncode == 0, timeline.stdout + timeline.stderr
+    observed = json.loads(timeline.stdout)
+    assert observed["engine"] == "darwin" and observed["turn_id"] == turn
+    assert [(row["path"], row["closed"]) for row in observed["captures"]] == [
+        (str(opening_trace), False), (str(resumed_trace), True),
+    ]
+    assert observed["darwin"]["native_effects"] == payload["native_effects"]
+    patch = next(row for row in observed["captures"][0]["tool_calls"] if row["tool"] == "patch_file")
+    assert patch["last_observation"] == "effect.started"
+    assert patch["invocation_ns"] is None
+    attempts = [row for row in observed["events"] if row["kind"] == "attempt.started"]
+    assert [row["attempt"] for row in attempts] == list(range(1, len(provider.requests) + 1))
+    assert [row["observed_in"][0]["capture"] for row in attempts] == [1] * initial + [2] * (len(attempts) - initial)
+    assert all(row["observed_in"][0]["routes"][0]["messages"] > 0 for row in attempts)
+    assert all(row["observed_in"][0]["routes"][0]["http"]["exchanges"] for row in attempts)
+    assert "Repair and verify the fixture." not in timeline.stdout
+
+    tree = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn, "--tree")
+    assert tree.returncode == 0 and "Darwin turn timeline · 2 captures" in tree.stdout
+    assert "Darwin iterations" in tree.stdout and "HTTP exchange 1" in tree.stdout
+    assert "patch_file · succeeded · recovered" in tree.stdout
+
+    moved = opening_trace.rename(tmp_path / "original.jsonl")
+    opening_trace.write_bytes(moved.read_bytes())
+    replaced = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn,
+                      "--capture", str(opening_trace))
+    assert replaced.returncode == 0, replaced.stdout + replaced.stderr
+    filtered = json.loads(replaced.stdout)
+    assert filtered["catalog"]["unavailable"] == [{"run": observed["captures"][0]["run"], "state": "unavailable"}]
+    assert [row["registered"] for row in filtered["captures"]] == [True, False]
+    assert len(filtered["captures"][1]["unlinked_routes"]) == initial
+    assert all("observed_in" not in row for row in filtered["events"] if row.get("attempt", len(attempts)) <= initial)
 
 
 def test_recorded_darwin_requires_explicit_continuation_after_unconfirmed_send(tmp_path):
@@ -141,14 +178,21 @@ def test_recorded_darwin_requires_explicit_continuation_after_unconfirmed_send(t
     provider.answer = lambda _body: held
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        trace = tmp_path / "interrupted.jsonl"
         try:
             turn = cut(workspace, env, profile, ["--engine", "darwin", "--record-turn", "--output-format", "jsonl",
+                                                 "--trace-file", str(trace),
                                                  "-p", "Answer the fixture question."], arrived.is_set)
         finally:
             release.set()
         refused = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "jsonl")
         assert refused.returncode == 1 and "--retry-provider-at 1" in refused.stderr
         assert len(provider.requests) == 1
+        timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn)
+        assert timeline.returncode == 0, timeline.stdout + timeline.stderr
+        report = json.loads(timeline.stdout)
+        assert report["darwin"]["pending_provider_at"] == 1 and report["darwin"]["state"] == "open"
+        assert len(report["captures"]) == 1 and report["captures"][0]["closed"] is False
         provider.answer = lambda body: ("1. Answer the question." if "strategic planning agent" in json.dumps(body)
                                         else "Final Answer: Recovered the interrupted request.")
         resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--retry-provider-at", "1", "--output-format", "json")

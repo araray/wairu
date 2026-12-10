@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
+from wairu.sessions.darwin_recording import DARWIN_RECORDING, find_darwin_recording
 from wairu.sessions.context_retry_evidence import (
     format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
 )
@@ -759,7 +760,9 @@ def _inspect_timeline(captures, *, journal, workspace, stream=None, category=Non
     if any("worker" in report for report, _ in captures):
         raise ValueError("Use swarm timeline BATCH --capture FILE for recorded worker captures")
     if category is None:
-        category = "council" if "council_id" in captures[0][0] else "coding"
+        first = captures[0][0]
+        category = ("council" if "council_id" in first else
+                    DARWIN_RECORDING if "darwin_timeline" in first else "coding")
     field = "council_id" if category == "council" else "turn_id"
     if stream is None:
         stream = captures[0][0][field]
@@ -768,6 +771,10 @@ def _inspect_timeline(captures, *, journal, workspace, stream=None, category=Non
         raise ValueError(f"Every trace must identify the same recorded {kind}")
     if len({report["run"] for report, _ in captures}) != len(captures):
         raise ValueError("Choose each trace capture once")
+    if category == DARWIN_RECORDING:
+        from wairu.sessions.trace_darwin_turn import inspect_darwin_turn_timeline
+
+        return inspect_darwin_turn_timeline(journal, workspace, stream, captures, describe_http=_timeline_http)
     needed = set().union(*(timeline_sequences(marks) for _, marks in captures))
     entries, receipts, tail, workflow = _journal_timeline(journal, workspace, stream, category, needed)
     sources = [project_timeline_capture(index, report, marks, entries, receipts)
@@ -788,10 +795,14 @@ def inspect_local_timeline(paths: list[Path], *, turn_id: str | None = None, par
 
     limit = 16
     saved = recorded_turn_captures(journal, workspace, turn, parent=parent, limit=limit + 1)
+    category = DARWIN_RECORDING if parent is None and find_darwin_recording(turn) is not None else "coding"
     captures, unavailable = [], []
     for item in reversed(saved[:limit]):
         try:
-            captures.append(read_timeline_capture(item.path, binding=item.binding))
+            report, marks = read_timeline_capture(item.path, binding=item.binding)
+            if category == DARWIN_RECORDING:
+                report["registered_path"] = str(item.path)
+            captures.append((report, marks))
         except (OSError, ValueError) as exc:
             unavailable.append({"run": item.binding.run_id,
                                 "state": "missing" if isinstance(exc, FileNotFoundError) else "unavailable"})
@@ -801,7 +812,7 @@ def inspect_local_timeline(paths: list[Path], *, turn_id: str | None = None, par
     auto_runs = {report["run"] for report, _ in captures}
     captures.extend((report, marks) for report, marks in explicit
                     if report["run"] not in auto_runs or report.get("turn_id") != turn or "worker" in report)
-    report = _inspect_timeline(captures, journal=journal, workspace=workspace, stream=turn, category="coding")
+    report = _inspect_timeline(captures, journal=journal, workspace=workspace, stream=turn, category=category)
     report["catalog"] = {"unavailable": unavailable, "truncated": len(saved) > limit}
     return report
 
@@ -884,6 +895,10 @@ def _format_route(route):
     text = f"Route {route['route']} · {target} · {route['outcome']}"
     if status := format_provider_status(route):
         text += f" · {status}"
+    if type(route.get("messages")) is int and type(route.get("tools")) is int:
+        text += f" · {route['messages']} messages · {route['tools']} tools"
+    if type(route.get("duration_ns")) is int:
+        text += f" · {route['duration_ns'] / 1_000_000:,.1f} ms"
     if native := route.get("native_input"):
         from wairu.sessions.recorded_provider import format_native_input
 
@@ -911,7 +926,7 @@ def _format_route(route):
 
 
 def timeline_title(report):
-    subject = "Council" if "council_id" in report else "Coding turn"
+    subject = "Council" if "council_id" in report else "Darwin turn" if report.get("engine") == "darwin" else "Coding turn"
     title = f"{subject} timeline · {len(report['captures'])} captures · journal through #{report['journal_tail']}"
     catalog = report.get("catalog", {})
     if catalog.get("unavailable"):
@@ -964,6 +979,17 @@ def format_timeline_capture(capture):
         for link in capture["unavailable_links"]:
             lines.append(f"    Trace #{link['trace_sequence']} · journal #{link['journal_sequence']} · "
                          f"{_OBSERVATIONS[link['kind']]}")
+    if darwin := capture.get("darwin_timeline"):
+        from wairu.sessions.trace_darwin import format_darwin_timeline
+        from wairu.sessions.trace_tool_calls import describe_tool_call, tool_call_timings
+
+        lines.extend(f"  {line}" for line in format_darwin_timeline(darwin).splitlines())
+        calls = capture["tool_calls"]
+        if len(calls) > 12:
+            lines.append("  Showing the latest 12 observed tool calls")
+        for call in calls[-12:]:
+            lines.append(f"  {describe_tool_call(call)}")
+            lines.extend(f"    {detail}" for detail in tool_call_timings(call))
     return "\n".join(lines)
 
 
@@ -1191,7 +1217,19 @@ def format_timeline(report: dict) -> str:
         f"Workflow run {workflow['run']}",
     ) if workflow else ()
     unavailable = report.get("catalog", {}).get("unavailable", ())
-    return "\n".join((timeline_title(report), *parent,
+    state = []
+    if darwin := report.get("darwin"):
+        state.append(f"Durable status · {darwin['state']} · {darwin['usage']['model_attempts']} model attempts")
+        if (attempt := darwin["pending_provider_at"]) is not None:
+            state.append(f"  Model attempt {attempt} · outcome unconfirmed")
+        if darwin["pending_verifier"]:
+            state.append("  Verifier · outcome unconfirmed")
+        elif verifier := darwin["verifier_status"]:
+            state.append(f"  Verifier · {verifier.replace('_', ' ')}")
+        for effect in darwin["native_effects"]:
+            recovery = " · recovered" if effect["recovered"] else ""
+            state.append(f"  Native effect {effect['id']} · {effect['tool']} · {effect['state']}{recovery}")
+    return "\n".join((timeline_title(report), *parent, *state,
                       *(f"Capture {item['run']} · {item['state']}" for item in unavailable),
                       *(format_timeline_capture(capture) for capture in report["captures"]),
                       *(format_timeline_entry(entry) for entry in report["events"])))
