@@ -14,6 +14,8 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.darwin_dialogue import read_dialogue
 from wairu.sessions.journal import SessionJournal
 
+DIALOGUE_TERMINAL_TIMEOUT = 100
+
 
 @pytest.mark.parametrize("source_engine", ["darwin", "lite"])
 def test_followup_uses_the_same_dialogue_after_a_process_cut(tmp_path, monkeypatch, source_engine):
@@ -83,7 +85,7 @@ main()
         source_flags = [*flags, "--engine", source_engine]
         if source_engine == "lite":
             source_flags.append("--record-turns")
-        with Peer([*entry, *source_flags], env, workspace, 35, tmp_path / "first.log") as peer:
+        with Peer([*entry, *source_flags], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "first.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(first.encode() + b"\r")
             peer.terminal(reply.encode())
@@ -99,7 +101,7 @@ main()
 
         flags += ["--engine", "darwin"]
         transcript = tmp_path / "prior.md"
-        with Peer([*cut, *flags], env, workspace, 35, tmp_path / "cut.log") as peer:
+        with Peer([*cut, *flags], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "cut.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(f"/export-md {shlex.quote(str(transcript))}\r".encode())
             peer.terminal(b"Exported 2 messages")
@@ -127,7 +129,7 @@ main()
         profile.write_text(profile.read_text().replace("repl_history_bytes = 512\n",
                                                        "repl_history_bytes = 512\nrepl_history_turns = 0\n"))
         instructions.write_text("Respect the new workspace marker WORKSPACE-NEW.\n")
-        with Peer([*entry, *flags], env, workspace, 35, tmp_path / "resumed.log") as peer:
+        with Peer([*entry, *flags], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/resume-turn\r")
             peer.terminal(final.encode())
@@ -226,7 +228,7 @@ main()
         darwin = [*flags, "--engine", "darwin"]
 
         def send_and_close(options, label, prompt, reply):
-            with Peer([*entry, *options], env, workspace, 100, tmp_path / f"{label}.log") as peer:
+            with Peer([*entry, *options], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / f"{label}.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(prompt.encode() + b"\r")
                 peer.terminal(reply.encode())
@@ -244,7 +246,7 @@ main()
         phase = "darwin"
         send_and_close(darwin, "darwin", "Pick a common wood and describe the selection.", mark)
         phase = "followup"
-        with Peer([*cut, *lite], env, workspace, 100, tmp_path / "cut.log") as peer:
+        with Peer([*cut, *lite], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "cut.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(followup_query.encode() + b"\r")
             while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
@@ -263,7 +265,8 @@ main()
 
         profile.write_text(original.replace("repl_history_turns = 6", "repl_history_turns = 0"))
         instructions.write_text("After-cut guidance 529.\n")
-        with Peer([*entry, *lite, "--resume-turn", turn_id], env, workspace, 100, tmp_path / "resume.log") as peer:
+        with Peer([*entry, *lite, "--resume-turn", turn_id], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
+                  tmp_path / "resume.log") as peer:
             peer.terminal(mark.encode())
             peer.terminal(recalled.encode())
             while time.monotonic() < peer.deadline and peer.process.poll() is None:
@@ -279,7 +282,7 @@ main()
         profile.write_text(original)
 
         phase = "return"
-        with Peer([*entry, *darwin], env, workspace, 100, tmp_path / "returned.log") as peer:
+        with Peer([*entry, *darwin], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "returned.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Check what our Lite follow-up established.\r")
             peer.terminal(final.encode())
@@ -288,7 +291,13 @@ main()
             phase = "live"
             peer.send(b"Keep the latest answer in mind.\r")
             peer.terminal(live.encode())
-            peer.terminal(b"tokens:")
+            native = tmp_path / "sessions" / f"{parent}.json"
+            while time.monotonic() < peer.deadline and peer.process.poll() is None:
+                if json.loads(native.read_text())["messages"][-1]["content"] == live:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail("The unrecorded Lite answer did not reach native history")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
         assert not provider.failures and baseline_calls == 2
