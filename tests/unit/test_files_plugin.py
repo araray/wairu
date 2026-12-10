@@ -901,8 +901,8 @@ class TestEditFile:
         target.write_bytes(b"original\n")
         apply = files.apply_text_edits
 
-        def propose_then_write(content, edits):
-            proposal = apply(content, edits)
+        def propose_then_write(content, edits, **kwargs):
+            proposal = apply(content, edits, **kwargs)
             target.write_bytes(b"external change\n")
             return proposal
 

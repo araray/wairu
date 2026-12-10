@@ -114,6 +114,56 @@ def test_avui_rejects_a_partial_edit_then_recovers_the_corrected_approval(tmp_pa
     assert script.step == 4 and not script.failures
 
 
+def test_headless_recovers_an_insertion_after_an_empty_edit_anchor(tmp_path):
+    pytest.importorskip("openai")
+    from benchmarks import replacement as fixture
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "target.txt"
+    target.write_text("original\n")
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, request):
+            messages = request["messages"]
+            step = len(self.requests)
+            if step == 1:
+                return "empty-anchor", "edit_file", {
+                    "path": target.name, "edits": [{"old": "", "new": "inserted\n"}],
+                }
+            if step == 2:
+                _, reply = fixture.native_feedback(messages, "empty-anchor")
+                assert "repeat it in 'new' with the insertion before or after it" in reply[1]
+                assert "Re-read" not in reply[1] and target.read_text() == "original\n"
+                return "insert-next", "edit_file", {
+                    "path": target.name, "edits": [{"old": "original\n", "new": "original\ninserted\n"}],
+                }
+            assert step == 3 and fixture.native_feedback(messages, "insert-next")
+            assert target.read_text() == "original\ninserted\n"
+            return "The new line follows the original."
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        code, expired, stdout, stderr = fixture.invoke(entry, [
+            *flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "edit_file",
+            "--record-turn", "-p", "Insert a line saying inserted after the line original in target.txt.",
+        ], env, workspace, 30)
+        assert code == 0 and not expired, (stdout, stderr)
+        frames = list(map(json.loads, stdout.splitlines()))
+        rejected, accepted = [row for row in frames if row["type"] == "tool.settled"]
+        assert rejected["error_code"] == "invalid_args" and not rejected["executed"]
+        assert accepted["executed"] and accepted["ok"]
+    assert len(script.requests) == 3 and not script.failures
+
+
 @pytest.mark.parametrize("tool", ["write_file", "patch_file", "edit_file"])
 def test_headless_reports_a_busy_directory_and_accepts_a_fresh_edit(tmp_path, tool):
     fcntl = pytest.importorskip("fcntl")

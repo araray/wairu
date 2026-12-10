@@ -303,7 +303,8 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
         failed_edits = len(errors)
         if errors and rejected_anchors is not None:
             return MutationPreview(
-                path=str(target), revision=revision, error=rejected_edit_batch(errors),
+                path=str(target), revision=revision,
+                error=rejected_edit_batch(errors, anchor_mismatch=bool(rejected_anchors)),
                 failed_edits=failed_edits, rejected_batch=True,
                 edit_locations=rejected_edit_locations(current, rejected_anchors),
                 rejected_anchor=bool(rejected_anchors),

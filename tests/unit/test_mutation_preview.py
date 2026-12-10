@@ -198,8 +198,26 @@ class TestComputeMutationPreview:
         })
         assert preview.rejected_batch and preview.failed_edits == 1
         assert "No edits were applied" in preview.error and "2 times" in preview.error
+        assert "Re-read the file and select an exact match that occurs once" in preview.error
         assert not preview.diff and preview.proposed_revision is None
         assert target.read_text() == "unique\nduplicate\nduplicate\n"
+
+    def test_empty_edit_anchor_explains_how_to_insert_beside_existing_text(self, tmp_path):
+        from wairu.sessions.mutation_preview import edit_rejection_feedback
+
+        target = tmp_path / "module.py"
+        target.write_text("return original\n")
+        preview = compute_mutation_preview("edit_file", {
+            "path": str(target), "atomic": True,
+            "edits": [{"old": "", "new": "inserted"}],
+        })
+        assert preview.rejected_batch and not preview.rejected_anchor
+        assert preview.edit_locations == ()
+        feedback = edit_rejection_feedback(preview, target.name)
+        assert "'old' requires nonempty text already in the file" in feedback
+        assert "repeat it in 'new' with the insertion before or after it" in feedback
+        assert "Re-read" not in feedback
+        assert target.read_text() == "return original\n"
 
     def test_atomic_rejection_reads_point_to_the_original_lines(self, tmp_path):
         from wairu.sessions.mutation_preview import edit_rejection_feedback

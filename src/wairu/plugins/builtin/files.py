@@ -1387,12 +1387,13 @@ class FilesPlugin(WairuPlugin):
 
         if atomic and not expected_revision:
             expected_revision = byte_revision(content.encode("utf-8"))
-        content, applied, errors = apply_text_edits(content, edits)
+        rejected_anchors = [] if atomic else None
+        content, applied, errors = apply_text_edits(content, edits, rejected_anchors=rejected_anchors)
 
         if atomic and errors:
             return {
                 "path": str(resolved), "applied": 0, "failed": len(errors), "errors": errors,
-                "error": rejected_edit_batch(errors),
+                "error": rejected_edit_batch(errors, anchor_mismatch=bool(rejected_anchors)),
             }
         if applied == 0:
             return {

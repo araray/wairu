@@ -123,7 +123,11 @@ def apply_text_edits(
         old = edit.get("old")
         new = edit.get("new", "")
         if not isinstance(old, str) or not old:
-            errors.append(f"edit {i}: missing or empty 'old'")
+            errors.append(
+                f"edit {i}: 'old' requires nonempty text already in the file. "
+                "To insert beside existing text, put that unique text in 'old' and repeat it in 'new' "
+                "with the insertion before or after it"
+            )
             continue
         if not isinstance(new, str):
             errors.append(f"edit {i}: replacement must be text")
@@ -140,12 +144,13 @@ def apply_text_edits(
     return content, applied, errors
 
 
-def rejected_edit_batch(errors: list[str]) -> str:
+def rejected_edit_batch(errors: list[str], *, anchor_mismatch: bool) -> str:
     """Explain why a batch was rejected without copying file content."""
     details = ". ".join(errors[:4])
     if len(errors) > 4:
         details += f". {len(errors) - 4} more replacements failed"
-    return f"No edits were applied. {details}. Re-read the file and use unique surrounding text."
+    guidance = " Re-read the file and select an exact match that occurs once." if anchor_mismatch else ""
+    return f"No edits were applied. {details}.{guidance}"
 
 
 def _anchor_starts(content: str, anchor: str) -> Iterator[int]:
