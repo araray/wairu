@@ -5110,6 +5110,12 @@ effect can appear later with the same effect identity. Add
 `--recorded-captures` to match provider and HTTP observations to their
 committed Darwin calls across terminal restarts.
 
+For a reviewed Darwin file edit or local shell call, `review_at` identifies
+the original review receipt. `model_call` and `attempt_at` identify its
+validated native model decision when the journal has it. `effect_at`
+identifies the invocation that actually started. If a restart reopens the
+same review, the new capture refers to the original `review_at`.
+
 While a model request is unsettled, the watch reports its age and the latest
 observed provider phase, HTTP exchange, and first visible text timing. Its
 `watch.model` samples use `attempt_at` to identify the request and `through_seq`
