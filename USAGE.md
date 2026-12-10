@@ -6826,11 +6826,14 @@ the preview. A changed selection, changed source packet or revoked search grant
 stops admission before any vote. Use a full commit ID with `--source-ref` to
 keep a Git citation stable across branch changes.
 
-In AVUI, `/council run … --preview-roster` shows the evidence by voter and
-fills the composer with an editable run command carrying both digests. Press
-Enter when ready to vote. The draft includes the inspected text of a
-`--question-file` and the exact revision of a selected preset. Managed worktree
-reviews use exact `--base` and `--head` object IDs.
+In AVUI, `/council run … --preview-roster` shows the roster, generation
+allowances, ballot mode, context preflight setting, and any evidence by
+voter. It fills the composer with an editable run command pinned to the
+inspected roster and any selected evidence. Press Enter when ready to
+vote. The draft keeps explicit overrides such as `--prompt-ballots` and
+`--separate-reasoning-tokens`, the inspected text of a `--question-file`,
+and the exact revision of a selected preset. Managed worktree reviews use
+exact `--base` and `--head` object IDs.
 
 ### Cite a swarm read from the AVUI council picker
 

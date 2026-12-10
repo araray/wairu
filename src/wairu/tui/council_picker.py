@@ -79,6 +79,38 @@ _METHOD_HELP = {
 }
 
 
+def council_generation_lines(generation: dict | None) -> list[str]:
+    if not generation:
+        return []
+    lines = []
+    structured = generation.get("structured_ballots")
+    if structured is True:
+        lines.append("Structured ballots · the provider receives the schema for each vote")
+    elif isinstance(structured, list):
+        lines.append(f"Structured ballots · {', '.join(structured)}")
+    elif structured == "auto":
+        lines.append("Ballot format follows each provider route")
+    else:
+        lines.append("Prompted ballots")
+    if generation.get("line_citations"):
+        lines.append("Line citations · votes can refer to numbered rows in the granted passages")
+    limit = "Shared output allowance" if generation["count_reasoning_tokens"] else "Answer allowance"
+    lines.append(f"{limit} · {generation['max_output_tokens']:,} tokens per request")
+    if not generation["count_reasoning_tokens"]:
+        lines.append(f"Separate reasoning where supported · {generation['reasoning_tokens']:,} tokens")
+        if fit := generation.get("output_budget_fit"):
+            description = "protect the answer first" if fit == "answer_first" else "fit both allowances proportionally"
+            lines.append(f"When constrained · {description}")
+    lines.append("Context preflight enabled" if generation["context_preflight"] else "Context preflight disabled")
+    if field_bytes := generation.get("prior_ballot_field_bytes"):
+        lines.append(f"Prior ballot excerpts · up to {field_bytes:,} bytes per explanation")
+    if field_chars := generation.get("ballot_field_chars"):
+        lines.append(f"Ballot text · up to {field_chars:,} characters per explanation")
+    if max_citations := generation.get("ballot_max_citations"):
+        lines.append(f"Source citations · up to {max_citations} per ballot")
+    return lines
+
+
 class _Menu(ListView):
     """Use the same item action for keyboard and accessibility activation."""
 
@@ -1465,25 +1497,7 @@ class CouncilPicker:
                 lines.append(f"Rationale citations required · each vote needs a verified source {kind}")
             if report.get("required_rationale"):
                 lines.append("Every marked passage requires its own rationale citation.")
-            if (structured := report.get("generation_policy", {}).get("structured_ballots")) is True:
-                lines.append("Structured ballots · the provider receives the schema for each vote")
-            elif isinstance(structured, list):
-                lines.append(f"Structured ballots · {', '.join(structured)}")
-            if report.get("generation_policy", {}).get("line_citations"):
-                lines.append("Line citations · votes can refer to numbered rows in the granted passages")
-            generation = report["generation_policy"]
-            lines.append(f"Answer allowance · {generation['max_output_tokens']:,} tokens per request")
-            if not generation["count_reasoning_tokens"]:
-                lines.append(f"Separate reasoning where supported · {generation['reasoning_tokens']:,} tokens")
-                if fit := generation.get("output_budget_fit"):
-                    description = "protect the answer first" if fit == "answer_first" else "fit both allowances proportionally"
-                    lines.append(f"When constrained · {description}")
-            if field_bytes := generation.get("prior_ballot_field_bytes"):
-                lines.append(f"Prior ballot excerpts · up to {field_bytes:,} bytes per explanation")
-            if field_chars := generation.get("ballot_field_chars"):
-                lines.append(f"Ballot text · up to {field_chars:,} characters per explanation")
-            if max_citations := generation.get("ballot_max_citations"):
-                lines.append(f"Source citations · up to {max_citations} per ballot")
+            lines.extend(council_generation_lines(report["generation_policy"]))
             if order == "fixed":
                 lines.append("Voting order · one at a time in roster order")
             elif order == "facilitator":

@@ -3251,7 +3251,7 @@ async def council_evidence_snapshot(args: str, *, config_path: Path | None = Non
 def _preview_run_draft(context, report: dict) -> str:
     """Rebuild a run from parsed values, preserving argument boundaries."""
     args = ["/council", "run"]
-    evidence = report["evidence_preview"]
+    evidence = report.get("evidence_preview", {})
     pinned = bool(evidence.get("worktree", {}).get("reviewer_profile_sha256"))
     if not pinned:
         args.append(f"--question={report['question']}")
@@ -3265,6 +3265,8 @@ def _preview_run_draft(context, report: dict) -> str:
         if parameter.is_flag:
             if value:
                 args.append(name)
+            elif value is False and parameter.secondary_opts:
+                args.append(parameter.secondary_opts[0])
         elif value is not None:
             values = value if parameter.multiple else (value,)
             args.extend(f"{name}={entry}" for entry in values)
@@ -3277,12 +3279,13 @@ def _preview_run_draft(context, report: dict) -> str:
         args.append(f"--budget={budget}")
     if not pinned:
         args.extend(("--expect-roster", report["roster_preview"]["sha256"]))
-    args.extend(("--expect-evidence", evidence["sha256"]))
+    if evidence:
+        args.extend(("--expect-evidence", evidence["sha256"]))
     return shlex.join(args)
 
 
 async def council_command(
-    session: REPLSession, args: str, *, on_evidence_preview: Callable[[dict, str], str] | None = None,
+    session: REPLSession, args: str, *, on_run_preview: Callable[[dict, str], str] | None = None,
     on_retry_review: Callable[[dict], str] | None = None,
     on_discussion: Callable[[str], str] | None = None,
 ) -> str:
@@ -3553,7 +3556,7 @@ async def council_command(
             return "\n".join(lines) or "No council presets configured."
         report = await consult_options(session=session, council_config=section, **context.params)
         if context.params["preview_only"]:
-            if on_evidence_preview and "evidence_preview" in report:
-                return on_evidence_preview(report, _preview_run_draft(context, report))
+            if on_run_preview:
+                return on_run_preview(report, _preview_run_draft(context, report))
             return json.dumps(report, ensure_ascii=False, indent=2)
         return format_memo(report)

@@ -4799,20 +4799,22 @@ class WairuAvui:
             self.swarm_board = None
             self._unmount_view(board)
 
-    def _present_council_evidence(self, report: dict, draft: str, submitted: str) -> str:
+    def _present_council_preview(self, report: dict, draft: str, submitted: str) -> str:
         from wairu.sessions.spending import format_usd
         from wairu.sessions.worktree_advice import worktree_council_summary
+        from wairu.tui.council_picker import council_generation_lines
 
         roster = report["roster_preview"]
-        evidence = report["evidence_preview"]
+        evidence = report.get("evidence_preview", {})
         ceiling = roster["one_attempt_total_nusd"]
         price = "unknown" if ceiling is None else format_usd(ceiling)
         lines = [
-            "Council evidence preview",
+            "Council evidence preview" if evidence else "Council roster preview",
             json.dumps(report["question"], ensure_ascii=True),
             "Options · " + ", ".join(json.dumps(option, ensure_ascii=True) for option in report["options"]),
             f"Up to {roster['max_model_calls']} calls · one attempt per call · {price}",
         ]
+        lines.extend(council_generation_lines(roster.get("generation_policy", {})))
         if swarm := evidence.get("swarm"):
             if edit := swarm.get("edit"):
                 lines.append(f"All voters · worker {edit['member']}@{edit['generation']} · result #{edit['receipt']}"
@@ -4864,7 +4866,7 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             text = await council_command(
                 self.session, parts[1] if len(parts) == 2 else "",
-                on_evidence_preview=lambda report, draft: self._present_council_evidence(report, draft, command),
+                on_run_preview=lambda report, draft: self._present_council_preview(report, draft, command),
                 on_retry_review=lambda report: self._open_council_retry(report, command),
                 on_discussion=lambda draft: self._stage_council_discussion(draft, command),
             )

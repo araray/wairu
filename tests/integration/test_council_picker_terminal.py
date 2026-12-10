@@ -657,6 +657,54 @@ def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, c
         assert {row["id"] for row in findings} == {row["finding_id"] for row in blind["members"]}
 
 
+@pytest.mark.parametrize("sources", [True, False], ids=["evidence", "roster"])
+def test_council_preview_draft_keeps_explicit_disabled_options(tmp_path, council_http, monkeypatch, sources):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.journal import SessionJournal
+
+    (tmp_path / "source.txt").write_text("Keep rollback available.\n")
+    with (tmp_path / "wairu.toml").open("a") as profile:
+        profile.write('\n[wairu.council]\ncontext_preflight=true\nstructured_ballots=true\ncount_reasoning_tokens=true\n')
+    command = [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+               "--provider", "aa-kimi", "--model", "moonshot-v1-8k"]
+    prompt = (
+        b'/council run --question "Which migration preserves rollback?" --option A --option B '
+        b'--seat reader=aa-kimi:moonshot-v1-8k --seat critic=ab-deep:deepseek-chat '
+        b'--record --preview-roster '
+        b'--no-context-preflight --prompt-ballots --separate-reasoning-tokens'
+    )
+    if sources:
+        prompt += b" --source-workspace --cite reader=source.txt:1-1"
+    with Peer(command, council_http.env, tmp_path, 45, tmp_path / "reviewed-council.log") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"\x1b[200~" + prompt + b"\x1b[201~\r")
+        peer.terminal(b"Council evidence preview" if sources else b"Council roster preview")
+        peer.terminal(b"Prompted ballots")
+        peer.terminal(b"Separate reasoning where supported")
+        peer.terminal(b"Context preflight disabled")
+        peer.terminal(b"Pinned council draft ready")
+        assert not council_http.calls and not council_http.estimates
+        peer.send(b"\r")
+        result = peer.terminal(b"Recommendation", b"Preview the roster again", b"Council command failed")
+        assert result == b"Recommendation"
+
+    assert len(council_http.calls) == 2
+    workspace = str(tmp_path.resolve())
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    [council] = journal.streams(workspace, "council")
+    opened, *_ = journal.events(workspace, "council", council["id"])
+    generation = opened["body"]["generation_policy"]
+    assert generation["context_preflight"] is False and generation["count_reasoning_tokens"] is False
+    assert not generation.get("structured_ballots")
+    reader = next(wire for path, wire in council_http.calls if path.startswith("/east/"))
+    assert reader.get("response_format", {}).get("type") != "json_schema"
+    passages = json.loads(reader["messages"][-1]["content"]).get("source_passages", [])
+    assert [entry["text"].rstrip("\n") for entry in passages] == (["Keep rollback available."] if sources else [])
+
+
 def test_code_search_receipt_pins_the_exact_council_passage_and_its_seat(tmp_path, council_http):
     pytest.importorskip("semantiscan.indexing.passage_stream")
     from wairu.sessions.code_search_receipt import verify_code_search_receipt
