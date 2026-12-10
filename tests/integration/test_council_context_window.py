@@ -22,6 +22,8 @@ import pytest
         ("tokenizer_unavailable", "default_fallback", "unavailable", 4096),
         ("tokenizer_recovers", "provider_tokenizer", "unavailable", 16384),
         ("tokenizer_known", "provider_tokenizer", "advertised", 8192),
+        ("tokenizer_answer_only", "provider_tokenizer", "advertised", 8192),
+        ("tokenizer_proportional", "provider_tokenizer", "advertised", 8192),
         ("catalog_only", "provider_catalog", "advertised", 8192),
         ("tokenizer_available", "provider_tokenizer", "advertised", 16384),
         ("tokenizer_overflow", "provider_tokenizer", "advertised", 8192),
@@ -38,7 +40,9 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
         pytest.skip("requires llmcore context window evidence")
     if mode.startswith("tokenizer_") and not hasattr(LLMCore, "measure_rendered_chat_window"):
         pytest.skip("requires llmcore rendered window binding")
-    exact_success = mode in {"tokenizer_recovers", "tokenizer_known", "tokenizer_available"}
+    exact_success = mode in {
+        "tokenizer_recovers", "tokenizer_known", "tokenizer_available", "tokenizer_answer_only", "tokenizer_proportional",
+    }
     if (exact_success or mode == "tokenizer_overflow") and "response_format" not in preview_parameters:
         pytest.skip("requires llmcore exact rendered context")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -120,20 +124,29 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             return stdout.decode()
 
         try:
+            answer = 2000 if mode == "tokenizer_answer_only" else 128
             rescue_options = [
                 "--structured-ballots", "--seat-role", "first=wairu/council/roles/verifier",
                 "--seat-role", "second=wairu/council/roles/maintainer",
                 "--separate-reasoning-tokens", "--reasoning-tokens", "4096",
             ] if exact_success or mode == "catalog_only" else []
+            if mode == "tokenizer_proportional":
+                rescue_options.extend(("--output-budget-fit", "proportional", "--max-rounds", "2", "--review-between-rounds"))
             seats = ("first", "second") if not shared else tuple(f"reviewer{i}" for i in range(1, 13))
             seat_options = [token for name in seats for token in ("--seat", f"{name}=serving:{model}")]
             if shared:
                 seat_options.extend(("--max-rounds", "2", "--max-parallel", "12"))
             run = json.loads(cli(
                 "run", "--question", question, "--option", "A", "--option", "B", *seat_options,
-                "--context-preflight", "--max-output-tokens", "128", "--record", *rescue_options,
+                "--context-preflight", "--max-output-tokens", str(answer), "--record", *rescue_options,
                 status=0 if mode == "wide" or exact_success or shared else 1,
             ))
+            if mode == "tokenizer_proportional":
+                assert run["status"] == "awaiting_owner"
+                profile.write_text(profile.read_text() + '\n[wairu.council]\noutput_budget_fit="answer_first"\n')
+                run = json.loads(cli("review", run["council_id"], "pass", "--seal",
+                                     str(run["boundary"]["seal_seq"]), "--revision", "1"))
+                assert run["generation_policy"]["output_budget_fit"] == "proportional"
         finally:
             server.shutdown()
             thread.join()
@@ -150,14 +163,15 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
         return
     if mode == "wide" or exact_success:
         dispatched = [body for path, body in requests if path == "/v1/chat/completions"]
-        assert len(dispatched) == 2
+        count = 4 if mode == "tokenizer_proportional" else 2
+        assert len(dispatched) == count
         assert all(question in next(row["content"] for row in body["messages"] if row["role"] == "user")
                    for body in dispatched)
         assert all(row["status"] == "voted" and row["request_context"]["window_evidence"] == expected
                    for row in run["seats"])
         if exact_success:
             measured = [body for path, body in requests if path == "/tokenize"]
-            assert len(measured) == 2
+            assert len(measured) == count
             def rendered_bodies(bodies):
                 return sorted(json.dumps([body["messages"], body["response_format"]], sort_keys=True)
                               for body in bodies)
@@ -170,9 +184,14 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             assert all(row["request_context"]["packing_basis"] == "provider_tokenizer" for row in run["seats"])
             effective_caps = sorted(row["request_context"]["response_token_reserve"] for row in run["seats"])
             assert effective_caps == sorted(
-                body.get("max_completion_tokens", body.get("max_tokens")) for body in dispatched
+                body.get("max_completion_tokens", body.get("max_tokens")) for body in dispatched[-2:]
             )
-            assert effective_caps == [min(128 + 4096, window - 6300)] * 2
+            limit = min(answer + 4096, window - 6300)
+            reasoning = (4096 * limit // (4096 + answer) if mode == "tokenizer_proportional"
+                         else limit - min(answer, limit))
+            assert effective_caps == [limit] * 2
+            assert [body["thinking_token_budget"] for body in dispatched] == [reasoning] * count
+            assert all(row["generation"]["answer_token_allowance"] == limit - reasoning for row in run["seats"])
         return
 
     assert "/v1/chat/completions" not in observed

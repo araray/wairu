@@ -369,11 +369,15 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               ballot_field_chars=None, ballot_max_citations=None,
                               constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None,
                               stop_on_transport_failure=None, enforce_output_budget=None, hold_read_timeouts=None,
-                              stop_after_stable_rounds=None):
+                              stop_after_stable_rounds=None, output_budget_fit=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
     configured = {**defaults, **(settings or {})}
+    if output_budget_fit is None and settings is not None:
+        output_budget_fit = configured["output_budget_fit"]
+    if output_budget_fit is not None and output_budget_fit not in ("answer_first", "proportional"):
+        raise ValueError("Council output_budget_fit must be answer_first or proportional")
     if enforce_output_budget is None and settings is not None:
         enforce_output_budget = configured["enforce_output_budget"]
     if enforce_output_budget is not None and type(enforce_output_budget) is not bool:
@@ -470,6 +474,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         raise ValueError(f"Council ballot_max_citations must be between 0 and {MAX_BALLOT_CITATIONS}")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
             "context_preflight": preflight, **({"structured_ballots": structured} if structured else {}),
+            **({"output_budget_fit": output_budget_fit} if output_budget_fit is not None else {}),
             **({"fit_model_output": True} if fit_model else {}),
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
@@ -579,10 +584,13 @@ def _council_cards(llm, seat):
     return card, card
 
 
-def _fit_generation(generation, limit):
+def _fit_generation(generation, limit, output_budget_fit):
     total = min(limit, generation["max_output_tokens"])
     if generation["reasoning"] == "separate":
-        reasoning = generation["reasoning_tokens"] * total // generation["max_output_tokens"]
+        if output_budget_fit == "answer_first":
+            reasoning = total - min(total, generation["answer_token_allowance"])
+        else:
+            reasoning = generation["reasoning_tokens"] * total // generation["max_output_tokens"]
         generation = {**generation, "reasoning_tokens": reasoning, "answer_token_allowance": total - reasoning}
     return {**generation, "max_output_tokens": total}
 
@@ -591,11 +599,12 @@ def _fit_model_generation(generation, card, policy):
     if (policy or {}).get("fit_model_output"):
         cap = getattr(getattr(card, "context", None), "max_output_tokens", None)
         if type(cap) is int and 0 < cap < generation["max_output_tokens"]:
-            return {**_fit_generation(generation, cap), "model_output_limit": cap}
+            return {**_fit_generation(generation, cap, policy.get("output_budget_fit")), "model_output_limit": cap}
     return generation
 
 
-async def _size_seat_generation(llm, seat, brief, system, generation, *, response_format=None, reserve_output=False):
+async def _size_seat_generation(llm, seat, brief, system, generation, *, response_format=None, reserve_output=False,
+                                output_budget_fit=None):
     """Check the independently prepared brief and fit native generation to the remaining window."""
     from llmcore.exceptions import ContextLengthError, ProviderError, RequiredContextOverflow
     from llmcore.models import Message, Role
@@ -728,7 +737,7 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
         error = ContextLengthError(seat.model, limit=limiting["context_window"], actual=limiting["input_tokens"])
         error.council_window_evidence = limiting.get("window_evidence")
         raise error
-    generation = _fit_generation(generation, remaining)
+    generation = _fit_generation(generation, remaining, output_budget_fit)
     if reserve_output:
         evidence["response_token_reserve"] = generation["max_output_tokens"]
         if measured_input:
@@ -1229,6 +1238,7 @@ async def _ask(
                         generation, context, rendered_window = await _size_seat_generation(
                             llm, seat, brief, system, generation, response_format=response_format,
                             reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
+                            output_budget_fit=generation_policy.get("output_budget_fit"),
                         )
                     except ContextLengthError as exc:
                         if isinstance(exc, RequiredContextOverflow):
@@ -1728,6 +1738,7 @@ async def deliberate(
     max_output_tokens: int | None = None,
     count_reasoning_tokens: bool | None = None,
     reasoning_tokens: int | None = None,
+    output_budget_fit: str | None = None,
     context_preflight: bool | None = None,
     structured_ballots: bool | str | list[str] | None = None,
     line_citations: bool | None = None,
@@ -1911,7 +1922,8 @@ async def deliberate(
     citation_offset_policy = (previous.opened.get("citation_offset_policy") if previous else
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
-        max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
+        max_output_tokens, count_reasoning_tokens, reasoning_tokens, output_budget_fit, context_preflight,
+        structured_ballots, line_citations,
         constrain_line_citations, strict_numbered_ballots, constrain_finding_lines, constrain_question_quotes,
         reserve_output_context,
         verified_reply_max_bytes,
@@ -1925,9 +1937,14 @@ async def deliberate(
         raise ValueError("A continued council uses its saved generation policy")
     if enforce_output_budget is None and expected_roster is None:
         enforce_output_budget = True
+    if not (previous or ballot_retry) and expected_roster is None and output_budget_fit is None:
+        from wairu.config import load_default_config
+
+        output_budget_fit = load_default_config()["wairu"]["council"]["output_budget_fit"]
     generation_policy = (previous.opened.get("generation_policy") if previous else
                          council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                    context_preflight, structured_ballots, line_citations,
+                                                   output_budget_fit=output_budget_fit,
                                                    constrain_line_citations=constrain_line_citations,
                                                    strict_numbered_ballots=strict_numbered_ballots,
                                                    constrain_finding_lines=constrain_finding_lines,

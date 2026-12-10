@@ -346,15 +346,25 @@ def test_strict_native_ballot_requires_a_pinned_numbered_schema(pinned, with_req
         assert set(item["required"]) == set(item["properties"]) == {"field", "entry_id", "line"}
 
 
-def test_council_model_cap_leaves_room_for_reasoning_and_answer():
+@pytest.mark.parametrize(("fit", "limit", "reasoning"), [
+    (None, 4096, 0),
+    (None, 16384, 1384),
+    ("proportional", 4096, 878),
+])
+def test_council_fits_separate_allowances_to_the_model_cap(fit, limit, reasoning):
     generation = {"max_output_tokens": 19096, "reasoning": "separate", "reasoning_tokens": 4096,
                   "answer_token_allowance": 15000}
-    card = SimpleNamespace(context=SimpleNamespace(max_output_tokens=4096))
+    card = SimpleNamespace(context=SimpleNamespace(max_output_tokens=limit))
     assert _fit_model_generation(generation, card, council_generation_policy()) == generation
-    assert _fit_model_generation(generation, card, council_generation_policy(settings={})) == {
-        "max_output_tokens": 4096, "reasoning": "separate", "reasoning_tokens": 878,
-        "answer_token_allowance": 3218, "model_output_limit": 4096,
+    policy = council_generation_policy(settings={}, output_budget_fit=fit)
+    assert council_generation_policy(**policy) == policy
+    assert _fit_model_generation(generation, card, policy) == {
+        "max_output_tokens": limit, "reasoning": "separate", "reasoning_tokens": reasoning,
+        "answer_token_allowance": limit - reasoning, "model_output_limit": limit,
     }
+    legacy = council_generation_policy(fit_model_output=True)
+    assert "output_budget_fit" not in legacy
+    assert _fit_model_generation(generation, card, legacy)["reasoning_tokens"] == 4096 * limit // 19096
 
 
 def test_private_memo_reports_citation_rejection_without_model_supplied_data():

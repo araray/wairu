@@ -1275,6 +1275,7 @@ async def consult_options(
     max_output_tokens: int | None = None,
     count_reasoning_tokens: bool | None = None,
     reasoning_tokens: int | None = None,
+    output_budget_fit: str | None = None,
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
@@ -1556,6 +1557,7 @@ async def consult_options(
         generation_policy = council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                       context_preflight, structured_ballots, line_citations,
                                                       settings=council_config,
+                                                      output_budget_fit=output_budget_fit,
                                                       require_citations=require_citations,
                                                       prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                       ballot_field_chars=ballot_field_chars,
@@ -1571,7 +1573,8 @@ async def consult_options(
 
             require_display_windows()
     elif any(value is not None for value in (
-        max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
+        max_output_tokens, count_reasoning_tokens, reasoning_tokens, output_budget_fit, context_preflight,
+        structured_ballots, line_citations,
         max_parallel, prior_ballot_field_bytes, ballot_field_chars, ballot_max_citations,
         include_prior_citation_feedback, include_prior_output_feedback, stop_on_transport_failure, enforce_output_budget,
     )):
@@ -2276,6 +2279,9 @@ def retry_ballots(
     replacements: list[str] = typer.Option(..., "--replace", metavar="SEAT=INSTANCE:MODEL"),
     max_output_tokens: int | None = typer.Option(None, "--max-output-tokens", min=1),
     reasoning_tokens: int | None = typer.Option(None, "--reasoning-tokens", min=1),
+    output_budget_fit: str | None = typer.Option(
+        None, "--output-budget-fit", help="Allocate a constrained budget with answer_first or proportional."
+    ),
     count_reasoning_tokens: bool | None = typer.Option(None, "--count-reasoning-tokens/--separate-reasoning-tokens"),
     seat_timeout: int | None = typer.Option(None, "--seat-timeout", min=1),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
@@ -2298,6 +2304,7 @@ def retry_ballots(
         generation.update({key: value for key, value in {
             "max_output_tokens": max_output_tokens, "reasoning_tokens": reasoning_tokens,
             "count_reasoning_tokens": count_reasoning_tokens,
+            "output_budget_fit": output_budget_fit,
         }.items() if value is not None})
         generation.setdefault("enforce_output_budget", True)
         generation = council_generation_policy(**generation)
@@ -2622,6 +2629,9 @@ def run(
     ),
     reasoning_tokens: int | None = typer.Option(
         None, "--reasoning-tokens", min=1, help="Separate reasoning allowance per request. Default: 4096."
+    ),
+    output_budget_fit: str | None = typer.Option(
+        None, "--output-budget-fit", help="Fit separate allowances to model and context limits: answer_first or proportional."
     ),
     context_preflight: bool | None = typer.Option(
         None, "--context-preflight/--no-context-preflight",

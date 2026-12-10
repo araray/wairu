@@ -510,6 +510,8 @@ darwin_planning_mode = "complex_only"
 max_output_tokens = 15000
 count_reasoning_tokens = false
 reasoning_tokens = 4096
+# Allocate a shared model or context cap to the answer first, or fit both allowances proportionally.
+output_budget_fit = "answer_first"
 # Reject replies whose provider-reported tokens exceed the effective generation budget.
 enforce_output_budget = true
 context_preflight = true

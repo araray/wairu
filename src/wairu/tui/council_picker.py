@@ -1475,6 +1475,9 @@ class CouncilPicker:
             lines.append(f"Answer allowance · {generation['max_output_tokens']:,} tokens per request")
             if not generation["count_reasoning_tokens"]:
                 lines.append(f"Separate reasoning where supported · {generation['reasoning_tokens']:,} tokens")
+                if fit := generation.get("output_budget_fit"):
+                    description = "protect the answer first" if fit == "answer_first" else "fit both allowances proportionally"
+                    lines.append(f"When constrained · {description}")
             if field_bytes := generation.get("prior_ballot_field_bytes"):
                 lines.append(f"Prior ballot excerpts · up to {field_bytes:,} bytes per explanation")
             if field_chars := generation.get("ballot_field_chars"):
