@@ -27,12 +27,12 @@ def snapshot_limits(config: dict) -> dict[str, int]:
     return limits
 
 
-def find_darwin_recording(turn_id: str | None, *, include_interactive: bool = False):
+def find_darwin_recording(turn_id: str | None, *, include_interactive: bool = False, journal=None, workspace=None):
     if turn_id is None:
         return None
     try:
         turn_id = UUID(turn_id).hex
-        journal = default_journal()
+        journal = default_journal() if journal is None else journal
         with journal.transaction() as db:
             row = db.execute(
                 "SELECT workspace, parent, category FROM streams WHERE id=? AND category IN (?, ?)",
@@ -42,7 +42,7 @@ def find_darwin_recording(turn_id: str | None, *, include_interactive: bool = Fa
         return None
     if row is None:
         return None
-    workspace = str(Path.cwd().resolve())
+    workspace = str(Path.cwd().resolve()) if workspace is None else workspace
     if row["workspace"] != workspace:
         raise ValueError("Resume this Darwin turn in its original workspace.")
     return DarwinRecording(JournalWriter(journal, workspace, row["parent"], row["category"], turn_id))
@@ -101,19 +101,25 @@ class DarwinRecording:
 
     def load(self):
         self._reset()
-        cursor = 0
+        self.writer.tail = 0
         with self.writer.journal.transaction() as db:
             db.execute("BEGIN")
             while page := self.writer.journal.events_in(db, self.writer.workspace, self.writer.category,
-                                                        self.writer.id, after=cursor):
+                                                        self.writer.id, after=self.writer.tail):
                 for event in page:
-                    if event["seq"] == 1:
-                        self.opened_at = event["at"]
-                    self._apply(event["seq"], event["kind"], event["body"])
-                cursor = page[-1]["seq"]
+                    self.apply_receipt(event)
         if not self.opening:
             raise ValueError("Darwin turn has no admission record.")
-        self.writer.tail = cursor
+
+    def apply_receipt(self, event: dict) -> None:
+        """Advance a read-only projection by one committed journal sequence."""
+        sequence = event["seq"]
+        if sequence != self.writer.tail + 1:
+            raise ValueError("The recorded Darwin turn has a missing journal sequence.")
+        self._apply(sequence, event["kind"], event["body"])
+        if sequence == 1:
+            self.opened_at = event["at"]
+        self.writer.tail = sequence
 
     def _apply(self, sequence: int, kind: str, body: dict):
         if kind == "darwin.opened" and not self.opening and body.get("version") == 1:

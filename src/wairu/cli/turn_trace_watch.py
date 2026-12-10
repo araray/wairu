@@ -12,13 +12,14 @@ from wairu.sessions.trace_tool_calls import TOOL_CALL_LABELS, tool_call_timings
 
 
 class _CaptureFeed:
-    def __init__(self, path, number, turn_id, emit, *, binding=None):
+    def __init__(self, path, number, turn_id, emit, *, binding=None, darwin=False):
         self.number, self.emit = number, emit
         self.frames = deque()
         self.follower = TraceMetadataFollower(path, self._enqueue, expected_turn=turn_id, binding=binding, nofollow=True)
         self.run_id = None
         self.state = None
         self.finished = False
+        self.darwin = darwin
 
     def _enqueue(self, frame):
         if frame["type"] == "run.started":
@@ -40,18 +41,26 @@ class _CaptureFeed:
             proposal = frame.get("proposal_sequence") if frame["type"] in TOOL_CALL_LABELS else None
             if max(sequence or 0, proposal or 0) > cursor and not final:
                 return
-            self.frames.popleft()
             if frame["type"] == "trace.state":
+                self.frames.popleft()
                 self._show_state(frame["state"], frame["through_trace_seq"])
                 continue
-            if proposal is not None:
-                request, proposal_step = journal_view.proposals.get(proposal, (None, None))
-                sequence = request if proposal_step == frame.get("step") else None
-            start = journal_view.requests.get(sequence)
-            linked = start is not None and start[0] == frame.get("step")
+            if self.darwin:
+                link = {}
+                if self.follower.binding is not None and frame["type"] in {"provider.observation", "provider.transport"}:
+                    if (route := self.follower.projection.provider_projection.attempts.get(frame.get("provider_attempt"))):
+                        link = journal_view.trace_link(self.run_id, route)
+                        if not link and not final and journal_view.tail() > cursor:
+                            return
+            else:
+                if proposal is not None:
+                    request, proposal_step = journal_view.proposals.get(proposal, (None, None))
+                    sequence = request if proposal_step == frame.get("step") else None
+                start = journal_view.requests.get(sequence)
+                link = {"attempt_at": sequence, "step": start[0]} if start is not None and start[0] == frame.get("step") else {}
+            self.frames.popleft()
             self.emit({"type": "watch.trace", "capture": self.number, "run_id": self.run_id,
-                       "link": "verified" if linked else "unavailable",
-                       **({"attempt_at": sequence, "step": start[0]} if linked else {}),
+                       "link": "verified" if link else "unavailable", **link,
                        "trace": {key: value for key, value in frame.items() if key not in ("attempt_at", "turn_id")}})
 
     def poll(self, cursor, journal_view, *, snapshot, terminal):
@@ -78,9 +87,10 @@ class _CaptureFeed:
 
 
 class TurnTraceWatch:
-    def __init__(self, turn, emit, paths, *, discover):
+    def __init__(self, turn, emit, paths, *, discover, darwin=False):
         self.turn, self.emit = turn, emit
         self.discover = discover
+        self.darwin = darwin
         self.last_discovery = None
         self.sources = {}
         for path in paths:
@@ -98,7 +108,8 @@ class TurnTraceWatch:
                 del self.sources[(path, None)]
                 self.sources[key] = explicit
                 return
-        self.sources[key] = _CaptureFeed(path, len(self.sources) + 1, self.turn.id, self.emit, binding=binding)
+        self.sources[key] = _CaptureFeed(path, len(self.sources) + 1, self.turn.id, self.emit,
+                                         binding=binding, darwin=self.darwin)
 
     def poll(self, cursor, journal_view, *, snapshot, terminal):
         now = monotonic()
@@ -120,7 +131,12 @@ def format_trace_watch(record):
     reconciling = {"attempt.reconciled": "Saved model reply adopted", "effect.reconciled": "Tool effect reconciled"}
     if caption := reconciling.get(frame["type"]):
         return f"{prefix} · trace #{frame['trace_seq']} · {caption} · journal #{frame['journal_seq']}"
-    where = f"Request #{record['attempt_at']}" if record["link"] == "verified" else "unlinked request"
+    where = "unlinked request"
+    if record["link"] == "verified":
+        if "model_call" in record:
+            where = f"Darwin call {record['model_call']} · journal #{record['attempt_at']}"
+        else:
+            where = f"Request #{record['attempt_at']}"
     parts = [where, f"{prefix} · trace #{frame['trace_seq']}"]
     kind = frame["type"]
     if kind == ACCOUNTING_LOOKUP:

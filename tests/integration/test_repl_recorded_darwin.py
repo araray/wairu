@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
 
@@ -524,7 +525,7 @@ main()
         return "Final Answer: Shell turn settled."
 
     provider.answer = answer
-    with replacement.serve(provider) as endpoint:
+    with replacement.serve(provider) as endpoint, ExitStack() as observers:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
@@ -564,6 +565,11 @@ main()
                 assert diagnostic.splitlines()[0] not in receipt["shell_feedback"]["stderr"]
                 assert receipt.get("compiler_locations") == [{"path": "candidate.cpp", "line": 4, "column": 1}]
                 turn_id = recorded.writer.id
+                watch = observers.enter_context(Peer(
+                    [str(entry), "turn", "watch", turn_id, "--json", "--recorded-captures"],
+                    env, workspace, 100, tmp_path / "live-watch.log", rpc=True,
+                ))
+                watch.json_until(lambda row: row.get("state") == "active", "active Darwin lease")
             if live_compiler:
                 peer.terminal(b"Shell turn settled.")
                 peer.send(b"/quit\r")
@@ -579,6 +585,8 @@ main()
             peer.kill()
             if boundary == "admitted":
                 release.touch()
+        if compiler_tail:
+            watch.json_until(lambda row: row.get("state") == "idle", "Darwin lease after terminal death")
         before = len(provider.requests)
         assert proposals == ["native"] and before == 2
         if compiler:
@@ -625,6 +633,22 @@ main()
             assert peer.process.wait(timeout=10) == 0
         assert not provider.failures
         if compiler_tail:
+            watch.json_until(lambda row: row.get("state") == "closed", "durable Darwin completion")
+            remaining, _ = watch.process.communicate(timeout=10)
+            assert watch.process.returncode == 0
+            watch_log = tmp_path / "live-watch.log"
+            with watch_log.open("ab") as file:
+                file.write(remaining)
+            output = watch_log.read_text()
+            seen = [json.loads(line) for line in output.splitlines()]
+            [exit_frame] = [event for row in seen for event in row.get("events", ())
+                            if event["type"] == "darwin.shell_exit"]
+            assert exit_frame["shell_exit"]["compiler_locations"] == receipt["compiler_locations"]
+            assert any(row.get("link") == "verified" and row.get("model_call", 0) > 2
+                       for row in seen if row["type"] == "watch.trace")
+            assert [row["state"] for row in seen if row["type"] == "watch.state"][:2] == ["active", "idle"]
+            assert all(text not in output for text in (secret_marker, "private.cpp", "BUILD_TAIL_VISIBLE", "job.py"))
+
             def cli(*args):
                 return subprocess.check_output([entry, *args], env=env, cwd=workspace, text=True, timeout=20)
 
@@ -636,6 +660,11 @@ main()
             assert observed["shell_exit"] == summary["last_shell_exit"]
             assert observed["shell_exit"]["compiler_locations"] == receipt["compiler_locations"]
             assert observed["shell_exit"]["exit_code"] == 7 and not observed["shell_exit"]["timed_out"]
+            cursor_frames = [json.loads(line) for line in cli(
+                "turn", "watch", turn_id, "--after", str(observed["sequence"]), "--once", "--json",
+            ).splitlines()]
+            assert all(row["sequence"] > observed["sequence"] for row in cursor_frames if row["type"] == "receipt")
+            assert not any(frame["type"] == "darwin.shell_exit" for row in cursor_frames for frame in row.get("events", ()))
             assert not any(value in timeline for value in (secret_marker, "private.cpp", "BUILD_TAIL_VISIBLE", "job.py"))
             source = next((tmp_path / "trace").glob("*.jsonl"))
             shared = tmp_path / "shared.jsonl"

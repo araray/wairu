@@ -220,6 +220,13 @@ def _model_checkpoint(turn, pending, cursor, *, active, budget_id=None):
 
 def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captures=(), recorded_captures=False):
     """Follow a bounded journal cursor without claiming the turn's lease."""
+    from wairu.sessions.darwin_recording import find_darwin_recording
+
+    if recording := find_darwin_recording(turn_id, include_interactive=True, journal=journal, workspace=workspace):
+        from wairu.cli.turn_darwin_watch import watch_darwin_turn
+
+        return watch_darwin_turn(recording, emit, schema=_SCHEMA, after=after, once=once,
+                                 captures=captures, recorded_captures=recorded_captures)
     turn = CodingReceipts(journal, workspace, turn_id)
     stream = _stream(turn)
     tail = stream["tail"]
@@ -336,6 +343,10 @@ def format_watch_record(record):
         from wairu.cli.turn_trace_watch import format_trace_watch
 
         return plain_output(format_trace_watch(record))
+    if record.get("engine") == "darwin" and record["type"] == "receipt":
+        from wairu.cli.turn_darwin_watch import format_darwin_receipt
+
+        return plain_output(format_darwin_receipt(record))
     if record["type"] == "watch.steering":
         lines = []
         for item in record["commands"]:
