@@ -532,7 +532,7 @@ async def _run_autonomous(
                         raise FlyRouteError("The saved Darwin Fly route could not be restored.")
                 else:
                     await state_mgr.checkpoint(
-                        session_id=candidate.session_id, phase="initialized",
+                        session_id=candidate.session_id,
                         extra={"execution_engine": "darwin", FLY_DARWIN_ROUTE: route.to_dict()},
                     )
                 candidate.provider, candidate.model = route.provider, route.model

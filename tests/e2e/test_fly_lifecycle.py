@@ -33,6 +33,11 @@ def mock_session():
     session.session_id = "test-fly-session"
     session.goal = "Test goal"
     session.execution_engine = "lite"
+    session.provider = None
+    session.model = None
+    session._llmcore.config = {"providers": {"fixture": {"type": "openai"}}}
+    session._llmcore.get_provider.return_value = SimpleNamespace(default_model="fixture-model")
+    session._llmcore._provider_manager.configured_name.return_value = "fixture"
     session._darwin_model_checkpoint_available = True
     session.close = AsyncMock()
     session.finish_research_corpus = AsyncMock()
@@ -55,6 +60,8 @@ def mock_session_manager(mock_session):
     manager = MagicMock()
 
     async def create_session(*, before_work=None, **kwargs):
+        if kwargs.get("session_id") is not None:
+            mock_session.session_id = kwargs["session_id"]
         if before_work is not None:
             await before_work(mock_session)
         return mock_session
@@ -284,6 +291,7 @@ class TestSessionCleanup:
         assert mock_session._iteration == 2
         assert mock_session._total_cost == 0.25
         assert mock_session._agent_state.session_id == "fly-resume-session"
+        assert state_mgr.checkpoint.await_args_list[0].kwargs["extra"]["darwin_route"]["model"] == "fixture-model"
         checkpoint_phases = [
             call.kwargs["phase"] for call in state_mgr.checkpoint.await_args_list
             if "phase" in call.kwargs
