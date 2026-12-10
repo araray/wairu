@@ -1341,7 +1341,7 @@ finalize_when_remaining = 0
 [wairu.darwin]
 headless_max_iterations = 5
 headless_max_model_attempts = 5
-""" + ("\n[wairu.plugins.shell]\nenabled = false\n" if case == "no-shell" else ""))
+""" + ('\n[wairu.plugins.shell]\npipefail = "invalid"\n' if case == "no-shell" else ""))
         allowed = "patch_file" if case == "denied" else "patch_file,run_command"
         code, timeout, stdout, stderr = replacement.invoke(entry, [
             "--config", str(profile), "--engine", "darwin", "--allowed-tools", allowed, "--trace-file", str(trace),
