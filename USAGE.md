@@ -12489,9 +12489,10 @@ Use the same flag with `--resume-turn ID` to supply the key again for
 the recorded provider route. A completed turn can be replayed without
 opening the source file.
 
-For a new unrecorded Darwin turn, use `--engine darwin`. Every model phase
-uses the selected provider and model, including at default effort. Named
-routes and recorded turn resume use Lite.
+Use `--engine darwin` to run a new Darwin turn. Every model phase uses
+the selected provider and model, including at default effort. Add
+`--record-turn` to make that turn resumable. Named routes for recorded
+turns currently require Lite.
 
 ```sh
 wairu-next --config profile.toml --engine darwin --model openrouter:z-ai/glm-5.3-flash \
@@ -13122,6 +13123,12 @@ tool invocation. If a provider attempt has no confirmed outcome, the error
 identifies the attempt number to pass with `--retry-provider-at`. A verifier
 left in flight stays unconfirmed. The saved answer and verifier verdict can
 be replayed offline after completion.
+
+Use `[wairu.darwin].headless_resume_snapshot` to set positive limits on
+saved iterations, string length, observation length and collection size.
+The admitted prompt and settled answer are saved in full. The original
+model-attempt cap continues across restarts. If configured, the saved cycle
+deadline also counts time with the process stopped.
 
 New headless Lite turns that combine `--require-edit` and
 `--require-check` reserve the last round for the verifier when there are

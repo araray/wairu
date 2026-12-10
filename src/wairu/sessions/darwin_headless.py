@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_recording import DarwinRecording
+    from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
@@ -239,6 +240,7 @@ async def run_headless_darwin_turn(
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
         from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+        from wairu.sessions.darwin_recording import snapshot_limits
         from wairu.sessions.darwin_stream import darwin_tool_metadata
         from wairu.sessions.journal import contract_digest
         from wairu.sessions.tool_dispatch import tool_argument_schema
@@ -250,7 +252,9 @@ async def run_headless_darwin_turn(
         ]})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
-        effects = DarwinEffectCheckpoint(recording, Path(recording.writer.workspace), session_id)
+        effects = DarwinEffectCheckpoint(recording, Path(recording.writer.workspace), session_id,
+                                         turn_id=recording.writer.id)
+        checkpoint_limits = snapshot_limits(recording.opening["darwin_config"])
         if "runtime" not in earlier:
             await recording.checkpoint(session_id=session_id, extra={"runtime": runtime})
         if "darwin_effect" in earlier:
@@ -270,7 +274,7 @@ async def run_headless_darwin_turn(
         if on_tool_outcome is not None:
             on_tool_outcome(outcome)
 
-    async def _policy_approval_strategy(tool_def: Any, arguments: dict[str, Any]) -> None:
+    async def _policy_approval_strategy(tool_def: Any, arguments: dict[str, Any]) -> MutationPreview | None:
         """Headless ApprovalStrategy: the declarative policy decides."""
         if (required_check is not None and tool_def is verifier and not required_check.active
                 and arguments.get("command") == required_check.arguments["command"]):
@@ -371,7 +375,7 @@ async def run_headless_darwin_turn(
     async def verify_before_publish(update: dict[str, Any]) -> None:
         iteration = prior_iterations + update["darwin_iteration"]
         if recording is not None:
-            snapshot = state.to_resume_snapshot(max_iterations=5, max_string_chars=4000, max_observation_chars=4000)
+            snapshot = state.to_resume_snapshot(**checkpoint_limits)
             if state.final_answer:
                 snapshot["final_answer"] = state.final_answer
             await recording.checkpoint(session_id=session_id, extra={

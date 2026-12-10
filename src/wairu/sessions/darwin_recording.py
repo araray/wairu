@@ -13,6 +13,18 @@ from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_
 DARWIN_RECORDING = "darwin-headless"
 
 
+def snapshot_limits(config: dict) -> dict[str, int]:
+    limits = {"max_iterations": 5, "max_string_chars": 4000, "max_observation_chars": 4000, "max_items": 50}
+    overrides = config.get("headless_resume_snapshot", {})
+    if not isinstance(overrides, dict) or overrides.keys() - limits.keys():
+        raise ValueError("[wairu.darwin].headless_resume_snapshot must contain recognized snapshot limits.")
+    for name, limit in overrides.items():
+        if type(limit) is not int or limit <= 0:
+            raise ValueError(f"[wairu.darwin].headless_resume_snapshot.{name} must be a positive integer.")
+        limits[name] = limit
+    return limits
+
+
 def find_darwin_recording(turn_id: str | None):
     if turn_id is None:
         return None

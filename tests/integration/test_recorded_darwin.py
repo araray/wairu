@@ -17,8 +17,8 @@ def invoke(workspace, env, profile, *args):
                           capture_output=True, text=True, timeout=35)
 
 
-def cut(workspace, env, profile, args, stopped):
-    with subprocess.Popen([*CLI, "--config", str(profile), *args], cwd=workspace, env=env,
+def cut(workspace, env, profile, args, stopped, *, cli=CLI):
+    with subprocess.Popen([*cli, "--config", str(profile), *args], cwd=workspace, env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
         try:
             for _ in range(300):
@@ -107,6 +107,9 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
             return "Final Answer: Recovered the verified fixture."
 
         provider.answer = resume
+        profile.write_text(profile.read_text().replace(
+            'default_provider="deepseek"', 'default_provider="unavailable-fixture"', 1,
+        ))
         resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
         payload = json.loads(resumed.stdout)
@@ -180,3 +183,51 @@ def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_pa
         assert ledger.read_text() == "started\n" and len(provider.requests) == before
         inspected = invoke(workspace, env, profile, "turn", "show", turn)
         assert json.loads(inspected.stdout)["pending_verifier"] is True
+
+
+def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger = tmp_path / "verification"
+    publishing = tmp_path / "publishing"
+    verifier = tmp_path / "verify.py"
+    verifier.write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as f: print('verified', file=f)\n"
+    )
+    # Delay only the final journal write. The actual CLI has already committed
+    # the terminal engine snapshot and verifier result by this boundary.
+    launcher = [
+        sys.executable, "-c",
+        "import asyncio\nfrom pathlib import Path\n"
+        "from wairu.cli.main import main\n"
+        "from wairu.sessions.darwin_recording import DarwinRecording\n"
+        "async def delay(self, result):\n"
+        f"    Path({str(publishing)!r}).touch()\n"
+        "    await asyncio.sleep(30)\n"
+        "DarwinRecording.complete = delay\n"
+        "main()\n",
+    ]
+    provider = Script()
+    provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
+                                    else "Final Answer: A settled answer.")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        profile.write_text(profile.read_text() + "headless_resume_snapshot = { max_string_chars = 8 }\n")
+        turn = cut(workspace, env, profile, [
+            "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+            "--require-check", f"{sys.executable} -B ../verify.py", "-p", "Answer the fixture.",
+        ], publishing.is_file, cli=launcher)
+        assert ledger.read_text() == "verified\n"
+        assert not provider.failures
+
+    profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+    recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    payload = json.loads(recovered.stdout)
+    assert payload["response"] == "A settled answer."
+    assert payload["required_check"]["status"] == "passed"
+    assert payload["usage"]["model_attempts"] == len(provider.requests)
+    status = invoke(workspace, env, profile, "turn", "show", turn)
+    assert json.loads(status.stdout)["state"] == "completed"
+    assert ledger.read_text() == "verified\n"

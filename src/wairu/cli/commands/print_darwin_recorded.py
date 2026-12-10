@@ -4,7 +4,7 @@ import asyncio
 import sys
 
 from wairu.sessions.darwin_headless import DarwinHeadlessLimits
-from wairu.sessions.darwin_recording import DarwinRecording
+from wairu.sessions.darwin_recording import DarwinRecording, snapshot_limits
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.trace import TraceRecorder
@@ -67,6 +67,7 @@ def run_recorded_darwin(
                                              opening["listed_effort"]),
                     validate_config=route.verify_config,
                 )
+            snapshot_limits(options.get("darwin_config") or {})
             if trace_file is not None:
                 recorder = TraceRecorder(
                     trace_file, provider_attempts=True, trace_context=trace_context, trace_http=trace_http,

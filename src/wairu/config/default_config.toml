@@ -161,6 +161,10 @@ headless_max_iterations = 10
 # headless_max_model_attempts = 12
 # headless_cycle_timeout_seconds = 120
 
+# Bound state stored between iterations of a recorded Darwin turn.
+# The final answer and original admitted input are retained in full.
+# headless_resume_snapshot = { max_iterations = 5, max_string_chars = 4000, max_observation_chars = 4000, max_items = 50 }
+
 # With --require-check, run an additional diagnostic check after this many
 # iterations if the turn has room to repair and answer. Set 0 to disable it.
 # headless_check_after_iterations = 0

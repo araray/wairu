@@ -1,4 +1,4 @@
-"""Fly's durable record of a Darwin tool invocation crossing into execution."""
+"""Durable records of Darwin tool invocations crossing into execution."""
 
 from __future__ import annotations
 
@@ -63,10 +63,11 @@ def save_fly_checkpoint(path: Path, data: dict, *, max_bytes: int | None = None)
 class DarwinEffectCheckpoint:
     """Write the invocation before dispatch, then store bounded effect evidence."""
 
-    def __init__(self, manager: Any, workspace: Path, session_id: str):
+    def __init__(self, manager: Any, workspace: Path, session_id: str, *, turn_id: str | None = None):
         self._manager = manager
         self.workspace = str(workspace.resolve())
         self.session_id = session_id
+        self.turn_id = turn_id
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
@@ -93,7 +94,7 @@ class DarwinEffectCheckpoint:
             elif skip is None and (verified := await self._observe_file_effect(recorded)) is not None:
                 recorded = verified
             else:
-                raise ValueError(self.review_message(recorded))
+                raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
         elif skip is not None:
             raise ValueError("No unresolved Darwin invocation matches --skip-unknown-effect.")
         self._recovered = {receipt["signature"]: receipt for receipt in [*recovered, *history]}
@@ -104,7 +105,8 @@ class DarwinEffectCheckpoint:
             await self._save(None, history={})
         if not self._recovered:
             return ""
-        lines = ["Fly recovered the following earlier tool invocations. Continue from their recorded outcomes."]
+        owner = "Wairu" if self.turn_id else "Fly"
+        lines = [f"{owner} recovered the following earlier tool invocations. Continue from their recorded outcomes."]
         receipts = list(self._recovered.values())
         omitted = len(receipts) - _RECOVERY_CONTEXT_LIMIT
         if omitted > 0:
@@ -178,13 +180,15 @@ class DarwinEffectCheckpoint:
                 raise ValueError("Invalid Darwin post-image observation.")
 
     @staticmethod
-    def review_message(receipt: dict) -> str:
+    def review_message(receipt: dict, *, turn_id: str | None = None) -> str:
         target = "the workspace"
         proof = receipt.get("file_edit")
         if isinstance(proof, dict) and _relative_file_path(proof.get("path")):
             target = json.dumps(proof["path"])
-        return (f"Darwin invocation {receipt['id']} ({receipt['tool']}) has an unknown outcome. "
-                f"Inspect {target}, then use --resume --skip-unknown-effect {receipt['id']} to skip it.")
+        issue = f"Darwin invocation {receipt['id']} ({receipt['tool']}) has an unknown outcome. Inspect {target}."
+        if turn_id:
+            return f"{issue} Use wairu turn show {turn_id} --events to inspect the saved invocation."
+        return f"{issue} To skip it, use --resume --skip-unknown-effect {receipt['id']}."
 
     def check(self, name: str, arguments: dict) -> None:
         if contract_digest({"tool": name, "arguments": arguments}) in self._recovered:
@@ -194,7 +198,7 @@ class DarwinEffectCheckpoint:
         from wairu.sessions.darwin_stream import DarwinStop
 
         if self._effect is not None and self._effect["state"] in ("started", "unknown"):
-            raise DarwinStop("effect_outcome_unknown", self.review_message(self._effect))
+            raise DarwinStop("effect_outcome_unknown", self.review_message(self._effect, turn_id=self.turn_id))
 
     async def begin(self, name: str, arguments: dict, review: MutationPreview | None = None) -> dict:
         self.ensure_resolved()
@@ -248,7 +252,7 @@ class DarwinEffectCheckpoint:
         if self._effect != settled:
             await self._save(settled)
         if state == "unknown":
-            raise DarwinStop("effect_outcome_unknown", self.review_message(settled))
+            raise DarwinStop("effect_outcome_unknown", self.review_message(settled, turn_id=self.turn_id))
 
     async def _save(self, receipt: dict | None, *, history: dict[str, dict] | None = None) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
