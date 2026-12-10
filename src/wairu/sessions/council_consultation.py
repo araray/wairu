@@ -506,13 +506,20 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
         "Use the shown bytes to assess the finding, identify extrapolation and state what you still need to verify."
     ) if parent_evidence_bytes else ""
     archive_only = packet.get("schema") == RESEARCH_SCHEMA
-    from wairu.sessions.council_swarm_draft import DRAFT_SCHEMAS, draft_passage_scope
+    from wairu.sessions.council_swarm_draft import (
+        DRAFT_SCHEMAS,
+        MIXED_DRAFT_SCHEMA,
+        draft_passage_scope,
+    )
 
     draft = packet["draft"] if packet.get("schema") in DRAFT_SCHEMAS else None
+    mixed_draft = packet["schema"] == MIXED_DRAFT_SCHEMA
     if packet.get("research"):
         basis = {"basis": "selected_mixed_ranges"}
     elif draft:
         basis = {"basis": "verified_swarm_draft", "verification": draft["verification"]}
+        if mixed_draft:
+            basis["supporting_file_passages"] = True
         if repair := draft.get("repair_base"):
             basis["comparison_base"] = repair["failure"]["draft_commit"]
     elif archive_only:
@@ -530,11 +537,22 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
             "Research ranges identify archived external data. Their byte offsets are local to the retained passage. "
             "Check whether the archived observation supports the finding and state what remains unverified."
         )
-    location_guidance = (
-        "Use excerpt_line as the line number within the verified patch. " if draft else
-        "Use excerpt_line with the matching snapshot, seat and round. " if archive_only else
-        "Use file_line with the matching range path, seat and round. Excerpt_line is local to the range. "
-    )
+    if mixed_draft:
+        location_guidance = "Use excerpt_line within the verified patch and file_line for committed file passages. "
+    elif draft:
+        location_guidance = "Use excerpt_line as the line number within the verified patch. "
+    elif archive_only:
+        location_guidance = "Use excerpt_line with the matching snapshot, seat and round. "
+    else:
+        location_guidance = "Use file_line with the matching range path, seat and round. Excerpt_line is local to the range. "
+    ranges = []
+    for key, number in range_ids.items():
+        row = {"range_id": number, **source_range(packet["entries"][key])}
+        if draft:
+            row.update(draft_passage_scope(draft, key))
+        if mixed_draft:
+            row["source_kind"] = "verified_patch" if key in draft["patch_scopes"] else "committed_file"
+        ranges.append(row)
     return {
         "role_findings": findings,
         "seat_outcomes": outcomes,
@@ -543,8 +561,7 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
             **basis,
             **({"commit": packet["commit"]} if packet["commit"] else {}),
             "final_round": final_round,
-            "ranges": [{"range_id": number, **source_range(packet["entries"][key]),
-                        **(draft_passage_scope(draft, key) if draft else {})} for key, number in range_ids.items()],
+            "ranges": ranges,
             **({"parent_evidence": parent_evidence} if parent_evidence is not None else {}),
         },
         "synthesis_guidance": location_guidance + "Uncited findings are hypotheses. " + scope_guidance + evidence_guidance,

@@ -136,13 +136,15 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             "council_tool_draft_paths": [],
             "council_tool_draft_repair_only": False,
         }
-        if not citations:
+        if not citations or drafts:
             coordination["council_tool_source_ref"] = "HEAD"
     if draft_paths:
         coordination = {**coordination, "council_tool_draft_paths": draft_paths}
     if "--repair-only" in flags:
         coordination = {**coordination, "council_tool_draft_repair_only": True}
     if source_ref is not None:
+        if coordination.get("council_tool_draft_receipts"):
+            raise ValueError("With --cite-draft, file passages resolve at the verified passing draft revision.")
         coordination = {**coordination, "council_tool_source_ref": source_ref}
         if not coordination.get("council_tool_citations"):
             raise ValueError("Choose source ranges with --cite before choosing a source ref.")
@@ -199,6 +201,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 source_note += " Comparison starts at the verified failed draft."
             if limits["council_tool_draft_paths"]:
                 source_note += " File selection is scoped per seat."
+            if limits["council_tool_citations"]:
+                source_note += " Supporting file ranges are pinned to the passing draft."
         elif limits["council_tool_research_receipts"]:
             source_note = f" Archived web evidence pinned in packet {packet['sha256'][:12]}."
         elif packet["commit"]:

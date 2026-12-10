@@ -4380,8 +4380,10 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
     origin, checkout = tmp_path / "origin", tmp_path / "assignment"
     origin.mkdir()
     (origin / "answer.txt").write_text("original\n")
+    supporting_text = "Header\nReader contract from draft.\nSeparator\nObserver contract from draft.\n"
     if restart and checked:
         (origin / "notes.txt").write_text("earlier note\n")
+        (origin / "swarm-draft.patch").write_text(supporting_text)
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
@@ -4395,6 +4397,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
         "Have the Council assess the verified patch.": "whole",
         "Have the Council assess each granted file patch.": "files",
         "Have the Council assess only the verified repair.": "repair",
+        "Have the Council assess the repair with committed contract lines.": "mixed",
     }
 
     class Script:
@@ -4424,6 +4427,13 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                     assert result["source_coverage"]["basis"] == "verified_swarm_draft"
                     assert result["source_coverage"]["verification"]["check"] == "confirmed-answer"
                     assert "+confirmed update" not in pair[-1][1] and "+private note" not in pair[-1][1]
+                    if mode == "mixed":
+                        coverage = result["source_coverage"]
+                        assert coverage["supporting_file_passages"] is True and "comparison_base" in coverage
+                        assert {row["source_kind"] for row in coverage["ranges"]} == {"verified_patch", "committed_file"}
+                        citations = {row["seat"]: row["source_citation"] for row in result["role_findings"]}
+                        assert citations["observer"]["file_line"] == 4 and "file_line" not in citations["reader"]
+                        assert "Observer contract from draft" not in pair[-1][1]
                     self.council_results[mode] = result
                     return f"COUNCIL_REVIEWED_DRAFT_{mode.upper()}"
                 assert "agent_council" in names
@@ -4437,6 +4447,31 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                 finding = {"finding": "The patch has a passing verifier.", "uncertainty": "Other behavior may differ.",
                            "objection": "A narrow check has limited reach.", "verification": "Inspect the cited edit.",
                            "brief_quote": "", "source_citation": None}
+                if mode == "mixed":
+                    by_kind = {entry["source_kind"]: entry for entry in brief["source_passages"]}
+                    supporting = by_kind["committed_file"]
+                    compatible = {"Reader contract from draft.", "Observer contract from draft."}
+                    [line_text] = [row["text"] for row in supporting["lines"]]
+                    wire = json.dumps(messages)
+                    assert "live uncited text" not in wire and line_text in compatible
+                    assert supporting["source"] == "swarm-draft.patch"
+                    if patch := by_kind.get("verified_patch"):
+                        assert patch["source"] == supporting["source"] and patch["entry_id"] != supporting["entry_id"]
+                        assert line_text == "Reader contract from draft." and supporting["first_line"] == 2
+                        assert brief["source_commit"] == brief["swarm_draft"]["head"]
+                        assert brief["swarm_draft"]["failed_check"]["state"] == "failed"
+                        assert "Observer contract from draft" not in wire and "+private note" not in wire
+                        [line] = [row["line"] for row in patch["lines"] if row["text"] == "+confirmed update"]
+                        finding["source_citation"] = {"entry_id": patch["entry_id"], "line": line}
+                        self.reviewed.append((mode, "patch and file"))
+                    else:
+                        assert "swarm_draft" not in brief and "+confirmed update" not in wire
+                        assert "Reader contract from draft" not in wire and line_text == "Observer contract from draft."
+                        assert supporting["first_line"] == 4 and brief["source_commit"]
+                        finding["finding"] = "The committed file contains the exact observer contract."
+                        finding["source_citation"] = {"entry_id": supporting["entry_id"], "line": 1}
+                        self.reviewed.append((mode, "file only"))
+                    return json.dumps({"findings": {"Patch": finding}})
                 if entries := brief["source_passages"]:
                     [entry] = entries
                     assert entry["source"] == "swarm-draft.patch"
@@ -4630,14 +4665,23 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                         "whole": "",
                         "files": f" --cite-draft observer={selector} --draft-path reader=answer.txt --draft-path observer=notes.txt",
                         "repair": " --repair-only",
+                        "mixed": (" --repair-only --draft-path reader=answer.txt --cite reader=swarm-draft.patch:2-2"
+                                  " --cite observer=swarm-draft.patch:4-4"),
                     }
                     grant_messages = {
                         "whole": b"Verified Swarm draft pinned",
                         "files": b"File selection is scoped per seat",
                         "repair": b"Comparison starts at the verified failed draft",
+                        "mixed": b"Supporting file ranges",
                     }
                     for question, mode in consultations.items():
                         command = enable.replace("tool on release", "tool on scoped", 1) if mode == "files" else enable
+                        if mode == "mixed":
+                            (origin / "swarm-draft.patch").write_text("live uncited text\n")
+                            peer.send((command + scopes[mode] + " --source-ref HEAD\r").encode())
+                            if peer.terminal(b"passing draft revision", b"Enter runs it") == b"Enter runs it":
+                                peer.send(b"\r")
+                                peer.terminal(b"passing draft revision")
                         peer.send((command + scopes[mode] + "\r").encode())
                         if peer.terminal(grant_messages[mode], b"Enter runs it") == b"Enter runs it":
                             peer.send(b"\r")
@@ -4652,11 +4696,15 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                         if mode != "whole":
                             memo = cli("council", "memo", child, "--format", "json")["recorded_swarm_draft"]
                             assert memo["seat_grants"] == packet["seats"] and memo["patch_scopes"] == packet["draft"]["patch_scopes"]
+                            if mode == "mixed":
+                                assert sorted(passage["first_line"] for passage in memo["supporting_passages"].values()) == [2, 4]
+                                (origin / "swarm-draft.patch").write_text(supporting_text)
                         with pytest.raises(ValueError, match="private Council scope"):
                             require_consultation_packet(packet, packet["sha256"], conversation=uuid4().hex)
                     (checkout / "answer.txt").write_text("confirmed update\n")
                     assert sorted(script.reviewed) == [
                         ("files", "answer.txt"), ("files", "answer.txt"), ("files", "notes.txt"), ("files", "notes.txt"),
+                        ("mixed", "file only"), ("mixed", "patch and file"),
                         ("repair", "answer.txt"), ("repair", "no patch"),
                         ("whole", "answer.txt"), ("whole", "no patch"),
                     ]

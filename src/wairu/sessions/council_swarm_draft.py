@@ -22,7 +22,8 @@ from wairu.sessions.worktrees import Worktrees
 
 DRAFT_SCHEMA = "wairu.council.swarm-draft-passages.v1"
 SCOPED_DRAFT_SCHEMA = "wairu.council.swarm-draft-passages.v2"
-DRAFT_SCHEMAS = (DRAFT_SCHEMA, SCOPED_DRAFT_SCHEMA)
+MIXED_DRAFT_SCHEMA = "wairu.council.swarm-draft-passages.v3"
+DRAFT_SCHEMAS = (DRAFT_SCHEMA, SCOPED_DRAFT_SCHEMA, MIXED_DRAFT_SCHEMA)
 DRAFT_PATH = "swarm-draft.patch"
 SWARM_DRAFT_EVIDENCE = "wairu.council.swarm-draft.v1"
 SWARM_DRAFT_QUESTION = (
@@ -303,6 +304,26 @@ def _foreground_file_grants(paths, selected):
     return grants
 
 
+def combine_foreground_draft_passages(draft_packet, files):
+    """Add separately granted lines from the exact passing Git revision."""
+    from wairu.sessions.council_sources import GIT_SCHEMA
+
+    if (files["schema"] != GIT_SCHEMA or files["commit"] != draft_packet["commit"]
+            or files["seats"].keys() != draft_packet["seats"].keys()
+            or files["entries"].keys() & draft_packet["entries"].keys()):
+        raise ValueError("Supporting Council passages must belong to the exact passing draft and its roster.")
+    draft = dict(draft_packet["draft"])
+    draft.setdefault("patch_scopes", {
+        key: {"paths": None, "patch_sha256": value["content_sha256"]} for key, value in draft_packet["entries"].items()
+    })
+    packet = {
+        "schema": MIXED_DRAFT_SCHEMA, "commit": draft_packet["commit"], "draft": draft,
+        "order": [*draft_packet["order"], *files["order"]], "entries": {**draft_packet["entries"], **files["entries"]},
+        "seats": {seat: [*keys, *files["seats"][seat]] for seat, keys in draft_packet["seats"].items()},
+    }
+    return {**packet, "sha256": contract_digest(packet)}
+
+
 def _valid_path_scope(scope):
     if scope is None:
         return True
@@ -330,7 +351,8 @@ def _valid_private_repair_base(repair, head):
 def require_foreground_draft_packet(packet, conversation):
     """Validate the sealed patch and worker identity again on replay."""
     draft = packet["draft"]
-    scoped = packet["schema"] == SCOPED_DRAFT_SCHEMA
+    mixed = packet["schema"] == MIXED_DRAFT_SCHEMA
+    scoped = packet["schema"] in (SCOPED_DRAFT_SCHEMA, MIXED_DRAFT_SCHEMA)
     required = {"member", "generation", "receipt", "worktree", "base", "head", "verification", "batch", "conversation_sha256"}
     if scoped:
         required.add("patch_scopes")
@@ -345,13 +367,21 @@ def require_foreground_draft_packet(packet, conversation):
         or not isinstance(draft["base"], str) or len(draft["base"]) != len(draft["head"])
         or not re.fullmatch(r"[a-f0-9]+", draft["base"])
         or (not scoped and len(packet["order"]) != 1)
-        or any(len(entries) > 1 for entries in packet["seats"].values())
         or ("repair_base" in draft and not _valid_private_repair_base(draft["repair_base"], draft["head"]))):
         raise ValueError("The verified draft differs from its private Council scope.")
-    scopes = draft.get("patch_scopes")
-    if scoped and (not isinstance(scopes, dict) or scopes.keys() != packet["entries"].keys()):
+    scopes = draft.get("patch_scopes", {})
+    entries = packet["entries"]
+    if scoped and (not isinstance(scopes, dict) or not scopes
+                   or (mixed and not scopes.keys() < entries.keys())
+                   or (not mixed and scopes.keys() != entries.keys())):
         raise ValueError("The private Council draft patch scopes differ from their passages.")
-    for entry_id, entry in packet["entries"].items():
+    patches = scopes.keys() if scoped else entries.keys()
+    if any(len(patches & set(keys)) > 1 for keys in packet["seats"].values()):
+        raise ValueError("Choose one verified patch per private Council seat.")
+    for entry_id, entry in entries.items():
+        if entry_id not in patches:
+            _require_draft_supporting_passage(entry, entry_id, packet["commit"])
+            continue
         text = entry.get("text")
         if (not isinstance(text, str) or not text or entry != _draft_entry(text, packet["commit"])
                 or entry["entry_id"] != entry_id or not _SHA256.fullmatch(entry["content_sha256"])):
@@ -361,6 +391,33 @@ def require_foreground_draft_packet(packet, conversation):
             if (not isinstance(scope, dict) or scope.keys() != {"paths", "patch_sha256"}
                     or scope["patch_sha256"] != entry["content_sha256"] or not _valid_path_scope(scope["paths"])):
                 raise ValueError("A private Council draft patch differs from its recorded file scope.")
+
+
+def _require_draft_supporting_passage(entry, entry_id, commit):
+    from wairu.sessions.council_sources import _file_entry, _relative_source, _restore
+
+    source, revision = entry.get("source"), entry.get("revision")
+    if (not isinstance(source, str) or not source.isprintable()
+            or not isinstance(revision, str) or len(revision) != len(commit) or not re.fullmatch(r"[0-9a-f]+", revision)
+            or "first_line" not in entry or "last_line" not in entry):
+        raise ValueError("Invalid supporting passage in a private Council draft grant.")
+    _relative_source(source)
+    try:
+        expected = _file_entry(_restore(entry))
+    except (KeyError, TypeError, UnicodeError, ValueError) as exc:
+        raise ValueError("Invalid supporting passage in a private Council draft grant.") from exc
+    expected.update(first_line=entry["first_line"], last_line=entry["last_line"])
+    if expected != entry or entry["entry_id"] != entry_id:
+        raise ValueError("A supporting passage differs from its recorded file range.")
+
+
+def granted_draft_patch(packet, allowed):
+    """Return the patch granted to this recipient, including legacy patch-only packets."""
+    draft = packet.get("draft")
+    if draft is None:
+        return None
+    patch_keys = draft.get("patch_scopes", packet["entries"])
+    return next((key for key in allowed if key in patch_keys), None)
 
 
 def draft_passage_scope(draft, entry_id):

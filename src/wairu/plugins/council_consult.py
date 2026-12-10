@@ -239,7 +239,10 @@ class LocalCouncilConsult:
                 raise ValueError("This consultation already used its admitted request.")
             sources = {}
             if admission.source_sha256:
-                from wairu.sessions.council_swarm_draft import draft_passage_scope
+                from wairu.sessions.council_swarm_draft import (
+                    MIXED_DRAFT_SCHEMA,
+                    draft_passage_scope,
+                )
 
                 packet = self._recorded_launch["source_packet"]
                 draft = packet.get("draft")
@@ -247,10 +250,12 @@ class LocalCouncilConsult:
 
                 def review_source(entry_id):
                     entry = packet["entries"][entry_id]
+                    lines = (packet["schema"] == MIXED_DRAFT_SCHEMA and "first_line" in entry)
                     return {
                         **{key: entry[key] for key in fields},
                         **(research_passage_reference(entry) if entry.get("origin") == "research" else {}),
                         **(draft_passage_scope(draft, entry_id) if draft else {}),
+                        **({key: entry[key] for key in ("first_line", "last_line")} if lines else {}),
                     }
 
                 sources = {**({"source_commit": packet["commit"]} if packet["commit"] else {}), "source_grants": {
@@ -284,6 +289,8 @@ class LocalCouncilConsult:
                     source_note += " The comparison starts at the saved failed draft."
                 if any(scope["paths"] is not None for scope in draft.get("patch_scopes", {}).values()):
                     source_note += " File grants are pinned per seat. Scope the question to the admitted evidence."
+                if any("first_line" in entry for entry in packet["entries"].values()):
+                    source_note += " Some seats have supporting file lines from the passing revision."
             else:
                 kind = "workspace" if packet is not None and packet["commit"] is None else "committed"
                 source_note = f" The owner has supplied scoped {kind} excerpts the seats can cite."

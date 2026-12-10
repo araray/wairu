@@ -241,6 +241,12 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
             report["recorded_swarm_draft"] = {key: value for key, value in draft.items() if key != "conversation_sha256"}
             if "patch_scopes" in draft:
                 report["recorded_swarm_draft"]["seat_grants"] = packet["seats"]
+                supporting = {
+                    key: {field: entry[field] for field in ("source", "revision", "first_line", "last_line", "content_sha256")}
+                    for key, entry in packet["entries"].items() if key not in draft["patch_scopes"]
+                }
+                if supporting:
+                    report["recorded_swarm_draft"]["supporting_passages"] = supporting
         report["rounds"] = [{"round": number, "seal_seq": sequence, "status": seal["decision"]["status"],
                               "role_findings": bounded_findings(seal["decision"]["seats"], contract, source_packet=packet)}
                              for number, (sequence, seal) in enumerate(seals, 1)]
@@ -745,6 +751,11 @@ def format_council_memo(report: dict) -> str:
             if scopes := draft.get("patch_scopes"):
                 for seat, entries in draft["seat_grants"].items():
                     for entry in entries:
+                        if entry not in scopes:
+                            passage = draft["supporting_passages"][entry]
+                            lines.extend(("", f"**{_md(seat)}** · `{_md(passage['source'])}` · "
+                                          f"lines {passage['first_line']}-{passage['last_line']}"))
+                            continue
                         scope = scopes[entry]
                         lines.extend(("", f"**{_md(seat)}** · patch `{scope['patch_sha256']}`"))
                         if paths := scope["paths"]:

@@ -6244,6 +6244,12 @@ snapshot to the passing draft. For saved profiles, use
 each seat's patch. Later rounds respect the same source grants when
 sharing findings across seats.
 
+Add `--cite SEAT=PATH:FIRST-LAST` to include supporting file lines from
+the passing draft. A seat can receive just a supporting passage. Patch
+citations use patch-local line numbers, and file citations also show
+the original file line. The passing draft supplies the revision for
+the entire grant.
+
 Add `--require-source-citations` to `/council tool on` to require one
 verified line citation per finding. In a headless or interactive profile, set
 `[wairu.coordination] council_tool_require_source_citations = true`.

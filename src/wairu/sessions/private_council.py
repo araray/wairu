@@ -80,8 +80,8 @@ def private_council_limits(config, preset):
         raise ValueError("Private Council source grants require consultation mode.")
     if search_receipts and (citations or ref != "HEAD"):
         raise ValueError("Choose either committed Council source ranges or workspace search receipts.")
-    if draft_receipts and (citations or search_receipts or research_receipts or ref != "HEAD"):
-        raise ValueError("Use a dedicated private Council grant for the verified draft.")
+    if draft_receipts and (search_receipts or research_receipts or ref != "HEAD"):
+        raise ValueError("Use --cite for file passages at the verified draft revision with --cite-draft.")
     if (draft_paths or repair_only) and not draft_receipts:
         raise ValueError("Private Council draft paths and repair scope require an exact draft receipt grant.")
     parent_evidence_bytes = limits["council_tool_parent_evidence_bytes"]
@@ -100,7 +100,10 @@ def private_council_limits(config, preset):
 
 async def freeze_private_council_sources(limits, seats, config, *, conversation=None):
     from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
-    from wairu.sessions.council_swarm_draft import freeze_foreground_draft
+    from wairu.sessions.council_swarm_draft import (
+        combine_foreground_draft_passages,
+        freeze_foreground_draft,
+    )
     from wairu.sessions.session_redaction import redact_known_secrets
 
     citations = limits["council_tool_citations"]
@@ -116,6 +119,12 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
             freeze_foreground_draft, drafts, names, conversation, repair_only=limits["council_tool_draft_repair_only"],
             paths=limits["council_tool_draft_paths"], max_bytes=limits["council_tool_source_bytes"],
         )
+        if citations:
+            files = await scan_evidence_in_thread(
+                freeze_evidence, citations, None, None, names, packet["commit"],
+                config_path=config, include_line_ranges=True,
+            )
+            packet = combine_foreground_draft_passages(packet, files)
     else:
         packet = await scan_evidence_in_thread(
             freeze_evidence, citations, None, None, names,
