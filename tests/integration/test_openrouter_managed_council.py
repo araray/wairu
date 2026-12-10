@@ -1219,7 +1219,7 @@ def test_resume_recovers_the_saved_vote_after_an_approved_source_refresh(managed
     (False, False, "length", '{"choice":', "output_limit"),
     (True, True, "length", "", "output_limit"),
     (True, False, "stop", "", "empty_response"),
-    (False, False, "stop", '{"other": true}', None),
+    (False, False, "stop", '{"other": true}', "invalid_ballot_format"),
 ], ids=["buffered-truncated", "streamed-recovered", "streamed-empty", "invalid-json-contract"])
 def test_managed_ballot_keeps_finish_reason_and_charge(managed_council, monkeypatch, stream, delay, finish, reply, issue):
     invoke, command, budget, calls, _, _, completion = managed_council
