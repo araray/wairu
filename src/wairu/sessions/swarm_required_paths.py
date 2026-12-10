@@ -1,0 +1,129 @@
+"""Pin required files and compare a Swarm writer's settled native edits."""
+
+import json
+import re
+from pathlib import Path
+
+from wairu.sessions.required_edits import (
+    approved_native_images,
+    inspect_native_edits,
+    native_edit_images,
+    net_native_edits,
+    valid_edit_paths,
+)
+
+MISSING_REQUIRED_PATH_EDITS = "The writer did not settle every required file edit"
+
+
+def validate_required_paths(selections, count):
+    if not isinstance(selections, dict) or not selections or any(
+        not isinstance(position, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", position)
+        or int(position) > count or not valid_edit_paths(paths)
+        for position, paths in selections.items()
+    ):
+        raise ValueError("Required file edits need distinct literal paths for existing writer positions")
+    return selections
+
+
+def validate_required_path_grants(selections, bindings, required):
+    for position, paths in validate_required_paths(selections, len(bindings)).items():
+        binding = bindings[int(position) - 1]
+        if (int(position) not in required or not binding or any(
+            not any(Path(path).is_relative_to(scope) for scope in binding["owned_paths"]) for path in paths
+        )):
+            raise ValueError("Required file edits must belong to the selected writer's owned paths")
+
+
+def assigned_required_paths(opened, ordinal):
+    return opened.get("operator_submission", {}).get("member_required_edit_paths", {}).get(str(ordinal), [])
+
+
+def worker_path_edits(worker, paths, iterations):
+    """Read settled edits in the original worker stream and check their live postimages."""
+    def images(db):
+        for iteration in range(iterations):
+            turn = worker.turn(iteration)
+            if not turn._exists(db):
+                break
+            turn.load_in(db)
+            for image, sequence, size in native_edit_images(turn):
+                yield image, (turn.id, sequence), size
+
+    with worker.journal.transaction() as db:
+        db.execute("BEGIN")
+        net = net_native_edits(worker.checkout.root, paths, images(db))
+    edits, unconfirmed = [], []
+    for (path, (_, (turn_id, sequence), _)), observation in zip(net.items(), inspect_native_edits(net), strict=True):
+        if observation["state"] == "after":
+            edits.append({"path": path, "turn_id": turn_id, "result_sequence": sequence})
+        else:
+            unconfirmed.append(path)
+    delivered = {edit["path"] for edit in edits}
+    missing = [path for path in paths if path not in delivered]
+    return {"status": "missing" if missing else "passed", "edits": edits, "missing": missing,
+            **({"unconfirmed": unconfirmed} if unconfirmed else {})}
+
+
+def checked_worker_path_edits(worker, paths, iterations):
+    checkout = worker.checkout
+    manager = checkout.worktrees
+    with manager.coordinator.claim(wait_seconds=10):
+        checkpoint = manager.worker_checkpoint(checkout.binding)
+        report = worker_path_edits(worker, paths, iterations)
+        if manager.worker_checkpoint(checkout.binding) != checkpoint:
+            raise ValueError("The worktree changed while confirming the required file edits")
+    return checkpoint, report
+
+
+def validate_worker_path_edits(paths, result):
+    report = result.get("required_edits")
+    missing_error = result.get("error") == MISSING_REQUIRED_PATH_EDITS
+    if report is None and not (paths and result["ok"] or missing_error):
+        return
+    if not paths or not isinstance(report, dict) or report.keys() - {"unconfirmed"} != {"status", "edits", "missing"}:
+        raise ValueError("The worker result lacks its admitted required file edits")
+    edits, missing, unconfirmed = report["edits"], report["missing"], report.get("unconfirmed", [])
+    if not isinstance(edits, list) or any(
+        not isinstance(edit, dict) or edit.keys() != {"path", "turn_id", "result_sequence"}
+        or edit["path"] not in paths or not isinstance(edit["turn_id"], str)
+        or not re.fullmatch(r"[0-9a-f]{32}", edit["turn_id"])
+        or type(edit["result_sequence"]) is not int or edit["result_sequence"] < 1 for edit in edits
+    ):
+        raise ValueError("Invalid native edit receipt in the required file results")
+    delivered = {edit["path"] for edit in edits}
+    if (len(delivered) != len(edits) or missing != [path for path in paths if path not in delivered]
+            or not isinstance(unconfirmed, list) or unconfirmed != [path for path in missing if path in unconfirmed]
+            or report["status"] != ("missing" if missing else "passed") or (missing and result["ok"])
+            or (missing_error and not missing)):
+        raise ValueError("The required file edit report differs from the admitted worker result")
+
+
+def verify_worker_path_receipts(db, receipt, ordinal, binding, result):
+    edits = (result.get("required_edits") or {}).get("edits", ())
+    if not edits:
+        return
+    start = db.execute("SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
+                       (receipt.id, f"{receipt.generation}:start-{ordinal}")).fetchone()
+    origin = json.loads(start["body"]).get("stream_origin") if start else None
+    for edit in edits:
+        row = db.execute("""SELECT e.body FROM streams s
+            JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='turn.opened'
+            JOIN events e ON e.stream=s.id AND e.seq=? AND e.kind='tool.result'
+            WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+            AND json_extract(opening.body,'$.worker.batch')=? AND json_extract(opening.body,'$.worker.member')=?
+            AND json_extract(opening.body,'$.worker.origin')=?
+            AND json_extract(opening.body,'$.worker.worktree.assignment')=?""",
+            (edit["result_sequence"], edit["turn_id"], receipt.workspace, receipt.parent, receipt.id, ordinal,
+             origin, binding["assignment"])).fetchone()
+        if row is None:
+            raise ValueError("The required file edit receipt is outside the admitted worker")
+        tool = json.loads(row["body"])
+        key = f"{tool['step']}/{tool['result']['call_id']}"
+        evidence = {saved["kind"]: json.loads(saved["body"]) for saved in db.execute(
+            "SELECT kind,body FROM events WHERE stream=? AND seq<? AND command IN (?,?)",
+            (edit["turn_id"], edit["result_sequence"], f"approval.decided/{key}", f"effect.started/{key}"),
+        )}
+        path = Path(binding["path"]) / edit["path"]
+        if not any(Path(image["path"]) == path and image["before"] != image["after"] for image, _ in
+                   approved_native_images(tool, evidence.get("approval.decided"), evidence.get("effect.started"))):
+            raise ValueError("The required file edit receipt does not prove the claimed write")

@@ -110,10 +110,12 @@ class ScopedFollowUp:
             raise ValueError("This conversation no longer grants the original reviewer scope")
 
 
-def follow_arguments(worker, instruction, *, require_edit=False, engine=None, member_timeout=None, draft_check=None):
+def follow_arguments(worker, instruction, *, require_edit=False, engine=None, member_timeout=None, draft_check=None,
+                     required_paths=()):
     return validate_submission({
         "description": "Follow up with a saved reviewer", "resume_agent_ids": {worker: instruction},
         **({"require_edit": True} if require_edit else {}),
+        **({"member_required_edit_paths": {"1": list(required_paths)}} if required_paths else {}),
         **({"resume_engines": {worker: engine}} if engine is not None else {}),
         **({"resume_draft_check": draft_check} if draft_check is not None else {}),
     }, member_timeout=member_timeout)
@@ -143,6 +145,8 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
             marker = replay["operator_submission"]
             if marker.get("require_edit", False) != args.get("require_edit", False):
                 raise ValueError("This request ID has a different --require-edit value")
+            if marker.get("member_required_edit_paths") != args.get("member_required_edit_paths"):
+                raise ValueError("This request ID has different required file paths")
             if marker.get("resume_draft_check") != draft_check:
                 raise ValueError("This request ID has a different --draft-check value")
             pins = marker.get("source_pins", [])

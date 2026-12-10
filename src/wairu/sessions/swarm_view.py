@@ -321,7 +321,11 @@ def _summary(record: dict, *, include_output=True) -> str:
             lines.append(f"Continuation head {checkpoint['head']}")
         if result.get("worktree_checkpoint"):
             lines.append("Worktree sealed for a follow-up")
-        if record.get("required_edit"):
+        if edits := result.get("required_edits"):
+            from wairu.sessions.required_edits import required_edit_notice
+
+            lines.append(required_edit_notice(edits))
+        elif record.get("required_edit"):
             lines.append("Delivery requires a recorded worktree edit")
         if (writes := result.get("worktree_writes")) is not None:
             lines.append(f"Confirmed worktree write operations · {writes}")

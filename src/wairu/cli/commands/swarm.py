@@ -57,6 +57,7 @@ from wairu.sessions.swarm_submissions import (
     fresh_routes,
     operator_manifest,
     required_edit_options,
+    required_edit_path_options,
     operator_swarm,
     read_manifest,
     read_submission,
@@ -273,6 +274,7 @@ def _submit_operator(
         args.pop("check_base", None)
         args.pop("require_edit", None)
         args.pop("member_required_edits", None)
+        args.pop("member_required_edit_paths", None)
         args.pop("worker_generation_budget", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
@@ -371,6 +373,10 @@ def run_swarm(
     ),
     require_edit: list[str] = typer.Option([], "--require-edit", metavar="POSITION",
                                            help="Require a native edit and changed draft from this fresh writer. Repeat for others."),
+    require_edit_path: list[str] = typer.Option(
+        [], "--require-edit-path", metavar="POSITION=PATH",
+        help="Require a settled native change to a specific owned file. Repeat for more files.",
+    ),
     check_base: bool = typer.Option(False, "--check-base",
                                     help="Run each selected draft check before its fresh writer's first model request."),
     role: str | None = typer.Option(None, "--role", help="Use one Grimoire role for explicit or Git review assignments."),
@@ -425,6 +431,8 @@ def run_swarm(
             raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments or explicit --item values.")
         if draft_check and not worktree:
             raise ValueError("Use --draft-check POSITION=CHECK with a fresh --worktree assignment.")
+        if require_edit_path and not worktree:
+            raise ValueError("Use --require-edit-path POSITION=PATH with a fresh --worktree assignment.")
         if require_edit and not worktree:
             raise ValueError("Use --require-edit POSITION with a fresh --worktree assignment.")
         if opening_source and (not worktree or manifest is not None):
@@ -512,6 +520,8 @@ def run_swarm(
                 args["member_draft_checks"] = draft_check_options(len(tasks), draft_check)
             if require_edit:
                 args["member_required_edits"] = required_edit_options(require_edit)
+            if require_edit_path:
+                args["member_required_edit_paths"] = required_edit_path_options(len(tasks), require_edit_path)
             if member_engine:
                 args["member_engines"] = engine_options(len(tasks), member_engine)
             if check_base:
@@ -547,6 +557,9 @@ def follow_worker(
         help="Run this check from the original profile after edits, or use @all for every check.",
     ),
     require_edit: bool = typer.Option(False, "--require-edit", help="Require a recorded edit and a changed writer checkout."),
+    require_edit_path: list[str] = typer.Option(
+        [], "--require-edit-path", metavar="PATH", help="Require a settled native change to this owned file. Repeat for more files.",
+    ),
     engine: str | None = typer.Option(None, "--engine", help="Choose lite or retain the original darwin worker."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
                                                help="Maximum running time for this follow-up."),
@@ -559,7 +572,7 @@ def follow_worker(
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         args = follow_arguments(worker, instruction, require_edit=require_edit, engine=engine, member_timeout=member_timeout,
-                                draft_check=draft_check)
+                                draft_check=draft_check, required_paths=require_edit_path)
         budget, submission = bind_operator_follow(
             journal, workspace, args, request_id, verification=verification, recheck=recheck,
         )

@@ -1861,6 +1861,7 @@ class LocalSwarm:
                     ):
                         raise ValueError("Required worktree edits need a recorded foreground Lite call")
                 required_edits = foreground_required_edits or required_edit_members({"operator_submission": operator_marker})
+                required_paths = operator_marker.get("member_required_edit_paths", {})
                 edit_retries = (
                     min(self.plugin.required_edit_retry_turns, policy["iterations"] - 1) if required_edits else 0
                 )
@@ -1869,12 +1870,18 @@ class LocalSwarm:
                 if read_limit_turns >= policy["iterations"]:
                     read_limit_turns = 0
                 count_uncapped_turns = bool(read_limit_turns and self.plugin.required_edit_count_uncapped_turns)
-                if operator_marker.get("require_edit") is True:
+                if operator_marker.get("require_edit") is True and not required_paths:
                     prompts[0] += ("\n\nThe owner requires a real change to an owned file in this follow-up. "
                                    "Check the current file and use a native edit tool before reporting delivery.")
                 else:
                     for ordinal in required_edits:
-                        prompts[ordinal - 1] += FRESH_EDIT_GUIDANCE
+                        if str(ordinal) not in required_paths:
+                            prompts[ordinal - 1] += FRESH_EDIT_GUIDANCE
+                if required_paths:
+                    from wairu.sessions.required_edits import edit_requirement
+
+                    for position, paths in required_paths.items():
+                        prompts[int(position) - 1] += "\n\n" + edit_requirement(paths)
                 if (_operator_submission
                         and (_operator_submission.source_pins is not None or _operator_submission.destinations is not None)
                         and continued_source_pins(sources) != (_operator_submission.source_pins or [])):
@@ -1934,6 +1941,16 @@ class LocalSwarm:
                         required_edits=tuple(ordinal for ordinal in required_edits if ordinal > len(sources)),
                         foreground_required_edits=foreground_required_edits,
                     )
+                if required_paths:
+                    from wairu.sessions.swarm_required_paths import validate_required_path_grants
+
+                    bindings = [checkout_mounts[ordinal].binding if ordinal in checkout_mounts else None
+                                for ordinal in range(1, len(items) + 1)]
+                    validate_required_path_grants(required_paths, bindings, required_edits)
+                    for position, paths in required_paths.items():
+                        checkout = checkout_mounts[int(position)]
+                        for path in paths:
+                            checkout.resolve(path, [str(checkout.root)], write=True)
                 opening_sources = {}
                 if _operator_submission and (_operator_submission.opening_sources or _operator_submission.opening_queries):
                     from wairu.sessions.swarm_opening_sources import (
@@ -2408,6 +2425,7 @@ class LocalSwarm:
                     fresh_draft_checks=fresh_draft_checks,
                     continued_draft_checks=continued_draft_checks,
                     required_edits=required_edits,
+                    required_paths=required_paths,
                     required_edit_retry_turns=edit_retries,
                     required_edit_read_limit_turns=read_limit_turns,
                     required_edit_count_uncapped_turns=count_uncapped_turns,
@@ -2862,6 +2880,7 @@ class LocalSwarm:
                     fresh_draft_checks=manifest.get("fresh_draft_checks"),
                     continued_draft_checks=manifest.get("continued_draft_checks"),
                     required_edits=required_edit_members(manifest),
+                    required_paths=manifest.get("operator_submission", {}).get("member_required_edit_paths"),
                     required_edit_retry_turns=manifest.get("required_edit_retry_turns", 0),
                     required_edit_read_limit_turns=manifest.get("required_edit_read_limit_turns", 0),
                     required_edit_count_uncapped_turns=manifest.get("required_edit_count_uncapped_turns", False),
@@ -3198,6 +3217,7 @@ class LocalSwarm:
         fresh_draft_checks: dict | None = None,
         continued_draft_checks: dict | None = None,
         required_edits: tuple[int, ...] = (),
+        required_paths: dict | None = None,
         required_edit_retry_turns: int = 0,
         required_edit_read_limit_turns: int = 0,
         required_edit_count_uncapped_turns: bool = False,
@@ -3208,6 +3228,9 @@ class LocalSwarm:
     ) -> dict[str, Any]:
         from wairu.sessions.swarm_memory import member_memory, owner_swarm_feedback
 
+        for position, paths in (required_paths or {}).items():
+            if checkout := (checkouts or {}).get(int(position)):
+                checkout.required_edit_paths = tuple(paths)
         memories = {
             ordinal: binding for ordinal in ordinals
             if memory_manifest and (binding := member_memory(memory_manifest, ordinal))
@@ -3237,6 +3260,7 @@ class LocalSwarm:
             self.start_peer_wakes()
 
         async def member_event(position, result):
+            from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS, checked_worker_path_edits
             from wairu.sessions.tool_outcomes import TOOL_REJECTED
             from wairu.subagents import SubagentResult
 
@@ -3305,6 +3329,20 @@ class LocalSwarm:
                 else:
                     result.error = ("The required edit has no settled worker transcript" if require_edit
                                     else "The checked writer has no settled transcript")
+            path_checkpoint = None
+            if result and checkout and checkout.required_edit_paths and not result.cancelled:
+                try:
+                    path_checkpoint, result.required_edits = await asyncio.to_thread(
+                        checked_worker_path_edits, worker, checkout.required_edit_paths, result.iterations,
+                    )
+                    if result.ok and result.required_edits["missing"]:
+                        result.ok = False
+                        result.error = MISSING_REQUIRED_PATH_EDITS
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    if result.ok or result.error == MISSING_REQUIRED_PATH_EDITS:
+                        result.ok = False
+                        result.error = "The writer could not confirm the required file edits"
+                    logging.getLogger(__name__).debug("No required file verification: %s", exc)
             if (ordinal in continued_checks and sources and sources[position - 1] and result and result.transcript
                     and not result.worktree_writes and not result.recovery_state and not result.cancelled
                     and not result.timed_out):
@@ -3339,6 +3377,9 @@ class LocalSwarm:
                         checkpoint, verification = await asyncio.to_thread(
                             verified_checkpoint, checkout, receipt, ordinal, stream_origins[ordinal], draft_check,
                         )
+                        if path_checkpoint is not None and checkpoint != path_checkpoint:
+                            result.required_edits = None
+                            raise ValueError("The verified draft differs from the required edits checkpoint")
                         if require_edit and checkpoint == baseline:
                             raise ValueError("The check covers the unchanged baseline")
                         result.worktree_checkpoint = checkpoint
@@ -3347,6 +3388,9 @@ class LocalSwarm:
                         checkpoint = checkpoint or await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
                         if ordinal in continued_checks and checkpoint != checkout.binding["checkpoint"]:
                             raise ValueError("The continued writer's draft changed without a recorded edit")
+                        if path_checkpoint is not None and checkpoint != path_checkpoint:
+                            result.required_edits = None
+                            raise ValueError("The final worktree differs from the required edits checkpoint")
                         result.worktree_checkpoint = checkpoint
                 except (OSError, ValueError) as exc:
                     if require_edit:
@@ -3356,6 +3400,9 @@ class LocalSwarm:
                         result.ok = False
                         result.error = "The writer could not seal a passing draft check"
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
+            if (path_checkpoint is not None and result.error == MISSING_REQUIRED_PATH_EDITS and result.transcript
+                    and not draft_check and not result.timed_out and not result.recovery_state):
+                result.worktree_checkpoint = path_checkpoint
             inherited = (verifications or {}).get(str(ordinal), {}).get("draft_failure")
             unchanged_failure = (inherited and result and result.worktree_writes == 0
                                  and result.worktree_checkpoint == inherited["checkpoint"])

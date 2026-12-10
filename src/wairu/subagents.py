@@ -182,6 +182,7 @@ class SubagentResult:
     transcript: dict[str, Any] | None = None
     worktree_checkpoint: dict[str, Any] | None = None
     worktree_writes: int | None = None
+    required_edits: dict[str, Any] | None = None
     failed_draft: dict[str, Any] | None = None
     verified_draft: dict[str, Any] | None = None
     incomplete_draft: dict[str, Any] | None = None
@@ -214,6 +215,8 @@ class SubagentResult:
             payload["worktree_checkpoint"] = self.worktree_checkpoint
         if self.worktree_writes is not None:
             payload["worktree_writes"] = self.worktree_writes
+        if self.required_edits is not None:
+            payload["required_edits"] = self.required_edits
         if self.failed_draft is not None:
             payload["failed_draft"] = self.failed_draft
         if self.verified_draft is not None:
@@ -957,6 +960,21 @@ class SubagentRunner:
                 if self._recorded_worker.engine is not None:
                     message = f"{self._initial_message(description)}\n\n{message}"
                 continue
+            missing_paths = []
+            if complete and self._checkout and self._checkout.required_edit_paths:
+                from wairu.sessions.required_edits import edit_reminder
+                from wairu.sessions.swarm_required_paths import worker_path_edits
+
+                report = await asyncio.to_thread(
+                    worker_path_edits, self._recorded_worker, self._checkout.required_edit_paths, turns,
+                )
+                missing_paths = report["missing"]
+                if missing_paths and edit_retries < edit_retry_limit and turns < iteration_limit:
+                    edit_retries += 1
+                    message = edit_reminder(missing_paths)
+                    if focus_reads is not None:
+                        message += " " + _focused_edit_guidance(focus_reads)
+                    continue
             successful_tools = any(entry.get("success") is True for entry in turn.tools_executed)
             if read_limit and not edit_recorded and (
                 turn.tool_round_limit_reached is not None or (count_uncapped_turns and successful_tools)
@@ -1025,10 +1043,16 @@ class SubagentRunner:
                 result.terminal_output_pin = worker_output
                 break
             if complete:
-                result.ok = True
-                result.error = None
                 result.summary = finding_summary(turn.finding_evidence) if turn.finding_evidence else completion
-                result.finding_evidence = turn.finding_evidence
+                if missing_paths:
+                    from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS
+
+                    result.error = MISSING_REQUIRED_PATH_EDITS
+                    result.terminal_output_pin = worker_output
+                else:
+                    result.ok = True
+                    result.error = None
+                    result.finding_evidence = turn.finding_evidence
                 break
             if escalate:
                 result.ok = False

@@ -44,7 +44,7 @@ _FIELDS = {
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
     "member_engines", "resume_engines",
-    "member_timeout_seconds", "require_edit", "member_required_edits",
+    "member_timeout_seconds", "require_edit", "member_required_edits", "member_required_edit_paths",
     "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
     "worker_generation_budget", "member_opening_sources", "member_opening_queries",
 }
@@ -182,6 +182,18 @@ def required_edit_options(options):
     if any(not re.fullmatch(r"[1-9][0-9]{0,2}", value) for value in options):
         raise ValueError("Use --require-edit POSITION with a one-based fresh writer position.")
     return [int(value) for value in options]
+
+
+def required_edit_path_options(count, options):
+    from wairu.sessions.swarm_required_paths import validate_required_paths
+
+    paths = {}
+    for option in options:
+        position, separator, path = option.partition("=")
+        if not separator:
+            raise ValueError("Use --require-edit-path POSITION=PATH with a worktree-relative file path")
+        paths.setdefault(position, []).append(path)
+    return validate_required_paths(paths, count)
 
 
 def _required_edit_positions(positions, worktrees):
@@ -355,6 +367,20 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             raise ValueError("--check-base requires a named draft check on a fresh writable assignment")
         if not args["check_base"]:
             args.pop("check_base")
+    if "member_required_edit_paths" in args:
+        from wairu.sessions.swarm_required_paths import validate_required_paths
+
+        if instructions and (items or len(instructions) != 1):
+            raise ValueError("Required file edits need fresh writers or one saved writer")
+        paths = validate_required_paths(args["member_required_edit_paths"], len(items) or len(instructions))
+        if instructions:
+            args["require_edit"] = True
+        else:
+            positions = args.get("member_required_edits", [])
+            if type(positions) is not list or any(type(position) is not int for position in positions):
+                raise ValueError("Required edit positions must select fresh managed worktree writers")
+            added = [int(position) for position in paths if int(position) not in positions]
+            args["member_required_edits"] = positions + added
     if "require_edit" in args:
         if type(args["require_edit"]) is not bool or (args["require_edit"] and (items or len(instructions) != 1)):
             raise ValueError("require_edit needs one continued writable assignment")
@@ -443,6 +469,7 @@ class OperatorSubmission:
     spec_board: dict | None = None
     require_edit: bool = False
     member_required_edits: tuple[int, ...] = ()
+    member_required_edit_paths: dict | None = None
     member_engines: list[str | None] | None = None
     resume_engines: dict[str, str] | None = None
     worker_generation_budget: dict | None = None
@@ -510,6 +537,7 @@ class OperatorSubmission:
                    require_edit=args.get("require_edit") is True, member_engines=args.get("member_engines"),
                    resume_engines=args.get("resume_engines"),
                    member_required_edits=tuple(args.get("member_required_edits", ())),
+                   member_required_edit_paths=args.get("member_required_edit_paths"),
                    worker_generation_budget=args.get("worker_generation_budget"),
                    opening_sources=opening_source_specs(args["member_opening_sources"], args.get("member_worktrees"))
                    if "member_opening_sources" in args else None,
@@ -531,6 +559,8 @@ class OperatorSubmission:
             options["require_edit"] = True
         if self.member_required_edits:
             options["member_required_edits"] = list(self.member_required_edits)
+        if self.member_required_edit_paths is not None:
+            options["member_required_edit_paths"] = self.member_required_edit_paths
         if self.readers is not None:
             return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
                     **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
@@ -693,6 +723,7 @@ def operator_admission(body, workspace):
             or marker.keys() - {"source_pins", "key_destination", "requires_reads", "requires_findings", "verification",
                                 "recheck", "draft_failure",
                                 "member_verifications", "spec_board", "require_edit", "member_required_edits",
+                                "member_required_edit_paths",
                                 "resume_draft_check"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
@@ -748,6 +779,11 @@ def operator_admission(body, workspace):
         if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1
                 or not bindings[0] or "checkpoint" not in bindings[0] or len(continuation_records(body)) != 1):
             raise ValueError("A required edit needs one admitted continued writer")
+    if "member_required_edit_paths" in marker:
+        from wairu.sessions.swarm_required_paths import validate_required_path_grants
+
+        required = (1,) if marker.get("require_edit") else marker.get("member_required_edits", ())
+        validate_required_path_grants(marker["member_required_edit_paths"], member_worktrees(body), required)
     if "member_required_edits" in marker or body.keys() & {"required_edit_baselines", "required_edit_guidance"}:
         if marker["version"] != 4 or "require_edit" in marker or continuation_records(body):
             raise ValueError("Required edit positions need fresh managed worktree writers")

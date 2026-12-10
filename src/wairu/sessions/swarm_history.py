@@ -171,6 +171,7 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
         token_regex,
         worker_completion,
     )
+    from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS
     from wairu.sessions.swarm_worktrees import MISSING_REQUIRED_EDIT
     from wairu.sessions.tool_outcomes import TOOL_STALL_CONTINUATIONS, stalled_tool_response
 
@@ -192,7 +193,7 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
     text = (final.content or "").strip()
     stall = result.get("error")
     saved = result.get("transcript")
-    missing_edit = stall in MISSING_REQUIRED_EDIT
+    missing_edit = stall in MISSING_REQUIRED_EDIT or stall == MISSING_REQUIRED_PATH_EDITS
     failed_delivery = result.get("failed_draft") or result.get("incomplete_draft") or missing_edit
     cutoff = result.get("output_truncated") is True
     tool_stop = isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS

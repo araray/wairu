@@ -58,21 +58,27 @@ _BLOCKERS = {
 
 
 def _worker_action(roster, member, *, findings_required=False):
+    from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS
+
     row = {"ordinal": member["ordinal"], "generation": member.get("generation", 1), "state": member["state"]}
     result = member.get("result") or {}
     seal = result.get("failed_draft")
     incomplete = result.get("incomplete_draft")
     missing = settled_missing_edit(member)
+    missing_paths = ((result.get("required_edits") or {}).get("missing", [])
+                     if result.get("error") == MISSING_REQUIRED_PATH_EDITS else [])
     rejected = settled_tool_rejection(member)
     if rejected:
         batch = shlex.quote(roster["batch_id"])
         row["inspect_rejection"] = f"wairu swarm timeline {batch} --member {row['ordinal']} --tree"
     follow_rejected = rejected and not (member.get("required_reads") or findings_required)
-    if roster.get("submission") == "operator" and (missing or seal or incomplete or follow_rejected):
+    if roster.get("submission") == "operator" and (missing or missing_paths or seal or incomplete or follow_rejected):
         from wairu.sessions.swarm_follow_up import can_follow_review
 
         if member.get("agent_id") and can_follow_review(member, allow_failed_draft=True):
-            if missing:
+            if missing_paths:
+                reason = "The saved writer still owes required file edits. Continue with those paths."
+            elif missing:
                 reason = "The worker settled without the required edit. Give its saved conversation a new instruction."
             elif seal:
                 reason = "The draft check failed. Follow the saved writer and recheck its next edit."
@@ -81,7 +87,8 @@ def _worker_action(roster, member, *, findings_required=False):
             else:
                 reason = "The worker stopped after a rejected tool proposal. Follow its saved conversation with a new instruction."
             return {**row, "action": "follow", "worker_id": member["agent_id"],
-                    "require_edit": bool(missing or seal or incomplete or member.get("required_edit")),
+                    "require_edit": bool(missing or missing_paths or seal or incomplete or member.get("required_edit")),
+                    **({"required_edit_paths": missing_paths} if missing_paths else {}),
                     **({"verification_run": seal["failure"]["run"]} if seal else {}),
                     "reason": reason}
     if result.get("recovery_state") == WORKER_OPENING_OVER_BUDGET:
@@ -365,6 +372,8 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                 command = f"wairu swarm follow {shlex.quote(worker['worker_id'])} <instruction>"
                 if worker["require_edit"]:
                     command += " --require-edit"
+                for path in worker.get("required_edit_paths", ()):
+                    command += " --require-edit-path " + shlex.quote(path)
                 if run := worker.get("verification_run"):
                     command += f" --verification {shlex.quote(run)} --recheck"
                 choices.append({"action": "follow", "members": [worker["ordinal"]], "retry_unknown": False,

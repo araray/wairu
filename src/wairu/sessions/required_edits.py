@@ -34,40 +34,57 @@ def prepare_edit_paths(workspace, paths):
     return selected
 
 
-def _net_edits(turn, paths):
-    wanted = {Path(turn.workspace) / path: path for path in paths}
+def native_edit_images(turn):
+    """Yield the approved postimages covered by successful native tool receipts."""
+    for key in sorted(turn.results, key=turn.result_sequences.__getitem__):
+        for image, size in approved_native_images(turn.results[key], turn.approvals.get(key), turn.effects.get(key)):
+            yield image, turn.result_sequences[key], size
+
+
+def approved_native_images(row, approval, effect):
+    result = row["result"]
+    name = result.get("tool_name")
+    if (row.get("executed") is not True or result.get("success") is not True or name not in _LOCAL_FILE_TOOLS
+            or (approval or {}).get("approved") is not True):
+        return
+    proof = (effect or {}).get("proof") or {}
+    payload = result.get("result")
+    if not isinstance(payload, dict) or payload.get("error") or payload.get("failed"):
+        return
+    if name == PATCH_FILES:
+        if "patch_files" in proof and payload.get("status") == "applied":
+            for image in proof["patch_files"]["files"]:
+                yield image, None
+    elif ({"path", "before", "after"} <= proof.keys() and not proof.get("failed_edits")
+          and payload.get("revision") == proof["after"]):
+        yield proof, payload.get("size")
+
+
+def net_native_edits(root, paths, images):
+    wanted = {Path(root) / path: path for path in paths}
     initial = {}
     current = {}
-    for key in sorted(turn.results, key=turn.result_sequences.__getitem__):
-        row = turn.results[key]
-        result = row["result"]
-        name = result.get("tool_name")
-        if (not row.get("executed") or result.get("success") is not True or name not in _LOCAL_FILE_TOOLS
-                or turn.approvals.get(key, {}).get("approved") is not True):
-            continue
-        proof = turn.effects.get(key, {}).get("proof") or {}
-        payload = result.get("result")
-        if not isinstance(payload, dict) or payload.get("error") or payload.get("failed"):
-            continue
-        if name == PATCH_FILES:
-            if "patch_files" not in proof or payload.get("status") != "applied":
-                continue
-            images = proof["patch_files"]["files"]
-        else:
-            if (not {"path", "before", "after"} <= proof.keys() or proof.get("failed_edits")
-                    or payload.get("revision") != proof["after"]):
-                continue
-            images = (proof,)
-        for image in images:
-            if (path := wanted.get(Path(image["path"]))) is not None:
-                before, after = image["before"], image["after"]
-                if before != after:
-                    if after == initial.setdefault(path, before):
-                        current.pop(path, None)
-                    else:
-                        size = payload.get("size") if name != PATCH_FILES else None
-                        current[path] = (image, turn.result_sequences[key], size)
+    for image, receipt, size in images:
+        if (path := wanted.get(Path(image["path"]))) is not None:
+            before, after = image["before"], image["after"]
+            if before != after:
+                if after == initial.setdefault(path, before):
+                    current.pop(path, None)
+                else:
+                    current[path] = (image, receipt, size)
     return {path: current[path] for path in paths if path in current}
+
+
+def _net_edits(turn, paths):
+    return net_native_edits(turn.workspace, paths, native_edit_images(turn))
+
+
+def inspect_native_edits(net_edits):
+    manifest = [{"mode": None, **image} for image, _, _ in net_edits.values()]
+    # Single-file writes may exceed the patch batch byte limit. Their native
+    # result supplies the approved postimage size for this read.
+    sizes = {image["path"]: size for image, _, size in net_edits.values() if type(size) is int and size >= 0}
+    return inspect_patch_files(manifest, None, lambda path, *, write: Path(path).resolve(), size_limits=sizes)
 
 
 def _report(paths, net_edits, observations=()):
@@ -93,11 +110,7 @@ def required_edit_completion(turn):
     net_edits = _net_edits(turn, paths)
     if "required_edit_version" not in turn.opened:
         return {"required_edits": _report(paths, net_edits)}
-    manifest = [{"mode": None, **image} for image, _, _ in net_edits.values()]
-    # Single-file writes may exceed the patch batch byte limit. Their native
-    # result supplies the approved postimage size for this read.
-    sizes = {image["path"]: size for image, _, size in net_edits.values() if type(size) is int and size >= 0}
-    images = inspect_patch_files(manifest, None, lambda path, *, write: Path(path).resolve(), size_limits=sizes)
+    images = inspect_native_edits(net_edits)
     observations = [{"path": path, "result_sequence": seq, "state": image["state"]}
                     for (path, (_, seq, _)), image in zip(net_edits.items(), images, strict=True)]
     return {"required_edits": _report(paths, net_edits, observations), "required_edit_observations": observations}

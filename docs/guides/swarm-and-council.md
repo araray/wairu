@@ -225,6 +225,21 @@ Use `assignment`, `target_head` and `head` from the recovered worktree.
 Omit `--verifier-profile` to keep the original profile. Review uses the
 new verifier receipt and retains the original timeout as provenance.
 
+To require particular files from a writer, repeat `--require-edit-path`.
+In `swarm run`, prefix each path with the writer's position. In `swarm
+follow`, give paths relative to the saved worktree. Every listed file must
+have a settled native edit whose contents are still present at delivery.
+
+```sh
+wairu-next swarm run --task 'Fix the feed and add its regression' \
+  --worktree 1=ASSIGNMENT --require-edit-path 1=feed.py \
+  --require-edit-path 1=tests/test_feed.py
+```
+
+If the worker is missing a file, `swarm recovery` can supply a follow-up
+command carrying the missing file requirement, such as
+`--require-edit-path tests/test_feed.py`.
+
 Use `swarm run --draft-check 1=@all` to require every command from
 position 1's pinned verifier profile. Each runs in a fresh snapshot of
 the same draft. The worker sees every outcome and the first failing

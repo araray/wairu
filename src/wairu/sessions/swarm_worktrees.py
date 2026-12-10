@@ -27,6 +27,11 @@ from wairu.sessions.worktree_verifiers import (
     round_summary,
     verifier_runs,
 )
+from wairu.sessions.swarm_required_paths import (
+    MISSING_REQUIRED_PATH_EDITS,
+    assigned_required_paths,
+    validate_worker_path_edits,
+)
 from wairu.sessions.worktrees import (
     BOUND_REVIEWER_WORKTREE_CATEGORY,
     REVIEWER_WORKTREE_CATEGORY,
@@ -122,6 +127,7 @@ def validate_required_edit_policy(opened, *, has_required_edits):
 
 
 def validate_required_edit_result(opened, ordinal, binding, result):
+    validate_worker_path_edits(assigned_required_paths(opened, ordinal), result)
     baseline = required_edit_baseline(opened, ordinal, binding)
     inherited_failure = None
     if result.get("error") in MISSING_REQUIRED_EDIT:
@@ -131,14 +137,14 @@ def validate_required_edit_result(opened, ordinal, binding, result):
     elif baseline is None or (not result["ok"] and "worktree_checkpoint" not in result):
         return
     settled = worker_settlement(binding, result, edit_baseline=baseline, draft_failure=inherited_failure,
-                                allow_incomplete=result.get("error") == TOOL_REJECTED)
+                                allow_incomplete=result.get("error") in {TOOL_REJECTED, MISSING_REQUIRED_PATH_EDITS})
     if inherited_failure is not None and (settled != baseline or result.get("worktree_writes") != 0
                                           or result.get("verified_draft")):
         raise ValueError("The retained failed draft differs from the unchanged edit baseline")
 
 
 def requires_exact_continuation(result, manifest):
-    return ("incomplete_draft" in result or result.get("error") == TOOL_REJECTED
+    return ("incomplete_draft" in result or result.get("error") in {TOOL_REJECTED, MISSING_REQUIRED_PATH_EDITS}
             or ("foreground_required_edits" in manifest and result.get("error") in MISSING_REQUIRED_EDIT))
 
 
@@ -171,6 +177,13 @@ def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=F
                 or result.get("verified_draft") or result.get("failed_draft")
                 or result.get("timed_out") or (baseline is not None and checkpoint != baseline)):
             raise ValueError("The rejected writer's unchanged checkpoint differs from admission")
+        expected_outcome = False
+    elif result.get("error") == MISSING_REQUIRED_PATH_EDITS and allow_incomplete:
+        baseline = edit_baseline or binding.get("checkpoint")
+        if (baseline is None or type(writes := result.get("worktree_writes")) is not int or writes < 0
+                or (not writes and checkpoint != baseline) or result.get("verified_draft")
+                or result.get("failed_draft") or result.get("timed_out")):
+            raise ValueError("The partial writer's checkpoint differs from its required edits")
         expected_outcome = False
     elif edit_baseline is not None:
         if result.get("error") in MISSING_REQUIRED_EDIT:
@@ -454,6 +467,7 @@ class WorkerCheckout:
         self.binding = binding
         self.baseline = baseline
         self.edit_baseline = edit_baseline
+        self.required_edit_paths = ()
         self.root = Path(binding["path"])
         self.owned = [Path(path) for path in binding["owned_paths"]]
 

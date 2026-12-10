@@ -169,6 +169,10 @@ class SwarmReceipts(JournalWriter):
                 bindings = member_worktrees(manifest)
                 binding = bindings[ordinal - 1] if bindings else None
                 validate_required_edit_result(manifest, ordinal, binding, result)
+                if "required_edits" in result:
+                    from wairu.sessions.swarm_required_paths import verify_worker_path_receipts
+
+                    verify_worker_path_receipts(db, self, ordinal, binding, result)
                 if result.get("error") == TOOL_REJECTED and result.get("transcript"):
                     from wairu.sessions.swarm_rejected_proposal import verify_rejected_member
 

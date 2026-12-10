@@ -5184,6 +5184,103 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert len(script.council_packets) == 2
 
 
+@pytest.mark.parametrize(("retry", "checked"), [(True, False), (False, True), (False, False)],
+                         ids=["same-writer-iteration", "checked-follow-up", "unchecked-follow-up"])
+def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, retry, checked):
+    from benchmarks import replacement as fixture
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    test_path = "regression test.txt"
+    profile = tmp_path / "profile.toml"
+    check = [sys.executable, "-B", "-c", "assert open('source.txt').read() == 'verified\\n'"]
+    profile.write_text(f'version=1\n[[checks]]\nname="contract"\ntimeout_seconds=15\nargv={json.dumps(check)}\n')
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.native_feedback(messages, "regression"):
+                return "Verified both required files. GOAL_COMPLETE"
+            remaining = next((message["content"] for message in messages if isinstance(message.get("content"), str) and (
+                "The host has no settled net edit for" in message["content"]
+                or "Finish the requested regression" in message["content"]
+            )), None)
+            if remaining is not None:
+                if retry:
+                    assert f"no settled net edit for {json.dumps([test_path])}" in remaining
+                return "regression", "patch_file", {
+                    "path": test_path, "old_string": "", "new_string": "regression proof\n", "expected_revision": "absent",
+                }
+            if edit := fixture.native_feedback(messages, "source-edit"):
+                if checked:
+                    assert json.loads(edit[-1][1])["draft_check"]["state"] == "passed"
+                return "The source change is ready. GOAL_COMPLETE"
+            if read := fixture.native_feedback(messages, "source-read"):
+                return "source-edit", "patch_file", {"path": "source.txt", "old_string": "original",
+                    "new_string": "verified", "expected_revision": json.loads(read[-1][1])["revision"]}
+            return "source-read", "read_file_lines", {"path": "source.txt"}
+
+    script = Writer()
+    cli = Path(sys.executable).with_name("wairu")
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        with Path(flags[1]).open("a") as config:
+            config.write(f"\n[wairu.plugins.files]\nallowed_dirs={json.dumps([str(tmp_path)])}\n"
+                         f"\n[wairu.subagents]\nmax_iterations_per_child={2 if retry else 1}\n"
+                         "required_edit_retry_turns=1\n")
+
+        def run(*args):
+            code, expired, out, err = fixture.invoke(cli, [*flags[:2], *args], env, origin, 90)
+            assert not expired and code == 0 and not script.failures, (out, err, script.failures)
+            return json.loads(out)
+
+        writer = tmp_path / "writer"
+        assignment = run("worktree", "create", str(writer), "--target", "main", "--owns", "source.txt",
+                         "--owns", test_path, *(("--verifier-profile", str(profile)) if checked else ()))
+        launch = ("swarm", "run", "--task", "Update the source and add the regression.",
+                  "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}")
+        if not retry and not checked:
+            _, expired, out, err = fixture.invoke(
+                cli, [*flags[:2], *launch, "--require-edit-path", "1=forbidden.txt"], env, origin, 90,
+            )
+            assert not expired and b"Required file edits must belong" in out + err
+            assert not script.requests
+        first = run(*launch, "--require-edit-path", "1=source.txt", "--require-edit-path", f"1={test_path}",
+                    *(("--draft-check", "1=contract") if checked else ()))
+        [member] = first["members"]
+        report = member["result"]["required_edits"]
+        if retry:
+            assert member["state"] == "completed" and member["result"]["iterations"] == 2
+            assert report["status"] == "passed" and len({edit["turn_id"] for edit in report["edits"]}) == 2
+        else:
+            assert member["state"] == "failed"
+            assert report["status"] == "missing" and report["missing"] == [test_path]
+            assert [edit["path"] for edit in report["edits"]] == ["source.txt"]
+            if checked:
+                assert member["result"]["incomplete_draft"]["verification"]["state"] == "passed"
+            else:
+                assert member["result"]["worktree_checkpoint"]["head"] == assignment["base"]
+            recovery = run("swarm", "recovery", first["batch_id"])
+            assert any("--require-edit-path 'regression test.txt'" in choice["command"] for choice in recovery["choices"])
+            followed = run("swarm", "follow", member["agent_id"], "Finish the requested regression.",
+                           "--require-edit-path", test_path)
+            [continued] = followed["members"]
+            assert continued["state"] == "completed"
+            assert [edit["path"] for edit in continued["result"]["required_edits"]["edits"]] == [test_path]
+        assert (writer / "source.txt").read_text() == "verified\n"
+        assert (writer / test_path).read_text() == "regression proof\n"
+        assert len(script.requests) == 5
+
+
 def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp_path):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
