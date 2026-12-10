@@ -45,6 +45,7 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
     workers_started = Event()
     proposed = False
     verified = False
+    phases = []
 
     def answer(body):
         nonlocal proposed, verified
@@ -52,15 +53,22 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         text = json.dumps(messages)
         names = {tool["function"]["name"] for tool in body.get("tools", [])}
         if "strategic planning agent" in text:
+            phases.append("plan")
             return "1. Assign the review.\n2. Report the result."
         if any(message["role"] == "user" and prompt in message["content"] for message in messages):
             if all(value in text for value in values.values()):
+                if not verified:
+                    phases.append("observe")
+                assert "Executed agent_swarm" in text and "Historical Swarm result" not in text
+                if cut in {"parent", "partial", "seal"}:
+                    assert "agent_swarm" not in names
                 verified = True
                 if "You are a reflective AI agent" in text:
                     return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
                 return f"Final Answer: {final}"
             assert not proposed and "agent_swarm" in names
             proposed = True
+            phases.append("propose")
             return "delegate-checks", "agent_swarm", {
                 "description": "Review the two files",
                 "prompt_template": assignment + "{{item}}.",
@@ -197,6 +205,7 @@ main()
                 assert peer.process.wait(timeout=10) == 0
 
     assert not provider.failures and proposed and verified and list(worker_calls.values()) == [2, 2]
+    assert phases == ["plan", "propose", "observe"]
     with journal.transaction() as db:
         [batch] = db.execute("SELECT id FROM streams WHERE category='swarm'").fetchall()
     batch_id = batch["id"]
@@ -207,6 +216,7 @@ main()
     recording = find_darwin_recording(parent["turn_id"], include_interactive=True, journal=journal, workspace=str(workspace))
     recording.load()
     assert recording.completed["response"] == final
+    assert recording.extra.get("pending_coordination_observation") is None
     assert recording.native_effects[parent["effect"]]["swarm_id"] == batch_id
     usage = read_conversation_swarm_usage(journal, str(workspace), recording.writer.parent)
     assert usage["batches"] == 1 and usage["usage_samples"] == 4
@@ -217,7 +227,7 @@ main()
     assert exact_usage["usage_samples"] == usage["usage_samples"]
 
 
-@pytest.mark.parametrize("cut", ["live", "review", "deny", "parent", "seat", "memo"])
+@pytest.mark.parametrize("cut", ["live", "review", "deny", "parent", "seat", "memo", "post-hook"])
 def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
     from wairu.sessions.darwin_recording import find_darwin_recording
@@ -241,6 +251,7 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     close_prompt = "Confirm that the private Council tool is closed."
     issued = False
     delivered = False
+    phases = []
 
     def answer(body):
         nonlocal issued, delivered
@@ -252,6 +263,7 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
             return json.dumps({"choice": "SQLite", "rationale": recommendation,
                                "strongest_objection": "A new dependency.", "verification": "Test rollback."})
         if "strategic planning agent" in messages:
+            phases.append("plan")
             return "1. Inspect the admitted advice.\n2. Report the result."
         names = {tool["function"]["name"] for tool in body.get("tools", [])}
         if close_prompt in messages:
@@ -264,12 +276,18 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
                 return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
             return f"Final Answer: {denied_final}"
         if recommendation in messages:
+            if not delivered:
+                phases.append("observe")
+            assert "Executed agent_council" in messages and "Historical private Council result" not in messages
+            if cut in {"parent", "seat", "memo", "post-hook"}:
+                assert "agent_council" not in names
             delivered = True
             if "You are a reflective AI agent" in messages:
                 return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
             return f"Final Answer: {final}"
         assert not issued and "agent_council" in names
         issued = True
+        phases.append("propose")
         return "consult-storage", "agent_council", {"question": question, "options": ["SQLite", "JSON"]}
 
     provider.answer = answer
@@ -304,6 +322,12 @@ seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
         entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "private-darwin-council"]
+        if cut == "post-hook":
+            ran_hook = tmp_path / "post-tool-ran"
+            hook = workspace / "post.py"
+            hook.write_text(f"from pathlib import Path\nwith Path({str(ran_hook)!r}).open('a') as file: print('post', file=file)\n")
+            with profile.open("a") as stream:
+                stream.write("\n[wairu.hooks]\npost_tool = " + json.dumps([sys.executable, "-B", str(hook)]) + "\n")
         barrier = tmp_path / "council-barrier"
         instrumented = [sys.executable, "-c", f"""
 import asyncio
@@ -319,7 +343,8 @@ async def record(self, command, kind, body, **kwargs):
     if ({cut!r} == "parent" and kind == "darwin.checkpoint" and effect.get("private_council")
             and effect["state"] == "started"
             or {cut!r} == "seat" and kind == "seat.returned"
-            or {cut!r} == "memo" and kind == "council.closed"):
+            or {cut!r} == "memo" and kind == "council.closed"
+            or {cut!r} == "post-hook" and bool(body.get("pending_coordination_observation"))):
         Path({str(barrier)!r}).touch()
         await asyncio.Event().wait()
     return sequence
@@ -367,7 +392,7 @@ main()
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
         elif cut != "live":
-            seen = {"parent": set(), "seat": {seats[0]}, "memo": set(seats)}
+            seen = {"parent": set(), "seat": {seats[0]}, "memo": set(seats), "post-hook": set(seats)}
             assert not delivered and reviewed == seen[cut]
             with journal.transaction() as db:
                 [saved] = db.execute(
@@ -379,7 +404,7 @@ main()
             child = saved["child"]
             with Peer([*entry, *options], env, workspace, 45, tmp_path / "resume.log") as peer:
                 peer.terminal(b"Enter sends")
-                if cut != "memo":
+                if cut not in {"memo", "post-hook"}:
                     peer.send(b"/recovery\r")
                     peer.terminal(f"Private Council {child}".encode())
                     peer.send(b"/resume-turn\r")
@@ -400,6 +425,9 @@ main()
             assert db.execute("SELECT count(*) FROM streams WHERE category='council'").fetchone()[0] == 0
         return
     assert delivered and reviewed == set(seats)
+    assert phases == ["plan", "propose", "observe"]
+    if cut == "post-hook":
+        assert ran_hook.read_text().splitlines() == ["post"]
     with journal.transaction() as db:
         [council] = db.execute("SELECT id, parent FROM streams WHERE category='council'").fetchall()
         opened, *_, closed = list(journal.replay_in(db, str(workspace), "council", council["id"]))
@@ -411,8 +439,16 @@ main()
     parent = find_darwin_recording(effect["turn"], include_interactive=True, journal=journal, workspace=str(workspace))
     parent.load()
     assert parent.completed["response"] == final
+    assert parent.extra.get("pending_coordination_observation") is None
     assert parent.native_effects[effect["invocation"]]["state"] == "succeeded"
     assert parent.native_effects[effect["invocation"]]["council_id"] == council["id"]
+    if cut == "post-hook":
+        watched = invoke(workspace, env, profile, "turn", "watch", effect["turn"], "--once", "--json")
+        assert watched.returncode == 0, watched.stderr
+        [observed] = [event for line in watched.stdout.splitlines() for event in json.loads(line).get("events", ())
+                      if event["type"] == "darwin.observation_committed"]
+        assert observed == {"type": "darwin.observation_committed", "effect": effect["invocation"],
+                            "tool": "agent_council", "iteration": 1}
 
 
 @pytest.mark.parametrize("boundary", ["post-image", "changed-after-write", "pre-tool-hook"])

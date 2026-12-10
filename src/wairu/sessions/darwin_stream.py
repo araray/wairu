@@ -1435,6 +1435,7 @@ def build_darwin_tool_handler(
         receipt = None
         shell_cwd = None
         shell_approval = None
+        coordination_approval = None
         if source is not None and (coordination_scope is None or source.recorded_scope() != coordination_scope):
             _emit_outcome(on_outcome, name, False, False, denied=True)
             raise PermissionError("The coordination grant closed or changed before dispatch.")
@@ -1445,6 +1446,9 @@ def build_darwin_tool_handler(
             # the preview and the post-hook starts after the native receipt.
             if approvals is not None:
                 shell_cwd = approvals.shell_dispatch_cwd(tool_def, arguments)
+                if (source is not None and effects.observe_coordination_results
+                        and (approvals.pending or {}).get("kind") == "coordination"):
+                    coordination_approval = approvals.saved_action()
             if shell_cwd is not None and effects.observe_shell_results:
                 shell_approval = approvals.saved_action()
             closes_approval = approvals is not None and approvals.pending is not None
@@ -1456,6 +1460,8 @@ def build_darwin_tool_handler(
                 **({"trace_call": link} if link is not None else {}),
                 **({"council_scope": coordination_scope} if private_council is not None else {}),
                 **({"swarm_scope": coordination_scope, "swarm_routes": swarm_routes} if swarm is not None else {}),
+                **({"coordination_action": coordination_approval}
+                   if coordination_approval is not None and not has_post_hook else {}),
             )
         if active is not None:
             active.effect_started = True
@@ -1554,6 +1560,9 @@ def build_darwin_tool_handler(
                 if shell_approval is not None:
                     def settlement(_):
                         return effects.observed_shell_fields(receipt, shell_approval)
+                elif coordination_approval is not None:
+                    def settlement(_):
+                        return effects.observed_coordination_fields(receipt, coordination_approval, result)
                 post_tool = await hook_checkpoint.run_tool_hook(
                     "post_tool", name, observe_post_tool_hook, runner, name, risk, payload, settlement=settlement,
                 )
@@ -1562,6 +1571,10 @@ def build_darwin_tool_handler(
         finally:
             _emit_outcome(on_outcome, name, True, ok, result,
                           hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
+        if swarm is not None and returned:
+            from wairu.sessions.swarm_parent import darwin_swarm_tool_return
+
+            return darwin_swarm_tool_return(structured)
         if ok or shell_detached(name, result):
             return structured
         if not returned:

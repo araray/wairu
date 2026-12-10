@@ -21,6 +21,8 @@ from wairu.sessions.tool_outcomes import shell_exit_details, shell_result_summar
 from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
 if TYPE_CHECKING:
+    from llmcore.agents.cognitive.models import ActResumeCheckpoint
+
     from wairu.sessions.mutation_preview import MutationPreview
 
 EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_failed"})
@@ -74,6 +76,7 @@ class DarwinEffectCheckpoint:
         turn_id: str | None = None, record_tool_hooks: bool = False,
         safe_shell_text=None, shell_feedback_chars: int = 0,
         observe_shell_results: bool = False,
+        observe_coordination_results: bool = False,
         compiler_resolver=None, diagnostic_context_lines: int = DEFAULT_DIAGNOSTIC_CONTEXT_LINES,
         diagnostic_prefix_bytes: int = 0,
     ):
@@ -85,6 +88,7 @@ class DarwinEffectCheckpoint:
         self._safe_shell_text = safe_shell_text
         self._shell_feedback_chars = shell_feedback_chars
         self.observe_shell_results = observe_shell_results
+        self.observe_coordination_results = observe_coordination_results
         self._compiler_resolver = compiler_resolver
         self._diagnostic_context_lines = diagnostic_context_lines
         self._diagnostic_prefix_bytes = diagnostic_prefix_bytes
@@ -129,7 +133,7 @@ class DarwinEffectCheckpoint:
                 _, result = await self.swarm_result(recorded)
                 if result is None:
                     raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
-                recorded = {**recorded, "state": "succeeded", "evidence": {}}
+                recorded = {**recorded, "state": "succeeded" if result["ok"] else "failed", "evidence": {}}
             elif skip is None and (verified := await self._observe_file_effect(recorded)) is not None:
                 recorded = verified
             else:
@@ -142,11 +146,9 @@ class DarwinEffectCheckpoint:
             self._recovered[recorded["signature"]] = recorded
         if recorded is not None or history:
             await self._save(None, history={})
-        pending = extra.get("pending_shell_observation") if self.observe_shell_results else None
-        if pending is not None and (not isinstance(pending, dict) or pending.keys() != {"effect", "act"}):
-            raise ValueError("Invalid Darwin shell observation binding.")
-        receipts = [receipt for receipt in self._recovered.values()
-                    if pending is None or receipt["id"] != pending["effect"]]
+        observing = {binding["effect"] for key in ("pending_shell_observation", "pending_coordination_observation")
+                     if (binding := self._observation_binding(extra, key)) is not None}
+        receipts = [receipt for receipt in self._recovered.values() if receipt["id"] not in observing]
         if not receipts:
             return ""
         owner = "Wairu" if self.turn_id else "Fly"
@@ -183,10 +185,12 @@ class DarwinEffectCheckpoint:
                              + json.dumps(payload, ensure_ascii=False))
                 break
         for receipt in reversed(receipts):
-            if receipt.get("swarm") and receipt["state"] == "succeeded":
+            if receipt.get("swarm") and receipt["state"] in {"succeeded", "failed"}:
                 _, payload = await self.swarm_result(receipt)
                 if payload is None:
-                    raise ValueError("The recovered Darwin Swarm result no longer matches its sealed batch.")
+                    if receipt["state"] == "succeeded":
+                        raise ValueError("The recovered Darwin Swarm result no longer matches its sealed batch.")
+                    continue
                 lines.append("Historical Swarm result for this turn (worker reports): "
                              + json.dumps(payload, ensure_ascii=False))
                 break
@@ -235,17 +239,15 @@ class DarwinEffectCheckpoint:
         return self._source_read_feedback(effect) if effect and effect["id"] == receipt["id"] else {}
 
     def saved_shell_observation(self, extra: dict):
-        if (binding := extra.get("pending_shell_observation")) is None:
+        if (binding := self._observation_binding(extra, "pending_shell_observation")) is None:
             return None
-        from llmcore.agents.cognitive.models import ActResumeCheckpoint, ObserveResumeCheckpoint
+        from llmcore.agents.cognitive.models import ObserveResumeCheckpoint
         from llmcore.models import ToolResult
 
-        action = ActResumeCheckpoint.model_validate(binding["act"])
-        signature = contract_digest({"tool": action.action.name, "arguments": action.action.arguments})
-        effect = self._recovered.get(signature, {})
+        action, effect = self._observation_action(binding)
         evidence = effect.get("evidence", {})
         if (not self.observe_shell_results or action.action.name != "run_command"
-                or effect.get("id") != binding["effect"] or effect.get("reviewed_shell") is not True
+                or effect.get("reviewed_shell") is not True
                 or effect.get("state") not in ("succeeded", "failed") or "exit_code" not in evidence):
             raise ValueError("The saved Darwin observation does not match a confirmed local shell exit.")
         feedback = {
@@ -259,6 +261,72 @@ class DarwinEffectCheckpoint:
                 tool_call_id=action.action.id, content=json.dumps(feedback, ensure_ascii=False),
                 is_error=effect["state"] == "failed",
             ),
+        )
+
+    @staticmethod
+    def _observation_binding(extra: dict, key: str) -> dict | None:
+        binding = extra.get(key)
+        if binding is not None and (not isinstance(binding, dict) or binding.keys() != {"effect", "act"}
+                                    or not isinstance(binding["effect"], str)):
+            raise ValueError("Invalid Darwin observation binding.")
+        return binding
+
+    def _observation_action(self, binding: dict):
+        from llmcore.agents.cognitive.models import ActResumeCheckpoint
+
+        action = ActResumeCheckpoint.model_validate(binding["act"])
+        signature = contract_digest({"tool": action.action.name, "arguments": action.action.arguments})
+        effect = self._recovered.get(signature)
+        if action.session_id != self.session_id or effect is None or effect["id"] != binding["effect"]:
+            raise ValueError("The saved Darwin observation belongs to a different invocation.")
+        return action, effect
+
+    async def saved_coordination_observation(self, extra: dict):
+        if (binding := self._observation_binding(extra, "pending_coordination_observation")) is None:
+            return None
+        from llmcore.agents.cognitive.models import ObserveResumeCheckpoint
+        from llmcore.models import ToolResult
+
+        action, effect = self._observation_action(binding)
+        payload = error = None
+        expected = "succeeded"
+        if self.observe_coordination_results and effect.get("private_council"):
+            delivery, payload = await self.council_result(effect)
+            if delivery == "withheld" and effect["state"] == "failed":
+                error = f"ERROR: Error executing tool '{action.action.name}': The private Council closed before delivery."
+            elif delivery != "delivered":
+                payload = None
+        elif self.observe_coordination_results and effect.get("swarm"):
+            from wairu.sessions.swarm_parent import darwin_swarm_tool_return
+
+            _, payload = await self.swarm_result(effect)
+            if payload is not None:
+                expected = "succeeded" if payload["ok"] else "failed"
+                payload = darwin_swarm_tool_return(payload)
+        if error is None and (effect["state"] != expected or payload is None):
+            raise ValueError("The saved Darwin coordination observation has no matching sealed outcome.")
+        # Match llmcore's ToolManager representation of the original return.
+        return ObserveResumeCheckpoint(
+            **action.model_dump(),
+            result=ToolResult(tool_call_id=action.action.id, content=error if error is not None else str(payload),
+                              is_error=error is not None, error_type="execution_failed" if error is not None else None),
+        )
+
+    @staticmethod
+    def _observation_fields(key: str, effect: dict, action: ActResumeCheckpoint) -> dict:
+        return {key: {"effect": effect["id"], "act": action.model_dump(mode="json")}}
+
+    def observed_coordination_fields(self, receipt: dict, action: ActResumeCheckpoint, execution: dict) -> dict:
+        """Publish the original action after a configured post-tool hook settles."""
+        if (not self._effect or self._effect["id"] != receipt["id"]
+                or not self._coordination_outcome_known(receipt, execution)):
+            return {}
+        return self._observation_fields("pending_coordination_observation", receipt, action)
+
+    @staticmethod
+    def _coordination_outcome_known(receipt: dict, execution: dict) -> bool:
+        return execution.get("success") is True or (
+            bool(receipt.get("private_council")) and execution.get("error_code") == "council_delivery_withheld"
         )
 
     def observed_shell_fields(self, receipt: dict, approval) -> dict:
@@ -438,6 +506,7 @@ class DarwinEffectCheckpoint:
         self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
         reviewed_shell: bool = False, trace_call: dict | None = None, council_scope: dict | None = None,
         swarm_scope: dict | None = None, swarm_routes: str | None = None,
+        coordination_action: ActResumeCheckpoint | None = None,
     ) -> dict:
         self.ensure_resolved()
         receipt = {
@@ -481,7 +550,9 @@ class DarwinEffectCheckpoint:
             # that authorizes the next invocation. Live repeats still work.
             history.pop(previous["signature"], None)
             history[previous["signature"]] = previous
-        await self._save(receipt, history=history, closes_approval=closes_approval)
+        fields = (self._observation_fields("pending_coordination_observation", receipt, coordination_action)
+                  if coordination_action is not None else None)
+        await self._save(receipt, history=history, closes_approval=closes_approval, fields=fields)
         return receipt
 
     def compiler_prefix_capture(self) -> CompilerDiagnosticPrefix | None:
@@ -514,6 +585,7 @@ class DarwinEffectCheckpoint:
         elif tool_outcome_ok(receipt["tool"], execution):
             state = "succeeded"
         elif ("exit_code" in shell or shell.get("state") == "blocked"
+              or (receipt.get("swarm") and self._coordination_outcome_known(receipt, execution))
               or execution.get("error_code") in {"invalid_args", "council_delivery_withheld", "swarm_not_admitted"}):
             state = "failed"
         else:
@@ -541,13 +613,21 @@ class DarwinEffectCheckpoint:
                 if locations:
                     settled["compiler_locations"] = locations
         if self._effect != settled:
-            await self._save(settled, pending_observation=self._shell_observation(settled, shell_approval))
+            clear_coordination = (
+                (receipt.get("private_council") or receipt.get("swarm"))
+                and not self._coordination_outcome_known(receipt, execution)
+                and getattr(self._manager, "extra", {}).get("pending_coordination_observation")
+            )
+            await self._save(
+                settled, pending_observation=self._shell_observation(settled, shell_approval),
+                fields={"pending_coordination_observation": None} if clear_coordination else None,
+            )
         if state == "unknown":
             raise DarwinStop("effect_outcome_unknown", self.review_message(settled, turn_id=self.turn_id))
 
     async def _save(
         self, receipt: dict | None, *, history: dict[str, dict] | None = None, closes_approval: bool = False,
-        pending_observation=None,
+        pending_observation=None, fields: dict | None = None,
     ) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
 
@@ -560,6 +640,7 @@ class DarwinEffectCheckpoint:
                     "darwin_recovered_effects": list(self._recovered.values()),
                     **({"pending_approval": None} if closes_approval else {}),
                     **({"pending_shell_observation": pending_observation} if pending_observation is not None else {}),
+                    **(fields or {}),
                 },
             )
         except Exception as exc:

@@ -552,6 +552,8 @@ class TurnRecovery:
             lines.append(f"Saved decision {decision['tool']} from model attempt {decision['attempt']} · before review.")
         if status.get("pending_shell_observation"):
             lines.append("Saved shell exit · ready to continue from its tool result.")
+        if observation := status.get("pending_coordination_observation"):
+            lines.append(f"Saved {observation['tool']} call · its result belongs to iteration {observation['iteration']}.")
         if shell_exit := status.get("last_shell_exit"):
             lines.extend(format_darwin_shell_exit(shell_exit))
         if gate := status.get("edit_gate"):

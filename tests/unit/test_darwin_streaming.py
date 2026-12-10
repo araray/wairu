@@ -97,6 +97,49 @@ async def test_recovered_shell_identity_survives_output_changes_until_a_confirme
     resumed.check("run_command", {**arguments, "output_tail_lines": 20})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_settled", [False, True])
+async def test_a_sealed_failed_swarm_keeps_its_original_observation(tmp_path, parent_settled):
+    from llmcore.agents.cognitive.models import ActResumeCheckpoint
+    from llmcore.models import ToolCall
+
+    from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+
+    class Store:
+        extra = {}
+        opening = {"swarm_scope": {"allow_fork": False}}
+        writer = SimpleNamespace(id="1" * 32)
+
+        async def checkpoint(self, *, session_id, extra):
+            self.extra.update(extra)
+
+    store = Store()
+    owner = "swarm-parent"
+    checkpoint = DarwinEffectCheckpoint(store, tmp_path, owner, observe_coordination_results=True)
+    arguments = {"description": "Inspect both items", "items": ["alpha", "beta"]}
+    action = ActResumeCheckpoint(
+        session_id=owner, iteration=1, action=ToolCall(id="native-delegation", name="agent_swarm", arguments=arguments),
+    )
+    receipt = await checkpoint.begin(
+        "agent_swarm", arguments, swarm_scope=store.opening["swarm_scope"], coordination_action=action,
+    )
+    result = {"ok": False, "batch_id": receipt["swarm"]["batch"], "summary": "Both workers failed their checks."}
+    if parent_settled:
+        await checkpoint.settle(receipt, {"success": True, "result": result})
+        assert store.extra["darwin_effect"]["state"] == "failed"
+
+    for _ in range(2):
+        reopened = DarwinEffectCheckpoint(store, tmp_path, owner, observe_coordination_results=True)
+        reopened.swarm_result = AsyncMock(return_value=(True, result))
+        assert await reopened.restore(store.extra) == ""
+        observation = await reopened.saved_coordination_observation(store.extra)
+        assert observation.action == action.action and observation.iteration == action.iteration
+        assert observation.result.tool_call_id == action.action.id
+        assert result["summary"] in observation.result.content
+        assert "reported failure" in observation.result.content
+        assert store.extra["darwin_recovered_effects"][0]["state"] == "failed"
+
+
 @pytest.mark.parametrize(("currency", "value", "expected"), [
     ("USD", 0.0, 0.0), ("USD", 0.03, 0.03), ("EUR", 0.03, None), (None, 0.03, None), ("USD", "0.03", None),
 ])

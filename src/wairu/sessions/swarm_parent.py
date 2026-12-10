@@ -524,6 +524,12 @@ def darwin_swarm_result(recording, receipt):
     )
 
 
+def darwin_swarm_tool_return(report: dict) -> dict:
+    if report["ok"]:
+        return report
+    return {"error": "Tool 'agent_swarm' reported failure", "ok": False, "result": report}
+
+
 def darwin_swarm_feedback(result, max_chars):
     """Keep the roster address and useful sibling findings in the parent context."""
     if result.get("status") == "owner_review":

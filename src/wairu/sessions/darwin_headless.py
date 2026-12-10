@@ -272,7 +272,7 @@ async def run_headless_darwin_turn(
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
         from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
-        from wairu.sessions.darwin_recording import snapshot_limits
+        from wairu.sessions.darwin_recording import DARWIN_COORDINATION_OBSERVATION_VERSION, snapshot_limits
         from wairu.sessions.darwin_stream import darwin_tool_metadata
         from wairu.sessions.journal import contract_digest
         from wairu.sessions.tool_dispatch import tool_argument_schema
@@ -294,6 +294,10 @@ async def run_headless_darwin_turn(
         supports_observe_resume = interactive is not None and getattr(cycle, "supports_observe_resume", False) is True
         if earlier.get("pending_shell_observation") and not supports_observe_resume:
             raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin result.")
+        observes_coordination = recording.opening["version"] == DARWIN_COORDINATION_OBSERVATION_VERSION
+        if ((observes_coordination or earlier.get("pending_coordination_observation"))
+                and getattr(cycle, "supports_unregistered_observe_resume", False) is not True):
+            raise DarwinUnavailable("The installed llmcore cannot observe saved Darwin coordination results.")
         safe_shell_text = compiler_resolver = None
         if interactive is not None:
             from wairu.sessions.darwin_source_guidance import workspace_read_resolver
@@ -311,6 +315,7 @@ async def run_headless_darwin_turn(
             turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
             safe_shell_text=safe_shell_text, shell_feedback_chars=checkpoint_limits["max_observation_chars"],
             observe_shell_results=supports_observe_resume,
+            observe_coordination_results=observes_coordination,
             compiler_resolver=compiler_resolver,
             diagnostic_context_lines=darwin_config.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES),
             diagnostic_prefix_bytes=darwin_config.get("repl_diagnostic_prefix_bytes", 0),
@@ -356,6 +361,10 @@ async def run_headless_darwin_turn(
             recovered = await effects.restore(earlier)
             initial_context = "\n\n".join(filter(None, (initial_context, recovered)))
         observe_resume = effects.saved_shell_observation(earlier)
+        if coordination_observation := await effects.saved_coordination_observation(earlier):
+            if observe_resume is not None or act_resume is not None or decision_resume is not None:
+                raise ValueError("Conflicting saved Darwin continuation boundaries.")
+            observe_resume = coordination_observation
         attempts = recording.model_attempts()
         if recording.retry_provider_at is not None:
             await recording.checkpoint(session_id=session_id, extra={"authorized_provider_retry": recording.retry_provider_at})
@@ -524,8 +533,8 @@ async def run_headless_darwin_turn(
                 "final_ready": bool(update["is_final"] and state.final_answer),
                 **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
                 **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),
-                **({"pending_shell_observation": None} if (pending := recording.extra.get("pending_shell_observation"))
-                   and state.iteration_count >= pending["act"]["iteration"] else {}),
+                **{key: None for key in ("pending_shell_observation", "pending_coordination_observation")
+                   if (pending := recording.extra.get(key)) and state.iteration_count >= pending["act"]["iteration"]},
             })
         if required_check is None:
             return

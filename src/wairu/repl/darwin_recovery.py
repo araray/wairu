@@ -14,7 +14,7 @@ from wairu.sessions.darwin_headless import (
     run_headless_darwin_turn,
 )
 from wairu.sessions.darwin_recording import (
-    DARWIN_COORDINATION_RECORDING_VERSION,
+    DARWIN_COORDINATION_OBSERVATION_VERSION,
     DarwinRecording,
     latest_interactive_darwin,
     snapshot_limits,
@@ -162,8 +162,11 @@ async def start_recorded_darwin(
         council_scope = source.recorded_scope() if source is not None and source.remaining_calls else None
         swarm = getattr(session, "_swarm", None)
         swarm_scope = swarm.recorded_scope() if swarm is not None else None
-        version = (DARWIN_COORDINATION_RECORDING_VERSION
+        version = (DARWIN_COORDINATION_OBSERVATION_VERSION
                    if swarm_scope or (council_scope and not council_scope["automatic"]) else 1)
+        if (version == DARWIN_COORDINATION_OBSERVATION_VERSION
+                and getattr(cognitive_cycle_of(manager), "supports_unregistered_observe_resume", False) is not True):
+            raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
         await recording.open({
             "prompt": prompt, "context": context, "authority": _authority(session),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,

@@ -141,6 +141,7 @@ def _darwin_observe_resume() -> bool:
     from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
 
     return (CognitiveCycle.supports_observe_resume is True
+            and getattr(CognitiveCycle, "supports_unregistered_observe_resume", False) is True
             and "result" in ObserveResumeCheckpoint.model_fields
             and "observe_resume" in signature(CognitiveCycle.run_streaming).parameters)
 

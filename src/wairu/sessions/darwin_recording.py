@@ -16,6 +16,7 @@ from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract
 DARWIN_RECORDING = "darwin-headless"
 INTERACTIVE_DARWIN_RECORDING = "darwin-interactive"
 DARWIN_COORDINATION_RECORDING_VERSION = 2
+DARWIN_COORDINATION_OBSERVATION_VERSION = 3
 
 
 def snapshot_limits(config: dict) -> dict[str, int]:
@@ -131,7 +132,7 @@ class DarwinRecording:
 
     def _apply(self, sequence: int, kind: str, body: dict):
         if kind == "darwin.opened" and not self.opening:
-            supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION)
+            supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION)
                          if self.writer.category == INTERACTIVE_DARWIN_RECORDING else (1,))
             if body.get("version") not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
@@ -275,6 +276,10 @@ class DarwinRecording:
                if (decision := self.extra.get("pending_native_decision")) else {}),
             **({"pending_shell_observation": observed["effect"]}
                if (observed := self.extra.get("pending_shell_observation")) else {}),
+            **({"pending_coordination_observation": {
+                "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
+                "iteration": observation["act"]["iteration"],
+            }} if (observation := self.extra.get("pending_coordination_observation")) else {}),
             **({"last_shell_exit": last_shell_exit} if last_shell_exit else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
             "required_check": self.extra.get("check_report"),
