@@ -2213,7 +2213,9 @@ proposal receipt so you can identify the exact round.
 Buffered workers provide their saved results through `swarm result`.
 
 In the swarm roster, press **d** on a saved result, select another reviewer,
-and press **d** again to compare both reports. You can also press **d** in the
+and press **d** again to compare both reports. The roster heading shows the
+pinned generation. Press **d** on that same saved result to clear it.
+You can also press **d** in the
 result reader after selecting a saved generation with **[** or **]**. AVUI
 shows each report's outcome, receipt, and recorded route and role when
 available. Use **Tab** to switch reports and **Left** or **Right** to change
