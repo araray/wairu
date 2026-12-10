@@ -1621,7 +1621,8 @@ of the observed post-image, suspension or replay. Use a fresh trace file per pro
 
 An ordinary journal writer waits up to 7.5 seconds for the lock while the
 journal is idle. Commits by other processes can renew that window up to
-30 seconds in total. Set `WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS` to change
+30 seconds in total. A new journal can use the full cap while its first
+transaction creates the schema. Set `WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS` to change
 the total cap for the process. A value of `0` uses the fixed 7.5-second
 window. Operations with their own explicit timeout retain it.
 

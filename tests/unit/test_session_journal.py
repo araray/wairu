@@ -522,12 +522,17 @@ def test_durable_append_waits_out_a_bounded_write_lock_holder(tmp_path):
     assert [row["seq"] for row in journal.events("repo", "swarm", "batch")] == [1, 2]
 
 
-@pytest.mark.parametrize(("commits", "release_at", "waited_until", "successful"), [
-    (True, 2.1, 2.1, True),
-    (False, 2.1, 1.0, False),
-    (True, 3.5, 3.0, False),
-], ids=["committing-queue", "stalled-writer", "total-limit"])
-def test_default_acquisition_renews_only_on_committed_progress(monkeypatch, commits, release_at, waited_until, successful):
+@pytest.mark.parametrize(("commits", "schema_at", "release_at", "waited_until", "successful"), [
+    (True, 0, 2.1, 2.1, True),
+    (False, 0, 2.1, 1.0, False),
+    (True, 0, 3.5, 3.0, False),
+    (True, 2.1, 2.2, 2.2, True),
+    (False, 4.0, 3.5, 3.0, False),
+    (False, 1.5, 3.5, 2.5, False),
+], ids=["committing-queue", "stalled-writer", "total-limit", "slow-bootstrap", "stalled-bootstrap", "bootstrapped-then-stalled"])
+def test_default_acquisition_renews_only_on_committed_progress(
+    monkeypatch, commits, schema_at, release_at, waited_until, successful,
+):
     now = 0.0
     busy = sqlite3.OperationalError("database is locked")
     busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
@@ -544,8 +549,10 @@ def test_default_acquisition_renews_only_on_committed_progress(monkeypatch, comm
             if statement.startswith("PRAGMA busy_timeout="):
                 self.timeout = int(statement.split("=")[1]) / 1000
             elif statement == "PRAGMA data_version":
-                version = int(now / 0.3) if commits else 1
+                version = int(now / 0.3) if commits else int(now >= schema_at)
                 return SimpleNamespace(fetchone=lambda: (version,))
+            elif statement == "PRAGMA user_version":
+                return SimpleNamespace(fetchone=lambda: (int(now >= schema_at),))
             elif statement == "BEGIN IMMEDIATE":
                 if now + self.timeout < release_at:
                     advance(self.timeout)
@@ -554,6 +561,7 @@ def test_default_acquisition_renews_only_on_committed_progress(monkeypatch, comm
                 self.in_transaction = True
 
     monkeypatch.setattr(journal_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr(journal_module, "random", SimpleNamespace(random=lambda: 0.5))
     connection = WaitingConnection()
     if successful:
         journal_module._begin_write_with_progress(connection, quiet_window=1.0, deadline=1.0, limit=3.0)

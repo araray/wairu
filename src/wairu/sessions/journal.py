@@ -116,6 +116,7 @@ def _max_write_wait() -> float:
 def _begin_write_with_progress(db: sqlite3.Connection, quiet_window: float, deadline: float, limit: float) -> float:
     """Wait for the SQLite writer lock while other connections commit."""
     prior_version = None
+    bootstrapping = False
     wait = 0.0
     while True:
         before = time.monotonic()
@@ -135,11 +136,17 @@ def _begin_write_with_progress(db: sqlite3.Connection, quiet_window: float, dead
         db.execute("PRAGMA busy_timeout=0")
         try:
             version = db.execute("PRAGMA data_version").fetchone()[0]
+            if prior_version is None or (bootstrapping and version != prior_version):
+                bootstrapping = db.execute("PRAGMA user_version").fetchone()[0] == 0
         except sqlite3.OperationalError as exc:
             if not _is_contention(exc):
                 raise
         else:
-            if prior_version is not None and version != prior_version:
+            if bootstrapping:
+                # The first durable schema and its initiating append can
+                # take the full acquisition budget on a cold disk.
+                deadline = limit
+            elif prior_version is not None and version != prior_version:
                 deadline = min(limit, time.monotonic() + quiet_window)
             prior_version = version
         if wait:
