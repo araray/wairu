@@ -353,7 +353,7 @@ main()
             peer.kill()
         before = len(provider.requests)
         assert decisions == ["plan", "patch"]
-        assert [body.get("stream", False) for body in provider.requests] == [False, streams]
+        assert [request["body"].get("stream", False) for request in provider.requests] == [False, streams]
         if streams:
             [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
             saved = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
@@ -386,7 +386,7 @@ main()
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         if streams:
-            assert provider.requests[-1]["stream"] is True
+            assert provider.requests[-1]["body"]["stream"] is True
         assert not provider.failures
     assert guard_log.read_text().splitlines() == ["patch_file"]
 
@@ -406,10 +406,13 @@ def test_avui_fences_unconfirmed_darwin_native_stream(tmp_path, monkeypatch, fai
     file.write_text("BEFORE\n")
     provider = Script()
     completion = replacement.completion
+    truncated_once = False
 
     def break_stream(body, answer):
+        nonlocal truncated_once
         content_type, payload = completion(body, answer)
-        if failure == "truncated" and body.get("stream"):
+        if failure == "truncated" and body.get("stream") and not truncated_once:
+            truncated_once = True
             first = json.loads(payload.split("\n\n", 1)[0].removeprefix("data: "))
             call = first["choices"][0]["delta"]["tool_calls"][0]
             call["function"]["arguments"] = '{"path":'
@@ -417,8 +420,13 @@ def test_avui_fences_unconfirmed_darwin_native_stream(tmp_path, monkeypatch, fai
         return content_type, payload
 
     def answer(body):
-        if "strategic planning agent" in json.dumps(body["messages"]):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
             return "1. Correct the candidate.\n2. Report the result."
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        if file.read_text() == "AFTER\n":
+            return "Final Answer: The recovered stream was applied."
         return "incomplete-edit", "patch_file", {"path": file.name, "old_string": "BEFORE", "new_string": "AFTER"}
 
     monkeypatch.setattr(replacement, "completion", break_stream)
@@ -439,15 +447,23 @@ def test_avui_fences_unconfirmed_darwin_native_stream(tmp_path, monkeypatch, fai
             peer.terminal(b"Enter sends")
             peer.send(b"/resume-turn\r")
             peer.terminal(b"Darwin model attempt 2 is unconfirmed")
+            assert [request["body"].get("stream", False) for request in provider.requests] == [False, True]
+            [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            saved = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
+            assert saved["pending_provider_at"] == 2 and saved["native_effects_count"] == 0
+            assert "pending_native_decision" not in saved and "pending_approval" not in saved
+            assert file.read_text() == "BEFORE\n"
+            if failure == "truncated":
+                peer.send(b"/resume-turn --retry-provider-at 2\r")
+                peer.terminal(b"/allow 1")
+                assert any(request["body"].get("stream") for request in provider.requests[2:])
+                assert file.read_text() == "BEFORE\n"
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"The recovered stream was applied.")
+                assert file.read_text() == "AFTER\n"
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
-        assert [body.get("stream", False) for body in provider.requests] == [False, True]
         assert not provider.failures
-        [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
-        saved = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
-        assert saved["pending_provider_at"] == 2 and saved["native_effects_count"] == 0
-        assert "pending_native_decision" not in saved and "pending_approval" not in saved
-        assert file.read_text() == "BEFORE\n"
 
 
 @pytest.mark.parametrize("boundary", [

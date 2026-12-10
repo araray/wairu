@@ -32,6 +32,40 @@ from wairu.sessions.manager import AutonomousSession, SessionManager
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("conflicting_trailer", [False, True])
+async def test_native_decision_verifies_fragments_and_drains_the_usage_trailer(conflicting_trailer):
+    from wairu.sessions.darwin_stream import DarwinStop, _collect_native_decision
+
+    def frame(delta, finish_reason=None):
+        return {"id": "reply", "model": "fixture", "choices": [{"delta": delta, "finish_reason": finish_reason}]}
+
+    usage = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25, "cost": 0.02}
+    trailer = {"id": "other" if conflicting_trailer else "reply", "model": "fixture", "choices": [], "usage": usage}
+    consumed = []
+
+    async def stream():
+        yield frame({"tool_calls": [{
+            "index": 0, "id": "edit", "function": {"name": "patch_file", "arguments": '{"path":'},
+        }]})
+        yield frame({"tool_calls": [{"index": 0, "function": {"arguments": '"file.txt"}'}}]})
+        yield frame({}, "tool_calls")
+        consumed.append(trailer)
+        yield trailer
+
+    provider = SimpleNamespace(extract_delta_content=lambda _: "")
+    if conflicting_trailer:
+        with pytest.raises(DarwinStop, match="native_stream_unconfirmed"):
+            await _collect_native_decision(provider, stream(), None, 1024)
+    else:
+        reply = await _collect_native_decision(provider, stream(), None, 1024)
+        assert reply["usage"] == usage
+        [call] = reply["choices"][0]["message"]["tool_calls"]
+        assert call["id"] == "edit"
+        assert call["function"] == {"name": "patch_file", "arguments": '{"path":"file.txt"}'}
+    assert consumed == [trailer]
+
+
+@pytest.mark.asyncio
 async def test_recovered_shell_identity_survives_output_changes_until_a_confirmed_edit(tmp_path):
     from wairu.plugins.text_edits import byte_revision
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint

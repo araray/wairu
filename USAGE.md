@@ -13197,6 +13197,8 @@ records the unknown outcome and releases the conversation for new prompts.
 ```toml
 [wairu.darwin]
 repl_record_turns = true
+# repl_stream_native_decisions = true
+# repl_stream_decision_bytes = 2097152
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
 # repl_diagnostic_context_lines = 2
@@ -13224,6 +13226,16 @@ If the model's native file action settled before review opened,
 preview without repeating planning or the model's choice. A settled
 pre-tool hook keeps its original outcome. The review still needs your
 approval before the file changes.
+
+Set `repl_stream_native_decisions = true` to receive native tool
+decisions over a verified stream on a supported provider route. Wairu
+checks the entire stream before it saves a recoverable proposal or
+opens a review. The saved turn keeps its transport setting and
+`repl_stream_decision_bytes` limit after a restart. That limit defaults
+to 2 MiB of visible answer and tool proposal data. An incomplete or
+oversized stream keeps the recorded attempt open. Run `/recovery` and
+use the displayed `/resume-turn --retry-provider-at N` to authorize a
+new request under the original attempt limit.
 
 An ordinary local `run_command` can also resume at review. The
 approval shows the exact command, working directory, shell and
