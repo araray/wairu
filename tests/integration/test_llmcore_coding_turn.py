@@ -372,7 +372,7 @@ def test_installed_openai_records_a_buffered_text_reply_in_avui(tmp_path, monkey
 
 
 def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path, monkeypatch):
-    from llmcore.agents.cognitive.phases import act, think
+    from llmcore.agents.cognitive.phases import act
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
 
@@ -380,8 +380,6 @@ def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path,
 
     legacy_activity = AsyncMock(side_effect=AssertionError("unmediated activity path entered"))
     monkeypatch.setattr(act, "_act_phase_with_activities", legacy_activity)
-    think_error = Mock()
-    monkeypatch.setattr(think.logger, "error", think_error)
 
     provider = AsyncMock(spec=BaseProvider)
     provider.get_name.return_value = "fixture"
@@ -401,8 +399,9 @@ def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path,
             native_attempts.append({tool.name for tool in tools})
             raise ValueError("fixture model does not support tools")
         content = "{}"
-        if "native function calling is not available" in context[0].content:
-            text_attempts.append(True)
+        rendered = "\n".join(message.content or "" for message in context)
+        if "<activity_request>" in rendered and "Available tools:" in rendered:
+            text_attempts.append(rendered)
             content = (
                 "<activity_request><activity>think_aloud</activity>"
                 "<parameters><thought>fixture</thought></parameters></activity_request>"
@@ -442,10 +441,7 @@ def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path,
     assert outcome["tool_calls"] == []
     assert any("read_file_lines" in names for names in native_attempts)
     assert text_attempts
-    assert any(
-        "Darwin text activity does not name a tool available through Wairu" in str(call.args[0])
-        for call in think_error.call_args_list
-    )
+    assert all("read_file_lines" in prompt and "think_aloud" not in prompt for prompt in text_attempts)
     legacy_activity.assert_not_awaited()
 
 
@@ -519,7 +515,13 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
 
     output = json.loads(result.stdout)
     assert output["engine"] == "darwin" and len(writes) == 1, result.output
-    assert output["tool_calls"] == [{"name": "write_file", "approved": valid, "ok": valid}], result.output
+    expected = {"name": "write_file", "approved": valid, "ok": valid}
+    if not valid:
+        expected.update(error_code="invalid_args", argument_issue={
+            "code": "argument_schema", "call": 1, "tool": "write_file",
+            "violations": [{"path": ["content"], "rule": "type", "expected": "string"}],
+        })
+    assert output["tool_calls"] == [expected], result.output
     assert result.exit_code == 0, result.output
     assert target.read_text() == ("updated\n" if valid else "original\n")
     assert "private fixture value" not in result.output
@@ -1051,7 +1053,8 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
                       env, workspace, 60, tmp_path / "darwin.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(prompt.encode() + b"\r")
-                peer.terminal(b"Private trace", reply.encode())
+                peer.terminal(b"Private trace")
+                peer.terminal(reply.encode())
                 peer.terminal(b"tokens:", b"turn 1")
                 peer.send(b"/usage last --attempts\r")
                 peer.terminal(b"Darwin", b"desk:gpt-4.1-mini", b"completed")
@@ -1061,7 +1064,7 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
                 peer.terminal(b"Darwin iterations")
                 peer.terminal(b"observed updates")
                 peer.send(b"\x1b")
-                peer.terminal(reply.encode())
+                peer.terminal(b"HTTP exchanges")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             count = len(script.requests)
