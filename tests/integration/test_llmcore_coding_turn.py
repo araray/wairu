@@ -2006,6 +2006,7 @@ def test_fly_darwin_recovers_effect_checkpoint_after_process_death(tmp_path, mon
     from wairu.sessions.journal import contract_digest
 
     provider, config = darwin_provider
+    config.write_text(config.read_text() + '\n[providers.fixture]\ntype="openai"\ndefault_model="review-model"\n')
     goal = "Recover the local report."
     # Preserve coverage for an effect checkpoint written by an older Fly.
     goal_digest = contract_digest({"goal": goal}) if crash_point != "after" else ""

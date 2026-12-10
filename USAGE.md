@@ -14092,9 +14092,9 @@ by those receipts before requesting approval or dispatching the tool. The
 model sees a summary of the latest 16 receipts, and the guard checks the
 entire saved history. If the latest effect is still uncertain, recovery
 checks the approved file revision or accepts `--skip-unknown-effect ID`
-after you inspect the workspace. The default checkpoint is
-`wairu/state/fly_state.json` under the same `XDG_DATA_HOME` as the journal.
-`--resume` requires an available checkpoint.
+after you inspect the workspace. The default is a workspace-scoped
+checkpoint under `wairu/state/fly/` in `XDG_DATA_HOME`. A matching legacy
+`wairu/state/fly_state.json` can also be resumed.
 
 New Darwin Fly runs save the resolved provider instance and model before
 the first model request or tool call. `wairu fly GOAL --resume` keeps that
