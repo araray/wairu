@@ -13090,6 +13090,23 @@ result reports the observed shell outcome. Use `--trace-file` to retain
 the tool timing and approval evidence. Recorded verification and
 `--resume-turn` use Lite.
 
+To give Darwin time to repair a failed check within the same turn, add this
+to the launch profile.
+
+```toml
+[wairu.darwin]
+headless_check_after_iterations = 1
+headless_check_diagnostic_bytes = 2048
+```
+
+Wairu runs the same required command once at an eligible iteration boundary
+and sends bounded, redacted failure output to the next model decision. The
+checkpoint needs room for a repair and answer under the current budgets.
+The final verifier still runs against the resulting workspace. JSONL emits
+`check.checkpoint_result`, and `required_check.checkpoint` preserves the
+earlier outcome separately from the terminal result. Set the iteration
+threshold to `0` for terminal verification alone.
+
 New headless Lite turns that combine `--require-edit` and
 `--require-check` reserve the last round for the verifier when there are
 at least two rounds. Set `reserve_check_after_required_edits = false` in

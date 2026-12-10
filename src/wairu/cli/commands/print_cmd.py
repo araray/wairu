@@ -2142,8 +2142,6 @@ async def _run_headless_darwin(
     from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE
     from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
 
-    check = DarwinCompletionCheck(verifier_arguments) if verifier_arguments is not None else None
-
     def _as_bool(value: Any, default: bool) -> bool:
         if isinstance(value, bool):
             return value
@@ -2158,6 +2156,16 @@ async def _run_headless_darwin(
         )
     except (TypeError, ValueError):
         max_iterations = 10
+    check = None
+    if verifier_arguments is not None:
+        try:
+            check = DarwinCompletionCheck(
+                verifier_arguments, config=darwin_config, max_iterations=max_iterations,
+                on_checkpoint=partial(stream.emit, "check.checkpoint_result") if stream is not None else None,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return True, EXIT_FATAL
 
     with _observe_headless_sigint() as claim_interrupt:
         try:

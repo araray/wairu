@@ -161,6 +161,12 @@ headless_max_iterations = 10
 # headless_max_model_attempts = 12
 # headless_cycle_timeout_seconds = 120
 
+# With --require-check, run an additional diagnostic check after this many
+# iterations if the turn has room to repair and answer. Set 0 to disable it.
+# headless_check_after_iterations = 0
+# Bound the checkpoint's model-visible diagnostic bytes per output stream.
+# headless_check_diagnostic_bytes = 2048
+
 # Bypass llmcore's internal VALIDATE safety phase for Darwin tool calls
 # (default true).  Wairu governs its plugin tools at the bridged handler —
 # HITL approval, moderation, the persona allowlist, and pre/post-tool hooks —

@@ -1377,6 +1377,97 @@ headless_max_model_attempts = 5
     assert evidence["darwin_timeline"]["unassigned_activity"] == 0
 
 
+@pytest.mark.parametrize("case", ["disabled", "repair", "stale-pass", "model-limit"])
+def test_headless_darwin_checkpoint_can_repair_before_the_terminal_check(tmp_path, case):
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.trace import inspect_trace
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    original = "AFTER" if case == "stale-pass" else "BEFORE"
+    target.write_text(original + "\n")
+    ledger = tmp_path / "shell-calls"
+    verifier = tmp_path / "verify.py"
+    marker = "sk-fixtureOnlyNeverSendThisText"
+    verifier.write_text(
+        "from pathlib import Path\n"
+        "value = Path('candidate.txt').read_text().strip()\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print(value, file=log)\n"
+        "if value != 'AFTER':\n"
+        f"    print('Candidate must contain AFTER. token={marker}')\n"
+        "    raise SystemExit(7)\n"
+    )
+    script = Script()
+
+    def answer(body):
+        request = len(script.requests)
+        if request == 1:
+            return "1. Read the fixture.\n2. Repair it if diagnostics identify a change.\n3. Report completion."
+        if request == 2:
+            return "read", "read_file_lines", {"path": "candidate.txt", "offset": 1, "limit": 1}
+        if request == 3 and any(
+            "Wairu required-verifier checkpoint" in str(message.get("content", "")) for message in body["messages"]
+        ):
+            new = "WRONG" if case == "stale-pass" else "AFTER"
+            return "edit", "patch_file", {"path": "candidate.txt", "old_string": original, "new_string": new}
+        return "Final Answer: The candidate is ready."
+
+    script.answer = answer
+    trace = tmp_path / "trace.jsonl"
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text() + f"""
+[agents.reflection]
+mode = "on_failure"
+[agents.convergence]
+require_final_answer = true
+finalize_when_remaining = 0
+[wairu.darwin]
+headless_max_iterations = 5
+headless_max_model_attempts = {3 if case == 'model-limit' else 5}
+headless_check_after_iterations = {0 if case == 'disabled' else 1}
+headless_check_diagnostic_bytes = 128
+""")
+        code, timed_out, stdout, stderr = replacement.invoke(entry, [
+            "--config", str(profile), "--engine", "darwin", "--allowed-tools", "patch_file,run_command",
+            "--trace-file", str(trace), "--trace-http", "-p", "Check the candidate and make any repair needed.",
+            "--output-format", "jsonl", "--require-check", f"{sys.executable} -B ../verify.py", "--check-timeout", "5",
+        ], env, workspace, 45)
+    assert not timed_out and not script.failures, (stdout, stderr, script.failures)
+    assert marker.encode() not in stdout and marker not in json.dumps(script.requests)
+    frames = [json.loads(line) for line in stdout.splitlines()]
+    final = frames[-1]
+    assert final["type"] == "result" and final["exit_code"] == code
+    check = final["result"]["required_check"]
+    checkpoints = [frame for frame in frames if frame["type"] == "check.checkpoint_result"]
+    evidence = inspect_trace(trace)
+    assert evidence["closed"] and evidence["exit_code"] == code
+    assert evidence["darwin_timeline"]["unassigned_activity"] == 0
+    if case in ("disabled", "model-limit"):
+        assert not checkpoints and "checkpoint" not in check
+        assert code == 9 and check["status"] == "failed" and check["exit_code"] == 7
+        assert len(script.requests) == 3 and ledger.read_text().splitlines() == ["BEFORE"]
+        return
+    assert len(script.requests) == 4 and len(checkpoints) == 1
+    assert checkpoints[0]["iteration"] == 1
+    assert [len(update["calls"]) for update in evidence["darwin_timeline"]["updates"]] == [2, 1, 1]
+    if case == "stale-pass":
+        assert target.read_text() == "WRONG\n" and ledger.read_text().splitlines() == ["AFTER", "WRONG"]
+        assert check["checkpoint"] == {"iteration": 1, "status": "passed", "exit_code": 0, "timed_out": False}
+        assert code == 9 and check["status"] == "failed" and check["exit_code"] == 7
+    else:
+        assert target.read_text() == "AFTER\n" and ledger.read_text().splitlines() == ["BEFORE", "AFTER"]
+        assert check["checkpoint"] == {"iteration": 1, "status": "failed", "exit_code": 7, "timed_out": False}
+        assert code == 0 and check["status"] == "passed" and check["exit_code"] == 0
+        assert "Candidate must contain AFTER. token=[REDACTED]" in json.dumps(script.requests[2])
+
+
 @pytest.fixture
 def darwin_without_tools(darwin_provider, monkeypatch):
     from llmcore.agents.tools import ToolManager

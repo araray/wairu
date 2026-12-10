@@ -45,7 +45,6 @@ import logging
 import math
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 if TYPE_CHECKING:
@@ -309,6 +308,25 @@ async def run_headless_darwin_turn(
         max_model_attempts=limits.max_model_attempts if limits else None,
         inline_images=inline_images,
     )
+    convergence = getattr(getattr(cognitive_cycle_of(manager), "agents_config", None), "convergence", None)
+    finalize_reserve = getattr(convergence, "finalize_when_remaining", 0)
+    checkpoint_room = 2
+    if getattr(convergence, "forced_finalize_enabled", False) and 0 < finalize_reserve < max_iterations:
+        checkpoint_room = max(checkpoint_room, finalize_reserve + 1)
+
+    async def verify_before_publish(update: dict[str, Any]) -> None:
+        if update["is_final"]:
+            if state.final_answer:
+                await required_check.run(manager._tool_manager, session_id)
+            return
+        iteration = update["darwin_iteration"]
+        remaining = max_iterations - iteration
+        if (update["status"] == "in_progress" and remaining >= checkpoint_room and usage.has_model_capacity(2)
+                and required_check.checkpoint_due(iteration)):
+            feedback = await required_check.run(manager._tool_manager, session_id, iteration=iteration)
+            state.invalidate_workspace_reads()
+            state.context = "\n\n".join(filter(None, (state.context, feedback)))
+
     updates = stream_cognitive_updates(
         manager,
         agent_state=state,
@@ -322,7 +340,7 @@ async def run_headless_darwin_turn(
         listed_effort=listed_effort,
         pin_route=pin_route,
         usage=usage,
-        before_final=partial(required_check.run, manager._tool_manager, session_id) if required_check is not None else None,
+        before_publish=verify_before_publish if required_check is not None else None,
     )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:

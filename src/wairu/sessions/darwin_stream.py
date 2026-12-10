@@ -484,8 +484,11 @@ class DarwinUsage:
         return self._admission() if self._admission is not None else None
 
     def require_model_capacity(self) -> None:
-        if self._max_model_attempts is not None and self._started_model_attempts >= self._max_model_attempts:
+        if not self.has_model_capacity():
             raise DarwinStop("model_attempt_limit")
+
+    def has_model_capacity(self, count: int = 1) -> bool:
+        return self._max_model_attempts is None or self._started_model_attempts + count <= self._max_model_attempts
 
     def admit_model_attempt(self) -> None:
         self.admit()
@@ -757,7 +760,7 @@ async def stream_cognitive_updates(
     listed_effort: bool = False,
     pin_route: bool = False,
     usage: DarwinUsage | None = None,
-    before_final: Callable[[], Awaitable[None]] | None = None,
+    before_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -785,7 +788,7 @@ async def stream_cognitive_updates(
         listed_effort: Use the effort parameter from the provider's live catalog.
         pin_route: Require the selected provider and model even with default effort.
         usage: Optional collector for provider attempts made in this stream.
-        before_final: Optional host check to run before publishing a final answer.
+        before_publish: Optional host work to run at the completed update boundary.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -839,8 +842,8 @@ async def stream_cognitive_updates(
                 except StopAsyncIteration:
                     return
                 normalized = normalize_streaming_update(update)
-                if before_final is not None and normalized["is_final"] and getattr(agent_state, "final_answer", None):
-                    await before_final()
+                if before_publish is not None:
+                    await before_publish(normalized)
             if mark is not None:
                 trace.darwin_update(mark, normalized)
             iterations = getattr(agent_state, "iterations", ())
