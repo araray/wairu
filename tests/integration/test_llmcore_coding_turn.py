@@ -930,11 +930,13 @@ def test_installed_darwin_sigint_exports_observed_work(tmp_path, boundary):
     assert read_trace_report(exported)["darwin_timeline"] == trace["darwin_timeline"]
 
 
-@pytest.mark.parametrize("mode", ["headless", "retained", "avui", "named-key"])
+@pytest.mark.parametrize(
+    "mode", ["headless", "retained", "avui", "named-key", "instructions", "instructions-disabled", "instructions-auto"],
+)
 def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch, mode):
     if mode == "avui":
         pytest.importorskip("avui")
-    entry = Path(sys.executable).with_name("wairu")
+    entry = Path(sys.executable).with_name("wairu-next" if mode == "instructions-auto" else "wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -952,7 +954,29 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
     workspace.mkdir()
     traces = workspace / "captures"
     traces.mkdir()
-    prompt = "Give a short answer about this private Darwin fixture."
+    prompt = (
+        "First read the private Darwin fixture, then give a short answer."
+        if mode == "instructions-auto" else "Give a short answer about this private Darwin fixture."
+    )
+    instruction_case = mode.startswith("instructions")
+    if instruction_case:
+        replacement.git(workspace, "init", "-q")
+        (workspace / "AGENTS.md").write_text("Follow the fixture root instruction.\n")
+        (workspace / "other").mkdir()
+        (workspace / "other" / "AGENTS.md").write_text("This sibling rule is outside the launch scope.\n")
+        workspace = workspace / "nested"
+        workspace.mkdir()
+        (workspace / "WAIRU.md").write_text("Follow the fixture nested instruction.\n")
+        (workspace / "source.txt").write_text("Read evidence in the fixture.\n")
+
+        def answer(_body):
+            if len(script.requests) == 1:
+                return "1. Read the target.\n2. Give a short answer."
+            if len(script.requests) == 2:
+                return "read-source", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+            return f"Final Answer: {reply}"
+
+        script.answer = answer
     auth = []
     if mode == "named-key":
         class Handler(replacement.BaseHTTPRequestHandler):
@@ -974,8 +998,11 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
         ).replace(
             '[providers.deepseek]', '[providers.openai]\ntransport="httpx"',
         ).replace('thinking="disabled"', 'responses_api="never"'))
+        if mode in {"instructions", "instructions-disabled"}:
+            enabled = "true" if mode == "instructions" else "false"
+            profile.write_text(profile.read_text() + f"\n[wairu.project]\nscoped_instructions={enabled}\n")
         command = ["--config", str(profile)]
-        capture_flags = ["--engine", "darwin", "--trace-context", "--trace-http"]
+        capture_flags = ["--engine", "auto" if mode == "instructions-auto" else "darwin", "--trace-context", "--trace-http"]
         if mode == "named-key":
             profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"\n', "").replace(
                 '/v1"', '/selected/v1"',
@@ -1027,7 +1054,11 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
                 *capture_flags, *retention,
             ], env, workspace, 45)
             assert not timed_out and code == 0, (stdout, stderr)
-            assert json.loads(stdout)["response"] == reply
+            result = json.loads(stdout)
+            assert result["response"] == reply
+            if instruction_case:
+                assert result["engine"] == "darwin"
+                assert result["tool_calls"] == [{"name": "read_file_lines", "approved": True, "ok": True}]
             if mode == "named-key":
                 assert auth and all(path.startswith("/selected/v1/") and value == f"Bearer {replacement.KEY}"
                                     for path, value in auth)
@@ -1052,6 +1083,21 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
         assert http["response"]["byte_count"] > 0
     evidence = capture.read_bytes()
     assert prompt.encode() not in evidence and reply.encode() not in evidence and replacement.KEY.encode() not in evidence
+    if instruction_case:
+        root = "Follow the fixture root instruction."
+        nested = "Follow the fixture nested instruction."
+        wire = [str(row["body"]["messages"]) for row in script.requests]
+        for request in wire:
+            assert "This sibling rule" not in request
+        for request in (wire[0], wire[1], wire[-1]):
+            assert prompt in request
+            if mode != "instructions-disabled":
+                assert request.count(root) == request.count(nested) == 1
+                assert request.index(root) < request.index(nested)
+                assert "Current turn request follows." not in request
+            else:
+                assert root not in request and nested not in request
+        assert root.encode() not in evidence and nested.encode() not in evidence
 
     if mode == "retained":
         monkeypatch.chdir(workspace)

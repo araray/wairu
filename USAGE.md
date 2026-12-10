@@ -904,6 +904,11 @@ A headless `--record-turn` saves the instructions and can activate narrower
 rules after verified file operations. Resuming that turn uses the saved
 instructions. A fresh turn reads the current files.
 
+Headless Darwin uses the launch directory chain in planning, tool
+selection and final synthesis. This also applies when `--engine auto`
+selects Darwin. With a compatible llmcore, `wairu-next` enables the chain
+by default. Use the same setting shown above to enable it in `wairu`.
+
 Successful built-in line reads and file edits can activate more specific rules
 for the following model request. Wairu uses the resolved result path and the
 active file grant. Discovery stays inside the launch checkout. Each directory

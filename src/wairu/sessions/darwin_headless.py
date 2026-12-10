@@ -125,6 +125,7 @@ async def run_headless_darwin_turn(
     limits: DarwinHeadlessLimits | None = None,
     claim_interrupt: Callable[[], bool] | None = None,
     trace: TraceRecorder | None = None,
+    initial_context: str = "",
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -158,6 +159,7 @@ async def run_headless_darwin_turn(
         limits: Optional host limits on the cycle duration and actual model attempts.
         claim_interrupt: Identify and consume the CLI's SIGINT cancellation.
         trace: Optional semantic recorder for provider and tool observations.
+        initial_context: Captured workspace guidance carried separately from the goal.
 
     Returns:
         A :class:`DarwinHeadlessResult`.
@@ -169,6 +171,7 @@ async def run_headless_darwin_turn(
         DarwinStop,
         DarwinUsage,
         build_darwin_tool_handler,
+        cognitive_cycle_of,
         keep_wairu_tool_catalog,
         record_darwin_usage,
         register_plugin_tools,
@@ -189,6 +192,8 @@ async def run_headless_darwin_turn(
         raise DarwinUnavailable("Could not initialize Darwin's agent manager") from e
     if not streaming_available(manager):
         raise DarwinUnavailable("llmcore cognitive-cycle streaming surface unavailable")
+    if initial_context and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True:
+        raise DarwinUnavailable("The installed llmcore cannot carry workspace instructions into Darwin decisions")
     if limits and not model_calls_wrapped:
         raise DarwinUnavailable("llmcore cognitive-cycle model admission unavailable")
 
@@ -240,7 +245,7 @@ async def run_headless_darwin_turn(
     try:
         from wairu.sessions.darwin_state import WairuDarwinState
 
-        state = WairuDarwinState(goal=prompt, session_id=session_id)
+        state = WairuDarwinState(goal=prompt, session_id=session_id, context=initial_context)
     except Exception as e:
         raise DarwinUnavailable("llmcore EnhancedAgentState unavailable") from e
 

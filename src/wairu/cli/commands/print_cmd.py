@@ -688,7 +688,7 @@ def print_command(
             raise ValueError("wairu.protocol.headless_stall_synthesis must be local or model")
         local_stall = HEADLESS_LOCAL_STALL_POLICY if record_turn and response_schema is None and stall_synthesis == "local" else None
         workspace_instructions = None
-        if effective_engine == "lite" and resume_turn is None:
+        if resume_turn is None:
             from wairu.workspace_instructions import (
                 capture_workspace_instructions,
                 scoped_instructions_enabled,
@@ -1494,6 +1494,8 @@ async def _run_headless(
         # A Darwin setup failure can fall through to Lite. Once the cycle
         # runs, its outcome ends the turn because tools may have executed.
         if engine == "darwin":
+            from wairu.workspace_instructions import workspace_guidance_as_context
+
             handled, exit_code = await _run_headless_darwin(
                 llmcore=llmcore,
                 session_id=session_id,
@@ -1515,6 +1517,7 @@ async def _run_headless(
                 pin_route=key_from_dotenv is not None,
                 limits=darwin_limits,
                 recorder=recorder,
+                initial_context=workspace_guidance_as_context(request_guidance) if request_guidance else "",
             )
             if handled:
                 return exit_code
@@ -2107,6 +2110,7 @@ async def _run_headless_darwin(
     pin_route: bool = False,
     limits: DarwinHeadlessLimits | None = None,
     recorder: TraceRecorder | None = None,
+    initial_context: str = "",
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -2171,6 +2175,7 @@ async def _run_headless_darwin(
                 pin_route=pin_route,
                 limits=limits,
                 claim_interrupt=claim_interrupt,
+                **({"initial_context": initial_context} if initial_context else {}),
                 **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
                 **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
                 **({"trace": recorder} if recorder is not None else {}),

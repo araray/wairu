@@ -166,6 +166,11 @@ def capture_workspace_instructions(cwd: Path) -> dict:
     return _snapshot(root, directories, directories, _CHAIN_BYTES)
 
 
+def workspace_guidance_as_context(guidance: str) -> str:
+    """Use the captured chain in a context field separate from the request."""
+    return guidance.removesuffix(f"\n{_REQUEST}")
+
+
 def capture_file_instructions(target: str, allowed_dirs: list[str], snapshots: Sequence[dict]) -> dict | None:
     """Discover new directories for a verified built-in file result."""
     root = Path(snapshots[0]["root"])
