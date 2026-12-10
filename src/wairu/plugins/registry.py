@@ -65,6 +65,7 @@ class PluginRegistry:
         self._plugin_classes: dict[str, Type[WairuPlugin]] = {}
         # set of enabled plugin names
         self._enabled: set[str] = set()
+        self._unavailable: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Discovery & loading
@@ -113,7 +114,7 @@ class PluginRegistry:
                     }
                 await self._load_plugin_class(plugin_class, source="builtin", config=config)
                 if self.auto_enable_builtin:
-                    self._enabled.add(plugin_class.name)
+                    self.enable(plugin_class.name)
 
             search = self._plugins.get("semantiscan")
             navigation = self._plugins.get("lsp")
@@ -262,21 +263,29 @@ class PluginRegistry:
         Returns:
             ``True`` if the plugin was found and enabled.
         """
-        if name in self._plugins:
+        if name in self._plugins and name not in self._unavailable:
             self._enabled.add(name)
             return True
         return False
 
-    def disable(self, name: str) -> bool:
+    def disable(self, name: str, *, unavailable_reason: str | None = None) -> bool:
         """Disable a loaded plugin.
+
+        A runtime failure reason keeps the plugin unavailable for this registry's lifetime.
 
         Returns:
             ``True`` if the plugin was previously enabled and is now disabled.
         """
         if name in self._enabled:
             self._enabled.discard(name)
+            if unavailable_reason is not None:
+                self._unavailable[name] = unavailable_reason
             return True
         return False
+
+    def unavailable_reason(self, name: str) -> str | None:
+        """Return a public reason when a runtime failure disabled a plugin."""
+        return self._unavailable.get(name)
 
     def is_enabled(self, name: str) -> bool:
         """Check whether a plugin is currently enabled."""
@@ -331,6 +340,7 @@ class PluginRegistry:
         self._plugins.clear()
         self._plugin_classes.clear()
         self._enabled.clear()
+        self._unavailable.clear()
 
     # ------------------------------------------------------------------
     # Dunder
@@ -462,7 +472,7 @@ def inject_llmcore_into_plugins(
                 registry.get("web"), getattr(llmcore, "config", None), session_id, store_dir=research_store_dir,
             )
         except Exception as exc:
-            registry.disable("web")
+            registry.disable("web", unavailable_reason="research setup failed")
             logger.warning(
                 "Web tools disabled for this session. Research setup failed (%s). "
                 "Check wairu.research.host_store_dir and the llmcore research settings.",

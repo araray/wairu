@@ -109,6 +109,7 @@ def _plugin_status(session, counts: Counter) -> list[SourceStatus]:
 
     registry = getattr(session, "_plugin_registry", None)
     loaded = {plugin.name: plugin for plugin in registry.get_all()} if registry is not None else {}
+    unavailable_reason = getattr(registry, "unavailable_reason", None)
     bundled = {plugin.name for plugin in BUILTIN_PLUGINS}
     rows = []
     # These plugins gate their entire tool group. Other plugins can expose a
@@ -120,6 +121,10 @@ def _plugin_status(session, counts: Counter) -> list[SourceStatus]:
         platform = "POSIX supported" if os.name == "posix" else "POSIX required"
         if name != "jobs":
             platform = "no separate platform check"
+        failure = unavailable_reason(name) if callable(unavailable_reason) else None
+        if failure is not None:
+            rows.append(SourceStatus(name, build, "enabled", platform, failure, owner_grant="inactive"))
+            continue
         if plugin is None:
             profile = "not loaded"
             backend = "dispatcher unavailable" if registry is None else "plugin unavailable"

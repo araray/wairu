@@ -288,6 +288,11 @@ async def test_unavailable_research_store_keeps_coding_tools_available(tmp_path,
             assert names.isdisjoint({"web_fetch", "web_search", "research_read"})
             warning = next(message for message in caplog.messages if "Web tools disabled" in message)
             assert str(blocked_store) not in warning
+            report = inventory_report(session, "sources web")
+            assert "web · enabled · research setup failed" in report
+            assert "Owner grants · inactive" in report
+            assert str(blocked_store) not in report
+            assert not session._plugin_registry.enable("web")
             assert not model.requests
         finally:
             await session.cleanup()

@@ -202,10 +202,11 @@ async def _enable_plugin(name: str, config: Optional[Path] = None) -> None:
 
     if registry.is_enabled(name):
         console.print(f"[yellow]Plugin '{name}' is already enabled[/yellow]")
-    else:
-        registry.enable(name)
+    elif registry.enable(name):
         console.print(f"[green]✓ Plugin '{name}' enabled[/green]")
         console.print("[dim]Note: this change is for the current session only.[/dim]")
+    else:
+        console.print(f"[red]Plugin '{name}' is unavailable in this session.[/red]")
 
     await registry.shutdown()
 
