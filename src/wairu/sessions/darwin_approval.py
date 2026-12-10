@@ -1,8 +1,22 @@
 """Private decision and review receipts for native file and shell proposals."""
 
+import asyncio
 from pathlib import Path
 
 from wairu.sessions.journal import contract_digest
+
+
+def reviewed_arguments(arguments: dict, receipt: dict) -> dict:
+    """Derive the effective arguments while keeping the native action intact."""
+    if correction := receipt.get("path_correction"):
+        return {**arguments, "path": correction["path"]}
+    return arguments
+
+
+def _preview_digest(preview) -> str:
+    return contract_digest({
+        "path": preview.path, "before": preview.revision, "after": preview.proposed_revision, "diff": preview.diff,
+    })
 
 
 def recorded_local_shell(tool) -> bool:
@@ -70,6 +84,40 @@ class DarwinApprovalRecorder:
     def pre_tool_fields(self, outcome) -> dict:
         return {"pending_native_decision": {**self.decision, "pre_tool": outcome.receipt_fields()}}
 
+    @property
+    def path_correction(self) -> dict | None:
+        return (self.pending or self.decision or {}).get("path_correction")
+
+    async def correct_edit_path(self, tool, arguments, suggestion) -> dict | None:
+        """Pin an eligible path and diff before the effective call reaches policy."""
+        from wairu.sessions.darwin_stream import DarwinStop
+        from wairu.sessions.mutation_preview import bind_mutation_revision, compute_mutation_preview
+
+        saved = self.path_correction
+        if saved is not None and saved["path"] != suggestion:
+            raise DarwinStop("approval_changed", "The saved patch path correction is stale. Inspect the worktree.")
+        if suggestion is None:
+            return None
+        effective = {**arguments, "path": suggestion}
+        preview = await asyncio.to_thread(compute_mutation_preview, tool.name, effective, definition=tool)
+        if (preview is None or preview.error or preview.is_creation or preview.failed_edits
+                or preview.proposed_revision in (None, preview.revision)):
+            if saved is not None:
+                raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.")
+            return None
+        try:
+            bind_mutation_revision(effective, preview)
+        except ValueError as exc:
+            if saved is not None:
+                raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.") from exc
+            return None
+        correction = {"path": suggestion, "preview": _preview_digest(preview)}
+        if saved is None:
+            await self._save({"pending_native_decision": {**self.decision, "path_correction": correction}})
+        elif saved != correction:
+            raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.")
+        return effective
+
     def saved_pre_tool(self):
         from wairu.sessions.darwin_stream import DarwinStop
         from wairu.sessions.hooks import HookOutcome, valid_hook_outcome
@@ -95,27 +143,25 @@ class DarwinApprovalRecorder:
             return saved
         return None
 
-    def matches(self, state, name, arguments):
+    def matches(self, state, name, arguments, *, effective=False):
         if not (saved := self.saved_action()):
             return False
-        self._match(state, name, arguments, saved)
+        self._match(state, name, arguments, saved, self.pending if effective else None)
         return True
 
     @staticmethod
-    def _match(state, name, arguments, saved):
+    def _match(state, name, arguments, saved, receipt=None):
         from wairu.sessions.darwin_stream import DarwinStop
 
         current = getattr(state, "current_iteration", None)
         proposed = getattr(getattr(current, "think_output", None), "proposed_action", None)
+        expected = reviewed_arguments(saved.action.arguments, receipt) if receipt is not None else saved.action.arguments
         if (current is None or current.iteration_number != saved.iteration or proposed != saved.action
-                or (name, arguments) != (saved.action.name, saved.action.arguments)):
+                or (name, arguments) != (saved.action.name, expected)):
             raise DarwinStop("approval_changed", "The current proposal does not match the saved review.")
 
     async def prepare(self, state, name, arguments, preview) -> str:
-        digest = contract_digest({
-            "path": preview.path, "before": preview.revision, "after": preview.proposed_revision, "diff": preview.diff,
-        })
-        return await self._prepare(state, name, arguments, digest, kind="file")
+        return await self._prepare(state, name, arguments, _preview_digest(preview), kind="file")
 
     def _shell_review(self, tool, arguments):
         from wairu.plugins.builtin.shell import shell_execution_cwd
@@ -182,7 +228,7 @@ class DarwinApprovalRecorder:
         from wairu.sessions.darwin_stream import DarwinStop, current_darwin_tool_link
 
         trace_call = current_darwin_tool_link(self._recording.writer.id)
-        if self.matches(state, name, arguments):
+        if self.matches(state, name, arguments, effective=True):
             self._require_review(kind, digest)
             if (self.pending["decision"] == "waiting" and trace_call is not None
                     and trace_call != self._recording.extra.get("darwin_review_trace")):
@@ -190,19 +236,23 @@ class DarwinApprovalRecorder:
             return self.pending["decision"]
 
         action = ActResumeCheckpoint.capture(state)
-        if (name, arguments) != (action.action.name, action.action.arguments):
+        decision = self.decision or {}
+        if (name, arguments) != (action.action.name, reviewed_arguments(action.action.arguments, decision)):
             raise DarwinStop("approval_changed", "The native proposal differs from the validated Darwin action.")
+        correction = decision.get("path_correction")
+        if correction is not None and (kind != "file" or digest != correction["preview"]):
+            raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.")
         await self._save({
             "state": state.to_resume_snapshot(**self._limits),
             "pending_approval": {"act": action.model_dump(mode="json"), "preview": digest, "decision": "waiting",
-                                 "kind": kind},
+                                 "kind": kind, **({"path_correction": correction} if correction is not None else {})},
             **({"darwin_review_trace": trace_call} if trace_call is not None else {}),
             **({"pending_native_decision": None} if self.decision else {}),
         })
         return "waiting"
 
     async def deny(self, state, name, arguments) -> None:
-        if self.matches(state, name, arguments) and self.pending["decision"] != "denied":
+        if self.matches(state, name, arguments, effective=True) and self.pending["decision"] != "denied":
             await self._save({"pending_approval": {**self.pending, "decision": "denied"}})
 
     async def _save(self, extra: dict) -> None:

@@ -4171,6 +4171,7 @@ class REPLSession:
 
         from wairu.sessions.coding_receipts import local_edit
         from wairu.sessions.darwin_stream import (
+            darwin_review_path_correction,
             deny_darwin_tool_approval,
             prepare_darwin_file_approval,
             prepare_darwin_shell_approval,
@@ -4192,6 +4193,8 @@ class REPLSession:
                 await prepare_darwin_file_approval(tool_def.name, arguments, None)
                 raise PermissionError(str(exc)) from exc
             saved = await prepare_darwin_file_approval(tool_def.name, arguments, preview)
+            if (requested := darwin_review_path_correction()) is not None:
+                context.review_arguments = {**arguments, "requested_path": requested}
         elif tool_def.name == "run_command":
             saved, review = await prepare_darwin_shell_approval(tool_def, arguments)
             if review is not None:

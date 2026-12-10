@@ -2,6 +2,7 @@
 
 import re
 
+from wairu.sessions.darwin_approval import reviewed_arguments
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
@@ -33,12 +34,12 @@ class DarwinToolLineage:
             act = review.get("act") or {}
             action = act.get("action") or {}
             if action.get("name") in PUBLIC_TOOLS and isinstance(arguments := action.get("arguments"), dict):
-                self._signature = contract_digest({"tool": action["name"], "arguments": arguments})
+                self._signature = contract_digest({"tool": action["name"], "arguments": reviewed_arguments(arguments, review)})
                 self.pending_review = {"review_at": sequence, "tool": action["name"]}
             decision = recording.extra.get("pending_native_decision") or {}
             proposal = decision.get("proposal") or {}
-            if self.pending_review and all(key in act and proposal.get(key) == act[key]
-                                           for key in ("action", "session_id", "iteration")):
+            if (self.pending_review and decision.get("path_correction") == review.get("path_correction")
+                    and all(key in act and proposal.get(key) == act[key] for key in ("action", "session_id", "iteration"))):
                 number = decision.get("attempt")
                 attempt = recording.attempts.get(number, {})
                 if (attempt.get("phase"), attempt.get("outcome")) == ("think", "completed"):

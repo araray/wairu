@@ -56,7 +56,7 @@ async def start_recorded_darwin(
     cfg = session._wairu_config_section("darwin")
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {})}
-    for name in ("repl_correct_read_prefixes", "repl_diagnostic_read_hints"):
+    for name in ("repl_correct_read_prefixes", "repl_correct_edit_prefixes", "repl_diagnostic_read_hints"):
         enabled = cfg.get(name, cfg.get("tool_argument_feedback", True))
         if type(enabled) is not bool:
             raise ValueError(f"[wairu.darwin].{name} must be a boolean.")

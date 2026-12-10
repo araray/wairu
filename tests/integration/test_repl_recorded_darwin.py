@@ -247,6 +247,7 @@ def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tm
 
 @pytest.mark.parametrize("boundary", [
     "waiting", "changed", "denied", "provider-response", "stream-response", "guard-allowed", "guard-denied",
+    "corrected-before-guard", "corrected-waiting", "corrected-competing-path", "corrected-denied",
 ])
 def test_avui_restores_exact_native_edit_before_dispatch(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
@@ -262,16 +263,20 @@ def test_avui_restores_exact_native_edit_before_dispatch(tmp_path, monkeypatch, 
     file.write_text("BEFORE\n")
     barrier, guard_log = tmp_path / "denial", tmp_path / "guards"
     guard = tmp_path / "guard.py"
+    corrected = boundary.startswith("corrected-")
+    proposed_path = f"{workspace.name}/{file.name}" if corrected else file.name
     denied_by_guard = boundary == "guard-denied"
-    before_guard = boundary in {"provider-response", "stream-response"}
+    denied_at_review = boundary in {"denied", "corrected-denied"}
+    before_guard = boundary in {"provider-response", "stream-response", "corrected-before-guard"}
     before_review = before_guard or boundary in {"guard-allowed", "guard-denied"}
     guard.write_text(
-        "import os\nfrom pathlib import Path\n"
+        "import json, os, sys\nfrom pathlib import Path\n"
         f"with Path({str(guard_log)!r}).open('a') as out: print(os.environ['WAIRU_TOOL_NAME'], file=out)\n"
-        f"raise SystemExit({int(denied_by_guard)})\n"
+        + (f"assert json.load(sys.stdin)['path'] == {file.name!r}\n" if corrected else "")
+        + f"raise SystemExit({int(denied_by_guard)})\n"
     )
     first = [str(entry)]
-    if boundary == "denied":
+    if denied_at_review:
         first = [sys.executable, "-c", f"""
 import asyncio
 from pathlib import Path
@@ -287,6 +292,8 @@ main()
 """]
     elif before_review:
         condition = "'pre_tool' not in decision" if before_guard else "'pre_tool' in decision"
+        if corrected:
+            condition += " and 'path_correction' in decision"
         first = [sys.executable, "-c", f"""
 import asyncio
 from pathlib import Path
@@ -312,12 +319,12 @@ main()
         if len(decisions) == 1:
             decisions.append("patch")
             return "original-native-proposal", "patch_file", {
-                "path": file.name, "old_string": "BEFORE", "new_string": "AFTER-EXACT",
+                "path": proposed_path, "old_string": "BEFORE", "new_string": "AFTER-EXACT",
             }
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: no\nPROGRESS: 0.25"
         decisions.append("answer")
-        if boundary == "denied":
+        if denied_at_review:
             assert "denied" in messages and file.read_text() == "BEFORE\n"
         elif denied_by_guard:
             assert "blocked by pre_tool hook" in messages and file.read_text() == "BEFORE\n"
@@ -329,9 +336,10 @@ main()
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
-        streams = boundary == "stream-response"
+        streams = boundary in {"stream-response", "corrected-before-guard"}
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
                            + f"repl_stream_native_decisions = {str(streams).lower()}\n"
+                           + "repl_correct_edit_prefixes = true\n"
                            + "\n[wairu.hooks]\npre_tool = "
                            + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
@@ -342,9 +350,11 @@ main()
             if not before_review:
                 peer.terminal(b"/allow 1")
                 peer.terminal(b"+AFTER-EXACT")
-                if boundary == "denied":
+                if corrected:
+                    peer.terminal(proposed_path.encode())
+                if denied_at_review:
                     peer.send(b"/deny 1\r")
-            if boundary == "denied" or before_review:
+            if denied_at_review or before_review:
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
@@ -361,14 +371,22 @@ main()
             # A saved turn keeps its transport setting across profile edits.
             profile.write_text(profile.read_text().replace("repl_stream_native_decisions = true",
                                                             "repl_stream_native_decisions = false"))
+        if corrected:
+            profile.write_text(profile.read_text().replace("repl_correct_edit_prefixes = true",
+                                                            "repl_correct_edit_prefixes = false"))
         if boundary == "changed":
             file.write_text("BEFORE\nUNRELATED CHANGE\n")
+        if boundary == "corrected-competing-path":
+            competing = workspace / proposed_path
+            competing.parent.mkdir()
+            competing.write_text("BEFORE\n")
         with Peer([str(entry), *options], env, workspace, 45, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
             peer.terminal(b"Saved decision patch_file from model attempt 2" if before_review else b"Saved proposal patch_file")
             peer.send(b"/resume-turn\r")
-            if boundary in {"waiting", "provider-response", "stream-response", "guard-allowed"}:
+            if boundary in {"waiting", "provider-response", "stream-response", "guard-allowed",
+                            "corrected-before-guard", "corrected-waiting"}:
                 peer.terminal(b"/allow 1")
                 peer.terminal(b"+AFTER-EXACT")
                 assert len(provider.requests) == before
@@ -379,6 +397,10 @@ main()
                 peer.terminal(b"The saved patch preview is stale")
                 assert len(provider.requests) == before
                 assert file.read_text() == "BEFORE\nUNRELATED CHANGE\n"
+            elif boundary == "corrected-competing-path":
+                peer.terminal(b"The saved patch path correction is stale")
+                assert len(provider.requests) == before
+                assert file.read_text() == competing.read_text() == "BEFORE\n"
             else:
                 marker = peer.terminal(b"The resumed proposal was settled.", b"/allow 1")
                 assert marker == b"The resumed proposal was settled."
@@ -387,6 +409,17 @@ main()
             assert peer.process.wait(timeout=10) == 0
         if streams:
             assert provider.requests[-1]["body"]["stream"] is True
+        if corrected:
+            [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            result = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
+            if boundary == "corrected-competing-path" or denied_at_review:
+                assert result["native_effects_count"] == 0
+            else:
+                assert result["native_effects_count"] == 1 and result["state"] == "completed"
+                timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", row["id"], "--json")
+                report = json.loads(timeline.stdout)
+                [effect] = report["darwin"]["native_effects"]
+                assert effect["model_call"] == 2 and effect["effect_at"] > effect["review_at"]
         assert not provider.failures
     assert guard_log.read_text().splitlines() == ["patch_file"]
 

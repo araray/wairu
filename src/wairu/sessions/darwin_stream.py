@@ -574,6 +574,7 @@ class DarwinUsage:
         on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
         approvals: DarwinApprovalRecorder | None = None,
         correct_read_prefixes: bool = False,
+        correct_edit_prefixes: bool = False,
         native_decision_stream_bytes: int | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
@@ -590,6 +591,7 @@ class DarwinUsage:
         self.on_tool_outcome = on_tool_outcome
         self.approvals = approvals
         self.correct_read_prefixes = correct_read_prefixes
+        self.correct_edit_prefixes = correct_edit_prefixes
         self.native_decision_stream_bytes = native_decision_stream_bytes
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
@@ -1064,6 +1066,8 @@ def _emit_outcome(
             outcome.update(shell_result_summary(name, execution))
             if corrections := execution.get("read_path_corrections"):
                 outcome["read_path_corrections"] = corrections
+            if execution.get("edit_path_corrected"):
+                outcome["edit_path_corrected"] = True
         if argument_issue is not None:
             outcome.update(error_code="invalid_args", argument_issue=argument_issue)
         if unconfirmed:
@@ -1092,10 +1096,19 @@ async def prepare_darwin_file_approval(name, arguments, preview) -> str | None:
         return None
     state = _workspace_state.get()
     if preview is None:
-        if usage.approvals.matches(state, name, arguments):
+        if usage.approvals.matches(state, name, arguments, effective=True) or usage.approvals.path_correction:
             raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree before continuing.")
         return None
     return await usage.approvals.prepare(state, name, arguments, preview)
+
+
+def darwin_review_path_correction() -> str | None:
+    usage = _usage_observer.get()
+    if usage is not None and usage.approvals is not None:
+        approval = usage.approvals.pending
+        if approval and approval.get("path_correction"):
+            return approval["act"]["action"]["arguments"]["path"]
+    return None
 
 
 async def prepare_darwin_shell_approval(tool, arguments):
@@ -1234,6 +1247,7 @@ def build_darwin_tool_handler(
     resolve_edit_path = None
     if tool_argument_feedback and native_edit and name in ("patch_file", "edit_file"):
         resolve_edit_path = partial(implementation.__self__._resolve, write=True)
+    correctable_edit = resolve_edit_path is not None and getattr(implementation.__self__, "worker_checkout", None) is None
 
     def require_authority() -> None:
         allow = persona_allow() if persona_allow is not None else None
@@ -1274,9 +1288,20 @@ def build_darwin_tool_handler(
             issue = argument_schema_issue(error, name)
             _emit_outcome(on_outcome, name, False, False, argument_issue=issue)
             return _rejected_arguments(_argument_retry_message(error, issue, schema))
-        if not restored_review and resolve_edit_path is not None and isinstance(path := arguments.get("path"), str):
+        edit_path = None
+        saved_correction = approvals.path_correction if approvals is not None else None
+        path = arguments.get("path")
+        if saved_correction is not None and (not correctable_edit or not isinstance(path, str)):
+            raise DarwinStop("approval_changed", "The saved patch path correction is unavailable.")
+        if (not restored_review or saved_correction) and resolve_edit_path is not None and isinstance(path, str):
             suggested = await asyncio.to_thread(repeated_workspace_path, path, resolve_edit_path, kind="file")
-            if suggested is not None:
+            if saved_correction or (suggested is not None and correctable_edit and pending_decision
+                                    and usage.correct_edit_prefixes and (name != "patch_file" or arguments.get("old_string"))):
+                effective = await approvals.correct_edit_path(tool_def, arguments, suggested)
+                if effective is not None:
+                    arguments = effective
+                    edit_path = suggested
+            if suggested is not None and edit_path is None:
                 _emit_outcome(on_outcome, name, False, False, {"success": False, "error_code": WORKSPACE_PATH_PREFIX})
                 return _rejected_arguments(
                     f"The path repeats the workspace folder name. Retry {name} with path {json.dumps(suggested)}. "
@@ -1360,6 +1385,10 @@ def build_darwin_tool_handler(
         require_authority()
         if usage is not None:
             usage.admit()
+        if edit_path is not None and await asyncio.to_thread(
+                repeated_workspace_path, path, resolve_edit_path, kind="file",
+        ) != edit_path:
+            raise DarwinStop("approval_changed", "The saved patch path correction is stale. Inspect the worktree.")
         if active_check is not None:
             await active_check.admit_effect()
         receipt = None
@@ -1426,6 +1455,10 @@ def build_darwin_tool_handler(
             result["read_path_corrections"] = len(read_paths)
             if isinstance(structured, dict):
                 structured["read_path_resolution"] = read_paths
+        if edit_path is not None:
+            result["edit_path_corrected"] = True
+            if isinstance(structured, dict):
+                structured["edit_path_resolution"] = {"requested_path": path, "path": edit_path}
         if returned and isinstance(structured, dict) and (
             (native_edit and isinstance(structured.get("revision"), str))
             or (native_batch and structured.get("status") == "applied")

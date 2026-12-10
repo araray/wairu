@@ -267,24 +267,30 @@ def matches_mutation_revision(path: Path, expected: str, *, size: int | None = N
 
 def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> MutationPreview:
     """Build the preview for one tool call (may raise; caller wraps)."""
-    exists = target.is_file()
-    if not exists and target.exists():
-        return MutationPreview(path=str(target), error="target exists and is not a regular file")
-
+    exists = False
     current: Optional[str] = None
     data = b""
     revision = "absent"
-    if exists:
-        if target.stat().st_size > _MAX_PREVIEW_BYTES:
-            return MutationPreview(
-                path=str(target),
-                error="preview skipped: file larger than 2 MB",
-            )
+    try:
+        with open_canonical_file(target) as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                return MutationPreview(path=str(target), error="target exists and is not a regular file")
+            if metadata.st_size > _MAX_PREVIEW_BYTES:
+                return MutationPreview(path=str(target), error="preview skipped: file larger than 2 MB")
+            data = source.read(_MAX_PREVIEW_BYTES + 1)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return MutationPreview(path=str(target), error=f"could not read file: {e}")
+    else:
+        if len(data) > _MAX_PREVIEW_BYTES:
+            return MutationPreview(path=str(target), error="preview skipped: file larger than 2 MB")
+        exists = True
+        revision = byte_revision(data)
         try:
-            data = target.read_bytes()
-            revision = byte_revision(data)
             current = decode_editable(data)
-        except (OSError, ValueError) as e:
+        except ValueError as e:
             return MutationPreview(path=str(target), error=f"could not read file: {e}")
 
     failed_edits = None

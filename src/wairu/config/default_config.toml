@@ -186,6 +186,8 @@ repl_record_verifier = false
 repl_record_turns = false
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
+# Pin the corrected path and diff before reviewing an unambiguous local edit.
+# repl_correct_edit_prefixes = true
 
 # Receive native THINK decisions through verified streams on supported routes.
 # An interrupted stream requires explicit retry of its recorded attempt.

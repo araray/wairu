@@ -264,6 +264,7 @@ async def run_headless_darwin_turn(
 
     effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = None
     correct_read_prefixes = False
+    correct_edit_prefixes = False
     native_decision_stream_bytes = None
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
@@ -275,14 +276,15 @@ async def run_headless_darwin_turn(
         from wairu.sessions.tool_dispatch import tool_argument_schema
         from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
+        darwin_config = recording.opening["darwin_config"]
+        correct_edit_prefixes = interactive is not None and darwin_config.get("repl_correct_edit_prefixes") is True
         runtime = contract_digest({"agents": llmcore.config.get("agents", {}), "tools": [
             {"name": tool.name, "schema": tool_argument_schema(tool), "authority": darwin_tool_metadata(tool),
              "idempotent": tool.idempotent}
             for tool in tools
-        ]})
+        ], **({"edit_path_correction": 1} if correct_edit_prefixes else {})})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
-        darwin_config = recording.opening["darwin_config"]
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
         supports_observe_resume = interactive is not None and getattr(cycle, "supports_observe_resume", False) is True
@@ -458,6 +460,7 @@ async def run_headless_darwin_turn(
         required_check=required_check,
         approvals=approvals,
         correct_read_prefixes=correct_read_prefixes,
+        correct_edit_prefixes=correct_edit_prefixes,
         native_decision_stream_bytes=native_decision_stream_bytes,
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
