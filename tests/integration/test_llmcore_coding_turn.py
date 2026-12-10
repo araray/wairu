@@ -1377,7 +1377,7 @@ headless_max_model_attempts = 5
     assert evidence["darwin_timeline"]["unassigned_activity"] == 0
 
 
-@pytest.mark.parametrize("case", ["disabled", "repair", "stale-pass", "model-limit"])
+@pytest.mark.parametrize("case", ["disabled", "repair", "stale-pass", "model-limit", "repair-text"])
 def test_headless_darwin_checkpoint_can_repair_before_the_terminal_check(tmp_path, case):
     from benchmarks import replacement
     from tests.integration.test_repl_route_picker import Script
@@ -1414,7 +1414,10 @@ def test_headless_darwin_checkpoint_can_repair_before_the_terminal_check(tmp_pat
             "Wairu required-verifier checkpoint" in str(message.get("content", "")) for message in body["messages"]
         ):
             new = "WRONG" if case == "stale-pass" else "AFTER"
-            return "edit", "patch_file", {"path": "candidate.txt", "old_string": original, "new_string": new}
+            arguments = {"path": "candidate.txt", "old_string": original, "new_string": new}
+            if case == "repair-text":
+                return f"Thought: Repair the fixture.\nAction: patch_file\n```json\n{json.dumps(arguments)}\n```\nExpected: Fixed."
+            return "edit", "patch_file", arguments
         return "Final Answer: The candidate is ready."
 
     script.answer = answer
