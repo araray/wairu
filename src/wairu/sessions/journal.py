@@ -90,16 +90,19 @@ def _is_contention(exc: BaseException) -> bool:
     return code in _BUSY_CODES or (code & 0xFF) in _BUSY_CODES
 
 
-def _create_private_database(path: Path) -> None:
-    """Create the private file without disturbing locks on an existing SQLite inode."""
+def _create_private_database(path: Path) -> bool:
+    """Ensure the private file exists and report whether it is still empty."""
     # Closing any raw descriptor on an open inode drops that process's POSIX locks.
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except FileExistsError:
-        if not stat.S_ISREG(path.lstat().st_mode):
+        existing = path.lstat()
+        if not stat.S_ISREG(existing.st_mode):
             raise OSError(errno.EINVAL, "Journal path must be a regular file", path) from None
+        return existing.st_size == 0
     else:
         os.close(fd)
+        return True
 
 
 def _max_write_wait() -> float:
@@ -116,7 +119,7 @@ def _max_write_wait() -> float:
 def _begin_write_with_progress(db: sqlite3.Connection, quiet_window: float, deadline: float, limit: float) -> float:
     """Wait for the SQLite writer lock while other connections commit."""
     prior_version = None
-    bootstrapping = False
+    cold_queue = False
     wait = 0.0
     while True:
         before = time.monotonic()
@@ -136,15 +139,15 @@ def _begin_write_with_progress(db: sqlite3.Connection, quiet_window: float, dead
         db.execute("PRAGMA busy_timeout=0")
         try:
             version = db.execute("PRAGMA data_version").fetchone()[0]
-            if prior_version is None or (bootstrapping and version != prior_version):
-                bootstrapping = db.execute("PRAGMA user_version").fetchone()[0] == 0
+            if prior_version is None:
+                cold_queue = db.execute("PRAGMA user_version").fetchone()[0] == 0
         except sqlite3.OperationalError as exc:
             if not _is_contention(exc):
                 raise
         else:
-            if bootstrapping:
-                # The first durable schema and its initiating append can
-                # take the full acquisition budget on a cold disk.
+            if cold_queue:
+                # This writer joined during bootstrap. Let that startup
+                # queue drain within its original acquisition cap.
                 deadline = limit
             elif prior_version is not None and version != prior_version:
                 deadline = min(limit, time.monotonic() + quiet_window)
@@ -284,8 +287,10 @@ class SessionJournal:
             # fixed acquisition window, including nonblocking observers.
             with _local_writer_lock(self.path) if default_caller else nullcontext():
                 self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                _create_private_database(self.path)
-                db = self._acquire_write_transaction(timeout, default_caller=default_caller, max_wait=max_wait)
+                initially_empty = _create_private_database(self.path)
+                db = self._acquire_write_transaction(
+                    timeout, default_caller=default_caller, max_wait=max_wait, initially_empty=initially_empty,
+                )
                 try:
                     yield db
                     db.commit()
@@ -365,7 +370,7 @@ class SessionJournal:
                 return db
 
     def _acquire_write_transaction(
-        self, timeout: float, *, default_caller: bool, max_wait: float,
+        self, timeout: float, *, default_caller: bool, max_wait: float, initially_empty: bool,
     ) -> sqlite3.Connection:
         """Open a write connection and BEGIN IMMEDIATE with bounded contention recovery.
 
@@ -411,7 +416,8 @@ class SessionJournal:
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("PRAGMA synchronous=FULL")
                 if not wal_ready:
-                    deadline = min(limit, time.monotonic() + quiet_window)
+                    if not initially_empty:
+                        deadline = min(limit, time.monotonic() + quiet_window)
                     wal_ready = True
                 if limit > deadline:
                     deadline = _begin_write_with_progress(db, quiet_window, deadline, limit)

@@ -528,7 +528,7 @@ def test_durable_append_waits_out_a_bounded_write_lock_holder(tmp_path):
     (True, 0, 3.5, 3.0, False),
     (True, 2.1, 2.2, 2.2, True),
     (False, 4.0, 3.5, 3.0, False),
-    (False, 1.5, 3.5, 2.5, False),
+    (False, 1.5, 3.5, 3.0, False),
 ], ids=["committing-queue", "stalled-writer", "total-limit", "slow-bootstrap", "stalled-bootstrap", "bootstrapped-then-stalled"])
 def test_default_acquisition_renews_only_on_committed_progress(
     monkeypatch, commits, schema_at, release_at, waited_until, successful,

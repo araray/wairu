@@ -1621,9 +1621,9 @@ of the observed post-image, suspension or replay. Use a fresh trace file per pro
 
 Journal write acquisition has a 60-second total cap. After WAL is ready,
 an ordinary writer waits up to 7.5 seconds for the lock while the journal
-is idle. Commits by other processes can renew that window. A new journal
-can use the full cap while SQLite enables WAL and the first writer
-commits the schema. Set `WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS` to change
+is idle. Commits by other processes can renew that window. Writers
+that join an uninitialized journal can use the full cap for their first
+acquisition. Set `WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS` to change
 the total cap for the process. A value of `0` uses the fixed 7.5-second
 window. Operations with their own explicit timeout retain it.
 
