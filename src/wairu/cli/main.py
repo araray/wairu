@@ -378,7 +378,7 @@ def main_callback(
     ),
     require_check: str | None = typer.Option(
         None, "--require-check", metavar="COMMAND",
-        help="Require a successful recorded local shell exit for this exact command. Enables Lite recording.",
+        help="Require a successful local shell exit for this command. Lite records it. Darwin runs it before publishing.",
     ),
     require_edit: list[str] = typer.Option(
         [], "--require-edit", metavar="PATH", help="Require a settled native edit to this workspace file. Repeat for each file.",
@@ -391,7 +391,7 @@ def main_callback(
     ),
     check_timeout: int | None = typer.Option(
         None, "--check-timeout", metavar="SECONDS",
-        help="Pin the required check's run_command timeout in whole seconds for a new recorded Lite turn.",
+        help="Pin the required check's run_command timeout in whole seconds.",
     ),
     allowed_tools: Optional[str] = typer.Option(
         None,
@@ -491,7 +491,6 @@ def main_callback(
     if require_check is not None:
         if ctx.invoked_subcommand is not None:
             raise typer.BadParameter("Place --require-check after the run subcommand, or use it with --print.")
-        record_turn |= print_prompt is not None
     if require_edit:
         if ctx.invoked_subcommand is not None:
             raise typer.BadParameter("Place --require-edit after the run subcommand, or use it with --print.")
@@ -504,13 +503,13 @@ def main_callback(
         )
     if check_tail_lines is not None and resume_turn is None and require_check is None:
         raise typer.BadParameter(
-            "Use --check-tail-lines with --require-check for new Lite turns, or with --resume-turn to assert the recorded value."
+            "Use --check-tail-lines with --require-check, or with --resume-turn to assert the recorded value."
         )
     if check_timeout is not None and (
         resume_turn is None and (require_check is None or print_prompt is None)
     ):
         raise typer.BadParameter(
-            "Use --check-timeout with --require-check for new Lite turns, or with --resume-turn to assert the recorded value."
+            "Use --check-timeout with --require-check, or with --resume-turn to assert the recorded value."
         )
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
@@ -560,7 +559,8 @@ def main_callback(
     )
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
-    if budget is not None and (not record_turn or resume_turn is not None):
+    if budget is not None and (not (record_turn or (require_check is not None and print_prompt is not None))
+                              or resume_turn is not None):
         raise typer.BadParameter("--budget requires a new --record-turn.")
     if pool is not None and (budget is None or provider is not None or model is not None):
         raise typer.BadParameter("--pool requires --budget and selects the route for this recorded turn.")

@@ -13043,7 +13043,7 @@ same worker, generation and journal cursor.
 ### Require a recorded shell check
 
 Use `--require-check COMMAND` when a script needs evidence that its verifier
-passed. Wairu enables Lite recording and asks the model to run that exact
+passed. Headless Lite enables recording and asks the model to run that exact
 command after its other tool work. The command goes to the model and into
 the private turn journal. Normal tool approval rules still apply.
 
@@ -13072,6 +13072,23 @@ names the runners whose results disagree with the shell exit in a new turn.
 `wairu turn show ID`
 reports the same state. `wairu --resume-turn ID` keeps the original requirement
 and reuses a saved result.
+
+#### Require a terminal verifier in headless Darwin
+
+```sh
+wairu --engine darwin -p "Fix the failing tests" --allowed-tools run_command \
+  --require-check "python -m pytest -q" --check-timeout 60 --output-format jsonl
+```
+
+Darwin reserves the exact command for a host-run check. After the model
+finishes, Wairu runs the native shell verifier in the launch directory
+with normal approval, moderation and hooks. The verifier uses the
+remaining cycle time and the configured shell timeout. It uses no extra
+Darwin model request. When the model answered, a failed, denied,
+inconsistent or missing verifier yields exit code 9. The `required_check`
+result reports the observed shell outcome. Use `--trace-file` to retain
+the tool timing and approval evidence. Recorded verification and
+`--resume-turn` use Lite.
 
 New headless Lite turns that combine `--require-edit` and
 `--require-check` reserve the last round for the verifier when there are

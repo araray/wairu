@@ -624,11 +624,32 @@ def smoke_check_report(turn, step: int | None, command: str) -> dict:
     return {**report, **_shell_check_result(turn, step, key, detect_stale=False)}
 
 
-def _shell_check_result(turn, step, key, *, detect_stale):
+def settled_shell_verdict(result: dict, *, summaries: Literal["all", "pytest", "none"] = "all") -> dict:
+    """Interpret a trusted local exit and its observed test summaries."""
     from wairu.sessions.pytest_output import observed_pytest_output
     from wairu.sessions.test_output import conflicting_test_summaries, observed_test_output
     from wairu.sessions.tool_outcomes import shell_exit_details
 
+    outcome = shell_exit_details("run_command", result)
+    report = {"status": "unconfirmed", **outcome}
+    if outcome.get("timed_out") is True:
+        report["status"] = "timed_out"
+    elif "exit_code" in outcome and outcome["exit_code"] != 0:
+        report["status"] = "failed"
+    elif outcome.get("exit_code") == 0:
+        if summaries == "all":
+            evidence = observed_test_output("run_command", result)
+            if conflicts := conflicting_test_summaries(evidence):
+                return {**report, "status": "inconsistent", "test_summary_conflicts": conflicts}
+        elif summaries == "pytest" and observed_pytest_output(
+            "run_command", result,
+        ).get("pytest_output", {}).get("shell_exit_conflict"):
+            return {**report, "status": "inconsistent"}
+        report["status"] = "passed"
+    return report
+
+
+def _shell_check_result(turn, step, key, *, detect_stale):
     report = {"step": step, "status": "unconfirmed"}
     if turn.approvals.get(key, {}).get("approved") is False:
         return {**report, "status": "denied"}
@@ -637,27 +658,17 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         return report
 
     sequence = turn.result_sequences[key]
-    outcome = shell_exit_details("run_command", saved["result"])
-    report.update(result_sequence=sequence, **outcome)
-    if outcome.get("timed_out") is True:
-        report["status"] = "timed_out"
-    elif "exit_code" in outcome and outcome["exit_code"] != 0:
-        report["status"] = "failed"
-    elif outcome.get("exit_code") == 0:
-        policy = turn.opened.get("required_check_evidence")
-        if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
-            policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
-        if (policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS or policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS
-                or policy in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS):
-            evidence = observed_test_output("run_command", saved["result"])
-            if conflicts := conflicting_test_summaries(evidence):
-                return {**report, "status": "inconsistent", "test_summary_conflicts": conflicts}
-        elif policy in REQUIRED_CHECK_EVIDENCE_VERSIONS and observed_pytest_output(
-            "run_command", saved["result"],
-        ).get("pytest_output", {}).get("shell_exit_conflict"):
-            report["status"] = "inconsistent"
-            return report
-        report["status"] = "superseded" if detect_stale and _later_effect(turn, sequence) else "passed"
+    policy = turn.opened.get("required_check_evidence")
+    if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
+        policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
+    if (policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS or policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS
+            or policy in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS):
+        summaries = "all"
+    else:
+        summaries = "pytest" if policy in REQUIRED_CHECK_EVIDENCE_VERSIONS else "none"
+    report.update(result_sequence=sequence, **settled_shell_verdict(saved["result"], summaries=summaries))
+    if report["status"] == "passed" and detect_stale and _later_effect(turn, sequence):
+        report["status"] = "superseded"
     return report
 
 

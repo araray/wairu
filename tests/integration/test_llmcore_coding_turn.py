@@ -1284,6 +1284,99 @@ headless_max_model_attempts = 6
     assert "AFTER" in verification["tool_result"]["content"]
 
 
+@pytest.mark.parametrize("case", ["passed", "denied", "failed", "inconsistent", "early", "no-shell"])
+def test_headless_darwin_requires_the_native_terminal_shell_exit(tmp_path, case):
+    import shlex
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.journal import contract_digest
+    from wairu.sessions.trace import inspect_trace
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    target.write_text("BEFORE\n")
+    ledger = tmp_path / "shell-calls"
+    source = (
+        "from pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print(Path('candidate.txt').read_text().strip(), file=log)\n"
+        "assert Path('candidate.txt').read_text() == 'AFTER\\n'\n"
+    )
+    if case == "failed":
+        source += "raise SystemExit(7)\n"
+    if case == "inconsistent":
+        source += "print('1 failed, 1 passed in 0.01s')\n"
+    command = f"{shlex.quote(sys.executable)} -B -c {shlex.quote(source)}"
+    arguments = {"command": command, "timeout": 5, "output_tail_lines": 3}
+    script = Script()
+
+    def answer(_body):
+        request = len(script.requests)
+        if request == 1:
+            return "1. Update the candidate.\n2. Report completion."
+        if request == 2:
+            return "edit", "patch_file", {"path": "candidate.txt", "old_string": "BEFORE", "new_string": "AFTER"}
+        if case == "early":
+            if request == 3:
+                return "premature-check", "run_command", arguments
+            if request == 4:
+                return "STEP_COMPLETED: no\nPROGRESS: 0.3"
+        return "Final Answer: The edit is complete and the check passed."
+
+    script.answer = answer
+    trace = tmp_path / "trace.jsonl"
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text() + """
+[agents.reflection]
+mode = "on_failure"
+[agents.convergence]
+require_final_answer = true
+finalize_when_remaining = 0
+[wairu.darwin]
+headless_max_iterations = 5
+headless_max_model_attempts = 5
+""" + ("\n[wairu.plugins.shell]\nenabled = false\n" if case == "no-shell" else ""))
+        allowed = "patch_file" if case == "denied" else "patch_file,run_command"
+        code, timeout, stdout, stderr = replacement.invoke(entry, [
+            "--config", str(profile), "--engine", "darwin", "--allowed-tools", allowed, "--trace-file", str(trace),
+            "-p", "Edit the fixture and verify the candidate.", "--output-format", "jsonl",
+            "--require-check", command, "--check-timeout", "5", "--check-tail-lines", "3",
+        ], env, workspace, 45)
+    assert not timeout and not script.failures, (stdout, stderr, script.failures)
+    frames = [json.loads(line) for line in stdout.splitlines()]
+    final = frames[-1]
+    assert final["type"] == "result" and final["exit_code"] == code
+    result = final["result"]
+    report = result["required_check"]
+    assert report["command_sha256"] == contract_digest({"command": command})
+    assert report["timeout_seconds"] == 5 and report["output_tail_lines"] == 3
+    if case == "no-shell":
+        assert code == 1 and result["termination_reason"] == "verification_unavailable"
+        assert report["status"] == "missing" and not script.requests and not ledger.exists()
+        return
+    assert target.read_text() == "AFTER\n"
+    assert len(script.requests) == (5 if case == "early" else 3)
+    if case == "denied":
+        assert code == 9 and report["status"] == "denied" and not ledger.exists()
+    else:
+        assert ledger.read_text().splitlines() == ["AFTER"]
+        assert report["status"] == (case if case in {"failed", "inconsistent"} else "passed")
+        assert code == (0 if report["status"] == "passed" else 9)
+        assert report["exit_code"] == (7 if case == "failed" else 0)
+    if case == "inconsistent":
+        assert report["test_summary_conflicts"] == ["pytest"]
+    evidence = inspect_trace(trace)
+    assert evidence["closed"] and evidence["exit_code"] == code
+    assert evidence["darwin_timeline"]["updates"][-1]["calls"]
+    assert evidence["darwin_timeline"]["unassigned_activity"] == 0
+
+
 @pytest.fixture
 def darwin_without_tools(darwin_provider, monkeypatch):
     from llmcore.agents.tools import ToolManager

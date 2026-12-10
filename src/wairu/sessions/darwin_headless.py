@@ -45,9 +45,11 @@ import logging
 import math
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 if TYPE_CHECKING:
+    from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
@@ -101,6 +103,7 @@ class DarwinHeadlessResult:
     error: Optional[str] = None
     usage: dict[str, int | float | None] = field(default_factory=dict)
     provider_failure: dict[str, Any] | None = None
+    required_check: dict[str, Any] | None = None
 
 
 async def run_headless_darwin_turn(
@@ -127,6 +130,7 @@ async def run_headless_darwin_turn(
     trace: TraceRecorder | None = None,
     initial_context: str = "",
     inline_images: Sequence[dict[str, Any]] = (),
+    required_check: DarwinCompletionCheck | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -162,6 +166,7 @@ async def run_headless_darwin_turn(
         trace: Optional semantic recorder for provider and tool observations.
         initial_context: Captured workspace guidance carried separately from the goal.
         inline_images: Required local image snapshots on the selected direct vision route.
+        required_check: An exact native verifier to run before publishing a final answer.
 
     Returns:
         A :class:`DarwinHeadlessResult`.
@@ -209,22 +214,37 @@ async def run_headless_darwin_turn(
         raise DarwinUnavailable("Could not initialize Darwin's agent manager") from e
     if not streaming_available(manager):
         raise DarwinUnavailable("llmcore cognitive-cycle streaming surface unavailable")
-    if initial_context and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True:
+    if ((initial_context or required_check is not None)
+            and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
         raise DarwinUnavailable("The installed llmcore cannot carry workspace instructions into Darwin decisions")
     if limits and not model_calls_wrapped:
         raise DarwinUnavailable("llmcore cognitive-cycle model admission unavailable")
     if inline_images and not model_calls_wrapped:
         raise DarwinUnavailable("llmcore cognitive-cycle image admission unavailable")
+    verifier = None
+    if required_check is not None:
+        from wairu.sessions.tool_dispatch import _is_builtin_shell
+
+        verifier = next((tool for tool in tools if tool.name == "run_command" and _is_builtin_shell(tool)
+                         and tool.execution_target != "remote" and tool.requires_approval), None)
+        if verifier is None or not model_calls_wrapped:
+            raise DarwinUnavailable("The required check needs the local native shell")
+        initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
     executed: list[dict[str, Any]] = []
 
     def publish(outcome):
         executed.append(outcome)
+        if required_check is not None:
+            required_check.observe_outcome(outcome)
         if on_tool_outcome is not None:
             on_tool_outcome(outcome)
 
     async def _policy_approval_strategy(tool_def: Any, arguments: dict[str, Any]) -> None:
         """Headless ApprovalStrategy: the declarative policy decides."""
+        if (required_check is not None and tool_def is verifier and not required_check.active
+                and arguments.get("command") == required_check.arguments["command"]):
+            raise PermissionError("Wairu runs the required check after the Darwin answer is ready")
         approved = await _invoke_policy_approval(approval_callback, tool_def, arguments)
         if not approved:
             raise PermissionError(f"Tool '{tool_def.name}' denied by approval policy")
@@ -302,6 +322,7 @@ async def run_headless_darwin_turn(
         listed_effort=listed_effort,
         pin_route=pin_route,
         usage=usage,
+        before_final=partial(required_check.run, manager._tool_manager, session_id) if required_check is not None else None,
     )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:
@@ -348,6 +369,7 @@ async def run_headless_darwin_turn(
         error=final_error,
         usage=usage.summary(),
         provider_failure=usage.failure if not answer else None,
+        required_check=required_check.report if required_check is not None else None,
     )
 
 

@@ -120,6 +120,7 @@ from wairu.sessions.required_check import (
     RESERVED_CHECK_FIELDS,
     REQUIRED_CHECK_TURN_VERSION,
     RESERVED_HEADLESS_CHECK_TURN_VERSION,
+    pinned_verifier_arguments,
     required_check_report,
     verified_completion_evidence,
     reserved_check_fields,
@@ -308,11 +309,21 @@ def print_command(
     if trace_draft and (resume_turn is not None or preview_context or trace_file is None):
         print("Error: --trace-draft requires a new Lite --print prompt and --trace-file", file=sys.stderr)
         return EXIT_FATAL
+    early_config = early_config or {}
+    wairu_config = early_config.get("wairu", {})
+    darwin_section = wairu_config.get("darwin", {}) if isinstance(wairu_config, dict) else {}
+    if not isinstance(darwin_section, dict):
+        darwin_section = {}
+    configured_engine = str(darwin_section.get("engine", "") or "").strip() or "lite"
+    darwin_verifier = None
     if require_check is not None:
         if not valid_check_command(require_check):
             print("Error: --require-check requires a nonempty command of at most 8192 characters.", file=sys.stderr)
             return EXIT_FATAL
-        record_turn |= resume_turn is None
+        if resume_turn is None and (engine or configured_engine) == "darwin" and route is None and not require_edit:
+            darwin_verifier = pinned_verifier_arguments(require_check, check_tail_lines, check_timeout)
+        else:
+            record_turn |= resume_turn is None
     required_edit_paths = None
     if require_edit:
         from wairu.sessions.required_edits import prepare_edit_paths
@@ -435,8 +446,6 @@ def print_command(
 
     # Resolve provider/model exactly like the run command: CLI flag first,
     # then [wairu], then [llmcore] config sections.
-    early_config = early_config or {}
-    wairu_config = early_config.get("wairu", {})
     llmcore_config = early_config.get("llmcore", {})
     effective_provider = (
         provider
@@ -528,17 +537,12 @@ def print_command(
     # F4 x F11: resolve the execution engine — CLI flag first, then
     # [wairu.darwin] engine, else lite.  The darwin section also carries the
     # single-turn budget and the skip_validation gate.
-    darwin_section = (
-        wairu_config.get("darwin", {}) if isinstance(wairu_config, dict) else {}
-    )
-    if not isinstance(darwin_section, dict):
-        darwin_section = {}
     if named_launch_route is not None:
         if engine not in (None, "lite"):
             print("Error: --route requires the Lite engine.", file=sys.stderr)
             return EXIT_FATAL
         engine = "lite"
-    effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
+    effective_engine = engine or configured_engine
     if reserve_check_round and resume_turn is None and (effective_engine != "lite" or max_tool_rounds < 2):
         print("Error: --reserve-check-round requires Lite and at least two tool rounds.", file=sys.stderr)
         return EXIT_FATAL
@@ -1087,6 +1091,7 @@ def print_command(
                 engine=run_engine,
                 permission_mode=permission_mode,
                 darwin_config=darwin_section,
+                **({"darwin_verifier": darwin_verifier} if darwin_verifier is not None else {}),
                 **({"darwin_limits": darwin_limits} if darwin_limits is not None else {}),
                 grimoire_config=grimoire_section,
                 persona_tool_allow=persona_tool_allow,
@@ -1284,6 +1289,7 @@ async def _run_headless(
     permission_mode: str = "default",
     darwin_config: Optional[dict[str, Any]] = None,
     darwin_limits: DarwinHeadlessLimits | None = None,
+    darwin_verifier: dict[str, Any] | None = None,
     grimoire_config: Optional[dict[str, Any]] = None,
     persona_tool_allow: Optional[list[str]] = None,
     coding_loop: bool = False,
@@ -1518,6 +1524,7 @@ async def _run_headless(
                 limits=darwin_limits,
                 recorder=recorder,
                 initial_context=workspace_guidance_as_context(request_guidance) if request_guidance else "",
+                **({"verifier_arguments": darwin_verifier} if darwin_verifier is not None else {}),
             )
             if handled:
                 return exit_code
@@ -2111,6 +2118,7 @@ async def _run_headless_darwin(
     limits: DarwinHeadlessLimits | None = None,
     recorder: TraceRecorder | None = None,
     initial_context: str = "",
+    verifier_arguments: dict[str, Any] | None = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -2125,6 +2133,7 @@ async def _run_headless_darwin(
         Setup failures without host limits return ``False`` so the caller can try Lite.
     """
     from wairu.repl.session import clean_assistant_text
+    from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_headless import (
         DarwinHeadlessResult,
         DarwinUnavailable,
@@ -2132,6 +2141,8 @@ async def _run_headless_darwin(
     )
     from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE
     from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
+
+    check = DarwinCompletionCheck(verifier_arguments) if verifier_arguments is not None else None
 
     def _as_bool(value: Any, default: bool) -> bool:
         if isinstance(value, bool):
@@ -2169,6 +2180,7 @@ async def _run_headless_darwin(
                 claim_interrupt=claim_interrupt,
                 **({"initial_context": initial_context} if initial_context else {}),
                 **({"inline_images": attachments} if attachments else {}),
+                **({"required_check": check} if check is not None else {}),
                 **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
                 **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
                 **({"trace": recorder} if recorder is not None else {}),
@@ -2178,19 +2190,23 @@ async def _run_headless_darwin(
                 raise
             result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="operator_interrupt")
         except DarwinUnavailable as e:
-            if limits is None and not attachments:
+            if limits is None and not attachments and check is None:
                 logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
                 return False, EXIT_OK
             logger.warning("Headless Darwin unavailable (%s)", e)
-            reason = "image_unavailable" if attachments else "limits_unavailable"
+            reason = "verification_unavailable" if check is not None else (
+                "image_unavailable" if attachments else "limits_unavailable"
+            )
             result = DarwinHeadlessResult("", 0, "interrupted", termination_reason=reason)
 
     response = clean_assistant_text(result.response)
     failure = getattr(result, "provider_failure", None)
     reason = getattr(result, "termination_reason", None)
+    verification = check.report if check is not None else None
     interrupted = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
     if not response and recorder is not None and reason in HOST_STOP_MESSAGES:
         recorder.darwin_stop(reason)
+    completed_code = EXIT_OK
     if output_format in ("json", "jsonl"):
         usage = getattr(result, "usage", None)
         payload = {
@@ -2205,12 +2221,13 @@ async def _run_headless_darwin(
             "tokens_used": usage["total_tokens"] if usage else await _tokens_used(llmcore, session_id),
             **({"usage": usage} if usage else {}),
             "tool_calls": result.tool_calls,
+            **({"required_check": verification} if verification is not None else {}),
         }
         if not response:
             payload["error"] = interrupted
             if failure:
                 payload["provider_failure"] = failure
-        _emit_headless(payload, output_format, stream)
+        completed_code = _emit_headless(payload, output_format, stream)
     elif not response:
         print(interrupted, file=sys.stderr)
         if failure:
@@ -2218,9 +2235,10 @@ async def _run_headless_darwin(
 
             print(format_provider_failure(failure), file=sys.stderr)
     else:
-        print(response)
+        completed_code = _emit_headless({"response": response, "engine": "darwin", "required_check": verification},
+                                        output_format, stream)
     failure_code = 130 if reason == "operator_interrupt" else EXIT_FATAL
-    return True, EXIT_OK if response else failure_code
+    return True, completed_code if response else failure_code
 
 
 def _resolve_prompt(prompt: str) -> str:

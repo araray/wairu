@@ -13,6 +13,7 @@ HOST_STOP_MESSAGES = {
     "model_attempt_limit": "Darwin reached its model attempt limit.",
     "limits_unavailable": "Darwin could not enforce the configured headless limits.",
     "operator_interrupt": "Darwin was interrupted by the operator.",
+    "verification_unavailable": "Darwin could not start with the required local verifier.",
 }
 
 _STATUSES = frozenset({"in_progress", "complete", "stopped", "max_iterations", "circuit_breaker_tripped", "error", "other"})
