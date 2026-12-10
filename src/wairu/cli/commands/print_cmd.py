@@ -2296,7 +2296,8 @@ async def _run_headless_darwin(
         "tokens_used": usage["total_tokens"] if usage else await _tokens_used(llmcore, session_id),
         **({"usage": usage} if usage else {}), "tool_calls": result.tool_calls,
         **({"required_check": verification} if verification is not None else {}),
-        **({"turn_id": recording.writer.id} if recording is not None else {}),
+        **({"turn_id": recording.writer.id, "native_effects": list(recording.native_effects.values())}
+           if recording is not None else {}),
     }
     if response:
         if recording is not None:

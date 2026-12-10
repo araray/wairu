@@ -50,6 +50,7 @@ class DarwinRecording:
         self.opening: dict = {}
         self.extra: dict = {}
         self.attempts: dict[int, dict] = {}
+        self.native_effects: dict[str, dict] = {}
         self.completed: dict | None = None
         self.retry_provider_at: int | None = None
 
@@ -79,6 +80,10 @@ class DarwinRecording:
             if kind == "darwin.checkpoint":
                 if saved := read_fly_attempts(body, self.writer.workspace, self.session_id):
                     self.attempts.update((row["number"], row) for row in saved["recent"])
+                if effect := body.get("darwin_effect"):
+                    self._project_effect(effect, recovered=False)
+                for effect in body.get("darwin_recovered_effects", ()):
+                    self._project_effect(effect, recovered=True)
                 self.extra.update(body)
             elif kind == "darwin.completed":
                 self.completed = body
@@ -86,6 +91,12 @@ class DarwinRecording:
                 raise ValueError("Unknown Darwin turn receipt.")
         else:
             raise ValueError("Invalid Darwin turn receipt ordering.")
+
+    def _project_effect(self, effect: dict, *, recovered: bool) -> None:
+        self.native_effects[effect["id"]] = {
+            **{key: effect[key] for key in ("id", "tool", "state")},
+            "recovered": recovered,
+        }
 
     async def _append(self, kind: str, body: dict):
         await self.writer.record(str(self.writer.tail + 1), kind, body)
@@ -123,6 +134,7 @@ class DarwinRecording:
             "response": response, "iterations": self.extra["iteration"], "termination_reason": reason,
             "terminal_mode": "forced" if terminal_mode_from_termination_reason(reason) == "forced" else "converged",
             "usage": usage, "tokens_used": usage["total_tokens"], "tool_calls": self.extra.get("tool_calls", []),
+            "native_effects": list(self.native_effects.values()),
             **({"required_check": check} if check else {}),
         }
 
@@ -138,6 +150,7 @@ class DarwinRecording:
             "pending_verifier": self.extra.get("pending_verifier", False),
             "required_check": self.extra.get("check_report"),
             "effect": {key: effect[key] for key in ("id", "tool", "state")} if effect else None,
+            "native_effects_count": len(self.native_effects),
         }
 
     def assert_can_resume(self, retry_provider_at: int | None):

@@ -118,6 +118,7 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
         assert payload["required_check"]["status"] == "passed"
         assert (tmp_path / "verifications").read_text() == "AFTER\n"
         assert payload["usage"]["model_attempts"] == len(provider.requests) > initial
+        assert payload["native_effects"] == [{**status["effect"], "recovered": True}]
         assert not provider.failures
 
     profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
@@ -228,6 +229,7 @@ def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_
     assert payload["response"] == "A settled answer."
     assert payload["required_check"]["status"] == "passed"
     assert payload["usage"]["model_attempts"] == len(provider.requests)
+    assert payload["native_effects"] == []
     status = invoke(workspace, env, profile, "turn", "show", turn)
     assert json.loads(status.stdout)["state"] == "completed"
     assert ledger.read_text() == "verified\n"
