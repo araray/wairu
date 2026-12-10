@@ -1875,7 +1875,7 @@ main()
     [member] = roster["members"]
     assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
     assert member["result"]["verified_draft"]["state"] == "passed"
-    assert len(script.requests) == 5
+    assert len(script.requests) == 3 + len(script.council_packets) == 7
     assert (origin / "source.txt").read_text().startswith("verified\n")
     assert (writer / "source.txt").read_text().startswith("verified\n")
     database = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
