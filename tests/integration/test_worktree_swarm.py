@@ -1811,7 +1811,7 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
         assert not expired and code == 2 and b"no recorded failed draft" in error, (output, error)
         code, expired, output, error = fixture.invoke(cli, [*flags[:2], *draft_args, "--draft-path", "unknown.txt",
                                                               "--preview-roster"], env, origin, 40)
-        assert not expired and code == 2 and b"absent from the selected comparison" in error, (output, error)
+        assert not expired and code == 2 and b"'unknown.txt' is absent" in error, (output, error)
         assert len(script.council_packets) == 4
         reconcile = ("spec", "reconcile", coordinate)
         assert "settled Wairu landing" in refuse(*reconcile)["message"]
