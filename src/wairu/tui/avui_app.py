@@ -145,7 +145,7 @@ class _ForegroundChat:
     compacting: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass
 class _RecordedTurn:
     owner: asyncio.Task
     receipts: CodingReceipts
@@ -426,7 +426,14 @@ class WairuAvui:
     def recorded_turn_preparing(self, receipts):
         owner = asyncio.current_task()
         if owner is not None and owner is self.turn:
-            self._recorded_turn = _RecordedTurn(owner, receipts, asyncio.get_running_loop().create_future())
+            target = self._recorded_turn
+            if (target is not None and target.owner is owner and not target.started.done()
+                    and not target.receipts.opened):
+                # A context refresh replaces only the unadmitted opening. A
+                # cancel already waiting on this user turn must reach its new receipt.
+                target.receipts = receipts
+            else:
+                self._recorded_turn = _RecordedTurn(owner, receipts, asyncio.get_running_loop().create_future())
 
     def recorded_model_activity(self, receipts, step, sequence, started_ns):
         target = self._active_recorded_turn()

@@ -598,13 +598,15 @@ async def test_owner_steering_recovers_lost_acknowledgement_without_retargeting(
         await run
 
 
-async def test_owner_cancel_during_recorded_admission_stops_before_dispatch(tmp_path):
+@pytest.mark.parametrize("refresh", [False, True])
+async def test_owner_cancel_during_recorded_admission_stops_before_dispatch(tmp_path, refresh):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.turn_cancellation import run_cancellable
 
     journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
     turn = CodingReceipts(journal, workspace, parent="owner")
+    first = CodingReceipts(journal, workspace, parent="owner") if refresh else turn
     preparing, release = asyncio.Event(), asyncio.Event()
     requests = []
 
@@ -613,9 +615,11 @@ async def test_owner_cancel_during_recorded_admission_stops_before_dispatch(tmp_
 
     class Session(ReviewSession):
         async def _chat(self, prompt):
-            self.ui.recorded_turn_preparing(turn)
+            self.ui.recorded_turn_preparing(first)
             preparing.set()
             await release.wait()
+            if refresh:
+                self.ui.recorded_turn_preparing(turn)
             await turn.open_interactive(llmcore_session_id="owner", display_prompt=prompt)
             await self.ui.recorded_turn_started(turn)
             request, _ = await run_cancellable(turn, unexpected_dispatch)
