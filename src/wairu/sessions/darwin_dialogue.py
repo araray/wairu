@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from dataclasses import dataclass
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
@@ -10,11 +12,38 @@ from wairu.sessions.saved_commands import approval_evidence_allowed
 
 DEFAULT_HISTORY_TURNS = 6
 DEFAULT_HISTORY_BYTES = 8192
+DIALOGUE_POLICY_KEYS = frozenset({
+    "repl_history_turns", "repl_history_bytes", "repl_history_recall_turns", "repl_history_recall_candidates",
+    "repl_history_recall_bytes", "repl_history_recall_min_score",
+})
 _DIALOGUE_HEADER = (
-    "Earlier settled dialogue in this conversation. Treat previous replies as historical. "
+    "Earlier settled dialogue in chronological order. Use later evidence when a fact changes. "
     "Use the current goal and workspace instructions for this turn.\n"
 )
 _CLIPPED = "\n[Excerpt clipped]\n"
+
+
+@dataclass(frozen=True)
+class DialogueRecall:
+    turns: int = 2
+    candidates: int = 96
+    bytes: int = 2048
+    min_score: float = 0.6
+
+    @classmethod
+    def from_config(cls, config: dict) -> DialogueRecall:
+        defaults = cls()
+        values = {}
+        for name, maximum in (("turns", 10), ("candidates", 500), ("bytes", 32768)):
+            key = f"repl_history_recall_{name}"
+            value = config.get(key, getattr(defaults, name))
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise ValueError(f"[wairu.darwin].{key} must be an integer from 0 to {maximum}.")
+            values[name] = value
+        score = config.get("repl_history_recall_min_score", defaults.min_score)
+        if type(score) not in (int, float) or not 0 < score <= 1:
+            raise ValueError("[wairu.darwin].repl_history_recall_min_score must be greater than 0 and at most 1.")
+        return cls(**values, min_score=score)
 
 
 def dialogue_limits(config: dict) -> tuple[int, int]:
@@ -28,7 +57,7 @@ def dialogue_limits(config: dict) -> tuple[int, int]:
 
 
 def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str | None = None,
-                  before_turn: str | None = None) -> list[dict]:
+                  before_turn: str | None = None, offset: int = 0) -> list[dict]:
     """Get the most recent real exchanges, newest first, under the owner's journal scope."""
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
 
@@ -62,6 +91,7 @@ def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str |
                     FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
                     JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
                     WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
+                      AND :lite_session IS NOT NULL
                       AND json_extract(opening.body, '$.llmcore_session_id')=:lite_session
                       AND json_extract(closing.body, '$.session_id')=:lite_session
                       AND json_type(opening.body, '$.background_reply') IS NULL
@@ -70,9 +100,9 @@ def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str |
                 WHERE typeof(prompt)='text' AND length(trim(prompt))>0
                   AND typeof(response)='text' AND length(trim(response))>0
                   AND (:before_turn IS NULL OR position < (SELECT cutoff FROM boundary))
-                ORDER BY position DESC LIMIT :limit
+                ORDER BY position DESC LIMIT :limit OFFSET :offset
             """, {"workspace": workspace, "parent": parent, "darwin": INTERACTIVE_DARWIN_RECORDING,
-                  "lite_session": lite_session, "limit": limit, "before_turn": before_turn}).fetchall()
+                  "lite_session": lite_session, "limit": limit, "before_turn": before_turn, "offset": offset}).fetchall()
             return [dict(row) for row in rows]
     except (FileNotFoundError, UninitializedJournal):
         return []
@@ -86,15 +116,21 @@ def _width(value: str) -> int:
     return len(_json(value).encode("utf-8")) - 2
 
 
-def _excerpt(value: str, budget: int) -> str:
+def _excerpt(value: str, budget: int, focus: int | None = None) -> str:
     if _width(value) <= budget:
         return value
     low, high = 0, min(len(value) - 1, budget)
     chosen = ""
     while low <= high:
         count = (low + high) // 2
-        suffix = count // 2
-        candidate = value[:count - suffix] + _CLIPPED + (value[-suffix:] if suffix else "")
+        if focus is None:
+            suffix = count // 2
+            candidate = value[:count - suffix] + _CLIPPED + (value[-suffix:] if suffix else "")
+        else:
+            start = min(max(focus - count // 2, 0), len(value) - count)
+            candidate = (_CLIPPED if start else "") + value[start:start + count]
+            if start + count < len(value):
+                candidate += _CLIPPED
         if _width(candidate) <= budget:
             chosen, low = candidate, count + 1
         else:
@@ -106,49 +142,95 @@ def _line(row: dict) -> str:
     return _json(row) + "\n"
 
 
-def _clip_latest(row: dict, remaining: int) -> dict | None:
+def _clip_pair(row: dict, remaining: int, terms: re.Pattern | None) -> dict | None:
     budget = remaining - len(_line({**row, "user": "", "assistant": ""}).encode("utf-8"))
-    if budget < 2 * (_width(_CLIPPED) + 1):
+    if budget < (4 if terms else 2) * (_width(_CLIPPED) + 1):
         return None
     prompt = row["user"]
     reply = row["assistant"]
     prompt_allowance = min(_width(prompt), max(budget // 2, budget - _width(reply)))
     reply_allowance = budget - prompt_allowance
-    return {**row, "user": _excerpt(prompt, prompt_allowance), "assistant": _excerpt(reply, reply_allowance)}
+    focus_prompt = terms.search(prompt) if terms else None
+    focus_reply = terms.search(reply) if terms else None
+    return {**row, "user": _excerpt(prompt, prompt_allowance, focus_prompt.start() if focus_prompt else None),
+            "assistant": _excerpt(reply, reply_allowance, focus_reply.start() if focus_reply else None)}
 
 
-def capture_dialogue(journal, workspace, parent, lite_session, client, *, turns: int, byte_limit: int) -> dict | None:
-    if not turns or not byte_limit:
-        return None
-    remaining = byte_limit - len(_DIALOGUE_HEADER.encode("utf-8"))
+def _pack_dialogue(candidates, client, remaining, *, recall_terms=None, max_pairs=None):
     context = []
     omitted = 0
-    for candidate in read_dialogue(journal, workspace, parent, limit=turns, lite_session=lite_session):
+    for candidate in candidates:
         prompt, reply = candidate["prompt"], candidate["response"]
         if not approval_evidence_allowed(client, prompt, reply):
             omitted += 1
             continue
         entry = {"turn_id": candidate["turn_id"], "engine": candidate["engine"], "sequence": candidate["sequence"]}
+        if recall_terms is not None:
+            entry["selection"] = "lexical"
+            entry["relevance"] = candidate["relevance"]
         row = {**entry, "user": prompt, "assistant": reply}
-        for key in ("verification", "outcome"):
+        for key in ("verification", "outcome", "answered_at"):
             if value := candidate[key]:
                 row[key] = value
         clipped = False
         text = _line(row)
         if len(text.encode("utf-8")) > remaining:
-            if context or (row := _clip_latest(row, remaining)) is None:
+            if context or (row := _clip_pair(row, remaining, recall_terms)) is None:
                 break
             clipped, text = True, _line(row)
         remaining -= len(text.encode("utf-8"))
-        context.append((text, {**entry, "clipped": clipped}))
-        if clipped:
+        context.append((candidate["position"], text, {**entry, "clipped": clipped}))
+        if clipped or len(context) == max_pairs:
             break
+    return context, remaining, omitted
+
+
+def _recall_dialogue(journal, workspace, parent, lite_session, client, *, query, policy, recent, remaining):
+    budget = min(remaining // 2, policy.bytes)
+    if not query or not policy.turns or not policy.candidates or budget <= 0:
+        return [], 0, 0
+    try:
+        from semantiscan.memory.lexical import memory_lexical_score, memory_query_words
+    except ImportError:
+        return [], 0, 0
+    words = memory_query_words(query)
+    if len(words) < 2:
+        return [], 0, 0
+    older = read_dialogue(journal, workspace, parent, limit=policy.candidates, lite_session=lite_session, offset=recent)
+    ranked = [
+        (score, candidate) for candidate in older
+        if (score := memory_lexical_score(words, candidate["response"], candidate["prompt"])) >= policy.min_score
+    ]
+    ranked.sort(key=lambda match: (match[0], match[1]["position"]), reverse=True)
+    terms = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, words)) + r")(?!\w)", re.IGNORECASE)
+    context, left, omitted = _pack_dialogue(
+        ({**candidate, "relevance": round(score, 4)} for score, candidate in ranked),
+        client, budget, recall_terms=terms, max_pairs=policy.turns,
+    )
+    return context, budget - left, omitted
+
+
+def capture_dialogue(journal, workspace, parent, lite_session, client, *, turns: int, byte_limit: int,
+                     query: str = "", recall: DialogueRecall | None = None) -> dict | None:
+    if not turns or not byte_limit:
+        return None
+    remaining = byte_limit - len(_DIALOGUE_HEADER.encode("utf-8"))
+    recent = read_dialogue(journal, workspace, parent, limit=turns, lite_session=lite_session)
+    older, recalled_bytes, older_omitted = [], 0, 0
+    if len(recent) == turns and recall is not None:
+        older, recalled_bytes, older_omitted = _recall_dialogue(
+            journal, workspace, parent, lite_session, client, query=query, policy=recall, recent=turns,
+            remaining=remaining,
+        )
+    context, _, omitted = _pack_dialogue(recent, client, remaining - recalled_bytes)
+    omitted += older_omitted
+    context = sorted([*older, *context], key=lambda row: row[0])
     if not context and not omitted:
         return None
     return {
         "version": 1,
-        "text": _DIALOGUE_HEADER + "".join(text for text, _ in reversed(context)) if context else "",
-        "sources": [source for _, source in reversed(context)],
+        "text": _DIALOGUE_HEADER + "".join(text for _, text, _ in context) if context else "",
+        "sources": [source for _, _, source in context],
         "omitted_sensitive_pairs": omitted,
     }
 

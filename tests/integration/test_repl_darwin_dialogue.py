@@ -302,3 +302,80 @@ main()
             assert peer.process.wait(timeout=15) == 0
         assert not provider.failures and baseline_calls == 2
 
+
+def test_older_dialogue_is_recalled_on_both_engines(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("semantiscan.memory.lexical")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    parent = "dialogue-lexical-recall"
+    provider = Script()
+    request = ""
+    responses = {
+        "Record the Kepler retry ceiling.": "Kepler retry ceiling is 713 ms.",
+        "Record the Triton batch quota.": "Triton batch quota is 29 items.",
+        "Name a suitable color for navigation.": "Use blue for navigation.",
+        "What was the Kepler retry ceiling?": "The Kepler setting was 713 ms.",
+        "What was the Triton batch quota?": "The Triton setting was 29 items.",
+    }
+    recall_requests = tuple(responses)[-2:]
+
+    def answer(body):
+        text = "\n".join(str(message.get("content") or "") for message in body["messages"])
+        if "strategic planning agent" in text:
+            return "1. Inspect the question.\n2. Answer it."
+        assert request in text
+        if request == recall_requests[0]:
+            assert text.count(responses["Record the Kepler retry ceiling."]) == 1
+            assert responses["Name a suitable color for navigation."] in text
+            assert responses["Record the Triton batch quota."] not in text
+        elif request == recall_requests[1]:
+            assert text.count(responses["Record the Triton batch quota."]) == 1
+            assert responses["Record the Kepler retry ceiling."] not in text
+        return responses[request] if request == recall_requests[1] else f"Final Answer: {responses[request]}"
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("repl_record_turns = true\nrepl_history_turns = 1\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(profile),
+                   "run", "--tui-backend", "avui", "--session", parent]
+
+        def exchange(peer, prompt, engine):
+            nonlocal request
+            request = prompt
+            peer.send(prompt.encode() + b"\r")
+            peer.terminal(responses[prompt].encode())
+            while time.monotonic() < peer.deadline and peer.process.poll() is None:
+                latest = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                if latest and latest[0]["engine"] == engine and latest[0]["response"] == responses[prompt]:
+                    return latest[0]["turn_id"]
+                time.sleep(0.05)
+            pytest.fail(f"The {engine} reply did not settle")
+
+        with Peer([*command, "--engine", "darwin"], env, workspace, 180, tmp_path / "darwin.log") as peer:
+            peer.terminal(b"Enter sends")
+            earlier = [exchange(peer, prompt, "darwin") for prompt in tuple(responses)[:-2]]
+            darwin = exchange(peer, recall_requests[0], "darwin")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        with Peer([*command, "--engine", "lite", "--record-turns"], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
+                  tmp_path / "lite.log") as peer:
+            peer.terminal(b"Enter sends")
+            lite = exchange(peer, recall_requests[1], "lite")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+        for turn, selected in ((darwin, earlier[0]), (lite, earlier[1])):
+            shown = invoke(workspace, env, profile, "turn", "show", turn)
+            assert shown.returncode == 0, shown.stderr
+            metadata = json.loads(shown.stdout)["prior_dialogue"]
+            assert [row["turn_id"] for row in metadata["sources"] if row.get("selection") == "lexical"] == [selected]
+        assert not provider.failures
+

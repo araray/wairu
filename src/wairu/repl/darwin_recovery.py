@@ -7,6 +7,7 @@ from pathlib import Path
 from wairu.sessions.compiler_feedback import DEFAULT_COMPILER_PREFIX_BYTES, MAX_COMPILER_PREFIX_BYTES
 from wairu.sessions.darwin_check import DarwinCompletionCheck
 from wairu.sessions.darwin_dialogue import (
+    DialogueRecall,
     bind_dialogue,
     capture_dialogue,
     dialogue_limits,
@@ -111,6 +112,7 @@ async def start_recorded_darwin(
 ) -> str:
     cfg = session._wairu_config_section("darwin")
     history_turns, history_bytes = dialogue_limits(cfg)
+    history_recall = DialogueRecall.from_config(cfg)
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {})}
     share_reviews = cfg.get("repl_share_approvals", False)
@@ -170,7 +172,7 @@ async def start_recorded_darwin(
         writer = recording.writer
         dialogue = await asyncio.to_thread(
             capture_dialogue, writer.journal, writer.workspace, writer.parent, session.llmcore_session_id, session._llmcore,
-            turns=history_turns, byte_limit=history_bytes,
+            turns=history_turns, byte_limit=history_bytes, query=display_prompt or prompt, recall=history_recall,
         )
         if (dialogue and dialogue["text"]
                 and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):

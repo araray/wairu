@@ -9,7 +9,8 @@ def test_dialogue_retains_both_ends_under_a_utf8_budget(monkeypatch):
     client = SimpleNamespace(config={})
     secret = "redaction-fixture-Q26Z"
     monkeypatch.setenv("DIALOGUE_FIXTURE_TOKEN", secret)
-    base = {"engine": "lite", "sequence": 4, "verification": "failed", "outcome": "incomplete"}
+    base = {"engine": "lite", "sequence": 4, "verification": "failed", "outcome": "incomplete",
+            "answered_at": "2026-12-01T10:46:00Z", "position": 3}
     rows = [
         dict(base, turn_id="secret", prompt=f"previous {secret}", response="Do not repeat this."),
         dict(base, turn_id="latest", prompt='front-user\n' + '"猫' * 400 + 'end-user',
@@ -26,3 +27,39 @@ def test_dialogue_retains_both_ends_under_a_utf8_budget(monkeypatch):
     assert secret not in context and "Earlier answer" not in context
     with pytest.raises(ValueError, match="dialogue changed"):
         darwin_dialogue.validate_dialogue(receipt, context.replace("front-user", "edit--user"))
+
+
+def test_query_recalls_a_relevant_older_passage_within_the_same_byte_limit(monkeypatch):
+    pytest.importorskip("semantiscan.memory.lexical")
+    client = SimpleNamespace(config={})
+    secret = "token-fixture-038B7"
+    monkeypatch.setenv("DIALOGUE_FIXTURE_TOKEN", secret)
+    base = {"engine": "darwin", "sequence": 2, "verification": None, "outcome": "converged",
+            "answered_at": "2026-12-01T10:46:00Z"}
+    recent = [dict(base, position=12, turn_id="last", prompt="Should we rename the chart?", response="Yes, use North.")]
+    older = [
+        dict(base, position=11, turn_id="miss", prompt="Select a ceiling color.", response="Blue."),
+        dict(base, position=9, turn_id="private", prompt="Kepler retry ceiling", response=secret),
+        dict(base, position=8, turn_id="found", prompt="Record the Kepler retry ceiling.",
+             response=("Earlier filler. " * 150 + "Kepler retry ceiling is 713 ms. " + "Later filler. " * 150)),
+    ]
+
+    def read(*args, limit, offset=0, **kwargs):
+        return (recent + older)[offset:offset + limit]
+
+    monkeypatch.setattr(darwin_dialogue, "read_dialogue", read)
+    dialogue = darwin_dialogue.capture_dialogue(
+        None, "workspace", "parent", "lite", client, turns=1, byte_limit=1280,
+        query="What was the Kepler retry ceiling?", recall=darwin_dialogue.DialogueRecall(),
+    )
+    assert len(dialogue["text"].encode("utf-8")) <= 1280
+    assert [source["turn_id"] for source in dialogue["sources"]] == ["found", "last"]
+    assert dialogue["sources"][0]["selection"] == "lexical" and dialogue["sources"][0]["clipped"]
+    assert "713 ms" in dialogue["text"] and "use North" in dialogue["text"]
+    assert secret not in dialogue["text"] and dialogue["omitted_sensitive_pairs"] == 1
+
+    unrelated = darwin_dialogue.capture_dialogue(
+        None, "workspace", "parent", "lite", client, turns=1, byte_limit=1280,
+        query="Which color won?", recall=darwin_dialogue.DialogueRecall(min_score=0.8),
+    )
+    assert [source["turn_id"] for source in unrelated["sources"]] == ["last"]

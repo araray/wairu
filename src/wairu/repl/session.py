@@ -1721,8 +1721,10 @@ class REPLSession:
         if (frozen_dialogue_policy and isinstance(config, dict)
                 and isinstance(settings := config.get("wairu"), dict)
                 and isinstance(darwin := settings.get("darwin"), dict)):
+            from wairu.sessions.darwin_dialogue import DIALOGUE_POLICY_KEYS
+
             wairu = dict(settings)
-            other = {key: value for key, value in darwin.items() if key not in {"repl_history_turns", "repl_history_bytes"}}
+            other = {key: value for key, value in darwin.items() if key not in DIALOGUE_POLICY_KEYS}
             if other:
                 wairu["darwin"] = other
             else:
@@ -1955,7 +1957,7 @@ class REPLSession:
             from wairu.workspace_instructions import capture_workspace_instructions
 
             guidance = (await asyncio.to_thread(capture_workspace_instructions, workspace))["text"] or None
-        prior, dialogue = await self._lite_prior_dialogue(workspace, guidance)
+        prior, dialogue = await self._lite_prior_dialogue(workspace, guidance, draft)
         if prior:
             from wairu.sessions.darwin_dialogue import lite_dialogue_guidance
 
@@ -2037,18 +2039,20 @@ class REPLSession:
             latest_settled_history, default_journal(), str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id,
         )
 
-    async def _lite_prior_dialogue(self, workspace: Path, guidance: str | None) -> tuple[str | None, dict | None]:
-        from wairu.sessions.darwin_dialogue import bind_dialogue, capture_dialogue, dialogue_limits
+    async def _lite_prior_dialogue(self, workspace: Path, guidance: str | None,
+                                   query: str) -> tuple[str | None, dict | None]:
+        from wairu.sessions.darwin_dialogue import DialogueRecall, bind_dialogue, capture_dialogue, dialogue_limits
         from wairu.sessions.tool_dispatch import supports_request_guidance
         from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
-        turns, limit = dialogue_limits(self._wairu_config_section("darwin"))
+        config = self._wairu_config_section("darwin")
+        turns, limit = dialogue_limits(config)
         available = MAX_GUIDANCE_BYTES - (len(guidance.encode("utf-8")) + 2 if guidance else 0)
         if not turns or not limit or available <= 0:
             return None, None
         dialogue = await asyncio.to_thread(
             capture_dialogue, default_journal(), str(workspace), self.session_id, None, self._llmcore,
-            turns=turns, byte_limit=min(limit, available),
+            turns=turns, byte_limit=min(limit, available), query=query, recall=DialogueRecall.from_config(config),
         )
         if dialogue is None:
             return None, None
@@ -2211,7 +2215,7 @@ class REPLSession:
                 )
             if submission is None and not restricted:
                 text, dialogue = await self._lite_prior_dialogue(
-                    Path(receipts.workspace), instruction_options.get("workspace_instructions", {}).get("text"),
+                    Path(receipts.workspace), instruction_options.get("workspace_instructions", {}).get("text"), display_prompt,
                 )
                 if dialogue is not None:
                     instruction_options["prior_dialogue"] = dialogue
@@ -2965,7 +2969,7 @@ class REPLSession:
             from wairu.sessions.darwin_dialogue import lite_dialogue_guidance
 
             try:
-                prior, _ = await self._lite_prior_dialogue(Path.cwd().resolve(), request_guidance)
+                prior, _ = await self._lite_prior_dialogue(Path.cwd().resolve(), request_guidance, user_message)
                 if prior:
                     request_guidance = lite_dialogue_guidance(request_guidance, prior)
             except ValueError as exc:

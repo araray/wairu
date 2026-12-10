@@ -13216,6 +13216,10 @@ records the unknown outcome and releases the conversation for new prompts.
 repl_record_turns = true
 # repl_history_turns = 6
 # repl_history_bytes = 8192
+# repl_history_recall_turns = 2
+# repl_history_recall_candidates = 96
+# repl_history_recall_bytes = 2048
+# repl_history_recall_min_score = 0.6
 # repl_stream_native_decisions = true
 # repl_stream_decision_bytes = 2097152
 # repl_share_approvals = true
@@ -13248,6 +13252,13 @@ this context on new turns. Recovery keeps the original context.
 `wairu turn show TURN_ID` reports source turn IDs, bytes and clipping
 for recorded turns. `/export-md` includes the settled exchanges when
 you reopen the conversation.
+
+On installations with Semantiscan, a question with distinctive terms
+can recover older exchanges outside the recent window. Include the
+project name, option or setting you want to recall. `turn show` marks
+each lexical match and reports its relevance, source turn and closing
+sequence. Set `repl_history_recall_turns = 0` to keep recent dialogue
+only. This recall runs locally and uses the same conversation scope.
 
 If the terminal stopped with a native file edit open for review,
 `/resume-turn` reopens the same proposal without a model request.

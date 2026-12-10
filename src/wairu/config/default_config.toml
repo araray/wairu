@@ -188,6 +188,11 @@ repl_record_turns = false
 # Set either value to zero to disable this context on new turns.
 repl_history_turns = 6
 repl_history_bytes = 8192
+# Use Semantiscan lexical recall for older settled dialogue. Zero disables the corresponding allowance.
+# repl_history_recall_turns = 2
+# repl_history_recall_candidates = 96
+# repl_history_recall_bytes = 2048
+# repl_history_recall_min_score = 0.6
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
 # Pin the corrected path and diff before reviewing an unambiguous local edit.
