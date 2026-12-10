@@ -3008,7 +3008,9 @@ snapshot per check. Grants still use the scheduler's write transaction.
 Set `journal_append_batch_size` under `[wairu.subagents]` to commit
 several ready Swarm journal events together. The default is `1`.
 Each event still checks its stream revision and any dispatch or effect
-authorization before the transaction commits.
+authorization before the transaction commits. A value above `1` also
+groups worker starts from the same roster. A worker gets its original
+ordinal and deadline and can send only after its start commits.
 
 Set `provider_checkpoint_batch_size` under the same table to share
 transactions for in-progress provider diagnostics. The default is
