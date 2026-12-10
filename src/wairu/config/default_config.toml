@@ -175,6 +175,10 @@ headless_max_iterations = 10
 # rejected tool calls. The guidance never authorizes or runs a corrected call.
 tool_argument_feedback = true
 
+# A progress-only circuit break can spend the remaining budget on terminal
+# synthesis. Required verification still runs before publishing the answer.
+headless_synthesis_on_progress_stall = true
+
 # Bypass llmcore's internal VALIDATE safety phase for Darwin tool calls
 # (default true).  Wairu governs its plugin tools at the bridged handler —
 # HITL approval, moderation, the persona allowlist, and pre/post-tool hooks —

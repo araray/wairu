@@ -136,6 +136,7 @@ async def run_headless_darwin_turn(
     required_check: DarwinCompletionCheck | None = None,
     recording: DarwinRecording | None = None,
     tool_argument_feedback: bool = True,
+    synthesis_on_progress_stall: bool = True,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -422,6 +423,7 @@ async def run_headless_darwin_turn(
         pin_route=pin_route,
         usage=usage,
         before_publish=verify_before_publish if required_check is not None or recording is not None else None,
+        synthesis_on_progress_stall=synthesis_on_progress_stall,
     )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:

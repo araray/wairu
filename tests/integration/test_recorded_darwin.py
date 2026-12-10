@@ -6,6 +6,8 @@ import sys
 import time
 from threading import Event
 
+import pytest
+
 from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script
 
@@ -49,6 +51,77 @@ headless_max_iterations = 6
 headless_max_model_attempts = 12
 """)
     return env, profile
+
+
+@pytest.mark.parametrize("mode", ["enabled", "disabled", "cap"])
+def test_recorded_darwin_finalizes_progress_stall_within_the_original_limits(tmp_path, mode):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "draft.txt"
+    target.write_text("BEFORE\n")
+    count = tmp_path / "checks"
+    verifier = tmp_path / "verify.py"
+    verifier.write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(count)!r}).open('a') as f: print('verified', file=f)\n"
+        "assert Path('draft.txt').read_text() == 'AFTER\\n'\n"
+    )
+    trace = tmp_path / "stall.trace.jsonl"
+    provider = Script()
+    observed = []
+
+    def answer(body):
+        messages = json.dumps(body)
+        if "strategic planning agent" in messages:
+            return "1. Patch the fixture.\n2. Confirm the fixture."
+        if "progress_stall_finalized" in messages:
+            observed.append("finalize")
+            assert "AFTER" in messages
+            assert all(tool["function"]["name"] in {"finish", "final_answer"} for tool in body.get("tools", []))
+            return "The saved patch restored the fixture."
+        if not observed:
+            observed.append("patch")
+            return "patch", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        observed.append("read")
+        return "read", "read_file_lines", {"path": target.name, "offset": 1, "limit": 1}
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        settings = profile.read_text()
+        if mode == "cap":
+            settings = settings.replace("headless_max_model_attempts = 12", "headless_max_model_attempts = 4")
+        if mode == "disabled":
+            settings += "\nheadless_synthesis_on_progress_stall = false\n"
+        profile.write_text(settings + "\n[agents.circuit_breaker]\nprogress_stall_threshold = 1\n")
+        result = invoke(
+            workspace, env, profile, "--engine", "darwin", "--record-turn", "--output-format", "json",
+            "--allowed-tools", "patch_file,run_command", "--require-check", f"{sys.executable} -B ../verify.py",
+            "--trace-file", str(trace), "-p", "Repair and verify the fixture.",
+        )
+        payload = json.loads(result.stdout)
+        assert target.read_text() == "AFTER\n"
+        assert len(payload["native_effects"]) == 1
+        assert not provider.failures
+        if mode != "enabled":
+            assert result.returncode != 0 and not count.exists()
+            assert observed == ["patch", "read", "read"]
+            assert payload["termination_reason"] == ("circuit_breaker" if mode == "disabled" else "model_attempt_limit")
+            assert payload["usage"]["model_attempts"] == len(provider.requests) == 4
+            return
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert observed == ["patch", "read", "read", "finalize"]
+        assert payload["termination_reason"] == "progress_stall_finalized" and payload["terminal_mode"] == "forced"
+        assert payload["iterations"] == 3
+        assert payload["required_check"]["status"] == "passed"
+        assert payload["usage"]["model_attempts"] == len(provider.requests) == 5
+        assert count.read_text() == "verified\n"
+
+    profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+    replay = invoke(workspace, env, profile, "--resume-turn", payload["turn_id"], "--output-format", "json")
+    assert replay.returncode == 0 and json.loads(replay.stdout) == payload
+    assert count.read_text() == "verified\n"
 
 
 def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_path):

@@ -2230,6 +2230,9 @@ async def _run_headless_darwin(
     skip_validation = _as_bool(darwin_config.get("skip_validation"), default=True)
     try:
         argument_feedback = tool_argument_feedback_enabled(darwin_config)
+        stall_synthesis = darwin_config.get("headless_synthesis_on_progress_stall", True)
+        if type(stall_synthesis) is not bool:
+            raise ValueError("[wairu.darwin].headless_synthesis_on_progress_stall must be a boolean.")
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return True, EXIT_FATAL
@@ -2269,6 +2272,7 @@ async def _run_headless_darwin(
                 pin_route=pin_route,
                 limits=limits,
                 tool_argument_feedback=argument_feedback,
+                synthesis_on_progress_stall=stall_synthesis,
                 claim_interrupt=claim_interrupt,
                 **({"initial_context": initial_context} if initial_context else {}),
                 **({"inline_images": attachments} if attachments else {}),

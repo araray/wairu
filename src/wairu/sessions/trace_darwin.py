@@ -18,7 +18,8 @@ HOST_STOP_MESSAGES = {
 
 _STATUSES = frozenset({"in_progress", "complete", "stopped", "max_iterations", "circuit_breaker_tripped", "error", "other"})
 _PHASES = frozenset({"perceive", "plan", "think", "validate", "act", "observe", "reflect", "update", "finalize", "complete", "error", "other"})
-_REASONS = frozenset({"finish_tool", "final_answer_text", "forced_finalize", "synthesis_fallback", "plan_complete",
+_REASONS = frozenset({"finish_tool", "final_answer_text", "forced_finalize", "synthesis_fallback",
+                      "progress_stall_finalized", "plan_complete",
                       "update_stopped", "human_approval_required", "circuit_breaker", "max_iterations", "error", "other"})
 _LIMIT = 128
 _MAX_NUMBER = 2**53 - 1

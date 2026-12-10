@@ -420,6 +420,7 @@ _TERMINAL_MODE_BY_REASON: dict[str, str] = {
     # The cycle forced an answer at the budget edge — an answer EXISTS.
     "forced_finalize": "forced",
     "synthesis_fallback": "forced",
+    "progress_stall_finalized": "forced",
     "max_iterations": "forced",
     # Hard error aborted the run.
     "error": "error",
@@ -770,6 +771,7 @@ async def stream_cognitive_updates(
     pin_route: bool = False,
     usage: DarwinUsage | None = None,
     before_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    synthesis_on_progress_stall: bool | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -798,6 +800,8 @@ async def stream_cognitive_updates(
         pin_route: Require the selected provider and model even with default effort.
         usage: Optional collector for provider attempts made in this stream.
         before_publish: Optional host work to run at the completed update boundary.
+        synthesis_on_progress_stall: Optional per-run override of the engine's
+            terminal synthesis policy for progress stalls.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -836,6 +840,14 @@ async def stream_cognitive_updates(
         "skip_validation": skip_validation,
     }
     agents_config = getattr(single_agent, "_agents_config", None)
+    if (synthesis_on_progress_stall is not None
+            and getattr(cycle, "supports_progress_stall_finalization", False) is True):
+        from llmcore.config.agents_config import AgentsConfig
+
+        base = agents_config or getattr(cycle, "agents_config", None)
+        base = base if isinstance(base, AgentsConfig) else AgentsConfig()
+        convergence = base.convergence.model_copy(update={"synthesis_on_progress_stall": synthesis_on_progress_stall})
+        agents_config = base.model_copy(update={"convergence": convergence})
     if agents_config is not None:
         kwargs["agents_config"] = agents_config
 
