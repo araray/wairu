@@ -176,6 +176,28 @@ def test_resolver_preserves_environment_and_rejects_changed_destination(vault, m
     assert len(vault.reads) == reads
 
 
+def test_an_openai_compatible_gateway_keeps_its_own_credential(vault, monkeypatch):
+    def create(*, provider_api_key_resolver=None):
+        raise AssertionError("Only the credential callback is being tested")
+
+    settings = {"base_url": "https://gateway.example/v1"}
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai")
+    binding = credentials._binding("work", "openai", settings)
+    vault.put(binding, "fixture-gateway")
+    resolve = credentials.llmcore_credential_options(create)["provider_api_key_resolver"]
+    assert resolve("work", "openai", settings) == "fixture-gateway"
+    assert resolve("work", "openai", {**settings, "api_key_env_var": "OPENAI_API_KEY"}) is None
+
+
+def test_typed_compatible_alias_uses_the_vendors_default_destination(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai")
+    alias = credentials._binding("fast", "groq", {})
+    assert alias == credentials._binding("fast", "groq", {"base_url": "https://api.groq.com/openai/v1"})
+    assert alias.env_names == ("FAST_API_KEY", "GROQ_API_KEY")
+    assert credentials._binding("openai", "groq", {}).env_names == ("GROQ_API_KEY",)
+    assert credentials._binding("fast", "groq", {"api_key_env_var": "GROQ_WORK_KEY"}).env_names == ("GROQ_WORK_KEY",)
+
+
 @pytest.mark.parametrize("startup_fails", [False, True])
 async def test_terminal_key_store_is_shared_until_the_launcher_exits(monkeypatch, startup_fails):
     from wairu.cli.commands import run

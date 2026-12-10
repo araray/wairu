@@ -166,7 +166,11 @@ def _origin(url: str) -> str:
 
 
 def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> _Binding:
+    from llmcore.providers.manager import PROVIDER_MAP
+
     kind = _ALIASES.get(provider_type, provider_type)
+    if kind == "openai" and instance in _OPENAI_COMPATIBLE:
+        kind = instance
     managed_compatible = kind == "vllm" and settings.get("wairu_auth") == "key"
     provider = _Provider("", ()) if managed_compatible else _PROVIDERS.get(kind)
     if not _INSTANCE.fullmatch(instance) or provider is None:
@@ -179,16 +183,12 @@ def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> 
     # Gemini's SDK configures a Gemini API override via environment only.
     if kind == "gemini":
         url = None
-    if not url and kind == "openai" and instance in _OPENAI_COMPATIBLE:
-        url = _PROVIDERS[instance].url
     if provider.url_env and not url:
         override = os.getenv(provider.url_env)
         if override and kind != "gemini":
             raise CredentialError("Set an explicit HTTPS base URL when the provider's endpoint is overridden in the environment.")
         url = override
     if not url:
-        if kind in _OPENAI_COMPATIBLE and instance != kind:
-            raise CredentialError("Set an explicit HTTPS base URL for this compatible provider instance.")
         if kind == "zai" and str(settings.get("region", "")).lower() == "china":
             url = "https://open.bigmodel.cn/api/paas/v4"
         else:
@@ -205,12 +205,12 @@ def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> 
     env_names = provider.env
     if kind == "kimi" and "api.kimi.com" in url:
         env_names = ("KIMI_API_KEY",)
-    if kind == "openai" and instance in _OPENAI_COMPATIBLE:
-        env_names = _PROVIDERS[instance].env
+    if kind == "openai" and instance != "openai" and urlsplit(url).hostname != "api.openai.com":
+        env_names = ()
     fallback = settings.get("api_key_env_var")
     if isinstance(fallback, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fallback):
-        env_names = (fallback, *env_names)
-    elif not managed_compatible and instance != provider_type and "-" not in instance:
+        env_names = (fallback,) if kind in _OPENAI_COMPATIBLE else (fallback, *env_names)
+    elif not managed_compatible and instance != provider_type and instance not in PROVIDER_MAP and "-" not in instance:
         env_names = (instance.upper() + "_API_KEY", *env_names)
     digest = hashlib.sha256(json.dumps([instance, provider_type, urls]).encode()).hexdigest()
     return _Binding(instance, provider_type, digest, origins, tuple(dict.fromkeys(env_names)))
