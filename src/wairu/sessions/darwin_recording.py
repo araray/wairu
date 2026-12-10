@@ -147,6 +147,12 @@ class DarwinRecording:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
             if FlyDarwinRoute.from_extra(body) is None:
                 raise ValueError("The Darwin turn has no saved route.")
+            if "dialogue_lookup" in body:
+                from wairu.sessions.dialogue_lookup import DialogueLookupPolicy
+
+                if self.writer.category != INTERACTIVE_DARWIN_RECORDING:
+                    raise ValueError("Dialogue lookup requires a recorded interactive Darwin turn.")
+                DialogueLookupPolicy.from_record(body["dialogue_lookup"])
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
@@ -326,6 +332,8 @@ class DarwinRecording:
             ) else None,
             "pending_verifier": self.extra.get("pending_verifier", False),
             **({"prior_dialogue": dialogue_metadata(dialogue)} if (dialogue := self.opening.get("prior_dialogue")) else {}),
+            **({"dialogue_lookup": {key: lookup[key] for key in ("candidates", "limit", "bytes")}}
+               if (lookup := self.opening.get("dialogue_lookup")) else {}),
             **({"pending_approval": {"tool": approval["act"]["action"]["name"],
                                     "decision": approval["decision"]}}
                if (approval := self.extra.get("pending_approval")) else {}),

@@ -79,23 +79,17 @@ def _pending_coordination(recording, name):
     return None
 
 
-def _register_coordination(session, manager, source, scope, **handler_options) -> str | None:
+def _register_repl_tool(session, manager, definition, **handler_options) -> str | None:
     from wairu.sessions.darwin_stream import darwin_tool_metadata, upsert_darwin_tool
     from wairu.sessions.tool_dispatch import convert_tools_to_llmcore
 
-    if scope is None or source is None or source.recorded_scope() != scope:
-        return None
-    definitions = source.get_tool_definitions()
-    if not definitions:
-        return None
-    [definition] = definitions
     allowed = getattr(session._active_persona, "tool_allow", None)
     if allowed is not None and definition.name not in allowed:
         return None
     registry = getattr(manager, "_tool_manager", None)
     if not callable(getattr(registry, "restrict_tool_catalog", None)):
-        raise ValueError("The installed llmcore cannot scope Darwin coordination tools.")
-    [tool] = convert_tools_to_llmcore(definitions)
+        raise ValueError("The installed llmcore cannot scope Darwin tools to the recorded turn.")
+    [tool] = convert_tools_to_llmcore([definition])
     if not upsert_darwin_tool(
         registry, tool, f"wairu.repl.{session.session_id}.{definition.name}",
         session._make_repl_darwin_tool_handler(definition, **handler_options),
@@ -103,6 +97,15 @@ def _register_coordination(session, manager, source, scope, **handler_options) -
     ):
         raise ValueError(f"{definition.name} could not be registered for this Darwin turn.")
     return definition.name
+
+
+def _register_coordination(session, manager, source, scope, **handler_options) -> str | None:
+    if scope is None or source is None or source.recorded_scope() != scope:
+        return None
+    if definitions := source.get_tool_definitions():
+        [definition] = definitions
+        return _register_repl_tool(session, manager, definition, **handler_options)
+    return None
 
 
 async def start_recorded_darwin(
@@ -179,6 +182,14 @@ async def start_recorded_darwin(
             raise ValueError("The installed llmcore cannot carry prior dialogue into recorded Darwin decisions.")
         if dialogue is not None:
             context, dialogue = bind_dialogue(context, dialogue)
+        lookup = None
+        if history_turns and history_bytes:
+            from wairu.sessions.dialogue_lookup import lookup_admission
+
+            lookup = await asyncio.to_thread(
+                lookup_admission, writer.journal, writer.workspace, writer.parent,
+                session.llmcore_session_id, session._wairu_config_section("history"),
+            )
         source = _live_council(session)
         council_scope = source.recorded_scope() if source is not None and source.remaining_calls else None
         swarm = getattr(session, "_swarm", None)
@@ -197,6 +208,7 @@ async def start_recorded_darwin(
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
             **({"verify_after_edits": paths} if paths else {}),
             **({"prior_dialogue": dialogue} if dialogue is not None else {}),
+            **({"dialogue_lookup": lookup} if lookup is not None else {}),
             **({"private_council_scope": council_scope} if council_scope else {}),
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
         }, route, limits.timeout_seconds if limits else None, version=version)
@@ -298,6 +310,20 @@ async def _drive(session, manager, recording, route, check) -> str:
             session, manager, swarm, swarm_scope, swarm=DarwinSwarm(swarm, route), coordination_replay=swarm_replay,
         )
         coordination = {name for name in (council_name, swarm_name) if name is not None}
+        admitted_tools = set(coordination)
+        if lookup := opening.get("dialogue_lookup"):
+            from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL, dialogue_lookup_definition
+
+            if any(tool.name == DIALOGUE_LOOKUP_TOOL for tool in tools):
+                raise ValueError("A plugin conflicts with the admitted conversation reader.")
+
+            writer = recording.writer
+            definition = dialogue_lookup_definition(
+                writer.journal, writer.workspace, writer.parent, before_turn=writer.id,
+                client=session._llmcore, admission=lookup,
+            )
+            if name := _register_repl_tool(session, manager, definition):
+                admitted_tools.add(name)
         reviewed_coordination = tuple(name for name, reviewed in (
             (council_name, council_name is not None and not council_scope["automatic"]), (swarm_name, True),
         ) if name is not None and reviewed)
@@ -311,7 +337,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 llmcore=session._llmcore, session_id=recording.session_id, prompt=opening["prompt"],
                 provider=route.provider, model=route.model, tools=tools, initial_context=opening["context"],
                 effort=opening["effort"], listed_effort=opening["listed_effort"], pin_route=True,
-                persona_tool_allow=session._darwin_tool_allow(manager, coordination=coordination),
+                persona_tool_allow=session._darwin_tool_allow(manager, admitted_tools=admitted_tools),
                 required_check=check, limits=limits, trace=trace, recording=recording,
                 interactive=DarwinInteractiveHost(
                     manager, session._show_darwin_update, session._darwin_usage_tally,

@@ -1326,6 +1326,15 @@ class CodingReceipts(JournalWriter):
                 if version not in _INTERACTIVE_VERSIONS or "background_reply" in body:
                     raise ValueError("Prior dialogue requires an interactive operator turn")
                 validate_dialogue(body["prior_dialogue"], body["options"].get("request_guidance"))
+            if "dialogue_lookup" in body:
+                from wairu.sessions.dialogue_lookup import DialogueLookupPolicy
+
+                if (version not in _INTERACTIVE_VERSIONS or "background_reply" in body
+                        or {"submission_id", "participant_guidance", "plan_policy", "spec_workflow_scope"} & body.keys()):
+                    raise ValueError("Dialogue lookup requires a direct recorded operator turn.")
+                DialogueLookupPolicy.from_record(body["dialogue_lookup"])
+                if body["dialogue_lookup"]["lite_session"] != body["llmcore_session_id"]:
+                    raise ValueError("The admitted dialogue lookup belongs to another native session.")
             self.opened = body
         elif kind == HEADLESS_PROMPT_EVENT:
             if (not self.opened.get("headless_prompt_version") or self.headless_prompt is not None
@@ -4846,6 +4855,8 @@ class CodingReceipts(JournalWriter):
             **({"memory_recall": recall} if recall is not None else {}),
             **({"memory_recall_status": recall_status} if recall_status else {}),
             **({"prior_dialogue": dialogue_metadata(dialogue)} if (dialogue := self.opened.get("prior_dialogue")) else {}),
+            **({"dialogue_lookup": {key: lookup[key] for key in ("candidates", "limit", "bytes")}}
+               if (lookup := self.opened.get("dialogue_lookup")) else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
             **{key: self.opened[key] for key in ("plan_policy", "accepted_plan") if key in self.opened},

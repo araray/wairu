@@ -129,6 +129,29 @@ def turn_text(
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("dialogue")
+def turn_dialogue(
+    session: str = typer.Argument(..., help="Conversation ID in the current workspace."),
+    query: str = typer.Argument("", help="Optional literal phrase."),
+    before: str | None = typer.Option(None, "--before", help="The next_before turn ID from a previous page."),
+    turn_id: str | None = typer.Option(None, "--turn", help="Read one exact turn."),
+    limit: int = typer.Option(4, min=1, max=20, help="Maximum results in this page."),
+    scan: int = typer.Option(96, min=1, max=500, help="Maximum settled exchanges examined per page."),
+    max_bytes: int = typer.Option(4096, "--max-bytes", min=1024, max=32768, help="Maximum encoded exchange bytes."),
+) -> None:
+    """Search or page settled interactive exchanges in the current conversation."""
+    from wairu.sessions.dialogue_lookup import DialogueLookupPolicy, lookup_dialogue
+
+    try:
+        page = lookup_dialogue(
+            default_journal(), str(Path.cwd().resolve()), session, query=query, older_than=before, turn_id=turn_id,
+            policy=DialogueLookupPolicy(scan, limit, max_bytes),
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(page, ensure_ascii=False))
+
+
 @app.command("show")
 def show_turn(turn_id: str, events: bool = False) -> None:
     """Show committed call states. Include private prompt and tool content with --events."""

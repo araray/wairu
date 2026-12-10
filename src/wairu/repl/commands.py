@@ -998,7 +998,8 @@ class REPLCommandHandler:
             console.print(Text(message))
         return True
 
-    @command("history", help="Show conversation history")
+    @command("history", options=("browse", "find", "older", "read"),
+             help="Show history, browse settled exchanges, search with /history find PHRASE, or read a turn by ID")
     async def _cmd_history(self, args: str) -> bool:
         """Show conversation history (transcript), falling back to command history.
 
@@ -1008,6 +1009,9 @@ class REPLCommandHandler:
         from rich.markup import escape
 
         from wairu.sessions.tool_outcomes import recorded_reply_notices
+
+        if args.strip():
+            return await self._lookup_history(args)
 
         get_transcript = getattr(self.session, "get_transcript", None)
         transcript = get_transcript() if callable(get_transcript) else []
@@ -1048,6 +1052,46 @@ class REPLCommandHandler:
                 console.print(f"[red]Failed to read history: {e}[/red]")
         else:
             console.print("[dim]No history file yet[/dim]")
+        return True
+
+    async def _lookup_history(self, args: str) -> bool:
+        from wairu.sessions.dialogue_lookup import lookup_dialogue
+        from wairu.sessions.journal import default_journal
+
+        try:
+            action, *tokens = shlex.split(args)
+            before = turn_id = None
+            if action in {"read", "older"} and tokens:
+                reference = tokens.pop(0)
+                if action == "read":
+                    turn_id = reference
+                else:
+                    before = reference
+            elif action == "browse" and not tokens:
+                pass
+            elif action != "find" or not tokens:
+                raise ValueError("Use /history browse, /history find PHRASE, /history read TURN [PHRASE], "
+                                 "or /history older TURN [PHRASE].")
+            page = await asyncio.to_thread(
+                lookup_dialogue, default_journal(), str(Path.cwd().resolve()), self.session.session_id,
+                client=self.session._llmcore, query=" ".join(tokens), older_than=before, turn_id=turn_id,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return True
+        for exchange in page["exchanges"]:
+            title = f"{exchange['engine']} · {exchange['answered_at']} · {exchange['turn_id']}"
+            console.print(Text(title, style="bold"))
+            for role, label in (("user", "User"), ("assistant", "Assistant")):
+                safe = _escape_terminal_controls(exchange[role])
+                console.print(Text(f"{label}\n{safe}"))
+        if not page["exchanges"]:
+            console.print(Text("No matching settled exchanges in this page.", style="dim"))
+        if omitted := page["omitted_sensitive"]:
+            console.print(Text(f"Credential filtering omitted {omitted} exchanges.", style="dim"))
+        if cursor := page["next_before"]:
+            suffix = f" {shlex.quote(' '.join(tokens))}" if tokens else ""
+            console.print(Text(f"Earlier page · /history older {cursor}{suffix}", style="dim"))
         return True
 
     @command("session", options=("export", "--redacted", "--redact-file"),

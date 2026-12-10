@@ -379,3 +379,131 @@ def test_older_dialogue_is_recalled_on_both_engines(tmp_path, monkeypatch):
             assert [row["turn_id"] for row in metadata["sources"] if row.get("selection") == "lexical"] == [selected]
         assert not provider.failures
 
+
+def test_native_conversation_lookup_and_owner_commands(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    parent = "dialogue-tool"
+    origin = "Remember the two release references."
+    first = "Release references are NORTH-391 and SOUTH-828."
+    filler = "Answer with an unrelated line."
+    unrelated = "Blue is a suitable color."
+    vague = "What did we settle earlier?"
+    later = "What was the other result?"
+    darwin_answer = "We selected NORTH-391."
+    lite_answer = "The other result is SOUTH-828."
+    provider = Script()
+    stage = ""
+    seen = set()
+    proposals = []
+
+    def answer(body):
+        messages = body["messages"]
+        text = json.dumps(messages)
+        if "strategic planning agent" in text:
+            return "1. Inspect the available conversation.\n2. Answer."
+        if stage == origin:
+            return f"Final Answer: {first}"
+        if stage == filler:
+            return f"Final Answer: {unrelated}"
+        if first in text:
+            seen.add(stage)
+            assert "recall_conversation" in text and "turn_id" in text
+            if stage == later:
+                assert first in json.dumps(replacement.native_feedback(messages, "recall-lite"))
+                return lite_answer
+            if "You are a reflective AI agent" in text:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return f"Final Answer: {darwin_answer}"
+        assert "SOUTH-828" not in text
+        assert any(tool["function"]["name"] == "recall_conversation" for tool in body.get("tools", ()))
+        ident = "recall-lite" if stage == later else "recall-darwin"
+        proposals.append(ident)
+        return ident, "recall_conversation", {"query": "release references"}
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("repl_record_turns = true\nrepl_history_turns = 1\nrepl_history_recall_turns = 0\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+        command = ["--config", str(profile), "run", "--tui-backend", "avui", "--session", parent]
+        barrier = tmp_path / "lookup-result-committed"
+        fault = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+append = JournalWriter.record
+
+async def record(self, command, kind, body, **kwargs):
+    seq = await append(self, command, kind, body, **kwargs)
+    if kind == 'tool.result' and body.get('result', {{}}).get('tool_name') == 'recall_conversation':
+        Path({str(barrier)!r}).write_text(self.id)
+        await asyncio.Event().wait()
+    return seq
+
+JournalWriter.record = record
+main()
+"""]
+
+        def settled(peer, expected):
+            peer.terminal(expected.encode())
+            while peer.process.poll() is None and time.monotonic() < peer.deadline:
+                latest = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                if latest and latest[0]["response"] == expected:
+                    return latest[0]["turn_id"]
+                time.sleep(0.05)
+            pytest.fail("The recorded response did not settle")
+
+        def exchange(peer, prompt, expected):
+            nonlocal stage
+            stage = prompt
+            peer.send(prompt.encode() + b"\r")
+            return settled(peer, expected)
+
+        with Peer([*entry, *command, "--engine", "darwin"], env, workspace, 180, tmp_path / "darwin.log") as peer:
+            peer.terminal(b"Enter sends")
+            source_turn = exchange(peer, origin, first)
+            exchange(peer, filler, unrelated)
+            calls_before = len(provider.requests)
+            peer.send(b'/history find "release references"\r')
+            peer.terminal("darwin ·".encode())
+            peer.terminal(source_turn.encode())
+            assert len(provider.requests) == calls_before
+            exchange(peer, vague, darwin_answer)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        lite = [*command, "--engine", "lite", "--record-turns"]
+        stage = later
+        with Peer([*fault, *lite], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "lite-cut.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/context Inspect an earlier decision.\r")
+            peer.terminal(b"recall_conversation")
+            peer.send(later.encode() + b"\r")
+            while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                time.sleep(0.05)
+            assert barrier.exists()
+            peer.kill()
+        assert seen == {vague}
+
+        with profile.open("a") as stream:
+            stream.write("\n[wairu.history]\nlookup = false\n")
+        continuation = [*entry, *lite, "--resume-turn", barrier.read_text()]
+        with Peer(continuation, env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "lite-resumed.log") as peer:
+            settled(peer, lite_answer)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        assert seen == {vague, later} and not provider.failures and proposals == ["recall-darwin", "recall-lite"]
+        shown = invoke(workspace, env, profile, "turn", "dialogue", parent, "--turn", source_turn)
+        assert shown.returncode == 0, shown.stderr
+        [row] = json.loads(shown.stdout)["exchanges"]
+        assert row["assistant"] == first
+

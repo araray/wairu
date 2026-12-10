@@ -193,6 +193,12 @@ repl_history_bytes = 8192
 # repl_history_recall_candidates = 96
 # repl_history_recall_bytes = 2048
 # repl_history_recall_min_score = 0.6
+# Configure the recorded conversation reader for both engines.
+# [wairu.history]
+# lookup = true
+# lookup_candidates = 96
+# lookup_limit = 4
+# lookup_bytes = 4096
 # repl_max_model_attempts = 40
 # repl_cycle_timeout_seconds = 600
 # Pin the corrected path and diff before reviewing an unambiguous local edit.

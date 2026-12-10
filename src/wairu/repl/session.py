@@ -1652,6 +1652,7 @@ class REPLSession:
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
         frozen_interactive_compaction: bool = False,
         frozen_dialogue_policy: bool = False,
+        frozen_dialogue_lookup: bool = False,
         config: dict[str, Any] | None = None,
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
@@ -1729,6 +1730,17 @@ class REPLSession:
                 wairu["darwin"] = other
             else:
                 wairu.pop("darwin", None)
+            config = {**config, "wairu": wairu}
+        if (frozen_dialogue_lookup and isinstance(config, dict)
+                and isinstance(settings := config.get("wairu"), dict)
+                and isinstance(history := settings.get("history"), dict)):
+            wairu = dict(settings)
+            other = {key: value for key, value in history.items()
+                     if key not in {"lookup", "lookup_candidates", "lookup_limit", "lookup_bytes"}}
+            if other:
+                wairu["history"] = other
+            else:
+                wairu.pop("history", None)
             config = {**config, "wairu": wairu}
         return contract_digest({
             "config": config,
@@ -1908,6 +1920,7 @@ class REPLSession:
                 pool = CodingPool.preview(self._llmcore, self.recorded_pool_name, balance["output_token_limit"])
         omissions = []
         guidance = planning = swarm_scope = None
+        dialogue_tool = None
         handoff = await asyncio.to_thread(self._read_history_handoff)
         compaction = None
         questions = ()
@@ -1944,6 +1957,15 @@ class REPLSession:
                 questions = (QUESTION_TOOL, QUESTION_FORM_TOOL)
                 if version == BACKGROUND_QUESTION_VERSION:
                     questions += (BACKGROUND_QUESTION_TOOL,)
+            if not planning and (lookup := await self._dialogue_lookup_admission(
+                default_journal(), str(workspace), self.session_id,
+            )) is not None:
+                from wairu.sessions.dialogue_lookup import dialogue_lookup_definition
+
+                dialogue_tool = dialogue_lookup_definition(
+                    default_journal(), str(workspace), self.session_id, before_turn=None,
+                    client=self._llmcore, admission=lookup,
+                )
             if self._swarm is not None and not planning:
                 swarm_scope = self._swarm.recorded_scope()
             compaction = compaction_policy(self._wairu_config_section("compaction"), interactive=True)
@@ -1995,6 +2017,7 @@ class REPLSession:
             provider=instance, model=model, pool=pool, routes=routes, pressure_preview=pressure_preview,
             draft_context=tracked,
             offload_file_feedback=offload_file_feedback_from_config(self._wairu_config_section("protocol")),
+            **({"dialogue_tool": dialogue_tool} if dialogue_tool is not None else {}),
         )
         if tracked is not None:
             current = await saved_history(self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True)
@@ -2060,6 +2083,16 @@ class REPLSession:
         if text and not supports_request_guidance(self._llmcore):
             raise ValueError("The installed llmcore cannot carry prior dialogue into this Lite request.")
         return text or None, receipt
+
+    async def _dialogue_lookup_admission(self, journal, workspace: str, parent: str) -> dict | None:
+        from wairu.sessions.darwin_dialogue import dialogue_limits
+        from wairu.sessions.dialogue_lookup import lookup_admission
+
+        if not all(dialogue_limits(self._wairu_config_section("darwin"))):
+            return None
+        return await asyncio.to_thread(
+            lookup_admission, journal, workspace, parent, self.llmcore_session_id, self._wairu_config_section("history"),
+        )
 
     async def _open_recorded_turn(
         self, display_prompt, prompt, system_prompt, options, *, history, submission=None, memory_recall=None,
@@ -2220,6 +2253,10 @@ class REPLSession:
                 if dialogue is not None:
                     instruction_options["prior_dialogue"] = dialogue
                     options = {**options, "request_guidance": text or ""}
+                if not planning and (lookup := await self._dialogue_lookup_admission(
+                    receipts.journal, receipts.workspace, receipts.parent,
+                )) is not None:
+                    instruction_options["dialogue_lookup"] = lookup
             questions = {}
             if version := self._interactive_question_version(planning):
                 questions = {"interactive_questions": True, "question_version": version}
@@ -2273,6 +2310,7 @@ class REPLSession:
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
+                    frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
                     **tool_limits,
                 ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
@@ -2295,6 +2333,7 @@ class REPLSession:
                     managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
+                    frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
                     **tool_limits,
                 )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
@@ -2626,6 +2665,7 @@ class REPLSession:
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
                            "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
                            "frozen_dialogue_policy": "prior_dialogue" in opened,
+                           "frozen_dialogue_lookup": "dialogue_lookup" in opened,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
                            "reasoning_tokens": opened.get("reasoning_tokens", 0),
@@ -4215,12 +4255,13 @@ class REPLSession:
             else:
                 console.print(line)
 
-    def _darwin_tool_allow(self, manager, *, coordination=frozenset()):
+    def _darwin_tool_allow(self, manager, *, admitted_tools=frozenset()):
         from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL
+        from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL
 
         allowed = getattr(self._active_persona, "tool_allow", None)
         registry = getattr(manager, "_tool_manager", None)
-        unavailable = {COUNCIL_CONSULT_TOOL, "agent_swarm"} - coordination
+        unavailable = {COUNCIL_CONSULT_TOOL, "agent_swarm", DIALOGUE_LOOKUP_TOOL} - admitted_tools
         if unavailable and callable(names := getattr(registry, "get_tool_names", None)):
             loaded = names()
             if unavailable.intersection(loaded):

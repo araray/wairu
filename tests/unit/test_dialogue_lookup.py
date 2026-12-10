@@ -1,0 +1,58 @@
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+from wairu.sessions.dialogue_lookup import DialogueLookupPolicy, lookup_dialogue
+from wairu.sessions.journal import SessionJournal
+
+
+def _turn(journal, workspace, parent, prompt, reply=None, *, engine="darwin", native=None):
+    turn_id = uuid4().hex
+    category = "darwin-interactive" if engine == "darwin" else "coding"
+    opening = "darwin.opened" if engine == "darwin" else "turn.opened"
+    closing = "darwin.completed" if engine == "darwin" else "turn.closed"
+    events = {"stream": turn_id, "workspace": workspace, "parent": parent, "category": category}
+    body = {"prompt": prompt, "display_prompt": prompt, "parent_session": parent, "llmcore_session_id": native}
+    journal.append(**events, expected_tail=0, command="open", kind=opening, body=body)
+    if reply is not None:
+        journal.append(**events, expected_tail=1, command="close", kind=closing,
+                       body={"response": reply, "session_id": native})
+    return turn_id
+
+
+def test_lookup_is_scoped_and_pageable_with_an_admission_boundary(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    workspace, parent, native = "/checkout", "operator-thread", "native-selected"
+    secret = "opaque-dialogue-Q8f53"
+    monkeypatch.setenv("LOOKUP_FIXTURE_TOKEN", secret)
+    original = _turn(journal, workspace, parent, "Café decision", "Café decaf selected.")
+    lite = _turn(journal, workspace, parent, "Café fixture", "Café forward.", engine="lite", native=native)
+    private = _turn(journal, workspace, parent, "Café secret", f"Do not forward {secret}.")
+    foreign = _turn(journal, "/other", parent, "Café wrong workspace", "Café ignored.")
+    replaced = _turn(journal, workspace, parent, "Café archive", "Café superseded.", engine="lite", native="other-native")
+    active = _turn(journal, workspace, parent, "Café current turn")
+    later = _turn(journal, workspace, parent, "Café too late", "Café future.")
+    scope = {"before_turn": active, "lite_session": native, "client": SimpleNamespace(config={}),
+             "policy": DialogueLookupPolicy(candidates=3, limit=1, bytes=1024)}
+
+    first = lookup_dialogue(journal, workspace, parent, query="CAFÉ", **scope)
+    assert [row["turn_id"] for row in first["exchanges"]] == [lite]
+    assert first["omitted_sensitive"] == 1 and first["next_before"] == lite
+    second = lookup_dialogue(journal, workspace, parent, query="café", older_than=lite, **scope)
+    assert [row["turn_id"] for row in second["exchanges"]] == [original]
+    assert second["next_before"] is None
+    for hidden in (private, foreign, replaced, later):
+        assert not lookup_dialogue(journal, workspace, parent, turn_id=hidden, **scope)["exchanges"]
+    assert secret not in json.dumps(first)
+    owner = lookup_dialogue(journal, workspace, parent, turn_id=replaced)
+    assert [row["turn_id"] for row in owner["exchanges"]] == [replaced]
+
+
+def test_large_matches_are_clipped_near_the_literal_and_page_budget(tmp_path):
+    journal = SessionJournal(tmp_path)
+    full = "古" * 5000 + "NAMED-ENTRY 831" + "語" * 6000
+    _turn(journal, "/checkout", "older", "Check old setting", full)
+    result = lookup_dialogue(journal, "/checkout", "older", query="named-entry", policy=DialogueLookupPolicy(bytes=1024))
+    [entry] = result["exchanges"]
+    assert entry["clipped"] and "NAMED-ENTRY 831" in entry["assistant"]
+    assert len(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode()) <= 1024

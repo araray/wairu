@@ -3257,6 +3257,7 @@ class ToolDispatcher:
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
         fresh=False, pressure_preview=None, draft_context=None, guarded_input_limit=None, durable_tasks=True,
         host_validation_policy=HOST_TOOL_VALIDATION_POLICY, offload_file_feedback=False,
+        dialogue_tool=None,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -3268,6 +3269,10 @@ class ToolDispatcher:
         entries = await asyncio.to_thread(
             self._aggregate_tools, local_only=bool(planning), preview_omissions=omissions,
         )
+        if dialogue_tool is not None:
+            if any(td.name == dialogue_tool.name for td, _ in entries):
+                raise ValueError("A plugin conflicts with the conversation reader.")
+            entries.append((dialogue_tool, None))
         registered_tools = ({id(td) for td, source in entries if type(source) is not LocalCouncilConsult}
                             if self._tool_catalog_permission is not None and self._rune_catalog is not None else set())
         plan_tool = None
@@ -3698,6 +3703,15 @@ class ToolDispatcher:
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
             **({"local_only": True} if planning or advice_turn else {}),
         )
+        if receipts and (lookup := receipts.opened.get("dialogue_lookup")):
+            from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL, dialogue_lookup_definition
+
+            if any(td.name == DIALOGUE_LOOKUP_TOOL for td, _ in tool_entries):
+                raise UnsettledTurn("contract_changed", "A plugin conflicts with the admitted conversation reader.")
+            tool_entries.append((dialogue_lookup_definition(
+                receipts.journal, receipts.workspace, receipts.parent, before_turn=receipts.id,
+                client=self._llmcore, admission=lookup,
+            ), None))
         if receipts and (scope := receipts.opened.get("private_council_scope")):
             live_council = next((source for _, source in tool_entries if type(source) is LocalCouncilConsult), None)
             if live_council is None or live_council.recorded_scope() != scope:
