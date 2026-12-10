@@ -13154,6 +13154,24 @@ The terminal reports the shell verdict before showing the answer. A failed,
 denied or unconfirmed verifier marks the turn incomplete. For a trace, pass
 `--trace-dir DIR`. The verification call appears in its terminal iteration.
 
+To keep the terminal verifier through a process restart, add this to the
+profile.
+
+```toml
+[wairu.darwin]
+repl_record_verifier = true
+```
+
+Wairu saves the drafted answer and exact check arguments in the private
+session journal. After a restart, open the same workspace with
+`wairu run --engine darwin --session SESSION_ID`. Use `/recovery` to inspect
+the saved verifier and `/resume-turn` to continue. A check that never
+reached an effect boundary asks for new approval against the current
+workspace. A saved verdict and answer reopen offline. If Wairu had
+already admitted an effect and has no saved exit, inspect the shell and
+workspace before using the abandon cursor from `/recovery`. Abandoning
+records the unknown outcome and releases the conversation for new prompts.
+
 #### Resume a recorded headless Darwin turn
 
 ```sh
@@ -13169,9 +13187,12 @@ tool invocation. If a provider attempt has no confirmed outcome, the error
 identifies the attempt number to pass with `--retry-provider-at`. Wairu saves
 the verifier verdict when the native shell reports its exit. You can reopen
 a saved terminal answer and verdict offline even if the original process
-stopped before printing them. A saved early verifier supplies its diagnosis
-on resume. A verifier with no saved outcome stays unconfirmed and requires
-inspection before continuing.
+stopped before printing them. If the process stops before the verifier's
+effect boundary, resume uses the saved answer and evaluates the original
+approval policy again without making a model request. The boundary is
+committed before shell execution or, when configured, before the pre-tool
+hook. An admitted verifier with no saved outcome requires inspection.
+A saved early verifier supplies its diagnosis on resume.
 
 Use `[wairu.darwin].headless_resume_snapshot` to set positive limits on
 saved iterations, string length, observation length and collection size.

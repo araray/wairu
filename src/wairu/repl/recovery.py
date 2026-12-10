@@ -470,7 +470,47 @@ class TurnRecovery:
         details = f" with {count} {'image' if count == 1 else 'images'}" if count else ""
         return f"Original prompt restored{details}."
 
+    async def darwin_command(self, name: str, args: str) -> str | None:
+        load = getattr(self._session, "_darwin_verifier_receipts", None)
+        if not callable(load):
+            return None
+        fields = args.split()
+        if fields and (name != "recovery" or fields[0] not in {"pick", "route", "abandon"}):
+            return None
+        receipts = await load()
+        if receipts.event is None or await self._pending() is not None:
+            return None
+        if not receipts.pending and self._session.active_engine != "darwin":
+            return None
+        if fields[:1] == ["abandon"]:
+            if len(fields) != 2:
+                raise ValueError("Use /recovery abandon CURSOR from the verifier report.")
+            with receipts.writer.claim():
+                await asyncio.to_thread(receipts.load)
+                await receipts.abandon(fields[1])
+            return "Verifier abandoned with its outcome unknown. Wairu can accept new prompts."
+        if name == "resume-turn":
+            return await self._session._resume_darwin_verifier(receipts)
+        from wairu.sessions.required_check import required_check_summary
+
+        summary = f"Darwin verifier for turn {receipts.opening['turn_id']}."
+        if await asyncio.to_thread(receipts.writer.claimed):
+            return f"{summary} The original terminal still owns verification."
+        if receipts.admitted:
+            return (
+                f"{summary} Outcome unknown. Inspect the shell and worktree. "
+                f"Use /recovery abandon {receipts.cursor} to continue without a verdict."
+            )
+        if receipts.abandoned:
+            return f"{summary} Abandoned with its outcome unknown."
+        if report := receipts.report:
+            return f"{summary} {required_check_summary(report).capitalize()}. Use /resume-turn to view the saved answer."
+        return f"{summary} Ready for shell approval. Use /resume-turn to verify the current workspace."
+
     async def command(self, name: str, args: str) -> str | None:
+        if name in {"recovery", "resume-turn"}:
+            if (result := await self.darwin_command(name, args)) is not None:
+                return result
         if name == "recovery" and (fields := args.split())[:1] == ["draft"]:
             if len(fields) != 2:
                 raise ValueError("Use /recovery draft TURN_ID.")

@@ -4443,6 +4443,9 @@ class WairuAvui:
 
         try:
             recovery = self.session.turn_recovery
+            if (report := await recovery.darwin_command("recovery", "route" if route_change else "pick")) is not None:
+                self._show_report(report)
+                return
             snapshot, review = await recovery.inspect()
             if not self._closing:
                 restore = None if getattr(self.session, "recorded_pool_name", None) else self._archive_and_pick_route

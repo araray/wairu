@@ -1116,9 +1116,15 @@ class REPLSession:
             self._stream_renderer = None
 
     async def _pending_recorded_turn(self):
-        return await asyncio.to_thread(
+        pending = await asyncio.to_thread(
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
+        recording = self._wairu_config_section("darwin").get("repl_record_verifier") is True
+        if pending is None and (self._requested_session or recording):
+            receipts = await self._darwin_verifier_receipts()
+            if receipts.pending:
+                return receipts.opening["turn_id"]
+        return pending
 
     async def _refresh_reference_dirs(self) -> None:
         self._reference_dirs = await asyncio.to_thread(
@@ -3829,6 +3835,67 @@ class REPLSession:
             self._darwin_unavailable = True
             return None
 
+    async def _darwin_verifier_receipts(self):
+        from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+
+        receipts = DarwinVerifierReceipts(self.session_id)
+        await asyncio.to_thread(receipts.load)
+        return receipts
+
+    def _bind_darwin_verifier(self, check, manager):
+        from wairu.sessions.darwin_stream import darwin_tool_metadata
+        from wairu.sessions.tool_dispatch import tool_argument_schema
+
+        persona = self._active_persona
+        allowed = getattr(persona, "tool_allow", None)
+        if allowed is not None and "run_command" not in allowed:
+            raise ValueError("The required shell check needs run_command in the active persona's tool grants.")
+        tools = self._plugin_registry.get_all_tools() if self._plugin_registry is not None else ()
+        tool = check.bind_native_shell(tools)
+        manager_tools = getattr(manager, "_tool_manager", None)
+        implementation = getattr(manager_tools, "get_implementation_key", None)
+        if not callable(implementation) or implementation("run_command") is None:
+            raise ValueError("Interactive Darwin could not register the required local verifier.")
+        authority = contract_digest({
+            "tool": darwin_tool_metadata(tool), "schema": tool_argument_schema(tool),
+            "persona": getattr(persona, "name", None), "grants": allowed,
+            **{name: self._wairu_config_section(name) for name in ("plugins", "hooks", "moderation", "grimoire")},
+        })
+        return manager_tools, authority
+
+    async def _resume_darwin_verifier(self, receipts) -> str:
+        from wairu.sessions.darwin_check import DarwinCompletionCheck
+        from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage
+
+        opening_seq = receipts.opening_seq
+        with receipts.writer.claim():
+            await asyncio.to_thread(receipts.load)
+            if receipts.opening_seq != opening_seq:
+                raise ValueError("The saved verifier changed. Refresh /recovery before continuing.")
+            if receipts.admitted:
+                raise ValueError("The verifier outcome is unknown. Inspect the shell and worktree, then use /recovery.")
+            if receipts.abandoned:
+                raise ValueError("This verifier was abandoned.")
+            if receipts.report is None:
+                manager = await self._ensure_repl_darwin_manager()
+                if manager is None:
+                    raise ValueError("The saved verifier needs an available Darwin tool bridge for shell approval.")
+                check = DarwinCompletionCheck(receipts.opening["arguments"])
+                tools, authority = self._bind_darwin_verifier(check, manager)
+                if authority != receipts.opening["authority"]:
+                    raise ValueError("The verifier's persona or tool policy changed. Restore its original settings.")
+                usage = DarwinUsage(required_check=check)
+                self._recorded_notice("Resuming the saved verifier against the current workspace.")
+                try:
+                    with usage.track():
+                        await check.run_recorded(
+                            tools, f"repl-darwin-{self.session_id}", checkpoint=receipts.checkpoint, tool_calls=[],
+                        )
+                except DarwinStop as exc:
+                    raise ValueError(exc.detail) from None
+            verdict = required_check_summary(receipts.report)
+            return f"Required shell check {verdict}.\n\n{receipts.opening['answer']}"
+
     async def _run_darwin_turn(
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
     ) -> Optional[str]:
@@ -3846,6 +3913,7 @@ class REPLSession:
         from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS
         from wairu.sessions.darwin_stream import (
             DARWIN_INTERRUPTED_MESSAGE,
+            DarwinStop,
             DarwinUsage,
             cognitive_cycle_of,
             record_darwin_usage,
@@ -3880,22 +3948,21 @@ class REPLSession:
                 + workspace_guidance_as_context(request_guidance)
             )
         tool_allow = getattr(self._active_persona, "tool_allow", None)
-        verifier = None
+        verifier = receipts = None
         if command := self.required_check:
             from wairu.sessions.darwin_check import DarwinCompletionCheck
+            from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 
-            if tool_allow is not None and "run_command" not in tool_allow:
-                return _UnavailableReply("The required shell check needs run_command in the active persona's tool grants.")
             verifier = DarwinCompletionCheck(pinned_verifier_arguments(command, self.check_tail_lines))
             try:
-                tools = self._plugin_registry.get_all_tools() if self._plugin_registry is not None else ()
-                verifier.bind_native_shell(tools)
+                tool_manager, authority = self._bind_darwin_verifier(verifier, manager)
             except ValueError as exc:
                 return _UnavailableReply(str(exc))
-            tool_manager = getattr(manager, "_tool_manager", None)
-            get_tool_key = getattr(tool_manager, "get_implementation_key", None)
-            if not callable(get_tool_key) or get_tool_key("run_command") is None:
-                return _UnavailableReply("Interactive Darwin could not register the required local verifier.")
+            retain = section.get("repl_record_verifier", False)
+            if type(retain) is not bool:
+                return _UnavailableReply("[wairu.darwin].repl_record_verifier must be a boolean.")
+            if retain:
+                receipts = DarwinVerifierReceipts(self.session_id)
 
         context = "\n\n".join(filter(None, (self._persona_prompt_section(), guidance,
                                             verifier.guidance() if verifier is not None else None)))
@@ -3930,7 +3997,16 @@ class REPLSession:
 
         async def verify_before_publish(update: dict[str, Any]) -> None:
             if update["is_final"] and (state.final_answer or "").strip() and verifier.report["status"] == "missing":
-                await verifier.run(tool_manager, darwin_session_id)
+                if receipts is None:
+                    await verifier.run(tool_manager, darwin_session_id)
+                else:
+                    await receipts.ready(
+                        clean_assistant_text(state.final_answer.strip()), verifier.arguments, authority, turn_id=attempts.id,
+                    )
+                    self._recorded_notice(f"Saved Darwin verifier for session {self.session_id}.")
+                    await verifier.run_recorded(
+                        tool_manager, darwin_session_id, checkpoint=receipts.checkpoint, tool_calls=[],
+                    )
 
         updates = stream_cognitive_updates(
             manager,
@@ -3951,7 +4027,13 @@ class REPLSession:
         # The legacy cycle can act before its first update. Only pre-cycle
         # setup can establish that switching to Lite is safe.
         try:
-            with self._provider_attempts.tracking():
+            with self._provider_attempts.tracking(), (
+                receipts.writer.claim() if receipts is not None else nullcontext()
+            ):
+                if receipts is not None:
+                    await asyncio.to_thread(receipts.load)
+                    if receipts.pending:
+                        return _UnavailableReply("A Darwin verifier is pending. Use /recovery to review it.")
                 async with aclosing(updates):
                     async for update in updates:
                         line = format_darwin_stream_line(update)
@@ -3962,6 +4044,8 @@ class REPLSession:
                                 console.print(line)
                         if update.get("is_final"):
                             final_reason = update.get("termination_reason") or final_reason
+        except DarwinStop as stop:
+            return _UnavailableReply(stop.detail)
         except Exception as e:
             logger.warning("Darwin stream interrupted (%s)", type(e).__name__)
             return _UnavailableReply(DARWIN_INTERRUPTED_MESSAGE)
