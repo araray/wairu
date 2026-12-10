@@ -70,6 +70,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _usage_observer: ContextVar["DarwinUsage | None"] = ContextVar("darwin_usage_observer", default=None)
+_workspace_state: ContextVar[Any | None] = ContextVar("darwin_workspace_state", default=None)
 
 
 @dataclass
@@ -492,11 +493,13 @@ class DarwinUsage:
         self._started_model_attempts += 1
 
     @contextmanager
-    def track(self):
+    def track(self, agent_state: Any | None = None):
         token = _usage_observer.set(self)
+        workspace_token = _workspace_state.set(agent_state)
         try:
             yield
         finally:
+            _workspace_state.reset(workspace_token)
             _usage_observer.reset(token)
 
     def observe(self, provider: str, model: str, response: Any, *, instance: str | None = None,
@@ -828,7 +831,7 @@ async def stream_cognitive_updates(
     async with aclosing(cycle.run_streaming(**kwargs)) as updates:
         while True:
             mark = trace.mark_darwin_iteration() if trace is not None else None
-            with usage.track() if usage is not None else nullcontext():
+            with usage.track(agent_state) if usage is not None else nullcontext():
                 try:
                     update = await anext(updates)
                 except StopAsyncIteration:
@@ -969,6 +972,9 @@ def build_darwin_tool_handler(
         The async handler registered into llmcore's ToolManager.
     """
 
+    from wairu.plugins.patch_files import PATCH_FILES
+    from wairu.sessions.batch_patch import bound_patch
+    from wairu.sessions.coding_receipts import local_edit
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
         _is_builtin_shell,
@@ -982,6 +988,8 @@ def build_darwin_tool_handler(
     idempotent = getattr(tool_def, "idempotent", False) is True
     schema = deepcopy(tool_argument_schema(tool_def))
     metadata = darwin_tool_metadata(tool_def)
+    native_edit = local_edit(tool_def)
+    native_batch = name == PATCH_FILES and tool_def.execution_target != "remote" and bound_patch(tool_def) is not None
 
     def require_authority() -> None:
         allow = persona_allow() if persona_allow is not None else None
@@ -1095,6 +1103,13 @@ def build_darwin_tool_handler(
         returned = bool(result.get("success"))
         ok = tool_outcome_ok(name, result)
         structured = result.get("result")
+        if returned and isinstance(structured, dict) and (
+            (native_edit and isinstance(structured.get("revision"), str))
+            or (native_batch and structured.get("status") == "applied")
+        ):
+            invalidate_reads = getattr(_workspace_state.get(), "invalidate_workspace_reads", None)
+            if callable(invalidate_reads):
+                invalidate_reads()
 
         # 6. Record the raw structured result (F9) BEFORE the observational
         # post_tool hook — llmcore stringifies/truncates the return value,

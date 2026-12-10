@@ -785,3 +785,27 @@ class TestHeadlessSurface:
         with pytest.raises(PermissionError, match="denied by approval policy"):
             await handler()
         assert outcomes == [{"name": "gated", "approved": False, "ok": False}]
+
+
+async def test_workspace_read_cache_keeps_effect_signatures_across_changes_and_restore():
+    from llmcore.agents.cognitive.models import EnhancedAgentState
+    from llmcore.models import ToolCall
+
+    from wairu.sessions.darwin_state import WairuDarwinState, bind_darwin_state
+
+    read = ToolCall(id="read", name="read_file_lines", arguments={"path": "src.txt"})
+    write = ToolCall(id="edit", name="patch_file", arguments={"path": "src.txt"})
+    state = WairuDarwinState(goal="Check the file", session_id="session")
+    state.record_action_signature(read, result_preview="old value")
+    state.record_action_signature(write, result_preview="edit applied")
+    assert state.lookup_action_signature(read)["result_preview"] == "old value"
+    state.invalidate_workspace_reads()
+    assert state.lookup_action_signature(read) is None
+    assert state.lookup_action_signature(write)["count"] == 1
+    assert state.record_action_signature(read, result_preview="new value") == 1
+    assert state.lookup_action_signature(read)["result_preview"] == "new value"
+
+    saved = EnhancedAgentState.from_resume_snapshot(state.to_resume_snapshot())
+    restored = bind_darwin_state(saved, goal=state.goal, session_id=state.session_id)
+    assert restored.lookup_action_signature(read) is None
+    assert restored.lookup_action_signature(write)["count"] == 1

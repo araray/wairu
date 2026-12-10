@@ -1216,6 +1216,68 @@ def test_headless_darwin_preserves_required_image_on_native_requests(tmp_path, e
     assert encoded not in capture.read_text() and str(image) not in capture.read_text()
 
 
+def test_headless_darwin_rereads_native_edit_before_synthesis(tmp_path):
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.trace import inspect_trace
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "status.txt"
+    target.write_text("BEFORE\n")
+    read = {"path": "status.txt", "offset": 1, "limit": 1}
+    script = Script()
+
+    def answer(_body):
+        number = len(script.requests)
+        if number == 1:
+            return "1. Locate the file.\n2. Read it.\n3. Edit it.\n4. Verify the edit."
+        if number == 2:
+            return "locate", "list_dir", {"path": "."}
+        if number in (3, 5):
+            return f"read-{number}", "read_file_lines", read
+        if number == 4:
+            return "write", "patch_file", {"path": "status.txt", "old_string": "BEFORE", "new_string": "AFTER"}
+        return "Final Answer: Verified AFTER."
+
+    script.answer = answer
+    capture = tmp_path / "trace.jsonl"
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text() + """
+[agents.reflection]
+mode = "on_failure"
+[agents.convergence]
+require_final_answer = true
+finalize_when_remaining = 0
+[wairu.darwin]
+headless_max_iterations = 4
+headless_max_model_attempts = 6
+""")
+        code, timeout, stdout, stderr = replacement.invoke(entry, [
+            "--config", str(profile), "--engine", "darwin", "--allowed-tools", "patch_file",
+            "--output-format", "json", "--trace-file", str(capture),
+            "-p", "Read status.txt, write AFTER, then reread it.",
+        ], env, workspace, 45)
+
+    assert not timeout and not script.failures, (stdout, stderr, script.failures)
+    result = json.loads(stdout)
+    assert target.read_text() == "AFTER\n"
+    assert [row["name"] for row in result["tool_calls"] if row["ok"]] == [
+        "list_dir", "read_file_lines", "patch_file", "read_file_lines",
+    ]
+    assert code == 0 and result["response"] == "Verified AFTER."
+    assert result["termination_reason"] == "synthesis_fallback"
+    report = inspect_trace(capture)
+    assert [row["darwin_phase"] for row in report["provider_attempts"]] == [
+        "plan", "think", "think", "think", "think", "finalize",
+    ]
+
+
 @pytest.fixture
 def darwin_without_tools(darwin_provider, monkeypatch):
     from llmcore.agents.tools import ToolManager

@@ -2322,7 +2322,7 @@ class AutonomousSession:
             previous_iteration = self._agent_state.iteration_count
 
             try:
-                with usage.track():
+                with usage.track(self._agent_state):
                     usage.admit()
                     result = await self._darwin_manager.run(**run_kwargs)
                 result_agent_state = self._result_value(result, "agent_state", None)
