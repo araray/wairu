@@ -117,9 +117,10 @@ def test_interactive_trace_options_require_a_recorded_turn_and_directory(tmp_pat
              error="--trace-worker-http-bodies requires --worker-trace-dir")
     _command(["run", "--trace-dir", "."], error="--trace-dir requires")
     _command(
-        ["run", "--record-turns", "--trace-dir", "missing"],
-        error="does not exist",
+        ["run", "--record-turns", "--trace-dir", "missing/captures"],
+        error="Cannot use",
     )
+    assert not (tmp_path / "missing").exists()
 
 
 def test_handoff_command_needs_current_owner_review_and_extends_the_cut(tmp_path, monkeypatch):
