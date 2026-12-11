@@ -412,7 +412,8 @@ async function pollTurn() {
   for (const item of byId("views").querySelectorAll('[data-view="plan"], [data-view="diff"], [data-view="jobs"]')) {
     item.hidden = darwin || (state.shared === true && item.dataset.view !== "diff");
   }
-  if (darwin && byId("views").querySelector('button[hidden][aria-pressed="true"]')) await showView("transcript");
+  byId("views").querySelector('[data-view="recovery"]').hidden = !page.provider_recovery;
+  if (byId("views").querySelector('button[hidden][aria-pressed="true"]')) await showView("transcript");
   byId("earlier").hidden = state.start === 0;
   const presence = page.owner_active === true ? "owner active" : page.owner_active === false ? "owner offline" : "";
   byId("turn-state").textContent = safe([darwin ? "Darwin" : "", page.turn_state, "through #" + page.through_seq,
@@ -467,6 +468,7 @@ function selectRecord(id) {
   byId("turn-pause").hidden = true;
   byId("turn-pause").replaceChildren();
   byId("views").hidden = workflow || !id;
+  byId("views").querySelector('[data-view="recovery"]').hidden = true;
   byId("workflow-views").hidden = !workflow || !id;
   byId("selection").textContent = id || (deliverable ? "Select a deliverable catalog" : workflow ? "Select a workflow" : "Select a recorded turn");
   const search = id ? "?" + (workflow ? "workflow" : "turn") + "=" + id : "";
@@ -887,6 +889,70 @@ async function showArtifacts(panel, scopePath, after = 0, through) {
   panel.append(actions, output);
 }
 
+async function showProviderRecovery(panel, turn) {
+  const path = code(turn, "provider-retry");
+  const view = await api(path);
+  if (!panel.isConnected) return;
+  const facts = [view.route, view.attempt && `Model attempt ${view.attempt}`, view.phase,
+    view.step && `Step ${view.step}`, view.attempt_sequence && `Attempt #${view.attempt_sequence}`,
+    `Reviewed through #${view.through_seq}`].filter(Boolean);
+  panel.replaceChildren(element("h3", view.status), element("p", facts.join(" · ")));
+  if (view.authorization_sequence) {
+    const timeout = view.http_read_timeout ? ` · ${view.http_read_timeout}s read timeout` : "";
+    panel.append(element("p", `Resend authorized at #${view.authorization_sequence}${timeout}. Resume from the owning client.`));
+  }
+  if (!view.control) return;
+  const storageKey = "wairu.provider-retry." + turn;
+  const actions = element("div", undefined, "row approval-actions");
+  panel.append(actions);
+  const saved = sessionStorage.getItem(storageKey);
+  const reviews = view.reviews || {};
+
+  async function authorize(proof) {
+    sessionStorage.setItem(storageKey, JSON.stringify(proof));
+    actions.replaceChildren(element("p", "Recording resend authorization."));
+    try {
+      const receipt = await api(path, proof);
+      sessionStorage.removeItem(storageKey);
+      if (panel.isConnected) {
+        const timeout = receipt.http_read_timeout ? ` · ${receipt.http_read_timeout}s read timeout` : "";
+        actions.replaceChildren(element("p", `Resend authorized at #${receipt.sequence}${timeout}. Resume from the owning client.`));
+      }
+    } catch (error) {
+      if (error.status >= 400 && error.status < 500 && error.status !== 401) {
+        sessionStorage.removeItem(storageKey);
+        actions.replaceChildren(element("p", "Refresh the review before authorizing again."));
+      } else {
+        actions.replaceChildren(button("Retry the same authorization", () => authorize(proof)));
+      }
+      if (panel.isConnected) notice(error.message);
+    }
+  }
+
+  if (saved) {
+    const proof = JSON.parse(saved);
+    const review = reviews[proof.http_read_timeout === undefined ? "plain" : "timeout"];
+    if (review?.at === proof.at) proof.tag = review.tag;
+    actions.append(button("Retry the same authorization", () => authorize(proof)));
+    return;
+  }
+  if (reviews.plain) actions.append(button("Authorize one resend", () => authorize(reviews.plain)));
+  if (reviews.timeout) {
+    const label = element("label", "Read timeout in seconds");
+    const input = element("input");
+    input.type = "number";
+    input.min = "1";
+    input.max = "2147483647";
+    input.step = "1";
+    input.required = true;
+    label.append(input);
+    actions.append(label, button("Authorize with read timeout", async () => {
+      if (!input.reportValidity()) return;
+      await authorize({...reviews.timeout, http_read_timeout: input.valueAsNumber});
+    }));
+  }
+}
+
 async function showView(view) {
   clearMediaPreview();
   for (const node of document.querySelectorAll("#views button, #workflow-views button")) {
@@ -919,6 +985,7 @@ async function showView(view) {
     }
     if (view === "diff") await showDiff(panel, turn);
     if (view === "jobs") await showJobs(panel, turn);
+    if (view === "recovery") await showProviderRecovery(panel, turn);
     if (view === "artifacts") {
       const scopePath = state.catalog ? catalogPath(state.catalog.kind, state.catalog.id) : state.run ? runPath(state.run) : turnPath(turn);
       await showArtifacts(panel, scopePath);

@@ -14655,6 +14655,15 @@ Resume an interactive Darwin turn with `/resume-turn` in owning AVUI or
 using its owner CLI. An interrupted model request can still require a
 separate resend decision.
 
+Use **Provider recovery** on the local browser link to inspect the recorded
+route and unanswered request. With `--control` and a writable host, select
+**Authorize one resend** for an eligible attempt. For interactive Darwin,
+enable `repl_shared_provider_retry = true` in `[wairu.darwin]` before
+starting the turn. Eligible direct Lite routes also offer a read timeout in
+whole seconds for that one resend. Reopen the same review if the saved
+cursor changed, or use **Retry the same authorization** after a lost reply.
+The owning client performs the resend when you resume it.
+
 #### Share one turn or workflow through an HTTPS tunnel
 
 Configure your HTTPS tunnel to forward the public origin to the dedicated

@@ -88,6 +88,7 @@ async def test_browser_pause_survives_a_lost_reply_and_bridge_restart(tmp_path, 
                                 assert "pause" not in remote and "pause_control" not in remote
                                 await request(relay, share, path + "/pause", method="POST", data=post,
                                               headers={"Origin": origin}, status=404)
+                                await request(relay, share, path + "/provider-retry", status=404)
                                 assert (await native.pause_target(turn_id))["state"] == "ready"
                                 with browser_bridge(workspace, endpoint) as viewer:
                                     read = await request(session, viewer, path)
@@ -124,14 +125,46 @@ async def test_browser_pause_survives_a_lost_reply_and_bridge_restart(tmp_path, 
                                 owner.send(b"/resume-turn\r")
                                 await asyncio.to_thread(owner.terminal, b"Darwin model attempt 2 is unconfirmed")
                                 assert len(evaluations) == 1
-                                recovery = await native.provider_recovery(turn_id)
-                                await native.authorize_provider_retry(turn_id, at=recovery["retry_at"])
+                                retry_path = path + "/provider-retry"
+                                await asyncio.to_thread(evaluate, "document.querySelector('[data-view=recovery]').click()")
+                                await browser_expect(evaluate, "document.querySelector('#inspector').innerText.includes('Model attempt 2')")
+                                recovery = await request(session, link, retry_path)
+                                review = recovery["reviews"]["plain"]
+                                assert recovery["attempt"] == 2 and recovery["phase"] == "think"
+                                assert "timeout" not in recovery["reviews"]
+                                await request(session, link, retry_path, method="POST",
+                                              data={**review, "at": review["at"] - 1},
+                                              headers={"Origin": link.url.rstrip("/")}, status=409)
+                                await asyncio.to_thread(evaluate, """
+                                    window.realFetch = window.fetch;
+                                    window.fetch = async (...args) => {
+                                      const response = await window.realFetch(...args);
+                                      if (response.ok && args[0].endsWith('/provider-retry') && args[1].method === 'POST') {
+                                        window.fetch = window.realFetch;
+                                        throw Error('Fixture dropped the authorization reply');
+                                      }
+                                      return response;
+                                    };
+                                    document.querySelector('#inspector .approval-actions button').click();
+                                """)
+                                await browser_expect(evaluate, "document.querySelector('#inspector .approval-actions')"
+                                                     ".innerText.includes('Retry the same authorization')")
+                                saved_retry = await native.provider_retry_receipt(turn_id, at=review["at"])
+                                assert len(evaluations) == 1 and saved_retry["attempt"] == 2
+                                await asyncio.to_thread(evaluate, "document.querySelector('#inspector .approval-actions button').click()")
+                                await browser_expect(evaluate, "document.querySelector('#inspector').innerText.includes('Resend authorized')")
+                                assert await native.provider_retry_receipt(turn_id, at=review["at"]) == saved_retry
+                                await asyncio.to_thread(evaluate, "document.querySelector('[data-view=transcript]').click()")
                                 owner.send(b"/resume-turn\r")
                                 await asyncio.to_thread(owner.terminal, b"Browser pause recovered.")
                                 await browser_expect(evaluate, "document.querySelector('#records').innerText"
                                                      ".includes('Browser pause recovered')")
                                 resumed = await request(session, link, receipt_path)
                                 assert resumed["state"] == "resumed" and resumed["pause_seq"] == paused["pause_seq"]
+                                with browser_bridge(workspace, endpoint, "--control") as replacement_link:
+                                    saved_reply = await request(session, replacement_link, retry_path, method="POST",
+                                                                data=review, headers={"Origin": replacement_link.url.rstrip("/")})
+                                    assert saved_reply == saved_retry
             finally:
                 release.set()
     assert len(evaluations) == 2 and evaluations[0] == evaluations[1] and not provider.failures

@@ -4526,6 +4526,13 @@ class CodingReceipts(JournalWriter):
             raise JournalConflict("The reviewed authorization already has a different read timeout")
         return _public_provider_retry(receipt)
 
+    def provider_retry_receipt(self, at: int, *, http_read_timeout: int | None = None) -> dict[str, Any] | None:
+        if http_read_timeout is not None:
+            return self.recorded_retry_read_timeout(at, http_read_timeout)
+        if (retry := self.provider_retries.get(at)) and retry.get("source") is None:
+            return _public_provider_retry(retry)
+        return None
+
     async def authorize_coordinated_provider_retry(
         self, observed_sequence: int, *, http_read_timeout: int | None = None,
     ) -> dict[str, Any]:

@@ -21,6 +21,7 @@ from wairu.host.protocol import INTERACTION_DENIAL_REASON, HostError, require_fi
 from wairu.sessions.darwin_activity import format_darwin_receipt
 from wairu.sessions.produced_artifacts import PRODUCED_KINDS
 from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
+from wairu.sessions.turn_recovery import describe_recovery_phase, recorded_route_row, resend_cursor, retry_timeout_cursor
 from wairu.sessions.user_questions import ANSWER_JSON_BYTES
 
 _LOCAL = "127.0.0.1"
@@ -29,6 +30,9 @@ _GRANT = web.RequestKey("grant", BrowserGrant) if hasattr(web, "RequestKey") els
 _WORKFLOW_DECIDE = "workflow.approval.decide"
 _DARWIN_DECIDE = "darwin.review.decide"
 _TURN_PAUSE = "turn.pause"
+_RETRY_INSPECT = "turn.provider_retry.inspect"
+_RETRY_AUTHORIZE = "turn.provider_retry.authorize"
+_RETRY_RECEIPT = "turn.provider_retry.receipt"
 _QUESTION_METHODS = {"choice": "question", "form": "question.form", "background": "question.background"}
 _MEDIA_PREVIEW_BYTES = 20 * 1024 * 1024
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -190,11 +194,13 @@ class BrowserCompanion:
                 (turn + "/jobs", self.jobs), (turn + "/jobs/{job}", self.job),
                 (turn + "/questions", self.questions), (turn + "/questions/{kind}/{question}", self.question),
                 (turn + "/pause/{command}", self.pause_status),
+                (turn + "/provider-retry", self.provider_recovery),
                 ("/api/deliverables", self.artifact_catalogs),
             ):
                 app.router.add_get(path, handler, allow_head=False)
             app.router.add_post(turn + "/questions/{kind}/{question}", self.answer_question)
             app.router.add_post(turn + "/pause", self.pause_turn)
+            app.router.add_post(turn + "/provider-retry", self.authorize_provider_retry)
             if self.share:
                 app.router.add_get("/api/share/grants", self.list_grants, allow_head=False)
                 app.router.add_post("/api/share/grants", self.create_grant)
@@ -275,6 +281,7 @@ class BrowserCompanion:
                     view["live"] = await host.read_live_response(turn)
                 view["control"] = self.can_decide(request, host)
                 view["question_view"] = request.get(_GRANT) is None and "question.pending" in host.hello["capabilities"]
+                view["provider_recovery"] = request.get(_GRANT) is None and _RETRY_INSPECT in host.hello["capabilities"]
                 target = view.pop("pause_target", None)
             if current and request.get(_GRANT) is None and f"{_TURN_PAUSE}.target" in host.hello["capabilities"]:
                 view["pause_control"] = self.can_decide(request, host, _TURN_PAUSE)
@@ -302,6 +309,9 @@ class BrowserCompanion:
         view["records"] = [entries[seq] for seq in sorted(entries)]
         view["control"] = activity["interactive"] and self.can_decide(request, host, _DARWIN_DECIDE)
         view["question_view"] = request.get(_GRANT) is None and bool(activity.get("questions_enabled"))
+        view["provider_recovery"] = (request.get(_GRANT) is None and activity["interactive"]
+                                     and host.hello.get("darwin_provider_retry") == 1
+                                     and _RETRY_INSPECT in host.hello["capabilities"])
         if current:
             review = activity["review"]
             view["pending"] = [review] if review else []
@@ -531,6 +541,75 @@ class BrowserCompanion:
                 if receipt["at"] == at:
                     return web.json_response(receipt)
             return _error(409, "review_changed", "Refresh the exact recorded turn before pausing")
+
+    async def provider_recovery(self, request):
+        turn = UUID(request.match_info["turn"]).hex
+        async with self.attach() as host:
+            snapshot = await host.provider_recovery(turn)
+            if snapshot.get("turn_id") != turn:
+                raise HostConnectionError("Unexpected provider recovery scope")
+            at = snapshot["through_seq"]
+            control = self.can_decide(request, host, _RETRY_AUTHORIZE)
+            view = {"turn_id": turn, "through_seq": at, "control": control}
+            if snapshot.get("engine") == "darwin":
+                plain, timeout = snapshot["retry_at"], None
+                authorization = snapshot["authorization"]
+                attempt = snapshot["unconfirmed_attempt"]
+                status = "Provider reply unconfirmed" if attempt else "No provider reply needs recovery"
+                if snapshot["coordinator_active"]:
+                    status = "The owning client is active"
+                if authorization:
+                    view["authorization_sequence"] = authorization["sequence"]
+                view.update(status=status, attempt=attempt, phase=snapshot["attempt_phase"],
+                            route=f"{snapshot['provider']}:{snapshot['model']}")
+            else:
+                plain = resend_cursor(snapshot)
+                timeout = retry_timeout_cursor(snapshot, require_verified_route=False)
+                view["status"] = describe_recovery_phase(snapshot)
+                if route := snapshot.get("recorded_route"):
+                    view["route"] = recorded_route_row(route)[1]
+                if pending := snapshot.get("recovery"):
+                    view.update(step=pending["step"] + 1, attempt_sequence=pending["attempt_sequence"],
+                                authorization_sequence=pending.get("authorization_sequence"),
+                                http_read_timeout=pending.get("http_read_timeout"))
+            if control:
+                view["reviews"] = {
+                    mode: {"at": cursor, "tag": self.review_tag(request, _RETRY_AUTHORIZE, turn, cursor, mode)}
+                    for mode, cursor in (("plain", plain), ("timeout", timeout)) if cursor is not None
+                }
+            return web.json_response(view)
+
+    async def authorize_provider_retry(self, request):
+        if not self.approval_control(request):
+            raise HostError("forbidden", "This browser companion is read-only")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(reason="Send a JSON provider resend authorization")
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Invalid resend request")
+        require_fields(body, ("at", "tag"), optional=("http_read_timeout",))
+        at, seconds = body["at"], body.get("http_read_timeout")
+        if type(at) is not int or not 0 < at < 2**63:
+            raise ValueError("Invalid resend cursor")
+        if "http_read_timeout" in body and (type(seconds) is not int or not 0 < seconds < 2**31):
+            raise ValueError("Invalid read timeout")
+        mode = "timeout" if seconds is not None else "plain"
+        turn = UUID(request.match_info["turn"]).hex
+        signed = hmac.compare_digest(_digest(body["tag"]), self.review_tag(request, _RETRY_AUTHORIZE, turn, at, mode))
+        async with self.attach() as host:
+            if not self.can_decide(request, host, _RETRY_AUTHORIZE):
+                raise HostError("forbidden", "The workspace host is read-only")
+            if signed:
+                return web.json_response(await host.authorize_provider_retry(turn, at=at, http_read_timeout=seconds))
+            if _RETRY_RECEIPT in host.hello["capabilities"]:
+                try:
+                    receipt = await host.provider_retry_receipt(turn, at=at, http_read_timeout=seconds)
+                except HostError as error:
+                    if error.error["code"] != "not_found":
+                        raise
+                else:
+                    return web.json_response(receipt)
+            return _error(409, "review_changed", "Open provider recovery and review the exact attempt before authorizing")
 
     async def questions(self, request):
         turn = UUID(request.match_info["turn"]).hex

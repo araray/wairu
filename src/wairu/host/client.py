@@ -1158,6 +1158,13 @@ class HostClient:
         options = {} if http_read_timeout is None else {"http_read_timeout": http_read_timeout}
         return await self.call("turn.provider_retry.authorize", turn_id=turn_id, at=at, **options)
 
+    async def provider_retry_receipt(
+        self, turn_id: str, *, at: int, http_read_timeout: int | None = None,
+    ) -> dict[str, Any]:
+        """Read a saved resend authorization at its original review coordinates."""
+        options = {} if http_read_timeout is None else {"http_read_timeout": http_read_timeout}
+        return await self.call("turn.provider_retry.receipt", turn_id=turn_id, at=at, **options)
+
     async def inspect_archive(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any] | None:
         """Read a bounded archive review at the native turn cursor."""
         key = "anchor_turn_id" if conversation else "turn_id"

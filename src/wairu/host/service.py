@@ -125,7 +125,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "schedule.list", "schedule.show", "schedule.history", "schedule.notifications", "schedule.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
-         "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
+         "turn.steer.status", "turn.provider_retry.inspect", "turn.provider_retry.receipt", "turn.archive.inspect", "interaction.read",
          "darwin.review.read", "darwin.turn.follow", "darwin.response", "darwin.response.page",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          TURN_PROVIDER_PHASES, TURN_PROVIDER_CLIENT_TIMING, TURN_CONTEXT_CHANGE, TURN_TOOL_PROPOSAL_ISSUES,
@@ -649,21 +649,33 @@ class HostService:
                     return inspect_darwin_provider_retry(self.journal, self.workspace, turn)
                 parent = self._scope("coding", turn)["parent"]
                 return read_turn_recovery(self.journal, self.workspace, turn, parent=parent)
-            case "turn.provider_retry.authorize":
+            case "turn.provider_retry.authorize" | "turn.provider_retry.receipt":
                 require_fields(params, ("turn_id", "at"), optional=("http_read_timeout",))
                 at = _number(params["at"], "at", 1)
                 turn_id = _stream_id(params["turn_id"], "turn_id")
-                if self._is_interactive_darwin(turn_id):
+                seconds = (_number(params["http_read_timeout"], "http_read_timeout", 1, 2**31 - 1)
+                           if "http_read_timeout" in params else None)
+                darwin = self._is_interactive_darwin(turn_id)
+                if method.endswith(".receipt"):
+                    if darwin:
+                        from wairu.sessions.darwin_retry import read_darwin_provider_retry
+
+                        receipt = read_darwin_provider_retry(self.journal, self.workspace, turn_id, at) if seconds is None else None
+                    else:
+                        receipt = self._turn(turn_id).provider_retry_receipt(at, http_read_timeout=seconds)
+                    if receipt is None:
+                        raise HostError("not_found", "No matching provider resend authorization")
+                    return {"turn_id": turn_id, **receipt}
+                if darwin:
                     from wairu.sessions.darwin_retry import authorize_darwin_provider_retry
 
-                    if "http_read_timeout" in params:
+                    if seconds is not None:
                         raise HostError("invalid_params", "A Darwin resend uses the saved provider configuration")
                     return authorize_darwin_provider_retry(self.journal, self.workspace, turn_id, at)
                 turn = self._turn(turn_id)
-                if "http_read_timeout" in params:
+                if seconds is not None:
                     from wairu.sessions.turn_recovery import authorize_retry_read_timeout
 
-                    seconds = _number(params["http_read_timeout"], "http_read_timeout", 1, 2**31 - 1)
                     try:
                         receipt = asyncio.run(authorize_retry_read_timeout(turn, at, seconds, self.config_path))
                     except (CoordinatorBusy, JournalConflict):

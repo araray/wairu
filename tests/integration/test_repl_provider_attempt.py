@@ -2,18 +2,23 @@
 
 import asyncio
 import json
+import os
 import socket
 import subprocess
 import sys
 from base64 import b64decode
+from contextlib import AsyncExitStack
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
+from aiohttp import ClientSession
 
 from benchmarks import replacement
+from tests.integration.test_browser_companion import browser_bridge, browser_expect, open_browser, request
+from tests.integration.test_companion_socket import local_host, ready_socket
 from tests.integration.test_repl_route_picker import Script, setup_workspace
 from wairu.repl.session import REPLSession
 from wairu.repl.usage_stats import status_rows
@@ -166,9 +171,48 @@ def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded
     assert all(key.encode() not in log.read_bytes() for key in (rejected, replacement_key))
 
 
+async def _browser_authorizes_timeout(tmp_path, entry, env, profile, turn):
+    endpoint = tmp_path / "h.sock"
+    path = f"api/turns/{turn.id}/provider-retry"
+    host = [str(entry), "--config", str(profile), "host"]
+    with local_host(tmp_path, env["HOME"], endpoint, command=host, env=env) as listener:
+        async with ready_socket(listener, endpoint, tmp_path) as native, ClientSession() as session, AsyncExitStack() as tab:
+            with browser_bridge(tmp_path, endpoint, "--control") as link:
+                origin = {"Origin": link.url.rstrip("/")}
+                view = await request(session, link, path)
+                plain = view["reviews"]["plain"]
+                with browser_bridge(tmp_path, endpoint) as reader:
+                    state = await request(session, reader, path)
+                    assert state["control"] is False and "reviews" not in state
+                    await request(session, reader, path, method="POST", data=plain,
+                                  headers={"Origin": reader.url.rstrip("/")}, status=403)
+                await request(session, link, path, method="POST", data={**plain, "http_read_timeout": 8},
+                              headers=origin, status=409)
+                authorized = await request(session, link, path, method="POST", data=plain, headers=origin)
+                review = (await request(session, link, path))["reviews"]["timeout"]
+                assert review["at"] == authorized["sequence"]
+                evaluate = await open_browser(tab, tmp_path, link)
+                await browser_expect(evaluate, "document.querySelector('[data-view=recovery]').hidden === false")
+                await asyncio.to_thread(evaluate, "document.querySelector('[data-view=recovery]').click()")
+                await browser_expect(evaluate, "!!document.querySelector('#inspector input[type=number]')")
+                await asyncio.to_thread(evaluate, "document.querySelector('#inspector input[type=number]').value = '8';"
+                                                  "document.querySelector('#inspector .approval-actions button').click()")
+                await browser_expect(evaluate, "document.querySelector('#inspector').innerText.includes('8s read timeout')")
+                saved = await native.provider_retry_receipt(turn.id, at=review["at"], http_read_timeout=8)
+                assert saved["sequence"] == authorized["sequence"] and saved["http_read_timeout"] == 8
+            with browser_bridge(tmp_path, endpoint, "--control") as successor:
+                headers = {"Origin": successor.url.rstrip("/")}
+                recovered = await request(session, successor, path, method="POST",
+                                          data={**review, "http_read_timeout": 8}, headers=headers)
+                assert recovered == saved
+                await request(session, successor, path, method="POST", data={**review, "http_read_timeout": 9},
+                              headers=headers, status=409)
+
+
 @pytest.mark.parametrize("surface", [
     "avui", "classic",
     pytest.param("attached", marks=pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")),
+    pytest.param("browser", marks=pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")),
 ])
 def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout(tmp_path, monkeypatch, surface):
     classic = surface != "avui"
@@ -197,6 +241,8 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
 
     with replacement.serve(script := SlowFeedback()) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = tmp_path / "wairu.toml"
         profile.write_text(
@@ -212,7 +258,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
             command.append("--no-tui")
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
 
-        owner_timeout = 55 if surface == "attached" else 22
+        owner_timeout = 85 if surface == "browser" else 55 if surface == "attached" else 22
         with Peer(command, env, tmp_path, owner_timeout, tmp_path / "owner-retry.log") as peer:
             peer.terminal(b"wairu [owner]>" if classic else b"Enter sends")
             peer.send(b"Read fixture.py and report its answer.\r")
@@ -222,9 +268,10 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
             turn.load()
             assert turn.provider_retry_eligible and len(turn.results) == 1 and len(script.requests) == 2
             at = turn.tail
-            if surface == "attached":
-                from tests.integration.test_companion_socket import local_host
-
+            if surface == "browser":
+                asyncio.run(_browser_authorizes_timeout(tmp_path, entry, env, profile, turn))
+                peer.send(b"/recovery\r")
+            elif surface == "attached":
                 socket_dir = tmp_path / "companion"
                 socket_dir.mkdir(mode=0o700)
                 endpoint = socket_dir / "host.sock"
@@ -286,7 +333,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
             assert len(script.requests) == 2 and profile.read_bytes() == original
             turn.load()
             assert turn.pending_provider_retry["http_read_timeout"] == 8 and len(turn.provider_retries) == 1
-            if surface == "attached":
+            if surface in ("attached", "browser"):
                 peer.send(b"/resume-turn\r")
                 peer.terminal(b"The saved file read confirms the answer.")
                 peer.send(b"/quit\r")

@@ -47,6 +47,11 @@ def _read_turn(journal, workspace, turn_id):
         return load_review_turn(journal, workspace, turn_id, db)
 
 
+def read_darwin_provider_retry(journal, workspace, turn_id, at):
+    """Retrieve an exact saved consent, including after the owner consumed it."""
+    return _read_turn(journal, workspace, turn_id).provider_retry_authorizations.get(at)
+
+
 def inspect_darwin_provider_retry(journal, workspace, turn_id):
     turn = _read_turn(journal, workspace, turn_id)
     owner = DarwinVerifierReceipts(turn.writer.parent, journal=journal, workspace=workspace).writer
