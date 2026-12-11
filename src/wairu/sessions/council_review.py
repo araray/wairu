@@ -1241,10 +1241,10 @@ class CouncilReview:
             or agenda is not None or ("facilitator", None) in self.recovered
         )
 
-    def settled_routes(self) -> tuple[set[str], bool]:
-        """Find durable returns whose routes this continuation will not use again."""
+    def settled_routes(self, *, current_round_only: bool = False) -> tuple[set[str], bool]:
+        """Find routes whose already recorded work will cover the continuation."""
         current = (self.active_boundary() or {}).get("round", len(self.seals) + 1)
-        final = self.opened["round_limit"] if self.automatic else current
+        final = self.opened["round_limit"] if self.automatic and not current_round_only else current
         later_voters = {
             seat["name"] for number in range(current + 1, final + 1)
             for seat in active_seats(self.decision_method, number, self.opened["pinned_seats"])
@@ -1254,8 +1254,10 @@ class CouncilReview:
             event["body"]["record"]["seat"] for event in events
             if event["kind"] in {"seat.returned", "seat.carried"} and event["body"]["round"] == current
         }
-        facilitator = final == current and any(
-            event["kind"] == "facilitator.returned" and event["body"]["for_round"] == current for event in events
+        facilitator = (current_round_only and current == 1) or (
+            final == current and any(
+                event["kind"] == "facilitator.returned" and event["body"]["for_round"] == current for event in events
+            )
         )
         return settled - later_voters, facilitator
 

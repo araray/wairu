@@ -810,22 +810,28 @@ def _has_authenticated_client(session, name: str) -> bool:
 
 def missing_provider_credential(session: Any, provider: str, *, config=None) -> dict[str, str] | None:
     """Report credential metadata for a provider that needs local setup."""
-    if _has_authenticated_client(session, provider):
+    return first_missing_provider_credential(session, (provider,), config=config)
+
+
+def first_missing_provider_credential(session: Any, providers: Iterable[str], *, config=None) -> dict[str, str] | None:
+    """Check provider readiness in caller order using one configuration and keyring lookup."""
+    selected = [name for name in dict.fromkeys(providers) if not _has_authenticated_client(session, name)]
+    if not selected:
         return None
     try:
-        settings = _provider_settings(session, config=config).get(provider)
+        settings = _provider_settings(session, config=config)
     except (CredentialError, ImportError):
         return None
-    if settings is None:
-        return None
-    rows, _ = _credential_rows({provider: settings}, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
-    source, binding = rows[provider]
-    if source not in NEEDS_PROVIDER_KEY:
-        return None
-    requirement = {"provider": provider}
-    if binding and (env := next(iter(binding.env_names), None)):
-        requirement["environment_variable"] = env
-    return requirement
+    chosen = {name: settings[name] for name in selected if name in settings}
+    rows, _ = _credential_rows(chosen, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
+    for provider in chosen:
+        source, binding = rows[provider]
+        if source in NEEDS_PROVIDER_KEY:
+            requirement = {"provider": provider}
+            if binding and (env := next(iter(binding.env_names), None)):
+                requirement["environment_variable"] = env
+            return requirement
+    return None
 
 
 def format_missing_provider_credential(requirement: dict[str, str]) -> str:

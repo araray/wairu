@@ -1829,6 +1829,7 @@ async def deliberate(
     consultation: dict | None = None,
     capacity_owner: JournalWriter | None = None,
     journal_lifetime: AsyncExitStack | None = None,
+    stop_after_current_round: bool = False,
 ) -> dict:
     from wairu.sessions.council_consultation import (
         bounded_findings, consultation_round, findings_response_format,
@@ -2197,12 +2198,16 @@ async def deliberate(
             transport = MANAGED_OPENROUTER_STREAM_TRANSPORT
         owner_review = True
         sort_brief_keys = True
-    replay_only = previous is not None and previous.needs_no_provider()
+    replay_only = previous is not None and (
+        previous.needs_no_provider() or (stop_after_current_round and previous.ready_to_seal())
+    )
     review_seats = (
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
     )
     review_seats.difference_update(retry_ballots)
-    settled, facilitator_settled = previous.settled_routes() if previous else (set(), False)
+    settled, facilitator_settled = (
+        previous.settled_routes(current_round_only=stop_after_current_round) if previous else (set(), False)
+    )
     route_checks = review_seats - settled
     live_facilitator = facilitator if not facilitator_settled else None
     scheduler = None
@@ -3459,7 +3464,7 @@ async def deliberate(
                 return memo
             if pause_between_rounds:
                 return recorded.report(recorded.seals, awaiting=True)
-            if retry_target is not None:
+            if retry_target is not None or stop_after_current_round:
                 return recorded.inspect()
             material["previous_round_context"] = {"question": question, "brief_revision": revision}
             returned.clear()

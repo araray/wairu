@@ -1773,7 +1773,10 @@ async def _drive(
     session, config, grimoire, seats, writer, trace_file, *,
     trace_context=False, trace_http=False, trace_http_bodies=None, **round_options,
 ) -> dict:
+    from types import SimpleNamespace
+
     from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.credentials import ProviderStartupError, first_missing_provider_credential, format_missing_provider_credential
     from wairu.sessions.swarm_scheduling import RouteScheduler
 
     previous = round_options.get("previous")
@@ -1790,7 +1793,20 @@ async def _drive(
     needed = [seat for seat in seats if seat.name in active and seat.name not in settled]
     if continuing and facilitator and not refresh and not facilitator_settled:
         needed.append(facilitator)
-    if continuing and (previous.needs_no_provider() or not active):
+    replay_only = continuing and (previous.needs_no_provider() or not active)
+    deferred = None
+    if continuing and previous.automatic and not replay_only and round_options.get("retry_request") is None:
+        settled_now, facilitator_done = previous.settled_routes(current_round_only=True)
+        pending = [seat for seat in needed if not (facilitator_done if seat is facilitator else seat.name in settled_now)]
+        pending_providers = {seat.provider for seat in pending}
+        future = [seat.provider for seat in needed if seat.provider and seat.provider not in pending_providers]
+        if future:
+            credential_context = session if session is not None else SimpleNamespace(config_path=config)
+            if deferred := await asyncio.to_thread(first_missing_provider_credential, credential_context, future):
+                needed = pending
+                round_options["stop_after_current_round"] = True
+                replay_only = previous.ready_to_seal()
+    if replay_only:
         runtime = llm = None
     elif session is None:
         runtime = None if continuing else build_grimoire_runtime(grimoire or {})
@@ -1826,6 +1842,15 @@ async def _drive(
             report = await deliberate(
                 llm, runtime, seats, writer=writer, trace=trace, capacity_owner=capacity_owner,
                 journal_lifetime=resources, **round_options,
+            )
+        if (deferred and report.get("status") == "incomplete" and (events := report.get("events"))
+                and events[-1]["kind"] == "round.sealed" and events[-1]["seq"] > previous.events[-1]["seq"]):
+            sealed = events[-1]["body"]["round"]
+            exit_code = 2
+            raise ProviderStartupError(
+                f"The Council sealed round {sealed}. Restore the credential before resuming round {sealed + 1}. "
+                f"{format_missing_provider_credential(deferred)}",
+                requirement=deferred,
             )
         exit_code = council_exit_code(report)
         return report

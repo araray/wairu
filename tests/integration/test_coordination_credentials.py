@@ -115,7 +115,9 @@ def test_saved_swarm_retry_remains_untouched_until_its_key_is_restored(tmp_path)
         assert len(script.requests) == 3 and script.second_calls == 2
 
 
-@pytest.mark.parametrize("boundary", ["final-round", "owner-review", "automatic-followup", "facilitator"])
+@pytest.mark.parametrize("boundary", [
+    "final-round", "owner-review", "automatic-followup", "automatic-settled", "automatic-stable", "facilitator",
+])
 def test_council_resume_uses_saved_ballot_when_its_provider_is_unavailable(tmp_path, boundary):
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -131,8 +133,9 @@ original = JournalWriter.record
 async def cut(self, command, kind, body, **kwargs):
     sequence = await original(self, command, kind, body, **kwargs)
     expected = int(os.environ['FIXTURE_COUNCIL_CUT_ROUND'])
+    seat = os.environ.get('FIXTURE_COUNCIL_CUT_SEAT', 'lead')
     if (kind == 'facilitator.returned' and expected == 0
-            or kind == 'seat.returned' and body['record']['seat'] == 'lead' and body['round'] == expected):
+            or kind == 'seat.returned' and body['record']['seat'] == seat and body['round'] == expected):
         os.kill(os.getpid(), signal.SIGKILL)
     return sequence
 
@@ -151,23 +154,33 @@ main()
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
-        with Path(flags[1]).open("a") as config:
+        profile = Path(flags[1])
+        if boundary == "automatic-followup":
+            profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"',
+                                                          'api_key_env_var="FIXTURE_PEER_KEY"'))
+            env["FIXTURE_PEER_KEY"] = replacement.KEY
+        with profile.open("a") as config:
             config.write('\n[providers.saved]\ntype="deepseek"\napi_key_env_var="FIXTURE_LEAD_KEY"\n'
                          f'base_url="{endpoint}/lead/v1"\ndefault_model="{lead_model}"\n')
-        observed_round = {"facilitator": 0, "final-round": 2}.get(boundary, 1)
+        observed_round = {"facilitator": 0, "final-round": 2, "automatic-stable": 2}.get(boundary, 1)
+        rounds = "3" if boundary == "automatic-stable" else "2"
         active_env = {**env, "FIXTURE_LEAD_KEY": replacement.KEY, "FIXTURE_COUNCIL_CUT_ROUND": str(observed_round)}
+        if boundary == "automatic-settled":
+            active_env["FIXTURE_COUNCIL_CUT_SEAT"] = "peer"
         lead = "deepseek:deepseek-critic" if boundary == "facilitator" else f"saved:{lead_model}"
         opening = [*flags[:2], "council", "run", "--question", "Which option?", "--option", "A", "--option", "B",
                    "--seat", f"lead={lead}", "--seat", f"peer=deepseek:{replacement.MODEL}",
-                   "--order", "fixed", "--max-rounds", "2", "--record"]
+                   "--order", "fixed", "--max-rounds", rounds, "--record"]
         if boundary == "owner-review":
             opening.append("--review-between-rounds")
         if boundary == "facilitator":
             opening.extend(("--facilitator", f"saved:{lead_model}"))
+        if boundary == "automatic-stable":
+            opening.extend(("--stop-after-stable-rounds", "2"))
         code, expired, _, err = replacement.invoke(sys.executable, ["-B", "-c", host, *opening], active_env, workspace, 45)
         assert code == -signal.SIGKILL and not expired and not script.failures, (err, script.failures)
         count = len(script.requests)
-        assert count == (3 if boundary == "facilitator" else 2 * observed_round - 1)
+        assert count == {"facilitator": 3, "automatic-settled": 2}.get(boundary, 2 * observed_round - 1)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [council] = journal.streams(str(workspace), "council")
         identifier = council["id"]
@@ -180,17 +193,44 @@ main()
 
         entry = Path(sys.executable).with_name("wairu")
         resume = [*flags[:2], "council", "resume", identifier]
-        code, expired, out, err = replacement.invoke(entry, resume, env, workspace, 40)
-        assert not expired and not script.failures, (err, script.failures)
         if boundary == "automatic-followup":
-            assert code == 2 and b"API key required for saved" in err
+            blocked = {key: value for key, value in env.items() if key != "FIXTURE_PEER_KEY"}
+            code, expired, out, err = replacement.invoke(entry, resume, blocked, workspace, 40)
+            assert code == 2 and not expired and not out and b"API key required for deepseek" in err
             assert list(journal.replay(str(workspace), "council", identifier)) == before
             assert len(script.requests) == count
+        code, expired, out, err = replacement.invoke(entry, resume, env, workspace, 40)
+        assert not expired and not script.failures, (err, script.failures)
+        if boundary in {"automatic-followup", "automatic-settled"}:
+            detail = " ".join(err.decode().split())
+            assert code == 2 and not out and "API key required for saved" in detail
+            assert "sealed round 1" in detail and "resuming round 2" in detail
+            after = list(journal.replay(str(workspace), "council", identifier))
+            assert after[:len(before)] == before and after[-1]["kind"] == "round.sealed"
+            assert after[-1]["body"]["decision"]["votes"] == {"A": 2, "B": 0}
+            pending_first_round = [replacement.MODEL] if boundary == "automatic-followup" else []
+            assert [request["body"]["model"] for request in script.requests[count:]] == pending_first_round
+
+            code, expired, out, err = replacement.invoke(entry, resume, env, workspace, 40)
+            assert code == 2 and not expired and not out and b"API key required for saved" in err
+            assert list(journal.replay(str(workspace), "council", identifier)) == after
+            assert len(script.requests) == count + len(pending_first_round)
+
+            restored = {**env, "FIXTURE_LEAD_KEY": replacement.KEY}
+            code, expired, out, err = replacement.invoke(entry, resume, restored, workspace, 40)
+            assert code == 0 and not expired and not script.failures, (err, script.failures)
+            report = json.loads(out)
+            assert len(report["rounds"]) == 2 and report["rounds"][0] == after[-1]["body"]["decision"]
+            assert [request["body"]["model"] for request in script.requests[count:]] == [
+                *pending_first_round, lead_model, replacement.MODEL,
+            ]
             return
         assert code == 0, err
         memo = json.loads(out)
         assert memo["status"] == ("awaiting_owner" if boundary == "owner-review" else "advisory")
         assert memo["votes"] == {"A": 2, "B": 0}
+        if boundary == "automatic-stable":
+            assert memo["stop_reason"] == "stable_round_evidence" and len(memo["rounds"]) == 2
         after = list(journal.replay(str(workspace), "council", identifier))
         assert after[:len(before)] == before
         new_events = after[len(before):]
