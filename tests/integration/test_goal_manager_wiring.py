@@ -6,7 +6,7 @@ Validates fixes for:
 - A1: auto_decompose kwarg (was incorrectly `decompose`)
 - A2: report_success kwarg (was incorrectly `result=`)
 - A3: report_failure called on error phases
-- A4: LLMCore passed as llm_provider to GoalManager
+- A4: Goal initialization stays local while Fly owns model admission
 - A5: Token count propagated to ResourceMonitor via result dict
 
 All tests use mocks to isolate the wiring logic from real LLM/storage.
@@ -242,40 +242,38 @@ class TestReportFailureOnError:
 
 
 # ---------------------------------------------------------------------------
-# A4: LLMCore passed as llm_provider
+# A4: Fly owns model admission
 # ---------------------------------------------------------------------------
 
 
-class TestLLMProviderPassthrough:
-    """Validate GoalManager receives LLMCore as llm_provider."""
+class TestGoalInitialization:
+    """Goal creation stays local while Fly admits its own planning calls."""
 
-    async def test_goal_manager_gets_llm_provider(self, session):
-        """GoalManager is constructed with llm_provider=self._llmcore."""
-        mock_llm = MagicMock()
-        session._llmcore = mock_llm
-
-        mock_gm_instance = AsyncMock()
-        mock_gm_instance.set_primary_goal = AsyncMock(return_value=MagicMock())
-
-        mock_gm_cls = MagicMock(return_value=mock_gm_instance)
-        mock_store_cls = MagicMock()
-
+    @pytest.mark.parametrize("configured", [False, True])
+    async def test_goal_manager_initializes_without_a_model(self, session, mock_goal_manager, monkeypatch, configured):
         import sys
 
+        session._llmcore = MagicMock()
+        session._grimoire_prompt_registry = MagicMock()
+        runtime_config = {"autonomous": {"goals": {"auto_decompose": True}}} if configured else {}
+        monkeypatch.setattr(session, "_load_runtime_config", lambda: runtime_config)
         mock_module = MagicMock()
-        mock_module.GoalManager = mock_gm_cls
-        mock_module.GoalStore = mock_store_cls
-        sys.modules["llmcore.autonomous.goals"] = mock_module
+        mock_module.GoalManager.return_value = mock_goal_manager
+        mock_module.GoalManager.from_config.return_value = mock_goal_manager
+        monkeypatch.setitem(sys.modules, "llmcore.autonomous.goals", mock_module)
 
-        try:
-            await session._init_goal_manager()
-        finally:
-            del sys.modules["llmcore.autonomous.goals"]
+        await session._init_goal_manager()
 
-        # Verify GoalManager() was called with llm_provider=mock_llm
-        mock_gm_cls.assert_called_once()
-        call_kwargs = mock_gm_cls.call_args[1]
-        assert call_kwargs["llm_provider"] is mock_llm
+        factory = mock_module.GoalManager.from_config if configured else mock_module.GoalManager
+        factory.assert_called_once()
+        if configured:
+            assert factory.call_args.args[0].auto_decompose is True
+        assert factory.call_args.kwargs == {
+            "storage": mock_module.GoalStore.return_value,
+            "prompt_registry": session._grimoire_prompt_registry,
+        }
+        mock_goal_manager.initialize.assert_awaited_once()
+        mock_goal_manager.set_primary_goal.assert_awaited_once_with(session.goal, auto_decompose=False)
 
 
 # ---------------------------------------------------------------------------
