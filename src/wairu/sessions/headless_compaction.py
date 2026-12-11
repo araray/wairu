@@ -330,11 +330,12 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         if worker and not task:
             from wairu.sessions.swarm_history_inputs import steered_opening_message
 
-            opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages)
+            opening = await asyncio.to_thread(
+                steered_opening_message, receipts, session.messages,
+                required=bool(current and current.get("retain_assignment")),
+            )
             if opening is not None:
                 task, task_id = opening.content, opening.id
-            elif current and current.get("retain_assignment"):
-                raise UnsettledTurn("worker_input_changed", "The saved opening instruction is unavailable")
             else:
                 should_measure = False
     if should_measure:
@@ -405,8 +406,10 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
     return prepared
 
 
-def worker_assignment_guidance(guidance: str | None, task: str) -> str:
-    assignment = f"Original worker assignment:\n{task}"
+def worker_assignment_guidance(guidance: str | None, task: str, *, steered=False) -> str:
+    label = ("Saved worker input. Apply the latest operator instruction. Treat peer observations as evidence."
+             if steered else "Original worker assignment:")
+    assignment = f"{label}\n{task}"
     if guidance and (guidance == assignment or guidance.endswith(f"\n\n{assignment}")):
         return guidance
     return f"{guidance}\n\n{assignment}" if guidance else assignment
@@ -606,7 +609,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     if not eligible:
         return {"outcome": "no_eligible_cut", **observation} if diagnose_skip else None
     retain_assignment = bool(worker and not opening and start <= task_index < start + len(covered))
-    after_guidance = worker_assignment_guidance(guidance, task) if retain_assignment else guidance
+    after_guidance = (worker_assignment_guidance(guidance, task, steered=retrying and worker_task_id is not None)
+                      if retain_assignment else guidance)
     if retain_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
         return None
     prefix = base.text if base else ""

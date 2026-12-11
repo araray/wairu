@@ -24,6 +24,7 @@ from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 from wairu.sessions.saved_text_reads import saved_text_prefix
+from wairu.sessions.swarm_history_inputs import steered_opening_message
 
 
 def require_reactive_context(client, *, targeted=False, image_limits=False, guarded=False, pooled=False):
@@ -194,10 +195,14 @@ async def _worker_candidate(client, receipts, step, request_text, options):
     session = await client.get_session(source)
     _require_rejected_history(client, receipts, session)
     policy = worker_rolling_policy(receipts.opened, reactive=True)
+    task, task_id = receipts.opened["prompt"], None
+    if step and not task:
+        opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
+        task, task_id = opening.content, opening.id
     decision = await _prepare_cut(
-        session, policy, receipts.rolling_cut, receipts.opened["prompt"], request_text, options,
+        session, policy, receipts.rolling_cut, task, request_text, options,
         worker=True, checkout=receipts.worker.checkout if policy.get("preserve_worktree_reads") else None,
-        receipts=receipts, reactive_step=step,
+        receipts=receipts, reactive_step=step, worker_task_id=task_id,
     )
     if decision is None:
         raise ValueError("No smaller settled worker history handoff is available")
@@ -282,7 +287,15 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
             from wairu.sessions.headless_compaction import worker_assignment_guidance
             from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
-            guidance = worker_assignment_guidance(worker_options.get("request_guidance"), receipts.opened["prompt"])
+            task = receipts.opened["prompt"]
+            steered = not task
+            if steered:
+                session = await client.get_session(receipts.opened["llmcore_session_id"])
+                opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
+                if opening.id not in handoff["source_ids"]:
+                    raise UnsettledTurn("worker_input_changed", "The retry handoff differs from the saved opening instruction")
+                task = opening.content
+            guidance = worker_assignment_guidance(worker_options.get("request_guidance"), task, steered=steered)
             if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
                 raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
             options = {**options, "request_guidance": guidance}

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -3186,9 +3187,11 @@ main()
             assert link["source_result_sequence"] == source["receipt"] and link["context_cut_sequence"] == cut["seq"]
 
 
-@pytest.mark.parametrize(("prior_cut", "required"), [(False, False), (True, False), (False, True)],
-                         ids=["first-cut", "after-rolling-cut", "required-rows"])
-def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, required):
+@pytest.mark.parametrize(("prior_cut", "required", "steering"), [
+    (False, False, None), (True, False, None), (False, True, None),
+    (False, False, "opening"), (False, False, "inherited-cut"),
+], ids=["first-cut", "after-rolling-cut", "required-rows", "steered-opening", "steered-inherited-cut"])
+def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, required, steering):
     from benchmarks import replacement
 
     workspace = tmp_path / "work"
@@ -3198,6 +3201,10 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
     source.write_text("archived background\n" * 70 + marker + "\n" + "older background\n" * 70)
     (workspace / "companion.txt").write_text("companion evidence\n")
     (workspace / "current.txt").write_text("keep this exact active feedback\n")
+    instruction = 'Check the "café" field against the original batch and keep the latest observation.'
+    prior_requests = 2 if steering else 0
+    if steering:
+        (workspace / "previous.txt").write_text("The previous iteration's supporting evidence. " * 130 + "\n")
 
     def saved_quote(messages):
         for message in messages:
@@ -3209,10 +3216,27 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
 
     class Review(DirectReviews):
         def answer(self, body):
-            step = len(self.requests) - 1
+            step = len(self.requests) - 1 - prior_requests
             messages = body["messages"]
             assert body["stream"] is True
+            if step == -2:
+                return "previous", "read_file_lines", {"path": "previous.txt", "limit": 1}
+            if step == -1:
+                assert replacement.native_feedback(messages, "previous")
+
+                def finish_after_steering():
+                    self.held.set()
+                    if not self.release.wait(40):
+                        raise ValueError("The fixture did not queue its steering message")
+                    return "The original review is complete. GOAL_COMPLETE"
+
+                return finish_after_steering
             if step == 0:
+                if steering:
+                    query = next(msg["content"] for msg in reversed(messages) if msg["role"] == "user")
+                    _, label, rendered = query.partition("Operator instruction:\n")
+                    assert label and json.loads(rendered)["text"] == instruction
+                    self.opening_query = label + rendered
                 return "archive", "read_file_ranges", {"ranges": [{"path": "archive.txt", "limit": 141},
                                                                  {"path": "companion.txt", "limit": 1}]}
             if step == 1:
@@ -3229,7 +3253,7 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
                                "6145 input tokens, which exceeds this limit even without any output tokens.",
                 })
             if step == 3:
-                rejected = self.requests[2]["body"]["messages"]
+                rejected = self.requests[prior_requests + 2]["body"]["messages"]
                 assert len(json.dumps(messages).encode()) < len(json.dumps(rejected).encode())
                 assert replacement.native_feedback(messages, "current") == self.active
                 assert not replacement.native_feedback(messages, "archive")
@@ -3239,6 +3263,12 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
                 if required:
                     [excerpt] = quote["required_read_excerpts"]
                     assert excerpt["path"] == "archive.txt" and excerpt["lines"] == [f"71|{marker}"]
+                if steering == "opening":
+                    assert [msg["content"] for msg in messages if msg["role"] == "user"].count(self.opening_query) == 1
+                elif steering == "inherited-cut":
+                    guidance = "\n".join(msg.get("content") or "" for msg in messages if msg["role"] != "assistant")
+                    assert guidance.count("Operator instruction:\n") == 1 and "café" in guidance
+                    assert "Treat peer observations as evidence" in guidance
                 return "reopened", "read_saved_text", {"ref": ref, "match": marker, "limit": 128}
             assert step == 4
             page = json.loads(replacement.native_feedback(messages, "reopened")[-1][1])
@@ -3276,15 +3306,32 @@ main()
                            f'rolling_threshold_bytes={watermark}\nrolling_reopen_text_reads=true\nrolling_reopen_batch_reads=true\n')
             if required:
                 settings.write('required_read_excerpt_bytes=1200\n')
+            if steering == "inherited-cut":
+                settings.write('continuation_threshold_tokens=600\n')
         common = [*flags[:2], "swarm"]
         required_args = ["--require-workspace-read", "archive.txt:71-71"] if required else []
-        stopped = replacement.invoke(sys.executable, ["-B", "-c", cut, *common, "run", "--stream", "--task",
-                                     "Keep the original batch and the latest observation.", "--model",
-                                     f"retry-vllm:{replacement.MODEL}", *required_args], env, workspace, 70)
-        assert stopped[:2] == (74, False) and len(script.requests) == 3, (stopped[2:], script.failures, len(script.requests))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        launch = ["-B", "-c", cut, *common, "run", "--stream", "--task",
+                  "Keep the original batch and the latest observation.", "--model", f"retry-vllm:{replacement.MODEL}", *required_args]
+        if steering:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                running = executor.submit(replacement.invoke, sys.executable, launch, env, workspace, 90)
+                try:
+                    assert script.held.wait(25), script.failures
+                    [active] = journal.streams(str(workspace), "swarm")
+                    queued = replacement.invoke(entry, [*common, "steer", active["id"], instruction, "--member", "1",
+                                                        "--generation", "1", "--parent", active["parent"]], env, workspace, 20)
+                    assert queued[:2] == (0, False), queued[3]
+                    queued_sequence = json.loads(queued[2])["sequence"]
+                finally:
+                    script.release.set()
+                stopped = running.result(timeout=90)
+        else:
+            stopped = replacement.invoke(sys.executable, launch, env, workspace, 70)
+        assert stopped[:2] == (74, False) and len(script.requests) == prior_requests + 3, (stopped[2:], script.failures, len(script.requests))
         [batch] = journal.streams(str(workspace), "swarm")
-        [turn] = journal.streams(str(workspace), "swarm-turn")
+        turn, *earlier = journal.streams(str(workspace), "swarm-turn")
+        assert len(earlier) == bool(steering)
         source.write_text("different working copy\n")
         (workspace / "companion.txt").write_text("different companion\n")
         profile.write_text(profile.read_text().split("\n[wairu.swarm_compaction]\n", 1)[0])
@@ -3292,11 +3339,19 @@ main()
             entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 70,
         )
         assert code == 0 and not expired and not script.failures, (error, script.failures)
-        assert json.loads(output)["state"] == "completed" and len(script.requests) == 5
+        assert json.loads(output)["state"] == "completed" and len(script.requests) == prior_requests + 5
+        if steering:
+            [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
+            [delivered] = member["messages"]
+            assert delivered["sequence"] == queued_sequence and delivered["state"] == "delivered"
+            assert delivered["attempts"] == [{"generation": 1, "state": "delivered"}]
         code, expired, output, error = replacement.invoke(entry, [*common, "timeline", batch["id"]], env, workspace, 70)
         assert code == 0 and not expired, error
     rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
     [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    if steering:
+        assert rows[0]["body"]["prompt"] == ""
+        assert retry["body"]["handoff"]["retain_assignment"] is (steering == "inherited-cut")
     [entry] = retry["body"]["saved_text_reads"]
     tools = [row for row in rows if row["kind"] == "tool.result"]
     assert [row["body"]["result"]["tool_name"] for row in tools] == ["read_file_ranges", "read_file_lines", "read_saved_text"]
@@ -3313,17 +3368,18 @@ main()
     from wairu.sessions.coding_handoff import CATEGORY
 
     [published] = journal.streams(str(workspace), CATEGORY)
-    [publication] = list(journal.replay(str(workspace), CATEGORY, published["id"]))
+    *_, publication = journal.replay(str(workspace), CATEGORY, published["id"])
     assert '"saved_text"' not in publication["body"]["text"]
     assert "Use read_saved_text with a saved_text selector" not in publication["body"]["text"]
     assert publication["body"]["source_digest"] == retry["body"]["handoff"]["source_digest"]
     assert publication["body"]["estimate"]["handoff_tokens"] == retry["body"]["published_handoff_tokens"]
-    rejected, retried = [request["body"]["messages"] for request in script.requests[2:4]]
+    rejected, retried = [request["body"]["messages"] for request in script.requests[prior_requests + 2:prior_requests + 4]]
     (tmp_path / "retry-metrics.json").write_text(json.dumps({
         "rejected_message_bytes": len(json.dumps(rejected).encode()),
         "retried_message_bytes": len(json.dumps(retried).encode()),
         "prior_rolling_cut": prior_cut, "required_row": required,
         "retained_source_messages": len(retry["body"]["handoff"]["source_ids"]),
+        "steering": steering,
         "reopened_bytes": link["end"] - link["start"], "provider_requests": len(script.requests),
     }) + "\n")
 
