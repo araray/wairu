@@ -11,6 +11,7 @@ _ADMITTED = "verifier.admitted"
 _SETTLED = "verifier.settled"
 _ABANDONED = "verifier.abandoned"
 _PENDING = (_READY, _ADMITTED)
+_TEST_OUTPUT_VERSION = 2
 
 
 class DarwinVerifierReceipts:
@@ -28,6 +29,10 @@ class DarwinVerifierReceipts:
     @property
     def pending(self) -> bool:
         return self.event is not None and self.event["kind"] in _PENDING
+
+    @property
+    def extended_verifier(self) -> bool:
+        return self.opening is not None and self.opening.get("version") == _TEST_OUTPUT_VERSION
 
     def load(self) -> None:
         writer = self.writer
@@ -52,7 +57,7 @@ class DarwinVerifierReceipts:
                 )
         except (FileNotFoundError, UninitializedJournal):
             return
-        if opening["kind"] != _READY or opening["body"].get("version") != 1:
+        if opening["kind"] != _READY or opening["body"].get("version") not in (1, _TEST_OUTPUT_VERSION):
             raise ValueError("Unsupported Darwin verifier receipt.")
         self.event, self.opening, self.opening_seq = event, opening["body"], opening_seq
         self.opened_at = opening["at"]
@@ -67,7 +72,8 @@ class DarwinVerifierReceipts:
         if self.pending:
             raise ValueError("A Darwin verifier is pending. Use /recovery to review it.")
         opening = {
-            "version": 1, "answer": answer, "arguments": arguments, "authority": authority, "turn_id": turn_id,
+            "version": _TEST_OUTPUT_VERSION, "answer": answer, "arguments": arguments,
+            "authority": authority, "turn_id": turn_id,
         }
         self.opening_seq = await self._append(_READY, opening)
         self.opening = opening

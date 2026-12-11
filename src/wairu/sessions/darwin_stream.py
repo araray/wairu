@@ -1104,6 +1104,10 @@ def _emit_outcome(
     argument_issue: dict | None = None,
 ) -> None:
     """Publish one outcome per invocation without tool arguments or output."""
+    usage = _usage_observer.get()
+    check = usage.required_check if usage is not None else None
+    conflicts = check.active_conflicts if check is not None and name == "run_command" else []
+    ok = ok and not conflicts
     active = _host_tool_outcome.get()
     if active is not None and active.name == name:
         detached = execution is not None and shell_detached(name, execution)
@@ -1120,8 +1124,6 @@ def _emit_outcome(
             active.event("effect.unconfirmed", hook=hook)
         else:
             active.event("effect.succeeded" if ok else "effect.failed", hook=hook)
-    usage = _usage_observer.get()
-    check = usage.required_check if usage is not None else None
     observer = usage.on_tool_outcome if usage is not None else None
     if on_outcome is None and check is None and observer is None:
         return
@@ -1139,6 +1141,8 @@ def _emit_outcome(
             outcome.update(error_code="invalid_args", argument_issue=argument_issue)
         if unconfirmed:
             outcome["state"] = "unconfirmed"
+        if conflicts:
+            outcome["test_summary_conflicts"] = conflicts
         if check is not None:
             check.observe_outcome(outcome, denied=denied)
         if observer is not None:

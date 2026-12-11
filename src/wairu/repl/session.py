@@ -4091,7 +4091,7 @@ class REPLSession:
                 manager = await self._ensure_repl_darwin_manager()
                 if manager is None:
                     raise ValueError("The saved verifier needs an available Darwin tool bridge for shell approval.")
-                check = DarwinCompletionCheck(receipts.opening["arguments"])
+                check = DarwinCompletionCheck(receipts.opening["arguments"], extended_runners=receipts.extended_verifier)
                 tools, authority = self._bind_darwin_verifier(check, manager)
                 if authority != receipts.opening["authority"]:
                     raise ValueError("The verifier's persona or tool policy changed. Restore its original settings.")

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import settled_shell_verdict
+from wairu.sessions.test_output import CapturedTestTails, observed_test_output, retain_test_observations
 from wairu.sessions.worktree_verifiers import (
     DEFAULT_DIAGNOSTIC_BYTES,
     MAX_DIAGNOSTIC_BYTES,
@@ -18,7 +19,7 @@ from wairu.sessions.worktree_verifiers import (
 class DarwinCompletionCheck:
     def __init__(
         self, arguments: dict, *, config: dict | None = None, max_iterations: int = 10,
-        on_checkpoint: Callable[..., None] | None = None,
+        on_checkpoint: Callable[..., None] | None = None, extended_runners: bool = True,
     ):
         config = config or {}
         after = config.get("headless_check_after_iterations", 0)
@@ -36,6 +37,7 @@ class DarwinCompletionCheck:
         self.workspace = Path.cwd().resolve()
         self.checkpoint_after = after
         self.diagnostic_bytes = diagnostic_bytes
+        self.extended_runners = extended_runners
         self._on_checkpoint = on_checkpoint
         self._active_report: dict | None = None
         self._before_effect: Callable[[], Awaitable[None]] | None = None
@@ -53,6 +55,12 @@ class DarwinCompletionCheck:
     @property
     def active(self) -> bool:
         return self._active_report is not None
+
+    @property
+    def active_conflicts(self) -> list[str]:
+        if self.extended_runners and self._active_report is not None:
+            return self._active_report.get("test_summary_conflicts", [])
+        return []
 
     def bind_native_shell(self, tools):
         from wairu.sessions.tool_dispatch import _is_builtin_shell
@@ -108,23 +116,31 @@ class DarwinCompletionCheck:
     ) -> str:
         from llmcore.models import ToolCall
 
-        from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt
+        from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt, shell_output_sink
         from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
 
         report = self.report
         if iteration is not None:
             report = self.report["checkpoint"] = {"iteration": iteration}
         diagnostic = {}
+        captured = CapturedTestTails(shell_output_sink.get()) if self.extended_runners else None
 
         async def settled(payload: dict) -> None:
+            if captured is not None:
+                payload = retain_test_observations(payload, captured.text(), extended_runners=True)
             execution = {"success": True, "result": payload}
-            report.update(settled_shell_verdict(execution))
+            report.update(settled_shell_verdict(execution, extended_runners=self.extended_runners))
+            if self.extended_runners:
+                report.update(observed_test_output("run_command", execution))
             if iteration is not None and report["status"] in ("failed", "inconsistent", "timed_out"):
                 diagnostic.update(verifier_diagnostic_preview(payload, diagnostic_bytes=self.diagnostic_bytes))
             if on_exit is not None and "exit_code" in report:
+                conflicts = self.active_conflicts
                 await on_exit({
-                    "name": "run_command", "approved": True, "ok": tool_outcome_ok("run_command", execution),
+                    "name": "run_command", "approved": True,
+                    "ok": not conflicts and tool_outcome_ok("run_command", execution),
                     **shell_result_summary("run_command", execution),
+                    **({"test_summary_conflicts": conflicts} if conflicts else {}),
                 }, feedback())
 
         def feedback() -> str:
@@ -144,12 +160,15 @@ class DarwinCompletionCheck:
         report["status"] = "unconfirmed"
         token = shell_exit_receipt.set(settled)
         cwd_token = shell_execution_cwd.set(self.workspace)
+        output_token = shell_output_sink.set(captured) if captured is not None else None
         try:
             await tool_manager.execute_tool(
                 tool_call=ToolCall(id=uuid4().hex, name="run_command", arguments=dict(self.arguments)),
                 session_id=session_id,
             )
         finally:
+            if output_token is not None:
+                shell_output_sink.reset(output_token)
             shell_execution_cwd.reset(cwd_token)
             shell_exit_receipt.reset(token)
             self._active_report = None

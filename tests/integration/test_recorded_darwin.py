@@ -726,25 +726,36 @@ main()
         assert not provider.failures
 
 
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_path, exit_code):
+@pytest.mark.parametrize(("exit_code", "runner"), [(0, None), (7, None), (0, "go_test"), (0, "cargo")])
+def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_path, exit_code, runner):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     ledger = tmp_path / "invocations"
     barrier = tmp_path / "native-exit"
+    summaries = {
+        "go_test": "FAIL\texample.org/fixture\t0.004s\nFAIL",
+        "cargo": (
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+            "error: test failed, to rerun pass `--lib`"
+        ),
+    }
     (tmp_path / "verify.py").write_text(
         "from pathlib import Path\n"
         f"with Path({str(ledger)!r}).open('a') as log: print('verified', file=log)\n"
-        f"raise SystemExit({exit_code})\n"
+        + (f"print({summaries[runner]!r})\n" if runner else "")
+        + f"raise SystemExit({exit_code})\n"
     )
     provider = Script()
     provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
                                     else "Final Answer: The verifier ran.")
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
-            "--require-check", f"{sys.executable} -B ../verify.py", "-p", "Answer the fixture.",
+            "--require-check", f"{sys.executable} -B ../verify.py", "--check-tail-lines", "1",
+            "-p", "Answer the fixture.",
         ], barrier.is_file, cli=hold_after_shell_exit(barrier))
         assert not provider.failures
 
@@ -755,13 +766,18 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
     assert saved["state"] == "open" and saved["pending_verifier"] is False
     assert saved["required_check"]["exit_code"] == exit_code
     recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
-    assert recovered.returncode == (9 if exit_code else 0), recovered.stdout + recovered.stderr
+    assert recovered.returncode == (9 if exit_code or runner else 0), recovered.stdout + recovered.stderr
     payload = json.loads(recovered.stdout)
     assert payload["response"] == "The verifier ran."
-    assert payload["required_check"]["status"] == ("failed" if exit_code else "passed")
+    verdict = "inconsistent" if runner else "failed" if exit_code else "passed"
+    assert payload["required_check"]["status"] == verdict
     assert payload["usage"]["model_attempts"] == len(provider.requests)
-    assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": exit_code == 0,
-                                      "exit_code": exit_code, "timed_out": False}]
+    conflict = {"test_summary_conflicts": [runner]} if runner else {}
+    assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": not (exit_code or runner),
+                                      "exit_code": exit_code, "timed_out": False, **conflict}]
+    if runner:
+        evidence = payload["required_check"]["test_output"][runner]
+        assert evidence["shell_exit_conflict"] and evidence["streams"]["stdout"]["failed"] == 1
     replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
     assert replay.returncode == recovered.returncode and json.loads(replay.stdout) == payload
     assert ledger.read_text() == "verified\n"
@@ -774,7 +790,7 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
     [state] = map(json.loads, watched.stdout.splitlines())
     assert state["type"] == "watch.state" and state["state"] == "closed"
     assert state["completion"]["required_check"] == {
-        "status": "failed" if exit_code else "passed", "exit_code": exit_code,
+        "status": verdict, "exit_code": exit_code, **conflict,
     }
     assert "verify.py" not in watched.stdout and "The verifier ran." not in watched.stdout
 

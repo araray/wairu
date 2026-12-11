@@ -29,6 +29,7 @@ DARWIN_EDITOR_READER_VERSION = 7
 DARWIN_EDITOR_PATCH_VERSION = 8
 DARWIN_EDITOR_HANDOFF_VERSION = 9
 DARWIN_EDITOR_IMAGES_VERSION = 10
+_DARWIN_TEST_OUTPUT_OFFSET = 16
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
@@ -37,6 +38,12 @@ SKIPPED_COORDINATION_HOOK_GUIDANCE = (
     "The operator skipped an interrupted coordination post-tool hook. Its outcome remains unknown. "
     "Continue from the saved child result and check any work that depends on the hook."
 )
+
+
+def _base_recording_version(version: int | None) -> int | None:
+    if type(version) is int and version > _DARWIN_TEST_OUTPUT_OFFSET:
+        return version - _DARWIN_TEST_OUTPUT_OFFSET
+    return version
 
 
 def snapshot_limits(config: dict) -> dict[str, int]:
@@ -140,8 +147,16 @@ class DarwinRecording:
         return f"{self.writer.id[:8]}/{self.writer.tail}"
 
     @property
+    def base_version(self) -> int | None:
+        return _base_recording_version(self.opening.get("version"))
+
+    @property
+    def extended_verifier(self) -> bool:
+        return self.opening.get("version") != self.base_version
+
+    @property
     def binds_coordination_at_dispatch(self) -> bool:
-        version = self.opening.get("version")
+        version = self.base_version
         return version == DARWIN_COORDINATION_HOOK_VERSION or (
             version in (INTERACTIVE_DARWIN_RESPONSE_VERSION, *_EDITOR_VERSIONS)
             and bool(self.opening.get("private_council_scope") or self.opening.get("swarm_scope"))
@@ -190,11 +205,18 @@ class DarwinRecording:
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
                           DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS)
                          if interactive else (1, schema_version))
-            if body.get("version") not in supported:
+            version = _base_recording_version(body.get("version"))
+            if type(version) is not int or version not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
+            if version != body["version"]:
+                from wairu.sessions.required_check import valid_check_command
+
+                if (not isinstance(arguments := body.get("verifier_arguments"), dict)
+                        or not valid_check_command(arguments.get("command"))):
+                    raise ValueError("The recorded Darwin verifier is missing its command.")
             if FlyDarwinRoute.from_extra(body) is None:
                 raise ValueError("The Darwin turn has no saved route.")
-            editor = interactive and body["version"] in _EDITOR_VERSIONS
+            editor = interactive and version in _EDITOR_VERSIONS
             if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
                 raise ValueError("Invalid recorded Darwin editor authority.")
             if SHARED_PROVIDER_RETRY in body and (not interactive or body[SHARED_PROVIDER_RETRY] is not True):
@@ -215,8 +237,8 @@ class DarwinRecording:
                 raise ValueError("Invalid recorded Darwin steering authority.")
             if terminal_steering and (editor or steering != 1 or any(body[key] is not True for key in terminal_steering)):
                 raise ValueError("Invalid recorded Darwin steering authority.")
-            if body["version"] == DARWIN_EDITOR_READER_VERSION or (
-                body["version"] in (DARWIN_EDITOR_PATCH_VERSION, DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
+            if version == DARWIN_EDITOR_READER_VERSION or (
+                version in (DARWIN_EDITOR_PATCH_VERSION, DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
                 and "editor_reader" in body
             ):
                 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
@@ -225,26 +247,26 @@ class DarwinRecording:
                     raise ValueError("Invalid recorded Darwin editor reader.")
             elif "editor_reader" in body:
                 raise ValueError("Unexpected editor reader in a Darwin recording.")
-            if body["version"] == DARWIN_EDITOR_PATCH_VERSION:
+            if version == DARWIN_EDITOR_PATCH_VERSION:
                 if body.get("editor_patch") != "buffer":
                     raise ValueError("Invalid recorded Darwin grouped patch authority.")
-            elif body["version"] in (DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION):
-                handoff = body["version"] == DARWIN_EDITOR_HANDOFF_VERSION or "editor_handoff" in body
+            elif version in (DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION):
+                handoff = version == DARWIN_EDITOR_HANDOFF_VERSION or "editor_handoff" in body
                 if (handoff and body.get("editor_handoff") not in ("manual", "versioned")) or (
                     "editor_patch" in body and body["editor_patch"] != ("handoff" if handoff else "buffer")
                 ):
                     raise ValueError("Invalid recorded Darwin editor handoff authority.")
             elif "editor_patch" in body:
                 raise ValueError("Unexpected grouped patch in a Darwin recording.")
-            if body["version"] not in (DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION) and "editor_handoff" in body:
+            if version not in (DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION) and "editor_handoff" in body:
                 raise ValueError("Unexpected editor handoff in a Darwin recording.")
-            if body["version"] == DARWIN_EDITOR_IMAGES_VERSION:
+            if version == DARWIN_EDITOR_IMAGES_VERSION:
                 from wairu.sessions.darwin_editor_images import validate_editor_images
 
                 validate_editor_images(body.get("editor_images"))
             elif "editor_images" in body:
                 raise ValueError("Unexpected editor images in a Darwin recording.")
-            if body["version"] == schema_version or (editor and "response_contract" in body):
+            if version == schema_version or (editor and "response_contract" in body):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
             elif "response_contract" in body:
                 raise ValueError("Unexpected response contract in a Darwin recording.")
@@ -454,6 +476,8 @@ class DarwinRecording:
                 bind_background_followup(db, writer.workspace, writer.parent, writer.id,
                                          body["display_prompt"], background_reply, engine="darwin")
 
+        if body.get("verifier_arguments") is not None:
+            version += _DARWIN_TEST_OUTPUT_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,

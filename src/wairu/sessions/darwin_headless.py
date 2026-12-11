@@ -359,7 +359,7 @@ async def run_headless_darwin_turn(
         if sum(earlier.get(key) is not None for key in OBSERVATION_KEYS) > 1:
             raise ValueError("Conflicting saved Darwin observation boundaries.")
         binds_coordination_at_dispatch = recording.binds_coordination_at_dispatch
-        observes_coordination = binds_coordination_at_dispatch or recording.opening["version"] == DARWIN_COORDINATION_OBSERVATION_VERSION
+        observes_coordination = binds_coordination_at_dispatch or recording.base_version == DARWIN_COORDINATION_OBSERVATION_VERSION
         if ((observes_coordination or earlier.get("pending_coordination_observation"))
                 and getattr(cycle, "supports_unregistered_observe_resume", False) is not True):
             raise DarwinUnavailable("The installed llmcore cannot observe saved Darwin coordination results.")

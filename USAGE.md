@@ -13275,6 +13275,13 @@ result reports the observed shell outcome. Use `--trace-file` to retain
 the tool timing and approval evidence. Add `--record-turn` to keep the
 Darwin turn in the local journal.
 
+Darwin recognizes terminal pytest, CTest, Node TAP, Cargo libtest, and
+plain-text Go summaries in the native verifier's output. A failing summary
+with shell exit zero is inconsistent. A short `--check-tail-lines` preview
+can hide the summary while the saved verdict and counts remain available.
+When resuming a recorded turn, Wairu uses the verifier policy admitted by
+that turn.
+
 To give Darwin time to repair a failed check within the same turn, add this
 to the launch profile.
 

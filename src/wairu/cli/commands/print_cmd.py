@@ -2293,6 +2293,7 @@ async def _run_headless_darwin(
             check = DarwinCompletionCheck(
                 verifier_arguments, config=darwin_config, max_iterations=max_iterations,
                 on_checkpoint=partial(stream.emit, "check.checkpoint_result") if stream is not None else None,
+                extended_runners=recording is None or recording.extended_verifier,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)

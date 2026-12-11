@@ -489,7 +489,9 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
             raise ValueError("The recorded Darwin persona or tool policy changed. Restore the original profile.")
         if (manager := await session._ensure_repl_darwin_manager()) is None:
             raise ValueError("Could not start the terminal Darwin tool bridge.")
-        check = DarwinCompletionCheck(arguments) if (arguments := latest.opening.get("verifier_arguments")) else None
+        check = None
+        if arguments := latest.opening.get("verifier_arguments"):
+            check = DarwinCompletionCheck(arguments, extended_runners=latest.extended_verifier)
         if check is not None:
             session._bind_darwin_verifier(check, manager)
         if latest.paused:

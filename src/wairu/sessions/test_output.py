@@ -5,7 +5,7 @@ import re
 import shlex
 from posixpath import basename
 
-from wairu.sessions.local_process import valid_output_tail_lines
+from wairu.sessions.local_process import ShellOutputSink, valid_output_tail_lines
 from wairu.sessions.pytest_output import (
     PYTEST_FAILURE_DETAILS, PYTEST_SUMMARY_OUTCOMES, captured_pytest_failure_details,
     pytest_output_rows, pytest_summary_counts,
@@ -118,15 +118,23 @@ def test_tail_text(data: bytes | bytearray, offset: int) -> str:
 class CapturedTestTails:
     """Bounded in-memory suffixes of the two native shell pipes."""
 
-    def __init__(self) -> None:
+    def __init__(self, downstream: ShellOutputSink | None = None) -> None:
         self._tails = {1: bytearray(), 2: bytearray()}
         self._observed = {1: 0, 2: 0}
+        self._downstream = downstream
 
     def append(self, fd: int, data: bytes) -> None:
         tail = self._tails[fd]
         tail.extend(data[-TEST_TAIL_BYTES:])
         del tail[:-TEST_TAIL_BYTES]
         self._observed[fd] += len(data)
+        if self._downstream is not None:
+            self._downstream.append(fd, data)
+
+    def publish(self, truncated: tuple[bool, bool]) -> dict:
+        if self._downstream is not None:
+            return self._downstream.publish(truncated)
+        return {}
 
     def text(self) -> dict[str, str]:
         return {

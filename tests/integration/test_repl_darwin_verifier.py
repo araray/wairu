@@ -1,6 +1,7 @@
 """Verify an interactive Darwin edit at the terminal model boundary."""
 
 import json
+import os
 import re
 import shlex
 import sys
@@ -224,7 +225,7 @@ repl_max_iterations = 2
     assert timeline["updates"][-1]["calls"] == [final["call"]] and timeline["unassigned_activity"] == 0
 
 
-@pytest.mark.parametrize("boundary", ["approval", "admitted", "settled"])
+@pytest.mark.parametrize("boundary", ["approval", "admitted", "settled", "settled-conflict"])
 def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -241,12 +242,16 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     target.write_text("BEFORE\n")
     ledger = tmp_path / "checks"
     barrier = tmp_path / "native-exit"
+    conflict = boundary == "settled-conflict"
+    if conflict:
+        boundary = "settled"
     (tmp_path / "verify.py").write_text(
         "from pathlib import Path\n"
         "candidate = Path('candidate.txt').read_text().strip()\n"
         f"with Path({str(ledger)!r}).open('a') as log: print(candidate, file=log)\n"
         "assert candidate == 'AFTER'\n"
         + ("import time\ntime.sleep(20)\n" if boundary == "admitted" else "")
+        + ("print('FAIL\\texample.org/fixture\\t0.004s\\nFAIL')\n" if conflict else "")
     )
     command = f"{shlex.quote(sys.executable)} -B ../verify.py"
     answer_text = "The fixture has been repaired."
@@ -265,10 +270,13 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         profile.write_text(profile.read_text() + "repl_record_verifier = true\nrepl_max_iterations = 3\n")
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "recover-verifier",
                    "--tui-backend", "avui"]
         launch = hold_after_shell_exit(barrier) if boundary == "settled" else [str(entry)]
-        with Peer([*launch, *options, "--require-check", command], env, workspace, 55, tmp_path / "original.log") as peer:
+        with Peer([*launch, *options, "--require-check", command, "--check-tail-lines", "1"], env, workspace, 55,
+                  tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Repair the candidate and verify it.\r")
             peer.terminal(b"/allow 1")
@@ -307,7 +315,7 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
                     peer.terminal(b"/allow 1")
                     assert not ledger.exists()
                     peer.send(b"/allow 1\r")
-                peer.terminal(b"Required shell check passed")
+                peer.terminal(b"Required shell check inconsistent" if conflict else b"Required shell check passed")
                 peer.terminal(answer_text.encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
