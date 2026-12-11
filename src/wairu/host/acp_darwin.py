@@ -177,7 +177,7 @@ class DarwinAcp(WairuAcp):
 
     async def _inspect_archive(self, bridge, turn):
         review = None
-        if turn is not None and turn.pending:
+        if turn is not None and turn.pending and turn.opening.get("editor_buffer_guard"):
             writer = turn.writer
             source, owner = await asyncio.gather(
                 asyncio.to_thread(read_dialogue, writer.journal, writer.workspace, writer.parent,
@@ -226,6 +226,8 @@ class DarwinAcp(WairuAcp):
                 lines.append("The coordinator is active. Cancel the turn or wait for it to stop, then review again.")
             else:
                 lines.append(f"Send `/archive {writer.id} {writer.tail}` to close this turn.")
+        elif turn is not None and turn.pending:
+            lines = ["This Darwin turn was opened in the terminal. Use its /recovery command to review the archive."]
         else:
             lines = ["There is no pending Darwin turn to archive in this editor session."]
         await bridge.send_text("\n".join(lines))
