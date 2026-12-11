@@ -21,6 +21,7 @@ from wairu.sessions.saved_text_reads import (
     SAVED_TEXT_READ_TOOL,
     match_saved_text_reads,
     retained_saved_text_pages,
+    saved_text_prefix,
     saved_text_reads_enabled,
 )
 
@@ -375,34 +376,18 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         if decision and decision["outcome"] == "compacted":
             kind = (INTERACTIVE_COMPACTION_EVENT if interactive else
                     WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT)
-            if interactive or worker:
+            try:
                 await receipts.add(kind, str(step), step=step, store=store,
                                    **({"history": history} if interactive else {}), **decision)
-                current = receipts.rolling_cut
+            except RejectedRollingCut as exc:
+                if decision.get("retired_read_sources"):
+                    raise UnsettledTurn("context_compaction_rejected", "Could not retire stale worktree source quotes") from exc
+                if diagnostic:
+                    observation = {key: value for key, value in decision.items() if key.startswith(("before_", "watermark_"))}
+                    skipped_kind = INTERACTIVE_COMPACTION_SKIPPED if interactive else HEADLESS_COMPACTION_SKIPPED
+                    await receipts.add(skipped_kind, str(step), step=step, outcome="compaction_unavailable", **observation)
             else:
-                # Durability guard for ordinary headless rolling compaction: the
-                # pre-append validation in receipts.add re-runs the same
-                # structural and roster checks that replay applies, including
-                # bindings the local shape check cannot see (for example a
-                # saved shell command roster mismatch). On a typed rejection,
-                # keep the prior accepted projection and record the
-                # content-free unavailable skip when this step has none and a
-                # byte-watermark skip is representable; otherwise continue
-                # with the current complete native feedback. Other errors from
-                # the journal keep their established behavior.
-                try:
-                    await receipts.add(kind, str(step), step=step, store=store, **decision)
-                except RejectedRollingCut:
-                    decision = ({"outcome": "compaction_unavailable",
-                                 **{key: value for key, value in decision.items()
-                                    if key.startswith(("before_", "watermark_"))}}
-                                if "threshold_bytes" in policy
-                                and (receipts.rolling_skip or {}).get("step") != step else None)
-                    if decision is not None:
-                        await receipts.add(HEADLESS_COMPACTION_SKIPPED, str(step), step=step, **decision)
-                    decision = None
-                else:
-                    current = receipts.rolling_cut
+                current = receipts.rolling_cut
         elif decision:
             origin = INTERACTIVE_COMPACTION_SKIPPED if interactive else HEADLESS_COMPACTION_SKIPPED
             await receipts.add(origin, str(step), step=step, **decision)
@@ -653,11 +638,14 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             return None
     text_policy = saved_text_reads_enabled(policy)
     matched_reads = {}
+    earlier_reads = {}
     retained_pages = frozenset()
     if text_policy and receipts is not None:
         retained_pages = await asyncio.to_thread(retained_saved_text_pages, receipts, sources)
         if any(tool.name == SAVED_TEXT_READ_TOOL for tool in options.get("tools") or ()):
             matched_reads = await asyncio.to_thread(match_saved_text_reads, receipts, sources)
+            earlier_reads = {entry["source"]: entry for entry in (current or {}).get("saved_text_reads", ())}
+    prefix_reads = list(earlier_reads.values()) if base and current and base == _handoff(current) else []
     digest = history_handoff_digest(covered)
     commands = None
     if not worker and saved_commands_enabled(policy):
@@ -695,20 +683,25 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         declined = "compaction_unavailable"
         fallback = None
         if refresh_prefix:
-            earlier_text, selected, earlier_sources, pages = "", covered, (), covered_pages
+            candidate_prefix, inherited, selected, earlier_sources, pages = "", [], covered, (), covered_pages
         else:
-            earlier_text, selected, earlier_sources, pages = prefix, sources, prior_sources, exact_pages
+            candidate_prefix, inherited, selected, earlier_sources, pages = prefix, prefix_reads, sources, prior_sources, exact_pages
         if archive and worker and pages and protected_reads:
             pages = {source: page for source, page in pages.items() if source not in protected_reads}
         # The archive rendering ignores optional excerpt sizes, so it is tried
         # once instead of repeating equivalent archive candidates.
         for (head_chars, tail_chars), line_evidence in product(sizes or excerpt_sizes, line_formats):
-            text_roster = [matched_reads[msg.id] for msg in selected
-                           if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars]
-            if worker and pages:
-                text_roster = [entry for entry in text_roster if entry["source"] not in pages]
+            text_roster = list(inherited)
+            for message in selected:
+                if entry := earlier_reads.get(message.id):
+                    text_roster.append(entry)
+                elif ((entry := matched_reads.get(message.id)) and len(message.content) > head_chars + tail_chars
+                      and (not worker or message.id not in (pages or ()))):
+                    text_roster.append(entry)
             text_roster = text_roster[-MAX_SAVED_TEXT_READS:]
+            text_refs = {entry["source"]: entry["ref"] for entry in text_roster}
             try:
+                earlier_text = saved_text_prefix(candidate_prefix, text_refs) if text_policy else candidate_prefix
                 text, excerpts = await asyncio.to_thread(
                     _archive_extract if archive else _literal_extract, selected,
                     (MAX_HANDOFF_BYTES if budget is None else budget) - len(earlier_text.encode()) - footer_bytes,
@@ -719,7 +712,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     prior_sources=earlier_sources,
                     alias_repeated_user_text=alias_repeated_user_text or (archive and worker and coalesce),
                     omit_tool_roles=omit_tool_roles,
-                    saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
+                    saved_text_refs=text_refs,
                     exact_tool_feedback=(retained_pages | frozenset(protected_reads or ())
                                          if archive and worker else retained_pages),
                     saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},

@@ -33,7 +33,6 @@ from wairu.sessions.provider_failure import unconfirmed_buffered_failure
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
 from wairu.sessions.headless_compaction import (
-    HEADLESS_COMPACTION_EVENT,
     INTERACTIVE_COMPACTION_EVENT,
     INTERACTIVE_COMPACTION_SKIPPED,
     ROLLING_COMPACTION_EVENTS,
@@ -302,7 +301,7 @@ def _valid_index_review(value: object) -> bool:
 
 
 class RejectedRollingCut(ValueError):
-    """A proposed ordinary headless rolling cut failed structural validation."""
+    """A proposed rolling cut failed the validation required by journal replay."""
 
 
 class UnsettledTurn(ValueError):
@@ -3346,13 +3345,8 @@ class CodingReceipts(JournalWriter):
 
         if observes_verifier_edits(self, kind, body):
             body["required_edit_inputs"] = await asyncio.to_thread(observe_verifier_edits, self)
-        if kind == HEADLESS_COMPACTION_EVENT and self._rolling_event_error(kind, body) is not None:
-            # Durability guard for ordinary headless rolling compaction: the
-            # candidate cut fails the same structural validation replay
-            # applies, so refuse it before the journal records a sequence the
-            # projection could never accept. Real journal or cancellation
-            # failures below keep their established behavior.
-            raise RejectedRollingCut("Invalid rolling context compaction receipt")
+        if kind in ROLLING_COMPACTION_EVENTS and (error := self._rolling_event_error(kind, body)):
+            raise RejectedRollingCut(error)
         if kind == WORKER_TOKENIZER_FALLBACK_EVENT and (error := self._rolling_event_error(kind, body)):
             raise ValueError(error)
 

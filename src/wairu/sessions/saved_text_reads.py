@@ -335,6 +335,27 @@ def _saved_text_source(turn, ref):
     return None
 
 
+def saved_text_prefix(text, refs):
+    """Keep inherited quote rows in step with the new cut's saved selectors."""
+    from wairu.sessions.handoff_summary import json_line
+
+    if '"saved_text"' not in text:
+        return text
+    lines = []
+    for line in text.split("\n"):
+        if line.startswith("{") and '"saved_text"' in line:
+            quote = json.loads(line)
+            source = quote.get("source")
+            if "saved_text" in quote and (not isinstance(source, str) or refs.get(source) != quote["saved_text"]):
+                del quote["saved_text"]
+                if quote.keys() == {"source"}:
+                    # The archive sometimes renders a pointer with no excerpt.
+                    continue
+                line = json_line(quote)
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def valid_saved_text_roster(turn, cut):
     roster = cut.get("saved_text_reads")
     if not isinstance(roster, list) or len(roster) > MAX_SAVED_TEXT_READS:

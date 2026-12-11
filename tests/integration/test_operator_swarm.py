@@ -2904,11 +2904,12 @@ main()
         assert [row["body"]["pressure_sequence"] for row in events() if row["kind"] == "attempt.started"][-1] == cut["seq"]
 
 
-@pytest.mark.parametrize(("managed", "guarded", "protected", "batch_read"), [
-    (False, False, False, False), (True, False, False, False), (False, True, False, False), (False, False, True, False),
-    (False, False, False, True), (True, False, False, True),
-], ids=["reviewer", "worktree", "guarded", "required-excerpt", "reviewer-batch", "worktree-batch"])
-def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected, batch_read):
+@pytest.mark.parametrize(("managed", "guarded", "protected", "batch_read", "successive"), [
+    (False, False, False, False, False), (True, False, False, False, False), (False, True, False, False, False),
+    (False, False, True, False, False), (False, False, False, True, False), (True, False, False, True, False),
+    (False, False, False, True, True),
+], ids=["reviewer", "worktree", "guarded", "required-excerpt", "reviewer-batch", "worktree-batch", "successive-batches"])
+def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected, batch_read, successive):
     from benchmarks import replacement
 
     from wairu.plugins.text_edits import file_revision
@@ -2922,6 +2923,9 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
     extra = workspace / "extra.txt"
     if batch_read:
         extra.write_text("companion answer 17\n")
+    later = workspace / "later.txt"
+    if successive:
+        later.write_text("later background\n" * 70 + "second answer 81\n" + "other background\n" * 70)
     if managed:
         for args in (("init", "-b", "fixture-base"), ("add", "."), ("-c", "user.name=Test", "-c",
                      "user.email=test@example.invalid", "commit", "-m", "Seed sources")):
@@ -2930,9 +2934,38 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
     class Review(DirectReviews):
         awaiting_continuation = False
         archive_bytes = b""
+        later_bytes = b""
+
+        def reopen_successive(self, messages):
+            feedback = replacement.native_feedback
+            if opened := feedback(messages, "opened-second"):
+                page = json.loads(opened[-1][1])
+                assert page["data"].startswith("second answer 81")
+                assert page["data"].encode() == self.later_bytes[page["start"]:page["end"]]
+                return "Reopened both batches from their original results. GOAL_COMPLETE"
+            if feedback(messages, "final-read"):
+                assert not feedback(messages, "archive") and not feedback(messages, "later")
+                quotes = {row.get("result_for"): row["saved_text"] for message in messages
+                          if message["role"] == "assistant" for line in (message["content"] or "").splitlines()
+                          if line.startswith("{") and "saved_text" in (row := json.loads(line))}
+                assert quotes["archive"] == self.first_ref
+                if opened := feedback(messages, "opened-first"):
+                    page = json.loads(opened[-1][1])
+                    assert page["data"].startswith("original answer 42")
+                    assert page["data"].encode() == self.archive_bytes[page["start"]:page["end"]]
+                    return "opened-second", "read_saved_text", {"ref": quotes["later"], "match": "second answer 81", "limit": 128}
+                return "opened-first", "read_saved_text", {"ref": self.first_ref, "match": "original answer 42", "limit": 128}
+            if observed := feedback(messages, "later"):
+                self.later_bytes = observed[-1][1].encode()
+                return "final-read", "read_file_lines", {"path": "current.txt", "limit": 1}
+            if feedback(messages, "current"):
+                return "later", "read_file_ranges", {"ranges": [{"path": "later.txt", "limit": 141},
+                                                               {"path": "current.txt", "limit": 1}]}
 
         def answer(self, body):
             messages = body["messages"]
+            if successive and (answer := self.reopen_successive(messages)):
+                return answer
             tools = {item["function"]["name"]: item["function"]["parameters"] for item in body["tools"]}
             assert "line" in tools["read_saved_text"]["properties"]
             if protected and self.awaiting_continuation:
@@ -2988,10 +3021,23 @@ from wairu.cli.main import main
 from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
+if CUT_STEP == 4:
+    from wairu.sessions import headless_compaction
+    from wairu.sessions.coding_handoff import _handoff
+
+    prepare = headless_compaction._prepare_cut
+    async def extend_saved_prefix(session, policy, current, task, request, options, **kwargs):
+        # Exercise the renderer's append path with the exact admitted earlier cut.
+        if current:
+            options = {**options, 'history_handoff': _handoff(current)}
+        return await prepare(session, policy, current, task, request, options, **kwargs)
+
+    headless_compaction._prepare_cut = extend_saved_prefix
+
 record = RecordedWorkerTurn.add
 async def stop_after_cut(self, kind, *args, **kwargs):
     await record(self, kind, *args, **kwargs)
-    if kind == WORKER_COMPACTION_EVENT:
+    if kind == WORKER_COMPACTION_EVENT and kwargs['step'] == CUT_STEP:
         os._exit(74)
 
 RecordedWorkerTurn.add = stop_after_cut
@@ -3034,7 +3080,7 @@ main()
         if protected:
             assignment_args = ["--require-workspace-read", "archive.txt:71-71"]
         launched = replacement.invoke(
-            sys.executable, ["-B", "-c", crash, *common, "run", "--task", "Read and reopen the original answer.",
+            sys.executable, ["-B", "-c", crash.replace("CUT_STEP", "2"), *common, "run", "--task", "Read and reopen the original answer.",
                              "--model", f"deepseek:{replacement.MODEL}", *assignment_args], env, workspace, 70,
         )
         assert launched[:2] == (74, False), (launched[3], script.failures)
@@ -3044,18 +3090,26 @@ main()
         [cut] = [row for row in journal.replay(str(workspace), "swarm-turn", turn["id"])
                  if row["kind"] == "context.worker_compacted"]
         [source] = cut["body"]["saved_text_reads"]
+        resume = [*common, "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"]
         if not managed:
             old.write_text("changed answer 99\n")
             if batch_read:
                 extra.write_text("changed companion 100\n")
         profile.write_text(original)
+        if successive:
+            script.first_ref = source["ref"]
+            interrupted = replacement.invoke(
+                sys.executable, ["-B", "-c", crash.replace("CUT_STEP", "4"), *resume], env, workspace, 70,
+            )
+            assert interrupted[:2] == (74, False), (interrupted[3], script.failures)
+            later.write_text("changed second answer 99\n")
+            resume = [*common, "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown"]
         code, expired, output, error = replacement.invoke(
-            entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
-            env, workspace, 70,
+            entry, resume, env, workspace, 70,
         )
         assert code == 0 and not expired and not script.failures, (error.decode(), script.failures)
         result = json.loads(output)
-        assert result["state"] == "completed" and len(script.requests) == (5 if batch_read else 4)
+        assert result["state"] == "completed" and len(script.requests) == (7 if successive else 5 if batch_read else 4)
         code, expired, output, error = replacement.invoke(
             entry, [*common, "timeline", batch["id"]], env, workspace, 70,
         )
@@ -3067,6 +3121,21 @@ main()
             [continuation] = [row for row in events if row["kind"] == "context.pressure" and row["iteration"] == 1]
             assert continuation["outcome"] == "compacted" and continuation["required_read_rows"] == 1
             assert result["members"][0]["result"]["read_evidence"]["verified"]
+        elif successive:
+            rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
+            cuts = {row["body"]["step"]: row for row in rows if row["kind"] == "context.worker_compacted"}
+            roster = {entry["call_id"]: entry for entry in cuts[4]["body"]["saved_text_reads"]}
+            first, second = roster["archive"], roster["later"]
+            assert first == source
+            links = [row["saved_text_page"] for row in events if "saved_text_page" in row]
+            assert [link["source_result_sequence"] for link in links] == [first["receipt"], second["receipt"]]
+            rosters = {row["seq"]: row["body"]["saved_text_reads"] for row in cuts.values()}
+            assert links[0]["context_cut_sequence"] == cuts[4]["seq"]
+            for link, entry in zip(links, (first, second)):
+                assert entry in rosters[link["context_cut_sequence"]]
+            results = [row["body"]["result"]["tool_name"] for row in rows if row["kind"] == "tool.result"]
+            assert results == ["read_file_ranges", "read_file_lines", "read_file_ranges", "read_file_lines",
+                               "read_saved_text", "read_saved_text"]
         elif batch_read:
             links = [row["saved_text_page"] for row in events if "saved_text_page" in row]
             assert len(links) == 2 and links[0]["start"] < links[1]["start"]

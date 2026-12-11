@@ -1571,6 +1571,37 @@ next_main()
             assert all(row["ok"] and "source_ranges" not in row for row in calls)
 
 
+def test_inherited_saved_text_eviction_preserves_plain_quotes_and_removes_empty_pointers():
+    from wairu.sessions.handoff_summary import json_line
+    from wairu.sessions.saved_text_reads import saved_text_prefix
+
+    kept = {"source": "kept", "saved_text": "1" * 32}
+    evicted = {"source": "evicted", "saved_text": "2" * 32}
+    pointer = {"source": "pointer", "saved_text": "3" * 32}
+    detail = {"role": "tool", "result_for": "native", "head": 'Historical text containing literal "saved_text"'}
+    # The inherited ref is valid for exactly one occurrence.
+    foreign = {"source": "other-turn", "saved_text": kept["saved_text"], **detail}
+    prefix = "Previous history.\n" + "\n".join(map(json_line, [kept, {**evicted, **detail}, pointer, foreign])) + "\n\n"
+    retained = saved_text_prefix(prefix, {kept["source"]: kept["saved_text"]})
+    expected = [kept, {"source": "evicted", **detail}, {"source": "other-turn", **detail}]
+    assert retained == "Previous history.\n" + "\n".join(map(json_line, expected)) + "\n\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["context.headless_compacted", "context.interactive_compacted", "context.worker_compacted"])
+async def test_invalid_rolling_cut_is_rejected_before_journaling(tmp_path, kind):
+    from wairu.sessions.coding_receipts import CodingReceipts, RejectedRollingCut
+    from wairu.sessions.journal import SessionJournal
+
+    turn = CodingReceipts(SessionJournal(tmp_path / "journal"), str(tmp_path))
+    if kind == "context.worker_compacted":
+        turn.stream_category = "swarm-turn"
+    turn.record = AsyncMock()
+    with pytest.raises(RejectedRollingCut, match="Invalid rolling context compaction receipt"):
+        await turn.add(kind, "2", step=2)
+    turn.record.assert_not_awaited()
+
+
 @pytest.mark.parametrize(("reopen", "reader"), [
     (False, "read_file"), (True, "read_file"), (True, "read_file_lines"),
     (True, "read_file_ranges"),
