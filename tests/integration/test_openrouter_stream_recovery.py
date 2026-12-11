@@ -805,12 +805,15 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 peer.terminal(b"Dispatch timing")
                 peer.terminal(b"dispatch to adapter")
                 peer.terminal(b"First visible text")
+                # Wrapped timing rows can push the remaining details below the inline viewport.
+                peer.send(b"\t" + b"\x1b[B" * 5)
                 peer.terminal(b"Prepared input")
                 peer.terminal(b"tool declarations")
+                peer.send(b"\x1b[B" * 4)
                 peer.terminal(b"HTTP transfer")
-                peer.send(b"\t\x1b[6~")
                 if activity_supported:
                     peer.terminal(b"2 chunks")
+                peer.send(b"\x1b[B" * 4)
                 peer.terminal(b"Estimated context tokens")
                 # The terminal update can reuse the existing "Prepared " prefix.
                 peer.terminal(b"message sources")
