@@ -103,10 +103,10 @@ def chrome_tab(home, link, *flags, downloads=None):
     profile = home / "chrome"
     profile.mkdir()
     env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile), "XDG_CACHE_HOME": str(profile)}
-    with subprocess.Popen(
+    with (home / "chrome.log").open("wb") as log, subprocess.Popen(
         [chrome, "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
          "--remote-debugging-port=0", "--user-data-dir=" + str(profile), *flags, "about:blank"],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=env, stdout=subprocess.DEVNULL, stderr=log,
     ) as process:
         try:
             def connect():
@@ -119,16 +119,20 @@ def chrome_tab(home, link, *flags, downloads=None):
                 except (OSError, ValueError, IndexError, StopIteration, websocket.WebSocketException):
                     return None
 
-            client = eventually(connect, timeout=10)
+            client = eventually(connect, timeout=25)
             with closing(client):
+                client.settimeout(12)
                 sequence = 0
 
                 def call(method, **params):
                     nonlocal sequence
                     sequence += 1
                     client.send(json.dumps({"id": sequence, "method": method, "params": params}))
-                    while (message := json.loads(client.recv())).get("id") != sequence:
-                        pass
+                    try:
+                        while (message := json.loads(client.recv())).get("id") != sequence:
+                            pass
+                    except websocket.WebSocketTimeoutException:
+                        pytest.fail(f"Chrome timed out on {method}. See {home / 'chrome.log'}.")
                     assert "error" not in message
                     return message["result"]
 
