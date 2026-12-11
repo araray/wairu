@@ -13333,6 +13333,7 @@ repl_record_turns = true
 # repl_correct_read_prefixes = true
 # repl_correct_edit_prefixes = true
 # repl_observe_file_edits = true
+# reflect_initial_context = true
 ```
 
 With this profile, Darwin saves the task, original context, provider
@@ -13350,6 +13351,13 @@ resume, Wairu uses the saved native result or verifies the approved
 post-image before continuing. A partial edit carries its saved applied
 and failed counts. Set `repl_observe_file_edits = false` to use the earlier
 historical feedback for new turns. Each turn keeps the setting it opened with.
+
+On compatible llmcore builds, Darwin carries the admitted workspace and
+persona guidance into reflection. Set `reflect_initial_context = false`
+under `[wairu.darwin]` to omit it in new CLI turns and Darwin advice.
+Hosted Darwin Swarm workers use the same setting under
+`[wairu.swarm_darwin]`. Recorded turns and workers keep their admitted policy
+when reopened.
 
 New recorded Darwin turns carry recent settled prompt-and-reply pairs
 from the same workspace and conversation. Matching recorded Lite
