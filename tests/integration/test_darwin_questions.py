@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,8 +17,8 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.host.protocol import HostError
 
 
-@pytest.mark.parametrize("form", [False, True], ids=("choice", "form"))
-def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monkeypatch, form):
+@pytest.mark.parametrize("mode", ["choice", "form", "expiry"])
+def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -25,12 +26,15 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     launcher = str(Path(sys.executable).with_name("wairu"))
+    form, expiry = mode == "form", mode == "expiry"
     tool = "ask_user_questions" if form else "ask_user_question"
     question = "Which delivery road should be used?"
     item = {"question": question, "choices": [{"id": "north", "label": "North route"}, {"id": "south", "label": "South route"}]}
     selection = {"choice_id": "north"}
     second = {"id": "label", "question": "Which label belongs on the parcel?", "allow_text": True}
     proposal = {"questions": [{"id": "route", **item}, second]} if form else item
+    if expiry:
+        proposal = {**proposal, "timeout_seconds": 5}
     answer = {"answers": [{"id": "route", "answer": selection}, {"id": "label", "answer": {"text": "PARCEL-FIXTURE"}}]} if form else selection
     provider = Script()
     proposed, observations = [], []
@@ -43,7 +47,7 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
             assert any(definition["function"]["name"] == tool for definition in body["tools"])
             proposed.append(tool)
             return "operator-choice", tool, proposal
-        assert "north" in messages
+        assert ("expired" if expiry else "north") in messages
         if form:
             assert "PARCEL-FIXTURE" in messages
         observations.append(True)
@@ -59,9 +63,17 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
         async with ready_socket(host, sock, workspace) as client:
             assert client.hello["darwin_questions"] == 1
             request = await client.pending_question(turn_id, form=form)
-            assert request["state"] == "pending" and request["call_id"] == tool
+            assert request["call_id"] == tool
             address = (turn_id, request["question_id"])
             command = uuid4().hex
+            if expiry:
+                await asyncio.sleep(max(0, request["deadline_ms"] / 1000 - time.time()) + 0.02)
+                assert (await client.read_question(*address))["state"] == "expiring"
+                with pytest.raises(HostError) as late:
+                    await client.answer_question(*address, command, at=request["at"], answer=answer)
+                assert late.value.error["code"] == "conflict"
+                return address
+            assert request["state"] == "pending"
             with pytest.raises(HostError) as stale:
                 await client.answer_question(*address, command, at=request["at"] - 1, answer=answer, form=form)
             assert stale.value.error["code"] == "conflict"
@@ -80,6 +92,7 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
             with pytest.raises(HostError) as duplicate:
                 await client.call(method, **{**args, "command_id": uuid4().hex})
             assert duplicate.value.error["code"] == "conflict"
+            return address
 
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
@@ -110,12 +123,18 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
                     viewer.send(f"/submit {token}\r".encode())
                     viewer.terminal(b"Answer recorded")
 
-            asyncio.run(settle(host, turn["id"], submit_form))
-        assert len(provider.requests) == 2
-        with Peer(options, env, workspace, 120, tmp_path / "resumed.log") as owner:
-            owner.terminal(b"Enter sends")
-            owner.send(b"/resume-turn\r")
-            assert owner.terminal(b"The recorded answer was used.", question.encode()) == b"The recorded answer was used."
+            address = asyncio.run(settle(host, turn["id"], submit_form))
+            assert len(provider.requests) == 2
+            with Peer(options, env, workspace, 120, tmp_path / "resumed.log") as owner:
+                owner.terminal(b"Enter sends")
+                owner.send(b"/resume-turn\r")
+                assert owner.terminal(b"The recorded answer was used.", question.encode()) == b"The recorded answer was used."
+            if expiry:
+                async def check_expiry():
+                    async with ready_socket(host, sock, workspace) as client:
+                        assert (await client.read_question(*address))["state"] == "expired"
+
+                asyncio.run(check_expiry())
         assert proposed == [tool] and observations and not provider.failures
 
 
