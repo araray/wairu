@@ -170,7 +170,7 @@ def test_installed_avui_inspects_tower_during_an_approval_and_retires_from_its_p
             str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--provider", "deepseek",
             "--model", fixture.MODEL, "--session", "owner", "--record-turns", "--tui-backend", "avui",
         ]
-        with Peer(command, env, workspace, 65, tmp_path / "tower.log") as peer:
+        with Peer(command, env, workspace, 65, tmp_path / "tower.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/tower on\r")
             peer.terminal(b"Base main")
@@ -181,11 +181,10 @@ def test_installed_avui_inspects_tower_during_an_approval_and_retires_from_its_p
             peer.send(b"Apply the fixture edit to quote.py.\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/tower status\r")
-            peer.terminal(f"Assignment {assignment['assignment']}".encode())
+            peer.visible(f"Assignment {assignment['assignment']}", "No Tower batches on this base.")
             peer.send(b"/tower teardown\r")
-            peer.terminal(f"Eligible {assignment['assignment']}".encode())
             digest = tower.preview_teardown()["digest"]
-            peer.terminal(digest.encode())
+            peer.visible(f"Eligible {assignment['assignment']}", digest)
             assert checkout.is_dir() and source.read_text() == fixture.ORIGINAL and len(model.requests) == 1
             peer.send(b"/allow 1\r")
             peer.terminal(b"TOWER-MAIN-TURN-DONE")
