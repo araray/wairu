@@ -1,14 +1,66 @@
 """Reuse a checkout's llmcore preset through both installed terminals."""
 
+import asyncio
 import hashlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script
+
+
+@pytest.mark.parametrize("operation", ["save", "delete"])
+async def test_repeated_interrupt_keeps_the_preset_write_exclusive(tmp_path, monkeypatch, operation):
+    from llmcore.storage.json_session import JsonSessionStorage
+
+    from wairu.repl.context_presets import context_preset_command
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    (tmp_path / "note.md").write_text("Selected context\n")
+    storage = JsonSessionStorage()
+    await storage.initialize({"path": str(tmp_path / "sessions")})
+    session = SimpleNamespace(_llmcore=storage, draft_file_roots=lambda: ())
+    if operation == "delete":
+        await context_preset_command(session, "save review note.md")
+    method = f"{operation}_context_preset"
+    write = getattr(storage, method)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def staged_write(*args):
+        started.set()
+        await release.wait()
+        return await write(*args)
+
+    monkeypatch.setattr(storage, method, staged_write)
+    command = "save review note.md" if operation == "save" else "delete review"
+    task = asyncio.create_task(context_preset_command(session, command))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+        with pytest.raises(ValueError, match="Another terminal is updating context presets"):
+            await context_preset_command(session, "list")
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        listed = await context_preset_command(session, "list")
+        if operation == "save":
+            assert listed == "review"
+            [preset] = await storage.list_context_presets()
+            saved = await storage.get_context_preset(preset["name"])
+            assert [item.source_identifier for item in saved.items] == ["note.md"]
+        else:
+            assert listed == "No saved context presets for this checkout"
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await storage.close()
 
 
 def test_installed_context_preset_stages_live_files_without_sending(tmp_path, monkeypatch):

@@ -12,8 +12,13 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from wairu.repl.source_quotes import MAX_QUOTE_LINES, numbered_excerpt, render_quote, resolve_draft_path
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, default_journal
+from wairu.repl.source_quotes import (
+    MAX_QUOTE_LINES,
+    numbered_excerpt,
+    render_quote,
+    resolve_draft_path,
+)
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, default_journal, drain_write
 from wairu.workspace_instructions import instruction_scope
 
 _KIND = "wairu.workspace-files.v1"
@@ -122,15 +127,8 @@ def _stored_sources(preset, name, workspace, label):
 async def _save_preset(client, preset):
     from llmcore.exceptions import LLMCoreError
 
-    save = asyncio.create_task(client.save_context_preset(preset))
     try:
-        await asyncio.shield(save)
-    except asyncio.CancelledError:
-        await asyncio.gather(save, return_exceptions=True)
-        if save.cancelled() or save.exception() is not None:
-            with suppress(LLMCoreError, OSError, NotImplementedError):
-                await client.delete_context_preset(preset.name)
-        raise
+        await client.save_context_preset(preset)
     except (LLMCoreError, OSError):
         with suppress(LLMCoreError, OSError, NotImplementedError):
             await client.delete_context_preset(preset.name)
@@ -183,7 +181,7 @@ async def context_preset_command(session, args: str) -> str | PresetDraft:
             if action == "save":
                 if preset is not None:
                     raise ValueError("That context preset name is already in use")
-                await _save_preset(client, ContextPreset(
+                preset = ContextPreset(
                     name=name, metadata=_metadata(workspace, label), items=[
                         ContextPresetItem(
                             type=ContextItemType.PRESET_FILE_REFERENCE, source_identifier=item.path,
@@ -191,13 +189,19 @@ async def context_preset_command(session, args: str) -> str | PresetDraft:
                         )
                         for item in sources
                     ],
-                ))
+                )
+                _, cancelled = await drain_write(_save_preset(client, preset))
+                if cancelled is not None:
+                    raise cancelled
                 return f"Saved context preset {label} · {len(sources)} excerpts"
             if preset is None:
                 raise ValueError("No context preset with that name in this checkout")
             sources = _stored_sources(preset, name, workspace, label)
             if action == "delete":
-                if not await client.delete_context_preset(name):
+                deleted, cancelled = await drain_write(client.delete_context_preset(name))
+                if cancelled is not None:
+                    raise cancelled
+                if not deleted:
                     raise ValueError("The context preset could not be deleted")
                 return f"Deleted context preset {label}"
     except CoordinatorBusy:
