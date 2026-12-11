@@ -12,7 +12,6 @@ import sys
 import venv
 from pathlib import Path
 
-
 BRANCHES = {"confy": "main", "grimoire": "main", "llmcore": "main", "wairu": "feature/wairu-next"}
 
 
@@ -58,10 +57,13 @@ def virtualenv_python(path: Path) -> Path:
         raise ValueError(f"{path} is missing pyvenv.cfg.")
     probe = run([str(executable), "-I", "-c",
                  "import importlib.util, json, sys; "
-                 "print(json.dumps([sys.prefix, importlib.util.find_spec('pip') is not None]))"], capture=True)
-    prefix, has_pip = json.loads(probe)
+                 "print(json.dumps([sys.prefix, list(sys.version_info[:2]), "
+                 "importlib.util.find_spec('pip') is not None]))"], capture=True)
+    prefix, version, has_pip = json.loads(probe)
     if Path(prefix).resolve() != path.resolve():
         raise ValueError(f"{executable} does not belong to the requested virtual environment.")
+    if version < [3, 11]:
+        raise ValueError(f"{path} uses Python {version[0]}.{version[1]}. Choose a Python 3.11+ environment.")
     if not has_pip:
         run([str(executable), "-I", "-m", "ensurepip", "--upgrade"])
     return executable
