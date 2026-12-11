@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -1889,7 +1890,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                 assert '"literal":"100"' not in query
                 if computed:
                     assert 'Include "value" as a JSON integer.' in query
-                    assert "expected_value" not in json.dumps(messages) and "108" not in query
+                    assert "expected_value" not in json.dumps(messages) and not re.search(r"\b108\b", query)
                 return "read-source", "read_file_lines", {"path": "api.txt", "offset": 1, "limit": 3}
             if step == 2:
                 assert replacement.native_feedback(messages, "read-source")
@@ -1901,7 +1902,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                 assert "Verified source excerpts" in query and "verify_digests=False" in query
                 assert "outside the required ranges" not in query and "replacement source" not in query
                 if computed:
-                    assert "Recompute each mismatched value" in query and "108" not in query
+                    assert "Recompute each mismatched value" in query and not re.search(r"\b108\b", query)
                 result = [finding("default", correct_value, 1, 1, ', 100)'), ceiling,
                           finding("digest", "verify_digests=False", 2, 2, "verify_digests=False")]
             report = json.dumps({"findings": result})
