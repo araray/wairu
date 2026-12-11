@@ -46,6 +46,12 @@ class DarwinResponse:
             return AnswerCheck("moderation_blocked")
         return AnswerCheck(OUTPUT_LIMIT_REASON) if truncated else self.schema.check(text)
 
+    def _result(self, check, *, repaired):
+        outcome = self.schema.result(check, repaired=repaired)
+        if check.reason == OUTPUT_LIMIT_REASON:
+            outcome["output_truncated"] = True
+        return outcome
+
     def check_outcome(self, outcome):
         """Validate the outcome when reopening a journal, including JSON null."""
         validation = outcome.get("response_validation") if isinstance(outcome, dict) else None
@@ -60,11 +66,11 @@ class DarwinResponse:
             check = self.schema.check(text)
             if check.reason is not None:
                 raise ValueError("Invalid recorded Darwin structured answer.")
-        expected = self.schema.result(check, bool(repaired))
+        expected = self._result(check, repaired=bool(repaired))
         if contract_digest(outcome) != contract_digest(expected):
             raise ValueError("Recorded Darwin answer differs from its schema outcome.")
 
-    def repair(self, provider, model, state, snapshot, reason, options):
+    def repair(self, provider, model, state, snapshot, reason, options, verifier):
         """Carry the admitted goal and bounded observations into one tool-free request."""
         supports = getattr(provider, "supports_chat_response_schema", None)
         response_format = self.schema.native_repair_format() if self.native and callable(supports) and supports(model) else None
@@ -73,7 +79,10 @@ class DarwinResponse:
              "is_error": result["is_error"], "truncated": result["truncated"]}
             for row in snapshot["iterations"] if (result := row.get("tool_result")) is not None
         ], ensure_ascii=False)
-        content = f"Task:\n{state.goal}\n\nCompleted work observations:\n{observations}\n\nPrevious answer:\n{snapshot['final_answer'] or ''}"
+        content = f"Task:\n{state.goal}\n\nCompleted work observations:\n{observations}"
+        if verifier is not None:
+            content += "\n\nWairu's settled required check:\n" + json.dumps(verifier, ensure_ascii=False)
+        content += f"\n\nPrevious answer:\n{snapshot['final_answer'] or ''}"
         if reason == OUTPUT_LIMIT_REASON:
             from wairu.sessions.response_schema import OUTPUT_LIMIT_REPAIR_GUIDANCE
 
@@ -100,7 +109,7 @@ class DarwinResponse:
 
     async def settle(
         self, state, *, provider, model, llmcore, recording, usage, moderation,
-        snapshot_limits, effort, listed_effort, on_repair,
+        snapshot_limits, effort, listed_effort, on_repair, verifier,
     ):
         from wairu.repl.route_picker import provider_effort_options
         from wairu.sessions.darwin_stream import repair_darwin_answer
@@ -111,7 +120,7 @@ class DarwinResponse:
                  await self.check(state.final_answer, truncated=usage.answer_truncated, moderation=moderation))
         if check.reason is None or check.reason == "moderation_blocked" or not usage.has_model_capacity():
             repaired = recording is not None and any(row.get("phase") == "response_repair" for row in recording.attempts.values())
-            outcome = self.schema.result(check, repaired=repaired)
+            outcome = self._result(check, repaired=repaired)
             if recording is not None:
                 await recording.checkpoint(session_id=state.session_id, extra={"structured_outcome": outcome})
             return outcome
@@ -119,7 +128,8 @@ class DarwinResponse:
         adapter = llmcore.get_provider(provider)
         if request is None:
             options = provider_effort_options(adapter, model, effort, listed_effort=listed_effort) if effort is not None else {}
-            request = self.repair(adapter, model, state, state.to_resume_snapshot(**snapshot_limits), check.reason, options)
+            request = self.repair(adapter, model, state, state.to_resume_snapshot(**snapshot_limits),
+                                  check.reason, options, verifier)
             if recording is not None:
                 await recording.checkpoint(session_id=state.session_id, extra={"response_repair": request})
         if on_repair is not None:
@@ -135,7 +145,7 @@ class DarwinResponse:
             else:
                 checked = await self.check(adapter.extract_response_content(reply) or "",
                                            truncated=choice.get("finish_reason") == "length", moderation=moderation)
-            outcome = self.schema.result(checked, repaired=True)
+            outcome = self._result(checked, repaired=True)
             return {"structured_outcome": outcome}
 
         # The metered adapter writes the result with the provider settlement.

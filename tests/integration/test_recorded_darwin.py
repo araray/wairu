@@ -94,6 +94,8 @@ def test_recorded_darwin_resumes_exact_structured_repair_across_process_cuts(tmp
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     (workspace / "evidence.txt").write_text("EVIDENCE_FROM_ORIGINAL_READ\n")
+    verifier = tmp_path / "verify.py"
+    verifier.write_text("with open('../verifications', 'a') as log:\n    log.write('verified\\n')\n")
     schema_file = workspace / "answer.schema.json"
     schema = ResponseSchema({"type": "object", "properties": {"finding": {"type": "string"}}, "required": ["finding"]})
     schema_file.write_text(schema.text)
@@ -115,6 +117,7 @@ def test_recorded_darwin_resumes_exact_structured_repair_across_process_cuts(tmp
             return "1. Read the evidence.\n2. Summarize it."
         if "The previous final answer did not satisfy the JSON Schema" in rendered:
             assert not body.get("tools") and "EVIDENCE_FROM_ORIGINAL_READ" in rendered
+            assert "settled required check" in rendered and "passed" in rendered
             assert body["response_format"] == schema.native_repair_format()
             return lose_repair_reply if wire.count(schema.native_repair_format()) == 1 else json.dumps(expected)
         assert "validates against the following JSON Schema" in rendered
@@ -146,7 +149,8 @@ main()
         common = ["--config", str(profile), "--output-format", "jsonl"]
         program = [sys.executable, "-B", "-c", cut_program, *common]
         first = subprocess.run([*program, "--engine", "darwin", "--record-turn", "--response-schema", str(schema_file),
-                                "--allowed-tools", "read_file_lines", "-p", "Read the source and report a finding."],
+                                "--allowed-tools", "read_file_lines,run_command", "--require-check", f"{sys.executable} -B ../verify.py",
+                                "-p", "Read the source and report a finding."],
                                cwd=workspace, env={**env, "WAIRU_TEST_CUT": "response_repair"}, capture_output=True, text=True, timeout=140)
         assert first.returncode == 72, first.stdout + first.stderr + repr(provider.failures)
         assert [frame["type"] for frame in map(json.loads, first.stdout.splitlines())].count("turn.opened") == 1
@@ -173,7 +177,8 @@ main()
         assert refused.returncode == 1 and "Darwin model attempt 4 is unconfirmed" in refused.stderr
         assert len(wire) == 4
 
-        second = subprocess.run([*program, "--resume-turn", turn_id, "--retry-provider-at", "4"], cwd=workspace,
+        trace = tmp_path / "correction.jsonl"
+        second = subprocess.run([*program, "--resume-turn", turn_id, "--retry-provider-at", "4", "--trace-file", str(trace)], cwd=workspace,
                                 env={**env, "WAIRU_TEST_CUT": "structured_outcome"}, capture_output=True, text=True, timeout=120)
         assert second.returncode == 72, second.stdout + second.stderr + repr(provider.failures)
         recording.load()
@@ -182,6 +187,7 @@ main()
         assert wire == [None, None, None, schema.native_repair_format(), schema.native_repair_format()]
         assert provider.requests[-2]["body"] == provider.requests[-1]["body"]
         assert "CHANGED_AFTER_APPROVED_READ" not in json.dumps(provider.requests[-1]["body"])
+        assert any(row.get("darwin_phase") == "response_repair" for row in map(json.loads, trace.read_text().splitlines()))
 
     profile.write_text('[llmcore]\ndefault_provider="unavailable"\n')
     recovered = invoke(workspace, env, profile, "--resume-turn", turn_id, "--output-format", "jsonl", timeout=100)
@@ -190,12 +196,14 @@ main()
     payload = result["result"]
     assert payload["structured_response"] == expected and payload["engine"] == "darwin"
     assert payload["response_validation"] == {"status": "valid", "repair_attempts": 1, "schema_sha256": schema.digest}
-    assert payload["usage"]["model_attempts"] == 5 and len(payload["tool_calls"]) == 1
+    assert payload["usage"]["model_attempts"] == 5
+    assert [row["name"] for row in payload["tool_calls"]] == ["read_file_lines", "run_command"]
+    assert (tmp_path / "verifications").read_text() == "verified\n" and payload["required_check"]["status"] == "passed"
     assert not provider.failures
 
 
-@pytest.mark.parametrize("case", ["valid-null", "still-invalid", "attempt-limit"])
-def test_unrecorded_darwin_validates_without_exposing_a_draft(tmp_path, case):
+@pytest.mark.parametrize("case", ["valid-null", "still-invalid", "attempt-limit", "cutoff"])
+def test_unrecorded_darwin_validates_without_exposing_a_draft(tmp_path, case, monkeypatch):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     schema_file = workspace / "answer.schema.json"
@@ -210,9 +218,22 @@ def test_unrecorded_darwin_validates_without_exposing_a_draft(tmp_path, case):
         if "The previous final answer did not satisfy the JSON Schema" in rendered:
             assert not body.get("tools") and "response_format" not in body
             answers.append("correction")
-            return "INVALID_PRIVATE_CORRECTION"
+            return "null" if case == "cutoff" else "INVALID_PRIVATE_CORRECTION"
         answers.append("draft")
-        return "Final Answer: null" if case == "valid-null" else "Final Answer: INVALID_PRIVATE_DRAFT"
+        return "Final Answer: null" if case in ("valid-null", "cutoff") else "Final Answer: INVALID_PRIVATE_DRAFT"
+
+    if case == "cutoff":
+        normal = replacement.completion
+
+        def cut_reply(body, text):
+            kind, raw = normal(body, text)
+            if text in ("Final Answer: null", "null"):
+                reply = json.loads(raw)
+                reply["choices"][0]["finish_reason"] = "length"
+                raw = json.dumps(reply)
+            return kind, raw
+
+        monkeypatch.setattr(replacement, "completion", cut_reply)
 
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
@@ -224,7 +245,7 @@ def test_unrecorded_darwin_validates_without_exposing_a_draft(tmp_path, case):
         result = invoke(workspace, env, profile, "--engine", "darwin", "--response-schema", str(schema_file),
                         "--output-format", "json", "-p", "Return the JSON answer.", timeout=140)
     assert not provider.failures
-    valid, corrected = case == "valid-null", case == "still-invalid"
+    valid, corrected = case == "valid-null", case in ("still-invalid", "cutoff")
     assert result.returncode == (0 if valid else 4), result.stdout + result.stderr
     assert "INVALID_PRIVATE" not in result.stdout
     payload = json.loads(result.stdout)
@@ -238,7 +259,9 @@ def test_unrecorded_darwin_validates_without_exposing_a_draft(tmp_path, case):
         assert validation["status"] == "valid"
     else:
         assert "structured_response" not in payload and payload["response"] == ""
-        assert validation["status"] == "invalid_response" and validation["reason"] == "invalid_json"
+        assert validation["status"] == "invalid_response"
+        assert validation["reason"] == ("output_limit" if case == "cutoff" else "invalid_json")
+        assert payload.get("output_truncated", False) is (case == "cutoff")
 
 
 @pytest.mark.parametrize("allowed", [["read_file_lines"], []], ids=["read-only", "no-tools"])

@@ -696,6 +696,7 @@ async def run_headless_darwin_turn(
                     state, provider=provider, model=model, llmcore=llmcore, recording=recording, usage=usage,
                     moderation=moderation, snapshot_limits=checkpoint_limits if recording else response_snapshot_limits or {},
                     effort=effort, listed_effort=listed_effort, on_repair=on_response_repair,
+                    verifier=required_check.report if required_check is not None else None,
                 )
     except DarwinStop as stop:
         host_stop = stop.reason
