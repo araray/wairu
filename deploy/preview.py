@@ -33,7 +33,7 @@ class Source:
 
 
 SOURCES = {
-    "avui": Source("5ccfccd065758a47a5c83e4a8c344b61dedfb4bc", "python"),
+    "avui": Source("5673dff75860be2a8e8ced3bdddc72dda7eab4eb", "python"),
     "confy": Source("fe2f29b56cea17dddedd726e2383b29332546d34"),
     "grimoire": Source("3748aed16a304621f825d9327a439fa1dd1c50b7"),
     "llmcore": Source("4cd4bf6889a56b97e1862f1383810e4fed2afa23",

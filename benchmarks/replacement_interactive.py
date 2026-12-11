@@ -130,12 +130,19 @@ class ApprovalScript(fixture.CodingScript):
 class Peer:
     """Drive either a real terminal or the DeepSeek SDK's line-delimited RPC."""
 
-    def __init__(self, command, env, cwd, timeout, log, *, rpc=False):
+    def __init__(self, command, env, cwd, timeout, log, *, rpc=False, screen=False):
         self.deadline = time.monotonic() + timeout
         self.buffer = bytearray()
         self.log = log
         self.rpc = rpc
         self.stderr = None
+        self.screen = None
+        rows, columns = 32, 120
+        if screen:
+            from avui.core import Size
+            from avui.testing import VtScreen
+
+            self.screen = VtScreen(Size(columns, rows))
         if rpc:
             self.stderr = log.with_suffix(".stderr").open("wb")
             try:
@@ -152,7 +159,7 @@ class Peer:
             master, slave = pty.openpty()
             self.output = self.input = master
             try:
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
                 # Acquire the controlling terminal before exec, in the child.
                 # Kimi opens /dev/tty during startup, and the process needs its own group.
                 self.process = subprocess.Popen([
@@ -213,6 +220,8 @@ class Peer:
         with self.log.open("ab") as evidence:
             evidence.write(chunk)
         self.buffer.extend(chunk)
+        if self.screen is not None:
+            self.screen.feed(chunk)
 
     def terminal(self, *markers):
         while True:
@@ -222,6 +231,13 @@ class Peer:
                 del self.buffer[:index + len(marker)]
                 return marker
             self.read(" or ".join(marker.decode() for marker in markers))
+
+    def visible(self, marker):
+        """Wait for text on the AVUI terminal screen after applying its updates."""
+        if self.screen is None:
+            raise ValueError("Visible text requires capture from the start of the terminal")
+        while marker not in self.screen.plain_text():
+            self.read(f"visible terminal text {marker!r}")
 
     def json_send(self, **message):
         self.send((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())

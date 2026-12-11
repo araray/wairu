@@ -308,9 +308,9 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         run = [*config, "run", "--engine", "lite", "--tui-backend", "avui",
                "--provider", "deepseek", "--model", fixture.MODEL]
 
-        def tty(label, *args, fault=None):
+        def tty(label, *args, fault=None, screen=False):
             options = {**env, "WAIRU_SWARM_TEST_CUT": fault, "WAIRU_SWARM_TEST_MARKERS": str(tmp_path)} if fault else env
-            return Peer([str(host), *run, *args], options, workspace, timeout, tmp_path / f"{label}.log")
+            return Peer([str(host), *run, *args], options, workspace, timeout, tmp_path / f"{label}.log", screen=screen)
 
         def cli(*args):
             status, expired, output, error = fixture.invoke(host, [*config, *args], env, workspace, timeout)
@@ -363,7 +363,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             if fork_warmup:
                 worker_traces.mkdir(exist_ok=True)
                 args = ("--trace-dir", str(worker_traces), "--trace-workers", "--trace-context")
-            with tty("reopened", "--resume-turn", turn, *args) as peer:
+            with tty("replayed" if replay else "reopened", "--resume-turn", turn, *args, screen=replay) as peer:
                 if approve:
                     peer.terminal(b"/allow 1")
                     assert len(script.requests) == 1
@@ -371,8 +371,10 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 if recover_batch:
                     peer.terminal(b"swarm_pending")
                     peer.send(f"/swarm recover {recover_batch} --generation 1\r".encode())
-                peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
-                if not replay:
+                if replay:
+                    peer.visible("Q06_SWARM_REVIEW_COMPLETE")
+                else:
+                    peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
                     peer.terminal(f"turn {fork_warmup + 1}".encode())
                 peer.send(b"/swarm status\r")
                 peer.terminal(b"Local swarm off.")

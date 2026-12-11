@@ -224,7 +224,7 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
-        monkeypatch.setenv("HOME", env["HOME"])
+        monkeypatch.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
         config = tmp_path / "wairu.toml"
         if automatic or focused:
             with config.open("a") as stream:
@@ -246,7 +246,7 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
         if recorded:
             command.append("--record-turns")
             previous = _closed_turn(workspace, source.messages, provider="deepseek", model=fixture.MODEL)
-        with Peer(command, env, workspace, 55, tmp_path / "queued.log") as peer:
+        with Peer(command, env, workspace, 55, tmp_path / "queued.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Read the evidence file.\r")
             try:
@@ -259,7 +259,7 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
                     peer.terminal(b"Message #4")
                 selection = f' --focus "{focus}"' if focused else ""
                 peer.send(f"/compact --keep-recent 3{selection}\r".encode())
-                peer.terminal(b"Compaction queued for the end of this turn.")
+                peer.visible("Compaction queued for the end of this turn.")
                 assert len(script.requests) == 1
                 assert (journal.path.exists() and bool(journal.streams(*scope))) is automatic
             finally:
