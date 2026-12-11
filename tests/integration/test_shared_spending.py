@@ -2724,6 +2724,7 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
 def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_routes, guarded_stream):
     import hashlib
 
+    from wairu.sessions.council_review import LIVE_VERSION, SCHEDULED_STREAM_VERSION
     from wairu.sessions.journal import contract_digest
     from llmcore.api import LLMCore
 
@@ -2781,7 +2782,8 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
         assert second["seat_brief_sha256"][recipient] == hashlib.sha256(brief.encode()).hexdigest()
     events = list(default_journal().replay(str(config.parent), "council", memo["council_id"]))
     kinds = [e["kind"] for e in events]
-    assert kinds[0] == "council.opened" and events[0]["body"]["version"] == 2
+    assert kinds[0] == "council.opened"
+    assert events[0]["body"]["version"] == (SCHEDULED_STREAM_VERSION if guarded_stream else LIVE_VERSION)
     assert sorted(kinds[1:5]) == ["seat.returned"] * 2 + ["seat.started"] * 2
     assert kinds[5:8] == ["round.sealed", "facilitator.started", "facilitator.returned"]
     assert sorted(kinds[8:12]) == sorted(kinds[1:5])
@@ -2790,7 +2792,7 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
     balance = cli(["budget", "show", budget, "--attempts"])
     assert balance["settled"] == 55 and balance["held"] == 0
     assert {a["owner"] for a in balance["attempts"]} == {
-        f"council/{memo['council_id']}/{path}" for path in (
+        f"council/{memo['council_id']}/revision/1/{path}" for path in (
             "round/1/seat/reader", "round/1/seat/reviewer", "round/2/facilitator",
             "round/2/seat/reader", "round/2/seat/reviewer",
         )
@@ -3481,7 +3483,7 @@ async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(
             await submit("/council " + command)
         await asyncio.wait_for(entered.wait(), 10)
         [row] = default_journal().streams(str(config.parent), "council")
-        assert row["parent"] == ("session/operator-session" if reviewed else "operator-session")
+        assert row["parent"] == "session/operator-session"
         identifier = row["id"]
         await submit("/council list")
         await until(lambda: host.inspection is not None and host.inspection.done() and seen(identifier))

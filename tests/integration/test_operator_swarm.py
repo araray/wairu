@@ -2337,7 +2337,7 @@ from wairu.sessions import tool_dispatch
 
 price = os.getenv("WAIRU_TEST_WORKER_PRICE")
 if price is not None:
-    tool_dispatch.estimate_route_cost = lambda *args: float(price)
+    tool_dispatch.estimate_usage_cost = lambda client, route, usage: float(price)
 
 record = RecordedWorkerTurn.add
 async def stop_before_more_reads(self, kind, *args, **kwargs):
