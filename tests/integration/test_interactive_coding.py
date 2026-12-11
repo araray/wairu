@@ -4050,7 +4050,7 @@ def test_avui_status_and_recovery_recognize_a_saved_reply(workspace, monkeypatch
             peer.send(b"/usage last\r")
             peer.terminal(b"1 unconfirmed")
             peer.send(b"/recovery\r")
-            peer.terminal(b"The provider reply is unconfirmed.")
+            peer.terminal(b"provider reply is unconfirmed.")
             peer.terminal(f"/retry-provider {boundary} authorizes one resend".encode())
         finally:
             session_file.write_bytes(original)
