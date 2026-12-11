@@ -39,7 +39,7 @@ class DarwinFeed:
         self.workspace = workspace
         self.projection = None
 
-    def read(self, turn_id, *, after, limit):
+    def read(self, turn_id, *, after, limit, through=None):
         with self.journal.transaction() as db:
             db.execute("BEGIN")
             scope = db.execute(
@@ -50,8 +50,8 @@ class DarwinFeed:
                 raise HostError("not_found", "Unknown recorded Darwin turn in this workspace")
             category = scope["category"]
             interactive = category == INTERACTIVE_DARWIN_RECORDING
-            through = scope["tail"]
-            if after > through:
+            through = scope["tail"] if through is None else through
+            if not after <= through <= scope["tail"]:
                 raise HostError("cursor_ahead", "The Darwin activity cursor is ahead of the turn")
             projection = self.projection
             if projection is None or (projection.recording.writer.id, projection.recording.writer.tail) != (turn_id, after):
@@ -62,10 +62,11 @@ class DarwinFeed:
                 self.projection = projection
             recording = projection.recording
             records = []
-            for entry in self.journal.events_in(db, self.workspace, category, turn_id, after=after, limit=limit):
-                frames = projection.consume(entry)
-                if frames:
-                    records.append({"seq": entry["seq"], "at": entry["at"], "events": frames})
+            if remaining := min(limit, through - after):
+                for entry in self.journal.events_in(db, self.workspace, category, turn_id, after=after, limit=remaining):
+                    frames = projection.consume(entry)
+                    if frames:
+                        records.append({"seq": entry["seq"], "at": entry["at"], "events": frames})
             next_after = recording.writer.tail
 
         has_more = next_after < through

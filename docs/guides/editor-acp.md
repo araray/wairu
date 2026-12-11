@@ -75,6 +75,13 @@ original request and continues the turn. Cancelling a Darwin prompt
 stops its coordinator and leaves its durable work available to resume.
 Reopen the session using the same Darwin agent entry.
 
+The editor displays tool calls as Darwin records them. Pending
+approvals, running tools and recorded outcomes use the same cards after
+recovery. Reopening restores the latest turn's tool cards. A tool with
+an unconfirmed outcome remains available for inspection. Clients that
+opt in to `wairu.dev/darwinActivity` and ACP notices can also show live
+model phases and reported token counts.
+
 Use `/archive-review` to inspect the last settled exchange, recorded
 effects and outstanding work. If you want to continue with a fresh
 prompt, send the exact `/archive TURN_ID SEQUENCE` shown in the review.

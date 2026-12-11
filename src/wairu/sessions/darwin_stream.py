@@ -1552,6 +1552,9 @@ def build_darwin_tool_handler(
         if active is not None:
             active.effect_started = True
             active.event("effect.started", hook=pre_tool.trace_fields("pre_tool") if pre_tool is not None else None)
+        idempotent_activity = checkpoint.editor_idempotent_activity(name) if checkpoint is not None and idempotent else None
+        if idempotent_activity is not None:
+            await idempotent_activity("started")
         try:
             with read_path_hint_scope(tool_argument_feedback):
                 if private_council is not None:
@@ -1618,6 +1621,8 @@ def build_darwin_tool_handler(
             raise
         returned = bool(result.get("success"))
         ok = tool_outcome_ok(name, result)
+        if idempotent_activity is not None:
+            await idempotent_activity("succeeded" if ok else "failed")
         structured = result.get("result")
         if read_paths:
             result["read_path_corrections"] = len(read_paths)

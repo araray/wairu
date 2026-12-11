@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
+import sqlite3
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
     from wairu.sessions.mutation_preview import MutationPreview
 
 EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_failed"})
+EDITOR_IDEMPOTENT_TOOL = "darwin_editor_idempotent_tool"
 FILE_OBSERVATION = "pending_file_observation"
 _EFFECT_OBSERVATIONS = ("pending_shell_observation", FILE_OBSERVATION, "pending_coordination_observation")
 OBSERVATION_KEYS = (*_EFFECT_OBSERVATIONS, READ_OBSERVATION)
@@ -38,6 +41,7 @@ _RECOVERY_CONTEXT_LIMIT = 16
 _COMPILER_READ_GUIDANCE = ("Compiler output already captured. Use the focused workspace read suggestions "
                            "to inspect the current source near the diagnostic before editing.")
 _PATCH_STATES = ("before", "after", "diverged")
+_LOG = logging.getLogger(__name__)
 
 
 def _patch_states(proof, payload):
@@ -673,6 +677,21 @@ class DarwinEffectCheckpoint:
 
         if self._effect is not None and self._effect["state"] in ("started", "unknown"):
             raise DarwinStop("effect_outcome_unknown", self.review_message(self._effect, turn_id=self.turn_id))
+
+    def editor_idempotent_activity(self, name):
+        if getattr(self._manager, "opening", {}).get("editor_buffer_guard") is not True:
+            return None
+        identity = uuid.uuid4().hex
+
+        async def save(state):
+            try:
+                await self._manager.checkpoint(session_id=self.session_id, extra={
+                    EDITOR_IDEMPOTENT_TOOL: {"call": identity, "tool": name, "state": state},
+                })
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                _LOG.debug("Could not record Darwin idempotent tool activity (%s)", type(exc).__name__)
+
+        return save
 
     async def run_tool_hook(self, phase: str, tool: str, action, *args, settlement=None, settled_fields=None):
         """Commit before a configured hook can start its own effects."""

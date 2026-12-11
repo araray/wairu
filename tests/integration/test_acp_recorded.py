@@ -2599,6 +2599,164 @@ main()
         assert saved.abandoned and saved.writer.tail == archived["sequence"] and len(saved.native_effects) == 1
 
 
+async def test_acp_darwin_projects_committed_live_activity_and_replays_tools(tmp_path):
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_recording import find_darwin_recording
+
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "answer.py"
+    target.write_text("value = 1\n")
+    buffer = "EDITOR_ACTIVITY_PRIVATE_VALUE\n"
+    ready_plan, release_plan = Event(), Event()
+    ready_final, release_final = Event(), Event()
+    final_wire = []
+    script = Script()
+    capability = "wairu.dev/darwinActivity"
+    expected_answer = "Read the buffer and applied the edit."
+
+    def plan():
+        ready_plan.set()
+        release_plan.wait(120)
+        return "1. Read the unsaved buffer.\n2. Patch the file and report the result."
+
+    def unconfirmed():
+        ready_final.set()
+        release_final.wait(120)
+        return None
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return plan
+        if buffer.strip() not in messages:
+            return "read-activity", "read_editor_lines", {"path": target.name, "limit": 1}
+        if target.read_text() == "value = 1\n":
+            return "edit-activity", "patch_file", {"path": target.name, "old_string": "value = 1", "new_string": "value = 2"}
+        final_wire.append(body)
+        return unconfirmed if len(final_wire) == 1 else f"Final Answer: {expected_answer}"
+
+    class ActivityClient(EditorClient):
+        def __init__(self):
+            super().__init__(project)
+            self.changed = asyncio.Event()
+            self.read_ready = asyncio.Event()
+
+        async def session_update(self, session_id, update, **kwargs):
+            await super().session_update(session_id, update, **kwargs)
+            self.changed.set()
+
+        async def read_text_file(self, session_id, path, **kwargs):
+            if not self.buffer_reads:
+                self.buffer_reads.append(path)
+                self.read_ready.set()
+                await self.allow.wait()
+                return {"content": buffer}
+            return await super().read_text_file(session_id, path, **kwargs)
+
+        async def observed(self, test):
+            async with asyncio.timeout(10):
+                while True:
+                    self.changed.clear()
+                    for _, update in self.updates:
+                        data = (getattr(update, "field_meta", None) or {}).get(capability)
+                        if data is not None and test(update, data):
+                            return update, data
+                    await self.changed.wait()
+
+    script.answer = answer
+    with replacement.serve(script) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        launcher = str(Path(sys.executable).with_name("wairu"))
+        args = (launcher, "--config", str(profile), "acp", "--engine", "darwin")
+
+        def launch(client):
+            return acp.spawn_agent_process(client, *args, cwd=project, env=env, use_unstable_protocol=True)
+
+        async def initialize(connection, *, activity):
+            caps = schema.ClientCapabilities(fs=schema.FileSystemCapabilities(read_text_file=True),
+                                             session=schema.ClientSessionCapabilities(notices=schema.NoticeCapabilities()),
+                                             field_meta={capability: 1} if activity else None)
+            return await asyncio.wait_for(connection.initialize(protocol_version=1, client_capabilities=caps), 25)
+
+        editor = ActivityClient()
+        async with launch(editor) as (connection, process):
+            initialized = await initialize(connection, activity=True)
+            session = (await connection.new_session(cwd=str(project), mcp_servers=[])).session_id
+            work = asyncio.create_task(_prompt(connection, session, "Read the buffer and patch answer.py.", timeout=90))
+            try:
+                assert await asyncio.to_thread(ready_plan.wait, 60)
+                notice, started = await editor.observed(lambda update, data: data["type"] == "darwin.model_started")
+                assert notice.session_update == "notice" and started["phase"] == "plan"
+                assert started["model_call"] == 1 and started["attempt_at"] == started["sequence"]
+                assert initialized.agent_capabilities.field_meta[capability] == 1 and not work.done()
+                release_plan.set()
+                await asyncio.wait_for(editor.read_ready.wait(), 25)
+                reading, read_start = await editor.observed(lambda update, data: (
+                    update.session_update == "tool_call" and update.title == "read_editor_lines" and update.status == "in_progress"
+                ))
+                assert not work.done() and not editor.permissions
+                editor.allow.set()
+                assert await asyncio.to_thread(ready_final.wait, 35)
+                assert target.read_text() == "value = 2\n" and len(editor.permissions) == 1
+                patch_id = editor.permissions[0].tool_call_id
+                _, read_done = await editor.observed(lambda update, data: (
+                    getattr(update, "tool_call_id", None) == reading.tool_call_id and update.status == "completed"
+                ))
+                _, edit_done = await editor.observed(lambda update, data: (
+                    getattr(update, "tool_call_id", None) == patch_id and update.status == "completed"
+                ))
+                assert read_start["callId"] == read_done["callId"]
+                assert started["sequence"] < read_start["sequence"] < read_done["sequence"] < edit_done["sequence"]
+                assert read_done["sequence"] < edit_done["reviewAt"] < edit_done["sequence"]
+                process.kill()
+                await process.wait()
+            finally:
+                release_plan.set()
+                release_final.set()
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+
+        next_editor = ActivityClient()
+        async with launch(next_editor) as (connection, _):
+            initialized = await initialize(connection, activity=False)
+            assert capability not in initialized.agent_capabilities.field_meta
+            await connection.load_session(session_id=session, cwd=str(project), mcp_servers=[])
+            cards = [update for _, update in next_editor.updates if update.session_update == "tool_call"]
+            assert [(card.tool_call_id, card.status) for card in cards] == [(reading.tool_call_id, "completed"), (patch_id, "completed")]
+            assert cards[0].field_meta[capability] == read_done and cards[1].field_meta[capability] == edit_done
+            report = await _prompt(connection, session, "/recovery")
+            status = report.field_meta["wairu.dev/darwinRecovery"]
+            turn_id, attempt = status["turn_id"], status["pending_provider_at"]
+            reply = await _prompt(connection, session, f"/retry-provider {turn_id} {attempt}", timeout=60)
+            assert reply.stop_reason == "end_turn" and expected_answer in _messages(next_editor, "agent_message_chunk")
+            assert len([update for _, update in next_editor.updates if update.session_update == "tool_call"]) == 2
+        assert next_editor.buffer_reads == next_editor.permissions == []
+        assert not any(update.session_update == "notice" for _, update in next_editor.updates)
+        assert buffer.strip() not in repr(editor.updates) + repr(next_editor.updates)
+        assert len(final_wire) == 2 and not script.failures
+        original, retried = final_wire
+        assert {key: value for key, value in original.items() if key != "messages"} == {
+            key: value for key, value in retried.items() if key != "messages"
+        }
+        assert f"patch_file [{edit_done['effectId']}] succeeded" in json.dumps(retried["messages"])
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        turn = find_darwin_recording(turn_id, journal=journal, workspace=str(project), include_interactive=True)
+        turn.load()
+        assert set(turn.native_effects) == {edit_done["effectId"]}
+        receipts = journal.events(str(project), turn.writer.category, turn_id)
+        assert [row["body"].get("darwin_editor_idempotent_tool") for row in receipts
+                if row["seq"] in (read_start["sequence"], read_done["sequence"])] == [
+            {"tool": "read_editor_lines", "call": read_done["callId"], "state": state} for state in ("started", "succeeded")
+        ]
+        assert turn.attempt_sequences[1] == started["sequence"] and turn.completed["response"] == expected_answer
+
+
 async def test_acp_darwin_resumes_the_original_unsaved_editor_read(tmp_path):
     from benchmarks import replacement
     from tests.integration.test_recorded_darwin import profile_for
@@ -3005,6 +3163,14 @@ async def test_acp_darwin_editor_handoff_preserves_its_exact_offer(tmp_path, cas
             assert [path.stat().st_mtime_ns for path in paths] == images
 
         assert answer_reply.stop_reason == "end_turn"
+        if not conflict:
+            identifier = first.permissions[0].tool_call_id
+            [restored] = [update for _, update in second.updates
+                          if update.session_update == "tool_call" and update.tool_call_id == identifier]
+            assert restored.status == "pending" and restored.field_meta["wairu.dev/darwinActivity"]["paused"] is True
+            [completed] = [update for _, update in second.updates if update.session_update == "tool_call_update"
+                           and update.tool_call_id == identifier and update.status == "completed"]
+            assert completed.field_meta["wairu.dev/darwinActivity"]["effectId"] == restored.field_meta["wairu.dev/darwinActivity"]["effectId"]
         assert all(path.read_text() == ("value = 1\n" if conflict else "value = 2\n") for path in paths)
         assert all(stat.S_IMODE(path.stat().st_mode) == 0o640 for path in paths)
         assert proposal_count == 1 and not fixture.failures

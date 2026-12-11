@@ -8,6 +8,7 @@ from acp import RequestError
 from acp.schema import LoadSessionResponse, PromptResponse
 
 from wairu.host.acp import _TURN_ID, EditorTurn, WairuAcp, _invalid, _tool_id
+from wairu.host.acp_darwin_activity import CAPABILITY as ACTIVITY_CAPABILITY, DarwinEditorActivity
 from wairu.host.acp_prompt import prepare_attachments, prompt_caption
 from wairu.host.job_access import plain_output
 from wairu.repl.command_input import is_credential_command
@@ -28,23 +29,39 @@ from wairu.sessions.turn_submissions import validate_prompt
 class DarwinEditorTurn(EditorTurn):
     requires_recorded_darwin = True
 
-    def __init__(self, connection, session_id, workspace, read_buffer, *, edit_handoff=False, versioned_edit=False):
+    def __init__(self, connection, session_id, workspace, read_buffer, *, edit_handoff=False, versioned_edit=False,
+                 activity_notices=False, activity_position=None):
         super().__init__(connection, session_id, workspace, read_buffer,
                          edit_handoff=edit_handoff, versioned_edit=versioned_edit)
         self.recording = None
         self.operation = None
         self.response = None
         self.notice = None
-        self.reviewed_tools = {}
-        self.outcomes = []
+        self.activity_notices = activity_notices
+        self.activity_position = activity_position
+        self.activity = None
+        self.activity_observer = None
 
     def darwin_turn_started(self, recording):
         self.recording = recording
-        if pending := recording.extra.get("pending_approval"):
-            if pending["decision"] == "approved":
-                act = pending["act"]
-                name = act["action"]["name"]
-                self.reviewed_tools[name] = _tool_id(recording.writer.id, act["iteration"], name)
+        self.activity = DarwinEditorActivity(self, recording, self.activity_position)
+        self.activity_position = self.activity.position
+        recording.commit_event = self.activity.changed
+        self.activity.changed.set()
+        self.activity_observer = asyncio.create_task(self.activity.follow())
+
+    async def replay_activity(self, recording, *, parked):
+        replay = DarwinEditorActivity(self, recording)
+        await replay.sync(through=recording.writer.tail, historical=True, parked=parked)
+        self.activity_position = replay.position
+
+    async def finish_activity(self):
+        if self.activity_observer is not None:
+            self.recording.commit_event = None
+            self.activity.stop()
+            await self.activity_observer
+            self.activity_observer = None
+            await self.activity.sync(parked=True)
 
     def assistant_message(self, text):
         self.response = text
@@ -59,14 +76,12 @@ class DarwinEditorTurn(EditorTurn):
                 self.operation.cancel()
 
     def tool_activity(self, tool_name, arguments, status):
-        if identifier := self.reviewed_tools.pop(tool_name, None):
-            outcome = "completed" if arguments.get("ok") else "failed"
-            self.outcomes.append((identifier, tool_name, outcome))
+        # The REPL callback is synchronous. Editor cards use committed receipts instead.
+        pass
 
     async def sync_tools(self):
-        outcomes, self.outcomes = self.outcomes, []
-        for identifier, name, status in outcomes:
-            await self._publish_tool(identifier, name, status)
+        if self.activity is not None:
+            await self.activity.sync()
 
     async def approve(self, definition, arguments, context=None):
         pending = (self.recording.extra.get("pending_approval") or {}) if self.recording else {}
@@ -77,7 +92,7 @@ class DarwinEditorTurn(EditorTurn):
         if action["name"] != definition.name or reviewed_arguments(action["arguments"], pending) != arguments:
             raise DarwinStop("approval_changed", "The proposal differs from the recorded editor review.")
         identifier = _tool_id(self.recording.writer.id, saved["iteration"], definition.name)
-        self.reviewed_tools[definition.name] = identifier
+        await self.sync_tools()
         await self._publish_tool(identifier, definition.name, "pending")
         review = getattr(context, "review_arguments", None) or arguments
         try:
@@ -90,6 +105,7 @@ class DarwinEditorTurn(EditorTurn):
 class DarwinAcp(WairuAcp):
     engine = "darwin"
     session_table = "acp_darwin_sessions"
+    activity_notices = False
     commands = {
         "archive": "Close the reviewed interrupted turn (/archive TURN_ID SEQUENCE)",
         "archive-review": "Review the settled dialogue and outstanding effects before archiving",
@@ -98,6 +114,15 @@ class DarwinAcp(WairuAcp):
         "retry-provider": "Authorize one resend of a saved attempt (/retry-provider TURN_ID NUMBER)",
         "status": "Show offline provider diagnostics (/status providers [INSTANCE])",
     }
+
+    async def initialize(self, protocol_version, client_capabilities=None, **kwargs):
+        result = await super().initialize(protocol_version, client_capabilities, **kwargs)
+        if client_capabilities and (session := client_capabilities.session) and session.notices is not None:
+            version = (client_capabilities.field_meta or {}).get(ACTIVITY_CAPABILITY)
+            if type(version) is int and version == 1:
+                self.activity_notices = True
+                result.agent_capabilities.field_meta[ACTIVITY_CAPABILITY] = version
+        return result
 
     def _require_registered(self, session_id):
         with self.journal.transaction() as db:
@@ -114,6 +139,7 @@ class DarwinAcp(WairuAcp):
         if session_id in self.active or session_id in self.loading:
             raise _invalid("Load an idle Darwin editor session")
         self.sessions.discard(session_id)
+        self.replayed_tools.pop(session_id, None)
         self.loading.add(session_id)
         try:
             try:
@@ -123,7 +149,9 @@ class DarwinAcp(WairuAcp):
             turn = await asyncio.to_thread(latest_interactive_darwin, session_id, prefer_pending=True)
             bridge = DarwinEditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
             if turn is not None:
-                await self._replay_dialogue(bridge, turn.writer.id)
+                await self._replay_dialogue(bridge, turn)
+                if turn.pending and bridge.activity_position is not None:
+                    self.replayed_tools[session_id] = bridge.activity_position
             await self._command_palette(session_id)
             self.sessions.add(session_id)
             meta = {"wairu.dev/engine": self.engine}
@@ -133,12 +161,16 @@ class DarwinAcp(WairuAcp):
         finally:
             self.loading.discard(session_id)
 
-    async def _replay_dialogue(self, bridge, anchor):
+    async def _replay_dialogue(self, bridge, turn):
+        anchor = turn.writer.id
+        editor = turn.opening.get("editor_buffer_guard") is True
         params = {"anchor_turn_id": anchor, "include_darwin": True}
         while True:
             page = await asyncio.to_thread(self.host.call, "conversation.transcript", params)
             for row in page["records"]:
                 kind = row["kind"]
+                if editor and row["turn_id"] == anchor and kind in {"turn.closed", "turn.archived"}:
+                    await bridge.replay_activity(turn, parked=True)
                 if kind == "turn.archived" and row.get("engine") == self.engine:
                     await bridge.send_text("Darwin turn archived. Its recorded effects remain in the workspace.",
                                            message_id=f"{row['turn_id']}/{kind}")
@@ -150,6 +182,9 @@ class DarwinAcp(WairuAcp):
                     text = await self._full_text(row["turn_id"], row["seq"])
                 await bridge.send_text(text, user=kind == "turn.opened", message_id=f"{row['turn_id']}/{kind}")
             if not page["has_more"]:
+                if editor and bridge.activity_position is None:
+                    running = await asyncio.to_thread(self._darwin_coordinator(bridge.session_id).claimed)
+                    await bridge.replay_activity(turn, parked=not running)
                 return
             params.update(after_position=page["next_after"], through_position=page["through_position"])
 
@@ -255,6 +290,7 @@ class DarwinAcp(WairuAcp):
         if replayed:
             await bridge.send_text(f"Darwin archive already recorded at journal #{writer.tail}.")
         else:
+            self.replayed_tools.pop(bridge.session_id, None)
             await bridge.send_text("Darwin turn archived. Its recorded effects remain in the workspace.",
                                    message_id=f"{turn_id}/turn.archived")
         return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/turnArchive": review})
@@ -300,7 +336,8 @@ class DarwinAcp(WairuAcp):
             raise _invalid(f"Use {command} without arguments.")
 
         bridge = DarwinEditorTurn(self.connection, session_id, self.workspace, self.read_buffer,
-                                  edit_handoff=self.edit_handoff, versioned_edit=self.versioned_edit)
+                                  edit_handoff=self.edit_handoff, versioned_edit=self.versioned_edit,
+                                  activity_notices=self.activity_notices, activity_position=self.replayed_tools.get(session_id))
         self.active[session_id] = bridge
         meta = {"wairu.dev/engine": self.engine}
         try:
@@ -340,11 +377,17 @@ class DarwinAcp(WairuAcp):
                 except ValueError as exc:
                     retry = f"/retry-provider {turn.writer.id}" if turn else "/recovery"
                     raise _invalid(str(exc).replace("/resume-turn --retry-provider-at", retry)) from exc
+                finally:
+                    await bridge.finish_activity()
+                    if bridge.activity is not None:
+                        if bridge.recording.pending:
+                            self.replayed_tools[session_id] = bridge.activity_position
+                        else:
+                            self.replayed_tools.pop(session_id, None)
             if bridge.recording is not None:
                 meta["wairu.dev/turnId"] = bridge.recording.writer.id
             if bridge.cancel_id:
                 return PromptResponse(stop_reason="cancelled", field_meta=meta)
-            await bridge.sync_tools()
             return await self._finish_darwin(bridge, meta)
         finally:
             self.active.pop(session_id, None)

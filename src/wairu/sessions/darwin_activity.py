@@ -1,6 +1,7 @@
 """Project committed Darwin receipts without exposing prompts, arguments or output."""
 
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
+from wairu.sessions.darwin_effects import EDITOR_IDEMPOTENT_TOOL
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
@@ -87,6 +88,9 @@ class DarwinWatch:
             }
 
     def _boundaries(self, body, previous):
+        if (tool := body.get(EDITOR_IDEMPOTENT_TOOL)) and self.recording.opening.get("editor_buffer_guard"):
+            yield {"type": "darwin.idempotent_tool", "tool": _tool_name(tool["tool"]),
+                   "call": tool["call"], "state": tool["state"]}
         if (decision := body.get("pending_native_decision")) and decision != previous.get("pending_native_decision"):
             prior = previous.get("pending_native_decision") or {}
             if (number := decision["attempt"]) != prior.get("attempt"):
@@ -100,7 +104,8 @@ class DarwinWatch:
                        **lineage.coordinates(lineage.pending_review)}
         elif body.get("darwin_review_trace") and (review := self.recording.tool_lineage.pending_review):
             state = self.recording.extra["pending_approval"]["decision"]
-            yield {"type": "darwin.approval", "state": state, "reopened": True, **review}
+            yield {"type": "darwin.approval", "state": state, "reopened": True,
+                   "tool": _tool_name(review["tool"]), **self.recording.tool_lineage.coordinates(review)}
         if (saved := body.get("pending_shell_observation")) and saved != previous.get("pending_shell_observation"):
             yield {"type": "darwin.observation_ready", "effect": saved["effect"]}
         for key in ("pending_coordination_observation", "pending_file_observation"):

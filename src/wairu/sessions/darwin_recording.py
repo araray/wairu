@@ -91,6 +91,7 @@ def latest_interactive_darwin(parent: str, *, prefer_pending: bool = False):
 class DarwinRecording:
     def __init__(self, writer: JournalWriter):
         self.writer = writer
+        self.commit_event: asyncio.Event | None = None
         self.session_id = (f"repl-darwin-{writer.id}" if writer.category == INTERACTIVE_DARWIN_RECORDING
                            else f"headless-{writer.id}")
         self._reset()
@@ -309,6 +310,8 @@ class DarwinRecording:
     async def _append(self, kind: str, body: dict, *, before_insert=None):
         sequence = await self.writer.record(str(self.writer.tail + 1), kind, body, before_insert=before_insert)
         self._apply(sequence, kind, body)
+        if self.commit_event is not None:
+            self.commit_event.set()
 
     async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1,
                    dialogue_scope: tuple[str, str] | None = None, inline_images=()):

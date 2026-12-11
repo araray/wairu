@@ -20,6 +20,7 @@ class DarwinToolLineage:
         self._reviews = {}
         self._dispatches = {}
         self.effects = {}
+        self.editor_reviews: dict[int, tuple[int, str]] = {}
 
     @staticmethod
     def _bind(index, trace_call, coordinates):
@@ -33,9 +34,15 @@ class DarwinToolLineage:
         if (review := body.get("pending_approval")) and not recording.extra.get("pending_approval"):
             act = review.get("act") or {}
             action = act.get("action") or {}
-            if action.get("name") in PUBLIC_TOOLS and isinstance(arguments := action.get("arguments"), dict):
-                self._signature = contract_digest({"tool": action["name"], "arguments": reviewed_arguments(arguments, review)})
-                self.pending_review = {"review_at": sequence, "tool": action["name"]}
+            name, iteration = action.get("name"), act.get("iteration")
+            if isinstance(name, str) and isinstance(arguments := action.get("arguments"), dict):
+                editor = (getattr(recording, "opening", {}).get("editor_buffer_guard") is True
+                          and type(iteration) is int and iteration > 0)
+                if editor:
+                    self.editor_reviews[sequence] = iteration, name
+                if editor or name in PUBLIC_TOOLS:
+                    self._signature = contract_digest({"tool": name, "arguments": reviewed_arguments(arguments, review)})
+                    self.pending_review = {"review_at": sequence, "tool": name}
             decision = recording.extra.get("pending_native_decision") or {}
             proposal = decision.get("proposal") or {}
             if (self.pending_review and decision.get("path_correction") == review.get("path_correction")
