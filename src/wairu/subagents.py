@@ -1248,6 +1248,8 @@ class SubagentRunner:
                         darwin_turn_history, self._recorded_worker, iteration, prompt, history["max_bytes"],
                         max_turns=history.get("max_turns", 1),
                     )
+                from wairu.sessions.deferred_tools import compact_tool_annotations_from_config
+
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
@@ -1256,6 +1258,8 @@ class SubagentRunner:
                     darwin_limit_edit_focus=scope_darwin_edit,
                     required_edit_opening_read_rounds=opening_reads,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
+                    compact_tool_annotations=(compact_tool_annotations_from_config(protocol)
+                                              if self._recorded_worker.engine is None else None),
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
                     repair_failed_draft_after_cutoff=(protocol or {}).get("repair_failed_draft_after_cutoff", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),

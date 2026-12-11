@@ -3928,7 +3928,12 @@ class ToolDispatcher:
             if patch is not None:
                 tool_entries.append((patch, None))
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
-        trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
+        # New worker turns keep their numbered page eligibility even with annotation recovery disabled.
+        scoped_worker_reader = worker_turn is not None and "compact_tool_annotations" in worker_turn.opened
+        trusted_file_reader = (
+            (reader_source is None and _is_builtin_file_reader(reader))
+            or (scoped_worker_reader and _direct_numbered_reader(reader, reader_source, worker=True))
+        )
         if self.coding_loop:
             tool_entries = [(_coding_builtin_defaults(td, source, host_validation_policy), source)
                             for td, source in tool_entries]
@@ -8943,9 +8948,12 @@ class ToolDispatcher:
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 raise _unconfirmed_mcp_tool(call["name"])
             saved_worker_reads = receipts is not None and worker_saved_text_enabled(receipts)
+            compact_worker_reads = (isinstance(receipts, RecordedWorkerTurn)
+                                    and "compact_tool_annotations" in receipts.opened)
             numbered = call["name"] == "read_file_lines" and (
                 (tool_source is None and _is_builtin_file_reader(tool_def))
-                or (saved_worker_reads and _direct_numbered_reader(tool_def, tool_source, worker=True))
+                or ((saved_worker_reads or compact_worker_reads)
+                    and _direct_numbered_reader(tool_def, tool_source, worker=True))
             )
             editor_page = tool_source is None and call["name"] == READ_EDITOR_TOOL and is_editor_line_reader(tool_def)
             if (

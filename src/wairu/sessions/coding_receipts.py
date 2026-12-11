@@ -1085,7 +1085,8 @@ class CodingReceipts(JournalWriter):
                     enabled is True and self.stream_category == "coding" and not self.parent
                     and "headless_route" in body and not {"parent_session", "budget_id", "pool_name"} & body.keys()
                 )
-                if not (interactive_setting or headless_setting):
+                worker_setting = type(enabled) is bool and self.stream_category == "swarm-turn"
+                if not (interactive_setting or headless_setting or worker_setting):
                     raise ValueError("Invalid recorded tool annotation setting")
             if "shell_output_excerpt" in body and (
                 self.stream_category != "coding" or version == 1 or "output_reader" not in body
@@ -4148,11 +4149,11 @@ class CodingReceipts(JournalWriter):
         preflight = self.last_preflight or {}
         enabled = self.opened.get("compact_tool_annotations")
         eligible = (
-            self.interactive and not self.reactive_context and enabled is not False
-            or enabled is True and not self.context_rejections.get(step)
+            (self.interactive and not self.budget_id and not self.reactive_context and enabled is not False)
+            or (enabled is True and not self.context_rejections.get(step))
         )
         return (
-            eligible and not self.planning and not self.budget_id and self.tool_schema_recovery is None
+            eligible and not self.planning and self.tool_schema_recovery is None
             and self.inflight is None and preflight.get("step") == step and not preflight.get("context_source")
             and step in self.compact_feedback and preflight.get("compacted_feedback") is True
             and (self.last_preflight_sequence or 0) > self.compact_sequences[step]

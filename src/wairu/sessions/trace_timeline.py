@@ -102,6 +102,7 @@ _RECEIPT_TARGETS = {
     "attempt.reconciled": "attempt.reconciled",
     "feedback.compacted": "feedback.compacted",
     "feedback.offloaded": "feedback.offloaded",
+    "feedback.tool_schemas_compacted": "feedback.tool_schemas_compacted",
     "tools.stalled": "tools.stalled",
     "turn.suspended": "recovery.blocked",
     "turn.cancelled": "turn.cancelled",
@@ -128,6 +129,7 @@ _CODING_LABELS = {
     "check.finish": "Final answer requested after a passing check",
     "feedback.compacted": "Feedback compacted",
     "feedback.offloaded": "Feedback offloaded",
+    "feedback.tool_schemas_compacted": "Tool descriptions shortened",
     "context.pressure": "History compaction decision",
     HEADLESS_COMPACTION_EVENT: "Headless history compacted",
     HEADLESS_COMPACTION_SKIPPED: "Headless history compaction skipped",
@@ -428,6 +430,12 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             )
             if _same_model_start(entries, source := body.get("attempt_sequence"), step):
                 entry["original_attempt_sequence"] = source
+        elif kind == "feedback.tool_schemas_compacted" and "step" in entry:
+            preflight = body.get("preflight_sequence")
+            if type(preflight) is int and preflight < tail:
+                refusal = entries.get(preflight, {})
+                if refusal.get("kind") == "attempt.not_sent" and refusal.get("step") == step:
+                    entry["preflight_sequence"] = preflight
         elif kind == "recovery.blocked":
             state = body.get("state")
             if isinstance(state, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", state):
@@ -504,6 +512,12 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 recovery = entries.get(context_retry, {})
                 if recovery.get("kind") == "context.retry.prepared" and recovery.get("step") == step and "rejection_sequence" in recovery:
                     entry["context_retry_sequence"] = context_retry
+            schema_recovery = body.get("tool_schema_sequence")
+            if "step" in entry and type(schema_recovery) is int and schema_recovery < tail:
+                recovery = entries.get(schema_recovery, {})
+                if (recovery.get("kind") == "feedback.tool_schemas_compacted"
+                        and "preflight_sequence" in recovery and recovery["step"] <= step):
+                    entry["tool_schema_sequence"] = schema_recovery
             if body.get("worker_synthesis") in ("tool_limit", "empty_reply_redraft", "checked_draft_summary"):
                 entry["worker_synthesis"] = body["worker_synthesis"]
             pressure = body.get("pressure_sequence")
@@ -1198,6 +1212,7 @@ def format_timeline_entry(entry):
                        ("queued_recovered_at", "Undispatched request recovered at"),
                        ("retry_authorized_sequence", "Retry authorized at"), ("queue_recovery_sequence", "Queue recovery"),
                        ("rejection_sequence", "Context rejection"), ("context_retry_sequence", "Context retry preparation"),
+                       ("preflight_sequence", "Local context refusal"), ("tool_schema_sequence", "Tool description recovery"),
                        ("pressure_sequence", "History compaction decision"),
                        ("rolling_cut_sequence", "Active history handoff"),
                        ("start_sequence", "Request start"), ("return_sequence", "Request result"),

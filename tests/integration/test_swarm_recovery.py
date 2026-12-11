@@ -23,6 +23,135 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
+@pytest.mark.parametrize("mode", ["direct", "pool", "opt-out"])
+def test_native_swarm_recovers_a_worker_when_tool_annotations_fill_context(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "report.txt").write_text("First observation\n" + "word " * 12000 + "\nLast observation\n")
+
+    class Review:
+        def __init__(self):
+            from threading import Lock
+
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "read", "read_file_lines", {"path": "report.txt", "limit": 3, "max_chars": 65000}
+            assert len(self.requests) == 2
+            [call, result] = fixture.native_feedback(body["messages"], "read")
+            assert call == ("call", "read_file_lines")
+            page = json.loads(result[1])
+            assert page["next_read"]["expected_revision"] == page["revision"]
+            assert page["lines"][0] == "1|First observation"
+            assert "Last observation" not in result[1]
+            return "Recovered the review evidence. GOAL_COMPLETE"
+
+    host = """
+import os
+from pathlib import Path
+from llmcore.memory.manager import MemoryManager
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+async def window(*args, **kwargs):
+    return 1660 if Path('read-recorded').exists() else 32000
+
+prepare = MemoryManager.prepare_context
+async def context(self, **kwargs):
+    if Path('read-recorded').exists():
+        for key in ('local_context_limit', 'rendered_context_limit'):
+            if kwargs.get(key) is not None:
+                kwargs[key] = min(kwargs[key], 1660)
+    return await prepare(self, **kwargs)
+
+original = CodingReceipts.add
+async def record(self, kind, *args, **body):
+    await original(self, kind, *args, **body)
+    if self.category == 'swarm-turn':
+        if kind == 'tool.result':
+            Path('read-recorded').touch()
+        if kind == 'feedback.tool_schemas_compacted':
+            os._exit(74)
+
+MemoryManager._get_precise_context_length = window
+MemoryManager.prepare_context = context
+CodingReceipts.add = record
+next_main()
+"""
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        config = profile.read_text() + "max_output_tokens=256\n"
+        pooled = mode == "pool"
+        if pooled:
+            config += f'\n[routing.pools.review]\nstrategy="priority"\ntargets=["deepseek:{fixture.MODEL}"]\n'
+        opted_out = config.replace("max_output_tokens=256", "max_output_tokens=256\ncompact_tool_annotations=false")
+        profile.write_text(opted_out if mode == "opt-out" else config)
+
+        def invoke(*args):
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-c", host, *flags[:2], *args], env, workspace, 40,
+            )
+            assert not expired, (output, error)
+            return code, output, error
+
+        budget_id = None
+        if pooled:
+            code, output, error = invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256")
+            assert code == 0, error
+            budget_id = json.loads(output)["budget_id"]
+        route = "pool:review" if pooled else f"deepseek:{fixture.MODEL}"
+        budget = ["--budget", budget_id] if budget_id else []
+        code, output, error = invoke("swarm", "run", "--task", "Read report.txt and review the observation.",
+                                     "--model", route, *budget)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [worker] = journal.streams(str(workspace), "swarm-turn")
+        events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
+        failures = [event["body"] for event in events if event["kind"] == "attempt.not_sent"]
+        assert len(failures) == 2 and len(script.requests) == 1, (output, error, failures, script.failures)
+        if mode == "opt-out":
+            [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
+            assert member["state"] == "failed" and member["result"]["error"].startswith("context_feedback_overflow:")
+            assert events[0]["body"]["compact_tool_annotations"] is False
+            assert any(event["kind"] == "feedback.compacted" for event in events)
+            assert not any(event["kind"] == "feedback.tool_schemas_compacted" for event in events)
+            return
+        assert code == 74, (output, error, failures)
+        [schema_receipt] = [event for event in events if event["kind"] == "feedback.tool_schemas_compacted"]
+        assert events[0]["body"]["compact_tool_annotations"] is True
+        if budget_id:
+            balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
+            assert balance["held"] == 0 and [charge["state"] for charge in balance["attempts"]] == ["settled"]
+        profile.write_text(opted_out)
+        code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        assert code == 0 and len(script.requests) == 2 and not script.failures, (output, error, script.failures)
+        before, after = [[tool["function"]["name"] for tool in req["body"]["tools"]] for req in script.requests]
+        assert before == after
+        state = read_swarm(journal, str(workspace), batch["id"])
+        [member] = state["members"]
+        assert member["result"]["summary"] == "Recovered the review evidence."
+        events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
+        [attempt] = [event for event in events if event["kind"] == "attempt.started" and event["seq"] > schema_receipt["seq"]]
+        assert attempt["body"]["tool_schema_sequence"] == schema_receipt["seq"]
+        entries, _, _ = project_coding_timeline(events)
+        assert "Tool descriptions shortened" in format_timeline_entry(entries[schema_receipt["seq"]])
+        assert entries[schema_receipt["seq"]]["preflight_sequence"] == schema_receipt["body"]["preflight_sequence"]
+        assert entries[attempt["seq"]]["tool_schema_sequence"] == schema_receipt["seq"]
+        assert len([event for event in events if event["kind"] == "tool.result"]) == 1
+        if budget_id:
+            balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
+            assert balance["held"] == 0 and [charge["state"] for charge in balance["attempts"]] == ["settled", "settled"]
+
+
 @pytest.mark.parametrize("pool", [False, True], ids=["buffered", "guarded-pool"])
 @pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed"])
 def test_saved_directory_and_whole_file_feedback_obeys_current_readers(tmp_path, pool, changed):

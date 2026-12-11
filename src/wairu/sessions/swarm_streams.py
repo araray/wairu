@@ -541,6 +541,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["worker_retry_buffered_once"] is not True or not self.supports_buffered_retry()
             ):
                 raise ValueError("A buffered retry requires an unbudgeted direct vLLM worker")
+            if "compact_tool_annotations" in body and self.worker.engine is not None:
+                raise ValueError("Tool annotation recovery requires a recorded Lite worker")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
             from wairu.sessions.swarm_nested import TOOL, nested_effect
 
@@ -941,7 +943,8 @@ class RecordedWorkerTurn(CodingReceipts):
                    focused_batch_anchor_read_retry=True,
                    focused_batch_revision_read_retry=True,
                    required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False,
-                   feedback_assignment_bytes=0, feedback_guidance_after_bytes=0) -> None:
+                   feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
+                   compact_tool_annotations=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
         if type(feedback_assignment_bytes) is not int or not 0 <= feedback_assignment_bytes <= MAX_GUIDANCE_BYTES:
@@ -1034,6 +1037,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 and self.worker.engine is None and self.worker.checkout is not None and not self.worker.peer_effects
             ) else {}),
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
+            **({"compact_tool_annotations": compact_tool_annotations}
+               if compact_tool_annotations is not None and self.worker.engine is None else {}),
             **({"feedback_assignment_bytes": feedback_assignment_bytes}
                if feedback_assignment_bytes and self.worker.engine is None else {}),
             **({"feedback_guidance_after_bytes": feedback_guidance_after_bytes}
