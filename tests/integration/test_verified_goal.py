@@ -1489,13 +1489,18 @@ app()
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
 
-    async def await_phase(phase, observation):
+    async def await_phase(phase, observation, *, running_tool=None):
         async with asyncio.timeout(15):
             while line := await watcher.stdout.readline():
                 row = json.loads(line)
                 assert row["schema"] == "wairu.goal.watch.v1" and row["goal"]["id"] == goal["id"]
                 worker = row["goal"].get("worker_activity", {})
-                if worker.get("observation") == observation and worker.get("activity", {}).get("phase") == phase:
+                activity = worker.get("activity", {})
+                if worker.get("observation") != observation or activity.get("phase") != phase:
+                    continue
+                if running_tool is None or any(
+                    call["tool"] == running_tool and call["stage"] == "running" for call in activity["pending"]
+                ):
                     return worker
         pytest.fail((await watcher.communicate())[1].decode())
 
@@ -1522,11 +1527,12 @@ app()
         [call] = tool["activity"]["pending"]
         assert call["tool"] == "patch_file" and call["stage"] == "running"
         assert new_text not in json.dumps(tool)
-        assert await await_phase("tools", "live") == tool
+        # The watcher can already have queued the proposal before admission.
+        assert await await_phase("tools", "live", running_tool="patch_file") == tool
         owner.kill()
         await asyncio.wait_for(owner.communicate(), timeout=10)
         lost = {**tool, "observation": "last_observed", "goal_coordinator_active": False}
-        assert await await_phase("tools", "last_observed") == lost
+        assert await await_phase("tools", "last_observed", running_tool="patch_file") == lost
         interrupted = await asyncio.to_thread(cli, "goal", "status", "--session", session)
         assert interrupted["worker_activity"] == lost and interrupted["at"] == current["at"]
         assert (checkout / "answer.py").read_text() == "value = 1\n"
