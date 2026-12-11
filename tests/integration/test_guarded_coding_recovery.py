@@ -1585,17 +1585,13 @@ def test_budgeted_avui_resumes_an_unadmitted_request_under_the_original_budget(t
         assert len(harness.calls) == len(result["settled_spend_attempts"]) == 2
         assert harness.source.read_text() == harness.updated
         balance = cli("budget", "show", budget)
-        settled = f"{format_usd(balance['settled'])} settled".encode()
+        settled = f"{format_usd(balance['settled'])} settled"
         reopen = [*harness.exe, *argv, "--tui-backend", "avui", "--session", "owner", "--record-turns"]
-        with Peer(reopen, harness.env, tmp_path, 45, tmp_path / "usage.log") as peer:
+        with Peer(reopen, harness.env, tmp_path, 45, tmp_path / "usage.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/usage last\r")
-            peer.terminal(b"Saved model steps")
-            peer.terminal(b"2 records")
-            peer.terminal(b"32 / 10 tokens")
-            peer.terminal(b"Turn budget")
-            peer.terminal(budget.encode())
-            peer.terminal(settled)
+            peer.visible(f"Last recorded turn · {turn['id']}", "Saved model steps · 2 records",
+                         "32 / 10 tokens", "3 recorded · 2 settled · 1 not sent", f"Turn budget · {budget}", settled)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         assert cli("budget", "show", budget) == balance

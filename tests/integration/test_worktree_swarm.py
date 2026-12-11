@@ -4904,9 +4904,9 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
 
         def admit(peer, prompt, number=1):
             peer.send(prompt.encode() + b"\r")
-            grant_command = f"/allow {number}".encode()
-            peer.terminal(grant_command)
-            peer.send(grant_command + b"\r")
+            grant_command = f"/allow {number}"
+            peer.visible(f"agent_swarm · {grant_command}")
+            peer.send((grant_command + "\r").encode())
 
         def wait_for_turn_close(peer):
             # AVUI can render the streamed answer before the turn closes in the journal.
@@ -4924,7 +4924,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
 
         bootstrap_env = env if guarded else {**env, "LEGACY_WORKTREE_CATALOG": "1"}
         with Peer([str(host), *launch, "--record-turns", "--session", "owner"], bootstrap_env, origin,
-                  timeout, tmp_path / "start.log") as peer:
+                  timeout, tmp_path / "start.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(grant.encode() + b"\r")
             peer.terminal(b"Local swarm on.")
@@ -5001,18 +5001,18 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
         assignment_at = cli("worktree", "show", script.assignment)["through_seq"] if guarded else assignment["through_seq"]
 
         with Peer([str(host), *launch, "--record-turns", "--session", "owner"],
-                  {**env, "CUT_WRITER_CONTINUATION": "1"}, origin, timeout, tmp_path / "transfer.log") as peer:
+                  {**env, "CUT_WRITER_CONTINUATION": "1"}, origin, timeout, tmp_path / "transfer.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(grant.encode() + b"\r")
             peer.terminal(b"Local swarm on.")
             (checkout / "answer.txt").write_text("value = outside\n")
-            admit(peer, stale)
+            admit(peer, stale, number=2)
             peer.terminal(done[stale].encode())
             wait_for_turn_close(peer)
             assert len(cli("swarm", "list")) == 1 and script.writer_requests == original_requests
             (checkout / "answer.txt").write_text("value = 2\n")
             expected_head = fixture.git(checkout, "rev-parse", "HEAD").strip()
-            admit(peer, follow, number=2)
+            admit(peer, follow, number=3)
             assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
 
         pending = cli("turn", "list")[0]
