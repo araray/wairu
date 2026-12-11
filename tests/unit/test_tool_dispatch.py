@@ -74,6 +74,33 @@ from wairu.sessions.tool_dispatch import (  # noqa: E402
     format_tool_results_as_message,
 )
 
+def test_historical_runtime_keeps_the_canonical_receipt_digest():
+    from wairu.sessions.journal import contract_digest
+    from wairu.sessions.tool_dispatch import (
+        CAT_ADVICE_VERSION,
+        SOURCE_READ_ADVICE_VERSION,
+        _match_coding_runtime,
+    )
+
+    runtime = {
+        "native_feedback": False,
+        "native_read_advice": SOURCE_READ_ADVICE_VERSION,
+        "literal_edit_feedback": 1,
+        "verifier_preflight": 1,
+        "retain_tool_requests": True,
+        "system": 'Check the "café" example.\nUse native reads.',
+        "tools": [("read_file", {"type": "object", "properties": {"path": {"type": "string"}}}, "low", False)],
+    }
+    historical = {key: value for key, value in runtime.items() if key not in {"literal_edit_feedback", "verifier_preflight"}}
+    historical.update(native_read_advice=CAT_ADVICE_VERSION, paired_flat_feedback=1)
+    sealed = contract_digest(historical)
+    assert _match_coding_runtime(runtime, sealed, budgeted=True) == (historical, sealed)
+
+    earlier = contract_digest({key: value for key, value in historical.items() if key != "retain_tool_requests"})
+    assert _match_coding_runtime(runtime, earlier, budgeted=False) == (historical, sealed)
+    assert _match_coding_runtime(runtime, earlier, budgeted=True) is None
+
+
 # =========================================================================
 # Fixtures
 # =========================================================================

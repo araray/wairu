@@ -52,6 +52,7 @@ from wairu.sessions.context_retry_evidence import record_context_rejection
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
+from hashlib import sha256
 from itertools import chain, groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Optional
@@ -132,7 +133,7 @@ from wairu.sessions.mcp_output import (
     MCP_OUTPUT_VERSION, READ_MCP_OUTPUT, RecordedMCPOutputReader, compact_mcp_feedback, retain_mcp_output,
 )
 from wairu.sessions.coding_pool import CodingPool, checked_destination
-from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_bytes, contract_digest
 from wairu.sessions.research_recovery import (
     RESEARCH_CLAIM_RECOVERED,
     RESEARCH_JOB_RECOVERED,
@@ -1073,7 +1074,15 @@ def _legacy_search_names(tools) -> set[str]:
     }
 
 
-def _match_coding_runtime(runtime, expected, *, budgeted):
+def _match_coding_runtime(runtime, expected, *, budgeted, seen=None):
+    current = contract_digest(runtime)
+    if expected == current:
+        return runtime, current
+    if seen is not None:
+        if current in seen:
+            return None
+        seen.add(current)
+
     versions = [runtime]
     if runtime.get("native_read_advice") == SOURCE_READ_ADVICE_VERSION:
         versions.extend({**runtime, "native_read_advice": version}
@@ -1089,12 +1098,32 @@ def _match_coding_runtime(runtime, expected, *, budgeted):
         versions += [{key: value for key, value in version.items() if key != "paired_flat_feedback"}
                      if "paired_flat_feedback" in version else {**version, "paired_flat_feedback": 1}
                      for version in versions]
+    if len(versions) == 1:
+        if not budgeted and "retain_tool_requests" in runtime and expected == contract_digest({
+            key: value for key, value in runtime.items() if key != "retain_tool_requests"
+        }):
+            return runtime, current
+        return None
+
+    # Reuse the canonical fields shared by these variants, especially the
+    # system prompt and tool schemas. Sorted fields reproduce contract_bytes.
+    encoded = {}
     for candidate in versions:
-        digest = contract_digest(candidate)
-        if expected == digest or (not budgeted and "retain_tool_requests" in candidate and expected == contract_digest({
-            key: value for key, value in candidate.items() if key != "retain_tool_requests"
-        })):
+        parts = []
+        keys = sorted(candidate)
+        for key in keys:
+            value = candidate[key]
+            field = (key, id(value))
+            if field not in encoded:
+                encoded[field] = contract_bytes({key: value})[1:-1]
+            parts.append(encoded[field])
+        digest = current if candidate is runtime else sha256(b"{" + b",".join(parts) + b"}").hexdigest()
+        if expected == digest:
             return candidate, digest
+        if not budgeted and "retain_tool_requests" in candidate:
+            del parts[keys.index("retain_tool_requests")]
+            if expected == sha256(b"{" + b",".join(parts) + b"}").hexdigest():
+                return candidate, digest
     return None
 
 
@@ -1245,7 +1274,8 @@ def _tool_policy_digest(td: Any) -> str:
     )
 
 
-def _runtime_tool_contract(definitions: list[Any], *, host_validation_policy: int | None = None) -> list[tuple]:
+def _runtime_tool_contract(definitions: list[Any], *, host_validation_policy: int | None = None,
+                           policy_digests: dict | None = None) -> list[tuple]:
     contracts = []
     for td in definitions:
         fields = (td.name, td.parameters, str(td.risk_level), td.requires_approval)
@@ -1253,7 +1283,15 @@ def _runtime_tool_contract(definitions: list[Any], *, host_validation_policy: in
         if isinstance(mcp_contract, str):
             fields = (*fields, mcp_contract)
         if host_validation_policy in TOOL_POLICY_BINDING_POLICIES:
-            fields = (*fields, _tool_policy_digest(td))
+            if policy_digests is None:
+                digest = _tool_policy_digest(td)
+            else:
+                key = id(td)
+                if key not in policy_digests:
+                    # Keep the definition alive for the duration of this search.
+                    policy_digests[key] = (td, _tool_policy_digest(td))
+                digest = policy_digests[key][1]
+            fields = (*fields, digest)
         contracts.append(fields)
     return sorted(contracts, key=lambda item: item[0])
 
@@ -4165,6 +4203,8 @@ class ToolDispatcher:
                 runtime, runtime_digest = match
             elif expected_runtime:
                 offered_names = {td.name for td in advertised}
+                seen: set[str] = set()
+                policy_digests = {}
                 for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_waits):
                     prior_names = {td.name for td in prior}
                     prior_contract = {**runtime, "system": prior_prompt}
@@ -4181,8 +4221,10 @@ class ToolDispatcher:
                     if any(bound_patch(td) for td in advertised) and not any(bound_patch(td) for td in prior):
                         prior_exclusive.discard(PATCH_FILES)
                     prior_contract["exclusive"] = sorted(prior_exclusive)
-                    prior_contract["tools"] = _runtime_tool_contract(prior, host_validation_policy=host_validation_policy)
-                    if match := _match_coding_runtime(prior_contract, expected_runtime, budgeted=False):
+                    prior_contract["tools"] = _runtime_tool_contract(
+                        prior, host_validation_policy=host_validation_policy, policy_digests=policy_digests,
+                    )
+                    if match := _match_coding_runtime(prior_contract, expected_runtime, budgeted=False, seen=seen):
                         system_prompt = prior_prompt
                         runtime, runtime_digest = match
                         exclusive = prior_exclusive
