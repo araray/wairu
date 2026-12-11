@@ -4430,6 +4430,13 @@ class WairuAvui:
                 }
                 if activity.current_turn_meter is None:
                     summary_labels.add("Model requests")
+                labels = {name for name, _ in rows}
+                if token == "usage" and {"Saved model steps", "Recorded input / output"} <= labels:
+                    summary_labels.update({
+                        "Current recorded turn", "Last recorded turn", "Recorded turn", "Recorded headless turn",
+                        "Model requests", "Saved model steps", "Recorded input / output", "Model-card estimate",
+                        "Provider-reported fees", "Saved reply awaiting recovery", "Turn spending · USD",
+                    })
                 summary = [row for row in rows if row[0] in summary_labels]
                 if activity.current_turn_meter is not None:
                     summary.extend((("Activity", activity.label), *activity.request_rows))

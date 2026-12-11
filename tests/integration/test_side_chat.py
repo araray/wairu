@@ -180,7 +180,7 @@ def test_side_chat_uses_settled_context_and_keeps_the_main_approval(tmp_path, mo
             budget = json.loads(output)["budget_id"]
             command += ["--budget", budget]
         transcript = tmp_path / "btw.log"
-        with Peer(command, env, workspace, 65, transcript) as peer:
+        with Peer(command, env, workspace, 65, transcript, screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(initial.encode() + b"\r")
             peer.terminal(b"NORTH-LABEL-BLUE")
@@ -213,8 +213,12 @@ def test_side_chat_uses_settled_context_and_keeps_the_main_approval(tmp_path, mo
             peer.terminal("This run · Lite calls · 6".encode())
             peer.terminal("This run · side questions".encode())
             peer.send(b"/usage last\r")
-            peer.terminal(b"Current recorded turn")
-            peer.terminal("Saved model steps · 1 record · 1 provider-reported".encode())
+            peer.visible(
+                "Current recorded turn ·",
+                "Saved model steps · 1 record · 1 provider-reported",
+                "Recorded input / output · 20 / 5 tokens · 25 total",
+                "Activity · Waiting for approval · /allow 1 or /deny 1",
+            )
             assert len(script.requests) == 6
             peer.send(b"/allow 1\r")
             peer.terminal(b"MAIN-EDIT-SETTLED")

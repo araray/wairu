@@ -232,12 +232,15 @@ class Peer:
                 return marker
             self.read(" or ".join(marker.decode() for marker in markers))
 
-    def visible(self, marker):
-        """Wait for text on the AVUI terminal screen after applying its updates."""
+    def visible(self, *markers):
+        """Wait for all markers to appear together on the AVUI terminal screen."""
         if self.screen is None:
             raise ValueError("Visible text requires capture from the start of the terminal")
-        while marker not in self.screen.plain_text():
-            self.read(f"visible terminal text {marker!r}")
+        while True:
+            snapshot = self.screen.plain_text()
+            if all(marker in snapshot for marker in markers):
+                return
+            self.read(f"visible terminal text {markers!r}")
 
     def json_send(self, **message):
         self.send((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
