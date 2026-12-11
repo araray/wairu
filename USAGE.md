@@ -8894,8 +8894,10 @@ implicit dotenv discovery disabled during import. An explicit file variable
 takes effect when the next client uses the saved key as its credential source.
 
 `/auth` lists credential sources. `/login openai` or `/auth add openai`
-opens hidden key input. On Linux, Wairu saves it in the OS Secret Service
-vault. When the picker needs a key and the vault is unavailable or the saved
+opens hidden key input. Wairu uses Secret Service on Linux and Windows
+Credential Manager on Windows. Windows saves the key for the current user
+on the current computer and accepts keys up to 2,560 bytes. When the picker
+needs a key and the vault is unavailable or the saved
 key is locked, it offers hidden input for this interactive session. Use
 `/auth session openai` to choose that option directly. The key stays in memory
 until this Wairu launch exits, including across `/new` and `/resume`. It is

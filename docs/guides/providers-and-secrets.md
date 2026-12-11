@@ -88,8 +88,9 @@ Rules worth knowing:
   `run`, or use it with `-p`.
 - Keyring entries are bound to the provider's endpoint. Changing the base URL
   needs a new key entry.
-- On Linux without a Secret Service, the keyring is unavailable; use an
-  exported variable or `/auth session`.
+- Linux uses Secret Service. Windows uses Credential Manager for the
+  current user on the current computer. If the keyring is unavailable,
+  use an exported variable or `/auth session`.
 
 ## When a key is missing
 

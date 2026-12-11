@@ -1,4 +1,4 @@
-"""Local provider key registration and destination-bound Secret Service lookup."""
+"""Local provider key registration and destination-bound keyring lookup."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from stat import S_ISREG
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 
@@ -118,6 +118,14 @@ class _Binding:
     @property
     def destination(self) -> str:
         return ", ".join(self.origins)
+
+
+class _ProviderKeyring(Protocol):
+    def persistent_collection(self) -> str: ...
+    def status(self, binding: _Binding) -> str: ...
+    def lookup(self, binding: _Binding) -> str | None: ...
+    def put(self, binding: _Binding, key: str) -> None: ...
+    def remove(self, binding: _Binding) -> bool: ...
 
 
 class SessionProviderKeys:
@@ -338,6 +346,14 @@ def _existing_source(binding: _Binding, settings: Mapping[str, Any]) -> str | No
     return None
 
 
+def _system_keyring() -> _ProviderKeyring:
+    if os.name == "nt":
+        from wairu.config.windows_credentials import WindowsCredentialKeyring
+
+        return WindowsCredentialKeyring()
+    return SecretServiceKeyring()
+
+
 def llmcore_credential_options(
     create: Any, *, session_keys: SessionProviderKeys | None = None,
     resolved_bindings: dict[str, _Binding] | None = None,
@@ -345,7 +361,7 @@ def llmcore_credential_options(
     """Pass the private-store resolver when the installed llmcore supports it."""
     if "provider_api_key_resolver" not in inspect.signature(create).parameters:
         return {}
-    vault = SecretServiceKeyring()
+    vault = _system_keyring()
     available = None
 
     def resolve(instance: str, provider_type: str, settings: Mapping[str, Any]) -> str | None:
@@ -549,7 +565,7 @@ def provider_inventory(session: Any, *, instance: str | None = None, config=None
     entries = _provider_entries(_load_provider_config(session) if config is None else config)
     known = {name: settings for name, settings in entries.items()
              if settings["type"] in PROVIDER_MAP and (instance is None or instance == name)}
-    sources, _ = _credential_rows(known, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
+    sources, _ = _credential_rows(known, _system_keyring(), getattr(session, "_session_provider_keys", None))
     live = getattr(getattr(session, "_llmcore", None), "config", None)
     active = _provider_entries(live) if live is not None else {}
 
@@ -656,7 +672,7 @@ async def read_provider_key_storage(instance: str, *, vault_available: bool = Tr
 
 
 def _credential_rows(
-    providers: dict[str, dict], vault: SecretServiceKeyring, session_keys: SessionProviderKeys | None = None,
+    providers: dict[str, dict], vault: _ProviderKeyring, session_keys: SessionProviderKeys | None = None,
 ):
     keyring_message = None
     states = {}
@@ -702,7 +718,7 @@ def credential_states(session: Any, *, config=None, instances=None) -> dict[str,
         return {}
     if instances is not None:
         providers = {name: providers[name] for name in instances if name in providers}
-    rows, _ = _credential_rows(providers, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
+    rows, _ = _credential_rows(providers, _system_keyring(), getattr(session, "_session_provider_keys", None))
     return {name: source for name, (source, _) in rows.items()}
 
 
@@ -722,7 +738,7 @@ def session_only_providers(session: Any) -> frozenset[str]:
     return frozenset(providers)
 
 
-def _list_credentials(providers: dict[str, dict], vault: SecretServiceKeyring, session_keys=None) -> str:
+def _list_credentials(providers: dict[str, dict], vault: _ProviderKeyring, session_keys=None) -> str:
     rows, keyring_message = _credential_rows(providers, vault, session_keys)
     lines = ["Provider credentials"]
     for name, (source, binding) in rows.items():
@@ -753,7 +769,7 @@ def provider_credential_report(session: Any, instance: str | None = None) -> dic
         if name not in providers:
             raise CredentialError("Unknown provider instance. List configured providers with wairu auth list.")
         providers = {name: providers[name]}
-    rows, notice = _credential_rows(providers, SecretServiceKeyring())
+    rows, notice = _credential_rows(providers, _system_keyring())
     entries = []
     for name, (source, binding) in rows.items():
         settings = providers[name]
@@ -782,7 +798,7 @@ def recovery_credential_source(session: Any, instance: str) -> dict:
         return {}
     if settings is None:
         return {}
-    rows, _ = _credential_rows({instance: settings}, SecretServiceKeyring(),
+    rows, _ = _credential_rows({instance: settings}, _system_keyring(),
                                getattr(session, "_session_provider_keys", None))
     source, binding = rows[instance]
     result = {"source": source}
@@ -833,7 +849,7 @@ def first_missing_provider_credential(session: Any, providers: Iterable[str], *,
     except (CredentialError, ImportError):
         return None
     chosen = {name: settings[name] for name in selected if name in settings}
-    rows, _ = _credential_rows(chosen, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
+    rows, _ = _credential_rows(chosen, _system_keyring(), getattr(session, "_session_provider_keys", None))
     for provider in chosen:
         source, binding = rows[provider]
         if source in NEEDS_PROVIDER_KEY:
@@ -1195,7 +1211,7 @@ async def register_provider_credential(
         if session_only:
             return await _register_session_key(session, binding, settings, dotenv_source=dotenv_source,
                                                review_unchanged=review_unchanged)
-        vault = SecretServiceKeyring()
+        vault = _system_keyring()
         temporary = (dotenv_source is None and allow_session
                      and getattr(session, "_session_provider_keys", None) is not None)
         try:
@@ -1260,7 +1276,7 @@ async def remove_saved_provider_credential(session: Any, instance: str) -> str:
     from wairu.repl.model_catalog import invalidate_catalog
 
     binding, settings = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
-    removed = await asyncio.to_thread(SecretServiceKeyring().remove, binding)
+    removed = await asyncio.to_thread(_system_keyring().remove, binding)
     if removed:
         await invalidate_catalog(session, binding.instance)
         message = f"Removed the saved credential for {binding.instance}."
@@ -1294,7 +1310,7 @@ async def _remove_provider_credentials(session: Any, instance: str, *, expected_
     binding = None
     try:
         binding, settings = selected or _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
-        if await asyncio.to_thread(SecretServiceKeyring().remove, binding):
+        if await asyncio.to_thread(_system_keyring().remove, binding):
             await invalidate_catalog(session, instance)
             messages.append(f"Removed the saved credential for {instance}.")
     except CredentialError as exc:
@@ -1339,7 +1355,7 @@ async def _save_session_provider_credential(session: Any, instance: str, *, expe
             raise CredentialError(f"No session key for {binding.instance} at the current destination.")
 
         def persist() -> None:
-            vault = SecretServiceKeyring()
+            vault = _system_keyring()
             vault.persistent_collection()
             mode = vault.status(binding)
             if mode == _AMBIGUOUS:
@@ -1418,7 +1434,7 @@ def provider_key_menu(session: Any, instance: str) -> ProviderKeyMenu:
     settings = _provider_settings(session).get(instance)
     if settings is None:
         raise CredentialError("Unknown provider instance. Use /provider list.")
-    rows, _ = _credential_rows({instance: settings}, SecretServiceKeyring(),
+    rows, _ = _credential_rows({instance: settings}, _system_keyring(),
                                getattr(session, "_session_provider_keys", None))
     source, binding = rows[instance]
     env_names = binding.env_names if binding else (settings.get("api_key_env_var"),)
@@ -1526,6 +1542,6 @@ async def handle_credentials(session: Any, args: str) -> str:
     try:
         providers = await asyncio.to_thread(_provider_settings, session)
         keys = getattr(session, "_session_provider_keys", None)
-        return await asyncio.to_thread(_list_credentials, providers, SecretServiceKeyring(), keys)
+        return await asyncio.to_thread(_list_credentials, providers, _system_keyring(), keys)
     except CredentialError as exc:
         return str(exc)
