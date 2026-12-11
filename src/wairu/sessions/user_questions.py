@@ -315,6 +315,14 @@ def _question_turn_ready(db, workspace, turn_id, *, darwin):
     """, (workspace, turn_id)).fetchone() is not None
 
 
+def darwin_question_scope(db, workspace, turn_id):
+    return db.execute("""
+        SELECT s.parent, coalesce(json_type(e.body,'$.darwin_questions.shared')='true',0) AS shared
+        FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.workspace=? AND s.category='darwin-interactive' AND s.id=? AND e.kind='darwin.opened'
+    """, (workspace, turn_id)).fetchone()
+
+
 def _headless_scope(db, workspace, turn_id):
     return db.execute("""
         SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1

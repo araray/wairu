@@ -1011,8 +1011,9 @@ class REPLSession:
         from wairu.repl.route_picker import check_selected_effort
         from wairu.sessions.darwin_dialogue import dialogue_refresh_retries
 
+        darwin_reply = getattr(submission, "engine", None) == "darwin"
         try:
-            listed_effort = await check_selected_effort(self)
+            listed_effort = False if darwin_reply else await check_selected_effort(self)
             refresh_retries = dialogue_refresh_retries(self._wairu_config_section("history")) if submission is None else 0
         except ValueError as exc:
             self._recorded_notice(str(exc))
@@ -1027,7 +1028,7 @@ class REPLSession:
 
         # F5: route this turn to a model tier (no-op unless enabled AND the
         # decision differs from the current model). Prints a subtle note.
-        route = self._maybe_route(message)
+        route = None if darwin_reply else self._maybe_route(message)
 
         # Live thinking/streaming indicator if TUI enabled (F2).  The Textual
         # bridge (F2 "Full") owns its own live region, so the rich
@@ -1562,16 +1563,18 @@ class REPLSession:
 
     @property
     def accepts_background_replies(self):
-        return (
-            self._record_coding_turns and self.active_engine == "lite" and self._tool_dispatcher is not None
-            and self._wairu_config_section("protocol").get("background_questions") is True
-        )
+        enabled = self._wairu_config_section("protocol").get("background_questions", False)
+        if self.active_engine == "lite":
+            return self._record_coding_turns and self._tool_dispatcher is not None and enabled is True
+        darwin = self._wairu_config_section("darwin")
+        recorded = darwin.get("repl_record_turns") is True or getattr(self._ui, "requires_recorded_darwin", False) is True
+        return recorded and darwin.get("repl_background_questions", enabled) is True
 
     def background_question_store(self):
         from wairu.sessions.background_questions import ConversationQuestions
 
         if not self.accepts_background_replies:
-            raise ValueError("Enable background_questions in the recorded Lite profile")
+            raise ValueError("Enable background questions in the recorded turn profile")
         return ConversationQuestions(default_journal(), str(Path.cwd().resolve()), self.session_id)
 
     async def next_background_reply(self):
@@ -1579,6 +1582,7 @@ class REPLSession:
 
         return await asyncio.to_thread(
             next_background_followup, default_journal(), str(Path.cwd().resolve()), self.session_id,
+            engine="lite" if self.active_engine == "lite" else "darwin",
         )
 
     async def next_attached_prompt(self):
@@ -3002,7 +3006,8 @@ class REPLSession:
         """
         from wairu.credentials import released_provider_needs_key
 
-        if not self.recorded_pool_name and (released := released_provider_needs_key(
+        darwin_reply = submission if getattr(submission, "engine", None) == "darwin" else None
+        if darwin_reply is None and not self.recorded_pool_name and (released := released_provider_needs_key(
             self._llmcore, route.provider if route is not None else self.provider,
         )):
             return _UnavailableReply(
@@ -3030,7 +3035,7 @@ class REPLSession:
             return _UnavailableReply("A Darwin response schema requires a recorded text turn.")
         if draft_images:
             self._require_draft_image_route(route)
-        if listed_effort is None:
+        if darwin_reply is None and listed_effort is None:
             from wairu.repl.route_picker import check_selected_effort
 
             listed_effort = await check_selected_effort(self) if route is None else False
@@ -3050,11 +3055,14 @@ class REPLSession:
                     task, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
                     **({"display_prompt": user_message} if task != user_message else {}),
                     **({"inline_images": draft_images} if draft_images else {}),
+                    **({"background_reply": darwin_reply} if darwin_reply else {}),
                 )
         if darwin_response is not None:
             if structured_darwin or isinstance(darwin_response, _UnavailableReply):
                 return darwin_response
             return clean_assistant_text(darwin_response)
+        if darwin_reply:
+            return _UnavailableReply("Restore the recorded Darwin profile to admit the queued answer.")
         if structured_darwin:
             return _UnavailableReply("Could not prepare the recorded Darwin turn with its response schema.")
         if getattr(self._ui, "requires_recorded_darwin", False) is True:
@@ -3915,7 +3923,7 @@ class REPLSession:
 
     async def _maybe_run_darwin_turn(
         self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
-        display_prompt: str | None = None, inline_images=(),
+        display_prompt: str | None = None, inline_images=(), background_reply=None,
     ) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
@@ -3940,7 +3948,7 @@ class REPLSession:
             return None
         if self._llmcore is None or self._darwin_unavailable:
             return None
-        if engine == "auto":
+        if engine == "auto" and background_reply is None:
             # F5 router gate: only COMPLEX turns route in auto mode.
             if self._router is None:
                 return None
@@ -3972,6 +3980,7 @@ class REPLSession:
             message, manager, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
             **({"inline_images": inline_images} if inline_images else {}),
+            **({"background_reply": background_reply} if background_reply else {}),
         )
 
     async def _moderate_darwin_input(self, message: str) -> Optional[str]:
@@ -4099,7 +4108,7 @@ class REPLSession:
 
     async def _run_darwin_turn(
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
-        display_prompt: str | None = None, inline_images=(),
+        display_prompt: str | None = None, inline_images=(), background_reply=None,
     ) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
@@ -4146,6 +4155,8 @@ class REPLSession:
         if type(record_turn) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_record_turns must be a boolean.")
         record_turn = record_turn or getattr(self._ui, "requires_recorded_darwin", False) is True
+        if background_reply is not None and not record_turn:
+            return _UnavailableReply("Enable recorded Darwin turns to admit the queued answer.")
         stream_decisions = section.get("repl_stream_native_decisions", False)
         if type(stream_decisions) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_stream_native_decisions must be a boolean.")
@@ -4199,6 +4210,7 @@ class REPLSession:
                     },
                     display_prompt=display_prompt,
                     **({"inline_images": inline_images} if inline_images else {}),
+                    **({"background_reply": background_reply} if background_reply else {}),
                 )
             except UnsettledTurn:
                 raise

@@ -133,6 +133,7 @@ class TurnObserver:
         self.question_form = None
         self.unconfirmed_answer = None
         self.background_selection = None
+        self.darwin_background_questions = False
         self.background_available = False
         self.background_page = None
         self.background_starts = (0,)
@@ -516,11 +517,14 @@ class TurnObserver:
                 state = self.latest_state = page["state"]
                 steerable = state == "open" and page.get("steering_enabled") and "turn.steer" in client.hello["capabilities"]
                 self.darwin_steering_at = page["through_seq"] if steerable else None
+                self.darwin_background_questions = page.get("background_questions_enabled", False)
                 pause = page.get("pause_target") or {}
                 self.pause_target = pause if client.hello.get("darwin_pause") == 1 and "turn.pause" in client.hello["capabilities"] else None
                 controls = f"Ctrl+S steer · {hint}" if steerable else hint
                 if self.pause_target and pause["state"] == "ready":
                     controls = "Ctrl+C or /pause · " + controls
+                if self.darwin_background_questions:
+                    controls = "/questions · " + controls
                 if controls != self.help.text:
                     self.help.set_text(controls)
                 review = page["review"]
@@ -607,7 +611,8 @@ class TurnObserver:
             elif command == "/theme":
                 await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
             elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer", "/pause", "/recovery", "/retry-provider", *FORM_COMMANDS) and not (
-                self.darwin_transcript and command in ("/history", "/text")
+                (self.darwin_transcript and command in ("/history", "/text"))
+                or (self.darwin_background_questions and command in ("/questions", "/question", "/withdraw"))
             ):
                 extra = ", /history, /text SEQUENCE" if self.darwin_transcript else ""
                 raise ValueError(f"Use /review, /allow SEQUENCE, /deny SEQUENCE{extra}, or /quit")
@@ -1256,7 +1261,7 @@ class TurnObserver:
     async def _refresh_question(self, client, *, reconnect=False):
         methods = client.hello["capabilities"]
         current = (await self._read_active_background(client)
-                   if not self.darwin and "question.background.read" in methods else None)
+                   if (not self.darwin or self.darwin_background_questions) and "question.background.read" in methods else None)
         if current is None and "question.form.pending" in methods:
             current = await client.pending_question(self.turn_id, conversation=self.conversation, form=True)
         if current is None:

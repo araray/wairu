@@ -3240,7 +3240,7 @@ class WairuAvui:
         from wairu.tui.background_inbox import BackgroundInbox
 
         if not self._background_enabled():
-            return "Enable background_questions in the recorded Lite profile"
+            return "Enable background questions in the recorded turn profile"
         if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
             return "Close the current inspection view first"
         if self.pending is not None or self.pending_question is not None:

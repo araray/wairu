@@ -683,9 +683,9 @@ class DarwinEffectCheckpoint:
         if opening.get("editor_buffer_guard") is not True:
             return None
         if opening.get("darwin_questions"):
-            from wairu.sessions.user_questions import QUESTION_FORM_TOOL_NAME, QUESTION_TOOL_NAME
+            from wairu.sessions.user_questions import question_event_prefix
 
-            if name in (QUESTION_FORM_TOOL_NAME, QUESTION_TOOL_NAME):
+            if question_event_prefix(name) is not None:
                 return None  # The question has its own stable tool activity and receipt.
         identity = uuid.uuid4().hex
 

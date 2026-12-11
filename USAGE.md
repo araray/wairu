@@ -14445,6 +14445,22 @@ own form. If it uses the composer, `/recovery` shows the question and exact
 answer syntax. Enter the answer, then `/resume`. The owner uses the saved
 answer to continue the original tool call.
 
+#### Let Darwin work while an answer is pending
+
+Set `[wairu.darwin].repl_background_questions = true` in the recorded profile,
+or inherit `background_questions` from `[wairu.protocol]`. Darwin can call
+`ask_user_in_background` with a short initial wait or `timeout_seconds = 0`
+to open an answer window immediately. In owner AVUI, use **F8** to answer or
+withdraw an open question. To expose the same window in a companion, enable
+`repl_share_questions` beforehand and attach to the original turn. Use
+`/questions`, then `/question ID` to inspect one entry.
+
+A late answer reserves one Darwin follow-up. The owning terminal admits it
+between turns, after any local draft. ACP uses `/questions` and `/question ADDRESS`
+to inspect an open window, and `/resume` to start the queued answer. The
+follow-up uses the provider, model, effort and tool authority of the original
+turn. The saved answer stays queued if the original route or authority is unavailable.
+
 To let the model send a question it can leave open while working, enable
 `background_questions = true` under `[wairu.protocol]`. This adds
 `ask_user_in_background` to new recorded Lite turns. A question may wait

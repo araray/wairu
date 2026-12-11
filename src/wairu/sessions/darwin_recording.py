@@ -127,9 +127,9 @@ class DarwinRecording:
         self.response_contract: DarwinResponse | None = None
 
     @classmethod
-    def create(cls, *, interactive_parent: str | None = None):
+    def create(cls, *, interactive_parent: str | None = None, turn_id: str | None = None):
         category = INTERACTIVE_DARWIN_RECORDING if interactive_parent is not None else DARWIN_RECORDING
-        return cls(JournalWriter(default_journal(), str(Path.cwd().resolve()), interactive_parent or "", category))
+        return cls(JournalWriter(default_journal(), str(Path.cwd().resolve()), interactive_parent or "", category, turn_id))
 
     @property
     def pending(self) -> bool:
@@ -161,6 +161,17 @@ class DarwinRecording:
                 self.apply_receipt(event)
         if not self.opening:
             raise ValueError("Darwin turn has no admission record.")
+        if provenance := self.opening.get("background_reply"):
+            from wairu.sessions.background_questions import darwin_background_source, verify_background_followup
+
+            writer = self.writer
+            if self.opening["prompt"] != self.opening["display_prompt"]:
+                raise ValueError("The Darwin follow-up prompt differs from the recorded answer.")
+            verify_background_followup(db, writer.workspace, writer.parent, writer.id,
+                                       self.opening["display_prompt"], provenance, engine="darwin")
+            source = darwin_background_source(db, writer.workspace, writer.parent, provenance["origin"])
+            if any(self.opening.get(key) != value for key, value in source.items()):
+                raise ValueError("The Darwin follow-up differs from its original route or authority.")
 
     def apply_receipt(self, event: dict) -> None:
         """Advance a read-only projection by one committed journal sequence."""
@@ -324,7 +335,8 @@ class DarwinRecording:
                     "state": "skipped", "outcome": "unknown",
                 }
                 self.extra.update(pending_tool_hook=None, pending_coordination_post_hook=None)
-            elif kind in ("question.requested", "question.resolved", "question.form.requested", "question.form.resolved"):
+            elif kind in ("question.requested", "question.resolved", "question.form.requested", "question.form.resolved",
+                          "question.background.requested", "question.background.resolved"):
                 from wairu.sessions.darwin_questions import apply_question_receipt
 
                 apply_question_receipt(self, sequence, kind, body)
@@ -407,7 +419,7 @@ class DarwinRecording:
             self.commit_event.set()
 
     async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1,
-                   dialogue_scope: tuple[str, str] | None = None, inline_images=()):
+                   dialogue_scope: tuple[str, str] | None = None, inline_images=(), background_reply=None):
         blobs = ()
         if inline_images:
             from wairu.sessions.darwin_editor_images import prepare_editor_images
@@ -427,6 +439,20 @@ class DarwinRecording:
                 from wairu.sessions.darwin_editor_images import insert_editor_images
 
                 insert_editor_images(db, self.writer.id, blobs)
+            if body.get("darwin_questions", {}).get("background"):
+                from wairu.sessions.background_questions import install_background_questions
+
+                install_background_questions(db)
+            if background_reply is not None:
+                from wairu.sessions.background_questions import bind_background_followup, darwin_background_source
+
+                writer = self.writer
+                source = darwin_background_source(db, writer.workspace, writer.parent, background_reply.origin)
+                if (route.to_dict() != source.pop("darwin_route")
+                        or any(body.get(key) != value for key, value in source.items())):
+                    raise JournalConflict("The Darwin follow-up needs its original model, effort and tool authority.")
+                bind_background_followup(db, writer.workspace, writer.parent, writer.id,
+                                         body["display_prompt"], background_reply, engine="darwin")
 
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),

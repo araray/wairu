@@ -112,7 +112,9 @@ class DarwinEditorActivity:
                 position.running[identifier] = name, meta
                 return identifier, name, "pending", "Waiting for an answer.", meta
             position.running.pop(identifier, None)
-            return identifier, name, "completed", "Answer recorded." if state == "answered" else "Question expired.", meta
+            detail = {"answered": "Answer recorded.", "expired": "Question expired.",
+                      "background": "The answer window remains open while Darwin works."}[state]
+            return identifier, name, "completed", detail, meta
         review_at = frame.get("review_at")
         reviews = self.feed.projection.recording.tool_lineage.editor_reviews
         review = reviews.get(review_at)

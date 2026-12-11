@@ -31,6 +31,7 @@ from wairu.host.transcript import direct_scope, read_conversation, read_text, te
 from wairu.host.transcript import read_page as read_transcript_page
 from wairu.sessions.background_questions import (
     MAX_VISIBLE_QUESTIONS,
+    active_question_turn,
     answer_background_question,
     background_offer_page,
     background_offers,
@@ -107,7 +108,7 @@ from wairu.sessions.turn_cancellation import (
 from wairu.sessions.turn_pausing import pause_darwin_turn, pause_headless_turn, pause_receipt_in, pause_target
 from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
-from wairu.sessions.user_questions import question_status, resolve_question
+from wairu.sessions.user_questions import darwin_question_scope, question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
          "session.transcript.snapshot",
@@ -545,7 +546,7 @@ class HostService:
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
                     if field == "turn_id" and method.startswith("question."):
-                        darwin = self._darwin_question_scope(db, selected)
+                        darwin = darwin_question_scope(db, self.workspace, selected)
                         if darwin is not None:
                             question = question_status(db, self.workspace, selected, darwin=True,
                                                        form=method == "question.form.pending") if darwin["shared"] else None
@@ -734,7 +735,7 @@ class HostService:
                 question_id = _digest(params["question_id"], "question_id")
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    darwin = self._darwin_question_scope(db, turn)
+                    darwin = darwin_question_scope(db, self.workspace, turn)
                     if darwin is not None and not darwin["shared"]:
                         raise HostError("not_found", "No such shared question")
                 if write:
@@ -769,7 +770,7 @@ class HostService:
                     }
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    parent = conversation_parent(db, self.workspace, anchor)
+                    parent = conversation_parent(db, self.workspace, anchor, include_darwin=True)
                     if parent is None:
                         if field == "turn_id":
                             self._scope_in(db, "coding", anchor)
@@ -778,11 +779,11 @@ class HostService:
                             return {"questions": [], "has_more": False}
                         raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
                     turn = anchor if field == "turn_id" else None
-                    active = pending_interactive_in(db, self.workspace, parent)
+                    active = active_question_turn(db, self.workspace, parent)
                     foreground = active if not turn or turn == active else None
                     if paged:
-                        return background_offer_page(db, self.workspace, parent, turn, foreground, **options)
-                    return background_offers(db, self.workspace, parent, turn, foreground)
+                        return background_offer_page(db, self.workspace, parent, turn, foreground, shared_only=True, **options)
+                    return background_offers(db, self.workspace, parent, turn, foreground, shared_only=True)
             case "question.background.read" | "question.background.answer" | "question.background.withdraw":
                 write = method != "question.background.read"
                 answer = method == "question.background.answer"
@@ -790,17 +791,23 @@ class HostService:
                                + (("answer",) if answer else ()))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 question_id = _digest(params["question_id"], "question_id")
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    darwin = darwin_question_scope(db, self.workspace, turn)
+                    if darwin is not None and not darwin["shared"]:
+                        raise HostError("not_found", "No such shared background question")
+                    parent = darwin["parent"] if darwin is not None else conversation_parent(db, self.workspace, turn)
+                    if not write:
+                        self._scope_in(db, "darwin-interactive" if darwin is not None else "coding", turn)
+                        question = background_status(db, self.workspace, turn, question_id)
                 if write:
-                    parent = self._parent(turn)
+                    if parent is None:
+                        raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
                     args = (self.journal, self.workspace, parent, turn, question_id, _number(params["at"], "at", 1),
                             _stream_id(params["command_id"], "command_id"))
                     if answer:
                         return answer_background_question(*args, params["answer"])
                     return withdraw_background_question(*args)
-                with self.journal.transaction() as db:
-                    db.execute("BEGIN")
-                    self._scope_in(db, "coding", turn)
-                    question = background_status(db, self.workspace, turn, question_id)
                 if question is None:
                     raise HostError("not_found", "No such background question")
                 return question
@@ -1131,13 +1138,6 @@ class HostService:
         with self.journal.transaction() as db:
             return db.execute("SELECT 1 FROM streams WHERE workspace=? AND category='darwin-interactive' AND id=?",
                               (self.workspace, turn)).fetchone() is not None
-
-    def _darwin_question_scope(self, db, turn):
-        return db.execute("""
-            SELECT s.parent, coalesce(json_type(e.body,'$.darwin_questions.shared')='true',0) AS shared
-            FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-            WHERE s.workspace=? AND s.category='darwin-interactive' AND s.id=? AND e.kind='darwin.opened'
-        """, (self.workspace, turn)).fetchone()
 
     def _swarm_board(self, action, params):
         from wairu.sessions.swarm_task_proposals import decide_proposal, list_proposals, read_proposal

@@ -11,7 +11,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.turn_cancellation import cancellation_requested_in
-from wairu.sessions.user_questions import _find_event, now_ms, question_status, validate_answer
+from wairu.sessions.user_questions import _find_event, darwin_question_scope, now_ms, question_status, validate_answer
 
 MAX_VISIBLE_QUESTIONS = 16
 
@@ -24,6 +24,7 @@ class BackgroundFollowup:
     question_id: str
     at: int
     text: str
+    engine: str = "lite"
 
     @property
     def provenance(self):
@@ -70,6 +71,18 @@ def install_background_questions(db):
     db.execute("""
         CREATE INDEX IF NOT EXISTS coding_question_births ON coding_question_deliveries(workspace,parent,position)
     """)
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS protect_background_followup_engine BEFORE INSERT ON events
+        WHEN NEW.seq=1 AND EXISTS (
+            SELECT 1 FROM coding_question_deliveries d JOIN streams source ON source.id=d.origin
+            JOIN streams target ON target.id=d.followup_turn
+            WHERE d.followup_turn=NEW.stream AND (
+                target.workspace!=d.workspace OR target.parent!=d.parent OR target.category!=source.category
+                OR (source.category='darwin-interactive' AND NEW.kind!='darwin.opened')
+                OR (source.category='coding' AND NEW.kind!='turn.opened')
+            )
+        ) BEGIN SELECT RAISE(ABORT,'The background answer requires its original engine'); END
+    """)
 
 
 def _installed(db):
@@ -109,7 +122,7 @@ def _state(db, row):
     if row["withdrawn"]:
         return "withdrawn"
     if cancellation_requested_in(db, row["workspace"], row["origin"]) or db.execute(
-        "SELECT 1 FROM events WHERE stream=? AND kind IN ('archive.requested','turn.cancelled','turn.archived') LIMIT 1",
+        "SELECT 1 FROM events WHERE stream=? AND kind IN ('archive.requested','turn.cancelled','turn.archived','darwin.abandoned') LIMIT 1",
         (row["origin"],),
     ).fetchone():
         return "interrupted"
@@ -132,7 +145,8 @@ def _snapshot(db, row):
 def background_status(db, workspace, turn, question=None):
     if question and (row := _window(db, workspace, turn, question)):
         return _snapshot(db, row)
-    if status := question_status(db, workspace, turn, question, background=True):
+    darwin = darwin_question_scope(db, workspace, turn) is not None
+    if status := question_status(db, workspace, turn, question, background=True, darwin=darwin):
         return {**status, "stage": "foreground"}
     return None
 
@@ -142,13 +156,18 @@ def _summary(status):
             "title": status["questions"][0]["question"].splitlines()[0][:120]}
 
 
-def background_offer_page(db, workspace, parent, turn, active, *, after=0, through=None, limit=MAX_VISIBLE_QUESTIONS):
+def background_offer_page(db, workspace, parent, turn, active, *, after=0, through=None, limit=MAX_VISIBLE_QUESTIONS,
+                          shared_only=False):
     """Page window births by a fixed cursor, applying live eligibility on every read."""
-    scope = (workspace, parent, turn, turn)
+    scope = (workspace, parent, turn, turn, shared_only)
+    visibility = """
+        AND (NOT ? OR NOT EXISTS (SELECT 1 FROM events e WHERE e.stream=coding_question_deliveries.origin
+             AND e.seq=1 AND e.kind='darwin.opened' AND json_type(e.body,'$.darwin_questions.shared') IS NOT 'true'))
+    """
     installed = _installed(db)
-    latest = db.execute("""
+    latest = db.execute(f"""
         SELECT coalesce(max(position),0) FROM coding_question_deliveries
-        WHERE workspace=? AND parent=? AND (? IS NULL OR origin=?)
+        WHERE workspace=? AND parent=? AND (? IS NULL OR origin=?) {visibility}
     """, scope).fetchone()[0] if installed else 0
     boundary = latest if through is None else through
     if (type(after) is not int or type(boundary) is not int or type(limit) is not int
@@ -156,14 +175,15 @@ def background_offer_page(db, workspace, parent, turn, active, *, after=0, throu
             or not 1 <= limit <= MAX_VISIBLE_QUESTIONS):
         raise ValueError("Invalid background question page boundary or limit")
     foreground = None
-    if not after and active and (status := background_status(db, workspace, active)):
+    active_darwin = darwin_question_scope(db, workspace, active) if active and shared_only else None
+    if not after and active and (active_darwin is None or active_darwin["shared"]) and (status := background_status(db, workspace, active)):
         if status["state"] in ("pending", "expiring") and "questions" in status:
             foreground = _summary(status)
     offers, last, next_after = [], after, None
     if installed and after < boundary:
-        for row in db.execute("""
+        for row in db.execute(f"""
             SELECT * FROM coding_question_deliveries WHERE workspace=? AND parent=?
-            AND (? IS NULL OR origin=?) AND withdrawn IS NULL AND command_id IS NULL AND deadline_ms>?
+            AND (? IS NULL OR origin=?) {visibility} AND withdrawn IS NULL AND command_id IS NULL AND deadline_ms>?
             AND position>? AND position<=? ORDER BY position
         """, (*scope, now_ms(), after, boundary)):
             record = _snapshot(db, row)
@@ -176,8 +196,8 @@ def background_offer_page(db, workspace, parent, turn, active, *, after=0, throu
     return {"questions": offers, "foreground": foreground, "through": boundary, "next_after": next_after}
 
 
-def background_offers(db, workspace, parent, turn, active):
-    page = background_offer_page(db, workspace, parent, turn, active)
+def background_offers(db, workspace, parent, turn, active, *, shared_only=False):
+    page = background_offer_page(db, workspace, parent, turn, active, shared_only=shared_only)
     offers = ([page["foreground"]] if page["foreground"] else []) + page["questions"]
     return {"questions": offers[:MAX_VISIBLE_QUESTIONS],
             "has_more": page["next_after"] is not None or len(offers) > MAX_VISIBLE_QUESTIONS}
@@ -192,12 +212,10 @@ class ConversationQuestions:
     parent: str
 
     def page(self, *, after=0, through=None, limit=MAX_VISIBLE_QUESTIONS):
-        from wairu.sessions.coding_receipts import pending_interactive_in
-
         try:
             with self.journal.transaction() as db:
                 db.execute("BEGIN")
-                active = pending_interactive_in(db, self.workspace, self.parent)
+                active = active_question_turn(db, self.workspace, self.parent)
                 return background_offer_page(db, self.workspace, self.parent, None, active,
                                              after=after, through=through, limit=limit)
         except (FileNotFoundError, UninitializedJournal):
@@ -210,7 +228,7 @@ class ConversationQuestions:
 
         with self.journal.transaction() as db:
             db.execute("BEGIN")
-            if conversation_parent(db, self.workspace, turn) == self.parent:
+            if conversation_parent(db, self.workspace, turn, include_darwin=True) == self.parent:
                 if record := background_status(db, self.workspace, turn, question):
                     return record
         raise ValueError("The question is unavailable in this conversation")
@@ -228,6 +246,7 @@ def answer_background_question(journal, workspace, parent, turn, question, at, c
     from wairu.sessions.user_questions import resolve_question
 
     with journal.transaction(write=True) as db:
+        darwin = darwin_question_scope(db, workspace, turn) is not None
         row = _window(db, workspace, turn, question)
         if row and row["parent"] == parent and row["resolution_seq"] == at:
             validate_answer(_published(db, row), answer)
@@ -247,7 +266,7 @@ def answer_background_question(journal, workspace, parent, turn, question, at, c
             """, (command_id, json.dumps(answer, ensure_ascii=False), digest, uuid4().hex, order, row["position"]))
             return _snapshot(db, _window(db, workspace, turn, question))
     receipt = resolve_question(journal, workspace, turn, parent, question, at,
-                               command_id=command_id, answer=answer, background=True)
+                               command_id=command_id, answer=answer, background=True, darwin=darwin)
     return {**receipt, "stage": "foreground"}
 
 
@@ -264,11 +283,19 @@ def withdraw_background_question(journal, workspace, parent, turn, question, at,
         return _snapshot(db, _window(db, workspace, turn, question))
 
 
-def _next(db, workspace, parent):
+def active_question_turn(db, workspace, parent):
+    from wairu.sessions.coding_receipts import pending_interactive_in
+    from wairu.sessions.conversation_index import pending_interactive_darwin_in
+
+    return pending_interactive_in(db, workspace, parent) or pending_interactive_darwin_in(db, workspace, parent)
+
+
+def _next(db, workspace, parent, *, engine):
     return db.execute("""
-        SELECT * FROM coding_question_deliveries WHERE workspace=? AND parent=?
+        SELECT d.* FROM coding_question_deliveries d JOIN streams s ON s.id=d.origin
+        WHERE d.workspace=? AND d.parent=? AND s.category=?
         AND delivery_order IS NOT NULL AND admitted=0 ORDER BY delivery_order LIMIT 1
-    """, (workspace, parent)).fetchone()
+    """, (workspace, parent, "darwin-interactive" if engine == "darwin" else "coding")).fetchone()
 
 
 def _followup(db, row):
@@ -286,35 +313,46 @@ def _followup(db, row):
                       **({"selected_labels": [labels[choice] for choice in ids]} if "text" not in selected else {})})
     payload = json.dumps({"origin_turn": row["origin"], "question_id": row["question_id"], "items": items},
                          ensure_ascii=False, separators=(",", ":"))
+    engine = "darwin" if darwin_question_scope(db, row["workspace"], row["origin"]) is not None else "lite"
     return BackgroundFollowup(row["command_id"], row["followup_turn"], row["origin"], row["question_id"],
-                              row["resolution_seq"], "Operator's answer to a background question:\n" + payload)
+                              row["resolution_seq"], "Operator's answer to a background question:\n" + payload, engine)
 
 
-def next_background_followup(journal, workspace, parent):
-    from wairu.sessions.coding_receipts import pending_interactive_in
-
+def next_background_followup(journal, workspace, parent, *, engine="lite"):
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            if _installed(db) and not pending_interactive_in(db, workspace, parent):
-                if row := _next(db, workspace, parent):
+            if _installed(db) and not active_question_turn(db, workspace, parent):
+                if row := _next(db, workspace, parent, engine=engine):
                     return _followup(db, row)
     except (FileNotFoundError, UninitializedJournal):
         pass
     return None
 
 
-def bind_background_followup(db, workspace, parent, turn_id, display_prompt, followup):
-    row = _next(db, workspace, parent) if _installed(db) else None
+def bind_background_followup(db, workspace, parent, turn_id, display_prompt, followup, *, engine="lite"):
+    row = _next(db, workspace, parent, engine=engine) if _installed(db) else None
     if not row or _followup(db, row) != followup or (turn_id, display_prompt) != (followup.turn_id, followup.text):
         raise JournalConflict("The queued background answer changed before admission")
     db.execute("UPDATE coding_question_deliveries SET admitted=1 WHERE position=?", (row["position"],))
 
 
-def verify_background_followup(db, workspace, parent, turn, display_prompt, provenance):
+def verify_background_followup(db, workspace, parent, turn, display_prompt, provenance, *, engine="lite"):
     row = _window(db, workspace, provenance["origin"], provenance["question_id"])
     if not row or not row["admitted"] or row["parent"] != parent or row["followup_turn"] != turn:
         raise JournalConflict("The admitted follow-up lacks its original background answer")
     followup = _followup(db, row)
-    if followup.provenance != provenance or followup.text != display_prompt:
+    if followup.engine != engine or followup.provenance != provenance or followup.text != display_prompt:
         raise JournalConflict("The admitted background answer differs from its source")
+
+
+def darwin_background_source(db, workspace, parent, origin):
+    row = db.execute("""
+        SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.workspace=? AND s.parent=? AND s.id=? AND s.category='darwin-interactive'
+        AND e.kind='darwin.opened' AND json_type(e.body,'$.darwin_questions.background')='true'
+    """, (workspace, parent, origin)).fetchone()
+    if row is None:
+        raise JournalConflict("The queued answer lacks its original Darwin turn")
+    opening = json.loads(row["body"])
+    return {key: opening.get(key) for key in ("darwin_route", "authority", "effort", "listed_effort", "editor_buffer_guard")}

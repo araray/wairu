@@ -11,6 +11,7 @@ from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.darwin_stream import DarwinStop
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.user_questions import (
+    BACKGROUND_QUESTION_TOOL,
     QUESTION_FORM_TOOL,
     QUESTION_TOOL,
     now_ms,
@@ -27,8 +28,11 @@ DEFAULT_QUESTION_POLL_SECONDS = 0.1
 
 
 def validate_question_policy(policy):
-    if (not isinstance(policy, dict) or policy.keys() != {"version", "shared", "poll_seconds"}
+    if (not isinstance(policy, dict) or policy.keys() - {"blocking", "background"} != {"version", "shared", "poll_seconds"}
             or type(policy["version"]) is not int or policy["version"] != 1
+            or ("blocking" in policy and policy["blocking"] is not False)
+            or ("background" in policy and policy["background"] is not True)
+            or not (policy.get("blocking", True) or policy.get("background"))
             or type(policy["shared"]) is not bool
             or type(seconds := policy["poll_seconds"]) not in (int, float) or not 0 < seconds <= 60
             or not math.isfinite(seconds)):
@@ -40,13 +44,15 @@ def question_from_decision(recording, opened_at):
     decision = recording.extra.get("pending_native_decision") or {}
     action = decision.get("proposal", {}).get("action", {})
     name, attempt = action.get("name"), decision.get("attempt")
-    if (not recording.opening.get(DARWIN_QUESTION_POLICY) or name not in (QUESTION_TOOL.name, QUESTION_FORM_TOOL.name)
+    policy = recording.opening.get(DARWIN_QUESTION_POLICY)
+    if (not policy or name not in {tool.name for tool in _question_tools(policy)}
             or type(attempt) is not int or attempt < 1 or type(opened_at) is not int or opened_at < 0):
         raise ValueError("The question requires a saved Darwin tool decision.")
     origin = recording.attempts.get(attempt, {})
     if (origin.get("phase"), origin.get("outcome")) != ("think", "completed"):
         raise ValueError("The question requires a settled Darwin model attempt.")
-    spec = question_spec(action.get("arguments"), form=name == QUESTION_FORM_TOOL.name)
+    background = name == BACKGROUND_QUESTION_TOOL.name
+    spec = question_spec(action.get("arguments"), form=name != QUESTION_TOOL.name, background=background)
     return question_request(recording.writer.id, attempt, {"id": name}, spec, opened_at)
 
 
@@ -70,9 +76,17 @@ def apply_question_receipt(recording, sequence, kind, body):
     state, stamp = body.get("state"), body.get("resolved_at_ms")
     expected = {key: request[key] for key in ("question_id", "step", "call_id")}
     expected.update(at=request["sequence"], state=state, resolved_at_ms=stamp)
-    if (state not in ("answered", "expired") or type(stamp) is not int or stamp < request["opened_at_ms"]
-            or (state == "expired") != (stamp >= request["deadline_ms"])):
+    if (state not in ("answered", "expired", "pending") or type(stamp) is not int or stamp < request["opened_at_ms"]
+            or (state != "answered") != (stamp >= request["deadline_ms"])):
         raise ValueError("Invalid Darwin question deadline or outcome.")
+    if "answer_window_seconds" in request and state != "answered":
+        deadline = request["deadline_ms"] + request["answer_window_seconds"] * 1000
+        if (state == "pending") != (stamp < deadline):
+            raise ValueError("The Darwin background answer window differs from its admitted deadline.")
+        if state == "pending":
+            expected["answer_deadline_ms"] = deadline
+    elif state == "pending":
+        raise ValueError("A blocking Darwin question cannot open a background window.")
     if state == "answered":
         command = body.get("command_id", "")
         if not isinstance(command, str) or len(command) != 32 or UUID(command).hex != command:
@@ -84,6 +98,11 @@ def apply_question_receipt(recording, sequence, kind, body):
     recording.question_resolutions[question_id] = {**body, "sequence": sequence}
 
 
+def _question_tools(policy):
+    blocking = (QUESTION_TOOL, QUESTION_FORM_TOOL) if policy.get("blocking", True) else ()
+    return (*blocking, BACKGROUND_QUESTION_TOOL) if policy.get("background") else blocking
+
+
 class DarwinQuestions:
     def __init__(self, recording, prompt):
         self.recording = recording
@@ -91,14 +110,14 @@ class DarwinQuestions:
 
     def definitions(self):
         return tuple(replace(tool, idempotent=True, handler=partial(self._ask, tool.name))
-                     for tool in (QUESTION_TOOL, QUESTION_FORM_TOOL))
+                     for tool in _question_tools(self.recording.opening[DARWIN_QUESTION_POLICY]))
 
     async def _ask(self, name, **arguments):
         recording, writer = self.recording, self.recording.writer
         request = question_from_decision(recording, now_ms())
         prefix = question_event_prefix(name)
-        form = name == QUESTION_FORM_TOOL.name
-        spec = question_spec(arguments, form=form)
+        form, background = name != QUESTION_TOOL.name, name == BACKGROUND_QUESTION_TOOL.name
+        spec = question_spec(arguments, form=form, background=background)
         if request["call_id"] != name or any(request[key] != value for key, value in spec.items()):
             raise DarwinStop("question_changed", "The current question differs from the saved proposal.")
         question_id = request["question_id"]
@@ -106,7 +125,7 @@ class DarwinQuestions:
             await recording.open_question(f"{prefix}.requested", request)
         request = recording.questions[question_id]
         resolve = partial(resolve_question, writer.journal, writer.workspace, writer.id, writer.parent,
-                          question_id, request["sequence"], form=form, darwin=True)
+                          question_id, request["sequence"], form=form, background=background, darwin=True)
 
         async def ask_owner():
             answer = await self.prompt(request)

@@ -77,6 +77,7 @@ class DarwinFeed:
         review = None
         local_review = False
         owner_active = None
+        questions = recording.opening.get("darwin_questions", {})
         if not has_more and recording.pending:
             pending = recording.extra.get("pending_approval") or {}
             if interactive and pending.get("decision") == "waiting":
@@ -91,7 +92,8 @@ class DarwinFeed:
                 "records": records, "state": state, "owner_active": owner_active, "review": review,
                 "local_review": local_review, "interactive": interactive,
                 **({"pause_target": pause} if pause else {}),
-                **({"questions_enabled": True} if recording.opening.get("darwin_questions", {}).get("shared") else {}),
+                **({"questions_enabled": True} if questions.get("shared") else {}),
+                **({"background_questions_enabled": True} if questions.get("shared") and questions.get("background") else {}),
                 "steering_enabled": recording.opening.get("darwin_steering") == 1 and (
                     recording.opening.get("editor_buffer_guard") is True
                     or recording.opening.get("darwin_attached_steering") is True

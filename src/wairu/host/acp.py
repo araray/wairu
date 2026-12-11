@@ -1252,16 +1252,19 @@ class WairuAcp:
         listing = await self._show_background(bridge, anchor, turn=turn, cursor=cursor, explicit=True)
         return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/backgroundQuestions": listing})
 
-    async def _background_command(self, bridge, command, parts):
+    async def _background_command(self, bridge, command, parts, *, store=None):
         token = parts[1] if len(parts) > 1 else ""
         match = BACKGROUND_ADDRESS.fullmatch(token)
         if not match or len(parts) != (3 if command == "answer" else 2):
             raise _invalid(f"Use {command} TURN_ID/QUESTION_ID@REVISION" + (" JSON_ANSWER" if command == "answer" else ""))
         turn, identifier, revision = match.groups()
-        await asyncio.to_thread(self._check_conversation_turn, bridge.session_id, turn)
+        if store is None:
+            await asyncio.to_thread(self._check_conversation_turn, bridge.session_id, turn)
         params = {"turn_id": turn, "question_id": identifier}
 
         async def read_current():
+            if store is not None:
+                return await asyncio.to_thread(store.read, turn, identifier)
             return await asyncio.to_thread(self.host.call, "question.background.read", params)
 
         try:
@@ -1292,11 +1295,14 @@ class WairuAcp:
             # The same reviewed address and answer recover a lost RPC reply
             # without creating a second delivery or replacing a companion answer.
             command_id = contract_digest({"session": bridge.session_id, "address": token, "answer": answer})[:32]
-            bridge.question_command = await asyncio.to_thread(
-                self.host.call, "question.background.answer", {**params, "at": int(revision),
-                                                               "command_id": command_id, "answer": answer},
-            )
-        except (HostError, ValueError) as exc:
+            if store is None:
+                bridge.question_command = await asyncio.to_thread(
+                    self.host.call, "question.background.answer", {**params, "at": int(revision),
+                                                                   "command_id": command_id, "answer": answer},
+                )
+            else:
+                bridge.question_command = await asyncio.to_thread(store.answer, question, command_id, answer)
+        except (HostError, ValueError, JournalConflict) as exc:
             raise _invalid(str(exc)) from exc
         return None
 

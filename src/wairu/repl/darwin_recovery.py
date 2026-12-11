@@ -191,7 +191,7 @@ def _register_coordination(session, manager, source, scope, **handler_options) -
 async def start_recorded_darwin(
     session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
-    display_prompt: str | None = None, inline_images=(),
+    display_prompt: str | None = None, inline_images=(), background_reply=None,
 ) -> str:
     cfg = session._wairu_config_section("darwin")
     response_contract = None
@@ -233,15 +233,19 @@ async def start_recorded_darwin(
         darwin_config[name] = enabled
     cycle = cognitive_cycle_of(manager)
     question_policy = None
-    questions = cfg.get("repl_questions", session._wairu_config_section("protocol").get("interactive_questions", False))
-    if type(questions) is not bool:
-        raise ValueError("[wairu.darwin].repl_questions must be a boolean.")
-    if questions:
+    protocol = session._wairu_config_section("protocol")
+    questions = cfg.get("repl_questions", protocol.get("interactive_questions", False))
+    background_questions = cfg.get("repl_background_questions", protocol.get("background_questions", False))
+    if type(questions) is not bool or type(background_questions) is not bool:
+        raise ValueError("[wairu.darwin].repl_questions and repl_background_questions must be booleans.")
+    if questions or background_questions:
         if not all(getattr(cycle, flag, False) is True for flag in ("supports_act_resume", "supports_native_decision_resume")):
             raise ValueError("The installed llmcore cannot reopen a recorded Darwin question.")
         question_policy = validate_question_policy({
             "version": 1, "shared": cfg.get("repl_share_questions", False),
             "poll_seconds": cfg.get("repl_question_poll_seconds", DEFAULT_QUESTION_POLL_SECONDS),
+            **({"background": True} if background_questions else {}),
+            **({"blocking": False} if not questions else {}),
         })
     if read_bytes := read_observation_limit(cfg):
         if getattr(cycle, "supports_observe_resume", False) is not True:
@@ -292,7 +296,25 @@ async def start_recorded_darwin(
         if not editor:
             raise ValueError("Use a recorded Darwin ACP session for inline images.")
         model = require_vision_model(session._llmcore, provider, model)
-    route = FlyDarwinRoute.from_client(session._llmcore, provider, model)
+    recording = DarwinRecording.create(interactive_parent=session.session_id,
+                                       turn_id=background_reply.turn_id if background_reply else None)
+    writer = recording.writer
+    authority = _authority(session)
+    if background_reply:
+        from wairu.sessions.background_questions import darwin_background_source
+
+        with writer.journal.transaction() as db:
+            source = darwin_background_source(db, writer.workspace, writer.parent, background_reply.origin)
+        route = FlyDarwinRoute.from_extra(source)
+        if (route != FlyDarwinRoute.from_client(session._llmcore, route.provider, route.model)
+                or authority != source["authority"] or editor != bool(source["editor_buffer_guard"])):
+            raise ValueError("Restore the original Darwin model, tool authority and owner surface to admit the queued answer.")
+        effort, listed_effort = source["effort"], source["listed_effort"]
+        if prompt != background_reply.text or display_prompt is not None:
+            raise ValueError("The Darwin follow-up prompt differs from the queued answer.")
+        display_prompt = background_reply.text
+    else:
+        route = FlyDarwinRoute.from_client(session._llmcore, provider, model)
     if cfg.get("repl_stream_native_decisions") is True:
         if getattr(cognitive_cycle_of(manager), "supports_native_decision_resume", False) is not True:
             raise ValueError("The installed llmcore cannot recover streamed Darwin tool decisions.")
@@ -305,8 +327,6 @@ async def start_recorded_darwin(
     with DarwinVerifierReceipts(session.session_id).writer.claim():
         if await session._pending_recorded_turn():
             raise ValueError("A recorded turn is pending. Use /recovery before sending another prompt.")
-        recording = DarwinRecording.create(interactive_parent=session.session_id)
-        writer = recording.writer
         dialogue_scope = None
         if history_turns and history_bytes:
             observed = await asyncio.to_thread(
@@ -363,11 +383,12 @@ async def start_recorded_darwin(
         if shared_pause and (type(pause_poll) not in (float, int) or not math.isfinite(pause_poll) or pause_poll <= 0):
             raise ValueError("[wairu.darwin].repl_pause_poll_seconds must be positive and finite.")
         opening = {
-            "prompt": prompt, "context": context, "authority": _authority(session),
+            "prompt": prompt, "context": context, "authority": authority,
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
             "options": options, "verifier_arguments": verifier.arguments if verifier else None,
             "max_model_attempts": limits.max_model_attempts if limits else None,
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
+            **({"background_reply": background_reply.provenance} if background_reply else {}),
             **({"verify_after_edits": paths} if paths else {}),
             **({"prior_dialogue": dialogue} if dialogue is not None else {}),
             **({"dialogue_lookup": lookup} if lookup is not None else {}),
@@ -387,12 +408,19 @@ async def start_recorded_darwin(
             preparing(recording)
         try:
             await recording.open(opening, route, limits.timeout_seconds if limits else None, version=version,
-                                 dialogue_scope=dialogue_scope, inline_images=inline_images)
+                                 dialogue_scope=dialogue_scope, inline_images=inline_images, background_reply=background_reply)
         except asyncio.CancelledError:
             if not _claim_operator_interrupt(session) or not writer.tail:
                 raise
             response, _ = await _operator_interrupt(session, recording)
             return response
+        if background_reply:
+            from wairu.sessions.background_questions import background_answer_text
+
+            shown = background_answer_text(background_reply.text)
+            session._record_turn("user", shown, kind="background_answer")
+            if session._ui is not None and (notify := getattr(session._ui, "attached_prompt", None)) is not None:
+                notify(shown)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
 

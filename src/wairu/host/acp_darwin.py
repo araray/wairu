@@ -12,10 +12,12 @@ from acp.schema import LoadSessionResponse, PromptResponse
 from wairu.host.acp import _TURN_ID, EditorTurn, WairuAcp, _invalid, _tool_id
 from wairu.host.acp_darwin_activity import CAPABILITY as ACTIVITY_CAPABILITY, DarwinEditorActivity
 from wairu.host.acp_prompt import prepare_attachments, prompt_caption
+from wairu.host.acp_questions import BACKGROUND_ADDRESS, background_address, background_page_cursors, background_page_token
 from wairu.host.job_access import plain_output
 from wairu.repl.command_input import is_credential_command
 from wairu.repl.darwin_recovery import resume_recorded_darwin
 from wairu.repl.session import REPLSession
+from wairu.sessions.background_questions import ConversationQuestions, background_answer_text, next_background_followup
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.darwin_approval import reviewed_arguments
 from wairu.sessions.darwin_dialogue import read_dialogue
@@ -24,7 +26,7 @@ from wairu.sessions.darwin_steering import DARWIN_STEER_METHOD
 from wairu.sessions.darwin_stream import DarwinStop
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
-from wairu.sessions.journal import JournalConflict, UninitializedJournal
+from wairu.sessions.journal import JournalConflict, UninitializedJournal, contract_digest
 from wairu.sessions.response_schema import ResponseSchema, response_failure_text
 from wairu.sessions.turn_steering import queue_steering, steering_receipts
 from wairu.sessions.turn_submissions import validate_prompt
@@ -64,6 +66,9 @@ class DarwinEditorTurn(EditorTurn):
         if self.elicit_form and self.activity is not None:
             await self.activity.sync()
         return await super().prompt_question(question)
+
+    def assistant_message(self, text):
+        self.response = text
 
     async def finish_activity(self):
         if self.activity_observer is not None:
@@ -121,10 +126,13 @@ class DarwinAcp(WairuAcp):
         "archive": "Close the reviewed interrupted turn (/archive TURN_ID SEQUENCE)",
         "archive-review": "Review the settled dialogue and outstanding effects before archiving",
         "choose": "Answer with a published choice (/choose ID CHOICE)",
+        "question": "Inspect a background question (/question ADDRESS)",
+        "questions": "List this session's background question windows",
         "recovery": "Inspect the recorded Darwin turn and any unconfirmed request",
         "resume": "Resume the recorded Darwin turn",
         "retry-provider": "Authorize one resend of a saved attempt (/retry-provider TURN_ID NUMBER)",
         "status": "Show offline provider diagnostics (/status providers [INSTANCE])",
+        "withdraw": "Close an unanswered background window (/withdraw ADDRESS)",
     }
 
     async def initialize(self, protocol_version, client_capabilities=None, **kwargs):
@@ -215,6 +223,8 @@ class DarwinAcp(WairuAcp):
                 text = row["text"]
                 if len(text.encode()) != row["text_bytes"]:
                     text = await self._full_text(row["turn_id"], row["seq"])
+                if row.get("background_reply"):
+                    text = background_answer_text(text)
                 await bridge.send_text(text, user=kind == "turn.opened", message_id=f"{row['turn_id']}/{kind}")
             if not page["has_more"]:
                 if editor and bridge.activity_position is None:
@@ -278,12 +288,53 @@ class DarwinAcp(WairuAcp):
             writer = turn.writer
             receipt = await asyncio.to_thread(
                 resolve_question, writer.journal, writer.workspace, writer.id, writer.parent,
-                question["question_id"], question["sequence"], command_id=uuid4().hex, answer=answer, form=form, darwin=True,
+                question["question_id"], question["sequence"], command_id=uuid4().hex, answer=answer, form=form,
+                background="answer_window_seconds" in question, darwin=True,
             )
         except (ValueError, JournalConflict, RecursionError) as exc:
             raise _invalid(str(exc)) from exc
         await bridge.send_text(f"Answer recorded at journal #{receipt['sequence']}. Send /resume to continue.")
         return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/question": receipt})
+
+    async def _darwin_background_command(self, bridge, command, parts):
+        store = ConversationQuestions(self.journal, self.workspace, bridge.session_id)
+        if command in ("/answer", "/question"):
+            response = await self._background_command(bridge, command[1:], parts, store=store)
+            return response if response is not None else await self._background_acknowledgment(bridge)
+        if command == "/withdraw":
+            if len(parts) != 2 or not (match := BACKGROUND_ADDRESS.fullmatch(parts[1])):
+                raise _invalid("Use /withdraw TURN_ID/QUESTION_ID@REVISION")
+            try:
+                turn, question_id, revision = match.groups()
+                question = await asyncio.to_thread(store.read, turn, question_id)
+                if question["at"] != int(revision):
+                    raise ValueError("The question revision changed. Use /questions to inspect it.")
+                command_id = contract_digest({"session": bridge.session_id, "withdraw": parts[1]})[:32]
+                receipt = await asyncio.to_thread(store.withdraw, question, command_id)
+            except (OSError, ValueError, JournalConflict) as exc:
+                raise _invalid(str(exc)) from exc
+            await bridge.send_text("Background question withdrawn.")
+            return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/backgroundQuestion": receipt})
+
+        scope = {"workspace": self.workspace, "parent": bridge.session_id}
+        try:
+            if len(parts) == 1:
+                after, through = 0, None
+            elif len(parts) == 3 and parts[1] == "page":
+                after, through = background_page_cursors(scope, parts[2])
+            else:
+                raise ValueError("Use /questions or /questions page CURSOR")
+            page = await asyncio.to_thread(store.page, after=after, through=through)
+        except (OSError, ValueError, JournalConflict) as exc:
+            raise _invalid(str(exc)) from exc
+        entries = ([page["foreground"]] if page["foreground"] else []) + page["questions"]
+        lines = [f"{row['title']} · /question {background_address(row)}" for row in entries]
+        if page["next_after"] is not None:
+            cursor = background_page_token(scope, page["next_after"], page["through"])
+            page["next_cursor"] = cursor
+            lines.append(f"/questions page {cursor}")
+        await bridge.send_text("\n".join(lines) if lines else "No open background questions in this session.")
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/backgroundQuestions": page})
 
     async def _steering_receipts(self, turn):
         if turn.opening.get("darwin_steering") != 1:
@@ -401,6 +452,8 @@ class DarwinAcp(WairuAcp):
             name = fields[0]
             if (len(fields) == 1 and name in {"archive-review", "recovery", "resume"}) or (
                 len(fields) == 3 and name in {"archive", "retry-provider"} and _TURN_ID.fullmatch(fields[1])
+            ) or name in {"questions", "question", "withdraw"} or (
+                name == "answer" and len(fields) > 1 and BACKGROUND_ADDRESS.fullmatch(fields[1])
             ):
                 command = f"/{name}"
         if command and attachments:
@@ -430,6 +483,10 @@ class DarwinAcp(WairuAcp):
                 return await self._provider_status(bridge, " ".join(fields[1:]))
             if command == "/archive":
                 return await self._archive_darwin(bridge, fields[1], int(fields[2]))
+            if command in ("/questions", "/question", "/withdraw") or (
+                command == "/answer" and len(fields) > 1 and BACKGROUND_ADDRESS.fullmatch(fields[1])
+            ):
+                return await self._darwin_background_command(bridge, command, text.split(maxsplit=2))
             turn = await asyncio.to_thread(latest_interactive_darwin, session_id, prefer_pending=True)
             if command == "/archive-review":
                 return await self._inspect_archive(bridge, turn)
@@ -442,7 +499,11 @@ class DarwinAcp(WairuAcp):
             if command == "/recovery":
                 meta.update(await self._show_recovery(bridge, turn))
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
-            if command and turn.abandoned:
+            background_reply = None
+            if command == "/resume" and turn and not turn.pending:
+                background_reply = await asyncio.to_thread(next_background_followup, self.journal, self.workspace,
+                                                           session_id, engine="darwin")
+            if command and turn.abandoned and background_reply is None:
                 raise _invalid("This Darwin turn is archived. Send a fresh prompt to continue the conversation.")
             if not command and turn and turn.pending:
                 raise _invalid("A Darwin turn is pending. Use /recovery, /resume or /archive-review.")
@@ -454,7 +515,7 @@ class DarwinAcp(WairuAcp):
                     raise _invalid(str(exc)) from exc
             if not bridge.cancel_id:
                 operation = self._execute(bridge, text, schema, turn if command else None, attempt,
-                                          images=images, model_prompt=model_prompt)
+                                          images=images, model_prompt=model_prompt, background_reply=background_reply)
                 bridge.operation = asyncio.create_task(operation)
                 try:
                     await bridge.operation
@@ -479,7 +540,9 @@ class DarwinAcp(WairuAcp):
         finally:
             self.active.pop(session_id, None)
 
-    async def _execute(self, bridge, text, schema, recording, attempt, *, images, model_prompt):
+    async def _execute(self, bridge, text, schema, recording, attempt, *, images, model_prompt, background_reply=None):
+        if background_reply is not None:
+            recording = None
         if recording:
             bridge.recording = recording
             if recording.completed is not None and attempt is None:
@@ -492,7 +555,14 @@ class DarwinAcp(WairuAcp):
         try:
             await session.initialize()
             session.attach_ui(bridge)
-            if recording:
+            if background_reply is not None:
+                if not session.accepts_background_replies:
+                    raise ValueError("Enable background questions in the recorded Darwin profile to resume this answer.")
+                await session.accept_attached_prompt(background_reply)
+                if bridge.recording is not None and bridge.recording.opening.get("background_reply"):
+                    await bridge.send_text(background_answer_text(background_reply.text), user=True,
+                                           message_id=f"{bridge.recording.writer.id}/turn.opened")
+            elif recording:
                 bridge.response = await resume_recorded_darwin(session, recording, retry_provider_at=attempt)
             else:
                 if images:
