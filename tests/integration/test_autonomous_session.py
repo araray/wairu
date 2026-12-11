@@ -1154,6 +1154,9 @@ class TestDarwinExecutionEngine:
 
         provider_calls: list[dict[str, object]] = []
 
+        def uses_hosted_activity_protocol(call):
+            return call.get("tools") is None and "<activity>tool_name</activity>" in call["context"][0].content
+
         class FakeProvider:
             default_model = "no-tools-model"
 
@@ -1168,7 +1171,7 @@ class TestDarwinExecutionEngine:
                         "content": "1. Search code semantically\n2. Report findings",
                         "usage": {"total_tokens": 5},
                     }
-                if "native function calling is not available" in system_prompt:
+                if uses_hosted_activity_protocol(kwargs):
                     return {
                         "content": """Use Wairu's search tool.
 
@@ -1252,12 +1255,11 @@ class TestDarwinExecutionEngine:
 
         result = await darwin_session.run_iteration()
 
-        activity_call = next(
-            call
-            for call in provider_calls
-            if call.get("tools") is None
-            and "native function calling is not available" in call["context"][0].content
-        )
+        activity_calls = [(index, call) for index, call in enumerate(provider_calls)
+                          if uses_hosted_activity_protocol(call)]
+        assert activity_calls, "Darwin never sent the hosted XML fallback request"
+        activity_index, activity_call = activity_calls[0]
+        assert any(call.get("tools") for call in provider_calls[:activity_index])
         assert "search_code" in activity_call["context"][1].content
         assert result["phase"] == "darwin"
         assert result["tools_executed"][0]["tool_name"] == "search_code"
