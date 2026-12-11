@@ -166,7 +166,7 @@ def request_changes(tower, assignment, digest, reason, *, stop=None):
         raise ValueError("Use the digest from this artifact preview")
     reason = _text(reason, "an artifact revision request", 2000)
     with tower.coordinator.claim(), tower.worktrees.coordinator.claim():
-        plan = _plan(tower, assignment, ARTIFACT_REVIEW)
+        plan = _plan(tower, assignment, ARTIFACT_REVIEW, standalone=False)
         prior = changes_requested(tower, assignment, plan["head"])
         if prior and (prior["digest"], prior["reason"]) == (digest, reason):
             return prior

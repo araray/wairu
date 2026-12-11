@@ -105,7 +105,7 @@ def _prepare_revision(tower, assignment, digest):
     from wairu.sessions.tower_landing import _plan, _require_idle_target
     from wairu.sessions.tower_missions import _submission, launch_record
 
-    candidate = _plan(tower, assignment, ARTIFACT_REVIEW)
+    candidate = _plan(tower, assignment, ARTIFACT_REVIEW, standalone=False)
     decision = changes_requested(tower, assignment, candidate["head"])
     artifact = candidate["artifact"]
     source = [artifact["batch"], artifact["member"]]
