@@ -873,6 +873,95 @@ main()
         assert len(script.requests) == 2
 
 
+@pytest.mark.parametrize("outcome", ["completed", "partial", "unfinished"])
+def test_operator_swarm_seals_saved_results_without_provider_credentials(tmp_path, outcome):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    host = """
+import os
+import signal
+
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+original = SwarmReceipts.record
+
+async def cut(self, command, kind, body, **kwargs):
+    if kind == "batch.closed" or (os.environ["FIXTURE_RESULT_CUT"] == "unfinished"
+                                  and kind == "member.result" and body["ordinal"] == 2):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return await original(self, command, kind, body, **kwargs)
+
+SwarmReceipts.record = cut
+main()
+"""
+
+    class Reviews:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            prompt = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            if outcome == "partial" and "Second fixture" in prompt:
+                return "This fixture requires an owner decision. NEEDS_ESCALATION"
+            return "Reviewed the fixture. GOAL_COMPLETE"
+
+    with fixture.serve(script := Reviews()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        code, expired, _, err = fixture.invoke(sys.executable, [
+            "-B", "-c", host, *flags[:2], "swarm", "run", "--model", f"deepseek:{fixture.MODEL}",
+            "--task", "First fixture", "--task", "Second fixture",
+        ], {**env, "FIXTURE_RESULT_CUT": outcome}, workspace, 60)
+        assert code == -signal.SIGKILL and not expired and not script.failures, (err, script.failures)
+        original_requests = len(script.requests)
+    config = Path(flags[1])
+    config.write_text(config.read_text().replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
+
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    [batch] = journal.streams(str(workspace), "swarm")
+    batch_id = batch["id"]
+    before = read_swarm(journal, str(workspace), batch_id)
+    assert before["state"] == "open"
+
+    def cli(*args, expected=0):
+        entry = Path(sys.executable).with_name("wairu")
+        code, expired, out, err = fixture.invoke(entry, [*flags[:2], "swarm", *args], env, workspace, 40)
+        assert code == expected and not expired, (out, err)
+        return err.decode() if expected else json.loads(out)
+
+    recovery = cli("recovery", batch_id)
+    choices = [choice for choice in recovery["choices"] if choice["action"] == "settle"]
+    resume = ("resume", batch_id, "--generation", "1", "--settle", "--at", str(before["through_seq"]))
+    if outcome == "unfinished":
+        assert not choices
+        assert "unfinished" in cli(*resume, expected=2)
+        assert read_swarm(journal, str(workspace), batch_id) == before
+        return
+
+    [choice] = choices
+    assert original_requests == 2 and choice["retry_unknown"] is False
+    assert shlex.split(choice["command"])[2:] == list(resume)
+    attempts = cli("usage", batch_id, "--attempts")["attempts"]
+    assert len(attempts) == 2
+    if outcome == "completed":
+        from wairu.sessions.swarm_receipts import SwarmReceipts
+
+        receipt = SwarmReceipts(journal, str(workspace), before["session_id"], batch_id)
+        with receipt.claim():
+            assert "coordinator_active" in cli("recovery", batch_id)["blockers"]
+            assert "Another coordinator owns this stream" in cli(*resume, expected=2)
+        assert read_swarm(journal, str(workspace), batch_id) == before
+    assert "reviewed roster" in cli(*resume[:-1], str(before["through_seq"] - 1), expected=2)
+    after = cli(*resume)
+    assert after["state"] == outcome and after["generation"] == 1
+    assert before["members"] == after["members"] and after["through_seq"] == before["through_seq"] + 1
+    assert cli(*resume) == after
+    assert cli("usage", batch_id, "--attempts")["attempts"] == attempts
+
+
 def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
     pytest.importorskip("openai")
     from benchmarks import replacement

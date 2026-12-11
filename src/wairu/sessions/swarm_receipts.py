@@ -553,6 +553,48 @@ def _install_checkpoint_resume_guard(db):
     db.execute("DROP TRIGGER IF EXISTS require_buffered_worker_checkpoint")
 
 
+def operator_settlement_state(roster: dict) -> str | None:
+    """Determine the terminal state using only already published member results."""
+    if roster.get("submission") != "operator" or "dispatch_paused_at" in roster:
+        return None
+    members = roster["members"]
+    if any(
+        member["state"] not in {"completed", "failed", "cancelled"} or not (result := member.get("result"))
+        or result.get("recovery_state") or result.get("timed_out")
+        for member in members
+    ):
+        return None
+    return "completed" if all(member["state"] == "completed" for member in members) else "partial"
+
+
+async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at):
+    """Close an interrupted standalone batch without constructing any worker clients."""
+    from wairu.sessions.swarm_submissions import operator_manifest
+
+    opening = await asyncio.to_thread(operator_manifest, journal, workspace, batch)
+    if opening is None or opening.get("parent_effect") or opening["operator_submission"].get("tower"):
+        raise ValueError("Only a standalone operator Swarm can settle its saved results here")
+    receipt = SwarmReceipts(journal, workspace, opening["session_id"], batch)
+    with receipt.claim():
+        roster = await asyncio.to_thread(read_swarm, journal, workspace, batch)
+        if roster["generation"] != generation:
+            raise ValueError(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
+        cursor = roster["through_seq"]
+        state = operator_settlement_state(roster)
+        if state is not None and roster["state"] == state and reviewed_at in {None, cursor, cursor - 1}:
+            return roster  # The final append may have committed before the caller saw it.
+        if reviewed_at is not None and reviewed_at != cursor:
+            raise ValueError("The reviewed roster has changed")
+        if state is None or roster["state"] != "open":
+            raise ValueError("Swarm has unfinished results or cannot settle in its current state. Inspect swarm recovery.")
+        receipt.generation, receipt.tail = generation, cursor
+        if opening.get("route_schedule") == 1:
+            scheduler = RouteScheduler(journal, workspace)
+            await journal.run_write(scheduler.start_generation, batch, generation, recover_existing=True)
+        await receipt.record("close", "batch.closed", {"state": state})
+        return await asyncio.to_thread(read_swarm, journal, workspace, batch)
+
+
 def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
     if "worker_checkpoint" not in body:
         return None

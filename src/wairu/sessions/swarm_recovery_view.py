@@ -9,7 +9,7 @@ from uuid import UUID
 
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_findings import member_finding_policy
-from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_receipts import operator_settlement_state, read_swarm
 from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
@@ -362,6 +362,12 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                         withdrawals.append({"action": "withdraw", "members": [worker["ordinal"]],
                                             "sequence": sequence, "retry_unknown": False, "command": command})
     if operation and not blockers:
+        if not selected and roster["state"] == "open" and operator_settlement_state(roster) is not None:
+            choices.insert(0, {
+                "action": "settle", "members": [], "retry_unknown": False,
+                "command": f"wairu swarm resume {batch} --generation {generation} --settle --at {cursor}",
+            })
+
         def command_for(ordinals, fresh, unknown):
             if headless_parent:
                 selection = swarm_recovery_command("", batch, generation, cursor, ordinals, fresh, unknown).strip()
@@ -455,6 +461,8 @@ def format_swarm_recovery(report: dict) -> str:
             lines.append("Restore the recorded settings before authorizing this resend. Another charge is possible.")
         elif choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
+        elif choice["action"] == "settle":
+            lines.append("Close this generation from its saved results without starting a model client.")
         elif choice["action"] == "follow":
             lines.append("Replace <instruction> with a quoted instruction for the saved worker.")
         elif choice["action"] == "recover_draft":

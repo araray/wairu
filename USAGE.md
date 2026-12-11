@@ -2098,6 +2098,12 @@ route when both fields are omitted. Use `--budget ID` for guarded streaming or
 for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
 native recovery.
 
+If the coordinator stopped after saving every member result, run
+`wairu swarm recovery BATCH_ID --text` and use its `resume --settle`
+command. It closes the original generation from the journal and works
+with the provider offline or its key removed. To continue work that
+still needs a worker, use the separate selective resume command.
+
 Add `--stream` to a fresh standalone read-only batch to receive live output
 while keeping saved replies and file-read evidence. A JSON manifest can set
 `"stream": true`. Use a qualified exact route, such as

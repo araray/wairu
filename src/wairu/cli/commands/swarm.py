@@ -590,6 +590,7 @@ def resume_swarm(
     generation: int = typer.Option(..., "--generation", min=1, help="Generation inspected in swarm status."),
     member: list[int] | None = typer.Option(None, "--member", help="Repeat to select unfinished members."),
     failed: bool = typer.Option(False, "--failed", help="Select only failed members."),
+    settle: bool = typer.Option(False, "--settle", help="Close a batch from its saved member results without starting workers."),
     retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
     retry_read_timeout: int | None = typer.Option(
         None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",
@@ -604,6 +605,7 @@ def resume_swarm(
     trace_http_bodies: _WorkerTraceBodies = None,
 ) -> None:
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
+    from wairu.sessions.swarm_receipts import settle_operator_swarm
     from wairu.sessions.swarm_retry import fresh_worker_selection, retry_candidate, select_retry_members
     from wairu.sessions.swarm_index import reviewed_index
     from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, operator_recovery_routes
@@ -612,6 +614,13 @@ def resume_swarm(
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         batch = uuid.UUID(batch_id).hex
+        if settle:
+            if any((member, failed, retry_unknown, retry_read_timeout, restart, restart_member,
+                    key_from_dotenv, trace_dir, trace_http_bodies)):
+                raise ValueError("Use --settle without worker selections, retry options, credentials or tracing")
+            report = asyncio.run(settle_operator_swarm(journal, workspace, batch, generation, reviewed_at))
+            typer.echo(json.dumps(report))
+            return
         opening = operator_manifest(journal, workspace, batch)
         if opening is None:
             raise ValueError("Unknown operator swarm in this workspace")
