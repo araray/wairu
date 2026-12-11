@@ -754,7 +754,7 @@ main()
         options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "edit-recovery",
                    "--tui-backend", "avui", "--trace-dir", str(traces)]
         with Peer([*launcher, *options, "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py"],
-                  env, workspace, 55, tmp_path / "original.log") as peer:
+                  env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Repair and verify the candidate.\r")
             if boundary != "pre-tool-hook":
@@ -789,7 +789,7 @@ main()
         instructions.write_text("NEW_SCOPE_AFTER_RESTART\n")
         if boundary == "changed-after-write":
             file.write_text("ANOTHER EDIT\n")
-        with Peer([str(entry), *options], env, workspace, 50, tmp_path / "resumed.log") as peer:
+        with Peer([str(entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
             if boundary == "pre-tool-hook":
