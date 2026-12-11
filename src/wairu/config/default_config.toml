@@ -299,6 +299,10 @@ tool_role = "auto"
 # has no tools. "legacy" preserves the original feedback-only request.
 tool_loop = "coding"
 
+# Ask a capable direct provider for native JSON Schema on the single
+# tool-free headless response correction. Wairu still validates locally.
+headless_native_response_repair = false
+
 # Keep one idle connection open during a recorded Lite coding turn. Each
 # transaction still commits independently with full SQLite durability.
 # keep_journal_open = true

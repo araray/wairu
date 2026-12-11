@@ -104,6 +104,14 @@ class ResponseSchema:
     def record(self):
         return {"version": 1, "schema": self.document, "sha256": self.digest}
 
+    def native_repair_format(self) -> dict | None:
+        """Return the provider envelope for an object-root answer contract."""
+        if not isinstance(self.document, dict) or self.document.get("type") != "object":
+            return None
+        return {"type": "json_schema", "json_schema": {
+            "name": "wairu_response_repair", "strict": False, "schema": self.document,
+        }}
+
     @classmethod
     def from_record(cls, record):
         if not isinstance(record, dict) or set(record) != {"version", "schema", "sha256"} or (

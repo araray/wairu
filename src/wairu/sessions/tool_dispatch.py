@@ -3451,6 +3451,7 @@ class ToolDispatcher:
         question_prompt=None,
         response_schema: ResponseSchema | None = None,
         response_repair_instruction: str = "",
+        native_response_repair: bool = False,
         request_guidance: str | None = None,
         spec_workflow_scope: dict | None = None,
         research_response_reserve: int | None = None,
@@ -4285,6 +4286,9 @@ class ToolDispatcher:
         saved_repair = receipts.response_repair if receipts else None
         repair_step = saved_repair["step"] if saved_repair else None
         repair_reason = saved_repair["reason"] if saved_repair else None
+        repair_format = saved_repair.get("response_format") if saved_repair else None
+        if receipts is not None:
+            native_response_repair = receipts.opened.get("native_response_repair") is True
         stop_on_repeat = self.coding_loop and (receipts is None or
             receipts.opened.get("repeated_tool_failure") in REPEATED_TOOL_FAILURE_POLICIES)
         tool_stall = receipts.tool_stall if receipts else None
@@ -4532,9 +4536,11 @@ class ToolDispatcher:
                 try:
                     if self._worker_spend is not None:
                         self._worker_spend.require_next_request()
+                    step_route = ({**route_options, "response_format": repair_format}
+                                  if _round == repair_step and repair_format is not None else route_options)
                     chat_options = {
                         "tools": llmcore_tools, "provider": provider, "model": model, **request_options,
-                        **({"route_options": route_options} if route_options else {}),
+                        **({"route_options": step_route} if step_route else {}),
                         **({"single_attempt": True} if steered else {}),
                         **({"history_handoff": handoff} if handoff is not None else {}),
                         **({"request_guidance": guidance} if guidance is not None else {}),
@@ -5033,9 +5039,12 @@ class ToolDispatcher:
                     if check.reason is not None and reason is None and repair_step is None:
                         repair_step = _round + 1
                         repair_reason = check.reason
+                        if native_response_repair:
+                            repair_format = self._native_response_repair_format(response_schema, provider, model, receipts)
                         if receipts:
                             await receipts.add("response.repair_requested", str(repair_step),
-                                               step=repair_step, reason=repair_reason)
+                                               step=repair_step, reason=repair_reason,
+                                               **({"response_format": repair_format} if repair_format is not None else {}))
                         continue
                     structured_output = response_schema.result(check, repair_step is not None)
                     output_truncated = check.reason == OUTPUT_LIMIT_REASON
@@ -9349,6 +9358,22 @@ class ToolDispatcher:
         return _accepts_kwarg(self._llmcore.chat, field) and (
             with_usage is None or _accepts_kwarg(with_usage, field)
         )
+
+    def _native_response_repair_format(
+        self, schema: ResponseSchema, provider: str | None, model: str | None, receipts: CodingReceipts | None,
+    ) -> dict | None:
+        route = self._member_route
+        if (self._coding_pool is not None or (route is not None and route.openrouter_quote)
+                or (receipts is not None and receipts.opened.get("context_retry_target"))):
+            return None
+        response_format = schema.native_repair_format()
+        instance = (route.instance or route.provider) if route is not None else provider or self._provider
+        if not instance or response_format is None:
+            return None
+        adapter = self._llmcore.get_provider(instance)
+        supports = getattr(adapter, "supports_chat_response_schema", None)
+        model = route.model if route is not None else model or self._model or adapter.default_model
+        return response_format if model and callable(supports) and supports(model) is True else None
 
     def recorded_output_options(self, output_limit, instance, model, reserve, *, reasoning_tokens=0) -> dict[str, Any]:
         """Restore the launch's output limit and context reserve for its pinned route."""

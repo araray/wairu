@@ -481,7 +481,8 @@ class CodingFrames:
         elif kind == "turn.closed" and "local_tool_stop_at" in body:
             self.emit("tools.stall_closed", tool_stall_at=body["local_tool_stop_at"], **origin)
         elif kind == "response.repair_requested":
-            self.emit(kind, step=body["step"], reason=body["reason"], **origin)
+            self.emit(kind, step=body["step"], reason=body["reason"], **origin,
+                      **({"format": "json_schema"} if "response_format" in body else {}))
         elif kind in {"check.checkpoint", "check.reminder"}:
             if kind == "check.reminder" and "tool_stall_at" in body:
                 self._tool_stall.verification(body["step"], body["tool_stall_at"])

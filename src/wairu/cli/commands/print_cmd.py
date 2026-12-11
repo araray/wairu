@@ -703,6 +703,10 @@ def print_command(
         return EXIT_FATAL
     try:
         response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
+        native_response_repair = (protocol_section.get("headless_native_response_repair", False)
+                                  if response_schema is not None and isinstance(protocol_section, dict) else False)
+        if type(native_response_repair) is not bool:
+            raise ValueError("wairu.protocol.headless_native_response_repair must be a boolean")
         stall_synthesis = "local"
         if record_turn and isinstance(protocol_section, dict):
             stall_synthesis = protocol_section.get("headless_stall_synthesis", "local")
@@ -1050,6 +1054,7 @@ def print_command(
                         **({"budget_id": budget} if budget is not None else {}),
                         **({"pool_name": pool} if pool is not None else {}),
                         **({"response_schema": response_schema.record} if response_schema else {}),
+                        **({"native_response_repair": True} if native_response_repair else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
                         **({"required_edit_paths": required_edit_paths,
                             "required_edit_version": REQUIRED_EDIT_CHECK_GUIDANCE_VERSION if require_check else REQUIRED_EDIT_VERSION}
@@ -1119,6 +1124,7 @@ def print_command(
                 output_format=output_format,
                 **({"stream": stream} if stream else {}),
                 **({"response_schema": response_schema} if response_schema else {}),
+                native_response_repair=native_response_repair,
                 approval_callback=approval_callback,
                 **({"tool_catalog_permission": approval_callback.can_advertise}
                    if approval_catalog is not None or review_only_names else {}),
@@ -1350,6 +1356,7 @@ async def _run_headless(
     receipts: CodingReceipts | None = None,
     stream: HeadlessJsonl | None = None,
     response_schema: ResponseSchema | None = None,
+    native_response_repair: bool = False,
     program_config: dict | None = None,
     mcp_sources: list[MCPToolSource] | None = None,
     direct_route: bool = False,
@@ -1770,6 +1777,7 @@ async def _run_headless(
                 response_options = {
                     "response_schema": response_schema,
                     "response_repair_instruction": repair,
+                    **({"native_response_repair": True} if native_response_repair else {}),
                 }
             if saved_prompt is None and recall and recall[0]:
                 system_prompt += "\n\n" + recall[0]

@@ -13782,6 +13782,12 @@ model one correction step with the finished work in context and no tools.
 Recorded and budgeted runs use their existing provider and spending policy
 for that step.
 
+Set `headless_native_response_repair = true` under `[wairu.protocol]` to send
+the object schema with that tool-free correction on a capable direct route.
+The default is false. A recorded correction pins its chosen format before
+dispatch. JSONL identifies it with `format: json_schema` on
+`response.repair_requested`. Local validation governs the final result.
+
 On success, plain text mode prints the JSON value. The JSON and JSONL result
 objects also contain `structured_response` and `response_validation`.
 If the correction still fails, exit code 4 means `invalid_response`. JSON

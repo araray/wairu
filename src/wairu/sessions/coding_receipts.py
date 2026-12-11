@@ -399,12 +399,14 @@ def history_receipt(messages, *, exclude_tokens=False) -> dict:
 def request_fingerprint(request, runtime, options):
     active = options.get("active_history_handoff")
     reserves = options.get("context_reserves")
+    response_format = (options.get("route_options") or {}).get("response_format")
     return contract_digest({
         "request": request, "runtime": runtime, "guidance": options.get("request_guidance"),
         "extras": [m.model_dump(mode="json", exclude={"id", "timestamp", "session_id", "tokens"})
                    for m in options.get("extra_messages") or ()],
         **({"require_inline_images": True} if options.get("require_inline_images") else {}),
         **({"context_reserves": reserves.to_record()} if reserves is not None else {}),
+        **({"response_format": response_format} if response_format is not None else {}),
         **({"active_history_handoff": [active.version, active.source_message_ids, active.source_digest, active.text]}
            if active is not None else {}),
     })
@@ -1006,6 +1008,11 @@ class CodingReceipts(JournalWriter):
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
                 raise ValueError("Unexpected recorded response schema")
+            if "native_response_repair" in body and (
+                body["native_response_repair"] is not True or self.response_schema is None
+                or self.stream_category != "coding" or self.parent or body.get("parent_session")
+            ):
+                raise ValueError("Invalid native response repair policy")
             if version in _BUDGETED_VERSIONS:
                 if not _valid_identifier(body.get("budget_id")):
                     raise ValueError("Missing recorded workspace budget")
@@ -1445,11 +1452,21 @@ class CodingReceipts(JournalWriter):
             previous = self.steps[max(self.steps)] if self.steps else {}
             if (
                 not self.response_schema or self.response_repair or self.closed or self.inflight is not None
-                or set(body) != {"step", "reason"} or type(step) is not int or step != len(self.steps)
+                or body.keys() - {"response_format"} != {"step", "reason"}
+                or type(step) is not int or step != len(self.steps)
                 or not previous or previous["calls"] or not previous.get("history")
                 or body["reason"] is None or body["reason"] != self.check_structured_answer(previous).reason
             ):
                 raise ValueError("Invalid recorded structured response repair")
+            if "response_format" in body and (
+                self.opened.get("native_response_repair") is not True
+                or self.opened.get("pool_name") is not None or self.managed_budget_route is not None
+                or self.opened.get("context_retry_target") is not None
+                or not isinstance(body["response_format"], dict)
+                or contract_digest({"format": body["response_format"]})
+                != contract_digest({"format": self.response_schema.native_repair_format()})
+            ):
+                raise ValueError("The native response format differs from the recorded repair policy or schema")
             self.response_repair = body
         elif kind == "edit.reminder":
             step = body.get("step")
