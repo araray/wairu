@@ -189,5 +189,5 @@ def test_native_repair_stays_within_its_guarded_route_and_budget(tmp_path):
         spending = harness.cli("budget", "show", budget, "--attempts")
         assert len(spending["attempts"]) == 3 and spending["held"] == 0
         assert all(attempt["state"] == "settled" and attempt["owner"] == f"coding/{result['turn_id']}"
-                   and attempt["quote"]["configured_instance"] == instance and attempt["quote"]["model"] == model
+                   and attempt["quote"]["provider"] == instance and attempt["quote"]["model"] == model
                    for attempt in spending["attempts"])
