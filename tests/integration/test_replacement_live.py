@@ -1,10 +1,39 @@
-"""Qualification rules for edits produced by a live model."""
+"""Qualification rules and provider fixtures for the replacement workloads."""
 
+import json
 import shutil
+from threading import Lock
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import pytest
 
 from benchmarks import replacement
+
+
+@pytest.mark.parametrize("failure", [AssertionError("Expected tool feedback"), IndexError("Missing scripted step")])
+def test_provider_fixture_records_script_failures_instead_of_dropping_the_connection(failure):
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, _body):
+            raise failure
+
+    script = Script()
+    with replacement.serve(script) as endpoint:
+        request = Request(f"{endpoint}/v1/chat/completions", data=b'{"messages":[]}',
+                          headers={"Content-Type": "application/json"})
+        with pytest.raises(HTTPError) as rejected:
+            urlopen(request, timeout=5)
+        with rejected.value as response:
+            assert response.code == 400
+            assert json.load(response)["error"] == {
+                "type": "fixture_error", "message": "The scripted provider rejected the fixture request.",
+            }
+    assert script.failures == [f"{type(failure).__name__}: {failure}"]
 
 
 @pytest.mark.parametrize(("expression", "expected"), [

@@ -450,6 +450,11 @@ def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None)
                     response = completion(body, answer)
                 else:
                     response = messages(body, answer) if messages is not None else messages_response(answer)
+            except (AssertionError, IndexError) as exc:
+                script.failures.append(f"{type(exc).__name__}: {exc}")
+                self.send(400, "application/json", json.dumps({
+                    "error": {"message": "The scripted provider rejected the fixture request.", "type": "fixture_error"},
+                }))
             except (KeyError, TypeError, ValueError) as exc:
                 script.failures.append(str(exc))
                 self.send(400, "application/json", json.dumps({
