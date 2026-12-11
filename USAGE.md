@@ -9372,6 +9372,11 @@ Transcripts are exported after the run per `[wairu.transcript]`. When the agent
 needs a human decision it escalates (`[wairu.autonomous] escalation_mode`);
 under the interactive prompt you answer, `skip`, or `abort`.
 
+If a Lite round completes some tools and others await approval, Fly
+preserves the completed results in a summary request with tools disabled.
+It then presents the exact pending calls for review. If every call
+awaits approval, Fly returns to you without a summary request.
+
 ### research — deep research
 
 ```bash

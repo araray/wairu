@@ -174,9 +174,10 @@ class TestDenialDoesNotPoisonSession:
         assert result["tools_executed"][0]["success"] is True
 
     @pytest.mark.asyncio
-    async def test_mixed_approval_feeds_back_only_executed(self, make_mock_llmcore):
-        """When some tools are approved and others denied,
-        only executed tool results are fed back."""
+    @pytest.mark.parametrize("coding", [False, True], ids=["legacy", "coding"])
+    @pytest.mark.parametrize("native", [False, True], ids=["text-feedback", "native-feedback"])
+    async def test_mixed_approval_summarizes_completed_work_before_review(self, make_mock_llmcore, coding, native):
+        """Save completed tool feedback while returning the pending offer to the operator."""
         approved_handler = AsyncMock(return_value="file contents here")
         denied_handler = AsyncMock(return_value="should not run")
 
@@ -204,12 +205,14 @@ class TestDenialDoesNotPoisonSession:
                 "content": "",
                 "tool_calls": [
                     {
+                        "id": "read-1",
                         "function": {
                             "name": "read_file",
                             "arguments": {"path": "/etc/hostname"},
                         }
                     },
                     {
+                        "id": "shell-1",
                         "function": {
                             "name": "run_command",
                             "arguments": {"command": "printf review-needed"},
@@ -223,7 +226,31 @@ class TestDenialDoesNotPoisonSession:
             tool_call_response=multi_tool_raw,
             final_text="I read the file.",
         )
+        requested_tools = []
+        sent_feedback = []
+        call_model = llm.chat
+        raw_response = llm.get_last_raw_response
+
+        async def capture(*args, extra_messages=None, **kwargs):
+            requested_tools.append(kwargs.get("tools"))
+            sent_feedback.append(extra_messages)
+            return await call_model(*args, **kwargs)
+
+        def unsolicited_summary_call(session_id):
+            if llm.call_count == 2:
+                return {"message": {"tool_calls": [{
+                    "id": "unsolicited-read",
+                    "function": {"name": "read_file", "arguments": {"path": "another.py"}},
+                }]}}
+            return raw_response(session_id)
+
+        llm.chat = capture
+        llm.get_last_raw_response = unsolicited_summary_call
         session = _build_session(llm, [approved_tool, denied_tool], escalation_manager=None)
+        session._runtime_config = {
+            "wairu": {"protocol": {"tool_loop": "coding" if coding else "legacy",
+                                   "tool_role": "auto" if native else "off"}},
+        }
         session._iteration = 0
 
         result = await session.run_iteration()
@@ -234,6 +261,18 @@ class TestDenialDoesNotPoisonSession:
 
         # Results should have been fed back (because read_file succeeded)
         assert llm.call_count == 2
+        assert requested_tools[0] and requested_tools[1] is None
+        if native:
+            assistant, read, shell = sent_feedback[-1]
+            assert [call["id"] for call in assistant.tool_calls] == ["read-1", "shell-1"]
+            assert (read.tool_call_id, read.content) == ("read-1", "file contents here")
+            assert shell.tool_call_id == "shell-1"
+            approval_feedback = shell.content
+        else:
+            assert "file contents here" in llm.chat_messages[-1]
+            approval_feedback = llm.chat_messages[-1]
+        assert "Execution awaits the operator's approval" in approval_feedback
+        assert "Tool execution denied" not in approval_feedback
 
         # Pending approval should be set for run_command
         assert "pending_tool_approval" in result

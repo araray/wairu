@@ -261,6 +261,7 @@ from wairu.sessions.tool_outcomes import (
     SHELL_WORKSPACE_PATH_POLICIES,
     SOURCE_RANGE_OUTCOME_POLICIES,
     SYMBOL_SUGGESTION_POLICIES,
+    TOOL_APPROVAL_PENDING,
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
     TOOL_SCHEMA_FIELD_POLICIES,
@@ -402,6 +403,7 @@ def default_tool_results_continuation() -> str:
 #: (hallucination, replayed history) is stopped here with this typed error.
 TOOL_NOT_ALLOWED_ERROR = "Tool {name!r} is not permitted by the active persona"
 APPROVAL_REQUIRED_ERROR = "Tool execution denied — awaiting user approval"
+DEFERRED_APPROVAL_MESSAGE = "Execution awaits the operator's approval of this exact call."
 OPERATOR_DENIED_ERROR = "The operator denied this tool invocation"
 
 
@@ -2078,7 +2080,8 @@ def format_tool_results_as_message(
             parts.append(result_str)
             parts.append(f"=== end of {tool_name} output ===")
         else:
-            parts.append(f"=== {tool_name} FAILED ===")
+            status = "awaiting approval" if tr.get("error_code") == TOOL_APPROVAL_PENDING else "FAILED"
+            parts.append(f"=== {tool_name} {status} ===")
             parts.append(format_tool_result_content(tr, include_error_code=include_error_code))
             parts.append(f"=== end of {tool_name} output ===")
 
@@ -2112,6 +2115,8 @@ def format_tool_result_content(tool_result: dict[str, Any], *, include_error_cod
         if tool_name == "read_file_ranges" and tool_result.get("compact_range_feedback") is True:
             return json.dumps(tool_result["result"], separators=(",", ":"))
         return _format_result_value(tool_name, tool_result.get("result"))
+    if tool_result.get("error_code") == TOOL_APPROVAL_PENDING:
+        return DEFERRED_APPROVAL_MESSAGE
     code = tool_error_summary(tool_result).get("error_code") if include_error_code else None
     prefix = f"[{code}] " if code else ""
     if reason := tool_result.get("denial_reason"):
@@ -2388,12 +2393,11 @@ class ToolDispatcher:
             tools whose ``requires_approval`` is set.  Returning ``True``
             executes the tool now; ``False`` records it as pending.  If
             ``None``, approval-required tools are always denied.
-        defer_pending_approvals: When ``True`` (fly mode), if every tool call
-            in a round is denied-pending, the loop stops WITHOUT feeding the
-            denial errors back to the model (avoids poisoning session history —
-            the fly loop surfaces the pending approvals to its UI and retries
-            next iteration).  When ``False`` (REPL mode), denial errors are fed
-            back so the model can respond within the same turn.
+        defer_pending_approvals: When ``True`` (Fly), a round wholly awaiting
+            approval returns to the operator without another model request.
+            A mixed round with a deferred offer saves the completed feedback
+            in a tools-disabled summary before the operator decides.
+            Interactive approval callbacks can return a decision within a turn.
         retry_policy: Backoff parameters applied to ``LLMCore.chat`` calls
             and to transient handler failures of tools that declare
             ``idempotent=True`` (R-1).  Non-idempotent tools always run
@@ -4731,12 +4735,16 @@ class ToolDispatcher:
                         unexpected_response_call = bool(extract_tool_calls(await self._get_last_raw_response(), strict=True))
                     except ValueError:
                         unexpected_response_call = True
+            review_only = (
+                receipts is None and self._defer_pending_approvals and not llmcore_tools and bool(pending_approvals)
+            )
             if (
                 _round < max_tool_rounds
                 and not tool_rejection
                 and _round != repair_step
                 and (cached is not None or not self._last_response_streamed or reply is not None)
                 and (not self.coding_loop or llmcore_tools)
+                and not review_only
             ):
                 strict = self.coding_loop or bool(exclusive) or peers is not None
                 try:
@@ -5143,6 +5151,7 @@ class ToolDispatcher:
             # optionally break without feeding denial errors back (fly mode) to
             # avoid poisoning the session history.
             any_succeeded = any(r.get("success") for r in round_results)
+            review_pending = any(result.get("error_code") == TOOL_APPROVAL_PENDING for result in round_results)
             if self._defer_pending_approvals and not any_succeeded and pending_approvals:
                 logger.info(
                     "All tool calls pending approval — skipping feedback to avoid "
@@ -5150,7 +5159,7 @@ class ToolDispatcher:
                 )
                 break
 
-            if stop_on_repeat and tool_stall is None:
+            if stop_on_repeat and tool_stall is None and not review_pending:
                 if receipts:
                     if tool_stall := receipts.tool_stall_evidence(_round):
                         await receipts.add("tools.stalled", str(_round), **tool_stall)
@@ -5218,7 +5227,7 @@ class ToolDispatcher:
             # The legacy profile reserves feedback for the answer. A coding
             # turn can take dependent steps until its last execution round.
             # Honor any allowlist revocation since the previous advertisement.
-            if (self.coding_loop and tool_stall is None and check_finish_step is None
+            if (self.coding_loop and tool_stall is None and check_finish_step is None and not review_pending
                     and _round + 1 < ordinary_round_limit and _round != check_step):
                 if deferred and deferred.observe(round_results):
                     llmcore_tools = [
@@ -5296,7 +5305,12 @@ class ToolDispatcher:
                     reader_tools=observe_reads,
                 )
             continuation = self._continuation
-            if _round + 1 == check_step:
+            if review_pending:
+                continuation = (
+                    "Summarize the completed tool results. The operator will decide the pending approvals "
+                    "before the next tool round."
+                )
+            elif _round + 1 == check_step:
                 continuation = CHECK_REMINDER_PROMPT
                 if tool_stall:
                     continuation += f"\n\n{STALL_CHECK_GUIDANCE}"
@@ -8256,7 +8270,11 @@ class ToolDispatcher:
                     if receipts:
                         await receipts.approval(call["id"], approved, preview, step=step, **review_binding)
                 approved_arguments_sha256 = context.approved_arguments_sha256
-                if recorder:
+                deferred_review = (
+                    not approved and receipts is None and self._defer_pending_approvals
+                    and bool((context.pending_offer or {}).get("request_id"))
+                )
+                if recorder and not deferred_review:
                     link = {}
                     if not approved and receipts and receipts.step_scoped:
                         key = receipts.call_key(step, call["id"])
@@ -8266,7 +8284,8 @@ class ToolDispatcher:
                         }
                     recorder.tool_event("approval.granted" if approved else "approval.denied", ref, **link)
                 if not approved:
-                    await self._emit_tool_activity(call["name"], call["arguments"], "denied")
+                    if not deferred_review:
+                        await self._emit_tool_activity(call["name"], call["arguments"], "denied")
                     denial = receipts.approvals.get(receipts.call_key(step, call["id"]), {}) if receipts else {}
                     reason = denial.get("denial_reason")
                     if veto := denial.get("participant_veto"):
@@ -8327,13 +8346,11 @@ class ToolDispatcher:
                         pending_approvals.append(pending)
                     elif context.pending_offer not in pending_approvals:
                         pending_approvals.append(context.pending_offer)
-                    round_results.append(
-                        {
-                            "tool_name": call["name"],
-                            "call_id": call["id"],
-                            **tool_failure("denied", APPROVAL_REQUIRED_ERROR),
-                        }
-                    )
+                    if deferred_review:
+                        failure = tool_failure(TOOL_APPROVAL_PENDING, DEFERRED_APPROVAL_MESSAGE)
+                    else:
+                        failure = tool_failure("denied", APPROVAL_REQUIRED_ERROR)
+                    round_results.append({"tool_name": call["name"], "call_id": call["id"], **failure})
                     continue
 
             if problem := spec_workflow_revision_error(name):

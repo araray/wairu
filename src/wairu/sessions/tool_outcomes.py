@@ -234,11 +234,12 @@ OUTPUT_LIMIT_NOTICE = "The model reached its output limit. The saved answer is i
 TRUNCATED_TOOL_NOTICE = "The model reached its output limit during a tool proposal. The turn is incomplete."
 FOCUSED_ANCHOR_READ = "focused_anchor_read"
 FOCUSED_REVISION_READ = "focused_revision_read"
+TOOL_APPROVAL_PENDING = "approval_pending"
 TOOL_ERROR_CODES = frozenset({
     "batch_predecessor_failed",
     "invalid_args", "unknown_tool", "denied", "approval_expired", "stale_target", "unavailable", "timeout", "execution_failed",
     "outcome_unknown", DIRECTORY_BUSY, SOURCE_READ_SUGGESTED, WORKSPACE_PATH_PREFIX,
-    "preview_unavailable", "preview_too_large", FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ,
+    "preview_unavailable", "preview_too_large", FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ, TOOL_APPROVAL_PENDING,
 })
 
 

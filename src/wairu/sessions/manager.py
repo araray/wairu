@@ -3274,6 +3274,8 @@ class AutonomousSession:
                 await self._escalation_manager.escalate(**kwargs)
             except Exception as e:
                 logger.warning("Escalation fire failed for tool %s: %s", tool_def.name, e)
+        elif context is not None and context.pending_offer and context.pending_offer.get("request_id"):
+            logger.debug("Tool %s is awaiting operator review", tool_def.name)
         else:
             logger.warning(
                 "Tool %s requires approval but no escalation manager configured — denying",
