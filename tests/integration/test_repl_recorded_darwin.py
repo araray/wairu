@@ -1910,7 +1910,8 @@ main()
 
 
 @pytest.mark.parametrize("boundary", [
-    "provider-response", "waiting", "operator-waiting", "denied", "directory-changed", "admitted", "operator-admitted", "companion-admitted",
+    "provider-response", "waiting", "operator-waiting", "companion-waiting", "denied",
+    "directory-changed", "admitted", "operator-admitted", "companion-admitted",
     "settled", "settled-success", "filtered-exit",
     "settled-post-hook", "settled-compiler", "live-compiler", "settled-compiler-tail",
 ])
