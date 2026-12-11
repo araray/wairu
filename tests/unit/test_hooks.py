@@ -428,17 +428,10 @@ class TestSessionStartWiring:
 
 
 def _darwin_session(hooks: Any) -> Any:
-    """Minimal AutonomousSession carrying only what the Darwin handler needs."""
-    from wairu.sessions.manager import AutonomousSession
+    from tests.conftest import build_fly_session
 
-    session = AutonomousSession.__new__(AutonomousSession)
-    session._approved_tools = set()
+    session = build_fly_session(execution_engine="darwin")
     session._hook_runner = hooks
-    session._darwin_pending_tool_approval = []
-    # SF-1: the bridged handler also consults the moderation guard (None here).
-    session._moderation_guard = None
-    # F7: the bridged handler also consults the persona allowlist (None here).
-    session._persona_profile = None
     return session
 
 

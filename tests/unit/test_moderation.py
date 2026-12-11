@@ -391,15 +391,10 @@ class TestModerationCorrelation:
 
 
 def _darwin_session(moderation: Any) -> Any:
-    """Minimal AutonomousSession carrying only what the bridged handler needs."""
-    from wairu.sessions.manager import AutonomousSession
+    from tests.conftest import build_fly_session
 
-    session = AutonomousSession.__new__(AutonomousSession)
-    session._approved_tools = set()
-    session._hook_runner = None
-    session._darwin_pending_tool_approval = []
+    session = build_fly_session(execution_engine="darwin")
     session._moderation_guard = moderation
-    session._persona_profile = None
     return session
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -48,6 +49,25 @@ def pytest_collection_modifyitems(
         for item in items:
             if marker in item.keywords:
                 item.add_marker(skip)
+
+
+def build_fly_session(*, execution_engine: str = "lite"):
+    """Construct a real Fly session with an isolated, empty runtime profile."""
+    from wairu.sessions.manager import AutonomousSession
+
+    session = AutonomousSession(
+        session_id="test-fly",
+        goal="Review the fixture",
+        provider="ollama",
+        model="test-model",
+        max_iterations=10,
+        max_cost_usd=1.0,
+        deadline=None,
+        manager=SimpleNamespace(config_path=None),
+        execution_engine=execution_engine,
+    )
+    session._runtime_config = {}
+    return session
 
 
 # ---------------------------------------------------------------------------

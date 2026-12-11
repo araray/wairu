@@ -17,30 +17,13 @@ Fix:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Minimal stubs — enough to exercise the tool dispatch path
-# ---------------------------------------------------------------------------
-#
-# The LLMCore double comes from the shared ``make_mock_llmcore`` factory
-# fixture in tests/conftest.py.
-
-
-@dataclass
-class ToolDefinition:
-    """Stub matching wairu.plugins.base.ToolDefinition."""
-
-    name: str
-    description: str
-    parameters: dict[str, Any]
-    handler: Any
-    requires_approval: bool = False
-    risk_level: str = "low"
+from tests.conftest import build_fly_session
+from wairu.plugins.base import ToolDefinition
 
 
 def _build_session(
@@ -49,21 +32,7 @@ def _build_session(
     escalation_manager: Any = None,
 ) -> Any:
     """Build a minimal AutonomousSession wired to mocks."""
-    from wairu.sessions.manager import AutonomousSession
-
-    mgr = MagicMock()
-    mgr._data_dir = MagicMock()
-
-    session = AutonomousSession(
-        session_id="test-denial",
-        goal="Analyze current directory",
-        provider="ollama",
-        model="test-model",
-        max_iterations=10,
-        max_cost_usd=1.0,
-        deadline=None,
-        manager=mgr,
-    )
+    session = build_fly_session()
     session._llmcore = llm
 
     # Wire up plugin registry with tools
@@ -169,7 +138,9 @@ class TestDenialDoesNotPoisonSession:
     @pytest.mark.asyncio
     async def test_approved_tool_executes_normally(self, make_mock_llmcore):
         """After pre-approval, tool executes and results ARE fed back."""
-        handler = AsyncMock(return_value={"files": ["a.py", "b.py"]})
+        handler = AsyncMock(return_value={
+            "returncode": 0, "stdout": "a.py\nb.py\n", "stderr": "", "timed_out": False,
+        })
         tool = ToolDefinition(
             name="run_command",
             description="Execute shell command",
@@ -241,7 +212,7 @@ class TestDenialDoesNotPoisonSession:
                     {
                         "function": {
                             "name": "run_command",
-                            "arguments": {"command": "rm -rf /"},
+                            "arguments": {"command": "printf review-needed"},
                         }
                     },
                 ],

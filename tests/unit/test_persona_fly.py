@@ -235,14 +235,9 @@ class TestAutonomousSessionPersona:
 
 
 def _darwin_persona_session(tool_allow: list[str] | None):
-    """Minimal AutonomousSession carrying only what the bridged handler needs."""
-    from wairu.sessions.manager import AutonomousSession
+    from tests.conftest import build_fly_session
 
-    session = AutonomousSession.__new__(AutonomousSession)
-    session._approved_tools = set()
-    session._hook_runner = None
-    session._darwin_pending_tool_approval = []
-    session._moderation_guard = None
+    session = build_fly_session(execution_engine="darwin")
     session._persona_profile = (
         None if tool_allow is None else SimpleNamespace(tool_allow=tool_allow)
     )
