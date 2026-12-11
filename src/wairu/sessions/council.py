@@ -259,7 +259,10 @@ class Seat:
 
         descriptor = self.engine_descriptor
         if self.engine == "darwin":
-            available = participant_engine(llm, self.engine, replayable=bool(self.openrouter_quote))
+            available = participant_engine(
+                llm, self.engine, replayable=bool(self.openrouter_quote),
+                reflect_initial_context=descriptor.get("reflect_initial_context", False) if descriptor is not None else None,
+            )
             if descriptor is not None and descriptor != available:
                 raise ValueError(f"Darwin engine changed since Council seat {self.name!r} was admitted")
             descriptor = available

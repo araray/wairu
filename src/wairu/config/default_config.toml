@@ -207,6 +207,8 @@ repl_history_bytes = 8192
 # repl_correct_edit_prefixes = true
 # Resume an approved native file edit in its original iteration on compatible llmcore.
 # repl_observe_file_edits = true
+# Carry the admitted run context into model reflection on compatible llmcore.
+# reflect_initial_context = true
 
 # Allow the workspace's companion host to review exact local proposals.
 repl_share_approvals = false
@@ -544,6 +546,8 @@ max_proposal_repairs = 3  # Bounded model retries after rejected native proposal
 finalize_on_tool_limit = true  # Report from settled effects using a remaining model request.
 planning_mode = "first"
 reflection_mode = "on_failure"
+# Carry the admitted worker context into reflection on compatible llmcore.
+# reflect_initial_context = true
 require_final_answer = true
 compact_context = true
 compact_observation_actions = true

@@ -744,6 +744,7 @@ main()
         observation = "false" if boundary == "post-image" else "true"
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
                            + f"repl_observe_file_edits = {observation}\n"
+                           + ("reflect_initial_context = true\n" if partial_edit else "")
                            + "\n[wairu.hooks]\nrequire_pre_tool = true\n"
                            + "pre_tool = " + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
                            + (f"post_tool = {json.dumps([sys.executable, '-B', str(post)])}\n"
@@ -786,6 +787,10 @@ main()
                 assert status["pending_file_observation"] == {"effect": effect_id, "tool": native_tool, "iteration": 2}
 
         instructions.write_text("NEW_SCOPE_AFTER_RESTART\n")
+        if partial_edit:
+            text = profile.read_text()
+            assert text.count("reflect_initial_context = true") == 1
+            profile.write_text(text.replace("reflect_initial_context = true", "reflect_initial_context = false"))
         if boundary == "changed-after-write":
             file.write_text("ANOTHER EDIT\n")
         with Peer([str(entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
@@ -826,6 +831,8 @@ main()
         assert proposals == (["read", "edit", "answer"] if observe_edit else ["read", "edit", "duplicate", "answer"])
         if partial_edit:
             [reflection] = reflections
+            assert reflection.count("LITERAL_ORIGINAL_SCOPE") == 1
+            assert "NEW_SCOPE_AFTER_RESTART" not in reflection
             start = reflection.find('{"source": "saved_file_edit"')
             assert start >= 0, reflection
             feedback, _ = json.JSONDecoder().raw_decode(reflection[start:])

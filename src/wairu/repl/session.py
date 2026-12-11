@@ -4081,6 +4081,7 @@ class REPLSession:
             DarwinUsage,
             cognitive_cycle_of,
             record_darwin_usage,
+            reflection_context_enabled,
             stream_cognitive_updates,
         )
         from wairu.sessions.journal import JournalWriter
@@ -4168,6 +4169,12 @@ class REPLSession:
                                             verifier.guidance() if verifier is not None else None)))
         if context and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True:
             return _UnavailableReply("Interactive Darwin requires compatible llmcore preparation for turn guidance.")
+        try:
+            reflect_context = reflection_context_enabled(
+                section, supported=getattr(cognitive_cycle_of(manager), "supports_initial_context_in_reflection", False) is True,
+            )
+        except ValueError as exc:
+            return _UnavailableReply(str(exc))
 
         try:
             from wairu.sessions.darwin_state import WairuDarwinState
@@ -4224,6 +4231,7 @@ class REPLSession:
             tool_allow=tool_allow,
             native_decision_prompt=native_decision_prompt,
             synthesis_on_progress_stall=stall_synthesis,
+            reflect_initial_context=reflect_context,
             before_publish=verify_before_publish if verifier is not None else None,
         )
         # The legacy cycle can act before its first update. Only pre-cycle

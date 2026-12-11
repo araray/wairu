@@ -144,6 +144,7 @@ async def _invite(session, participants, arguments):
     (seat,) = seats
     descriptor = await asyncio.to_thread(
         participant_engine, client, engine, replayable=engine == "darwin" and bool(seat.openrouter_quote),
+        reflect_initial_context=session._wairu_config_section("darwin").get("reflect_initial_context"),
     )
     seat = await asyncio.to_thread(seat.pin, client, limits["output_tokens"], bind_destinations=True)
     system = runtime.render_system("wairu/participants/advice") + "\n\n" + bound.instructions

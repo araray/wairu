@@ -203,6 +203,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 return "Plan:\n1. Read, patch, and verify the assignment.\nReasoning:\nPrivate fixture plan."
             if not skip_successful_reflection and self.phases in (3, 5, 7):
                 assert not tools
+                assert any(row["role"] == "user" and row["content"].startswith("Context supplied for this run:\n")
+                           for row in messages)
                 return "Evaluation: Private fixture reflection.\nProgress: 20%\nStep_Completed: no"
             if scoped and self.phases == patch_phase:
                 assert tools == {"edit_file", "patch_file", "patch_files"}

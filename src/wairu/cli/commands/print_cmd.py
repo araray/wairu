@@ -1553,10 +1553,19 @@ async def _run_headless(
             from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 
             if not darwin_recording.opening:
+                from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
+
+                from wairu.sessions.darwin_stream import reflection_context_enabled
+
+                recorded_config = dict(darwin_config or {})
+                recorded_config["reflect_initial_context"] = reflection_context_enabled(
+                    recorded_config,
+                    supported=getattr(CognitiveCycle, "supports_initial_context_in_reflection", False) is True,
+                )
                 route = FlyDarwinRoute.from_client(llmcore, provider, model)
                 await darwin_recording.open({
                     **(darwin_opening or {}), "prompt": prompt, "attachments": attachments,
-                    "request_guidance": request_guidance, "darwin_config": darwin_config or {},
+                    "request_guidance": request_guidance, "darwin_config": recorded_config,
                     "verifier_arguments": darwin_verifier, "effort": route_options.get("effort"),
                     "listed_effort": route_options.get("listed_effort", False), "isolated_key": key_from_dotenv is not None,
                 }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None)
@@ -2286,6 +2295,8 @@ async def _run_headless_darwin(
                 limits=limits,
                 tool_argument_feedback=argument_feedback,
                 synthesis_on_progress_stall=stall_synthesis,
+                **({"reflect_initial_context": darwin_config["reflect_initial_context"]}
+                   if "reflect_initial_context" in darwin_config else {}),
                 claim_interrupt=claim_interrupt,
                 **({"initial_context": initial_context} if initial_context else {}),
                 **({"inline_images": attachments} if attachments else {}),

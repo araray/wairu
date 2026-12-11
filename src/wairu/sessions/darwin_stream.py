@@ -148,6 +148,15 @@ def streaming_available(manager: Any) -> bool:
     return cycle is not None and callable(getattr(cycle, "run_streaming", None))
 
 
+def reflection_context_enabled(config, *, supported: bool, scope: str = "wairu.darwin") -> bool:
+    enabled = config.get("reflect_initial_context", supported)
+    if type(enabled) is not bool:
+        raise ValueError(f"[{scope}].reflect_initial_context must be a boolean.")
+    if enabled and not supported:
+        raise ValueError("The installed llmcore cannot include admitted run context in Darwin reflection.")
+    return enabled
+
+
 class _DarwinDirectRoute:
     """Bind the cycle's model phases to one validated provider and model."""
 
@@ -886,6 +895,7 @@ async def stream_cognitive_updates(
     act_resume: ActResumeCheckpoint | None = None,
     decision_resume: NativeDecisionCheckpoint | None = None,
     observe_resume: ObserveResumeCheckpoint | None = None,
+    reflect_initial_context: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -922,6 +932,7 @@ async def stream_cognitive_updates(
         act_resume: The saved native proposal to continue in the first iteration.
         decision_resume: The saved buffered decision to pass through validation.
         observe_resume: The settled native result to observe in the saved iteration.
+        reflect_initial_context: Include admitted run context in reflection requests.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -990,6 +1001,10 @@ async def stream_cognitive_updates(
         if getattr(cycle, "supports_observe_resume", False) is not True:
             raise ValueError("The installed llmcore cannot observe the saved Darwin result.")
         kwargs["observe_resume"] = observe_resume
+    if reflect_initial_context:
+        if getattr(cycle, "supports_initial_context_in_reflection", False) is not True:
+            raise ValueError("The installed llmcore cannot include saved run context in Darwin reflection.")
+        kwargs["reflect_initial_context"] = True
 
     iterations = getattr(agent_state, "iterations", ())
     last_iteration = iterations[-1] if iterations else None

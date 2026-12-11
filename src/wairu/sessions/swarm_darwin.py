@@ -52,7 +52,8 @@ _HISTORY_LIMITS = frozenset({
     "iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars", "retry_excerpt_chars",
 })
 _DESCRIPTOR_OPTIONS = (
-    "reflection_mode", "require_final_answer", "compact_context", "history_limits", "max_proposal_repairs",
+    "reflection_mode", "reflect_initial_context", "require_final_answer", "compact_context", "history_limits",
+    "max_proposal_repairs",
     "compact_observation_actions", "finalize_on_tool_limit", "allow_host_handoff",
     "retry_history_iterations",
 )
@@ -148,6 +149,7 @@ def read_darwin_binding(binding):
         or descriptor.get("protocol") != (_REPAIR_PROTOCOL if repairs else _BATCH_PROTOCOL if batch_limit > 1 else _PROTOCOL)
         or descriptor.get("recovery") != "host_phase_replay" or descriptor.get("tools") != "host_native"
         or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
+        or ("reflect_initial_context" in descriptor and descriptor["reflect_initial_context"] is not True)
         or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
         or ("finalize_on_tool_limit" in descriptor and descriptor["finalize_on_tool_limit"] is not True)
         or ("allow_host_handoff" in descriptor and (
@@ -253,6 +255,8 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelRequest
 
+    from wairu.sessions.darwin_stream import reflection_context_enabled
+
     describe = client.describe_hosted_tool_engine
     phase_steering = config.get("phase_steering", True)
     if type(phase_steering) is not bool:
@@ -266,6 +270,11 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
         raise ValueError("Set wairu.swarm_darwin.show_spend_availability to true or false")
     reflection_mode = config.get("reflection_mode", "on_action")
     policy = {"reflection_mode": reflection_mode} if reflection_mode != "on_action" else {}
+    if reflection_context_enabled(
+        config, supported="reflect_initial_context" in inspect.signature(describe).parameters,
+        scope="wairu.swarm_darwin",
+    ):
+        policy["reflect_initial_context"] = True
     for setting in ("require_final_answer", "compact_context", "finalize_on_tool_limit"):
         value = config.get(setting, False)
         if type(value) is not bool:

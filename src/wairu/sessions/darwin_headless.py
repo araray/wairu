@@ -158,6 +158,7 @@ async def run_headless_darwin_turn(
     recording: DarwinRecording | None = None,
     tool_argument_feedback: bool = True,
     synthesis_on_progress_stall: bool = True,
+    reflect_initial_context: bool | None = None,
     interactive: DarwinInteractiveHost | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
@@ -193,6 +194,7 @@ async def run_headless_darwin_turn(
         claim_interrupt: Identify and consume the CLI's SIGINT cancellation.
         trace: Optional semantic recorder for provider and tool observations.
         initial_context: Captured workspace guidance carried separately from the goal.
+        reflect_initial_context: Include the admitted context in unrecorded reflection requests.
         inline_images: Required local image snapshots on the selected direct vision route.
         required_check: An exact native verifier to run before publishing a final answer.
 
@@ -248,6 +250,18 @@ async def run_headless_darwin_turn(
         model_calls_wrapped = darwin_model_calls_metered(manager)
     if not streaming_available(manager):
         raise DarwinUnavailable("llmcore cognitive-cycle streaming surface unavailable")
+    from wairu.sessions.darwin_stream import reflection_context_enabled
+
+    supports_reflection_context = getattr(cognitive_cycle_of(manager), "supports_initial_context_in_reflection", False) is True
+    if recording is not None:
+        reflect_initial_context = recording.opening["darwin_config"].get("reflect_initial_context", False)
+    try:
+        reflect_context = reflection_context_enabled(
+            {"reflect_initial_context": reflect_initial_context} if reflect_initial_context is not None else {},
+            supported=supports_reflection_context,
+        )
+    except ValueError as exc:
+        raise DarwinUnavailable(str(exc)) from exc
     if ((initial_context or required_check is not None)
             and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
         raise DarwinUnavailable("The installed llmcore cannot carry workspace instructions into Darwin decisions")
@@ -298,6 +312,7 @@ async def run_headless_darwin_turn(
             for tool in tools
         ], **({"edit_path_correction": 1} if correct_edit_prefixes else {}),
            **({"edit_observation": 1} if observe_file_edits else {}),
+           **({"reflect_initial_context": True} if reflect_context else {}),
            **({"shared_darwin_reviews": 1} if shared_review_bytes is not None else {})})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
@@ -616,6 +631,7 @@ async def run_headless_darwin_turn(
         act_resume=act_resume,
         decision_resume=decision_resume,
         observe_resume=observe_resume,
+        reflect_initial_context=reflect_context,
     )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:

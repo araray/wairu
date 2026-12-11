@@ -6,7 +6,7 @@ import inspect
 from wairu.sessions.journal import contract_digest
 
 
-def participant_engine(client, name, *, replayable=False):
+def participant_engine(client, name, *, replayable=False, reflect_initial_context=None):
     if name == "lite":
         return None
     if name != "darwin":
@@ -14,17 +14,35 @@ def participant_engine(client, name, *, replayable=False):
     describe = getattr(client, "describe_hosted_advice_engine", None)
     if not callable(describe) or not callable(getattr(client, "run_hosted_advice_engine", None)):
         raise ValueError("The installed llmcore does not support host-governed Darwin advice.")
+    from wairu.sessions.darwin_stream import reflection_context_enabled
+
+    parameters = inspect.signature(describe).parameters
+    if reflect_initial_context is None:
+        config = getattr(client, "config", {}) or {}
+        settings = config.get("wairu", {}).get("darwin", {})
+    else:
+        settings = {"reflect_initial_context": reflect_initial_context}
+    options = {}
+    if reflection_context_enabled(settings, supported="reflect_initial_context" in parameters):
+        options["reflect_initial_context"] = True
     if replayable:
-        if "replayable" not in inspect.signature(describe).parameters:
+        if "replayable" not in parameters:
             raise ValueError("Install an llmcore build with replayable Darwin advice.")
-        return describe(name, replayable=True)
-    return describe(name)
+        options["replayable"] = True
+    return describe(name, **options)
 
 
 async def run_darwin_advice(client, descriptor, question, seat, brief, system, limits, request, phase_event):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused, AdviceModelReply
 
-    if participant_engine(client, "darwin", replayable=descriptor.get("recovery") == "phase_prefix") != descriptor:
+    try:
+        admitted = participant_engine(
+            client, "darwin", replayable=descriptor.get("recovery") == "phase_prefix",
+            reflect_initial_context=descriptor.get("reflect_initial_context", False),
+        )
+    except ValueError:
+        return "engine_changed", ""
+    if admitted != descriptor:
         return "engine_changed", ""
     attempts = 0
 

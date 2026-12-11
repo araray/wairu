@@ -34,6 +34,7 @@ from wairu.sessions.darwin_stream import (
     DarwinStop,
     cognitive_cycle_of,
     darwin_model_calls_metered,
+    reflection_context_enabled,
     supports_native_decision_stream,
 )
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
@@ -133,6 +134,9 @@ async def start_recorded_darwin(
             raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
         darwin_config[name] = enabled
     cycle = cognitive_cycle_of(manager)
+    darwin_config["reflect_initial_context"] = reflection_context_enabled(
+        cfg, supported=getattr(cycle, "supports_initial_context_in_reflection", False) is True,
+    )
     observes_edits = all(getattr(cycle, capability, False) is True for capability in (
         "supports_act_resume", "supports_native_decision_resume", "supports_observe_resume",
     ))

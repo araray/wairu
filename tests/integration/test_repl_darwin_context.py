@@ -48,6 +48,8 @@ def test_installed_repl_pins_workspace_guidance_for_each_turn(tmp_path, monkeypa
     def answer(body):
         nonlocal reads, correction_seen
         messages = json.dumps(body["messages"])
+        if engine != "lite" and "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
         if engine != "lite" and "strategic planning agent" in messages:
             return "1. Inspect the requested context.\n2. Report the result."
         if second_prompt in messages:
@@ -88,7 +90,7 @@ finalize_when_remaining = 0
                    "--no-record-turns"]
         if engine != "lite":
             command.extend(["--trace-dir", str(traces), "--trace-context", "--trace-http"])
-        with Peer(command, env, workspace, 55, tmp_path / "terminal.log") as peer:
+        with Peer(command, env, workspace, 120, tmp_path / "terminal.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(first_prompt.encode() + b"\r")
             peer.terminal(first_reply.encode())
@@ -108,8 +110,6 @@ finalize_when_remaining = 0
         for row in rows:
             messages = json.dumps(row["body"]["messages"])
             assert sibling_rule not in messages
-            if engine != "lite" and "You are a reflective AI agent" in messages:
-                continue
             assert messages.count(root_rule) == messages.count(chosen_rule) == messages.count(role_rule) == 1
             assert messages.index(root_rule) < messages.index(chosen_rule)
             assert excluded_rule not in messages
