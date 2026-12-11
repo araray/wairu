@@ -1752,7 +1752,7 @@ async def interactive_council_client(session, seats):
     """Borrow the chat client, or open a separate client when chat is unconfigured."""
     from llmcore.exceptions import InitializationError
 
-    from wairu.credentials import provider_startup_error
+    from wairu.credentials import provider_dependency_failure, provider_startup_error
 
     if session._llmcore is not None:
         return session._llmcore
@@ -1763,6 +1763,8 @@ async def interactive_council_client(session, seats):
         return await session._build_route_client(first.provider, first.model)
     except InitializationError as exc:
         if exc.stage == "providers":
+            if dependency := provider_dependency_failure(exc):
+                raise dependency from None
             raise await asyncio.to_thread(provider_startup_error, session, first.provider) from None
         raise ValueError("Could not initialize the council model client. Check the active profile.") from None
     except Exception as exc:

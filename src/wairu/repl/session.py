@@ -336,6 +336,7 @@ class REPLSession:
         self._launch_provider_default = launch_provider_default
         self._restore_session_route = restore_session_route
         self.startup_route_notice = ""
+        self.startup_provider_dependency = None
         # F5 smart router: built in initialize() from [wairu.router] +
         # [wairu.model_tiers]; None until then (or on any build failure).
         self._router: Optional[Any] = None
@@ -5176,11 +5177,13 @@ class REPLSession:
             self.startup_route_notice = "Could not load llmcore. Check the Wairu installation."
             self._llmcore = None
         except Exception as e:
+            from wairu.credentials import provider_dependency_failure
             from wairu.provider_status import provider_startup_issue
 
             logger.warning("Failed to initialize LLMCore (%s)", type(e).__name__)
             self._llmcore = None
-            issue = await asyncio.to_thread(provider_startup_issue, self, bootstrap["provider"])
+            self.startup_provider_dependency = provider_dependency_failure(e)
+            issue = await asyncio.to_thread(provider_startup_issue, self, bootstrap["provider"], e)
             self.startup_route_notice = " ".join(filter(None, (self.startup_route_notice, issue)))
 
     async def _apply_session_route(self) -> bool:

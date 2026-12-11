@@ -9,6 +9,8 @@ from wairu.credentials import (
     NEEDS_PROVIDER_KEY,
     CredentialError,
     provider_credential_env,
+    provider_dependency_failure,
+    provider_dependency_issue,
     provider_instance_name,
     provider_inventory,
 )
@@ -27,8 +29,10 @@ def _route(provider, model):
     return {"provider": provider, "model": _model_id(model)} if provider else None
 
 
-def provider_startup_issue(session, provider: str | None) -> str:
-    """Explain a local bootstrap failure using configuration metadata only."""
+def provider_startup_issue(session, provider: str | None, failure: BaseException) -> str:
+    """Explain a local bootstrap failure without exposing raw provider errors."""
+    if dependency := provider_dependency_failure(failure):
+        return str(dependency)
     try:
         from llmcore.providers.manager import PROVIDER_MAP
     except ImportError:
@@ -51,6 +55,18 @@ def provider_startup_issue(session, provider: str | None) -> str:
         export = f" or export {variable} before starting Wairu" if variable else ""
         return f"{name} needs a usable API key. Use /auth add {name}{export}."
     return f"Could not start {name} (key source: {source or 'unknown'}). {status_hint}"
+
+
+def session_provider_dependency_issue(session, name):
+    """Read a known dependency failure for the active profile."""
+    client = getattr(session, "_llmcore", None)
+    if client is not None:
+        if name not in client.get_available_providers():
+            return provider_dependency_issue(client, name)
+    elif dependency := getattr(session, "startup_provider_dependency", None):
+        if dependency.dependency.get("provider") == name:
+            return dependency
+    return None
 
 
 def _loaded_providers(session):
@@ -150,6 +166,7 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
             if route and route["provider"] == name:
                 model = route["model"]
         pending_info = settings.get("pending_gateway_settings") or pending.get(name)
+        dependency = session_provider_dependency_issue(session, name) if loaded is not None and name not in loaded else None
         rows.append({
             "instance": name,
             "configured": None if config_error else name in configured,
@@ -162,6 +179,8 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
             "model": model,
             "model_card": _model_card(name, adapter, model, adapter_class),
             "catalog": catalog_status(session, name) if session is not None else None,
+            **({"dependency_required": dependency.dependency, "dependency_detail": str(dependency)}
+               if dependency else {}),
             **({"pending_gateway_settings": pending_info}
                if loaded is not None and pending_info else {}),
         })
@@ -216,6 +235,8 @@ def provider_status_rows(view: dict) -> list[tuple[str, str]]:
         if catalog := row.get("catalog"):
             details.append(format_catalog_status(catalog))
         rows.append((row["instance"], " · ".join(details)))
+        if dependency := row.get("dependency_detail"):
+            rows.append(("Provider dependency", dependency))
         if changes := row.get("pending_gateway_settings"):
             rows.append(("Pending reload", ", ".join(changes) + " · Use /reload"))
     rows.append(("Backend", "Authentication and reachability untested by this command"))

@@ -102,7 +102,7 @@ wairu-next -p "Apply the migration." --review-tools --output-format jsonl
 0   ok                     → use result.response
 1   error | unsettled      → if state == provider_outcome_unknown: STOP, report recovery.through_seq to the owner
 2   CLI usage error        → fix the command line (read stderr); nothing ran
-3   provider_unavailable   → report credential_required; do not loop
+3   provider_unavailable   → surface credential_required, dependency_required or the startup error
 4   invalid_response       → inspect response_validation; optionally retry once with a simpler schema
 5   approval_required      → report the workflow approval offer; wait
 6   stalled                → read tool_stop; run `trace loops --turn TURN_ID`; change approach before retrying

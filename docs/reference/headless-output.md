@@ -55,6 +55,7 @@ Early-exit objects are smaller and carry a `state` instead of `response`:
 ```jsonl
 {"turn_id": "TURN_ID", "state": "provider_outcome_unknown", "detail": "...", "recovery": {"action": "retry_provider", "through_seq": 42}}
 {"state": "provider_credentials_required", "credential_required": {"provider": "openrouter", "environment_variable": "OPENROUTER_API_KEY"}, "detail": "..."}
+{"state": "provider_dependency_missing", "dependency_required": {"provider": "review", "package": "openai", "extra": "openai"}, "detail": "..."}
 {"turn_id": "TURN_ID", "state": "paused", "pause": {"pause_seq": 57}}
 ```
 
@@ -137,7 +138,7 @@ Notes:
 | 0 | `ok` | Turn completed. | Read `response`. |
 | 1 | `error` or `unsettled` | Runtime validation error, empty prompt, turn failure, or an unsettled recorded turn. | If `unsettled`, inspect `state` and `recovery`; see [Recover a turn](../guides/recover-a-turn.md). |
 | 2 | (no frames) | CLI usage error raised before the run: unknown command or option, or a rejected flag combination (for example `--swarm` without `-p`). Nothing is printed on stdout. | Read stderr; check `wairu-next --help`. |
-| 3 | `provider_unavailable` | Provider or llmcore unavailable, including missing credentials. | Fix credentials ([Providers and secrets](../guides/providers-and-secrets.md)), then rerun or resume. |
+| 3 | `provider_unavailable` | A provider or llmcore could not start. | Inspect `state` for missing credentials or an SDK, then rerun or resume after setup. [Providers and secrets](../guides/providers-and-secrets.md) |
 | 4 | `invalid_response` | Answer failed `--response-schema` after one correction. | Inspect `response_validation`. |
 | 5 | `approval_required` | A recorded coding program needs a workflow approval. | `wairu workflow approval ...`, decide, then `--resume-turn`. |
 | 6 | `stalled` | Coding loop stopped repeated or unchanged tool work (`tool_stop`). | `wairu trace loops --turn TURN_ID`. |

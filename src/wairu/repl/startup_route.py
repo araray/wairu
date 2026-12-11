@@ -557,10 +557,10 @@ async def apply_exact_launch_route(
         client = await session._build_route_client(provider, model)
     except CredentialError as exc:
         return str(exc)
-    except Exception:
+    except Exception as failure:
         from wairu.provider_status import provider_startup_issue
 
-        return await asyncio.to_thread(provider_startup_issue, session, provider)
+        return await asyncio.to_thread(provider_startup_issue, session, provider, failure)
     try:
         route, listed_effort = await validate_launch_route(
             session, client, provider, model, effort, scope=scope, listed_effort=listed_effort,

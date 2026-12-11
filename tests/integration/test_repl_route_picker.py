@@ -194,6 +194,80 @@ async def test_startup_with_a_missing_key_names_the_provider_and_environment_var
         await session.cleanup()
 
 
+@pytest.mark.parametrize("degraded", [False, True], ids=["healthy-chat", "degraded-startup"])
+async def test_missing_sdk_is_reported_before_interactive_key_setup(tmp_path, monkeypatch, capsys, degraded):
+    from llmcore.providers import deepseek_provider
+
+    from wairu import credentials
+    from wairu.plugins.builtin.subagents import SubagentsPlugin
+    from wairu.sessions.council import Seat
+
+    fake = Script()
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="analysis" if degraded else "openai",
+                                 name="openai", adapter="openai", model="gpt-4.1-mini")
+        config.write_text(config.read_text() + "\n[providers.analysis]\ntype=\"deepseek\"\n"
+                          'default_model="deepseek-chat"\napi_key_env_var="WAIRU_MISSING_TEST_KEY"\n')
+        monkeypatch.delenv("WAIRU_MISSING_TEST_KEY", raising=False)
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+        monkeypatch.setattr(deepseek_provider, "openai_available", False)
+        key_prompt = AsyncMock(side_effect=AssertionError("Missing SDK must precede key setup"))
+        monkeypatch.setattr(credentials, "register_provider_credential", key_prompt)
+        session = REPLSession(config_path=config, enable_tui=False)
+        await session.initialize()
+        try:
+            original = current_route(session)
+            assert (session._llmcore is None) is degraded
+            if degraded:
+                assert "Provider analysis requires the openai package" in session.startup_route_notice
+            rows = {row.name: row for row in await provider_choices(session)}
+            assert rows["analysis"].credential_label == "SDK missing"
+            assert rows["analysis"].subdued and not rows["analysis"].needs_key
+            await session.process_input("/provider analysis")
+            await session.process_input("/model analysis:deepseek-chat")
+            await session.process_input("/status providers analysis")
+            assert capsys.readouterr().out.count("analysis requires the openai package") >= 3
+            assert current_route(session) == original
+            key_prompt.assert_not_awaited()
+            assert fake.requests == []
+            if not degraded:
+                with pytest.raises(credentials.ProviderStartupError, match="analysis requires the openai package"):
+                    Seat("reviewer", "analysis", "deepseek-chat").pin(session._llmcore, None)
+                workers = SubagentsPlugin()
+                workers.set_llmcore(session._llmcore)
+                with pytest.raises(credentials.ProviderStartupError, match="analysis requires the openai package"):
+                    workers.preview_member_route("analysis/deepseek-chat", None)
+                assert await session._run_cognitive_cycle("Reply with the fixture answer.") == "Wairu route verified."
+        finally:
+            await session.cleanup()
+
+
+@pytest.mark.parametrize("output_format", ["text", "json", "jsonl"])
+def test_headless_missing_provider_sdk_with_dotenv(tmp_path, monkeypatch, output_format):
+    config = setup_workspace(tmp_path, monkeypatch, "http://127.0.0.1:1", startup="analysis",
+                             name="analysis", adapter="deepseek", model="deepseek-chat")
+    monkeypatch.delenv("WAIRU_PICKER_FIXTURE_KEY")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    dotenv = tmp_path / "fixture.env"
+    dotenv.write_text("WAIRU_PICKER_FIXTURE_KEY=test-dotenv-key-must-not-leak\n")
+    dotenv.chmod(0o600)
+    result = subprocess.run([
+        sys.executable, "-B", "-c",
+        "from llmcore.providers import deepseek_provider; deepseek_provider.openai_available = False; "
+        "from wairu.cli.main import main; main()",
+        "--config", str(config), "-p", "Say hello.", "--provider", "analysis",
+        "--key-from-dotenv", str(dotenv), "WAIRU_PICKER_FIXTURE_KEY", "--output-format", output_format,
+    ], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "test-dotenv-key-must-not-leak" not in result.stdout + result.stderr
+    if output_format == "text":
+        assert "Provider analysis requires the openai package" in result.stderr
+    else:
+        payload = json.loads(result.stdout.splitlines()[-1])
+        assert payload["state"] == "provider_dependency_missing"
+        assert payload["dependency_required"] == {"provider": "analysis", "package": "openai", "extra": "openai"}
+
+
 @pytest.mark.parametrize(("record", "drift", "adapter"), [
     (False, False, "deepseek"), (True, False, "deepseek"), (True, True, "deepseek"), (True, False, "gpuai"),
 ], ids=["interactive", "recorded", "changed-destination", "gpuai-tariff"])

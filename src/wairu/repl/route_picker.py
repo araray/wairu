@@ -9,7 +9,8 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Any
 
-from wairu.credentials import NEEDS_PROVIDER_KEY
+from wairu.credentials import NEEDS_PROVIDER_KEY, provider_dependency_issue
+from wairu.provider_status import session_provider_dependency_issue
 from wairu.repl.catalog_cache import CATALOG_RATE_LABELS
 from wairu.repl.model_catalog import (
     CHAT_TYPES,
@@ -51,13 +52,16 @@ class ProviderChoice:
     credential: str
     profile_pending: bool = False
     upstream_endpoint: str | None = None
+    sdk_missing: bool = False
 
     @property
     def needs_key(self) -> bool:
-        return self.credential in NEEDS_PROVIDER_KEY
+        return not self.sdk_missing and self.credential in NEEDS_PROVIDER_KEY
 
     @property
     def credential_label(self) -> str:
+        if self.sdk_missing:
+            return "SDK missing"
         return self.credential + (" · add key" if self.needs_key else "")
 
     def __str__(self) -> str:
@@ -68,7 +72,7 @@ class ProviderChoice:
 
     @property
     def subdued(self) -> bool:
-        return self.profile_pending or self.needs_key or self.credential == "external setup"
+        return self.profile_pending or self.sdk_missing or self.needs_key or self.credential == "external setup"
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,8 @@ def current_route(session) -> RouteChoice:
 
 def _provider(llm, name):
     if name not in llm.get_available_providers():
+        if dependency := provider_dependency_issue(llm, name):
+            raise dependency
         raise ValueError("Provider is unavailable. Check its credentials with /auth or its local configuration.")
     return llm, llm.get_provider(name)
 
@@ -342,7 +348,8 @@ async def provider_choices(session, *, configured=None) -> list[ProviderChoice]:
     candidates = route_candidates(session, configured=configured)
     choices = [
         ProviderChoice(name, states.get(name, "configured"), profile_pending=name in pending,
-                       upstream_endpoint=configured.get(name, {}).get("upstream_endpoint"))
+                       upstream_endpoint=configured.get(name, {}).get("upstream_endpoint"),
+                       sdk_missing=session_provider_dependency_issue(session, name) is not None)
         for name in (*candidates, *sorted(pending.keys() - set(candidates)))
     ]
     return sorted(choices, key=lambda row: row.subdued)
@@ -403,6 +410,8 @@ async def ensure_provider_credential(session, name: str, *, detached=False) -> N
     """Only enter the hidden credential workflow when the user selects this provider."""
     from wairu.credentials import credential_states, register_provider_credential
 
+    if dependency := session_provider_dependency_issue(session, name):
+        raise dependency
     active = getattr(getattr(session, "_llmcore", None), "config", None)
     source = (await asyncio.to_thread(credential_states, session, config=active, instances=(name,))).get(name)
     if detached and source == "session key":
@@ -448,7 +457,7 @@ async def _new_client(session, provider, model):
     except Exception as exc:
         from wairu.provider_status import provider_startup_issue
 
-        raise ValueError(await asyncio.to_thread(provider_startup_issue, session, provider)) from exc
+        raise ValueError(await asyncio.to_thread(provider_startup_issue, session, provider, exc)) from None
 
 
 async def close_provider_draft(session, client) -> None:

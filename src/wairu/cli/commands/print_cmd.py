@@ -1410,6 +1410,9 @@ async def _run_headless(
     except ProviderStartupError as exc:
         if exc.requirement:
             _report_missing_headless_key(exc.requirement, output_format, stream, receipts)
+        elif exc.dependency:
+            fields = {"state": "provider_dependency_missing", "dependency_required": exc.dependency, "detail": str(exc)}
+            _report_headless_provider_failure(fields, output_format, stream, receipts)
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return EXIT_PROVIDER_UNAVAILABLE
@@ -2403,14 +2406,18 @@ def _resolve_prompt(prompt: str) -> str:
 
 
 def _report_missing_headless_key(requirement, output_format, stream, receipts):
-    detail = format_missing_provider_credential(requirement)
-    fields = {"state": "provider_credentials_required", "credential_required": requirement, "detail": detail}
+    fields = {"state": "provider_credentials_required", "credential_required": requirement,
+              "detail": format_missing_provider_credential(requirement)}
+    _report_headless_provider_failure(fields, output_format, stream, receipts)
+
+
+def _report_headless_provider_failure(fields, output_format, stream, receipts):
     if stream is not None:
-        stream.credential_failure = fields
+        stream.provider_failure = fields
     elif output_format == "json":
         print(json.dumps({**fields, **({"turn_id": receipts.id} if receipts and receipts.opened else {})}))
     else:
-        print(detail, file=sys.stderr)
+        print(fields["detail"], file=sys.stderr)
 
 
 async def _create_llmcore(
@@ -2443,6 +2450,7 @@ async def _create_llmcore(
         isolated_launch_options,
         llmcore_credential_options,
         load_launch_provider_key,
+        provider_dependency_failure,
         provider_startup_error,
         require_launch_provider_key,
     )
@@ -2483,6 +2491,8 @@ async def _create_llmcore(
     except InitializationError as exc:
         if exc.stage != "providers":
             raise
+        if dependency := provider_dependency_failure(exc):
+            raise dependency from None
         if key_from_dotenv is not None:
             raise ProviderStartupError("Unable to initialize the selected provider with its dotenv key.") from None
         raise await asyncio.to_thread(provider_startup_error, SimpleNamespace(config_path=config), provider) from None

@@ -29,11 +29,13 @@ class CredentialError(Exception):
 
 
 class ProviderStartupError(ValueError):
-    """A local model route could not start, with optional safe credential metadata."""
+    """A local model route could not start, with optional safe diagnostic metadata."""
 
-    def __init__(self, message: str, *, requirement: dict[str, str] | None = None):
+    def __init__(self, message: str, *, requirement: dict[str, str] | None = None,
+                 dependency: dict[str, str] | None = None):
         super().__init__(message)
         self.requirement = requirement
+        self.dependency = dependency
 
 
 class DetachedReviewCredentialsError(ValueError):
@@ -843,6 +845,45 @@ def format_missing_provider_credential(requirement: dict[str, str]) -> str:
     return f"{detail} Check the provider's credential source with `wairu auth list {provider}` using the same config profile."
 
 
+def provider_dependency_failure(failure: BaseException) -> ProviderStartupError | None:
+    """Read only the typed dependency metadata supported by newer llmcore builds."""
+    try:
+        from llmcore.exceptions import InitializationError, ProviderDependencyError
+    except ImportError:
+        return None
+    if isinstance(failure, InitializationError) and failure.stage == "providers":
+        failure = failure.__cause__
+    if not isinstance(failure, ProviderDependencyError):
+        return None
+    package = provider_instance_name(failure.package)
+    extra = provider_instance_name(failure.extra)
+    if not package or not extra:
+        return None
+    dependency = {"package": package, "extra": extra}
+    instance = provider_instance_name(failure.instance)
+    if instance:
+        dependency["provider"] = instance
+    subject = f"Provider {instance}" if instance else "The selected provider"
+    return ProviderStartupError(
+        f"{subject} requires the {package} package. Install llmcore's {extra} extra in Wairu's Python environment.",
+        dependency=dependency,
+    )
+
+
+def provider_dependency_issue(client: Any, provider: str) -> ProviderStartupError | None:
+    """Read the readiness recorded during client initialization, without retrying it."""
+    lookup = getattr(client, "get_provider", None)
+    if not callable(lookup):
+        return None
+    from llmcore.exceptions import ConfigError
+
+    try:
+        lookup(provider)
+    except (ConfigError, ImportError) as failure:
+        return provider_dependency_failure(failure)
+    return None
+
+
 def provider_startup_error(session: Any, provider: str | None) -> ProviderStartupError:
     """Describe a provider-stage failure using configuration metadata only."""
     instance = provider_instance_name(provider)
@@ -858,11 +899,15 @@ def provider_startup_error(session: Any, provider: str | None) -> ProviderStartu
     return ProviderStartupError(f"Could not initialize {label}. Run again with `--debug` for provider startup details.")
 
 
-def unavailable_route_credential(client: Any, provider: str) -> ProviderStartupError | None:
+def unavailable_route_error(client: Any, provider: str, failure: BaseException) -> ProviderStartupError | None:
     """Diagnose a failed direct lookup in a client that loaded other providers."""
+    if dependency := provider_dependency_failure(failure):
+        return dependency
     config = getattr(client, "config", None)
     if config is None or not callable(getattr(client, "get_available_providers", None)):
         return None
+    if dependency := provider_dependency_issue(client, provider):
+        return dependency
     requirement = missing_provider_credential(SimpleNamespace(_llmcore=client), provider, config=config)
     if requirement:
         return ProviderStartupError(format_missing_provider_credential(requirement), requirement=requirement)
