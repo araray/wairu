@@ -22,7 +22,7 @@ from pathlib import Path
 from wairu.sessions.journal import default_journal
 from wairu.sessions.tool_artifacts import RANGE_LIMIT, _private_directory, _sync_directory
 from wairu.sessions.trace_context import _select_attempt
-from wairu.sessions.trace_http import END_STATES, MAX_EXCHANGES
+from wairu.sessions.trace_http_contract import END_STATES, MAX_EXCHANGES
 
 logger = logging.getLogger(__name__)
 BODY_LIMIT = 1024 * 1024

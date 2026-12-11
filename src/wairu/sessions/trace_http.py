@@ -18,17 +18,21 @@ from wairu.sessions.trace_council_wire import (
     validate_wire_grant_scope,
     validate_wire_passages,
 )
+from wairu.sessions.trace_http_contract import END_STATES as END_STATES
+from wairu.sessions.trace_http_contract import MAX_EXCHANGES as MAX_EXCHANGES
 from wairu.sessions.trace_provider import validate_scope
-from wairu.sessions.trace_tool_catalog import WIRE_TOOL_CATALOG, format_tool_catalog, validate_tool_catalog
+from wairu.sessions.trace_tool_catalog import (
+    WIRE_TOOL_CATALOG,
+    format_tool_catalog,
+    validate_tool_catalog,
+)
 
 HTTP_KIND = "provider.transport"
 PHASES = ("request", "headers", "progress", "end", "exchange_limit")
-END_STATES = ("eof", "closed", "cancelled", "failed", "unavailable")
 _MODE = ("raw_stream", "buffered", "unavailable")
 _ENCODINGS = ("identity", "gzip", "deflate", "br", "zstd", "other")
 _ENDPOINTS = {"chat_completions": "Chat Completions", "responses": "Responses", "messages": "Messages"}
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
-MAX_EXCHANGES = 8
 _MAX_PROGRESS = 24
 _NAMES = {
     "provider_request": "request_id", "provider_attempt": "attempt_id", "http_sequence": "sequence",

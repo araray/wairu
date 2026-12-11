@@ -48,7 +48,7 @@ def _start_reaper(kind: str, root: Path, store_fd: int, descriptor: int) -> subp
                 [sys.executable, "-I", "-B", "-c", _LAUNCHER, str(package_root), kind, str(root), str(store_fd),
                  str(descriptor), str(ready_signal)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, pass_fds=(store_fd, descriptor, ready_signal),
+                cwd=root, start_new_session=True, pass_fds=(store_fd, descriptor, ready_signal),
             )
         finally:
             os.close(ready_signal)
