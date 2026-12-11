@@ -1856,7 +1856,7 @@ class REPLSession:
             workspace = str(Path.cwd().resolve())
             details = await read_live_context(self._llmcore, self.llmcore_session_id)
             native = await read_prepared_native_context(workspace, self.session_id, self.llmcore_session_id)
-            suffix = f"\nPrepared Chat Completions input · {native}" if native else ""
+            suffix = f"\nPrepared wire input · {native}" if native else ""
             if details is not None:
                 return format_context(details.model_dump()) + suffix
             if saved := await read_saved_context(workspace, self.session_id, self.llmcore_session_id):

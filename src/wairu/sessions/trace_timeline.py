@@ -931,7 +931,7 @@ def _format_route(route):
     if native := route.get("native_input"):
         from wairu.sessions.recorded_provider import format_native_input
 
-        text += f"\n      Prepared Chat Completions input · {format_native_input(native)}"
+        text += f"\n      Prepared wire input · {format_native_input(native)}"
     if http := route.get("http"):
         if http["exchanges"]:
             for exchange in http["exchanges"]:

@@ -450,7 +450,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     context = await _last_context(client, saved_id, workspace, parent)
     rows.append(("Last context", context))
     if native := await read_prepared_native_context(workspace, parent, saved_id):
-        rows.append(("Prepared Chat Completions input", native))
+        rows.append(("Prepared wire input", native))
     rows.extend(usage)
     if recovery_action:
         rows.append(recovery_action)
@@ -1781,10 +1781,10 @@ def _recorded_activity_rows(report) -> Rows:
         from wairu.sessions.recorded_provider import format_native_input
 
         latest, peak = native["latest"], native["peak_bytes"]
-        rows.append(("Prepared Chat Completions input",
+        rows.append(("Prepared wire input",
                      f"latest measured #{latest['request_sequence']} · {format_native_input(latest)} · "
                      f"{native['measured_requests']:,}/{native['total_requests']:,} requests measured"))
-        rows.append(("Peak measured native input", f"{peak['input_bytes']:,} B · request #{peak['request_sequence']}"))
+        rows.append(("Peak measured wire input", f"{peak['input_bytes']:,} B · request #{peak['request_sequence']}"))
     if decisions := report.get("interactive_compaction"):
         from wairu.sessions.headless_compaction import describe_rolling_compaction
 

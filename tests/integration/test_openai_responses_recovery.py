@@ -142,6 +142,41 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
     return env, profile
 
 
+def test_responses_reports_wire_input_with_endpoint_evidence(tmp_path):
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    capture = tmp_path / "responses.jsonl"
+    prompt = "Check the résumé fixture."
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=lambda body: "Checked.")
+    with replacement.serve(script, responses=responses_completion) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint)
+        command = ["--config", str(profile), "--provider", "openai", "--model", MODEL, "--record-turn",
+                   "--trace-file", str(capture), "--trace-http", "--output-format", "json", "-p", prompt]
+        code, expired, output, error = replacement.invoke(entry, command, env, tmp_path, 40)
+        assert code == 0 and not expired and not script.failures, error.decode(errors="replace")
+        turn_id = json.loads(output)["turn_id"]
+        code, expired, output, error = replacement.invoke(entry, ["turn", "usage", turn_id, "--json"], env, tmp_path, 20)
+        assert code == 0 and not expired, error.decode(errors="replace")
+
+    [request] = script.requests
+    assert request["path"] == "/v1/responses"
+    canonical = json.dumps({key: request["body"][key] for key in ("input", "instructions", "tools", "text")
+                            if key in request["body"]}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    report = inspect_http(inspect_trace(capture), "1")
+    [exchange] = report["exchanges"]
+    estimate = {"version": 1, "exchange": 1, "input_tokens": (len(canonical) + 3) // 4,
+                "input_bytes": len(canonical.encode("utf-8"))}
+    assert exchange["request"]["endpoint"] == "responses" and exchange["native_input"] == estimate
+    assert "HTTP 200 · Responses" in format_http(report)
+    assert "Prepared wire input" in format_http(report)
+    usage = json.loads(output)
+    assert {key: usage["native_input"]["latest"][key] for key in estimate} == estimate
+    assert "Prepared wire input" in {row["metric"] for row in usage["rows"]}
+    assert prompt not in capture.read_text()
+
+
 @pytest.mark.parametrize("scenario", ["ordinary", "resume", "second-rejection"])
 def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path, scenario):
     from llmcore.context.native_input import RESPONSES_API, measure_native_input

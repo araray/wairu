@@ -520,12 +520,13 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         measured = []
         for request in request_records:
             sequence = request["request_sequence"]
-            routes = checkpoints.get(sequence, {}).get("routes", ())
-            if routes and (estimate := routes[-1].get("native_input")):
-                measured.append({"request_sequence": sequence, **estimate})
+            for route in checkpoints.get(sequence, {}).get("routes", ()):
+                if estimate := route.get("native_input"):
+                    measured.append({"request_sequence": sequence, **estimate})
         if measured:
             detail["native_input"] = {
-                "measured_requests": len(measured), "total_requests": len(request_records),
+                "measured_requests": len({row["request_sequence"] for row in measured}),
+                "total_requests": len(request_records),
                 "latest": measured[-1], "peak_bytes": max(measured, key=lambda row: row["input_bytes"]),
             }
     if include_requests:

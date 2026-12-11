@@ -739,7 +739,7 @@ def format_context_progression(report, *, capture_state=None):
         requests = row.get("http", {}).get("requests", ())
         paired = {request["exchange"] for request in requests if "native_input" in request}
         estimates = row.get("native_inputs") or ([row["native_input"]] if "native_input" in row else [])
-        lines.extend(f"  Prepared Chat Completions input · {format_native_input(estimate)}"
+        lines.extend(f"  Prepared wire input · {format_native_input(estimate)}"
                      for estimate in estimates if estimate["exchange"] not in paired)
         if (required := row.get("required_input_tokens")) is not None:
             lines.append(f"  Preflight refused · {required:,} required · {row['available_input_tokens']:,} available")
@@ -782,7 +782,7 @@ def format_context_progression(report, *, capture_state=None):
             status = f" · HTTP {request['response_status']}" if "response_status" in request else ""
             lines.append(f"  HTTP request {request['exchange']} · {size}{status}")
             if native := format_native_input(request.get("native_input")):
-                lines.append(f"    Prepared Chat Completions input · {native}")
+                lines.append(f"    Prepared wire input · {native}")
     return "\n".join(lines)
 
 

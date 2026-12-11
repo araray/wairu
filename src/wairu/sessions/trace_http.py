@@ -268,7 +268,7 @@ def format_http(report):
         if catalog := row["request"].get(WIRE_TOOL_CATALOG):
             lines.extend(format_tool_catalog(catalog))
         if native := format_native_input(row.get("native_input")):
-            lines.append(f"  Prepared Chat Completions input · {native}")
+            lines.append(f"  Prepared wire input · {native}")
     if report["missing_observations"]:
         lines.append(f"{report['missing_observations']} missing HTTP observations")
     if report["exchange_limit"]:

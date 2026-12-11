@@ -201,7 +201,7 @@ class _ModelRequest:
         if prepared := format_prepared_context(fields.get("prepared_context", {})):
             rows.append(("Prepared input", " · ".join(prepared)))
         if native := format_native_input(fields.get("native_input")):
-            rows.append(("Prepared Chat Completions input", native))
+            rows.append(("Prepared wire input", native))
         if change := format_prepared_change(fields.get("context_change")):
             rows.append(("Prepared input change", change))
         if "exchange" in fields:

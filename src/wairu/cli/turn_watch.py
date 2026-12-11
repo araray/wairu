@@ -429,7 +429,7 @@ def format_watch_record(record):
         parts.extend(format_wire_transfer(record.get("http_transfer"), outcome=record.get("http_outcome")))
         parts.extend(format_prepared_context(record.get("prepared_context", {})))
         if native := format_native_input(record.get("native_input")):
-            parts.append(f"Prepared Chat Completions input · {native}")
+            parts.append(f"Prepared wire input · {native}")
         if change := format_prepared_change(record.get("context_change")):
             parts.append(change)
         if "request_age_us" in record:

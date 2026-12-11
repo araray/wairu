@@ -96,9 +96,9 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
         ])
         assert result.exit_code == 0 and "Checked." in result.output, (result.output, result.exception)
         if hasattr(AttemptContextPolicy, "capture_native_input"):
-            assert result.output.split("Trace closed")[0].count("Prepared Chat Completions input") == 3, result.output
+            assert result.output.split("Trace closed")[0].count("Prepared wire input") == 3, result.output
             assert "1/1 requests measured" in result.output
-            assert "Peak measured native input" in result.output
+            assert "Peak measured wire input" in result.output
         if trace_args:
             assert captures.stat().st_mode & 0o777 == 0o700
             assert "Recent traces for this conversation" in result.output
@@ -248,7 +248,7 @@ def test_trace_matches_each_retry_to_its_own_native_input(routes, observations, 
     assert prompt not in json.dumps(progress, ensure_ascii=False)
     tree = CliRunner().invoke(app, ["trace", "context", str(path), "--tree"])
     assert tree.exit_code == 0 and "HTTP 503" in tree.stdout and "HTTP 200" in tree.stdout
-    assert tree.stdout.count("Prepared Chat Completions input") == 2
+    assert tree.stdout.count("Prepared wire input") == 2
     summary = _request_evidence("run", [{"receipt": {"request_sequence": 4, "step": 0, "state": "settled"},
                                          "provider_attempts": [{**progress, "capture": "run"}]}])
     counts = summary["prepared_native_input"]
@@ -326,6 +326,7 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     sends.gzip_kimi = retain_bodies
     trace_options = ["--trace-context"] if capture_context else []
     if retain_bodies:
+        args.append("--record-turn")
         trace_options.extend(["--trace-http-bodies", "5"])
     elif capture_http:
         trace_options.append("--trace-http")
@@ -353,6 +354,12 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     assert returned["reported_model"] == "kimi-fixture-revision"
     assert returned["representation"] == "semantic_metadata"
     assert report["provider_capture"] == {"missing_observations": 0, "unavailable_calls": []}
+    if retain_bodies:
+        usage = cli(["turn", "usage", trace_on["turn_id"], "--json"])["native_input"]
+        assert usage["measured_requests"] == usage["total_requests"] == 1
+        assert failed["native_input"]["input_bytes"] > returned["native_input"]["input_bytes"]
+        for field, attempt in (("peak_bytes", failed), ("latest", returned)):
+            assert {key: usage[field][key] for key in attempt["native_input"]} == attempt["native_input"]
     matches = cli(["trace", "find", str(path), "--where", "rate-limits"])
     [match] = matches["matches"]
     assert match["attempt"] == 1 and match["fields"]["instance"]["value"] == "deepseek"

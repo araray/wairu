@@ -1266,7 +1266,7 @@ def turn_attempt_rows(report):
                 if timing := format_client_timing(route):
                     rows.append(("Observed client timing", " · ".join(timing)))
                 if estimate := format_native_input(route.get("native_input")):
-                    rows.append(("Prepared Chat Completions input", estimate))
+                    rows.append(("Prepared wire input", estimate))
                 if packing := route.get("context_packing"):
                     rows.extend(context_packing_rows(packing))
                 if activity := _format_route_stream_activity(route):
@@ -1585,7 +1585,7 @@ def provider_outcome_lines(observed):
         if timing := format_client_timing(route):
             yield "Observed client timing · " + " · ".join(timing)
         if estimate := format_native_input(route.get("native_input")):
-            yield f"Prepared Chat Completions input · {estimate}"
+            yield f"Prepared wire input · {estimate}"
         if "http" in route:
             yield format_wire(route["http"], transfers=route.get("http_transfers", ()))
         if activity := _format_route_stream_activity(route):
@@ -1605,7 +1605,7 @@ def provider_diagnostic_lines(summary):
         if timing := format_client_timing(route):
             yield "  Observed client timing · " + " · ".join(timing)
         if estimate := format_native_input(route.get("native_input")):
-            yield f"  Prepared Chat Completions input · {estimate}"
+            yield f"  Prepared wire input · {estimate}"
         if "http" in route:
             yield "  " + format_wire(route["http"], transfers=route.get("http_transfers", ()))
         if activity := _format_route_stream_activity(route):

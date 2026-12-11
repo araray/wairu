@@ -1449,7 +1449,7 @@ def format_trace(summary: dict) -> str:
         if details:
             lines.append("  " + " · ".join(details))
         if native := format_native_input(attempt.get("native_input")):
-            lines.append(f"  Prepared Chat Completions input · {native}")
+            lines.append(f"  Prepared wire input · {native}")
         if "required_input_tokens" in attempt:
             label = {
                 "history_handoff": "History handoff", "request_guidance": "Workspace guidance",
