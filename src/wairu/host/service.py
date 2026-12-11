@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import sqlite3
 from base64 import b64encode
@@ -109,6 +110,8 @@ from wairu.sessions.turn_pausing import pause_darwin_turn, pause_headless_turn, 
 from wairu.sessions.turn_steering import attached_steering_at, queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
 from wairu.sessions.user_questions import darwin_question_scope, question_status, resolve_question
+
+logger = logging.getLogger(__name__)
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
          "session.transcript.snapshot",
@@ -260,6 +263,12 @@ class HostService:
             raise HostError("unavailable", "The workspace journal is unavailable") from exc
         except ValueError as exc:
             raise HostError("rejected", "The recorded state refused the requested operation") from exc
+        except Exception as exc:
+            # A control may already have committed. Its caller must recover the receipt.
+            if method in _CONTROL or method not in self.capabilities:
+                raise
+            logger.error("Host inspection %s failed (%s)", method, type(exc).__name__)
+            raise HostError("internal_error", "The host could not complete this inspection") from None
 
     def _dispatch(self, method, params):
         match method:

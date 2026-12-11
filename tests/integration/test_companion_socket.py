@@ -134,6 +134,37 @@ async def test_socket_reconnect_preserves_scope_and_survives_host_death(tmp_path
         assert not endpoint.exists()
 
 
+async def test_failed_inspection_returns_an_error_and_keeps_the_socket_open(tmp_path):
+    source = """
+from wairu.cli.main import main
+from wairu.host.service import HostService
+
+dispatch = HostService._dispatch
+
+def fail(self, method, params):
+    if method in ("swarm.tree", "swarm.stop"):
+        raise TypeError("private fixture diagnostic")
+    return dispatch(self, method, params)
+
+HostService._dispatch = fail
+main()
+"""
+    command = [sys.executable, "-c", source, "host"]
+    batch = uuid4().hex
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(tmp_path, tmp_path, endpoint, command=command) as process:
+            async with ready_socket(process, endpoint, tmp_path) as client:
+                with pytest.raises(HostError) as failure:
+                    await client.call("swarm.tree", batch_id=batch)
+                assert failure.value.error == {
+                    "code": "internal_error", "message": "The host could not complete this inspection",
+                }
+                assert await client.call("session.list") == {"streams": []}
+                with pytest.raises(HostConnectionError):
+                    await client.call("swarm.stop", batch_id=batch, member=1, generation=1)
+
+
 @pytest.mark.parametrize("nested", [False, True], ids=["standard-path", "long-path"])
 def test_socket_refuses_to_replace_an_unrelated_path(tmp_path, nested):
     with TemporaryDirectory(prefix="wairu-sock-") as directory:
