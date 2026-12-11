@@ -29,10 +29,24 @@ def _route(provider, model):
     return {"provider": provider, "model": _model_id(model)} if provider else None
 
 
+def storage_startup_issue(failure: BaseException) -> str | None:
+    """Describe storage initialization failures without exposing backend settings."""
+    try:
+        from llmcore.exceptions import InitializationError
+    except ImportError:
+        return None
+
+    if isinstance(failure, InitializationError) and failure.stage == "storage":
+        return "Could not initialize storage. Check the configured session and vector backends and their dependencies."
+    return None
+
+
 def provider_startup_issue(session, provider: str | None, failure: BaseException) -> str:
     """Explain a local bootstrap failure without exposing raw provider errors."""
     if dependency := provider_dependency_failure(failure):
         return str(dependency)
+    if storage := storage_startup_issue(failure):
+        return storage
     try:
         from llmcore.providers.manager import PROVIDER_MAP
     except ImportError:

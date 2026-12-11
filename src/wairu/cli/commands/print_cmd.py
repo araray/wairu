@@ -1425,6 +1425,11 @@ async def _run_headless(
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_PROVIDER_UNAVAILABLE
     except Exception as exc:
+        from wairu.provider_status import storage_startup_issue
+
+        if detail := storage_startup_issue(exc):
+            _report_headless_provider_failure({"state": "storage_unavailable", "detail": detail}, output_format, stream, receipts)
+            return EXIT_PROVIDER_UNAVAILABLE
         llmcore, startup_error = None, exc
     if llmcore is None:
         if key_from_dotenv is not None:

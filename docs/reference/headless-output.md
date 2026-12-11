@@ -56,11 +56,13 @@ Early-exit objects are smaller and carry a `state` instead of `response`:
 {"turn_id": "TURN_ID", "state": "provider_outcome_unknown", "detail": "...", "recovery": {"action": "retry_provider", "through_seq": 42}}
 {"state": "provider_credentials_required", "credential_required": {"provider": "openrouter", "environment_variable": "OPENROUTER_API_KEY"}, "detail": "..."}
 {"state": "provider_dependency_missing", "dependency_required": {"provider": "review", "package": "openai", "extra": "openai"}, "detail": "..."}
+{"state": "storage_unavailable", "detail": "Could not initialize storage. Check the configured session and vector backends and their dependencies."}
 {"turn_id": "TURN_ID", "state": "paused", "pause": {"pause_seq": 57}}
 ```
 
 The values above are placeholders. Always branch on the exit code first,
-then on `state`.
+then on `state`. `storage_unavailable` uses exit 3 and means llmcore could
+not open the configured storage before provider startup.
 
 ## `jsonl`: the frame stream
 

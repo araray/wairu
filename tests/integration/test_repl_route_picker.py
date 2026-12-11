@@ -268,6 +268,33 @@ def test_headless_missing_provider_sdk_with_dotenv(tmp_path, monkeypatch, output
         assert payload["dependency_required"] == {"provider": "analysis", "package": "openai", "extra": "openai"}
 
 
+@pytest.mark.parametrize("surface", ["classic", "text", "json", "jsonl"])
+def test_explicit_storage_failure_precedes_provider_credentials(tmp_path, monkeypatch, surface):
+    config = setup_workspace(tmp_path, monkeypatch, "http://127.0.0.1:1", startup="analysis",
+                             name="analysis", adapter="deepseek", model="deepseek-chat")
+    config.write_text(config.read_text().replace('[storage.vector]\ntype=""', '[storage.vector]\ntype="chromadb"'))
+    monkeypatch.delenv("WAIRU_PICKER_FIXTURE_KEY")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    command = [
+        sys.executable, "-B", "-c",
+        "from llmcore.storage import chromadb_vector; chromadb_vector.chromadb_available = False; "
+        "from wairu.cli.main import main; main()", "--config", str(config),
+    ]
+    if surface == "classic":
+        command += ["run", "--no-tui", "--provider", "analysis", "--model", "deepseek-chat"]
+    else:
+        command += ["-p", "Say hello.", "--provider", "analysis", "--output-format", surface]
+    result = subprocess.run(command, input="/quit\n" if surface == "classic" else "", capture_output=True,
+                            text=True, timeout=30)
+    assert result.returncode == (0 if surface == "classic" else 3), result.stdout + result.stderr
+    assert "Could not initialize storage" in result.stdout + result.stderr
+    assert "needs a usable API key" not in result.stdout and "API key required for analysis" not in result.stderr
+    if surface in {"json", "jsonl"}:
+        payload = json.loads(result.stdout.splitlines()[-1])
+        assert payload["state"] == "storage_unavailable"
+        assert "credential_required" not in payload
+
+
 @pytest.mark.parametrize(("record", "drift", "adapter"), [
     (False, False, "deepseek"), (True, False, "deepseek"), (True, True, "deepseek"), (True, False, "gpuai"),
 ], ids=["interactive", "recorded", "changed-destination", "gpuai-tariff"])
