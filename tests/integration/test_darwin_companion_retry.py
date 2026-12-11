@@ -17,7 +17,8 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.host.protocol import HostError
 
 
-def test_companion_authorizes_one_matching_darwin_resend(tmp_path, monkeypatch):
+@pytest.mark.parametrize("outcome", ["settled", "unavailable"])
+def test_companion_authorizes_one_matching_darwin_resend(tmp_path, monkeypatch, outcome):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -38,7 +39,11 @@ def test_companion_authorizes_one_matching_darwin_resend(tmp_path, monkeypatch):
         if "strategic planning agent" in json.dumps(body["messages"]):
             return "1. Inspect the task.\n2. Report the result."
         decisions.append(body)
-        return drop_reply if len(decisions) == 1 else "Final Answer: The shared Darwin resend settled."
+        if len(decisions) == 1:
+            return drop_reply
+        if len(decisions) == 2 and outcome == "unavailable":
+            return replacement.HttpFailure(503, {"message": "Fixture service unavailable"})
+        return "Final Answer: The shared Darwin resend settled."
 
     provider.answer = answer
     cut_listener = """\
@@ -160,11 +165,15 @@ main()
         with Peer([entry, *args], env, workspace, 120, tmp_path / "resumed.log") as owner:
             owner.terminal(b"Enter sends")
             owner.send(b"/resume-turn\r")
-            owner.terminal(b"The shared Darwin resend settled.")
+            success = b"The shared Darwin resend settled."
+            failure = b"The authorized Darwin resend failed."
+            assert owner.terminal(success, failure) == (failure if outcome == "unavailable" else success)
             owner.send(b"/quit\r")
             owner.terminal(b"\x1b[?1049l")
             assert owner.process.wait(timeout=12) == 0
-        assert asyncio.run(inspect(host, turn))["authorization"] is None
+        finished = asyncio.run(inspect(host, turn))
+        assert finished["authorization"] is None and finished["unconfirmed_attempt"] is None
+        assert finished["state"] == ("open" if outcome == "unavailable" else "completed")
         assert asyncio.run(authorize(host, turn, at)) == authorization
         assert len(provider.requests) == 3 and len(decisions) == 2 and decisions[0] == decisions[1]
         events = json.loads(invoke(workspace, env, profile, "turn", "show", turn, "--events").stdout)
