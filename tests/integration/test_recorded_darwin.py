@@ -14,9 +14,9 @@ from tests.integration.test_repl_route_picker import Script
 CLI = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
 
 
-def invoke(workspace, env, profile, *args):
+def invoke(workspace, env, profile, *args, timeout=35):
     return subprocess.run([*CLI, "--config", str(profile), *args], cwd=workspace, env=env,
-                          capture_output=True, text=True, timeout=35)
+                          capture_output=True, text=True, timeout=timeout)
 
 
 def cut(workspace, env, profile, args, stopped, *, cli=CLI):
@@ -91,13 +91,19 @@ def test_recorded_darwin_provider_catalog_follows_the_persona(tmp_path, allowed)
     target = workspace / "datum.txt"
     trace = tmp_path / "role.trace.jsonl"
     target.write_text("private-probe-value\n")
+    rule = "Keep the headless fixture workspace within its admitted scope."
+    (workspace / "AGENTS.md").write_text(rule)
     provider = Script()
     decisions = []
+    reflections = []
 
     def answer(body):
         messages = json.dumps(body)
         if "strategic planning agent" in messages:
             return "1. Inspect the problem.\n2. Answer."
+        if "You are a reflective AI agent" in messages:
+            reflections.append(messages)
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
         schemas = [tool["function"]["name"] for tool in body.get("tools", [])]
         if allowed and not schemas:
             return "Continue to the next decision."
@@ -113,9 +119,11 @@ def test_recorded_darwin_provider_catalog_follows_the_persona(tmp_path, allowed)
         env, profile = profile_for(tmp_path, endpoint)
         profile.write_text(profile.read_text() + '\n[wairu.persona]\ndefault = "scope-fixture"\n'
                            + '[wairu.personas.scope-fixture]\ntool_allow = ' + json.dumps(allowed) + "\n")
+        with profile.open("a") as config:
+            config.write("\n[wairu.project]\nscoped_instructions = true\n")
         run = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--output-format", "json",
                      "--permission-mode", "approve-all", "--trace-file", str(trace), "--trace-http", "--trace-context",
-                     "-p", "Answer from the permitted workspace evidence.")
+                     "-p", "Answer from the permitted workspace evidence.", timeout=120)
         assert run.returncode == 0, run.stdout + run.stderr
         assert target.read_text() == "private-probe-value\n"
         result = json.loads(run.stdout)
@@ -124,6 +132,9 @@ def test_recorded_darwin_provider_catalog_follows_the_persona(tmp_path, allowed)
         assert "write_file" not in decisions[0][1]
         if allowed:
             assert "private-probe-value" in decisions[2][1]
+            assert reflections and all(text.count(rule) == 1 for text in reflections)
+        else:
+            assert not reflections
         assert provider.failures == []
     catalogs = [row["wire_tool_catalog"] for line in trace.read_text().splitlines()
                 if "wire_tool_catalog" in (row := json.loads(line))]

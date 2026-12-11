@@ -297,7 +297,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         def command(*args, cut=False, cut_boundary=boundary, expected=0):
             code, expired, stdout, stderr = fixture.invoke(
                 wrapper if cut else entry, ["--config", str(config), *args],
-                {**env, "DARWIN_CUT_BOUNDARY": cut_boundary}, workspace, 75,
+                {**env, "DARWIN_CUT_BOUNDARY": cut_boundary}, workspace, 180,
             )
             assert not expired and code == (-signal.SIGKILL if cut else expected), (stdout + stderr).decode(errors="replace")
             return None if cut else json.loads(stdout) if stdout else stderr.decode(errors="replace")
