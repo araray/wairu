@@ -83,6 +83,22 @@ async def test_missing_key_populates_live_client_after_registration(vault, sessi
     session._ensure_provider_ready.assert_awaited_once_with("kimi")
 
 
+def test_startup_failure_routes_configured_credentials_to_provider_diagnostics(vault, monkeypatch):
+    monkeypatch.setattr(credentials, "_load_provider_config", lambda session: {
+        "providers": {"openai": {"type": "openai"}},
+    })
+    session = SimpleNamespace()
+    missing = credentials.provider_startup_error(session, "openai")
+    assert missing.requirement == {"provider": "openai", "environment_variable": "OPENAI_API_KEY"}
+    assert "wairu auth add openai" in str(missing)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-startup-secret")
+    configured = credentials.provider_startup_error(session, "openai")
+    assert configured.requirement is None
+    assert "--debug" in str(configured)
+    assert "test-startup-secret" not in str(configured)
+
+
 async def test_selecting_an_environment_provider_skips_unrelated_keyring_entries(vault, session, monkeypatch):
     from wairu.repl.route_picker import ensure_provider_credential
 

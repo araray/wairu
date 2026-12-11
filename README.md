@@ -92,8 +92,10 @@ py -3.11 .\scripts\install_next.py "C:\Dev\Wairu"
 The script clones Wairu's `feature/wairu-next` branch and the `main`
 branches of Confy, Grimoire, and llmcore from GitHub. It installs all four
 checkouts in editable mode in the destination's `.venv`. Run it again to
-fast-forward existing checkouts and refresh the environment. For example,
-pass `--llmcore-extras openai,anthropic` to install those provider SDKs.
+fast-forward existing checkouts and refresh the environment. The
+`openai` extra supplies the SDK used by OpenAI, DeepSeek, and Kimi. Pass
+`--llmcore-extras openai,anthropic` to include Anthropic or
+`--llmcore-extras=` for a base install.
 
 **1. Use an existing virtual environment.** In this workspace, use
 `/av/venvs/wairu`. On other machines, choose a dedicated venv you already

@@ -76,7 +76,8 @@ def main() -> int:
     for name, branch in BRANCHES.items():
         parser.add_argument(f"--{name}-branch", default=branch, help=f"GitHub branch (default: {branch})")
     parser.add_argument("--ssh", action="store_true", help="Use GitHub SSH for the private Wairu repository")
-    parser.add_argument("--llmcore-extras", default="", help="Optional provider extras, such as openai,anthropic")
+    parser.add_argument("--llmcore-extras", default="openai",
+                        help="Comma-separated llmcore extras (default: openai, use an empty value for a base install)")
     args = parser.parse_args()
 
     if sys.version_info < (3, 11):

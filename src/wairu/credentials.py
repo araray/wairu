@@ -855,8 +855,7 @@ def provider_startup_error(session: Any, provider: str | None) -> ProviderStartu
         if instance and (requirement := missing_provider_credential(session, instance, config=config)):
             return ProviderStartupError(format_missing_provider_credential(requirement), requirement=requirement)
     label = f"provider {instance}" if instance else "the configured provider"
-    inspect = f"wairu auth list {instance}" if instance else "wairu auth list"
-    return ProviderStartupError(f"Could not initialize {label}. Check the active profile with `{inspect}`.")
+    return ProviderStartupError(f"Could not initialize {label}. Run again with `--debug` for provider startup details.")
 
 
 def unavailable_route_credential(client: Any, provider: str) -> ProviderStartupError | None:
