@@ -2943,13 +2943,13 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                 assert page["data"].startswith("second answer 81")
                 assert page["data"].encode() == self.later_bytes[page["start"]:page["end"]]
                 return "Reopened both batches from their original results. GOAL_COMPLETE"
-            if feedback(messages, "final-read"):
+            if (opened := feedback(messages, "opened-first")) or feedback(messages, "final-read"):
                 assert not feedback(messages, "archive") and not feedback(messages, "later")
                 quotes = {row.get("result_for"): row["saved_text"] for message in messages
                           if message["role"] == "assistant" for line in (message["content"] or "").splitlines()
                           if line.startswith("{") and "saved_text" in (row := json.loads(line))}
                 assert quotes["archive"] == self.first_ref
-                if opened := feedback(messages, "opened-first"):
+                if opened:
                     page = json.loads(opened[-1][1])
                     assert page["data"].startswith("original answer 42")
                     assert page["data"].encode() == self.archive_bytes[page["start"]:page["end"]]
