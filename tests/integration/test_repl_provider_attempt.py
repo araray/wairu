@@ -212,7 +212,8 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
             command.append("--no-tui")
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
 
-        with Peer(command, env, tmp_path, 22, tmp_path / "owner-retry.log") as peer:
+        owner_timeout = 55 if surface == "attached" else 22
+        with Peer(command, env, tmp_path, owner_timeout, tmp_path / "owner-retry.log") as peer:
             peer.terminal(b"wairu [owner]>" if classic else b"Enter sends")
             peer.send(b"Read fixture.py and report its answer.\r")
             peer.terminal(b"Provider read timed out.")
@@ -245,14 +246,14 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                         companion.send(f"{attempt} 0\r".encode())
                         companion.terminal(b"a positive whole number of seconds")
                         assert len(script.requests) == 2
-                        companion.send(f"{attempt} 8\r".encode())
+                        companion.send(b"\x7f8\r")
                         companion.terminal(b"8s read timeout")
                         turn.load()
                         assert turn.pending_provider_retry["sequence"] == authorization
                         updated_at = turn.tail
                         companion.send(f"{attempt} 9\r".encode())
                         companion.terminal(b"already has a different read timeout")
-                        companion.send(f"{attempt} 8\r".encode())
+                        companion.send(b"\x7f8\r")
                         companion.terminal(b"8s read timeout")
                         turn.load()
                         assert turn.tail == updated_at and len(script.requests) == 2
