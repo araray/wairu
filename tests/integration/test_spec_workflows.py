@@ -30,6 +30,7 @@ def incomplete_spec_close_fixture():
 
 @pytest.mark.parametrize("backend", ["avui", "classic"])
 def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_path, monkeypatch, backend):
+    from wairu.cli.turn_watch import format_watch_record
     from wairu.host.service import HostService
     from wairu.repl.transcript import recorded_turn_rows
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -183,6 +184,21 @@ def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_pat
         assert check["status"] == "passed"
         assert check["inputs_revision"] == check["tasks_revision"] == "matched"
         assert check["task_completion"] == verdict["task_completion"]
+
+    code, expired, output, error = fixture.invoke(
+        cli, [*flags[:2], "turn", "watch", turn.id, "--once", "--after", str(turn.tail), "--json"],
+        env, project, 30,
+    )
+    assert code == 0 and not expired, (output, error)
+    [watched] = map(json.loads, output.splitlines())
+    assert watched["type"] == "watch.state" and watched["state"] == "closed"
+    assert watched["completion"] == {
+        "required_check": {"status": "passed", "exit_code": 0,
+                           "result_sequence": turn.closed["required_check"]["result_sequence"]},
+        "spec_verification": summary,
+    }
+    assert b"verify.py" not in output and b"The verifier finished." not in output
+    assert f"Spec tasks · 1/{1 if backend == 'avui' else 2} checked · {state}" in format_watch_record(watched)
 
 
 @pytest.mark.parametrize("framework,ids", [("openspec", ("1.1", "2.1")), ("speckit", ("T001", "T002"))])

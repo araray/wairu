@@ -18,7 +18,8 @@ from wairu.sessions.live_process_usage import format_live_process_activity
 from wairu.sessions.managed_accounting import format_openrouter_reply_state
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs, recorded_job_id
 from wairu.sessions.process_usage import format_resource_usage
-from wairu.sessions.test_output import format_test_output_rows
+from wairu.sessions.required_check import REQUIRED_CHECK_ANNOTATION_STATUSES, required_check_summary
+from wairu.sessions.test_output import RUNNER_LABELS, format_test_output_rows
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
@@ -53,6 +54,36 @@ _TOOL_STAGES = {
     **dict.fromkeys(QUESTION_RESOLUTION_EVENTS, "answer_settled"),
 }
 _WATCH_TOOL_LIMIT = 24
+_CHECK_STATES = (*REQUIRED_CHECK_ANNOTATION_STATUSES, "missing", "denied", "blocked", "unconfirmed")
+
+
+def watch_completion_fields(closing):
+    """Expose settled verdicts without including commands, paths, or private text."""
+    from wairu.spec_verification import spec_completion_summary
+
+    completion = {}
+    check = closing.get("required_check")
+    if isinstance(check, dict) and check.get("status") in _CHECK_STATES:
+        summary = {"status": check["status"]}
+        for field in ("exit_code", "result_sequence"):
+            if type(value := check.get(field)) is int:
+                summary[field] = value
+        if check["status"] == "inconsistent" and isinstance(runners := check.get("test_summary_conflicts"), list):
+            supported = [runner for runner in RUNNER_LABELS if runner in runners]
+            if supported:
+                summary["test_summary_conflicts"] = supported
+        completion["required_check"] = summary
+    edits = closing.get("required_edits")
+    if isinstance(edits, dict) and edits.get("status") in ("passed", "missing"):
+        completion["required_edits"] = {"status": edits["status"], **{
+            f"{name}_count": len(rows) for name in ("edits", "missing", "unconfirmed")
+            if isinstance(rows := edits.get(name), list)
+        }}
+    if spec := spec_completion_summary(closing.get("spec_verification")):
+        if (paths := spec.pop("task_paths", None)) is not None:
+            spec["tracking_file_count"] = len(paths)
+        completion["spec_verification"] = spec
+    return {"completion": completion} if completion else {}
 
 
 def _owned_shell_job(jobs, turn_id, frame, job_id):
@@ -77,6 +108,7 @@ class _WatchFrames:
         self.budget_id = None
         self.pending_charge = False
         self.terminal = None
+        self.completion_fields = {}
         self.headless_steering = False
         self.headless_cancellation = False
         self.headless_pause = False
@@ -162,6 +194,8 @@ class _WatchFrames:
         self._track_request(kind, body, event["seq"])
         if kind in _TERMINALS:
             self.terminal = _TERMINALS[kind]
+            if kind == "turn.closed":
+                self.completion_fields = watch_completion_fields(body)
             if kind != "turn.cancelled":
                 self.frames.append({"type": kind})
         elif kind == "recovery.blocked":
@@ -324,7 +358,8 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
                 emit({**base, "type": "watch.steering", "through_seq": cursor, "commands": steering})
                 previous_steering = steering
         if observed != shown_state:
-            emit({**base, "type": "watch.state", "through_seq": cursor, "state": state})
+            completion = projection.completion_fields if state == "closed" else {}
+            emit({**base, "type": "watch.state", "through_seq": cursor, "state": state, **completion})
             shown_state = observed
         terminal = state in _TERMINALS.values()
         trace_active = trace_watch and trace_watch.poll(cursor, projection, snapshot=once, terminal=terminal)
@@ -363,7 +398,20 @@ def format_watch_record(record):
         cursor = record["resume_seq"] or record["pause_seq"] or record["at"]
         return f"Pause {record['state']} · journal #{cursor}"
     if record["type"] == "watch.state":
-        return f"Turn {record['turn_id']} · {record['state']} · through #{record['through_seq']}"
+        from wairu.spec_verification import spec_completion_notices
+
+        lines = [f"Turn {record['turn_id']} · {record['state']} · through #{record['through_seq']}"]
+        completion = record.get("completion", {})
+        if check := completion.get("required_check"):
+            lines.append(f"Required shell check {required_check_summary(check)}.")
+        if edits := completion.get("required_edits"):
+            if edits["status"] == "missing":
+                lines.append(f"Required edits missing · {edits.get('missing_count', 0)} paths.")
+            else:
+                lines.append(f"Required edits recorded · {edits.get('edits_count', 0)} paths.")
+        if spec := completion.get("spec_verification"):
+            lines.extend(spec_completion_notices(spec, show_verdict=not check or check["status"] == "passed"))
+        return plain_output("\n".join(lines))
     if record["type"] == "watch.model":
         parts = [f"#{record['attempt_at']} model checkpoint", "active turn" if record["coordinator_active"] else "idle turn"]
         if "instance" in record:

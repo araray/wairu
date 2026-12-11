@@ -231,7 +231,7 @@ def spec_completion_notices(report: dict, *, show_tasks: bool = True, show_verdi
     if show_verdict and report["status"] != "verified":
         inputs = report["inputs_revision"].replace("_", " ")
         tasks_revision = report["tasks_revision"].replace("_", " ")
-        tracker = "tracking files" if "task_paths" in report else "tasks.md"
+        tracker = "tracking files" if "task_paths" in report or "tracking_file_count" in report else "tasks.md"
         yield f"Spec completion unverified · inputs {inputs} · {tracker} {tasks_revision}."
     if (tasks := report.get("task_completion")) and (show_tasks or (tasks["required"] and tasks["status"] != "complete")):
         counts = tasks["observed"]

@@ -555,6 +555,18 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
     assert replay.returncode == recovered.returncode and json.loads(replay.stdout) == payload
     assert ledger.read_text() == "verified\n"
 
+    shown = invoke(workspace, env, profile, "turn", "show", turn)
+    assert shown.returncode == 0, shown.stderr
+    cursor = json.loads(shown.stdout)["through_seq"]
+    watched = invoke(workspace, env, profile, "turn", "watch", turn, "--once", "--after", str(cursor), "--json")
+    assert watched.returncode == 0, watched.stderr
+    [state] = map(json.loads, watched.stdout.splitlines())
+    assert state["type"] == "watch.state" and state["state"] == "closed"
+    assert state["completion"]["required_check"] == {
+        "status": "failed" if exit_code else "passed", "exit_code": exit_code,
+    }
+    assert "verify.py" not in watched.stdout and "The verifier ran." not in watched.stdout
+
 
 def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path):
     workspace = tmp_path / "checkout"

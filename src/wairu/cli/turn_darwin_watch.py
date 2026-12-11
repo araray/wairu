@@ -5,6 +5,7 @@ from __future__ import annotations
 from time import sleep
 
 from wairu.cli.turn_trace_watch import TurnTraceWatch
+from wairu.cli.turn_watch import watch_completion_fields
 from wairu.sessions.darwin_activity import DarwinWatch
 from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
@@ -40,7 +41,8 @@ def watch_darwin_turn(recording, emit, *, schema, after, once, captures, recorde
         else:
             state = "active" if coordinator.claimed() else "idle"
         if published != (writer.tail, state):
-            emit({**base, "type": "watch.state", "through_seq": writer.tail, "state": state})
+            completion = watch_completion_fields(recording.completed) if recording.completed is not None else {}
+            emit({**base, "type": "watch.state", "through_seq": writer.tail, "state": state, **completion})
             published = writer.tail, state
         terminal = not recording.pending
         trace_active = trace_watch and trace_watch.poll(writer.tail, projection, snapshot=once, terminal=terminal)
