@@ -4779,6 +4779,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
 
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_tasks import _update_task
+    from wairu.sessions.tool_inventory_receipts import read_tool_receipt
 
     first, stale, follow = (
         "Delegate the first assigned edit.",
@@ -5010,6 +5011,11 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             admit(peer, stale, number=2)
             peer.visible("agent_swarm · saved writer checkout changed", done[stale])
             wait_for_turn_close(peer)
+            [refused] = journal.streams(str(origin), "coding", limit=1)
+            [tool] = [event for event in journal.replay(str(origin), "coding", refused["id"])
+                      if event["kind"] == "tool.result"]
+            result = read_tool_receipt(journal, str(origin), tool["seq"], turn_id=refused["id"])
+            assert result["state"] == "failed" and result["error_code"] == "stale_target"
             assert len(cli("swarm", "list")) == 1 and script.writer_requests == original_requests
             (checkout / "answer.txt").write_text("value = 2\n")
             expected_head = fixture.git(checkout, "rev-parse", "HEAD").strip()
