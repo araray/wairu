@@ -3125,7 +3125,9 @@ main()
                 assert "Saved text reads restored from the prior cut · 1" in format_swarm_timeline(pending)
                 assert all(row["kind"] != "attempt.started" or row["step"] < 4 for row in pending["worker_events"])
             later.write_text("changed second answer 99\n")
-            resume = [*common, "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown"]
+            resume = [*common, "resume", batch["id"], "--generation", "2", "--member", "1"]
+            if not legacy:
+                resume.append("--retry-unknown")
         code, expired, output, error = replacement.invoke(
             entry, resume, env, workspace, 70,
         )
