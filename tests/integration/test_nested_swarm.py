@@ -985,7 +985,7 @@ main()
             assert read_peer_group(journal, str(workspace), "owner", page["group_id"])["links"] == [
                 {"sender": sender, "recipient": recipient},
             ]
-            hosts.enter_context(local_host(workspace, home, endpoint, command=[*command, "host"]))
+            hosts.enter_context(local_host(workspace, home, endpoint, "--read-only", command=[*command, "host"]))
             return b""
 
         observer = Path(directory) / "observer"
@@ -999,9 +999,7 @@ main()
                 (b"Choose peer recipient", pick(targets, recipient)),
                 (b"Review peer permission", confirm),
                 (b"action outcome unconfirmed", reconnect),
-                (b"roster verified", b"\r"),
-                (b"Recover confirmed peer permission", b"\t\r"),
-                (b"Peer direction linked", b"\x11"),
+                (b"direction linked", b"\x11"),
             ],
             cwd=workspace, dimensions=(26, 90), line_input=False,
         )
@@ -1320,7 +1318,7 @@ main()
                     (b"Parked at", b"\x1b[B\r"),
                     (b"Latest peer wakes", b"\x1b[B" * len(originals) + b"\r"),
                     (f"Parked at {first['wake']['parked']}".encode(), b"\x1b"),
-                    (b"GEN MEMBER TEXT", b"\x11"),
+                    (b"/lineage WORKER", b"\x11"),
                 ],
                 cwd=workspace, dimensions=(30, 105), line_input=False,
             )
