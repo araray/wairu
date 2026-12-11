@@ -25,8 +25,9 @@ DARWIN_EDITOR_VERSION = 6
 DARWIN_EDITOR_READER_VERSION = 7
 DARWIN_EDITOR_PATCH_VERSION = 8
 DARWIN_EDITOR_HANDOFF_VERSION = 9
+DARWIN_EDITOR_IMAGES_VERSION = 10
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
-                    DARWIN_EDITOR_HANDOFF_VERSION)
+                    DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
 SKIPPED_COORDINATION_HOOK_GUIDANCE = (
     "The operator skipped an interrupted coordination post-tool hook. Its outcome remains unknown. "
@@ -173,7 +174,7 @@ class DarwinRecording:
             if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
                 raise ValueError("Invalid recorded Darwin editor authority.")
             if body["version"] == DARWIN_EDITOR_READER_VERSION or (
-                body["version"] in (DARWIN_EDITOR_PATCH_VERSION, DARWIN_EDITOR_HANDOFF_VERSION)
+                body["version"] in (DARWIN_EDITOR_PATCH_VERSION, DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
                 and "editor_reader" in body
             ):
                 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
@@ -185,15 +186,22 @@ class DarwinRecording:
             if body["version"] == DARWIN_EDITOR_PATCH_VERSION:
                 if body.get("editor_patch") != "buffer":
                     raise ValueError("Invalid recorded Darwin grouped patch authority.")
-            elif body["version"] == DARWIN_EDITOR_HANDOFF_VERSION:
-                if body.get("editor_handoff") not in ("manual", "versioned") or (
-                    "editor_patch" in body and body["editor_patch"] != "handoff"
+            elif body["version"] in (DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION):
+                handoff = body["version"] == DARWIN_EDITOR_HANDOFF_VERSION or "editor_handoff" in body
+                if (handoff and body.get("editor_handoff") not in ("manual", "versioned")) or (
+                    "editor_patch" in body and body["editor_patch"] != ("handoff" if handoff else "buffer")
                 ):
                     raise ValueError("Invalid recorded Darwin editor handoff authority.")
             elif "editor_patch" in body:
                 raise ValueError("Unexpected grouped patch in a Darwin recording.")
-            if body["version"] != DARWIN_EDITOR_HANDOFF_VERSION and "editor_handoff" in body:
+            if body["version"] not in (DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION) and "editor_handoff" in body:
                 raise ValueError("Unexpected editor handoff in a Darwin recording.")
+            if body["version"] == DARWIN_EDITOR_IMAGES_VERSION:
+                from wairu.sessions.darwin_editor_images import validate_editor_images
+
+                validate_editor_images(body.get("editor_images"))
+            elif "editor_images" in body:
+                raise ValueError("Unexpected editor images in a Darwin recording.")
             if body["version"] == schema_version or (editor and "response_contract" in body):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
             elif "response_contract" in body:
@@ -303,13 +311,26 @@ class DarwinRecording:
         self._apply(sequence, kind, body)
 
     async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1,
-                   dialogue_scope: tuple[str, str] | None = None):
+                   dialogue_scope: tuple[str, str] | None = None, inline_images=()):
+        blobs = ()
+        if inline_images:
+            from wairu.sessions.darwin_editor_images import prepare_editor_images
+
+            if version != DARWIN_EDITOR_IMAGES_VERSION or self.writer.category != INTERACTIVE_DARWIN_RECORDING:
+                raise ValueError("Editor images require a recorded Darwin ACP session.")
+            manifest, blobs = await asyncio.to_thread(prepare_editor_images, inline_images)
+            body = {**body, "editor_images": manifest}
+
         def require_idle(db):
             from wairu.sessions.coding_receipts import require_current_dialogue, require_idle_recorded_conversation
 
             require_idle_recorded_conversation(db, self.writer.workspace, self.writer.parent)
             if dialogue_scope is not None:
                 require_current_dialogue(db, self.writer.workspace, self.writer.parent, *dialogue_scope)
+            if blobs:
+                from wairu.sessions.darwin_editor_images import insert_editor_images
+
+                insert_editor_images(db, self.writer.id, blobs)
 
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
@@ -408,6 +429,8 @@ class DarwinRecording:
                 "started", "interrupted", "unconfirmed",
             ) else None,
             "pending_verifier": self.extra.get("pending_verifier", False),
+            **({"editor_images": {"count": len(images), "bytes": sum(item["bytes"] for item in images)}}
+               if (images := self.opening.get("editor_images")) else {}),
             **({"response_schema_sha256": self.response_contract.schema.digest} if self.response_contract is not None else {}),
             **({"response_repair_reason": repair["reason"]} if (repair := self.extra.get("response_repair")) else {}),
             **({"response_repair_format": "json_schema"}

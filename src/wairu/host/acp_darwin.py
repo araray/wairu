@@ -7,6 +7,7 @@ from acp import RequestError
 from acp.schema import LoadSessionResponse, PromptResponse
 
 from wairu.host.acp import _TURN_ID, EditorTurn, WairuAcp, _invalid, _tool_id
+from wairu.host.acp_prompt import prepare_attachments, prompt_caption
 from wairu.host.job_access import plain_output
 from wairu.repl.command_input import is_credential_command
 from wairu.repl.darwin_recovery import resume_recorded_darwin
@@ -163,9 +164,10 @@ class DarwinAcp(WairuAcp):
     async def prompt(self, session_id, prompt, **kwargs):
         if self.closing or session_id not in self.sessions or session_id in self.active:
             raise _invalid("Load or create an idle Darwin editor session before prompting")
-        if not prompt or any(item.type != "text" for item in prompt):
-            raise _invalid("This Darwin ACP profile accepts text prompts")
-        text = "\n".join(item.text for item in prompt)
+        try:
+            text, attachments = prompt_caption(prompt)
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
         if is_credential_command(text):
             raise _invalid("Manage provider keys in a local Wairu terminal with /auth.")
         schema = None
@@ -177,6 +179,8 @@ class DarwinAcp(WairuAcp):
             raise _invalid(str(exc)) from exc
         fields = text.split()
         command = fields[0] if fields[0].startswith("/") else "/resume" if fields == ["resume"] else None
+        if command and attachments:
+            raise _invalid("Send ACP commands separately from prompts with attachments")
         if command and (command[1:] not in self.commands or schema is not None):
             raise _invalid("Choose /recovery, /resume, /retry-provider TURN_ID NUMBER or /status providers. "
                            "Schemas belong to fresh prompts.")
@@ -205,8 +209,15 @@ class DarwinAcp(WairuAcp):
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
             if not command and turn and turn.pending:
                 raise _invalid("A Darwin turn is pending. Use /recovery or /resume before starting another prompt.")
+            images, model_prompt = (), None
+            if attachments:
+                try:
+                    images, model_prompt = await asyncio.to_thread(prepare_attachments, prompt, self.workspace, text)
+                except ValueError as exc:
+                    raise _invalid(str(exc)) from exc
             if not bridge.cancel_id:
-                operation = self._execute(bridge, text, schema, turn if command else None, attempt)
+                operation = self._execute(bridge, text, schema, turn if command else None, attempt,
+                                          images=images, model_prompt=model_prompt)
                 bridge.operation = asyncio.create_task(operation)
                 try:
                     await bridge.operation
@@ -225,7 +236,7 @@ class DarwinAcp(WairuAcp):
         finally:
             self.active.pop(session_id, None)
 
-    async def _execute(self, bridge, text, schema, recording, attempt):
+    async def _execute(self, bridge, text, schema, recording, attempt, *, images, model_prompt):
         if recording:
             bridge.recording = recording
             if recording.completed is not None and attempt is None:
@@ -241,7 +252,9 @@ class DarwinAcp(WairuAcp):
             if recording:
                 bridge.response = await resume_recorded_darwin(session, recording, retry_provider_at=attempt)
             else:
-                await session._chat(text)
+                if images:
+                    session.check_draft_image_route(text)
+                await session._chat(text, draft_images=images, model_prompt=model_prompt)
         finally:
             session.attach_ui(None)
             await session.cleanup()

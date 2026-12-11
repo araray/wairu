@@ -1542,6 +1542,14 @@ class REPLSession:
             display_error("Could not persist the paused queue. Inspect it with /queue.")
 
     def _require_draft_image_route(self, route):
+        if self.active_engine == "darwin" and getattr(self._ui, "requires_recorded_darwin", False) is True:
+            from wairu.sessions.handoff_images import require_vision_model
+
+            if self._llmcore is None:
+                raise ValueError("Select a direct vision model for image attachments")
+            require_vision_model(self._llmcore, route.provider if route else self.provider,
+                                 route.model if route else self.model)
+            return
         if self.active_engine != "lite" or self._tool_dispatcher is None or self._recorded_budget is not None:
             raise ValueError("Use a direct Lite vision route to send images")
         self._tool_dispatcher.require_attachment_route(
@@ -3010,8 +3018,10 @@ class REPLSession:
         classic_images = not draft_images and submission is None and self._has_classic_images()
         if classic_images:
             draft_images = self.staged_images
+        editor_darwin = getattr(self._ui, "requires_recorded_darwin", False) is True and self.active_engine == "darwin"
         structured_darwin = self.response_schema is not None and self.active_engine == "darwin"
-        if structured_darwin and (not self.can_admit_response_schema("darwin") or draft_images or spec_workflow_scope is not None):
+        if structured_darwin and (not self.can_admit_response_schema("darwin") or (draft_images and not editor_darwin)
+                                  or spec_workflow_scope is not None):
             return _UnavailableReply("A Darwin response schema requires a recorded text turn.")
         if draft_images:
             self._require_draft_image_route(route)
@@ -3029,11 +3039,12 @@ class REPLSession:
                 return _UnavailableReply(f"Could not prepare workspace guidance. {exc}")
             request_guidance = snapshot["text"] or None
         darwin_response = None
-        if not self._record_coding_turns and not draft_images and spec_workflow_scope is None:
+        if not self._record_coding_turns and (not draft_images or editor_darwin) and spec_workflow_scope is None:
             with self._one_turn_swarm() if swarm_task and self._recorded_darwin_swarm() else nullcontext():
                 darwin_response = await self._maybe_run_darwin_turn(
                     task, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
                     **({"display_prompt": user_message} if task != user_message else {}),
+                    **({"inline_images": draft_images} if draft_images else {}),
                 )
         if darwin_response is not None:
             if structured_darwin or isinstance(darwin_response, _UnavailableReply):
@@ -3899,7 +3910,7 @@ class REPLSession:
 
     async def _maybe_run_darwin_turn(
         self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
-        display_prompt: str | None = None,
+        display_prompt: str | None = None, inline_images=(),
     ) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
@@ -3955,6 +3966,7 @@ class REPLSession:
         return await self._run_darwin_turn(
             message, manager, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
+            **({"inline_images": inline_images} if inline_images else {}),
         )
 
     async def _moderate_darwin_input(self, message: str) -> Optional[str]:
@@ -4082,7 +4094,7 @@ class REPLSession:
 
     async def _run_darwin_turn(
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
-        display_prompt: str | None = None,
+        display_prompt: str | None = None, inline_images=(),
     ) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
@@ -4181,6 +4193,7 @@ class REPLSession:
                         "skip_validation": skip_validation, "synthesis_on_progress_stall": stall_synthesis,
                     },
                     display_prompt=display_prompt,
+                    **({"inline_images": inline_images} if inline_images else {}),
                 )
             except UnsettledTurn:
                 raise

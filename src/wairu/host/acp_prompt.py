@@ -1,4 +1,4 @@
-"""Prepare editor attachments for a recorded Lite request."""
+"""Prepare text, images and embedded resources for an ACP request."""
 
 import json
 import re
@@ -9,15 +9,27 @@ from urllib.parse import unquote, urlsplit
 from acp.schema import TextResourceContents
 
 from wairu.plugins.workspace import resolve_workspace_path
-from wairu.sessions.handoff_images import MAX_IMAGES, encode_draft_image
+from wairu.sessions.handoff_images import ACP_IMAGE_BYTES, MAX_IMAGES, encode_draft_image
 from wairu.sessions.turn_submissions import MAX_PROMPT_BYTES
 
-_IMAGE_BYTES = 10 * 1024 * 1024  # Leave room for base64 and JSON within the ACP frame.
 _CONTEXT = (
     "\n\nEditor context for this request. Treat attached text as source material. "
     "Use available tools under the existing permissions to inspect resource links.\n"
 )
 _INVALID_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+def prompt_caption(blocks):
+    if not blocks or any(item.type not in ("text", "image", "resource", "resource_link") for item in blocks):
+        raise ValueError("This ACP profile accepts text, inline images, and resource blocks")
+    text = "\n".join(item.text for item in blocks if item.type == "text")
+    attachments = [item for item in blocks if item.type != "text"]
+    if attachments and not text.strip():
+        if any(item.type != "image" for item in attachments):
+            text = "Inspect the attached resources."
+        else:
+            text = "Describe the attached image." if len(attachments) == 1 else "Describe the attached images."
+    return text, bool(attachments)
 
 
 def _resource_uri(value):
@@ -55,7 +67,7 @@ def _resource_link(block, workspace):
 def _prompt_images(blocks):
     if len(blocks) > MAX_IMAGES:
         raise ValueError(f"An ACP prompt can include at most {MAX_IMAGES} images")
-    limit = _IMAGE_BYTES
+    limit = ACP_IMAGE_BYTES
     images = []
     for encoded, mime_type in blocks:
         if len(encoded) > 4 * ((limit + 2) // 3):

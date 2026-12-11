@@ -25,6 +25,7 @@ from wairu.sessions.darwin_read_observation import read_observation_limit
 from wairu.sessions.darwin_recording import (
     DARWIN_COORDINATION_HOOK_VERSION,
     DARWIN_EDITOR_HANDOFF_VERSION,
+    DARWIN_EDITOR_IMAGES_VERSION,
     DARWIN_EDITOR_PATCH_VERSION,
     DARWIN_EDITOR_READER_VERSION,
     DARWIN_EDITOR_VERSION,
@@ -128,7 +129,7 @@ def _register_coordination(session, manager, source, scope, **handler_options) -
 async def start_recorded_darwin(
     session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
-    display_prompt: str | None = None,
+    display_prompt: str | None = None, inline_images=(),
 ) -> str:
     cfg = session._wairu_config_section("darwin")
     response_contract = None
@@ -212,6 +213,12 @@ async def start_recorded_darwin(
     if ((context or verifier is not None or response_contract is not None)
             and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
         raise ValueError("The installed llmcore cannot carry saved workspace guidance into Darwin decisions.")
+    if inline_images:
+        from wairu.sessions.handoff_images import require_vision_model
+
+        if not editor:
+            raise ValueError("Use a recorded Darwin ACP session for inline images.")
+        model = require_vision_model(session._llmcore, provider, model)
     route = FlyDarwinRoute.from_client(session._llmcore, provider, model)
     if cfg.get("repl_stream_native_decisions") is True:
         if getattr(cognitive_cycle_of(manager), "supports_native_decision_resume", False) is not True:
@@ -266,6 +273,8 @@ async def start_recorded_darwin(
             )):
                 raise ValueError("The installed llmcore cannot recover recorded editor patch and handoff results.")
             version = DARWIN_EDITOR_HANDOFF_VERSION if handoff else DARWIN_EDITOR_PATCH_VERSION
+        if inline_images:
+            version = DARWIN_EDITOR_IMAGES_VERSION
         if (coordination
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
@@ -286,7 +295,8 @@ async def start_recorded_darwin(
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
             **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
             **({"editor_handoff": handoff} if handoff else {}),
-        }, route, limits.timeout_seconds if limits else None, version=version, dialogue_scope=dialogue_scope)
+        }, route, limits.timeout_seconds if limits else None, version=version, dialogue_scope=dialogue_scope,
+                             inline_images=inline_images)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
 
@@ -435,6 +445,11 @@ async def _drive(session, manager, recording, route, check) -> str:
         ) if name is not None and replay is not None)
         if trace is not None:
             await asyncio.to_thread(index_capture, recording.writer, trace.path, trace)
+        images = ()
+        if opening.get("editor_images"):
+            from wairu.sessions.darwin_editor_images import restore_editor_images
+
+            images = await asyncio.to_thread(restore_editor_images, recording)
         with session._provider_attempts.tracking():
             result = await run_headless_darwin_turn(
                 llmcore=session._llmcore, session_id=recording.session_id, prompt=opening["prompt"],
@@ -443,6 +458,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 persona_tool_allow=session._darwin_tool_allow(manager, admitted_tools=admitted_tools),
                 required_check=check, limits=limits, trace=trace, recording=recording,
                 response_contract=recording.response_contract, moderation=session._moderation_guard,
+                inline_images=images,
                 interactive=DarwinInteractiveHost(
                     manager, session._show_darwin_update, session._darwin_usage_tally,
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],

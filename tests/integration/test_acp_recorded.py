@@ -2359,7 +2359,7 @@ async def test_acp_darwin_rechecks_an_approved_buffer_and_resumes_the_original_s
         async def initialize(connection):
             init = await asyncio.wait_for(connection.initialize(protocol_version=1, client_capabilities=capabilities), 25)
             assert init.agent_capabilities.field_meta["wairu.dev/engine"] == "darwin"
-            assert init.agent_capabilities.prompt_capabilities.image is False
+            assert init.agent_capabilities.prompt_capabilities.image is True
 
         async def reopen(connection):
             await initialize(connection)
@@ -2872,6 +2872,204 @@ async def test_acp_darwin_editor_handoff_preserves_its_exact_offer(tmp_path, cas
         assert effect["state"] == ("failed" if conflict else "succeeded")
         assert effect["recovered"] is not conflict
         assert PatchUndo(journal, project).latest() is None
+
+
+@pytest.mark.parametrize("with_images", (False, True), ids=("embedded-text", "mixed-media"))
+async def test_acp_darwin_recovers_exact_attachment_context(tmp_path, with_images):
+    from base64 import b64decode
+
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_recording import find_darwin_recording
+
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "source file.txt"
+    target.write_text("disk version\n")
+    caption = "Compare the editor source with the numbered file."
+    snapshot = "EDITOR_SNAPSHOT = 'Café'\r\nversion = 1\n"
+    final = {"finding": "Recovered the original attachment context."}
+    document = {"type": "object", "properties": {"finding": {"type": "string"}}, "required": ["finding"]}
+    origin = "memory://editor/snapshot"
+    blocks = [
+        schema.TextContentBlock(text=caption),
+        schema.ResourceContentBlock(name="Source", uri=target.as_uri() + "#L2"),
+        schema.EmbeddedResourceContentBlock(resource=schema.TextResourceContents(
+            uri=origin, mime_type="text/plain", text=snapshot,
+        )),
+    ]
+    expected_images = []
+    if with_images:
+        gif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        blocks.extend([
+            schema.ImageContentBlock(data=QUEUED_IMAGE, mime_type="image/png", uri="https://unused.invalid/image"),
+            schema.EmbeddedResourceContentBlock(resource=schema.BlobResourceContents(
+                uri="memory://editor/clip", blob=gif,
+            )),
+        ])
+        expected_images = [f"data:image/png;base64,{QUEUED_IMAGE}", f"data:image/gif;base64,{gif}"]
+    remote_attempt, release = Event(), Event()
+    wire = []
+    did_read = False
+    followup = "Give a fresh text-only reply for the editor."
+    fixture = Script()
+
+    def missing_reply():
+        remote_attempt.set()
+        release.wait(timeout=120)
+        return None
+
+    def answer(body):
+        nonlocal did_read
+        wire.append(body)
+        messages = json.dumps(body["messages"], ensure_ascii=False)
+        images = [part["image_url"]["url"] for message in body["messages"]
+                  if isinstance(message["content"], list)
+                  for part in message["content"] if part["type"] == "image_url"]
+        if followup in messages:
+            assert not images and "EDITOR_SNAPSHOT" not in messages
+            if "strategic planning agent" in messages:
+                return "1. Answer the new prompt."
+            return "Final Answer: The fresh prompt is text only."
+        assert images == expected_images
+        assert "EDITOR_SNAPSHOT" in messages and "Café" in messages and "source file.txt" in messages
+        assert "unused.invalid" not in messages
+        if len(wire) == 1:
+            return missing_reply
+        if "strategic planning agent" in messages:
+            return "1. Read the source.\n2. Compare the prepared evidence."
+        if not did_read:
+            did_read = True
+            return "read-source", "read_file_lines", {"path": target.name, "limit": 1}
+        return "Final Answer: " + json.dumps(final)
+
+    fixture.answer = answer
+    model = "gpt-4.1-mini" if with_images else "gpt-3.5-turbo"
+    with replacement.serve(fixture) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(
+            profile.read_text().replace(replacement.MODEL, model)
+            .replace('default_provider="deepseek"', 'default_provider="openai"')
+            .replace('[providers.deepseek]', '[providers.openai]\ntransport="httpx"')
+            .replace('thinking="disabled"', 'responses_api="never"')
+        )
+        launcher = str(Path(sys.executable).with_name("wairu"))
+        args = (launcher, "--config", str(profile), "acp", "--engine", "darwin")
+
+        def launch(client):
+            return acp.spawn_agent_process(client, *args, cwd=project, env=env, use_unstable_protocol=True)
+
+        first = EditorClient(project)
+        async with launch(first) as (connection, process):
+            session_id = await _new(connection, project)
+            work = asyncio.create_task(connection.prompt(session_id, blocks, **{"wairu.dev/responseSchema": document}))
+            try:
+                assert await asyncio.to_thread(remote_attempt.wait, 45), work.exception() if work.done() else None
+                process.kill()
+                await process.wait()
+            finally:
+                release.set()
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+        assert len(wire) == 1 and not first.buffer_reads
+        target.write_text("disk changed during interruption\n")
+
+        resumed = EditorClient(project)
+        async with launch(resumed) as (connection, _):
+            await _initialize(connection)
+            loaded = await connection.load_session(session_id=session_id, cwd=str(project), mcp_servers=[])
+            status = loaded.field_meta["wairu.dev/darwinRecovery"]
+            turn_id, attempt = status["turn_id"], status["pending_provider_at"]
+            assert attempt == 1 and _messages(resumed, "user_message_chunk") == caption
+            assert "EDITOR_SNAPSHOT" not in _messages(resumed, "user_message_chunk")
+            assert QUEUED_IMAGE not in json.dumps(status)
+            with pytest.raises(acp.RequestError) as blocked:
+                await _prompt(connection, session_id, "/resume")
+            assert "unconfirmed" in blocked.value.data["message"] and len(wire) == 1
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            retry = f"/retry-provider {turn_id} {attempt}"
+            if with_images:
+                assert status["editor_images"] == {
+                    "count": 2, "bytes": sum(len(b64decode(url.partition(",")[2])) for url in expected_images),
+                }
+                with journal.transaction(write=True) as db:
+                    [first_blob] = db.execute(
+                        "SELECT data FROM darwin_editor_images WHERE stream=? AND ordinal=0", (turn_id,),
+                    ).fetchone()
+                    corrupted = first_blob[:-1] + bytes([first_blob[-1] ^ 1])
+                    db.execute("UPDATE darwin_editor_images SET data=? WHERE stream=? AND ordinal=0", (corrupted, turn_id))
+                with pytest.raises(acp.RequestError) as invalid:
+                    await _prompt(connection, session_id, retry)
+                assert "image bytes changed" in invalid.value.data["message"] and len(wire) == 1
+                with journal.transaction(write=True) as db:
+                    db.execute("UPDATE darwin_editor_images SET data=? WHERE stream=? AND ordinal=0", (first_blob, turn_id))
+            else:
+                assert "editor_images" not in status
+            result = await _prompt(connection, session_id, retry, timeout=65)
+            fresh = await _prompt(connection, session_id, followup, timeout=45)
+        assert result.stop_reason == "end_turn" and result.field_meta["wairu.dev/turnId"] == turn_id
+        assert fresh.stop_reason == "end_turn" and fresh.field_meta["wairu.dev/turnId"] != turn_id
+        assert "The fresh prompt is text only." in _messages(resumed, "agent_message_chunk")
+        assert result.field_meta["wairu.dev/responseValidation"]["status"] == "valid"
+        assert not resumed.buffer_reads and wire[0] == wire[1] and did_read and not fixture.failures
+        turn = find_darwin_recording(turn_id, journal=journal, workspace=str(project), include_interactive=True)
+        turn.load()
+        assert turn.opening["display_prompt"] == caption and turn.completed["structured_response"] == final
+        assert json.loads(turn.opening["prompt"].rsplit("\n", 1)[1]) == [
+            {"kind": "link", "name": "Source", "path": target.name, "fragment": "L2"},
+            {"kind": "snapshot", "uri": origin, "text": snapshot, "media_type": "text/plain"},
+        ]
+        assert QUEUED_IMAGE not in json.dumps(turn.opening)
+
+
+async def test_acp_darwin_rejects_invalid_attachments_before_admission(tmp_path):
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside")
+    (project / "link.txt").symlink_to(outside)
+    image = schema.ImageContentBlock(mime_type="image/png", data=QUEUED_IMAGE)
+    fixture = Script()
+    with replacement.serve(fixture) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(
+            profile.read_text().replace(replacement.MODEL, "gpt-3.5-turbo")
+            .replace('default_provider="deepseek"', 'default_provider="openai"')
+            .replace('[providers.deepseek]', '[providers.openai]\ntransport="httpx"')
+            .replace('thinking="disabled"', 'responses_api="never"')
+        )
+        launcher = str(Path(sys.executable).with_name("wairu"))
+        args = (launcher, "--config", str(profile), "acp", "--engine", "darwin")
+        async with acp.spawn_agent_process(EditorClient(project), *args, cwd=project, env=env,
+                                           use_unstable_protocol=True) as (connection, _):
+            session_id = await _new(connection, project)
+            for blocks, reason in (
+                ([image.model_copy(update={"data": "invalid"})], "valid base64"),
+                ([image.model_copy(update={"mime_type": "image/jpeg"})], "offered media type"),
+                ([image] * 9, "at most 8 images"),
+                ([schema.TextContentBlock(text="/resume"), image], "commands separately"),
+                ([schema.ResourceContentBlock(name="Outside", uri=(project / "link.txt").as_uri())], "inside this ACP workspace"),
+                ([schema.EmbeddedResourceContentBlock(resource=schema.TextResourceContents(
+                    uri="memory://editor/large", text="x" * 32768,
+                ))], "32 KiB"),
+                ([image], "known vision support"),
+            ):
+                with pytest.raises(acp.RequestError) as rejected:
+                    await asyncio.wait_for(connection.prompt(session_id, blocks), 30)
+                assert rejected.value.code == -32602 and reason in rejected.value.data["message"]
+        assert not fixture.requests
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        assert not journal.streams(str(project), INTERACTIVE_DARWIN_RECORDING)
 
 
 async def test_acp_companion_prompt_requires_opt_in_and_accepts_bare_resume(workspace):

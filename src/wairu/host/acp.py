@@ -39,7 +39,7 @@ from acp.schema import (
 )
 
 from wairu import __version__
-from wairu.host.acp_prompt import prepare_attachments
+from wairu.host.acp_prompt import prepare_attachments, prompt_caption
 from wairu.host.acp_questions import (
     BACKGROUND_ADDRESS,
     background_address,
@@ -789,7 +789,7 @@ class WairuAcp:
         return InitializeResponse(protocol_version=1,
                                   agent_capabilities=AgentCapabilities(
                                       load_session=True, prompt_capabilities=PromptCapabilities(
-                                          image=self.engine == "lite", embedded_context=self.engine == "lite",
+                                          image=True, embedded_context=True,
                                       ),
                                       field_meta={"wairu.dev/responseSchema": 1, "wairu.dev/engine": self.engine,
                                                   **({EDITOR_APPLY_CAPABILITY: EDITOR_APPLY_VERSION} if self.versioned_edit else {})},
@@ -1347,15 +1347,10 @@ class WairuAcp:
     async def prompt(self, session_id, prompt, **kwargs):
         if self.closing or session_id not in self.sessions or session_id in self.active:
             raise _invalid("Load or create an idle Wairu session before prompting")
-        if not prompt or any(item.type not in ("text", "image", "resource", "resource_link") for item in prompt):
-            raise _invalid("This ACP profile accepts text, inline images, and resource blocks")
-        text = "\n".join(item.text for item in prompt if item.type == "text")
-        attachments = [item for item in prompt if item.type != "text"]
-        if attachments and not text.strip():
-            if any(item.type != "image" for item in attachments):
-                text = "Inspect the attached resources."
-            else:
-                text = "Describe the attached image." if len(attachments) == 1 else "Describe the attached images."
+        try:
+            text, attachments = prompt_caption(prompt)
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
         from wairu.repl.command_input import is_credential_command
 
         if is_credential_command(text):

@@ -16,6 +16,7 @@ IMAGE_TOKEN_ESTIMATE = 16_384
 MAX_IMAGES = 8
 MAX_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+ACP_IMAGE_BYTES = 10 * 1024 * 1024
 DRAFT_IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 _TYPE = re.compile(r"image/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}")
 _REFERENCE = re.compile(r"[0-9a-f]{64}")
@@ -49,7 +50,7 @@ def require_vision_model(client, provider, model):
     return model
 
 
-def _record(message_id, index, image):
+def decode_saved_image(image):
     if not isinstance(image, dict) or set(image) != {"data", "media_type"}:
         raise ValueError("The image has no self-contained saved bytes")
     encoded, mime = image["data"], image["media_type"]
@@ -64,6 +65,12 @@ def _record(message_id, index, image):
         raise ValueError("The saved image encoding is invalid") from None
     if not 0 < len(raw) <= MAX_IMAGE_BYTES:
         raise ValueError("The saved image size is unsupported")
+    return raw
+
+
+def _record(message_id, index, image):
+    raw = decode_saved_image(image)
+    mime = image["media_type"]
     record = {"message_id": message_id, "index": index, "media_type": mime,
               "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
     return {"ref": contract_digest(record), **record}
@@ -96,7 +103,7 @@ def read_draft_image(path):
         if not S_ISREG(before.st_mode) or not 0 < before.st_size <= MAX_IMAGE_BYTES:
             raise ValueError("Choose a nonempty image file up to 20 MiB")
         header = stream.read(12)
-        mime = _draft_image_type(header)
+        mime = draft_image_type(header)
         data = header + stream.read(MAX_IMAGE_BYTES + 1 - len(header))
         after = fstat(stream.fileno())
     if (len(data) != before.st_size
@@ -106,7 +113,7 @@ def read_draft_image(path):
     return {"data": b64encode(data).decode("ascii"), "media_type": mime}
 
 
-def _draft_image_type(data):
+def draft_image_type(data):
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
@@ -121,7 +128,7 @@ def _draft_image_type(data):
 def encode_draft_image(data, *, expected_type=None):
     if not 0 < len(data) <= MAX_IMAGE_BYTES:
         raise ValueError("Choose a nonempty image up to 20 MiB")
-    mime = _draft_image_type(data)
+    mime = draft_image_type(data)
     if expected_type is not None and expected_type != mime:
         raise ValueError("The image bytes do not match the offered media type")
     return {"data": b64encode(data).decode("ascii"), "media_type": mime}

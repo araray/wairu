@@ -35,11 +35,17 @@ placeholders):
 ## Run recorded Darwin in the editor
 
 Add `--engine darwin` after `acp` in a separate agent entry. Create a new
-editor session with that entry. Darwin accepts text prompts and the
-`wairu.dev/responseSchema` extension. Before applying an approved native
+editor session with that entry. Darwin accepts text, inline images,
+resource links, embedded resources, and the `wairu.dev/responseSchema`
+extension. Image prompts need a direct model with known vision support.
+The recorded turn keeps the original attachments for recovery. The
+conversation shows the prompt caption, and later turns have their own
+attachments.
+
+Before applying an approved native
 single-file or grouped change, Wairu checks the input buffers and
-revalidates the reviewed file images on disk. Save or reconcile a conflicting buffer,
-then send `/resume` to continue the original reviewed operation.
+revalidates the reviewed file images on disk. Save or reconcile a
+conflicting buffer, then send `/resume` to continue the original review.
 
 Grouped patches use one approval for the whole diff. After an
 interruption, Wairu inspects each saved file image before reporting the
@@ -67,8 +73,7 @@ Use `/recovery` to see a pending approval or an unconfirmed provider
 attempt. `/retry-provider TURN_ID NUMBER` authorizes one resend of the
 original request and continues the turn. Cancelling a Darwin prompt
 stops its coordinator and leaves its durable work available to resume.
-Reopen the session using the same Darwin agent entry. Use the Lite agent
-entry for images and embedded resources.
+Reopen the session using the same Darwin agent entry.
 
 Optional launch flags: `--edit-handoff` (the editor applies and saves
 approved edits; Wairu verifies the saved bytes), `--trace-dir DIR` plus
