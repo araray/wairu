@@ -1462,23 +1462,21 @@ async def test_goal_status_follows_the_provider_and_tool_until_coordinator_loss(
 
     model.answer = answer
     pause = """\
-import asyncio
 import sys
 from pathlib import Path
+from threading import Event
 from wairu.cli.main import app
-from wairu.sessions.swarm_streams import RecordedWorkerTurn
+from wairu.sessions.file_effect import FileEffectAdmission
 
 marker = Path(sys.argv.pop(1))
-original = RecordedWorkerTurn.add
+original = FileEffectAdmission._start
 
-async def hold(self, kind, *args, **kwargs):
-    result = await original(self, kind, *args, **kwargs)
-    if kind == 'effect.started':
-        marker.touch()
-        await asyncio.Event().wait()
-    return result
+def hold(self):
+    original(self)
+    marker.touch()
+    Event().wait()
 
-RecordedWorkerTurn.add = hold
+FileEffectAdmission._start = hold
 app()
 """
     owner = await asyncio.create_subprocess_exec(
@@ -1513,7 +1511,8 @@ app()
         async with asyncio.timeout(15):
             while not marker.exists():
                 if owner.returncode is not None:
-                    pytest.fail((await owner.communicate())[1].decode())
+                    stdout, stderr = await owner.communicate()
+                    pytest.fail(f"Goal runner exited {owner.returncode}: {(stderr or stdout).decode()}")
                 await asyncio.sleep(0.03)
         current = await asyncio.to_thread(cli, "goal", "status", "--session", session)
         tool = current["worker_activity"]
