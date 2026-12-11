@@ -999,7 +999,7 @@ main()
                 (b"Choose peer recipient", pick(targets, recipient)),
                 (b"Review peer permission", confirm),
                 (b"action outcome unconfirmed", reconnect),
-                (b"direction linked", b"\x11"),
+                ((b"Peer direction link", page["group_id"].encode()), b"\x11"),
             ],
             cwd=workspace, dimensions=(26, 90), line_input=False,
         )
