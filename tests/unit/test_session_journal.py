@@ -236,6 +236,35 @@ async def test_retained_wal_keeps_an_idle_connection_without_pinning_a_snapshot(
     assert len(journal.events("repo", "swarm", "batch")) == 4
 
 
+def test_sync_retention_spans_async_phases_and_reuses_the_idle_connection(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    wal = journal.path.with_name(journal.path.name + "-wal")
+    opened = []
+    connect = journal._idle_wal_connection
+
+    def count_connections():
+        connection = connect()
+        if connection is not None:
+            opened.append(connection)
+        return connection
+
+    async def run_turn():
+        async with journal.retain_wal():
+            await journal.run_write(append, journal, expected_tail=1, command="run-turn")
+        assert wal.is_file()
+
+    monkeypatch.setattr(journal, "_idle_wal_connection", count_connections)
+    with journal.retain_wal_sync():
+        assert not journal.path.exists()
+        asyncio.run(journal.run_write(append, journal))
+        assert wal.stat().st_size > 0
+        asyncio.run(run_turn())
+        assert len(opened) == 1
+        assert [event["seq"] for event in journal.events("repo", "swarm", "batch")] == [1, 2]
+
+    assert not wal.exists()
+
+
 @pytest.mark.asyncio
 async def test_cancelled_wal_open_closes_its_idle_connection(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path)

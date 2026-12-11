@@ -14,7 +14,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass
@@ -35,7 +35,7 @@ _writer_locks = WeakValueDictionary()
 _writer_locks_guard = threading.Lock()
 _async_writer_locks = WeakKeyDictionary()
 _append_batch: ContextVar[_AppendBatch | None] = ContextVar("journal_append_batch", default=None)
-_retained_wals: ContextVar[dict[SessionJournal, _RetainedWal]] = ContextVar("journal_retained_wals", default={})
+_retained_wals: ContextVar[dict[SessionJournal, _RetainedWal] | None] = ContextVar("journal_retained_wals", default=None)
 
 
 def _local_writer_lock(path: Path):
@@ -223,6 +223,10 @@ class _RetainedWal:
             if not self._closed and self._db is None:
                 self._db = self._connect()
 
+    @property
+    def active(self) -> bool:
+        return not self._closed
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -281,24 +285,47 @@ class SessionJournal:
             db.close()
         return None
 
-    @asynccontextmanager
-    async def retain_wal(self, *, enabled=True):
-        """Keep the WAL available while individual operations own their transactions."""
-        if not enabled:
-            yield
+    @contextmanager
+    def _wal_scope(self, enabled: bool) -> Iterator[_RetainedWal | None]:
+        scopes = _retained_wals.get() or {}
+        current = scopes.get(self)
+        if not enabled or (current is not None and current.active):
+            yield None
             return
         retention = _RetainedWal(self._idle_wal_connection)
-        token = _retained_wals.set({**_retained_wals.get(), self: retention})
+        token = _retained_wals.set({**scopes, self: retention})
         try:
-            _, cancelled = await drain_write(asyncio.to_thread(retention.ensure_open))
-            if cancelled:
-                raise cancelled
-            yield
+            yield retention
         finally:
             _retained_wals.reset(token)
-            _, cancelled = await drain_write(asyncio.to_thread(retention.close))
-            if cancelled:
-                raise cancelled
+
+    @contextmanager
+    def retain_wal_sync(self, *, enabled: bool = True) -> Iterator[None]:
+        """Keep one idle WAL connection across synchronous and async phases."""
+        with self._wal_scope(enabled) as retention:
+            try:
+                if retention is not None:
+                    retention.ensure_open()
+                yield
+            finally:
+                if retention is not None:
+                    retention.close()
+
+    @asynccontextmanager
+    async def retain_wal(self, *, enabled: bool = True) -> AsyncIterator[None]:
+        """Keep the WAL available while individual operations own their transactions."""
+        with self._wal_scope(enabled) as retention:
+            try:
+                if retention is not None:
+                    _, cancelled = await drain_write(asyncio.to_thread(retention.ensure_open))
+                    if cancelled:
+                        raise cancelled
+                yield
+            finally:
+                if retention is not None:
+                    _, cancelled = await drain_write(asyncio.to_thread(retention.close))
+                    if cancelled:
+                        raise cancelled
 
     @contextmanager
     def transaction(
@@ -323,7 +350,8 @@ class SessionJournal:
                     db.commit()
                     # A fresh journal has no idle connection until the schema commits.
                     # Attach before closing the writer so SQLite can defer the checkpoint.
-                    if retention := _retained_wals.get().get(self):
+                    scopes = _retained_wals.get()
+                    if scopes is not None and (retention := scopes.get(self)) is not None:
                         retention.ensure_open()
                 finally:
                     db.close()

@@ -3477,9 +3477,9 @@ class CodingReceipts(JournalWriter):
             self._on_receipt(self.id, "effect.started", body, sequence)
 
     @contextmanager
-    def coordinate(self) -> Iterator[None]:
+    def coordinate(self, *, keep_wal: bool = False) -> Iterator[None]:
         """Keep a durable diagnostic for an unsettled turn before releasing its lease."""
-        with self.claim(wait_seconds=0.5):
+        with self.claim(wait_seconds=0.5), self.journal.retain_wal_sync(enabled=keep_wal):
             try:
                 yield
             except UnsettledTurn as exc:

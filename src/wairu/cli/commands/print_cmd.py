@@ -808,7 +808,7 @@ def print_command(
                 darwin_timeline=run_engine == "darwin",
                 **({"draft_context": draft_context} if draft_context is not None else {}),
             )
-        with receipts.coordinate() if receipts else nullcontext():
+        with receipts.coordinate(keep_wal=keep_coding_journal_open) if receipts else nullcontext():
             if receipts and resume_turn is not None:
                 receipts.load()
                 spec_workflow_scope = receipts.opened.get("spec_workflow_scope")
