@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import select
 import shlex
@@ -1774,3 +1775,107 @@ main()
         assert ledger.read_text().splitlines() == [str(workspace)]
     else:
         assert not ledger.exists()
+
+
+@pytest.mark.parametrize("tool", ["read_file_lines", "read_file_ranges"])
+def test_avui_restores_a_saved_darwin_read_after_the_source_changes(tmp_path, monkeypatch, tool):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    original = "VALUES_FROM_ORIGINAL_REVISION"
+    source.write_text(original + "\n", encoding="utf-8")
+    marker = tmp_path / "act-returned"
+    launcher = [sys.executable, "-B", "-c", f"""
+import asyncio
+from pathlib import Path
+from llmcore.agents.cognitive.phases import cycle
+from wairu.cli.main import main
+
+act = cycle.act_phase
+async def cut_after_act(*args, **kwargs):
+    output = await act(*args, **kwargs)
+    if kwargs["act_input"].tool_call.name == {tool!r} and output.success:
+        Path({str(marker)!r}).touch()
+        await asyncio.sleep(60)
+    return output
+
+cycle.act_phase = cut_after_act
+main()
+"""]
+    provider = Script()
+    decisions = []
+    final = "The original file observation was recovered."
+    read = {"path": source.name, "offset": 1, "limit": 1}
+
+    def answer(body):
+        text = json.dumps(body["messages"])
+        assert "VALUES_FROM_CHANGED_REVISION" not in text
+        if "strategic planning agent" in text:
+            decisions.append("plan")
+            return "1. Inspect the selected file.\n2. Report its contents."
+        if not decisions or decisions[-1] == "plan":
+            assert tool in {item["function"]["name"] for item in body.get("tools", ())}
+            decisions.append("read")
+            return "first-read", tool, read if tool == "read_file_lines" else {"ranges": [read]}
+        assert original in text and f"Executed {tool}" in text
+        decisions.append("answer")
+        return f"Final Answer: {final}"
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_read_observation_bytes = 4096\n")
+        if tool == "read_file_ranges":
+            with profile.open("a") as configured:
+                configured.write("\n[wairu.plugins.files]\nbatch_reads = true\n")
+        post = _capture_post_tool(tmp_path, workspace, profile)
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "read-recovery",
+                   "--tui-backend", "avui"]
+        with Peer([*launcher, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Read the candidate, then report.\r")
+            while not marker.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                if select.select([peer.output], [], [], 0.025)[0] and peer.process.poll() is None:
+                    peer.read("Darwin native read boundary")
+            assert marker.is_file()
+            peer.kill()
+
+        status = _recorded_darwin_status(workspace, env, profile)
+        assert status["state"] == "open" and status["iterations"] == 0
+        pending = status["pending_read_observation"]
+        assert pending["tool"] == tool and pending["iteration"] == 1 and pending["bytes"] > len(original)
+        assert original not in json.dumps(status)
+        assert decisions == ["plan", "read"]
+        source.write_text("VALUES_FROM_CHANGED_REVISION\n", encoding="utf-8")
+        profile.write_text(profile.read_text().replace("repl_read_observation_bytes = 4096",
+                                                       "repl_read_observation_bytes = 0"))
+        entry = Path(sys.executable).with_name("wairu")
+        with Peer([str(entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            peer.terminal(f"Saved {tool} result".encode())
+            peer.send(b"/resume-turn\r")
+            peer.terminal(final.encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        status = _recorded_darwin_status(workspace, env, profile)
+        assert status["state"] == "completed" and status["iterations"] == 2
+        assert "pending_read_observation" not in status
+        assert decisions == ["plan", "read", "answer"] and not provider.failures
+        assert [json.loads(line)["tool"] for line in post.read_text().splitlines()] == [tool]
+        turn = status["turn_id"]
+        watch = invoke(workspace, env, profile, "turn", "watch", turn, "--once", "--json")
+        assert watch.returncode == 0, watch.stderr
+        assert original not in watch.stdout
+        frames = [json.loads(line) for line in watch.stdout.splitlines()]
+        [committed] = [event for row in frames for event in row.get("events", ())
+                       if event["type"] == "darwin.read_observation_committed"]
+        assert committed["tool"] == tool and committed["iteration"] == 1

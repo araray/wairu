@@ -9,6 +9,7 @@ from uuid import UUID
 
 from wairu.sessions.compiler_feedback import valid_compiler_locations
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pending_interactive_darwin_in
+from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_attempts import read_fly_attempts
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
@@ -357,6 +358,8 @@ class DarwinRecording:
                 "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
                 "iteration": observation["act"]["iteration"],
             }} if (observation := self.extra.get("pending_file_observation")) else {}),
+            **({READ_OBSERVATION: read_observation_metadata(read)}
+               if (read := self.extra.get(READ_OBSERVATION)) else {}),
             **({"pending_coordination_observation": {
                 "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
                 "iteration": observation["act"]["iteration"],

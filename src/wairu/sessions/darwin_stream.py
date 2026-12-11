@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from wairu.sessions.darwin_attempts import FlyDarwinAttempts
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+    from wairu.sessions.darwin_read_observation import DarwinReadObservation
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.trace import TraceRecorder
@@ -89,6 +90,7 @@ class _HostToolCall:
     effect_started: bool = False
     settled: bool = False
     ref: int | None = None
+    source_read: bool = False
 
     def event(self, kind: str, *, hook=None, argument_issue=None) -> None:
         if self.trace is not None and self.ref is not None:
@@ -415,6 +417,8 @@ def keep_wairu_tool_catalog(manager: Any) -> bool:
             # completed (for example, a tool name missing from the catalog).
             if not call.succeeded and not result.is_error:
                 return result.model_copy(update={"is_error": True})
+            if call.source_read and usage is not None and usage.read_observation is not None:
+                await usage.read_observation.save(_workspace_state.get(), tool_call, result)
             return result
         finally:
             _host_tool_outcome.reset(token)
@@ -575,6 +579,7 @@ class DarwinUsage:
         observer_factory: Callable[..., Any] | None = None,
         admission: Callable[[], float | None] | None = None,
         effects: DarwinEffectCheckpoint | None = None,
+        read_observation: DarwinReadObservation | None = None,
         attempt_writer: JournalWriter | None = None,
         max_model_attempts: int | None = None,
         fly_attempts: FlyDarwinAttempts | None = None,
@@ -593,6 +598,7 @@ class DarwinUsage:
         self.failure: dict[str, Any] | None = None
         self._admission = admission
         self.effects = effects
+        self.read_observation = read_observation
         self.attempt_writer = attempt_writer
         self.fly_attempts = fly_attempts
         self.inline_images = tuple(dict(image) for image in inline_images)
@@ -1252,6 +1258,7 @@ def build_darwin_tool_handler(
     from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope, repeated_workspace_path
     from wairu.sessions.batch_patch import bound_patch
     from wairu.sessions.coding_receipts import local_edit
+    from wairu.sessions.darwin_read_observation import SOURCE_READERS
     from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
@@ -1271,6 +1278,7 @@ def build_darwin_tool_handler(
     schema = deepcopy(tool_argument_schema(tool_def))
     metadata = darwin_tool_metadata(tool_def)
     native_edit = local_edit(tool_def)
+    source_read = name in SOURCE_READERS and workspace_read_resolver(tool_def) is not None
     native_batch = name == PATCH_FILES and tool_def.execution_target != "remote" and bound_patch(tool_def) is not None
     resolve_edit_path = None
     if native_edit and name in ("patch_file", "edit_file"):
@@ -1607,6 +1615,8 @@ def build_darwin_tool_handler(
         finally:
             _emit_outcome(on_outcome, name, True, ok, result,
                           hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
+        if active is not None and ok and source_read:
+            active.source_read = True
         if swarm is not None and returned:
             from wairu.sessions.swarm_parent import darwin_swarm_tool_return
 

@@ -280,6 +280,7 @@ async def run_headless_darwin_turn(
             initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
     effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = None
+    read_observation = None
     correct_read_prefixes = False
     correct_edit_prefixes = False
     native_decision_stream_bytes = None
@@ -290,6 +291,12 @@ async def run_headless_darwin_turn(
             FILE_OBSERVATION,
             OBSERVATION_KEYS,
             DarwinEffectCheckpoint,
+        )
+        from wairu.sessions.darwin_read_observation import (
+            READ_OBSERVATION,
+            SOURCE_READERS,
+            DarwinReadObservation,
+            read_observation_limit,
         )
         from wairu.sessions.darwin_recording import (
             DARWIN_COORDINATION_HOOK_VERSION,
@@ -305,6 +312,7 @@ async def run_headless_darwin_turn(
         darwin_config = recording.opening["darwin_config"]
         correct_edit_prefixes = interactive is not None and darwin_config.get("repl_correct_edit_prefixes") is True
         observe_file_edits = interactive is not None and darwin_config.get("repl_observe_file_edits") is True
+        read_observation_bytes = read_observation_limit(darwin_config) if interactive is not None else 0
         shared_review_bytes = darwin_config.get("repl_shared_approval_bytes") if interactive is not None else None
         runtime = contract_digest({"agents": llmcore.config.get("agents", {}), "tools": [
             {"name": tool.name, "schema": tool_argument_schema(tool), "authority": darwin_tool_metadata(tool),
@@ -312,6 +320,7 @@ async def run_headless_darwin_turn(
             for tool in tools
         ], **({"edit_path_correction": 1} if correct_edit_prefixes else {}),
            **({"edit_observation": 1} if observe_file_edits else {}),
+           **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
            **({"reflect_initial_context": True} if reflect_context else {}),
            **({"shared_darwin_reviews": 1} if shared_review_bytes is not None else {})})
         if earlier.get("runtime", runtime) != runtime:
@@ -319,6 +328,14 @@ async def run_headless_darwin_turn(
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
         supports_observe_resume = interactive is not None and getattr(cycle, "supports_observe_resume", False) is True
+        if read_observation_bytes or earlier.get(READ_OBSERVATION) is not None:
+            if not (read_observation_bytes and supports_observe_resume):
+                raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin file read.")
+            from wairu.sessions.saved_commands import approval_evidence_allowed
+
+            read_observation = DarwinReadObservation(
+                recording, read_observation_bytes, checkpoint_limits, partial(approval_evidence_allowed, llmcore),
+            )
         if earlier.get("pending_shell_observation") and not supports_observe_resume:
             raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin result.")
         if (observe_file_edits or earlier.get(FILE_OBSERVATION)) and not (
@@ -401,6 +418,14 @@ async def run_headless_darwin_turn(
         if recording.skipped_coordination_hooks:
             initial_context = "\n\n".join(filter(None, (initial_context, SKIPPED_COORDINATION_HOOK_GUIDANCE)))
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
+        if earlier.get(READ_OBSERVATION) is not None:
+            from wairu.sessions.darwin_source_guidance import workspace_read_resolver
+
+            eligible_readers = {
+                tool.name for tool in tools if tool.name in SOURCE_READERS and workspace_read_resolver(tool) is not None
+                and (persona_tool_allow is None or tool.name in persona_tool_allow)
+            }
+            observe_resume = read_observation.load(earlier[READ_OBSERVATION], eligible_readers)
         if observe_resume is not None and (act_resume is not None or decision_resume is not None):
             raise ValueError("Conflicting saved Darwin continuation boundaries.")
         attempts = recording.model_attempts()
@@ -522,6 +547,7 @@ async def run_headless_darwin_turn(
     usage = DarwinUsage(
         trace=trace, admission=check_deadline if deadline is not None else None,
         max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
+        read_observation=read_observation,
         required_check=required_check,
         approvals=approvals,
         correct_read_prefixes=correct_read_prefixes,

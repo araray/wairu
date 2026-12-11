@@ -21,6 +21,7 @@ from wairu.sessions.darwin_headless import (
     DarwinUnavailable,
     run_headless_darwin_turn,
 )
+from wairu.sessions.darwin_read_observation import read_observation_limit
 from wairu.sessions.darwin_recording import (
     DARWIN_COORDINATION_HOOK_VERSION,
     DarwinRecording,
@@ -134,6 +135,10 @@ async def start_recorded_darwin(
             raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
         darwin_config[name] = enabled
     cycle = cognitive_cycle_of(manager)
+    if read_bytes := read_observation_limit(cfg):
+        if getattr(cycle, "supports_observe_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot continue a recorded file read at OBSERVE.")
+        darwin_config["repl_read_observation_bytes"] = read_bytes
     darwin_config["reflect_initial_context"] = reflection_context_enabled(
         cfg, supported=getattr(cycle, "supports_initial_context_in_reflection", False) is True,
     )

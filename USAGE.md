@@ -13333,6 +13333,7 @@ repl_record_turns = true
 # repl_correct_read_prefixes = true
 # repl_correct_edit_prefixes = true
 # repl_observe_file_edits = true
+# repl_read_observation_bytes = 4096
 # reflect_initial_context = true
 ```
 
@@ -13351,6 +13352,14 @@ resume, Wairu uses the saved native result or verifies the approved
 post-image before continuing. A partial edit carries its saved applied
 and failed counts. Set `repl_observe_file_edits = false` to use the earlier
 historical feedback for new turns. Each turn keeps the setting it opened with.
+
+Set `repl_read_observation_bytes` to retain small completed
+`read_file_lines` and `read_file_ranges` results in the private turn journal.
+The setting defaults to zero and accepts up to 65,536 UTF-8 bytes per
+result. A resumed turn continues its original iteration with the saved
+result, even if the source has since changed. Results above the limit
+and results flagged by secret detection follow the usual read path.
+`/recovery` and `wairu turn watch` show the tool, iteration and result size.
 
 On compatible llmcore builds, Darwin carries the admitted workspace and
 persona guidance into reflection. Set `reflect_initial_context = false`

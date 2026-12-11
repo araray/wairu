@@ -1,6 +1,7 @@
 """Project committed Darwin receipts without exposing prompts, arguments or output."""
 
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
+from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.journal import format_elapsed_us
@@ -107,6 +108,10 @@ class DarwinWatch:
                 action = saved["act"]
                 yield {"type": "darwin.observation_committed", "effect": saved["effect"],
                        "tool": _tool_name(action["action"]["name"]), "iteration": action["iteration"]}
+        if saved := body.get(READ_OBSERVATION):
+            yield {"type": "darwin.read_observation_ready", **read_observation_metadata(saved)}
+        elif READ_OBSERVATION in body and (saved := previous.get(READ_OBSERVATION)):
+            yield {"type": "darwin.read_observation_committed", **read_observation_metadata(saved)}
         if (hook := body.get("pending_tool_hook")) and hook != previous.get("pending_tool_hook"):
             if hook["phase"] in ("pre_tool", "post_tool"):
                 yield {"type": "darwin.hook_started", "tool": _tool_name(hook["tool"]), "phase": hook["phase"]}
@@ -154,6 +159,8 @@ def format_darwin_receipt(record):
         if "model_call" in event:
             parts.append(f"call {event['model_call']}")
         parts.extend(str(event[key]) for key in ("phase", "tool", "state", "outcome") if key in event)
+        if event["type"] in ("darwin.read_observation_ready", "darwin.read_observation_committed"):
+            parts.extend((f"iteration {event['iteration']}", f"{event['bytes']} bytes"))
         if (instance := event.get("configured_instance") or event.get("provider")) and "model" in event:
             parts.append(f"{instance}:{event['model']}")
         if "elapsed_ns" in event:

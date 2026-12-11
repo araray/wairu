@@ -207,6 +207,9 @@ repl_history_bytes = 8192
 # repl_correct_edit_prefixes = true
 # Resume an approved native file edit in its original iteration on compatible llmcore.
 # repl_observe_file_edits = true
+# Journal a bounded local source read before its Darwin iteration settles.
+# Zero disables this. The byte limit is pinned when a recorded turn opens.
+repl_read_observation_bytes = 0
 # Carry the admitted run context into model reflection on compatible llmcore.
 # reflect_initial_context = true
 

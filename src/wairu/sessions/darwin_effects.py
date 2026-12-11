@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.compiler_feedback import CompilerDiagnosticPrefix, compiler_error_locations, valid_compiler_locations
+from wairu.sessions.darwin_read_observation import READ_OBSERVATION
 from wairu.sessions.darwin_tool_lineage import valid_trace_call
 from wairu.sessions.darwin_source_guidance import compiler_read_suggestions
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 
 EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_failed"})
 FILE_OBSERVATION = "pending_file_observation"
-OBSERVATION_KEYS = ("pending_shell_observation", FILE_OBSERVATION, "pending_coordination_observation")
+OBSERVATION_KEYS = ("pending_shell_observation", FILE_OBSERVATION, "pending_coordination_observation", READ_OBSERVATION)
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _RECOVERY_CONTEXT_LIMIT = 16
 _COMPILER_READ_GUIDANCE = ("Compiler output already captured. Use the focused workspace read suggestions "
