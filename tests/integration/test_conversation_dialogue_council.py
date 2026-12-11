@@ -18,13 +18,16 @@ from wairu.sessions.spending import BudgetLedger
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["live", "reopen", "darwin-to-lite"])
+@pytest.mark.parametrize("scenario", ["live", "reopen", "darwin-to-lite", "excerpt-reopen"])
 async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(tmp_path, monkeypatch, capsys, scenario):
     workspace = tmp_path / "repo"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
     earlier = "Record the rollout choice."
     source_text = "The previous decision used rollout λ-19."
+    excerpt = scenario == "excerpt-reopen"
+    excluded = "Unrelated note outside the grant. " * 200
+    saved_answer = f"{source_text}\n{excluded}" if excerpt else source_text
     prompt = "Ask the Council to check the earlier decision."
     question = "What evidence can be verified about the rollout?"
     provider = Script()
@@ -44,17 +47,21 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             return "1. Record the user's prior decision."
         if last == earlier or (earlier_engine == "darwin" and isinstance(last, str)
                                and not last.lstrip().startswith("{") and earlier in last):
-            return f"Final Answer: {source_text}" if earlier_engine == "darwin" else source_text
+            return f"Final Answer: {saved_answer}" if earlier_engine == "darwin" else saved_answer
         if last == prompt:
             return "consult", "agent_council", {"question": question, "deliverables": ["Check"]}
         brief = json.loads(last)
         passages = brief["source_passages"]
+        assert excluded not in json.dumps(brief, ensure_ascii=False)
         citation = None
         if passages:
             [passage] = passages
             [line] = [row["line"] for row in passage["lines"] if row["text"] == source_text]
             assert passage["origin"] == "dialogue"
             assert passage["untrusted_content"] and "conversation_sha256" not in passage["dialogue"]
+            if excerpt:
+                assert (passage["dialogue"]["first_exchange_line"], passage["dialogue"]["last_exchange_line"]) == (5, 5)
+                assert passage["lines"] == [{"line": 1, "text": source_text}]
             citation = {"entry_id": passage["entry_id"], "line": line}
         else:
             assert source_text not in json.dumps(brief, ensure_ascii=False)
@@ -85,7 +92,8 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
                        '[agents.reflection]\nmode="on_failure"\n'
                        '[agents.convergence]\nrequire_final_answer=true\n'
                        '[wairu.darwin]\nrepl_record_turns=true\nrepl_history_turns=0\n'
-                       '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
+                       + ('[wairu.coordination]\ncouncil_tool_source_bytes=1600\n' if excerpt else '')
+                       + '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
                        '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
                        f'seats=["reader=deepseek:{fixture.MODEL}","observer=deepseek:{fixture.MODEL}"]\n')
         source_session = REPLSession(config_path=config, provider="deepseek", model=fixture.MODEL,
@@ -110,16 +118,27 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             options = ["on", "release", "--budget", budget, "--consultation", "--cite-dialogue"]
             with pytest.raises(ValueError, match="closing sequence"):
                 await council_tool_command(source_session, [*options, f"reader={turn}@{sequence + 1}"])
-            notice = await council_tool_command(source_session, [*options, f"reader={turn}@{sequence}"])
+            selector = f"{turn}@{sequence}"
+            if excerpt:
+                with pytest.raises(ValueError, match="byte allowance"):
+                    await council_tool_command(source_session, [*options, f"reader={selector}"])
+                await source_session.process_input(f"/history read {turn} --lines 5-5")
+                shown = capsys.readouterr().out
+                selector += ":5-5"
+                assert f"Council source · {selector}" in shown
+                assert source_text in shown and "Unrelated note" not in shown
+            notice = await council_tool_command(source_session, [*options, f"reader={selector}"])
             assert "Conversation evidence pinned" in notice
             approval = source_session._agent_council.review_arguments({"question": question, "deliverables": ["Check"]})
             assert "observer" not in approval["source_grants"]
             [grant] = approval["source_grants"]["reader"]
             assert (grant["turn_id"], grant["closing_sequence"]) == (turn, sequence)
             assert "text" not in grant
+            if excerpt:
+                assert (grant["first_exchange_line"], grant["last_exchange_line"]) == (5, 5)
             prompts = AsyncMock(return_value="y")
             monkeypatch.setattr(source_session._prompt_session, "prompt_async", prompts)
-            if scenario == "reopen":
+            if scenario in {"reopen", "excerpt-reopen"}:
                 class Interrupted(BaseException):
                     pass
 
@@ -168,6 +187,9 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             assert not provider.failures and sorted(map(len, briefs)) == [0, 1]
             [scope] = result["source_coverage"]["ranges"]
             assert (scope["turn_id"], scope["closing_sequence"], scope["engine"]) == (turn, sequence, earlier_engine)
+            if excerpt:
+                [cited] = [row["source_citation"] for row in result["role_findings"] if row.get("source_citation")]
+                assert (scope["first_exchange_line"], scope["last_exchange_line"], cited["exchange_line"]) == (5, 5, 5)
             memo = read_council_memo(journal, str(workspace), result["council_id"])
             assert memo["rounds"][0]["status"] == "consulted"
             findings = {row["seat"]: row for row in memo["rounds"][0]["role_findings"]}

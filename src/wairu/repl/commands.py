@@ -999,7 +999,7 @@ class REPLCommandHandler:
         return True
 
     @command("history", options=("browse", "find", "older", "read"),
-             help="Show history, browse settled exchanges, search with /history find PHRASE, or read a turn by ID")
+             help="Browse or search settled exchanges, or use /history read TURN [--lines FIRST-LAST]")
     async def _cmd_history(self, args: str) -> bool:
         """Show conversation history (transcript), falling back to command history.
 
@@ -1055,7 +1055,7 @@ class REPLCommandHandler:
         return True
 
     async def _lookup_history(self, args: str) -> bool:
-        from wairu.sessions.dialogue_lookup import lookup_dialogue
+        from wairu.sessions.dialogue_lookup import lookup_dialogue, lookup_dialogue_lines
         from wairu.sessions.journal import default_journal
 
         try:
@@ -1065,6 +1065,17 @@ class REPLCommandHandler:
                 reference = tokens.pop(0)
                 if action == "read":
                     turn_id = reference
+                    if tokens and tokens[0] == "--lines":
+                        if len(tokens) != 2:
+                            raise ValueError("Use /history read TURN --lines FIRST-LAST.")
+                        page = await asyncio.to_thread(
+                            lookup_dialogue_lines, default_journal(), str(Path.cwd().resolve()),
+                            self.session.session_id, turn_id, tokens[1], client=self.session._llmcore,
+                        )
+                        console.print(Text(f"Council source · {page['council_source']}", style="dim"))
+                        for row in page["lines"]:
+                            console.print(Text(f"{row['number']}  {_escape_terminal_controls(row['text'])}"))
+                        return True
                 else:
                     before = reference
             elif action == "browse" and not tokens:
@@ -1084,6 +1095,8 @@ class REPLCommandHandler:
             console.print(Text(title, style="bold"))
             if action == "read":
                 console.print(Text(f"Council source · {exchange['turn_id']}@{exchange['sequence']}", style="dim"))
+                if exchange["clipped"]:
+                    console.print(Text(f"Read exact lines · /history read {exchange['turn_id']} --lines FIRST-LAST", style="dim"))
             for role, label in (("user", "User"), ("assistant", "Assistant")):
                 safe = _escape_terminal_controls(exchange[role])
                 console.print(Text(f"{label}\n{safe}"))

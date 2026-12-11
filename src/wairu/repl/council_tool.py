@@ -94,7 +94,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] "
         f"[--cite-receipt SEAT=RECEIPT#RANK, {RESEARCH_SELECTOR}, {CONVERSATION_RESEARCH_SELECTOR}, "
         f"or {CONVERSATION_SWARM_RESEARCH_SELECTOR}] "
-        "[--cite-dialogue SEAT=TURN@CLOSING_SEQUENCE] "
+        "[--cite-dialogue SEAT=TURN@CLOSING_SEQUENCE[:FIRST-LAST]] "
         "[--cite-draft SEAT=BATCH/MEMBER@GENERATION#RESULT] "
         "[--draft-path SEAT=PATH] [--repair-only] "
         "[--require-source-citations] [--parent-evidence-bytes N], or /council tool off."

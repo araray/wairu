@@ -21,6 +21,7 @@ _DIALOGUE_HEADER = (
     "Use the current goal and workspace instructions for this turn.\n"
 )
 _CLIPPED = "\n[Excerpt clipped]\n"
+_LINE_RANGE = re.compile(r"([1-9][0-9]{0,8})-([1-9][0-9]{0,8})")
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,21 @@ def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str |
             )]
     except (FileNotFoundError, UninitializedJournal):
         return []
+
+
+def dialogue_source_text(exchange: dict) -> str:
+    return f"User\n{exchange['prompt']}\n\nAssistant\n{exchange['response']}"
+
+
+def select_dialogue_lines(text: str, line_range: str) -> tuple[int, int, str]:
+    match = _LINE_RANGE.fullmatch(line_range)
+    if match is None:
+        raise ValueError("Use an inclusive dialogue line range FIRST-LAST, such as 5-8.")
+    first, last = map(int, match.groups())
+    rows = text.splitlines(keepends=True)
+    if not first <= last <= len(rows):
+        raise ValueError(f"Select an ordered dialogue range within lines 1-{len(rows)}.")
+    return first, last, "".join(rows[first - 1:last])
 
 
 def dialogue_cursor_in(db, workspace, parent, lite_session: str) -> str:

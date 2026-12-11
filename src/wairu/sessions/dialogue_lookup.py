@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from wairu.plugins.base import ToolDefinition
-from wairu.sessions.darwin_dialogue import _clip_pair, _line, read_dialogue
+from wairu.sessions.darwin_dialogue import (
+    _clip_pair,
+    _line,
+    dialogue_source_text,
+    read_dialogue,
+    select_dialogue_lines,
+)
 from wairu.sessions.saved_commands import approval_evidence_allowed
 
 DIALOGUE_LOOKUP_TOOL = "recall_conversation"
@@ -104,6 +110,31 @@ def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_sessio
         **({"navigation": "To inspect the exchanges before a match, pass its turn_id as before and omit query."}
            if include_navigation and entries and terms and turn_id is None else {}),
     }
+
+
+def lookup_dialogue_lines(journal, workspace, parent, turn_id: str, line_range: str, *, client=None,
+                          max_bytes: int = DialogueLookupPolicy().bytes) -> dict:
+    """Read exact numbered lines from one operator-selected settled exchange."""
+    try:
+        turn_id = UUID(turn_id).hex
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ValueError("Use the full recorded turn ID.") from exc
+    rows = read_dialogue(journal, workspace, parent, limit=1, only_turn=turn_id, all_native_sessions=True)
+    if not rows:
+        raise ValueError("Select a settled exchange from this conversation and workspace.")
+    exchange = rows[0]
+    text = dialogue_source_text(exchange)
+    if not approval_evidence_allowed(client, text):
+        raise ValueError("The selected exchange contains a recognized credential.")
+    first, last, selected = select_dialogue_lines(text, line_range)
+    page = {key: exchange[key] for key in ("turn_id", "sequence", "engine")}
+    page.update(
+        council_source=f"{turn_id}@{exchange['sequence']}:{first}-{last}",
+        lines=[{"number": number, "text": row} for number, row in enumerate(selected.splitlines(), first)],
+    )
+    if len(_line(page).encode("utf-8")) > max_bytes:
+        raise ValueError("The dialogue lines exceed the display byte allowance. Choose a smaller range.")
+    return page
 
 
 def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, client, admission) -> ToolDefinition:

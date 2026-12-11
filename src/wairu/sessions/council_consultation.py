@@ -3,8 +3,12 @@
 import re
 from itertools import chain, islice, zip_longest
 
+from wairu.sessions.council_dialogue import dialogue_reference
 from wairu.sessions.council_research import (
-    RESEARCH_SCHEMA, conversation_research_digest, research_passage_reference, research_protocol,
+    RESEARCH_SCHEMA,
+    conversation_research_digest,
+    research_passage_reference,
+    research_protocol,
 )
 from wairu.sessions.session_redaction import redact_known_secrets
 
@@ -334,9 +338,7 @@ def bounded_findings(seats: list[dict], contract: dict, *, redact: bool = True, 
                     finding["source_citation"] = {**citation, **research_passage_reference(source)}
                     continue
                 if source.get("origin") == "dialogue":
-                    from wairu.sessions.council_dialogue import dialogue_reference
-
-                    finding["source_citation"] = {**citation, **dialogue_reference(source)}
+                    finding["source_citation"] = {**citation, **dialogue_reference(source, excerpt_line=citation["line"])}
                     continue
                 finding["source_citation"] = {
                     **citation, "path": source["source"],
@@ -490,6 +492,10 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
                 **({"file_line": entry["first_line"] + citation["line"] - 1} if "first_line" in entry
                    else {"excerpt_line": citation["line"]}),
             }
+            if entry.get("origin") == "dialogue":
+                origin = dialogue_reference(entry, excerpt_line=citation["line"])
+                if "exchange_line" in origin:
+                    reference["exchange_line"] = origin["exchange_line"]
             if parent_evidence_bytes:
                 key = range_id, citation["line"]
                 if key not in evidence_ids:
@@ -559,6 +565,8 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
         location_guidance = "Use excerpt_line with the matching snapshot, seat and round. "
     elif dialogue:
         location_guidance = "Use excerpt_line with the recorded turn, closing sequence, seat and round. "
+        if any("first_exchange_line" in row["dialogue"] for row in packet["entries"].values()):
+            location_guidance += "When present, exchange_line identifies the line in the original exchange. "
     else:
         location_guidance = "Use file_line with the matching range path, seat and round. Excerpt_line is local to the range. "
     ranges = []
@@ -588,8 +596,6 @@ def source_range(entry):
     if entry.get("origin") == "research":
         return {**research_passage_reference(entry), "start": entry["start"], "end": entry["end"]}
     if entry.get("origin") == "dialogue":
-        from wairu.sessions.council_dialogue import dialogue_reference
-
         return {**dialogue_reference(entry), "start": entry["start"], "end": entry["end"]}
     return {"path": entry["source"], "start": entry["start"], "end": entry["end"],
             **({"revision": entry["revision"]} if entry.get("origin") == "workspace" else {}),

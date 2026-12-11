@@ -6288,6 +6288,20 @@ exact turn, closing sequence and excerpt line. The grant keeps those
 bytes for Council recovery. A profile can set the same selectors under
 `[wairu.coordination].council_tool_dialogue_receipts`.
 
+For a long exchange, read only the lines you need and copy the selector
+printed above them. The numbers include the `User` and `Assistant`
+headings and the blank line between the two messages.
+
+```text
+/history read TURN --lines 5-12
+/council tool on release --budget ID --consultation --cite-dialogue 'analyst=TURN@CLOSING_SEQUENCE:5-12'
+```
+
+Scripts can read the same range as JSON with
+`wairu turn dialogue CONVERSATION --turn TURN --lines 5-12`. An excerpt
+citation includes the original exchange line alongside its local line
+and byte offsets.
+
 A completed writer with a passing draft check can also supply the exact
 patch to its conversation's private Council. Open `/swarm result BATCH MEMBER`
 and copy the verified draft selector from the first page.
