@@ -135,8 +135,8 @@ def test_companion_follows_a_mixed_conversation_through_host_replacement(tmp_pat
                     viewer.send(b"\x1b")
                     viewer.terminal(b"/text POSITION")
                     viewer.send(b"/allow 1\r")
-                    viewer.terminal(b"Mixed transcript is read-only")
-                    viewer.send(b"/quit\r")
+                    viewer.terminal(b"attach to the source turn")
+                    viewer.send(b"\x11")
                     assert viewer.process.wait(timeout=15) == 0
         assert not provider.failures
 
