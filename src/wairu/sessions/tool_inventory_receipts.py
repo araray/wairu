@@ -12,7 +12,7 @@ from uuid import UUID
 from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us, summarize_intervals
 from wairu.sessions.test_output import format_test_output_rows, observed_test_output
 from wairu.sessions.recorded_provider import provider_outcomes_in
-from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, format_saved_text_range
+from wairu.sessions.saved_text_reads import SAVED_TEXT_ORIGIN_LABELS, SAVED_TEXT_READ_TOOL, format_saved_text_range
 from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 from wairu.sessions.tool_outcomes import (
@@ -482,7 +482,10 @@ def _valid_saved_text_page(row, proposal):
     page = row["saved_text_page"]
     if not isinstance(page, dict):
         return False
-    origin = "context_cut_sequence" if "context_cut_sequence" in page else "feedback_offload_sequence"
+    origins = SAVED_TEXT_ORIGIN_LABELS.keys() & page.keys()
+    if len(origins) != 1:
+        return False
+    [origin] = origins
     fields = {origin, "source_result_sequence", "result_sequence", "start", "end", "available_bytes"}
     numbered = "first_line" in page
     if numbered:

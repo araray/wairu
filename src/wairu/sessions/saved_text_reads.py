@@ -13,6 +13,10 @@ from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 
 SAVED_TEXT_READ_TOOL = "read_saved_text"
+SAVED_TEXT_NOTICE = "Use read_saved_text with a saved_text selector to reopen historical feedback from this turn."
+SAVED_TEXT_ORIGIN_LABELS = {
+    "context_cut_sequence": "cut", "context_retry_sequence": "retry", "feedback_offload_sequence": "offload",
+}
 SAVED_TEXT_READ_POLICY = 3
 SAVED_NUMBERED_READ_POLICY = 4
 SAVED_BATCH_READ_POLICY = 5
@@ -316,10 +320,15 @@ def _matching_file_result(turn, step, feedback, path):
 def _saved_text_source(turn, ref):
     attempt = turn.provider_attempt or {}
     cut = turn.rolling_cut or {}
-    if _projected_cut(attempt) == cut.get("sequence"):
+    retry = getattr(turn, "context_retry", None) or {}
+    origin, projected = "context_cut_sequence", _projected_cut(attempt)
+    if worker_saved_text_enabled(turn) and retry.get("handoff") and attempt.get("context_retry_sequence") == retry["sequence"]:
+        # A worker retry replaces its rolling projection for the rest of this turn.
+        cut, origin, projected = retry, "context_retry_sequence", retry["sequence"]
+    if projected == cut.get("sequence"):
         for entry in cut.get("saved_text_reads", ()):
             if entry["ref"] == ref and (source := _verified_result(turn, entry["step"], entry["call_id"])):
-                return entry, source, {"context_cut_sequence": cut["sequence"]}
+                return entry, source, {origin: cut["sequence"]}
     if not turn.opened.get("offload_file_feedback"):
         return None
     for step, projection in turn.offloaded_feedback.items():
@@ -343,6 +352,8 @@ def saved_text_prefix(text, refs):
         return text
     lines = []
     for line in text.split("\n"):
+        if not refs and line.startswith(SAVED_TEXT_NOTICE):
+            continue
         if line.startswith("{") and '"saved_text"' in line:
             quote = json.loads(line)
             source = quote.get("source")
@@ -412,6 +423,22 @@ def valid_saved_text_roster(turn, cut):
         seen.add(sequence)
         last = source
     return rendered == [(entry["source"], entry["ref"]) for entry in roster]
+
+
+def valid_retry_saved_text_roster(turn, body):
+    if "saved_text_reads" not in body:
+        return "published_handoff_tokens" not in body
+    roster = body["saved_text_reads"]
+    if not isinstance(roster, list) or bool(roster) != ("published_handoff_tokens" in body):
+        return False
+    if roster and (type(tokens := body["published_handoff_tokens"]) is not int or not 0 < tokens < 2**53):
+        return False
+    handoff = body.get("handoff")
+    return (worker_saved_text_enabled(turn) and isinstance(handoff, dict) and isinstance(handoff.get("text"), str)
+            and isinstance(ids := handoff.get("source_ids"), list) and all(isinstance(source, str) for source in ids)
+            and type(body.get("step")) is int and valid_saved_text_roster(turn, {
+                **handoff, "step": body["step"], "saved_text_reads": roster,
+            }))
 
 
 def saved_text_page(text, offset, limit):
@@ -559,8 +586,8 @@ def _projected_cut(attempt):
 
 
 def format_saved_text_range(page):
-    origin = (f"cut #{page['context_cut_sequence']}" if "context_cut_sequence" in page
-              else f"offload #{page['feedback_offload_sequence']}")
+    key = next(field for field in SAVED_TEXT_ORIGIN_LABELS if field in page)
+    origin = f"{SAVED_TEXT_ORIGIN_LABELS[key]} #{page[key]}"
     span = (f"lines {page['first_line']:,}–{page['last_line']:,}" if "first_line" in page
             else f"bytes {page['start']:,}–{page['end']:,}")
     return f"Historical {span} · source #{page['source_result_sequence']} · {origin}"

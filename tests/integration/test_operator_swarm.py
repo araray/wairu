@@ -3186,6 +3186,140 @@ main()
             assert link["source_result_sequence"] == source["receipt"] and link["context_cut_sequence"] == cut["seq"]
 
 
+@pytest.mark.parametrize(("prior_cut", "required"), [(False, False), (True, False), (False, True)],
+                         ids=["first-cut", "after-rolling-cut", "required-rows"])
+def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, required):
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    marker = "original source answer 42"
+    source = workspace / "archive.txt"
+    source.write_text("archived background\n" * 70 + marker + "\n" + "older background\n" * 70)
+    (workspace / "companion.txt").write_text("companion evidence\n")
+    (workspace / "current.txt").write_text("keep this exact active feedback\n")
+
+    def saved_quote(messages):
+        for message in messages:
+            if message["role"] == "assistant":
+                for line in (message.get("content") or "").splitlines():
+                    if line.startswith("{") and (row := json.loads(line)).get("result_for") == "archive":
+                        return row
+        return {}
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            step = len(self.requests) - 1
+            messages = body["messages"]
+            assert body["stream"] is True
+            if step == 0:
+                return "archive", "read_file_ranges", {"ranges": [{"path": "archive.txt", "limit": 141},
+                                                                 {"path": "companion.txt", "limit": 1}]}
+            if step == 1:
+                self.archive = replacement.native_feedback(messages, "archive")[-1][1].encode()
+                assert marker.encode() in self.archive
+                return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
+            if step == 2:
+                assert bool(saved_quote(messages).get("saved_text")) is prior_cut
+                self.active = replacement.native_feedback(messages, "current")
+                assert self.active
+                return replacement.HttpFailure(400, {
+                    "type": "BadRequestError", "param": "input_tokens", "code": 400,
+                    "message": "This model's maximum context length is 6144 tokens. However, your prompt contains "
+                               "6145 input tokens, which exceeds this limit even without any output tokens.",
+                })
+            if step == 3:
+                rejected = self.requests[2]["body"]["messages"]
+                assert len(json.dumps(messages).encode()) < len(json.dumps(rejected).encode())
+                assert replacement.native_feedback(messages, "current") == self.active
+                assert not replacement.native_feedback(messages, "archive")
+                quote = saved_quote(messages)
+                ref = quote["saved_text"]
+                assert not prior_cut or ref == saved_quote(rejected)["saved_text"]
+                if required:
+                    [excerpt] = quote["required_read_excerpts"]
+                    assert excerpt["path"] == "archive.txt" and excerpt["lines"] == [f"71|{marker}"]
+                return "reopened", "read_saved_text", {"ref": ref, "match": marker, "limit": 128}
+            assert step == 4
+            page = json.loads(replacement.native_feedback(messages, "reopened")[-1][1])
+            assert page["data"].startswith(marker) and page["data"].encode() == self.archive[page["start"]:page["end"]]
+            return "Reopened the original batch after the context refusal. GOAL_COMPLETE"
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.retry.prepared':
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop
+main()
+"""
+    script = Review(False)
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        watermark = 3600 if prior_cut else 64000
+        with profile.open("a") as settings:
+            settings.write('\n[providers.retry-vllm]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{replacement.MODEL}"\nfallback_context_length=32768\n'
+                           '\n[wairu.plugins.files]\nbatch_reads=true\n'
+                           '\n[wairu.subagents]\nallow_tools=["read_file_lines","read_file_ranges"]\n'
+                           '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\nreactive=true\n'
+                           f'rolling_threshold_bytes={watermark}\nrolling_reopen_text_reads=true\nrolling_reopen_batch_reads=true\n')
+            if required:
+                settings.write('required_read_excerpt_bytes=1200\n')
+        common = [*flags[:2], "swarm"]
+        required_args = ["--require-workspace-read", "archive.txt:71-71"] if required else []
+        stopped = replacement.invoke(sys.executable, ["-B", "-c", cut, *common, "run", "--stream", "--task",
+                                     "Keep the original batch and the latest observation.", "--model",
+                                     f"retry-vllm:{replacement.MODEL}", *required_args], env, workspace, 70)
+        assert stopped[:2] == (74, False) and len(script.requests) == 3, (stopped[2:], script.failures, len(script.requests))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        source.write_text("different working copy\n")
+        (workspace / "companion.txt").write_text("different companion\n")
+        profile.write_text(profile.read_text().split("\n[wairu.swarm_compaction]\n", 1)[0])
+        code, expired, output, error = replacement.invoke(
+            entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 70,
+        )
+        assert code == 0 and not expired and not script.failures, (error, script.failures)
+        assert json.loads(output)["state"] == "completed" and len(script.requests) == 5
+        code, expired, output, error = replacement.invoke(entry, [*common, "timeline", batch["id"]], env, workspace, 70)
+        assert code == 0 and not expired, error
+    rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
+    [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    [entry] = retry["body"]["saved_text_reads"]
+    tools = [row for row in rows if row["kind"] == "tool.result"]
+    assert [row["body"]["result"]["tool_name"] for row in tools] == ["read_file_ranges", "read_file_lines", "read_saved_text"]
+    assert entry["receipt"] == tools[0]["seq"]
+    timeline = json.loads(output)["worker_events"]
+    [link] = [row["saved_text_page"] for row in timeline if "saved_text_page" in row]
+    assert link["context_retry_sequence"] == retry["seq"] and link["source_result_sequence"] == entry["receipt"]
+    [retry_view] = [row["context_retry"] for row in timeline if row["kind"] == "context.retry.prepared"]
+    assert retry_view["saved_text_read_count"] == 1
+    if prior_cut:
+        [rolling] = [row for row in rows if row["kind"] == "context.worker_compacted"]
+        assert rolling["body"]["source_ids"] == retry["body"]["handoff"]["source_ids"]
+        assert rolling["body"]["saved_text_reads"] == [entry]
+    from wairu.sessions.coding_handoff import CATEGORY
+
+    [published] = journal.streams(str(workspace), CATEGORY)
+    [publication] = list(journal.replay(str(workspace), CATEGORY, published["id"]))
+    assert '"saved_text"' not in publication["body"]["text"]
+    assert "Use read_saved_text with a saved_text selector" not in publication["body"]["text"]
+    assert publication["body"]["source_digest"] == retry["body"]["handoff"]["source_digest"]
+    assert publication["body"]["estimate"]["handoff_tokens"] == retry["body"]["published_handoff_tokens"]
+
+
 def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path):
     from benchmarks import replacement
 

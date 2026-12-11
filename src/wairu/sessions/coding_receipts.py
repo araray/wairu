@@ -50,7 +50,7 @@ from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS, file_feedback_policy, inherited_saved_text_roster, observe_saved_text_page, offloaded_file_feedback,
     retains_whole_file_source, saved_numbered_reads_enabled, saved_text_reads_enabled,
     saved_text_root, worker_saved_text_enabled,
-    valid_saved_text_roster, valid_saved_text_source,
+    valid_retry_saved_text_roster, valid_saved_text_roster, valid_saved_text_source,
 )
 from wairu.sessions.saved_commands import saved_commands_enabled, valid_saved_command_roster
 from wairu.sessions.headless_prompt import (
@@ -1804,7 +1804,7 @@ class CodingReceipts(JournalWriter):
             if (
                 self.inflight is not None or not rejected or self.context_retry or self.context_retry_stop
                 or body.get("rejection_sequence") != rejected["sequence"] or body.get("step") != rejected["step"]
-                or not valid
+                or not valid or not valid_retry_saved_text_roster(self, body)
             ):
                 raise ValueError("Invalid recorded context retry")
             self.context_retry = {**body, "sequence": sequence}
@@ -2857,7 +2857,7 @@ class CodingReceipts(JournalWriter):
                 }
             self.results[key] = {**body, "sequence": sequence} if "shell_completion" in body else body
             self.result_sequences[key] = sequence
-            if (self.rolling_cut or self.offloaded_feedback) and (page := observe_saved_text_page(self, body, sequence)):
+            if page := observe_saved_text_page(self, body, sequence):
                 self.saved_text_pages[key] = page
         elif kind == "instructions.activated" and self.tracks_file_instructions:
             key = self.call_key(body["step"], body["call_id"])
@@ -3357,6 +3357,8 @@ class CodingReceipts(JournalWriter):
             body["required_edit_inputs"] = await asyncio.to_thread(observe_verifier_edits, self)
         if kind in ROLLING_COMPACTION_EVENTS and (error := self._rolling_event_error(kind, body)):
             raise RejectedRollingCut(error)
+        if kind == "context.retry.prepared" and not valid_retry_saved_text_roster(self, body):
+            raise UnsettledTurn("context_recovery_stopped", "The prepared retry has invalid archived read bindings")
         if kind == WORKER_TOKENIZER_FALLBACK_EVENT and (error := self._rolling_event_error(kind, body)):
             raise ValueError(error)
 

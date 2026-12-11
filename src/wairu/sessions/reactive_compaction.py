@@ -23,6 +23,7 @@ from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUST
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+from wairu.sessions.saved_text_reads import saved_text_prefix
 
 
 def require_reactive_context(client, *, targeted=False, image_limits=False, guarded=False, pooled=False):
@@ -196,20 +197,28 @@ async def _worker_candidate(client, receipts, step, request_text, options):
     decision = await _prepare_cut(
         session, policy, receipts.rolling_cut, receipts.opened["prompt"], request_text, options,
         worker=True, checkout=receipts.worker.checkout if policy.get("preserve_worktree_reads") else None,
-        reactive_step=step,
+        receipts=receipts, reactive_step=step,
     )
     if decision is None:
         raise ValueError("No smaller settled worker history handoff is available")
     prior = receipts.active_handoff
     ids = set(decision["source_ids"])
     covered = [message for message in session.messages if message.id in ids]
-    return {
+    handoff = {
         "policy": POLICY, "source_turn": receipts.id, "through_seq": receipts.last_context_rejection["sequence"],
         "source_session": source, "storage": storage_binding(client),
         "previous": prior["proposal"] if prior else None, "previous_sequence": prior["sequence"] if prior else 0,
         **{key: decision[key] for key in ("source_ids", "source_digest", "text", "retain_assignment")},
         "estimate": await _local_estimate(covered, decision["text"]),
     }
+    projection = {"handoff": handoff}
+    if "saved_text_reads" in decision:
+        projection["saved_text_reads"] = reads = decision["saved_text_reads"]
+        if reads:
+            published = saved_text_prefix(handoff["text"], {})
+            estimate = await _local_estimate((), published, source_tokens=handoff["estimate"]["source_tokens"])
+            projection["published_handoff_tokens"] = estimate["handoff_tokens"]
+    return projection
 
 
 async def recovery_options(client, receipts, step, request, options, *, compact_feedback=None,
@@ -239,9 +248,9 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
             else:
                 try:
                     if worker_options is not None:
-                        handoff = await _worker_candidate(client, receipts, step, request_text, worker_options)
+                        projection = await _worker_candidate(client, receipts, step, request_text, worker_options)
                     else:
-                        handoff = await _candidate(client, receipts, rejected, options.get("history_handoff"))
+                        projection = {"handoff": await _candidate(client, receipts, rejected, options.get("history_handoff"))}
                 except UnsettledTurn:
                     raise
                 except ValueError as exc:
@@ -249,8 +258,6 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                     if not feedback:
                         await stop_context_retry(receipts, step, str(exc), code="projection_unavailable")
                     projection = {"feedback": feedback}
-                else:
-                    projection = {"handoff": handoff}
             handoff = projection.get("handoff")
             await receipts.add(
                 "context.retry.prepared", str(step), step=step, rejection_sequence=rejected["sequence"],
@@ -297,6 +304,11 @@ async def publish_recovered_handoff(client, receipts):
     if body["storage"] != storage_binding(client):
         raise UnsettledTurn("handoff_changed", "The recovered conversation store changed")
     resolve_history_handoff(await client.get_session(source), _handoff(body))
+    if retry.get("saved_text_reads"):
+        # The published history can outlive this turn's tool-result grants.
+        body = {**body, "text": saved_text_prefix(body["text"], {}), "estimate": {
+            **body["estimate"], "handoff_tokens": retry["published_handoff_tokens"],
+        }}
     writer = JournalWriter(receipts.journal, receipts.workspace, receipts.parent, CATEGORY,
                            handoff_stream(receipts.workspace, receipts.parent, source))
     writer.tail = body["previous_sequence"]

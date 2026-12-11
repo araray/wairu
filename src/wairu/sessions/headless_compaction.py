@@ -116,10 +116,10 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"preserve_worktree_reads": True} if preserve else {}),
             **({"coalesce_worktree_history": True} if coalesce else {}),
             **({"worktree_archive_overflow": True} if preserve and policy.get("worktree_archive_overflow") else {}),
-            **({"reopen_worker_reads": True} if not reactive and policy.get("rolling_reopen_text_reads") else {}),
+            **({"reopen_worker_reads": True} if policy.get("rolling_reopen_text_reads") else {}),
             **({"research_reference_bytes": policy["research_reference_bytes"]} if "research_reference_bytes" in policy else {}),
             **({"required_read_excerpt_bytes": policy["required_read_excerpt_bytes"]}
-               if not reactive and "required_read_excerpt_bytes" in policy else {}),
+               if "required_read_excerpt_bytes" in policy else {}),
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
             **({"tokenizer_timeout_ms": policy["rolling_tokenizer_timeout_ms"]}
                if not reactive and "rolling_tokenizer_timeout_ms" in policy else {}),
@@ -536,7 +536,9 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     ids = [message.id for message in covered]
     old = current["source_ids"] if current else list(base.source_message_ids) if base else []
     task_found = opening or task_index != len(messages)
-    eligible = task_found and len(ids) > len(old) and ids[:len(old)] == old
+    retrying = reactive_step is not None
+    same_interval = retrying and bool(old) and ids == old
+    eligible = task_found and (same_interval or (len(ids) > len(old) and ids[:len(old)] == old))
     emergency_cut = None
     minimum = policy.get("minimum_keep_recent") if worker and native_tokenizer and not opening else None
     if minimum is not None and minimum < policy["keep_recent"] and task_found:
@@ -579,7 +581,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             totals = {"tokens": native.input_tokens}
         else:
             totals = {"tokens": await counter.count_message_tokens(inputs)}
-        if "bytes" in watermarks:
+        if retrying or "bytes" in watermarks:
             totals["bytes"] = await asyncio.to_thread(_replay_bytes, inputs)
         return totals
 
@@ -662,7 +664,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     if "rolling_read_evidence" in policy:
         # Byte pressure must keep the coordinates workers use to reopen large pages.
         line_formats = (True,) if worker and byte_policy else (True, False)
-    excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
+    excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if retrying or byte_policy else ((96, 192),)
     alias_repeats = not worker and byte_policy
     candidate_measurements = {}
     footer_bytes = len(research_footer.encode())
@@ -752,7 +754,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             if after is None:
                 after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
                 candidate_measurements[cut["text"]] = after
-            reduced = (after["tokens"] < before["tokens"] if reactive_step is not None else
+            reduced = (after["tokens"] < before["tokens"] and after["bytes"] < before["bytes"] if retrying else
                        _reduces_pressure(before, after, watermarks, refresh=bool(retired_reads), reported=reported))
             if reduced:
                 decision = {**cut, "outcome": "compacted", **observation,
@@ -767,7 +769,9 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             declined = "no_reduction"
         return fallback, declined
 
-    decision, declined = await attempt(False, refresh_prefix=bool(retired_reads))
+    decision, declined = await attempt(False, refresh_prefix=same_interval or bool(retired_reads))
+    if decision is None and retrying and base and not (same_interval or retired_reads):
+        decision, declined = await attempt(False, refresh_prefix=True)
     remaining_pressure = decision["after_tokens"] if decision else before["tokens"]
     if worker and prompt_limit is not None and remaining_pressure > prompt_limit:
         # An inherited handoff can take most of a slot after several worker

@@ -13,6 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.plugins.line_reader import line_page_handoff
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
 from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, pending_interactive_in
+from wairu.sessions.saved_text_reads import SAVED_TEXT_NOTICE
 from wairu.sessions.handoff_images import (
     IMAGE_TOKEN_ESTIMATE,
     MAX_BYTES,
@@ -204,7 +205,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
     if omit_tool_roles:
         lines.append("Native tool-result rows with result_for imply the tool role.")
     if saved_text_refs:
-        notice = "Use read_saved_text with a saved_text selector to reopen historical feedback from this turn."
+        notice = SAVED_TEXT_NOTICE
         if worker_evidence:
             notice += " Give match to find a literal in the saved lines or line to start at an absolute file line."
         lines.append(notice)
