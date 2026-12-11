@@ -171,8 +171,10 @@ main()
     asyncio.run(read_saved())
 
 
-def test_avui_schema_command_publishes_only_valid_darwin_json(tmp_path, monkeypatch):
-    pytest.importorskip("avui")
+@pytest.mark.parametrize("terminal", ["avui", "classic"])
+def test_terminal_schema_command_publishes_only_valid_darwin_json(tmp_path, monkeypatch, terminal):
+    if terminal == "avui":
+        pytest.importorskip("avui")
     from wairu.host.client import connect_host
     from wairu.repl.transcript import recorded_darwin_rows
     from wairu.sessions.darwin_dialogue import read_dialogue
@@ -206,9 +208,11 @@ def test_avui_schema_command_publishes_only_valid_darwin_json(tmp_path, monkeypa
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         profile.write_text(profile.read_text() + "repl_record_turns = true\n")
-        flags = ["--config", str(profile), "run", "--engine", "darwin", "--session", "schema-command", "--tui-backend", "avui"]
+        backend = ["--tui-backend", "avui"] if terminal == "avui" else ["--no-tui"]
+        ready = b"Enter sends" if terminal == "avui" else b"Type /help for commands"
+        flags = ["--config", str(profile), "run", "--engine", "darwin", "--session", "schema-command", *backend]
         with Peer([str(entry), *flags], env, workspace, 120, tmp_path / "schema.log") as owner:
-            owner.terminal(b"Enter sends")
+            owner.terminal(ready)
             owner.send(f"/schema {shlex.quote(str(schema_file))}\r".encode())
             owner.terminal(b"for new turns")
             owner.send(b"Provide a valid structured finding.\r")
