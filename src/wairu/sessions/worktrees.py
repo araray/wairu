@@ -336,6 +336,10 @@ def _profile_verification(events, profile, base, head):
     return summary
 
 
+class WorkerCheckoutChanged(ValueError):
+    """The current file image differs from the worker's continuation checkpoint."""
+
+
 class Worktrees:
     """An assignment is scoped to one Git common directory and one registered path."""
 
@@ -894,11 +898,11 @@ class Worktrees:
             if rebased is not None:
                 current = {**binding, "checkpoint": rebased}
                 if self.worker_checkpoint(current) != rebased:
-                    raise ValueError("The checkout differs from the writer's rebased files")
+                    raise WorkerCheckoutChanged("The checkout differs from the writer's rebased files")
                 return current
         checkpoint = self.worker_checkpoint(binding, advance=True)
         if checkpoint["content_sha256"] != previous["content_sha256"]:
-            raise ValueError("The checkout differs from the settled worker's files")
+            raise WorkerCheckoutChanged("The checkout differs from the settled worker's files")
         return {**binding, "checkpoint": checkpoint}
 
     def _check_revisions(self, manifest: dict[str, Any], base: str, head: str) -> None:

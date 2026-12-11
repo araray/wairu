@@ -33,6 +33,7 @@ def _target(value, width):
 
 def tool_activity_label(name: str, arguments: dict | None, status: str, *, width: int = 80) -> str:
     arguments = arguments if arguments is not None else {}
+    error_code = getattr(arguments, "error_code", arguments.get("error_code"))
     safe_name = redact_known_secrets(name) if isinstance(name, str) and name.isprintable() else "Tool"
     labels = [safe_name[:96]]
     if status == "progress":
@@ -52,13 +53,13 @@ def tool_activity_label(name: str, arguments: dict | None, status: str, *, width
         labels.append(format_source_range_summary(counts))
     elif name == "run_command" and status in {"success", "error"} and type(arguments.get("exit_code")) is int:
         labels.append(shell_exit_label(arguments))
-    elif status == "error" and arguments.get("error_code") == "stale_target":
-        labels.append("target changed · fresh approval required")
+    elif status == "error" and error_code == "stale_target":
+        labels.append("saved writer checkout changed" if name == "agent_swarm" else "target changed · fresh approval required")
         labels.extend(
             target for value in arguments.get("stale_targets", ())
             if (target := _target(value, max(8, width)))
         )
-    elif status == "error" and getattr(arguments, "error_code", arguments.get("error_code")) == DIRECTORY_BUSY:
+    elif status == "error" and error_code == DIRECTORY_BUSY:
         labels.append("directory busy · wait for the other writer")
     else:
         labels.append({"start": "running", "success": "succeeded", "error": "failed", "denied": "denied",

@@ -158,7 +158,7 @@ from wairu.sessions.swarm_worktrees import (
 )
 from wairu.sessions.tool_routes import ToolRoute, current_tool_route, provider_tool_active, provider_tool_budgeted
 from wairu.sessions.verified_goals import GoalConversationBusy, GoalRevisionChanged
-from wairu.sessions.worktrees import Worktrees
+from wairu.sessions.worktrees import WorkerCheckoutChanged, Worktrees
 
 if TYPE_CHECKING:
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -2443,6 +2443,8 @@ class LocalSwarm:
                 )
         except (GoalConversationBusy, GoalRevisionChanged):
             raise
+        except WorkerCheckoutChanged as exc:
+            return {"ok": False, "error": str(exc), "error_code": "stale_target"}
         except (OSError, ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
         finally:

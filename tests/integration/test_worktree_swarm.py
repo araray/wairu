@@ -3114,7 +3114,7 @@ main()
                      (b'[x] "source.txt"', up * 2 + enter),
                      (b"1 selected", down * 4 + enter),
                      ((b"Start recorded vote", b"Failed draft", b"Passing draft"), send_review),
-                     (b"Recommendation", b"/quit\r")], cwd=origin, dimensions=(46, 170), line_input=False,
+                     (b"Recommendation", b"/quit\r")], cwd=origin, dimensions=(46, 170), line_input=False, visible=True,
                 )
                 assert len(script.repair_reviews) == 4 and not script.failures
                 assert all(draft["diff_sha256"] == summary["diff_sha256"] for draft in script.repair_reviews)
@@ -4824,6 +4824,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
                     raw = json.loads(pair[-1][1])
                     if prompt == stale:
                         assert not raw["ok"] and "differs from the settled worker" in raw["error"]
+                        assert raw["error_code"] == "stale_target"
                     else:
                         assert raw["ok"] and raw["members"][0]["worktree_assignment"] == self.assignment
                     return done[prompt]
@@ -5007,7 +5008,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             peer.terminal(b"Local swarm on.")
             (checkout / "answer.txt").write_text("value = outside\n")
             admit(peer, stale, number=2)
-            peer.terminal(done[stale].encode())
+            peer.visible("agent_swarm · saved writer checkout changed", done[stale])
             wait_for_turn_close(peer)
             assert len(cli("swarm", "list")) == 1 and script.writer_requests == original_requests
             (checkout / "answer.txt").write_text("value = 2\n")

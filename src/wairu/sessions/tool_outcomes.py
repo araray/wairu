@@ -568,6 +568,8 @@ def tool_error_summary(result: dict) -> dict[str, str]:
             return {}
         if code in (DIRECTORY_BUSY, "stale_target") and name in ("write_file", "patch_file", "edit_file", PATCH_FILES):
             return {"error_code": code}
+        if code == "stale_target" and name == "agent_swarm" and payload.get("ok") is False:
+            return {"error_code": code}
         if code == WORKSPACE_PATH_PREFIX and name in ("list_dir", "grep", "glob", "read_file", "read_file_lines"):
             return {"error_code": WORKSPACE_PATH_PREFIX}
     return {}

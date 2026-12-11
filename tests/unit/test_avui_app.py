@@ -3208,7 +3208,7 @@ async def test_owner_stops_one_selected_review_at_80_columns(tmp_path, monkeypat
         await mounted
 
 
-def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), line_input=True):
+def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), line_input=True, visible=False):
     """Typing on first focus must reach the composer and quitting must restore the PTY."""
     import os
     import select
@@ -3240,6 +3240,20 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
             start_new_session=True,
         )
         data = bytearray()
+        screen = None
+        if visible:
+            from avui.testing import VtScreen
+
+            screen = VtScreen(Size(*reversed(dimensions)))
+
+        def read_frame():
+            chunk = os.read(master, 32768)
+            data.extend(chunk)
+            if screen is not None:
+                screen.feed(chunk)
+
+        def contains(marker):
+            return marker in data if screen is None else marker.decode() in screen.plain_text()
 
         def expect(marker):
             deadline = time.monotonic() + 20
@@ -3248,13 +3262,13 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
                 if callable(marker):
                     return marker()
                 if isinstance(marker, tuple):
-                    return all(part in data for part in marker)
-                return marker in data if isinstance(marker, bytes) else marker.exists()
+                    return all(map(contains, marker))
+                return contains(marker) if isinstance(marker, bytes) else marker.exists()
 
             while not reached():
                 assert process.poll() is None and time.monotonic() < deadline, (marker, bytes(data[-3000:]))
                 if select.select([master], [], [], 0.1)[0]:
-                    data.extend(os.read(master, 32768))
+                    read_frame()
 
         for marker, reply in actions:
             expect(marker)
@@ -3263,7 +3277,7 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
         deadline = time.monotonic() + 5
         while process.poll() is None and time.monotonic() < deadline:
             if select.select([master], [], [], min(0.1, max(0, deadline - time.monotonic())))[0]:
-                data.extend(os.read(master, 32768))
+                read_frame()
         assert process.wait(timeout=0) == 0, bytes(data[-3000:])
         assert termios.tcgetattr(slave) == before
     finally:
