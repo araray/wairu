@@ -46,6 +46,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
+    SAVED_CONTEXT_PREFLIGHT,
     SAVED_DARWIN_PHASE,
     SAVED_DARWIN_TURN,
     SAVED_PROVIDER_RETRY,
@@ -700,7 +701,7 @@ def _settled_worker_turn(db, turn):
     )
 
 
-def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
+def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, preflight_only=False):
     from wairu.sessions.signals import worker_can_continue_after_hosted_limit
     from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
 
@@ -725,6 +726,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
                 pending = SAVED_DARWIN_TURN if worker.engine is not None else SAVED_WORKER_TURN
             return {"dispatch_state": pending} if pending else None
         if last["kind"] == "turn.closed":
+            if preflight_only:
+                continue
             closed_turn = turn
             pending = SAVED_READ_CHECK if worker.required_reads and last["read_evidence_verified"] == 0 else None
             if worker.finding_policy is not None and last["finding_evidence"] is not None:
@@ -751,9 +754,29 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
                         )):
                     pending = SAVED_DARWIN_PHASE
             continue
+        if preflight_only:
+            # Check the request boundary before replaying a guarded worker's journal.
+            latest = db.execute(
+                """SELECT kind FROM events WHERE stream=? AND kind IN ('attempt.started','attempt.not_sent')
+                   ORDER BY seq DESC LIMIT 1""", (turn.id,),
+            ).fetchone()
+            if latest is None or latest["kind"] != "attempt.not_sent":
+                return None
         try:
             turn.load_in(db)
         except (KeyError, TypeError, ValueError):
+            return None
+        attempt = turn.provider_attempt
+        preflight = turn.last_preflight
+        if (worker.engine is None and attempt and preflight and turn.inflight is None
+                and not (turn.closed or turn.cancelled or turn.archive_request or turn.context_retry_stop
+                         or turn.pending_provider_retry)
+                and preflight["step"] == attempt["step"] and preflight["step"] not in turn.steps
+                and turn.last_preflight_sequence > attempt["sequence"]):
+            return {"dispatch_state": SAVED_CONTEXT_PREFLIGHT, "context_preflight": {
+                "at": turn.last_preflight_sequence, **preflight,
+            }}
+        if preflight_only:
             return None
         if turn.pending_openrouter_reply_in(db):
             return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
@@ -827,11 +850,13 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False):
 
 
 def _mark_saved_worker_requests(
-    journal, workspace, batch, opened, members, routes, source_count, compaction, worktrees,
+    journal, workspace, batch, opened, members, routes, source_count, compaction, worktrees, *, preflight_only=False,
 ):
     from wairu.sessions.tower_surveys import worker_context
 
     accounting_states = {WORKER_ACCOUNTING_PENDING, "budget_unconfirmed"}
+    context_states = {"context_feedback_overflow", "context_request_overflow", "context_instructions_overflow",
+                      "context_images_overflow", "context_handoff_overflow"}
     checkpoint = opened.get("worker_checkpoint") or {}
     buffered = bool(checkpoint and not (checkpoint.get("transport") or opened.get("budget_id")))
     candidates = [member for member in members if not member.get("dispatch_state")
@@ -840,6 +865,7 @@ def _mark_saved_worker_requests(
                           and "stream_origin" in member and (
                               buffered or member["result"].get("timed_out") is True
                               or (opened.get("budget_id") and member["result"].get("recovery_state") in accounting_states)
+                              or member["result"].get("recovery_state") in context_states
                           ))
                   )]
     if not candidates:
@@ -882,10 +908,13 @@ def _mark_saved_worker_requests(
             result = member.get("result") or {}
             inspect_buffered_reply = (buffered and not worker.engine and member["state"] == "failed"
                                       and result.get("session_id") == worker.session and not result.get("timed_out"))
-            if projection := _saved_worker_boundary(db, worker, inspect_buffered_reply=inspect_buffered_reply):
+            if projection := _saved_worker_boundary(
+                db, worker, inspect_buffered_reply=inspect_buffered_reply, preflight_only=preflight_only,
+            ):
                 boundary = projection.get("dispatch_state")
                 if guarded_lite and boundary not in {
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
+                    SAVED_CONTEXT_PREFLIGHT,
                 }:
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
@@ -893,6 +922,7 @@ def _mark_saved_worker_requests(
                 }
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
+                    SAVED_CONTEXT_PREFLIGHT,
                 } or settled_at_cutoff:
                     member.update(projection)
 
@@ -978,7 +1008,7 @@ def _mark_pending_guarded_replies(journal, workspace, batch, opened, members, ro
                      AND NOT EXISTS (
                          SELECT 1 FROM events WHERE stream=s.id AND seq>started.seq
                            AND kind IN ('attempt.settled','attempt.reconciled','attempt.owner_retry',
-                                        'attempt.undispatched_retry','attempt.context_rejected')
+                                        'attempt.undispatched_retry','attempt.context_rejected','attempt.not_sent')
                      )""",
                 (worker.turn_id(iterations - 1), workspace, worker.parent),
             ).fetchone()
@@ -1351,9 +1381,13 @@ def read_swarm(
                     attempt["file_reads"] = found
     if compaction:
         _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, len(sources))
-    if checkpoint or (transport and (opened.get("member_engines") or any(worktrees or ()))):
-        _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, len(sources), compaction, worktrees)
-        if operator:
+    full_worker_projection = checkpoint or (transport and (opened.get("member_engines") or any(worktrees or ())))
+    if checkpoint or transport:
+        _mark_saved_worker_requests(
+            journal, workspace, batch, opened, members, routes, len(sources), compaction, worktrees,
+            preflight_only=not full_worker_projection,
+        )
+        if operator and full_worker_projection:
             _mark_saved_draft_checks(journal, workspace, batch, opened, members, len(sources))
     if transport and opened.get("budget_id"):
         _mark_pending_guarded_replies(journal, workspace, batch, opened, members, routes, len(sources))

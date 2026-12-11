@@ -14,6 +14,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
+    SAVED_CONTEXT_PREFLIGHT,
     SAVED_DARWIN_PHASE,
     SAVED_DARWIN_TURN,
     SAVED_DRAFT_CHECK,
@@ -149,6 +150,11 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = ("The worker's deadline expired while it waited for a route slot. Resume can queue the same input."
                   if (member.get("result") or {}).get("timed_out") is True
                   else "The saved request never got a route slot. Resume can queue the same input.")
+    elif member.get("dispatch_state") == SAVED_CONTEXT_PREFLIGHT:
+        action = "resume"
+        preflight = row["context_preflight"] = member["context_preflight"]
+        reason = (f"The model request was refused before send. It needed {preflight['required_input_tokens']:,} "
+                  f"input tokens with {preflight['available_input_tokens']:,} available.")
     elif member.get("dispatch_state") == SAVED_PROVIDER_RETRY:
         action = "resume"
         reason = "The retry is authorized. Resume to continue from the saved request."

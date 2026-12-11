@@ -131,8 +131,14 @@ next_main()
         if budget_id:
             balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
             assert balance["held"] == 0 and [charge["state"] for charge in balance["attempts"]] == ["settled"]
+        code, output, error = invoke("swarm", "recovery", batch["id"])
+        assert code == 0, error
+        [offer] = json.loads(output)["workers"]
+        assert offer["action"] == "resume" and offer["retry_unknown"] is False
+        assert "refused before send" in offer["reason"]
+        assert offer["context_preflight"]["at"] == schema_receipt["body"]["preflight_sequence"]
         profile.write_text(opted_out)
-        code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         assert code == 0 and len(script.requests) == 2 and not script.failures, (output, error, script.failures)
         before, after = [[tool["function"]["name"] for tool in req["body"]["tools"]] for req in script.requests]
         assert before == after
@@ -150,6 +156,87 @@ next_main()
         if budget_id:
             balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
             assert balance["held"] == 0 and [charge["state"] for charge in balance["attempts"]] == ["settled", "settled"]
+
+
+@pytest.mark.parametrize("cut_after_restart", [False, True], ids=["resume", "new-attempt-unconfirmed"])
+def test_swarm_opening_preflight_proves_the_worker_request_was_unsent(tmp_path, cut_after_restart):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    marker = workspace / "force-preflight"
+    marker.touch()
+    host = """
+import os
+from pathlib import Path
+from llmcore.memory.manager import MemoryManager
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+async def window(*args, **kwargs):
+    return 256 if Path('force-preflight').exists() else 32000
+
+original = CodingReceipts.add
+async def record(self, kind, *args, **body):
+    await original(self, kind, *args, **body)
+    if self.category != 'swarm-turn':
+        return
+    if kind == 'attempt.not_sent':
+        os._exit(74)
+    if kind == 'attempt.started' and Path('cut-next-attempt').exists():
+        os._exit(75)
+
+MemoryManager._get_precise_context_length = window
+CodingReceipts.add = record
+next_main()
+"""
+    class Review(Script):
+        def answer(self, body):
+            return "Wairu route verified. GOAL_COMPLETE"
+
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + "max_output_tokens=256\n")
+
+        def invoke(*args):
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-c", host, *flags[:2], *args], env, workspace, 40,
+            )
+            assert not expired, (output, error)
+            return code, output, error
+
+        code, output, error = invoke("swarm", "run", "--task", "Review the saved assignment.",
+                                     "--model", f"deepseek:{fixture.MODEL}")
+        assert code == 74 and not script.requests, (output, error, script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        code, output, error = invoke("swarm", "recovery", batch["id"])
+        assert code == 0, error
+        [offer] = json.loads(output)["workers"]
+        assert offer["retry_unknown"] is False and offer["context_preflight"]["step"] == 0
+        command = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        marker.unlink()
+        if cut_after_restart:
+            (workspace / "cut-next-attempt").touch()
+        code, output, error = invoke(*command)
+        if not cut_after_restart:
+            assert code == 0 and len(script.requests) == 1 and not script.failures, (output, error, script.failures)
+            [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
+            assert member["state"] == "completed" and member["result"]["summary"] == "Wairu route verified."
+            return
+
+        assert code == 75 and not script.requests, (output, error)
+        code, output, error = invoke("swarm", "recovery", batch["id"])
+        assert code == 0, error
+        [offer] = json.loads(output)["workers"]
+        assert offer["retry_unknown"] is True and "context_preflight" not in offer
+        code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "2", "--member", "1")
+        assert code != 0 and not script.requests, (output, error)
+        assert read_swarm(journal, str(workspace), batch["id"])["generation"] == 2
 
 
 @pytest.mark.parametrize("pool", [False, True], ids=["buffered", "guarded-pool"])

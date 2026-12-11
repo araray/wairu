@@ -21,6 +21,7 @@ from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
+    SAVED_CONTEXT_PREFLIGHT,
     SAVED_DARWIN_PHASE,
     SAVED_DARWIN_TURN,
     SAVED_PROVIDER_RETRY,
@@ -52,6 +53,7 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _RESULT_PAGE_CHARS = 1800
 _SAVED_BOUNDARIES = {
     SAVED_CAPACITY_REQUEST: "saved request never dispatched",
+    SAVED_CONTEXT_PREFLIGHT: "context refused before send",
     SAVED_PROVIDER_RETRY: "approved retry pending",
     SAVED_TOOL_REQUEST: "saved tool request", SAVED_SYNTHESIS: "final answer pending",
     SAVED_ARGUMENT_REPAIR: "tool argument correction pending",

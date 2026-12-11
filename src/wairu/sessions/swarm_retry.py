@@ -20,6 +20,7 @@ from wairu.sessions.tool_outcomes import TOOL_REJECTED
 
 SAVED_TOOL_REQUEST = "saved_tool_request"
 SAVED_CAPACITY_REQUEST = "saved_capacity_request"
+SAVED_CONTEXT_PREFLIGHT = "saved_context_preflight"
 SAVED_ACCOUNTING_REPLY = "saved_accounting_reply"
 SAVED_PROVIDER_RETRY = "saved_provider_retry"
 SAVED_SYNTHESIS = "saved_synthesis"
@@ -134,7 +135,7 @@ def needs_replay_authority(member):
     if member.get("pending_buffered_reply"):
         return True
     boundary = member.get("dispatch_state")
-    if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
+    if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_CONTEXT_PREFLIGHT, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
         return False
     if (member.get("result") or {}).get("timed_out") is True and boundary not in {
         SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DARWIN_TURN, SAVED_WORKER_TURN,

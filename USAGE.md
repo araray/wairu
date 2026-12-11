@@ -1889,6 +1889,10 @@ journal cursor. `wairu swarm recovery BATCH_ID` returns the same report as JSON.
 Add `--text` for the terminal view. Inspect the report again after running a
 recovery command, since the new generation changes the roster.
 
+If local context preflight refused the latest worker request before send,
+the report shows the required and available input tokens and offers ordinary
+resume. A later request start supersedes that evidence.
+
 When a guarded worker has a spending record and an unconfirmed reply,
 the report offers two commands for that worker. Ordinary resume checks for
 the saved reply. The command with `--retry-unknown` explicitly authorizes
@@ -1900,7 +1904,7 @@ To retry the original assignment in its parent session and working directory, en
 and then `/swarm resume BATCH_ID`. Wairu starts fresh review attempts for queued
 and failed members under the original reader, route and budget settings.
 Completed members keep their results. The roster retains the previous generation.
-If the host died after a member started, that attempt may already have incurred
+If the provider outcome is unconfirmed, that attempt may already have incurred
 provider charges. To authorize another attempt for it, use
 `/swarm resume BATCH_ID --retry-unknown`. Only one local coordinator can own
 the batch. To retry individual members, copy their original numbers and the generation
