@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -73,3 +74,78 @@ def test_selector_preserves_a_current_path_outside_its_profile(releases, tmp_pat
     with pytest.raises(ValueError, match="another installation"):
         preview.use(Path("one"), profile, "3.12")
     assert not calls and (profile / "current").read_text() == "keep me"
+
+
+@pytest.fixture
+def existing_environment(tmp_path, monkeypatch):
+    environment = tmp_path / "daily"
+    target = preview._python(environment)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"interpreter")
+    (environment / "pyvenv.cfg").touch()
+    library = environment / "lib"
+    library.mkdir()
+    (library / "wairu.py").write_bytes(b"previous")
+    (environment / "operator-state.txt").write_bytes(b"retained")
+    script = target.with_name("wairu")
+    script.write_bytes(b"previous launcher")
+    monkeypatch.setattr(preview, "verify", lambda _bundle: {"wheels": []})
+    monkeypatch.setattr(preview, "_check_interpreter", lambda _target, _manifest: None)
+    entries = ["include", "lib", target.parent.name]
+    monkeypatch.setattr(preview, "_installation_entries", lambda *_: entries)
+    return environment, library, script, entries
+
+
+@pytest.mark.parametrize("failure", [subprocess.CalledProcessError, ValueError, KeyboardInterrupt])
+def test_existing_upgrade_restores_packages_after_failure(existing_environment, monkeypatch, failure):
+    environment, library, launcher, _ = existing_environment
+    interpreter = preview._python(environment)
+    previous = interpreter.stat()
+
+    def install(*_args, **_kwargs):
+        (library / "wairu.py").write_bytes(b"replacement")
+        (library / "added.py").touch()
+        (environment / "include").mkdir()
+        launcher.write_bytes(b"new launcher")
+        launcher.with_name("new-script").touch()
+        if failure is subprocess.CalledProcessError:
+            raise failure(1, ["uv"])
+
+    def qualify(*_args):
+        raise failure("fixture failure")
+
+    monkeypatch.setattr(preview, "_uv", install)
+    monkeypatch.setattr(preview, "_qualify", qualify)
+    with pytest.raises(failure):
+        preview.install_existing(Path("bundle"), environment)
+    assert (library / "wairu.py").read_bytes() == b"previous"
+    assert launcher.read_bytes() == b"previous launcher"
+    assert (environment / "operator-state.txt").read_bytes() == b"retained"
+    assert interpreter.stat().st_ino == previous.st_ino
+    assert not (library / "added.py").exists()
+    assert not (environment / "include").exists()
+    assert not launcher.with_name("new-script").exists()
+    assert not (environment / preview.ROLLBACK_DIRECTORY).exists()
+
+
+def test_existing_upgrade_resumes_an_interrupted_restore_before_verifying(existing_environment, monkeypatch):
+    environment, library, launcher, entries = existing_environment
+    snapshot = environment / preview.ROLLBACK_DIRECTORY
+    preview._save_installation(environment, snapshot, entries)
+    (library / "wairu.py").write_bytes(b"incomplete update")
+    launcher.write_bytes(b"interrupted launcher")
+    good_entry = snapshot / "original/lib"
+    rejected = snapshot / "rejected"
+    rejected.mkdir()
+    library.replace(rejected / "lib")
+    assert good_entry.exists() and not library.exists()
+
+    def reject_bundle(_bundle):
+        assert (library / "wairu.py").read_bytes() == b"previous"
+        assert launcher.read_bytes() == b"previous launcher"
+        raise ValueError("unavailable bundle")
+
+    monkeypatch.setattr(preview, "verify", reject_bundle)
+    with pytest.raises(ValueError, match="unavailable bundle"):
+        preview.install_existing(Path("missing"), environment)
+    assert not snapshot.exists()

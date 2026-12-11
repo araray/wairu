@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import filecmp
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from email.parser import BytesParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, mkdtemp
 from zipfile import BadZipFile, ZipFile
 
 SCHEMA = "wairu.preview.bundle.v1"
 PROFILE_SCHEMA = "wairu.preview.profile.v1"
 LOCAL_ENVIRONMENT = Path("/av/venvs/wairu")
+ROLLBACK_DIRECTORY = ".wairu-install-rollback"
+INSTALL_LOCK = ".wairu-install.lock"
 UNICODE_SOURCE = {
     "requirement": "unicodedataplus==15.1.0",
     "sha256": "df075018c0d901eac0153e54401ec4d72d44c2fec3543aae73ab203627307b04",
@@ -43,7 +48,8 @@ SOURCES = {
 }
 
 
-def _run(args, *, cwd: Path | None = None, capture: bool = False, env: dict | None = None) -> str:
+def _run(args, *, cwd: Path | None = None, capture: bool = False, env: dict | None = None,
+         pass_fds: tuple[int, ...] = (), startupinfo: subprocess.STARTUPINFO | None = None) -> str:
     process_env = os.environ.copy() if env is None else env.copy()
     for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX"):
         process_env.pop(name, None)
@@ -54,6 +60,8 @@ def _run(args, *, cwd: Path | None = None, capture: bool = False, env: dict | No
         check=True,
         capture_output=capture,
         text=True,
+        pass_fds=pass_fds,
+        startupinfo=startupinfo,
     )
     return result.stdout.strip() if capture else ""
 
@@ -194,22 +202,209 @@ def _check_interpreter(target: Path, manifest: dict) -> None:
         raise ValueError("Selected Python is incompatible with the wheelhouse interpreter or platform")
 
 
-def install_existing(bundle: Path, destination: Path) -> dict:
-    """Install a verified preview into the selected Python environment."""
-    manifest = verify(bundle)
-    target = _python(destination)
-    if not (destination / "pyvenv.cfg").is_file() or not target.is_file():
-        raise ValueError(f"No existing Python virtual environment at {destination}")
-    _check_interpreter(target, manifest)
-    reinstall_sources = [flag for name in SOURCES for flag in ("--reinstall-package", name)]
-    with TemporaryDirectory(prefix=".wairu-install-", dir=destination) as directory:
-        clean = Path(directory)
-        _uv(
-            "pip", "install", "--python", target, "--offline", "--no-index", "--no-cache",
-            "--find-links", bundle / "wheels", "--require-hashes", "--only-binary", ":all:",
-            *reinstall_sources, "-r", bundle / "requirements.txt", cwd=clean,
+@contextmanager
+def _install_lock(destination: Path):
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = (
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
         )
-        return _qualify(destination, manifest, clean)
+        create.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        lock = destination / INSTALL_LOCK
+        if lock.is_symlink():
+            raise ValueError("The preview install lock must be local to the virtual environment")
+        # Open for write with no sharing. An inherited handle holds the same
+        # reservation through the uv invocation, including after parent exit.
+        generic_write, open_always, normal_file = 0x40000000, 4, 0x80
+        handle = create(str(lock), generic_write, 0, None, open_always, normal_file, None)
+        if handle == ctypes.c_void_p(-1).value:
+            error = ctypes.get_last_error()
+            if error == 32:  # ERROR_SHARING_VIOLATION
+                raise ValueError("Another preview installation is using this environment")
+            raise ctypes.WinError(error)
+        try:
+            os.set_handle_inheritable(handle, True)
+            yield {"startupinfo": subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})}
+        finally:
+            kernel.CloseHandle(handle)
+        return
+
+    from fcntl import LOCK_EX, flock
+
+    # uv keeps the same open-file lock if its parent is interrupted during
+    # installation. A second installer must wait before restoring the snapshot.
+    directory = os.open(destination, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flock(directory, LOCK_EX)
+        yield {"pass_fds": (directory,)}
+    finally:
+        os.close(directory)
+
+
+def _installation_entries(bundle: Path, destination: Path, manifest: dict) -> list[str]:
+    probe = """
+import importlib.metadata
+import json
+import os
+import re
+import sys
+import sysconfig
+
+names = set(json.loads(sys.argv[1]))
+sites = {sysconfig.get_path(key) for key in ('purelib', 'platlib')}
+paths = [sysconfig.get_path('scripts'), *sites]
+for distribution in importlib.metadata.distributions(path=sites):
+    if re.sub(r'[-_.]+', '-', distribution.metadata.get('Name', '').lower()) in names:
+        paths.extend(os.fspath(distribution.locate_file(file)) for file in distribution.files or ())
+print(json.dumps(paths))
+"""
+    names = [wheel["name"] for wheel in manifest["wheels"]]
+    paths = json.loads(_run([_python(destination), "-I", "-B", "-c", probe, json.dumps(names)], capture=True))
+    entries = {"include"}
+    for raw in paths:
+        location = Path(os.path.abspath(raw))
+        for path in (location, location.resolve()):
+            if not path.is_relative_to(destination) or path == destination:
+                raise ValueError("An installed package path is outside the selected virtual environment")
+            entries.add(path.relative_to(destination).parts[0])
+    for wheel in manifest["wheels"]:
+        with ZipFile(bundle / "wheels" / wheel["file"]) as archive:
+            for member in archive.namelist():
+                path = PurePosixPath(member)
+                parts = path.parts
+                if len(parts) < 3 or not parts[0].endswith(".data") or parts[1] != "data":
+                    continue
+                if ".." in parts or "\\" in member or ":" in member:
+                    raise ValueError("A wheel has an invalid environment data path")
+                entries.add(parts[2])
+    if entries & {ROLLBACK_DIRECTORY, INSTALL_LOCK}:
+        raise ValueError("A wheel conflicts with the preview install state")
+    return sorted(entries)
+
+
+def _save_installation(destination: Path, snapshot: Path, entries: list[str]) -> None:
+    snapshot.mkdir(mode=0o700)
+    original = snapshot / "original"
+    original.mkdir()
+    present = {}
+    for name in entries:
+        source = destination / name
+        present[name] = os.path.lexists(source)
+        if not present[name]:
+            continue
+        if source.is_dir() and not source.is_symlink():
+            shutil.copytree(source, original / name, symlinks=True)
+        else:
+            shutil.copy2(source, original / name, follow_symlinks=False)
+    pending = snapshot / "entries.tmp"
+    pending.write_text(json.dumps(present), encoding="utf-8")
+    pending.replace(snapshot / "entries.json")
+
+
+def _discard_install_snapshot(snapshot: Path) -> None:
+    (snapshot / "entries.json").unlink(missing_ok=True)
+    shutil.rmtree(snapshot)
+
+
+def _restore_launchers(previous: Path, current: Path, snapshot: Path) -> None:
+    # Keep the interpreter that is running this installer at its original
+    # path, including when Windows has opened its executable.
+    with TemporaryDirectory(dir=snapshot, prefix="launchers-") as scratch:
+        scratch = Path(scratch)
+        for entry in current.iterdir():
+            if not os.path.lexists(previous / entry.name):
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+        for saved in previous.iterdir():
+            destination = current / saved.name
+            if saved.is_symlink():
+                if destination.is_symlink() and saved.readlink() == destination.readlink():
+                    continue
+            elif not destination.is_symlink() and saved.is_file() and destination.is_file():
+                if (stat.S_IMODE(saved.stat().st_mode) == stat.S_IMODE(destination.stat().st_mode)
+                        and filecmp.cmp(saved, destination, shallow=False)):
+                    continue
+            staged = scratch / saved.name
+            if saved.is_dir() and not saved.is_symlink():
+                shutil.copytree(saved, staged, symlinks=True)
+            else:
+                shutil.copy2(saved, staged, follow_symlinks=False)
+            if destination.is_dir() and not destination.is_symlink():
+                shutil.rmtree(destination)
+            staged.replace(destination)
+
+
+def _restore_installation(destination: Path, snapshot: Path) -> None:
+    if snapshot.is_symlink() or not snapshot.is_dir():
+        raise ValueError("The preview install snapshot is not a local directory")
+    record = snapshot / "entries.json"
+    if record.is_file():
+        entries = json.loads(record.read_text(encoding="utf-8"))
+        if not isinstance(entries, dict) or any(
+            Path(name).name != name or name in {"", ".", "..", ROLLBACK_DIRECTORY, INSTALL_LOCK}
+            or type(present) is not bool for name, present in entries.items()
+        ):
+            raise ValueError("The preview install snapshot is invalid")
+        rejected = snapshot / "rejected"
+        rejected.mkdir(exist_ok=True)
+        for name, present in entries.items():
+            previous, current = snapshot / "original" / name, destination / name
+            if present and not os.path.lexists(previous):
+                # Moving the saved entry back is the completion marker for it.
+                if not os.path.lexists(current):
+                    raise ValueError(f"Missing saved environment entry: {name}")
+                continue
+            if (name == _python(destination).parent.name and not previous.is_symlink()
+                    and not current.is_symlink() and previous.is_dir() and current.is_dir()):
+                _restore_launchers(previous, current, snapshot)
+                continue
+            if os.path.lexists(current):
+                current.replace(rejected / name)
+            if present:
+                previous.replace(current)
+    _discard_install_snapshot(snapshot)
+
+
+def install_existing(bundle: Path, destination: Path) -> dict:
+    """Install a verified preview and restore the old environment on failure."""
+    destination = destination.resolve()
+    snapshot = destination / ROLLBACK_DIRECTORY
+    if not destination.is_dir() or not ((destination / "pyvenv.cfg").is_file() or snapshot.is_dir()):
+        raise ValueError(f"No existing Python virtual environment at {destination}")
+    with _install_lock(destination) as lock_options:
+        if os.path.lexists(snapshot):
+            _restore_installation(destination, snapshot)
+        target = _python(destination)
+        if not (destination / "pyvenv.cfg").is_file() or not target.is_file():
+            raise ValueError(f"No existing Python virtual environment at {destination}")
+        manifest = verify(bundle)
+        _check_interpreter(target, manifest)
+        entries = _installation_entries(bundle, destination, manifest)
+        reinstall_sources = [flag for name in SOURCES for flag in ("--reinstall-package", name)]
+        clean = snapshot / "work"
+        try:
+            _save_installation(destination, snapshot, entries)
+            clean.mkdir()
+            _uv(
+                "pip", "install", "--python", target, "--offline", "--no-index", "--no-cache",
+                "--find-links", bundle / "wheels", "--require-hashes", "--only-binary", ":all:",
+                *reinstall_sources, "-r", bundle / "requirements.txt", cwd=clean, **lock_options,
+            )
+            checked = _qualify(destination, manifest, clean)
+        except BaseException:
+            if snapshot.is_dir():
+                _restore_installation(destination, snapshot)
+            raise
+        _discard_install_snapshot(snapshot)
+        return checked
 
 
 def _install(bundle: Path, destination: Path, python: str, manifest: dict) -> dict:

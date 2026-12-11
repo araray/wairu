@@ -29,6 +29,13 @@ bytes before installing, run `python BUNDLE/preview.py verify BUNDLE`.
 
 `install-existing BUNDLE` installs and checks the bundle in `/av/venvs/wairu`.
 An explicit destination can select another existing virtual environment.
+Use an idle environment for an in-place upgrade. The installer keeps the
+previous package files, launchers and wheel data until the new build passes
+its checks. A failed upgrade restores those files. After an interrupted
+upgrade, the next `install-existing` call recovers the previous installation
+before applying its bundle. An installation worker that is still running
+holds the environment lock until it exits.
+
 `install BUNDLE ENV` creates a new environment at the selected path.
 `use BUNDLE PROFILE` selects an offline release under an explicit profile path.
 
