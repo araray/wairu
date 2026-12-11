@@ -93,10 +93,10 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
 
     class HeadlessSwarm(SwarmScript):
         def answer_parent(self, messages, advertised):
-            if profile == "denied" and self.parent:
-                [denial] = [message["content"] for message in messages if message["role"] == "tool"]
-                assert "denied" in denial.lower() or "not approved" in denial.lower()
-                return "Swarm approval denied."
+            if profile == "denied":
+                assert "agent_swarm" not in advertised
+                assert all(message["role"] != "tool" for message in messages)
+                return "Swarm approval required."
             return super().answer_parent(messages, advertised)
 
         def answer_worker(self, path, messages, advertised):
@@ -180,8 +180,9 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         else:
             frames = run(entry, start)
         if profile == "denied":
-            assert frames[-1]["result"]["response"] == "Swarm approval denied."
-            assert len(script.requests) == 2 and not script.failures
+            assert frames[-1]["result"]["response"] == "Swarm approval required."
+            assert len(script.requests) == 1 and not script.failures
+            assert not any(script.workers.values())
             assert not journal.streams(str(workspace), "swarm")
             assert not any(row["type"].startswith("swarm.") for row in frames)
             return
