@@ -415,7 +415,7 @@ def test_avui_stages_a_pinned_self_critique_before_dispatch(comparison):
         peer.send(b"/council plan latest\r")
         peer.terminal(b"Stage for plan review")
         peer.send(f"/council plan {row['id']} --at {preview['council']['memo_seq']}\r".encode())
-        peer.terminal(b"Plan ready for review.")
+        peer.terminal(b"Plan revision 1")
         persisted = cli("council", "plan", row["id"], "--session", "method-owner")
         assert persisted["plan_at"] == 1 and persisted["council"] == preview["council"]
         peer.send(b"/quit\r")
