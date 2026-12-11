@@ -2828,11 +2828,14 @@ async def test_prompt_browser_reads_selected_exchanges_and_clears_expired_text(t
         await wait_for(lambda: "/allow 1" in backend.plain_text())
         host.composer.set_text(f'/trace browse "{path}"')
         assert host.composer.submit()
-        await wait_for(lambda: host.trace_browser is not None)
+        await wait_for(lambda: "F9 request text" in backend.plain_text())
         browser = host.trace_browser
 
         def key(name):
-            host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": name}))
+            routed = host.surface.tree.router.dispatch_input(
+                Event("input.key.pressed", source="test", payload={"key": name})
+            )
+            assert routed.handled
 
         key("F9")
         await wait_for(lambda: "Second request fixture" in browser.details.export_text)
