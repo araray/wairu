@@ -86,4 +86,8 @@ class DarwinFeed:
             owner_active = writer.claimed()
         return {"turn_id": turn_id, "through_seq": through, "next_after": next_after, "has_more": has_more,
                 "records": records, "state": state, "owner_active": owner_active, "review": review,
-                "local_review": local_review, "interactive": interactive}
+                "local_review": local_review, "interactive": interactive,
+                "steering_enabled": recording.opening.get("darwin_steering") == 1 and (
+                    recording.opening.get("editor_buffer_guard") is True
+                    or recording.opening.get("darwin_attached_steering") is True
+                )}

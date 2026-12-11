@@ -162,19 +162,23 @@ def queue_steering(journal, workspace, turn, command, at, text, *, headless=Fals
             """SELECT s.tail,s.category,s.parent,json_type(e.body,'$.attached_steering')='true' AS attached,
                       json_type(e.body,'$.owner_steering')='true' AS owner,
                       json_type(e.body,'$.headless_steering')='true' AS headless,
-                      json_type(e.body,'$.darwin_steering')='integer' AND json_extract(e.body,'$.darwin_steering')=1 AS darwin
+                      json_type(e.body,'$.darwin_steering')='integer' AND json_extract(e.body,'$.darwin_steering')=1 AS darwin,
+                      json_type(e.body,'$.editor_buffer_guard')='true' AS darwin_editor,
+                      json_type(e.body,'$.darwin_owner_steering')='true' AS darwin_owner,
+                      json_type(e.body,'$.darwin_attached_steering')='true' AS darwin_attached
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
                WHERE s.workspace=? AND s.id=? AND ((s.category='coding' AND e.kind='turn.opened')
                    OR (s.category='darwin-interactive' AND e.kind='darwin.opened'))""",
             (workspace, turn),
         ).fetchone()
         darwin = target is not None and target["category"] == "darwin-interactive"
-        if editor_parent is not None and (not darwin or target["parent"] != editor_parent):
+        if editor_parent is not None and (not darwin or not target["darwin_editor"] or target["parent"] != editor_parent):
             raise JournalConflict("The recorded turn belongs to another editor session")
         if darwin:
             from wairu.sessions.darwin_steering import DARWIN_TERMINAL, install_darwin_steering_guard
 
-            if owner or not target["darwin"]:
+            granted = target["darwin_owner"] if owner else target["darwin_editor"] or target["darwin_attached"]
+            if not target["darwin"] or not granted:
                 raise JournalConflict("This Darwin turn does not accept steering at that address")
             install_darwin_steering_guard(db)
         elif headless and (target is None or owner or not target["headless"]):

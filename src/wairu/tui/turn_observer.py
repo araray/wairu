@@ -59,6 +59,7 @@ _SYSTEM_ROWS = {
 _APPROVAL_BYTES = 128 * 1024
 _BACKGROUND_PAGE_SIZE = 8
 _PAUSE_REPLY_UNAVAILABLE = "Pause reply unavailable. Retry /pause after reconnecting"
+_STEER_REPLY_UNAVAILABLE = "Steering reply unavailable. Retry the unchanged correction after reconnecting"
 
 
 def _question_method(question, action):
@@ -120,6 +121,7 @@ class TurnObserver:
         self.unconfirmed_pause = None
         self.steering = None
         self.unconfirmed_steer = None
+        self.darwin_steering_at = None
         self.provider_retry_review = None
         self.archive_review = None
         self.question = None
@@ -398,7 +400,8 @@ class TurnObserver:
                             self.help.set_text(f"/pause · {hint}" if can_pause else hint)
                             if changed and not self.action:
                                 scope = f"turn {state}" if state else "watching conversation"
-                                self.status.set_text(self.approval_message or f"Shared host connected · {scope}")
+                                status = self.approval_message or f"Shared host connected · {scope}"
+                                self.status.set_text(_STEER_REPLY_UNAVAILABLE if self.unconfirmed_steer else status)
                             if "session.live" in methods and state in (None, "open"):
                                 self._show_live(await client.read_live_response(
                                     self.turn_id, conversation=self.conversation,
@@ -434,15 +437,7 @@ class TurnObserver:
                                 current = await client.turn_pause(self.turn_id, self.pause_receipt["command_id"])
                                 if current != self.pause_receipt:
                                     self._show_pause(current)
-                            if (
-                                "turn.steer.status" in methods and self.steering and not self.action
-                                and self.steering["state"] in ("queued", "admitted")
-                            ):
-                                current = await client.turn_steering(
-                                    self.steering["turn_id"], self.steering["command_id"],
-                                )
-                                if current != self.steering:
-                                    self._show_steering(current)
+                            await self._refresh_steering(client)
                         # A lost decision reply may remain unconfirmed even
                         # after the original coordinator closes the turn.
                         await asyncio.sleep(0.5)
@@ -454,11 +449,14 @@ class TurnObserver:
                 self._show_live(disconnected=True)
                 if self.unconfirmed_pause is not None:
                     self.status.set_text(_PAUSE_REPLY_UNAVAILABLE)
+                elif self.unconfirmed_steer is not None:
+                    self.status.set_text(_STEER_REPLY_UNAVAILABLE)
                 else:
                     self.status.set_text(f"Shared host unavailable · {exc}")
                 await asyncio.sleep(0.5)
             finally:
                 self.client = None
+                self.darwin_steering_at = None
 
     async def _follow_mixed(self, client):
         if client.hello.get("transcript_mixed") != 1:
@@ -492,7 +490,9 @@ class TurnObserver:
         hint = self.approval_hint if writable else "Alt+R or /review · Read-only host · /notices · Ctrl+Q"
         if not interactive:
             hint = "/notices · Ctrl+Q"
-        self.help.set_text(f"/history · /text SEQUENCE · {hint}" if self.darwin_transcript else hint)
+        if self.darwin_transcript:
+            hint = f"/history · /text SEQUENCE · {hint}"
+        self.help.set_text(hint)
         while True:
             dialogue = {}
             if self.darwin_transcript and any(event["type"] in {"darwin.opened", "darwin.completed"}
@@ -511,6 +511,10 @@ class TurnObserver:
             self.ready_position = self.cursor
             if not page["has_more"]:
                 state = self.latest_state = page["state"]
+                steerable = state == "open" and page.get("steering_enabled") and "turn.steer" in client.hello["capabilities"]
+                if bool(steerable) != (self.darwin_steering_at is not None):
+                    self.help.set_text(f"Ctrl+S steer · {hint}" if steerable else hint)
+                self.darwin_steering_at = page["through_seq"] if steerable else None
                 review = page["review"]
                 self.pending = {review["seq"]: review} if review else {}
                 self._sync_approval_notices()
@@ -520,8 +524,10 @@ class TurnObserver:
                 if page["local_review"]:
                     status += " · review in the owning terminal"
                 if status != previous_status and not self.action:
-                    self.status.set_text(self.approval_message or status)
+                    message = self.approval_message or status
+                    self.status.set_text(_STEER_REPLY_UNAVAILABLE if self.unconfirmed_steer else message)
                     previous_status = status
+                await self._refresh_steering(client)
                 await asyncio.sleep(0.5)
             page = await client.darwin_activity(self.turn_id, after=self.cursor)
 
@@ -578,7 +584,7 @@ class TurnObserver:
                     raise ValueError("Notification history unavailable")
             elif command == "/theme":
                 await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
-            elif self.darwin and command not in ("/review", "/allow", "/deny") and not (
+            elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer") and not (
                 self.darwin_transcript and command in ("/history", "/text")
             ):
                 extra = ", /history, /text SEQUENCE" if self.darwin_transcript else ""
@@ -1105,12 +1111,24 @@ class TurnObserver:
         self.steering = receipt
         self.status.set_text(describe_steering(receipt))
 
+    async def _refresh_steering(self, client):
+        current = self.steering
+        if ("turn.steer.status" in client.hello["capabilities"] and current and not self.action
+                and current["state"] in ("queued", "admitted")):
+            updated = await client.turn_steering(current["turn_id"], current["command_id"])
+            if updated != current:
+                self._show_steering(updated)
+
     async def _steer_turn(self, text):
         client = self._connected("turn.steer")
         if self.unconfirmed_steer is not None:
             turn, command, at, original = self.unconfirmed_steer
             if text != original:
                 raise ValueError("Retry the unchanged correction to check its receipt first")
+        elif self.darwin:
+            if self.darwin_steering_at is None:
+                raise ValueError("This Darwin turn cannot accept steering now")
+            turn, at, command = self.turn_id, self.darwin_steering_at, uuid4().hex
         else:
             target = self.cancel_target
             if not target or target["state"] != "ready":
@@ -1121,7 +1139,7 @@ class TurnObserver:
             receipt = await client.steer_turn(turn, command, at=at, text=text)
         except OSError as exc:
             self.unconfirmed_steer = (turn, command, at, text)
-            raise ValueError("Steering reply unavailable. Retry the unchanged correction with Ctrl+S or /steer") from exc
+            raise ValueError(_STEER_REPLY_UNAVAILABLE) from exc
         except HostError:
             self.unconfirmed_steer = None
             raise

@@ -174,7 +174,13 @@ class DarwinRecording:
             editor = interactive and body["version"] in _EDITOR_VERSIONS
             if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
                 raise ValueError("Invalid recorded Darwin editor authority.")
-            if "darwin_steering" in body and (not editor or type(body["darwin_steering"]) is not int or body["darwin_steering"] != 1):
+            terminal_steering = {key for key in ("darwin_owner_steering", "darwin_attached_steering") if key in body}
+            steering = body.get("darwin_steering")
+            if "darwin_steering" in body and (
+                not interactive or not (editor or terminal_steering) or type(steering) is not int or steering != 1
+            ):
+                raise ValueError("Invalid recorded Darwin steering authority.")
+            if terminal_steering and (editor or steering != 1 or any(body[key] is not True for key in terminal_steering)):
                 raise ValueError("Invalid recorded Darwin steering authority.")
             if body["version"] == DARWIN_EDITOR_READER_VERSION or (
                 body["version"] in (DARWIN_EDITOR_PATCH_VERSION, DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)

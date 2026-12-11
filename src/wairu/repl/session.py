@@ -70,7 +70,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import compact_tool_annotations_from_config, tool_schema_budget_from_config
 from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
-from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
+from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from wairu.config.resolver import EffectiveConfig
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
+    from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.session_history import SessionSelection
     from wairu.sessions.trace import TraceRecorder
@@ -2628,12 +2629,16 @@ class REPLSession:
                  if row.get("turn_id") == receipts.id and row.get("kind") == "tool_text"}
         self._transcript.extend(tool_text_row(row, receipts.id) for row in messages if row["seq"] not in known)
 
-    async def _record_delivered_steering(self, receipts: CodingReceipts) -> None:
+    async def _record_delivered_steering(self, receipts: CodingReceipts | JournalWriter, *, darwin=False) -> None:
         from wairu.repl.transcript import steering_row
         from wairu.sessions.turn_steering import delivered_steering
 
         def read():
             with receipts.journal.transaction() as db:
+                if darwin:
+                    from wairu.sessions.darwin_steering import delivered_darwin_steering
+
+                    return delivered_darwin_steering(db, receipts.workspace, receipts.id)
                 return delivered_steering(db, receipts.workspace, [receipts.id]).get(receipts.id, ())
 
         try:

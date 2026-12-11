@@ -12014,7 +12014,7 @@ message to the agent.
 | `/attach PATH [PATH ...]` | | Stage image files and add workspace references to an AVUI draft |
 | `/quote PATH FIRST [LAST]` | | Stage a numbered file excerpt in the owning AVUI terminal |
 | `/search QUERY [--path PATH] [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]` | | Search verified workspace code and stage excerpts in AVUI |
-| `/steer TEXT` | | Guide the next model step of an active recorded Lite turn |
+| `/steer TEXT` | | Guide the next eligible request of an active recorded turn |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
@@ -12370,6 +12370,22 @@ starting the turn. Each turn accepts up to eight corrections of up to 4,096
 UTF-8 bytes each. If the receipt is unavailable, retry the unchanged correction
 with Ctrl+S or `/steer` to check the original submission. Drafts with staged
 images use Enter to start a follow-up turn.
+
+Recorded Darwin also accepts corrections in the owning AVUI terminal.
+Enable recording in your profile and start with
+`wairu run --engine darwin --tui-backend avui`.
+
+```toml
+[wairu.darwin]
+repl_record_turns = true
+```
+
+Ctrl+S or `/steer TEXT` queues text for the next eligible planning, thinking or
+finalization request. A pending approval still covers its original change.
+Wairu shows delivered corrections before the saved answer and reports any
+corrections whose delivery could not be confirmed. Set
+`[wairu.darwin].repl_owner_steering = false` to disable owner steering for
+new Darwin turns.
 
 In AVUI, including attached turns, job completions and requests for attention
 appear as brief alerts while you work. `/notices` opens their recent history
@@ -14309,6 +14325,14 @@ Repeat the exact `/steer` command if its reply is lost. Each turn accepts up
 to eight corrections of up to 4,096 UTF-8 bytes each. From Python, get the
 exact turn ID and sequence with `cancellation_target`, submit with `steer_turn`,
 and read the receipt with `turn_steering`.
+
+To steer a recorded Darwin turn from another terminal, set
+`[wairu.darwin].repl_shared_steering = true` before opening the turn. Attach
+to its full ID on a writable host. **Ctrl+S steer** appears when the view
+has caught up to the current journal sequence. If the reply is lost,
+reconnect and submit the unchanged correction to recover its receipt.
+Python clients can obtain the current sequence and `steering_enabled` from
+`darwin_activity` before calling `steer_turn`.
 
 Use `/recovery` in an attached terminal to inspect the pending turn and its
 current journal cursor. On a writable host, enter the displayed

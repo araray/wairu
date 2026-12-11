@@ -112,6 +112,7 @@ from wairu.tui.tool_activity import tool_activity_label
 
 if TYPE_CHECKING:
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_recording import DarwinRecording
 
 
 class _WorkspaceSurface(Stack):
@@ -320,6 +321,7 @@ class WairuAvui:
         self._held_slash_command = None
         self._held_slash_status = ""
         self._recorded_turn: _RecordedTurn | None = None
+        self._darwin_turn: tuple[asyncio.Task, DarwinRecording] | None = None
         self._model_request: _ModelRequest | None = None
         self._cancel_attempt: tuple[_RecordedTurn, str] | None = None
         self._unconfirmed_steer = None
@@ -422,6 +424,11 @@ class WairuAvui:
 
     def recorded_steering(self, row: dict) -> None:
         self._append_transcript_row(row)
+
+    def darwin_turn_started(self, recording: DarwinRecording) -> None:
+        owner = asyncio.current_task()
+        if owner is not None and owner is self.turn:
+            self._darwin_turn = owner, recording
 
     def recorded_turn_preparing(self, receipts):
         owner = asyncio.current_task()
@@ -1353,21 +1360,31 @@ class WairuAvui:
     def _start_steering(self, command, done):
         parts = command.split(maxsplit=1)
         if len(parts) != 2:
-            self._reject_steering("Use /steer TEXT to guide the active recorded Lite turn", done)
+            self._reject_steering("Use /steer TEXT to guide the active recorded turn", done)
             return
         self._start_steering_text(parts[1], done)
+
+    def _active_steering_source(self):
+        target = self._active_recorded_turn()
+        if target is not None and target.started.done() and target.receipts.steering_enabled:
+            return target.receipts
+        if self._darwin_turn is not None:
+            owner, recording = self._darwin_turn
+            if owner is self.turn and not owner.done() and recording.pending and recording.opening.get("darwin_owner_steering"):
+                return recording.writer
+        return None
 
     def _start_steering_text(self, text, done):
         if self._steering_action is not None and not self._steering_action.done():
             self._reject_steering("Wait for the current steering request to settle", done)
             return
-        target = self._active_recorded_turn()
+        source = self._active_steering_source()
         if self._unconfirmed_steer is not None and self._unconfirmed_steer[2] == text:
             attempt = self._unconfirmed_steer
-        elif target is not None and target.started.done() and target.receipts.steering_enabled:
-            attempt = (target, uuid4().hex, text)
+        elif source is not None:
+            attempt = (source, uuid4().hex, text)
         else:
-            self._reject_steering("No active recorded Lite turn that supports steering", done)
+            self._reject_steering("No active recorded turn that supports steering", done)
             return
         action = asyncio.create_task(self._submit_steering(attempt, done))
         self._steering_action = action
@@ -1375,10 +1392,9 @@ class WairuAvui:
         action.add_done_callback(self.member_actions.discard)
 
     async def _submit_steering(self, attempt, done):
-        target, command_id, text = attempt
-        receipts = target.receipts
-        journal, workspace, turn_id = receipts.journal, receipts.workspace, receipts.id
-        active = target is self._active_recorded_turn()
+        source, command_id, text = attempt
+        journal, workspace, turn_id = source.journal, source.workspace, source.id
+        active = source is self._active_steering_source()
 
         def send():
             if active:
@@ -5216,6 +5232,8 @@ class WairuAvui:
         finally:
             self.foreground_job_id = None
             self._running_tools.clear()
+            if self._darwin_turn is not None and self._darwin_turn[0] is asyncio.current_task():
+                self._darwin_turn = None
             self._settle_stream(TranscriptStatus.COMPLETE)
 
     def restore_unsent_draft(self, draft: str) -> None:

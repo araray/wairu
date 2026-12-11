@@ -236,7 +236,7 @@ def steer(
     at: int = typer.Option(..., "--at", min=1, help="Reviewed journal cursor from turn watch or turn show."),
     command_id: str | None = typer.Option(None, "--command-id", help="Reuse this UUID to retry the same submission."),
 ) -> None:
-    """Queue operator guidance on a supported headless or Darwin editor turn."""
+    """Queue operator guidance on a recorded headless or Darwin turn that accepts it."""
     from wairu.sessions.turn_steering import MAX_STEER_BYTES, queue_steering
 
     try:

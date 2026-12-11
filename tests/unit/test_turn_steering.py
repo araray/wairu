@@ -255,3 +255,35 @@ async def test_darwin_steering_binds_a_racing_correction_and_fences_old_writers(
     with pytest.raises(HostError) as refused:
         observer.call("turn.steer", {"turn_id": writer.id, "at": writer.tail, "command_id": uuid4().hex, "text": "Late."})
     assert refused.value.error["code"] == "forbidden"
+
+
+@pytest.mark.parametrize("local,shared", [(True, False), (False, True), (True, True), (False, False)])
+async def test_darwin_terminal_steering_preserves_each_opening_grant(tmp_path, local, shared):
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    writer = JournalWriter(journal, workspace, "terminal", INTERACTIVE_DARWIN_RECORDING)
+    turn = DarwinRecording(writer)
+    route = FlyDarwinRoute("deepseek", "deepseek-chat", "0" * 64)
+    grants = {}
+    if local:
+        grants["darwin_owner_steering"] = True
+    if shared:
+        grants["darwin_attached_steering"] = True
+    await turn.open({"prompt": "Start", **({"darwin_steering": 1, **grants} if grants else {})}, route, None)
+
+    for at, enabled in ((None, local), (writer.tail, shared)):
+        args = journal, workspace, writer.id, uuid4().hex, at, "Scope the verification."
+        if enabled:
+            assert queue_steering(*args)["state"] == "queued"
+        else:
+            with pytest.raises(JournalConflict, match="does not accept steering at that address"):
+                queue_steering(*args)
+
+    with pytest.raises(JournalConflict, match="another editor session"):
+        queue_steering(journal, workspace, writer.id, uuid4().hex, writer.tail, "Invalid owner.", editor_parent="terminal")
+
+    with pytest.raises(JournalConflict, match="Refresh before steering|does not accept steering"):
+        queue_steering(journal, workspace, writer.id, uuid4().hex, writer.tail + 1, "Wrong cursor.")

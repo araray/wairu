@@ -592,6 +592,12 @@ class TurnRecovery:
             f"Recorded Darwin turn {turn.writer.id} · {status['state']} · {status['iterations']} completed iterations",
             f"Model {status['provider']}:{status['model']} · {status['usage']['model_attempts']} recorded attempts.",
         ]
+        if turn.opening.get("darwin_steering"):
+            from wairu.sessions.turn_steering import describe_steering, steering_receipts
+
+            writer = turn.writer
+            steering = await asyncio.to_thread(steering_receipts, writer.journal, writer.workspace, writer.id)
+            lines.extend(f"Correction {row['position']} · {describe_steering(row)}." for row in steering)
         if digest := status.get("response_schema_sha256"):
             lines.append(f"Saved response schema {digest}.")
         if reason := status.get("response_repair_reason"):

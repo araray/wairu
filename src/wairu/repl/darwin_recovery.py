@@ -1,6 +1,7 @@
 """Run and recover a recorded Darwin turn through the terminal tool bridge."""
 
 import asyncio
+import sqlite3
 from copy import copy
 from pathlib import Path
 
@@ -65,9 +66,21 @@ def _authority(session) -> str:
     })
 
 
-def _render(session, payload: dict) -> str:
-    from wairu.repl.session import _UnavailableReply
+async def _render(session, recording, payload: dict) -> str:
+    from wairu.repl.session import _UnavailableReply, logger
 
+    if recording.opening.get("darwin_steering") and not recording.opening.get("editor_buffer_guard"):
+        from wairu.sessions.turn_steering import steering_receipts
+
+        writer = recording.writer
+        await session._record_delivered_steering(writer, darwin=True)
+        try:
+            steering = await asyncio.to_thread(steering_receipts, writer.journal, writer.workspace, writer.id)
+        except (OSError, sqlite3.Error) as exc:
+            logger.debug("Could not load steering status for %s: %s", writer.id, exc)
+        else:
+            if outstanding := sum(row["state"] != "delivered" for row in steering):
+                session._recorded_notice(f"Steering corrections without confirmed delivery · {outstanding}.")
     answer = payload["response"]
     check = payload.get("required_check")
     if validation := payload.get("response_validation"):
@@ -279,9 +292,7 @@ async def start_recorded_darwin(
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
             raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
-        editor_steering = cfg.get("repl_editor_steering", True) if editor else False
-        if type(editor_steering) is not bool:
-            raise ValueError("[wairu.darwin].repl_editor_steering must be a boolean.")
+        steering = _steering_admission(cfg, session._ui, editor=editor)
         await recording.open({
             "prompt": prompt, "context": context, "authority": _authority(session),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
@@ -295,7 +306,7 @@ async def start_recorded_darwin(
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
             **({"editor_buffer_guard": True} if editor else {}),
-            **({"darwin_steering": 1} if editor_steering else {}),
+            **steering,
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
             **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
             **({"editor_handoff": handoff} if handoff else {}),
@@ -303,6 +314,24 @@ async def start_recorded_darwin(
                              inline_images=inline_images)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
+
+
+def _steering_admission(cfg, ui, *, editor):
+    if editor:
+        enabled = cfg.get("repl_editor_steering", True)
+        if type(enabled) is not bool:
+            raise ValueError("[wairu.darwin].repl_editor_steering must be a boolean.")
+        return {"darwin_steering": 1} if enabled else {}
+    owner = cfg.get("repl_owner_steering", True)
+    attached = cfg.get("repl_shared_steering", False)
+    if type(owner) is not bool or type(attached) is not bool:
+        raise ValueError("[wairu.darwin] repl_owner_steering and repl_shared_steering must be booleans.")
+    grants = {}
+    if owner and getattr(ui, "accepts_owner_steering", False) is True:
+        grants["darwin_owner_steering"] = True
+    if attached:
+        grants["darwin_attached_steering"] = True
+    return {"darwin_steering": 1, **grants} if grants else {}
 
 
 async def resume_recorded_darwin(session, recording, *, retry_provider_at: int | None = None) -> str:
@@ -315,7 +344,7 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
         if retry_provider_at is not None or latest.completed is None:
             latest.assert_can_resume(retry_provider_at)
         if latest.completed is not None:
-            return _render(session, latest.completed)
+            return await _render(session, latest, latest.completed)
         editor = getattr(session._ui, "requires_recorded_darwin", False) is True
         if latest.opening.get("editor_buffer_guard", False) is not editor:
             raise ValueError("Resume this recorded Darwin turn from its original editor or terminal surface.")
@@ -326,7 +355,7 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
                 raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
         if (payload := latest.recover_completion()) is not None:
             await latest.complete(payload)
-            return _render(session, payload)
+            return await _render(session, latest, payload)
         if session._llmcore is None:
             raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
         saved = FlyDarwinRoute.from_extra(latest.opening)
@@ -484,7 +513,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 exit_code = EXIT_REQUIRED_CHECK_FAILED
             else:
                 exit_code = 0
-            return _render(session, payload)
+            return await _render(session, recording, payload)
         reason = result.termination_reason
         if trace is not None and reason in HOST_STOP_MESSAGES:
             trace.darwin_stop(reason)

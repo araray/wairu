@@ -1118,7 +1118,8 @@ class HostClient:
         if (page.get("turn_id") != turn_id or type(through) is not int or type(cursor) is not int
                 or not after <= cursor <= through or type(more) is not bool or more != (cursor < through)
                 or through > after and cursor == after or page.get("state") not in ("open", "closed", "abandoned")
-                or not isinstance(page.get("records"), list) or type(page.get("local_review")) is not bool):
+                or not isinstance(page.get("records"), list) or type(page.get("local_review")) is not bool
+                or type(page.get("steering_enabled", False)) is not bool):
             raise HostConnectionError("The host returned inconsistent Darwin activity coordinates")
         position = after
         for row in page["records"]:

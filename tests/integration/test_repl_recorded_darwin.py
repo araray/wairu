@@ -845,6 +845,125 @@ main()
         assert f"Journal #{skipped['sequence']} · Post-tool hook skipped · agent_council · unknown" in timeline.stdout
 
 
+@pytest.mark.parametrize("shared", [False, True], ids=["owner-only", "lost-companion-reply"])
+def test_avui_steers_a_recorded_darwin_turn_without_changing_its_approval(tmp_path, monkeypatch, shared):
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.turn_steering import steering_receipts
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entry = str(Path(sys.executable).with_name("wairu"))
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_text("BEFORE\n")
+    provider = Script()
+    first, second = b"Explain the saved edit", b"Mention the verification scope"
+
+    def answer(body):
+        messages = json.dumps(body["messages"]).encode()
+        if b"strategic planning agent" in messages:
+            return "1. Apply the approved fixture edit.\n2. Report its outcome."
+        if len(provider.requests) == 2:
+            assert first not in messages and second not in messages
+            return "native-edit", "patch_file", {"path": source.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        if b"You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        assert first in messages and (second in messages) == shared
+        if shared:
+            assert messages.index(first) < messages.index(second)
+        assert source.read_text() == "AFTER\n"
+        return "Final Answer: The steered edit settled."
+
+    provider.answer = answer
+    cut = """\
+import json
+import os
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+reply = HostConnection.reply
+def cut_after_commit(self, frame):
+    result = reply(self, frame)
+    if json.loads(frame).get('method') == 'turn.steer' and 'result' in json.loads(result):
+        os._exit(72)
+    return result
+HostConnection.reply = cut_after_commit
+main()
+"""
+    socket_path = tmp_path / "host.sock"
+
+    async def feed(listener, turn):
+        async with ready_socket(listener, socket_path, workspace) as client:
+            return await client.darwin_activity(turn)
+
+    with replacement.serve(provider) as endpoint, ExitStack() as resources:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n"
+                           f"repl_shared_steering = {str(shared).lower()}\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        command = [entry, "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "steering-owner"]
+        launcher = (sys.executable, "-B", "-c", cut, "host") if shared else (entry, "host")
+        host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=launcher, env=env))
+        owner = resources.enter_context(Peer(command, env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "owner.log"))
+        owner.terminal(b"Enter sends")
+        owner.send(b"Apply the exact fixture edit and report its outcome.\r")
+        owner.terminal(b"/allow 1")
+        [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        turn = row["id"]
+        original = asyncio.run(feed(host, turn))
+        assert original["steering_enabled"] is shared and original["review"]
+        owner.send(first + b"\x13\x13")
+        owner.terminal(b"Steering queued for the next model step")
+        [owner_receipt] = steering_receipts(journal, str(workspace), turn)
+        assert owner_receipt["state"] == "queued"
+
+        attach = [entry, "turn", "attach", turn, "--socket", str(socket_path)]
+        viewer_env = {**env, "XDG_DATA_HOME": str(tmp_path / "viewer-data")}
+        viewer = resources.enter_context(Peer(attach, viewer_env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "viewer.log"))
+        if shared:
+            viewer.terminal(b"Ctrl+S steer")
+            viewer.send(b"/steer " + second + b"\r")
+            assert host.wait(timeout=10) == 72
+            viewer.terminal(b"reply unavailable. Retry the unchanged correction")
+            queued = steering_receipts(journal, str(workspace), turn)
+            assert len(queued) == 2 and [row["state"] for row in queued] == ["queued", "queued"]
+            host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=(entry, "host"), env=env))
+            viewer.terminal(b"Ctrl+S steer")
+            viewer.send(b"\r")
+            viewer.terminal(b"queued for the next model step")
+            assert steering_receipts(journal, str(workspace), turn) == queued
+        else:
+            viewer.terminal(b"Approval waiting")
+            viewer.send(b"/steer " + second + b"\r")
+            viewer.terminal(b"This Darwin turn cannot accept steering now")
+            assert steering_receipts(journal, str(workspace), turn) == [owner_receipt]
+
+        unchanged = asyncio.run(feed(host, turn))
+        assert (unchanged["through_seq"], unchanged["review"]) == (original["through_seq"], original["review"])
+        assert source.read_text() == "BEFORE\n" and len(provider.requests) == 2
+        owner.send(b"/allow 1\r")
+        for terminal in (owner, viewer):
+            terminal.terminal(b"Steer \xc2\xb7 " + first)
+            if shared:
+                terminal.terminal(b"Steer \xc2\xb7 " + second)
+            terminal.terminal(b"The steered edit settled.")
+        receipts = steering_receipts(journal, str(workspace), turn)
+        assert [row["state"] for row in receipts] == ["delivered"] * (2 if shared else 1)
+        assert len({row["attempt_seq"] for row in receipts}) == 1
+        events = json.loads(invoke(workspace, env, profile, "turn", "show", turn, "--events").stdout)
+        [decision] = [event for event in events if event["kind"] == "darwin.review.decided"]
+        assert decision["body"]["approved"] is True
+        assert source.read_text() == "AFTER\n" and not provider.failures
+        assert not (Path(viewer_env["XDG_DATA_HOME"]) / "wairu" / "journal").exists()
+
+
 @pytest.mark.parametrize("boundary", [
     "post-image", "observe-edit", "observe-settled-edit", "observe-after-post-hook",
     "observe-corrected-edit", "observe-write-file", "observe-partial-edit", "changed-after-write", "pre-tool-hook",
