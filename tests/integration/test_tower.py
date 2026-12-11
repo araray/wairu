@@ -293,7 +293,7 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
             route = "/secondary/v1/chat/completions" if which == "right" else "/v1/chat/completions"
             assert self.requests[-1]["path"] == route
             tools = {tool["function"]["name"] for tool in body["tools"]}
-            required = {"read_file_lines", "patch_file", "tower_finding", "tower_findings_inbox"}
+            required = {"glob", "grep", "read_file_lines", "patch_file", "tower_finding", "tower_findings_inbox"}
             assert required <= tools <= required | {"edit_file", "patch_files"}
             if not (feedback := fixture.native_feedback(messages, which)):
                 edit = (which, "patch_file", {"path": f"{which}.txt", "old_string": original[which],
