@@ -1,8 +1,10 @@
 """Run recorded Darwin turns under ACP editor authority."""
 
 import asyncio
+import json
 import re
 from collections import Counter
+from uuid import uuid4
 
 from acp import RequestError
 from acp.schema import LoadSessionResponse, PromptResponse
@@ -22,19 +24,20 @@ from wairu.sessions.darwin_steering import DARWIN_STEER_METHOD
 from wairu.sessions.darwin_stream import DarwinStop
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
-from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.journal import JournalConflict, UninitializedJournal
 from wairu.sessions.response_schema import ResponseSchema, response_failure_text
 from wairu.sessions.turn_steering import queue_steering, steering_receipts
 from wairu.sessions.turn_submissions import validate_prompt
+from wairu.sessions.user_questions import describe_question, parse_question_command, resolve_question
 
 
 class DarwinEditorTurn(EditorTurn):
     requires_recorded_darwin = True
 
     def __init__(self, connection, session_id, workspace, read_buffer, *, edit_handoff=False, versioned_edit=False,
-                 activity_notices=False, activity_position=None):
+                 activity_notices=False, activity_position=None, elicit_form=False):
         super().__init__(connection, session_id, workspace, read_buffer,
-                         edit_handoff=edit_handoff, versioned_edit=versioned_edit)
+                         edit_handoff=edit_handoff, versioned_edit=versioned_edit, elicit_form=elicit_form)
         self.recording = None
         self.operation = None
         self.response = None
@@ -56,6 +59,11 @@ class DarwinEditorTurn(EditorTurn):
         replay = DarwinEditorActivity(self, recording)
         await replay.sync(through=recording.writer.tail, historical=True, parked=parked)
         self.activity_position = replay.position
+
+    async def prompt_question(self, question):
+        if self.elicit_form and self.activity is not None:
+            await self.activity.sync()
+        return await super().prompt_question(question)
 
     async def finish_activity(self):
         if self.activity_observer is not None:
@@ -109,8 +117,10 @@ class DarwinAcp(WairuAcp):
     session_table = "acp_darwin_sessions"
     activity_notices = False
     commands = {
+        "answer": "Answer a recorded Darwin question (/answer ID TEXT or form JSON)",
         "archive": "Close the reviewed interrupted turn (/archive TURN_ID SEQUENCE)",
         "archive-review": "Review the settled dialogue and outstanding effects before archiving",
+        "choose": "Answer with a published choice (/choose ID CHOICE)",
         "recovery": "Inspect the recorded Darwin turn and any unconfirmed request",
         "resume": "Resume the recorded Darwin turn",
         "retry-provider": "Authorize one resend of a saved attempt (/retry-provider TURN_ID NUMBER)",
@@ -235,10 +245,45 @@ class DarwinAcp(WairuAcp):
             message += " Steering · " + " · ".join(f"{count} {state}" for state, count in sorted(amounts.items())) + "."
             status["steering"] = steering
         await bridge.send_text(message)
+        if question := turn.pending_question:
+            if "questions" in question:
+                token = question["question_id"][:12]
+                lines = [f"Darwin question form {token}"]
+                for item in question["questions"]:
+                    choices = ", ".join(f"{option['id']} = {option['label']}" for option in item["choices"])
+                    lines.append(f"{item['id']} · {item['question']}" + (f" · {choices}" if choices else ""))
+                lines.append(f'Use /answer {token} {{"answers":[{{"id":"ITEM","answer":{{"choice_id":"CHOICE"}}}}]}} '
+                             "with one answer per item, then /resume.")
+                await bridge.send_text("\n".join(lines))
+            else:
+                await bridge.send_text(describe_question(question) + "\nSend /resume after answering.")
         fields = {"wairu.dev/turnId": turn.writer.id, "wairu.dev/darwinRecovery": status}
         if status.get("pending_editor_handoff"):
             fields["wairu.dev/editorHandoff"] = "editor_handoff_pending"
         return fields
+
+    async def _answer_darwin_question(self, bridge, turn, text):
+        question = turn.pending_question
+        if not question or not turn.opening.get("editor_buffer_guard"):
+            raise _invalid("Use /recovery to inspect a pending question in this editor session.")
+        form = "questions" in question
+        try:
+            if form:
+                command, token, payload = text.split(maxsplit=2)
+                if command != "/answer" or token != question["question_id"][:12]:
+                    raise ValueError("Use /answer with the form ID and its complete JSON answer list.")
+                answer = json.loads(payload)
+            else:
+                answer = parse_question_command(question, text)
+            writer = turn.writer
+            receipt = await asyncio.to_thread(
+                resolve_question, writer.journal, writer.workspace, writer.id, writer.parent,
+                question["question_id"], question["sequence"], command_id=uuid4().hex, answer=answer, form=form, darwin=True,
+            )
+        except (ValueError, JournalConflict, RecursionError) as exc:
+            raise _invalid(str(exc)) from exc
+        await bridge.send_text(f"Answer recorded at journal #{receipt['sequence']}. Send /resume to continue.")
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/question": receipt})
 
     async def _steering_receipts(self, turn):
         if turn.opening.get("darwin_steering") != 1:
@@ -376,7 +421,8 @@ class DarwinAcp(WairuAcp):
 
         bridge = DarwinEditorTurn(self.connection, session_id, self.workspace, self.read_buffer,
                                   edit_handoff=self.edit_handoff, versioned_edit=self.versioned_edit,
-                                  activity_notices=self.activity_notices, activity_position=self.replayed_tools.get(session_id))
+                                  activity_notices=self.activity_notices, activity_position=self.replayed_tools.get(session_id),
+                                  elicit_form=self.elicit_form)
         self.active[session_id] = bridge
         meta = {"wairu.dev/engine": self.engine}
         try:
@@ -389,6 +435,8 @@ class DarwinAcp(WairuAcp):
                 return await self._inspect_archive(bridge, turn)
             if command and turn is None:
                 raise _invalid("There is no recorded Darwin turn in this editor session")
+            if command in ("/answer", "/choose"):
+                return await self._answer_darwin_question(bridge, turn, text)
             if attempt is not None and fields[1] != turn.writer.id:
                 raise _invalid("Retry must name the recorded Darwin turn in this editor session")
             if command == "/recovery":

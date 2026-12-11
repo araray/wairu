@@ -131,6 +131,7 @@ class DarwinInteractiveHost:
     recovered_coordination: tuple[str, ...] = ()
     hook_runner: Any = None
     editor_handoff: Any = None
+    question_tools: tuple[str, ...] = ()
 
 
 async def run_headless_darwin_turn(
@@ -405,8 +406,8 @@ async def run_headless_darwin_turn(
                     raise DarwinUnavailable("The saved Darwin route needs native stream verification and decision recovery.")
             if (earlier.get("pending_approval") or binds_coordination_at_dispatch) and not supports_act_resume:
                 raise DarwinUnavailable("The installed llmcore cannot reopen the saved native proposal.")
-            if interactive.coordination_tools and not (supports_act_resume and supports_decision_resume):
-                raise DarwinUnavailable("The installed llmcore cannot record and reopen exact coordination proposals.")
+            if (interactive.coordination_tools or interactive.question_tools) and not (supports_act_resume and supports_decision_resume):
+                raise DarwinUnavailable("The installed llmcore cannot record and reopen these native proposals.")
             if earlier.get("pending_native_decision") and not (supports_act_resume and supports_decision_resume):
                 raise DarwinUnavailable("The installed llmcore cannot reopen the saved Darwin decision.")
             if supports_act_resume:
@@ -423,7 +424,7 @@ async def run_headless_darwin_turn(
                     ))
                 shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if supports_decision_resume else None
                 approvals = DarwinApprovalRecorder(
-                    recording, checkpoint_limits, native_tools=native_tools,
+                    recording, checkpoint_limits, native_tools=(*native_tools, *interactive.question_tools),
                     shell=shell, safe_shell_text=safe_shell_text, shared_review_bytes=shared_review_bytes,
                     coordination_tools=interactive.coordination_tools,
                     recovered_coordination=interactive.recovered_coordination,

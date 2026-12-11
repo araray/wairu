@@ -91,6 +91,7 @@ class DarwinFeed:
                 "records": records, "state": state, "owner_active": owner_active, "review": review,
                 "local_review": local_review, "interactive": interactive,
                 **({"pause_target": pause} if pause else {}),
+                **({"questions_enabled": True} if recording.opening.get("darwin_questions", {}).get("shared") else {}),
                 "steering_enabled": recording.opening.get("darwin_steering") == 1 and (
                     recording.opening.get("editor_buffer_guard") is True
                     or recording.opening.get("darwin_attached_steering") is True

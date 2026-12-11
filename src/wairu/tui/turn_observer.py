@@ -545,6 +545,8 @@ class TurnObserver:
                     previous_status = status
                 await self._refresh_pause(client)
                 await self._refresh_steering(client)
+                if page.get("questions_enabled") and client.hello.get("darwin_questions") == 1 and not self.action:
+                    await self._refresh_question(client)
                 await asyncio.sleep(0.5)
             page = await client.darwin_activity(self.turn_id, after=self.cursor)
 
@@ -604,7 +606,7 @@ class TurnObserver:
                     raise ValueError("Notification history unavailable")
             elif command == "/theme":
                 await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
-            elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer", "/pause", "/recovery", "/retry-provider") and not (
+            elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer", "/pause", "/recovery", "/retry-provider", *FORM_COMMANDS) and not (
                 self.darwin_transcript and command in ("/history", "/text")
             ):
                 extra = ", /history, /text SEQUENCE" if self.darwin_transcript else ""
@@ -1253,7 +1255,8 @@ class TurnObserver:
 
     async def _refresh_question(self, client, *, reconnect=False):
         methods = client.hello["capabilities"]
-        current = await self._read_active_background(client) if "question.background.read" in methods else None
+        current = (await self._read_active_background(client)
+                   if not self.darwin and "question.background.read" in methods else None)
         if current is None and "question.form.pending" in methods:
             current = await client.pending_question(self.turn_id, conversation=self.conversation, form=True)
         if current is None:

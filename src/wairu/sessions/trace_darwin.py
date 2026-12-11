@@ -17,6 +17,8 @@ BREAKER_LABELS = {
     "manual_stop": "Stopped manually",
 }
 HOST_STOP_MESSAGES = {
+    "awaiting_question": "Darwin is waiting for a recorded answer.",
+    "question_changed": "The saved Darwin question could not be reopened.",
     "operator_pause": "Darwin paused at the operator's request.",
     "provider_resend_changed": "The rebuilt Darwin request differs from the reviewed attempt.",
     "provider_resend_failed": "The authorized Darwin resend failed. Inspect the recorded attempt.",

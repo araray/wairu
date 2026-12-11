@@ -119,6 +119,8 @@ class DarwinRecording:
         self.operator_interrupts: list[int] = []
         self.paused: dict | None = None
         self.pause_events: dict[int, str] = {}
+        self.questions: dict[str, dict] = {}
+        self.question_resolutions: dict[str, dict] = {}
         self.completed: dict | None = None
         self.abandoned = False
         self.retry_provider_at: int | None = None
@@ -188,6 +190,12 @@ class DarwinRecording:
                 raise ValueError("Invalid recorded Darwin provider recovery authority.")
             if SHARED_DARWIN_PAUSE in body and (not interactive or body[SHARED_DARWIN_PAUSE] is not True):
                 raise ValueError("Invalid recorded Darwin pause authority.")
+            if "darwin_questions" in body:
+                from wairu.sessions.darwin_questions import validate_question_policy
+
+                if not interactive:
+                    raise ValueError("Blocking questions require recorded interactive Darwin.")
+                validate_question_policy(body["darwin_questions"])
             terminal_steering = {key for key in ("darwin_owner_steering", "darwin_attached_steering") if key in body}
             steering = body.get("darwin_steering")
             if "darwin_steering" in body and (
@@ -238,6 +246,9 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
+                if ("pending_native_decision" in body and body["pending_native_decision"] is None
+                        and self.pending_question):
+                    raise ValueError("Settle the recorded question before advancing Darwin.")
                 if DARWIN_PAUSED in body or DARWIN_RESUMED in body:
                     self._apply_pause(sequence, body)
                     return
@@ -313,7 +324,13 @@ class DarwinRecording:
                     "state": "skipped", "outcome": "unknown",
                 }
                 self.extra.update(pending_tool_hook=None, pending_coordination_post_hook=None)
+            elif kind in ("question.requested", "question.resolved", "question.form.requested", "question.form.resolved"):
+                from wairu.sessions.darwin_questions import apply_question_receipt
+
+                apply_question_receipt(self, sequence, kind, body)
             elif kind == "darwin.completed":
+                if self.pending_question:
+                    raise ValueError("Settle the recorded question before closing Darwin.")
                 if self.response_contract is not None and (
                     not (settled := self.extra.get("structured_outcome"))
                     or contract_digest({key: body.get(key) for key in settled}) != contract_digest(settled)
@@ -419,9 +436,27 @@ class DarwinRecording:
     async def checkpoint(self, *, session_id: str, extra: dict, tokens_used=0, cost_usd=0.0, before_insert=None):
         if session_id != self.session_id:
             raise ValueError("Darwin checkpoint belongs to another turn.")
+        if "pending_native_decision" in extra and extra["pending_native_decision"] is None and self.pending_question:
+            from wairu.sessions.darwin_stream import DarwinStop
+
+            raise DarwinStop("awaiting_question", "Settle the recorded question before advancing Darwin.")
         await self._append("darwin.checkpoint", extra, before_insert=before_insert)
 
+    async def open_question(self, kind: str, request: dict):
+        from wairu.sessions.turn_pausing import require_no_pause
+
+        await self._append(kind, request, before_insert=lambda db: require_no_pause(db, self.writer.workspace, self.writer.id))
+
+    @property
+    def pending_question(self) -> dict | None:
+        if not self.pending or not self.questions:
+            return None
+        key = next(reversed(self.questions))
+        return None if key in self.question_resolutions else self.questions[key]
+
     async def complete(self, result: dict):
+        if self.pending_question:
+            raise ValueError("Settle the recorded question before closing Darwin.")
         if self.opening.get("darwin_steering") == 1:
             result = {**result, "darwin_steering": 1}
         await self._append("darwin.completed", result)
@@ -539,6 +574,8 @@ class DarwinRecording:
             **({"pending_native_decision": {"tool": decision["proposal"]["action"]["name"],
                                            "attempt": decision["attempt"]}}
                if (decision := self.extra.get("pending_native_decision")) else {}),
+            **({"pending_question": {key: question[key] for key in ("question_id", "sequence", "deadline_ms")}}
+               if (question := self.pending_question) else {}),
             **({"pending_shell_observation": observed["effect"]}
                if (observed := self.extra.get("pending_shell_observation")) else {}),
             **({"pending_file_observation": {

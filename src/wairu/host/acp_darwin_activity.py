@@ -101,9 +101,18 @@ class DarwinEditorActivity:
 
     def _tool_update(self, frame, sequence):
         kind = frame["type"]
-        if kind not in {"darwin.approval", "darwin.effect", "darwin.idempotent_tool", DARWIN_SHELL_EXIT}:
+        if kind not in {"darwin.approval", "darwin.effect", "darwin.idempotent_tool", "darwin.question", DARWIN_SHELL_EXIT}:
             return None
         position = self.position
+        if kind == "darwin.question":
+            name, state = frame["tool"], frame["state"]
+            identifier = _tool_id(position.turn_id, frame["model_call"], name)
+            meta = {"turnId": position.turn_id, "sequence": sequence, "type": kind, "state": state}
+            if state == "pending":
+                position.running[identifier] = name, meta
+                return identifier, name, "pending", "Waiting for an answer.", meta
+            position.running.pop(identifier, None)
+            return identifier, name, "completed", "Answer recorded." if state == "answered" else "Question expired.", meta
         review_at = frame.get("review_at")
         reviews = self.feed.projection.recording.tool_lineage.editor_reviews
         review = reviews.get(review_at)

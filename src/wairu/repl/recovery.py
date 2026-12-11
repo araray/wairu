@@ -619,6 +619,9 @@ class TurnRecovery:
             lines.append(f"Saved proposal {approval['tool']} · {approval['decision']}.")
         if decision := status.get("pending_native_decision"):
             lines.append(f"Saved decision {decision['tool']} from model attempt {decision['attempt']} · before review.")
+        if question := status.get("pending_question"):
+            lines.append(f"Question {question['question_id'][:12]} is waiting at #{question['sequence']}. "
+                         "Use /resume-turn to reopen it.")
         if status.get("pending_shell_observation"):
             lines.append("Saved shell exit · ready to continue from its tool result.")
         if observation := status.get("pending_file_observation"):

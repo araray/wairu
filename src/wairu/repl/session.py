@@ -4364,7 +4364,7 @@ class REPLSession:
         return allowed
 
     def _make_repl_darwin_tool_handler(self, tool_def: Any, *, private_council=None, swarm=None,
-                                      coordination_replay=None) -> Any:
+                                      coordination_replay=None, operator_interaction=False) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.
 
         W4: a thin wrapper over the ONE
@@ -4386,7 +4386,7 @@ class REPLSession:
         return build_darwin_tool_handler(
             tool_def,
             persona_allow=_persona_allow,
-            hooks=lambda: self._hook_runner,
+            hooks=None if operator_interaction else lambda: self._hook_runner,
             moderation=lambda: self._moderation_guard,
             approval=self._repl_darwin_approval_strategy,
             private_council=private_council,

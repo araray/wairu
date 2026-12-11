@@ -18,6 +18,9 @@ from wairu.sessions.darwin_dialogue import (
 )
 from wairu.sessions.darwin_edit_gate import DarwinEditGate
 from wairu.sessions.darwin_pause import DEFAULT_DARWIN_PAUSE_POLL_SECONDS, DarwinPauseMonitor, move_darwin_pause
+from wairu.sessions.darwin_questions import (
+    DARWIN_QUESTION_POLICY, DEFAULT_QUESTION_POLL_SECONDS, DarwinQuestions, validate_question_policy,
+)
 from wairu.sessions.darwin_headless import (
     DarwinHeadlessLimits,
     DarwinInteractiveHost,
@@ -229,6 +232,17 @@ async def start_recorded_darwin(
             raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
         darwin_config[name] = enabled
     cycle = cognitive_cycle_of(manager)
+    question_policy = None
+    questions = cfg.get("repl_questions", session._wairu_config_section("protocol").get("interactive_questions", False))
+    if type(questions) is not bool:
+        raise ValueError("[wairu.darwin].repl_questions must be a boolean.")
+    if questions:
+        if not all(getattr(cycle, flag, False) is True for flag in ("supports_act_resume", "supports_native_decision_resume")):
+            raise ValueError("The installed llmcore cannot reopen a recorded Darwin question.")
+        question_policy = validate_question_policy({
+            "version": 1, "shared": cfg.get("repl_share_questions", False),
+            "poll_seconds": cfg.get("repl_question_poll_seconds", DEFAULT_QUESTION_POLL_SECONDS),
+        })
     if read_bytes := read_observation_limit(cfg):
         if getattr(cycle, "supports_observe_resume", False) is not True:
             raise ValueError("The installed llmcore cannot continue a recorded file read at OBSERVE.")
@@ -364,6 +378,7 @@ async def start_recorded_darwin(
             **steering,
             **({SHARED_PROVIDER_RETRY: True} if shared_provider_retry else {}),
             **({SHARED_DARWIN_PAUSE: True, "pause_poll_seconds": pause_poll} if shared_pause else {}),
+            **({DARWIN_QUESTION_POLICY: question_policy} if question_policy is not None else {}),
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
             **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
             **({"editor_handoff": handoff} if handoff else {}),
@@ -553,6 +568,16 @@ async def _drive(session, manager, recording, route, check) -> str:
             )
             if name := _register_repl_tool(session, manager, definition):
                 admitted_tools.add(name)
+        question_tools = []
+        if opening.get(DARWIN_QUESTION_POLICY):
+            registered_names = {tool.name for tool in tools}
+            for definition in DarwinQuestions(recording, session._prompt_recorded_question).definitions():
+                if definition.name in registered_names:
+                    raise ValueError("A plugin conflicts with an admitted Darwin question tool.")
+                if name := _register_repl_tool(session, manager, definition, operator_interaction=True):
+                    question_tools.append(name)
+                    admitted_tools.add(name)
+                    tools = (*tools, definition)
         handoff = None
         if opening.get("editor_handoff"):
             from wairu.sessions.darwin_editor_handoff import DarwinEditorHandoff
@@ -589,7 +614,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
                     verifier_post_hook=getattr(session._hook_runner, "has_post_tool", False),
                     coordination_tools=reviewed_coordination, recovered_coordination=recovered_coordination,
-                    hook_runner=session._hook_runner, editor_handoff=handoff,
+                    hook_runner=session._hook_runner, editor_handoff=handoff, question_tools=tuple(question_tools),
                 ),
                 **{key: opening["options"][key]
                    for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},
@@ -614,7 +639,7 @@ async def _drive(session, manager, recording, route, check) -> str:
         if result.breaker_reason:
             message += f"\n{BREAKER_LABELS[result.breaker_reason]}."
         if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed", "steering_changed", "provider_resend_changed",
-                      "attempt_checkpoint_failed") and result.error:
+                      "attempt_checkpoint_failed", "awaiting_question", "question_changed") and result.error:
             message += f"\n{result.error}"
         if result.provider_failure:
             from wairu.sessions.provider_failure import format_provider_failure

@@ -679,8 +679,14 @@ class DarwinEffectCheckpoint:
             raise DarwinStop("effect_outcome_unknown", self.review_message(self._effect, turn_id=self.turn_id))
 
     def editor_idempotent_activity(self, name):
-        if getattr(self._manager, "opening", {}).get("editor_buffer_guard") is not True:
+        opening = getattr(self._manager, "opening", {})
+        if opening.get("editor_buffer_guard") is not True:
             return None
+        if opening.get("darwin_questions"):
+            from wairu.sessions.user_questions import QUESTION_FORM_TOOL_NAME, QUESTION_TOOL_NAME
+
+            if name in (QUESTION_FORM_TOOL_NAME, QUESTION_TOOL_NAME):
+                return None  # The question has its own stable tool activity and receipt.
         identity = uuid.uuid4().hex
 
         async def save(state):

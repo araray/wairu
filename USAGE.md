@@ -14430,6 +14430,21 @@ entries. `VALUE` is a `choice_id`, a `choice_ids` array, or `text`, expressed as
 a one-key object. Previously recorded turns keep their original tool catalog
 when resumed.
 
+#### Answer a question during a recorded Darwin turn
+
+Darwin follows `[wairu.protocol].interactive_questions` for blocking questions
+and forms. Set `[wairu.darwin].repl_questions` to override it. For an AVUI
+owner, enable `repl_record_turns = true` in the same Darwin section. New
+questions stay private to the owner by default. Set `repl_share_questions = true`
+to expose them to a companion on the exact recorded turn. The owner checks
+for an answer every `repl_question_poll_seconds` seconds, with a default of 0.1.
+
+Use the same AVUI commands and SDK methods shown above. The original answer
+deadline survives a pause or process restart. An ACP editor can offer its
+own form. If it uses the composer, `/recovery` shows the question and exact
+answer syntax. Enter the answer, then `/resume`. The owner uses the saved
+answer to continue the original tool call.
+
 To let the model send a question it can leave open while working, enable
 `background_questions = true` under `[wairu.protocol]`. This adds
 `ask_user_in_background` to new recorded Lite turns. A question may wait

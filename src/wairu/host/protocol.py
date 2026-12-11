@@ -116,6 +116,7 @@ class HostConnection:
                     "transcript_darwin": 1,
                     "darwin_provider_retry": 1,
                     "darwin_pause": 1,
+                    "darwin_questions": 1,
                     "transcript_mixed": 1,
                     "response_schema": 1,
                 }

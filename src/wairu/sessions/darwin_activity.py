@@ -68,6 +68,9 @@ class DarwinWatch:
             return [{"type": "darwin.hook_skipped", **{key: skipped[key] for key in (
                 "tool", "phase", "effect", "state", "outcome", "reviewed_at",
             )}}]
+        if event["kind"] in ("question.requested", "question.form.requested", "question.resolved", "question.form.resolved"):
+            return [{"type": "darwin.question", "tool": body["call_id"], "model_call": body["step"],
+                     "state": body.get("state", "pending")}]
         if event["kind"] != "darwin.checkpoint":
             return [{"type": event["kind"]}]
         return [*self._attempts(body), *self._boundaries(body, previous), *self._effects(body, event["seq"])]

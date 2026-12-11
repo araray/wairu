@@ -544,6 +544,12 @@ class HostService:
                 selected = _stream_id(value, field)
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
+                    if field == "turn_id" and method.startswith("question."):
+                        darwin = self._darwin_question_scope(db, selected)
+                        if darwin is not None:
+                            question = question_status(db, self.workspace, selected, darwin=True,
+                                                       form=method == "question.form.pending") if darwin["shared"] else None
+                            return {"question": question if question and question["state"] in ("pending", "expiring") else None}
                     parent = conversation_parent(db, self.workspace, selected)
                     if parent is None:
                         if field != "turn_id":
@@ -726,18 +732,23 @@ class HostService:
                                else ("turn_id", "question_id"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 question_id = _digest(params["question_id"], "question_id")
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    darwin = self._darwin_question_scope(db, turn)
+                    if darwin is not None and not darwin["shared"]:
+                        raise HostError("not_found", "No such shared question")
                 if write:
-                    parent = self._scope("coding", turn)["parent"]
+                    parent = darwin["parent"] if darwin is not None else self._scope("coding", turn)["parent"]
                     at = _number(params["at"], "at", 1)
                     command_id = _stream_id(params["command_id"], "command_id")
                     return resolve_question(
                         self.journal, self.workspace, turn, parent, question_id, at,
-                        command_id=command_id, answer=params["answer"], form=form, headless=not parent,
+                        command_id=command_id, answer=params["answer"], form=form, headless=not parent, darwin=darwin is not None,
                     )
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    self._scope_in(db, "coding", turn)
-                    question = question_status(db, self.workspace, turn, question_id, form=form)
+                    self._scope_in(db, "darwin-interactive" if darwin is not None else "coding", turn)
+                    question = question_status(db, self.workspace, turn, question_id, form=form, darwin=darwin is not None)
                 if question is None:
                     raise HostError("not_found", "No such recorded question")
                 return question
@@ -1120,6 +1131,13 @@ class HostService:
         with self.journal.transaction() as db:
             return db.execute("SELECT 1 FROM streams WHERE workspace=? AND category='darwin-interactive' AND id=?",
                               (self.workspace, turn)).fetchone() is not None
+
+    def _darwin_question_scope(self, db, turn):
+        return db.execute("""
+            SELECT s.parent, coalesce(json_type(e.body,'$.darwin_questions.shared')='true',0) AS shared
+            FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+            WHERE s.workspace=? AND s.category='darwin-interactive' AND s.id=? AND e.kind='darwin.opened'
+        """, (self.workspace, turn)).fetchone()
 
     def _swarm_board(self, action, params):
         from wairu.sessions.swarm_task_proposals import decide_proposal, list_proposals, read_proposal
