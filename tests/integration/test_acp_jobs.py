@@ -195,7 +195,8 @@ async def test_acp_job_completion_goes_only_to_the_subscribed_session(plan_host)
         await asyncio.wait_for(informed.background_notice.wait(), timeout=10)
         observed = [(sid, item) for sid, item in informed.updates if item.session_update == "notice"]
         [(destination, notice)] = observed
-        assert destination == session and "Build docs" in notice.title
+        assert destination == session
+        assert notice.title == f"Swarm review job interrupted · /tasks · {batch}"
         completion = notice.field_meta["wairu.dev/jobCompletion"]
         assert (completion["id"], completion["sequence"], completion["returncode"]) == (job, 1, 3)
         reply = await _prompt(other, session, f"/jobs read {job}")
