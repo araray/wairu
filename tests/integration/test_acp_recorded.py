@@ -1134,7 +1134,8 @@ async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(works
                 assert turn.inflight == 2 and turn.provider_retry_eligible
                 before = await companion.provider_recovery(turn.id)
                 assert before["recovery"] == {"state": "unsettled", "step": 2,
-                                               "attempt_sequence": turn.provider_attempt["sequence"], "retry_eligible": True}
+                                               "attempt_sequence": turn.provider_attempt["sequence"], "retry_eligible": True,
+                                               "read_timeout_eligible": True}
                 with pytest.raises(HostError) as busy:
                     await companion.authorize_provider_retry(turn.id, at=before["through_seq"])
                 assert busy.value.error["code"] == "busy"
@@ -1149,7 +1150,14 @@ async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(works
             foreign = await _new(connection, workspace)
             loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
             assert before["coordinator_active"]
-            assert loaded.field_meta["wairu.dev/providerRecovery"] == {**before, "coordinator_active": False}
+            reopened = loaded.field_meta["wairu.dev/providerRecovery"]
+            assert not reopened["coordinator_active"]
+            assert reopened == await companion.provider_recovery(turn.id)
+            # The live adapter can publish transport evidence before the cut
+            # without advancing the native attempt or authorization cursor.
+            assert {key: reopened[key] for key in ("turn_id", "through_seq", "recovery")} == {
+                key: before[key] for key in ("turn_id", "through_seq", "recovery")
+            }
             assert "check for a saved reply" in _messages(resumed, "agent_message_chunk")
             result = await _prompt(connection, session_id, "resume")
             snapshot = result.field_meta["wairu.dev/providerRecovery"]
@@ -1167,7 +1175,7 @@ async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(works
             async with connect_host(workspace, command=command, env=env, read_only=True) as viewer:
                 assert await viewer.provider_recovery(turn.id) == status.field_meta["wairu.dev/providerRecovery"]
                 with pytest.raises(HostError) as denied:
-                    await viewer.authorize_provider_retry(turn.id, at=at)
+                    await viewer.authorize_provider_retry(turn.id, at=at, http_read_timeout=8)
                 assert denied.value.error["code"] == "forbidden"
             authorized = await _prompt(connection, session_id, decision)
             receipt = authorized.field_meta["wairu.dev/providerRetry"]
@@ -1193,6 +1201,104 @@ async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(works
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+
+
+@pytest.mark.parametrize("amend", [False, True], ids=["new-authorization", "amend-authorization"])
+async def test_installed_acp_resends_one_recorded_request_with_a_longer_timeout(tmp_path, amend):
+    from time import sleep
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+
+    class SlowFeedback(Script):
+        def answer(self, body):
+            feedback = [row for row in body["messages"] if row["role"] == "tool"]
+            if not feedback:
+                return "file-read", "read_file_lines", {"path": "fixture.py", "offset": 1, "limit": 1}
+            assert len(feedback) == 1 and "value = 42" in feedback[0]["content"]
+
+            def respond():
+                sleep(1.6)
+                return "The saved read confirms the answer."
+
+            return respond
+
+    with replacement.serve(script := SlowFeedback()) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        env["TIKTOKEN_CACHE_DIR"] = str(Path(sys.prefix) / "share/tiktoken")
+        workspace = Path(env["HOME"])
+        (workspace / "fixture.py").write_text("value = 42\n")
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(
+            profile.read_text().replace("deepseek", "vllm").replace(replacement.MODEL.replace("deepseek", "vllm"), "qwen4")
+            .replace('thinking="disabled"', 'timeout=1\ntransport="httpx"\nfallback_context_length=32768')
+            + '\nstream_tools=true\n[wairu]\ndefault_provider="vllm"\ndefault_model="qwen4"\n',
+        )
+        original = profile.read_bytes()
+        launch = [str(entry), "--config", str(profile), "acp"]
+
+        def connect(client):
+            return acp.spawn_agent_process(client, *launch, cwd=workspace, env=env)
+
+        editor = EditorClient(workspace)
+        async with connect(editor) as (connection, _):
+            session = await _new(connection, workspace)
+            result = await _prompt(connection, session, "Read fixture.py and confirm the answer.")
+            recovery = result.field_meta["wairu.dev/providerRecovery"]
+            original_attempt = recovery["recovery"]["attempt_sequence"]
+            assert recovery["provider_outcome"]["failure"] == {"kind": "transport_timeout", "timeout_scope": "read"}
+            assert "Provider read timed out" in _messages(editor, "agent_message_chunk")
+            turn = _turn(workspace, session)
+            assert len(turn.results) == 1 and len(script.requests) == 2
+            if amend:
+                await _prompt(connection, session, f"retry-provider {turn.id} {turn.tail}")
+                turn.load()
+            cursor = turn.tail
+            action = f"retry-provider {turn.id} {cursor} --retry-read-timeout"
+            with pytest.raises(acp.RequestError):
+                await _prompt(connection, session, action + " 0")
+            foreign = await connection.new_session(cwd=str(workspace), mcp_servers=[])
+            with pytest.raises(acp.RequestError):
+                await _prompt(connection, foreign.session_id, action + " 8")
+            try:
+                result = await _prompt(connection, session, action + " 8")
+            except acp.RequestError as exc:
+                pytest.fail(f"Timeout authorization was refused: {exc.data}")
+            receipt = result.field_meta["wairu.dev/providerRetry"]
+            assert receipt["attempt_sequence"] == original_attempt and receipt["http_read_timeout"] == 8
+            assert len(script.requests) == 2 and profile.read_bytes() == original
+            assert "8s" in _messages(editor, "agent_message_chunk")
+            turn.load()
+            assert len(turn.provider_retries) == 1 and turn.pending_provider_retry["http_read_timeout"] == 8
+
+        async with connect(EditorClient(workspace)) as (connection, _):
+            await _initialize(connection)
+            await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+            repeated = await _prompt(connection, session, action + " 8")
+            assert repeated.field_meta["wairu.dev/providerRetry"] == receipt
+            with pytest.raises(acp.RequestError):
+                await _prompt(connection, session, action + " 9")
+            assert len(script.requests) == 2
+            resumed = await _prompt(connection, session, "resume")
+            assert "wairu.dev/providerRecovery" not in resumed.field_meta
+            repeated = await _prompt(connection, session, action + " 8")
+            assert repeated.field_meta["wairu.dev/providerRetry"] == receipt
+
+        if amend:
+            host = [str(entry), "--config", str(profile), "host"]
+            async with connect_host(workspace, command=host, env=env) as companion:
+                assert await companion.authorize_provider_retry(turn.id, at=cursor, http_read_timeout=8) == receipt
+
+    turn.load()
+    assert turn.closed["response"] == "The saved read confirms the answer."
+    assert len(turn.results) == 1 and profile.read_bytes() == original
+    assert len(script.requests) == 3 and script.requests[1] == script.requests[2] and not script.failures
 
 
 @pytest.mark.parametrize("preauthorize", [False, True], ids=["ordinary-resume", "authorized-before-lookup"])

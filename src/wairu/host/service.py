@@ -604,9 +604,20 @@ class HostService:
                 parent = self._scope("coding", turn)["parent"]
                 return read_turn_recovery(self.journal, self.workspace, turn, parent=parent)
             case "turn.provider_retry.authorize":
-                require_fields(params, ("turn_id", "at"))
+                require_fields(params, ("turn_id", "at"), optional=("http_read_timeout",))
                 at = _number(params["at"], "at", 1)
                 turn = self._turn(params["turn_id"])
+                if "http_read_timeout" in params:
+                    from wairu.sessions.turn_recovery import authorize_retry_read_timeout
+
+                    seconds = _number(params["http_read_timeout"], "http_read_timeout", 1, 2**31 - 1)
+                    try:
+                        receipt = asyncio.run(authorize_retry_read_timeout(turn, at, seconds, self.config_path))
+                    except (CoordinatorBusy, JournalConflict):
+                        raise
+                    except ValueError as exc:
+                        raise HostError("rejected", str(exc)) from exc
+                    return {"turn_id": turn.id, **receipt}
                 return {"turn_id": turn.id, **turn.authorize_provider_retry(at)}
             case "turn.archive.inspect":
                 require_fields(params, optional=("turn_id", "anchor_turn_id"))

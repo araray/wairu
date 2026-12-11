@@ -5764,10 +5764,17 @@ class ToolDispatcher:
                     detail = "The authorized resend differs in " + replay_change_labels(changes)
                 raise UnsettledTurn("provider_retry_changed", detail, replay_changes=changes)
             read_timeout = (owner_retry or {}).get("http_read_timeout")
-            if read_timeout is not None and not supports_retry_read_timeout(
-                self._llmcore, prepared_options.get("provider") or self._provider,
-            ):
-                raise UnsettledTurn("provider_retry_refused", "The saved route cannot override its HTTP read timeout")
+            timeout_route = None
+            if read_timeout is not None:
+                from wairu.sessions.recorded_provider import read_timeout_resend_route
+
+                timeout_route = await asyncio.to_thread(
+                    read_timeout_resend_route, receipts,
+                    prepared_options.get("provider") or self._provider,
+                    prepared_options.get("model") or self._model,
+                )
+                if not timeout_route or not supports_retry_read_timeout(self._llmcore, timeout_route["provider"]):
+                    raise UnsettledTurn("provider_retry_refused", "The saved route cannot override its HTTP read timeout")
             capacity = self._recorded_capacity if completion and replay_pin else None
             worker_capacity = (
                 self._request_schedule if worker_turn and replay_pin and not receipts.budget_id else None
@@ -5936,8 +5943,8 @@ class ToolDispatcher:
                     with tracked_capacity, throttle.tracking() if throttle else nullcontext(), accounting:
                         async with live, record_provider_outcomes(receipts, step, receipts.tail):
                             dispatch_options = prepared_options
-                            if read_timeout is not None:
-                                dispatch_options = {**prepared_options, "route_options": {
+                            if timeout_route is not None:
+                                dispatch_options = {**prepared_options, **timeout_route, "route_options": {
                                     **(prepared_options.get("route_options") or {}), "http_read_timeout": read_timeout,
                                 }}
                             answer = await self._chat(
@@ -6065,10 +6072,14 @@ class ToolDispatcher:
                         # re-validates the shared scope at admission.
                         await receipts.authorize_idle_provider_retry(cursor)
                         continue
-                if worker_turn and completion and not completion.get("stream") and receipts.recoverable_provider_attempt:
+                owner_retry_scope = receipts.interactive and receipts.allows_owner_retry_timeout
+                if (completion and receipts.recoverable_provider_attempt and (
+                    (worker_turn and not completion.get("stream"))
+                    or (owner_retry_scope and not isinstance(exc, UnsettledTurn))
+                )):
                     failure = provider_failure_metadata(exc) or {}
                     if failure.get("kind") in {"transport_timeout", "transport_connection"}:
-                        if receipts.opened.get("worker_retry_buffered_once") and buffered_retry_failure(failure):
+                        if worker_turn and receipts.opened.get("worker_retry_buffered_once") and buffered_retry_failure(failure):
                             cursor = receipts.tail
                             try:
                                 recovered = await self._lookup_saved_completion(receipts)
@@ -6083,8 +6094,11 @@ class ToolDispatcher:
                                     await receipts.authorize_buffered_retry(cursor, failure)
                                     continue
                         diagnostic = None
-                        detail = "The buffered provider connection ended without a verified reply"
-                        if unconfirmed_buffered_failure(failure):
+                        detail = (
+                            "The buffered provider connection ended without a verified reply"
+                            if worker_turn else f"Recorded reply unconfirmed. {format_provider_failure(failure)}"
+                        )
+                        if worker_turn and unconfirmed_buffered_failure(failure):
                             diagnostic = {
                                 "provider_failure": failure, "step": step,
                                 "attempt_sequence": receipts.recoverable_provider_attempt["sequence"],

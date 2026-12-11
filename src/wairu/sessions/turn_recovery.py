@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from contextlib import suppress
 from pathlib import Path
 
-from wairu.sessions.coding_archive import archive_provider_lines
+from wairu.sessions.coding_archive import archive_provider_lines, read_bound_saved_completion
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
-from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.journal import JournalConflict, UninitializedJournal
 from wairu.sessions.mcp_recovery import resolvable_mcp_effect
 from wairu.sessions.provider_replay import replay_change_labels
-from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in
+from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in, read_timeout_resend_route
 from wairu.sessions.recorded_throttle import throttle_retry_status
 from wairu.sessions.required_check import (
     required_check_failed,
@@ -299,6 +300,61 @@ def retry_timeout_cursor(snapshot):
     return None
 
 
+async def authorize_retry_read_timeout(turn, at, seconds, config_path=None, *, client=None):
+    """Authorize a direct resend without starting a provider request."""
+    with turn.claim():
+        await asyncio.to_thread(turn.load)
+        if not turn._supports_retry_timeout(seconds):
+            raise ValueError("A read-timeout override requires an unguarded direct coding turn and positive seconds.")
+        if receipt := turn.recorded_retry_read_timeout(at, seconds):
+            return receipt
+        if turn.tail != at:
+            raise JournalConflict("Turn changed. Inspect its current through_seq.")
+        pending = turn.pending_provider_retry
+        if not turn.provider_retry_eligible and not (pending and pending.get("source") is None):
+            raise ValueError("No unanswered model step with a verifiable saved input.")
+        route = recorded_turn_route(turn)
+        retry_route = await asyncio.to_thread(read_timeout_resend_route, turn, route.get("provider"), route.get("model"))
+        if retry_route is None:
+            raise ValueError("The original attempt has no verified direct provider and model for a read-timeout override.")
+        if client is not None:
+            return await _record_read_timeout(turn, at, seconds, client, retry_route["provider"])
+
+        from llmcore.api import LLMCore
+        from llmcore.exceptions import LLMCoreError
+
+        from wairu.config import llmcore_config_path
+        from wairu.credentials import llmcore_credential_options
+
+        bootstrap = turn.opened.get("llmcore_bootstrap") or retry_route
+        overrides = {"llmcore.provider_warm_up_enabled": False, **{
+            f"llmcore.default_{key}": bootstrap[key] for key in ("provider", "model") if bootstrap.get(key)
+        }}
+        try:
+            client = await LLMCore.create(
+                config_file_path=llmcore_config_path(config_path), config_overrides=overrides,
+                **llmcore_credential_options(LLMCore.create),
+            )
+        except (LLMCoreError, ValueError) as exc:
+            raise ValueError("Could not check the recorded provider route and store.") from exc
+        try:
+            return await _record_read_timeout(turn, at, seconds, client, retry_route["provider"])
+        finally:
+            await client.close()
+
+
+async def _record_read_timeout(turn, at, seconds, client, provider):
+    from wairu.sessions.tool_dispatch import supports_retry_read_timeout
+
+    if not supports_retry_read_timeout(client, provider):
+        raise ValueError("The recorded route cannot override its HTTP read timeout.")
+    if attempt := turn.recoverable_provider_attempt:
+        reply = await read_bound_saved_completion(client, attempt["completion"], turn.opened["llmcore_session_id"])
+        if reply is not None:
+            raise ValueError("A saved reply matches this request. Resume the turn to use it.")
+    return await turn.authorize_coordinated_provider_retry(at, http_read_timeout=seconds)
+
+
 def recovery_credential_target(snapshot):
     """Return the provider and storage mode for a local credential action."""
     if requirement := snapshot.get("credential_required"):
@@ -534,6 +590,9 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
             lines.append("Add --resume to reopen the turn after authorization.")
     if surface == "owner" and can_authorize and retry_timeout_cursor(snapshot):
         lines.append(f"/retry-provider {at} --retry-read-timeout SECONDS sets the timeout for this resend.")
+    if (surface == "acp" and can_authorize and phase == "provider" and not live
+            and (snapshot.get("recovery") or {}).get("read_timeout_eligible")):
+        lines.append(f"On a supported direct route, use `retry-provider {ident} {at} --retry-read-timeout SECONDS`.")
     if live:
         lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
     if surface == "picker" or phase in {"closed", "archived"}:

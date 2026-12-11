@@ -872,6 +872,22 @@ def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
     return _read_outcome(row, attempt_sequence, step)
 
 
+def read_timeout_resend_route(turn, provider, model):
+    """Make an implicit route explicit from the original request's observation."""
+    if provider and model:
+        return {"provider": provider, "model": model}
+    if not (attempt := turn.recoverable_provider_attempt):
+        return None
+    with turn.journal.transaction() as db:
+        outcome = provider_outcomes_in(db, turn.id, attempt_sequence=attempt["sequence"], step=attempt["step"])
+    if not outcome or outcome["observed_routes"] != 1 or len(outcome["routes"]) != 1:
+        return None
+    original = outcome["routes"][0]
+    if (provider and original["instance"] != provider) or (model and original["model"] != model):
+        return None
+    return {"provider": original["instance"], "model": original["model"]}
+
+
 def previous_prepared_request_in(db, turn_id, sequence):
     """Select the immediate predecessor, even if it has no provider evidence."""
     previous = db.execute("""

@@ -1031,9 +1031,12 @@ class HostClient:
         """Inspect the reviewed cursor and unsettled attempt for a recorded turn."""
         return await self.call("turn.provider_retry.inspect", turn_id=turn_id)
 
-    async def authorize_provider_retry(self, turn_id: str, *, at: int) -> dict[str, Any]:
+    async def authorize_provider_retry(
+        self, turn_id: str, *, at: int, http_read_timeout: int | None = None,
+    ) -> dict[str, Any]:
         """Authorize one resend at the reviewed cursor without starting a request."""
-        return await self.call("turn.provider_retry.authorize", turn_id=turn_id, at=at)
+        options = {} if http_read_timeout is None else {"http_read_timeout": http_read_timeout}
+        return await self.call("turn.provider_retry.authorize", turn_id=turn_id, at=at, **options)
 
     async def inspect_archive(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any] | None:
         """Read a bounded archive review at the native turn cursor."""

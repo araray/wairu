@@ -24,6 +24,7 @@ from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.provider_replay import parse_retry_read_timeout
 from wairu.sessions.session_history import SessionSelection
 from wairu.sessions.turn_recovery import (
+    authorize_retry_read_timeout,
     format_turn_recovery,
     observation_kind,
     read_turn_recovery_with_reply,
@@ -280,19 +281,9 @@ class TurnRecovery:
                 raise ValueError("Turn changed. Refresh recovery before continuing.")
             if retry_timeout_cursor(snapshot) != review.cursor:
                 raise ValueError("This request cannot override its HTTP read timeout. Refresh /recovery.")
-            with turn.claim():
-                await asyncio.to_thread(turn.load)
-                if turn.tail != review.cursor:
-                    raise ValueError("Turn changed. Refresh recovery before continuing.")
-                if attempt := turn.recoverable_provider_attempt:
-                    reply = await read_bound_saved_completion(
-                        self._session._llmcore, attempt["completion"], turn.opened["llmcore_session_id"],
-                    )
-                    if reply is not None:
-                        raise ValueError("A saved reply matches this request. Use /resume-turn.")
-                receipt = await turn.authorize_coordinated_provider_retry(
-                    review.cursor, http_read_timeout=http_read_timeout,
-                )
+            receipt = await authorize_retry_read_timeout(
+                turn, review.cursor, http_read_timeout, client=self._session._llmcore,
+            )
         sequence = receipt["sequence"]
         if (turn.pending_provider_retry or {}).get("sequence") != sequence:
             return sequence, None

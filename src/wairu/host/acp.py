@@ -83,6 +83,8 @@ from wairu.sessions.journal import JournalConflict, contract_digest, default_jou
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.managed_jobs import START_MANAGED_JOB
 from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_CONTROL_TOOLS, ProcessJobs
+from wairu.sessions.provider_failure import format_provider_failure
+from wairu.sessions.provider_replay import parse_retry_read_timeout, replay_change_labels
 from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.session_plans import format_plan, plan_address, plan_command, read_plan
 from wairu.sessions.swarm_parent import coding_swarm_effects
@@ -114,7 +116,7 @@ _COMMANDS = {
     "swarm": "Launch, inspect, stop, steer, or recover recorded swarm workers",
     "council": "Inspect /council memo, ballots or audits, draft a follow-up with /council discuss, or use /council plan",
     "recovery": "Inspect an unsettled model request",
-    "retry-provider": "Authorize a resend at the reviewed turn and cursor",
+    "retry-provider": "Authorize one resend, optionally with --retry-read-timeout SECONDS",
     "archive-review": "Inspect the verified-prefix archive and uncertain effects",
     "archive": "Archive the reviewed turn and continue from its pre-turn history",
     "questions": "Browse open background questions and queued answers",
@@ -158,9 +160,13 @@ def _provider_recovery_hint(snapshot, *, blocked=False):
 
         return f"Model step {step}, request #{attempt} · {throttle_retry_status(recovery['retry_at_ms'])}. Enter `resume` to continue."
     if recovery["state"] == "authorized":
-        return f"A resend is authorized for model step {step}, request #{attempt}. Enter `resume` to continue this turn."
+        timeout = recovery.get("http_read_timeout")
+        detail = f" The resend will use a {timeout}s HTTP read timeout." if timeout else ""
+        return f"A resend is authorized for model step {step}, request #{attempt}.{detail} Enter `resume` to continue this turn."
     hint = (f"Wairu could not verify a completed reply for model step {step}, request #{attempt}." if blocked else
             f"Model step {step} has a started request at journal #{attempt}. Enter `resume` to check for a saved reply.")
+    if failure := (snapshot.get("provider_outcome") or {}).get("failure"):
+        hint += f" {format_provider_failure(failure)}"
     if recovery["retry_eligible"]:
         hint += (f"\n\nTo authorize a resend, enter `retry-provider {snapshot['turn_id']} {snapshot['through_seq']}`. "
                  "The earlier request may have incurred usage charges.")
@@ -995,13 +1001,18 @@ class WairuAcp:
         return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/providerRecovery": snapshot})
 
     async def _retry_provider(self, bridge, parts):
-        if len(parts) != 3 or not _TURN_ID.fullmatch(parts[1]) or not re.fullmatch(r"[1-9][0-9]{0,18}", parts[2]):
-            raise _invalid("Use retry-provider TURN_ID CURSOR from recovery")
+        if (len(parts) not in (3, 5) or not _TURN_ID.fullmatch(parts[1])
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", parts[2])
+                or (len(parts) == 5 and parts[3] != "--retry-read-timeout")):
+            raise _invalid("Use retry-provider TURN_ID CURSOR [--retry-read-timeout SECONDS] from recovery")
         turn_id, at = parts[1], int(parts[2])
         await asyncio.to_thread(self._check_conversation_turn, bridge.session_id, turn_id)
         try:
-            receipt = await asyncio.to_thread(self.host.call, "turn.provider_retry.authorize", {"turn_id": turn_id, "at": at})
-        except HostError as exc:
+            params = {"turn_id": turn_id, "at": at}
+            if len(parts) == 5:
+                params["http_read_timeout"] = parse_retry_read_timeout(parts[4])
+            receipt = await asyncio.to_thread(self.host.call, "turn.provider_retry.authorize", params)
+        except (HostError, ValueError) as exc:
             raise _invalid(str(exc)) from exc
         snapshot = await self._provider_recovery(turn_id)
         recovery = snapshot["recovery"]
@@ -1497,7 +1508,7 @@ class WairuAcp:
             if name == "recovery" and len(parts) == 1:
                 return await self._recovery_command(bridge, pending)
             if name == "retry-provider" and (pending or command.startswith("/") or len(parts) > 1):
-                return await self._retry_provider(bridge, parts)
+                return await self._retry_provider(bridge, text.split())
             if name == "archive-review" and len(parts) == 1:
                 return await self._archive_review(bridge, pending)
             if name == "archive" and (command.startswith("/") or (len(parts) > 1 and _TURN_ID.fullmatch(parts[1]))):
@@ -1710,12 +1721,17 @@ class WairuAcp:
             snapshot = receipts.provider_recovery_status()
             if snapshot["recovery"] and blocked.get("state") in {
                 "provider_outcome_unknown", "provider_rate_limited", "history_changed", "history_unavailable", "provider_retry_changed",
+                "contract_changed", "provider_retry_refused",
             }:
                 self.replayed_tools[bridge.session_id] = bridge.tools
+                snapshot = await self._provider_recovery(receipts.id)
                 if blocked["state"] in {"provider_outcome_unknown", "provider_rate_limited"}:
-                    hint = _provider_recovery_hint(snapshot, blocked=True)
+                    hint = (_provider_recovery_hint(snapshot, blocked=True) if snapshot["recovery"]
+                            else "The recorded turn advanced. Enter `recovery` to review its current state.")
                 else:
                     hint = "The recorded input could not be verified. Restore the original Wairu profile and session, then enter `resume`."
+                    if labels := replay_change_labels(snapshot.get("replay_changes")):
+                        hint += f" The authorized resend differs in {labels}."
                 await bridge.send_text("\n\n" + hint)
                 meta["wairu.dev/providerRecovery"] = {**snapshot, "blocked": blocked["state"]}
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)

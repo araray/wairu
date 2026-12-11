@@ -671,6 +671,7 @@ class CodingReceipts(JournalWriter):
         self.inflight: int | None = None
         self.provider_attempt: dict[str, Any] | None = None
         self.provider_retries: dict[int, dict[str, Any]] = {}
+        self.retry_transport_reviews: dict[int, int] = {}
         self.pending_provider_retry: dict[str, Any] | None = None
         self.reconciled_attempts: dict[int, dict[str, Any]] = {}
         self.initial_input: dict[str, Any] | None = None
@@ -1682,6 +1683,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid read timeout for the pending provider retry")
             retry = {**retry, "http_read_timeout": body["http_read_timeout"]}
             self.provider_retries[retry["observed_sequence"]] = retry
+            self.retry_transport_reviews[body["observed_sequence"]] = retry["observed_sequence"]
             self.pending_provider_retry = retry
         elif kind in {
             "attempt.owner_retry", "attempt.capacity_retry", "attempt.undispatched_retry",
@@ -4448,6 +4450,16 @@ class CodingReceipts(JournalWriter):
     def _supports_retry_timeout(self, value) -> bool:
         return self.allows_owner_retry_timeout and type(value) is int and 0 < value <= 2**31 - 1
 
+    def recorded_retry_read_timeout(self, observed_sequence: int, seconds: int) -> dict[str, Any] | None:
+        """Recover an exact transport authorization, including a lost amendment reply."""
+        at = self.retry_transport_reviews.get(observed_sequence, observed_sequence)
+        receipt = self.provider_retries.get(at)
+        if receipt is None or receipt.get("source") is not None or "http_read_timeout" not in receipt:
+            return None
+        if receipt["http_read_timeout"] != seconds:
+            raise JournalConflict("The reviewed authorization already has a different read timeout")
+        return _public_provider_retry(receipt)
+
     async def authorize_coordinated_provider_retry(
         self, observed_sequence: int, *, http_read_timeout: int | None = None,
     ) -> dict[str, Any]:
@@ -4459,6 +4471,8 @@ class CodingReceipts(JournalWriter):
         if http_read_timeout is not None:
             if not self._supports_retry_timeout(http_read_timeout):
                 raise ValueError("A read-timeout override requires an unguarded direct coding turn and positive seconds")
+            if receipt := self.recorded_retry_read_timeout(observed_sequence, http_read_timeout):
+                return receipt
             pending = self.pending_provider_retry
             if pending and pending.get("source") is None and observed_sequence == self.tail:
                 if "http_read_timeout" not in pending:
@@ -4488,7 +4502,8 @@ class CodingReceipts(JournalWriter):
                 **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
             )
         if (http_read_timeout is not None
-                and self.provider_retries[observed_sequence].get("http_read_timeout") != http_read_timeout):
+                and (self.provider_retries[observed_sequence].get("source") is not None
+                     or self.provider_retries[observed_sequence].get("http_read_timeout") != http_read_timeout)):
             raise ValueError("Inspect the current retry cursor before setting its read timeout")
         return _public_provider_retry(self.provider_retries[observed_sequence])
 
