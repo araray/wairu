@@ -50,7 +50,7 @@ def recorded_commands(commands):
     turn = SimpleNamespace(id="a" * 32, steps={}, results={}, result_sequences={}, compact_feedback={},
                            offloaded_feedback={}, saved_command_refs={}, call_key=lambda step, call: (step, call),
                            workspace="/recorded/checkout", opened={"required_check": commands[0]},
-                           approvals={}, effect_sequences={})
+                           approvals={}, effects={}, effect_sequences={})
     messages = []
     for step, command in enumerate(commands):
         arguments = {"command": command}
