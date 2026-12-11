@@ -1078,10 +1078,15 @@ class CodingReceipts(JournalWriter):
                     or not (body.get("history_handoff") or body.get("compaction"))
                 ):
                     raise ValueError("Historical tool output requires an interactive handoff profile")
-            if "compact_tool_annotations" in body and (
-                version not in _INTERACTIVE_VERSIONS or body["compact_tool_annotations"] is not False
-            ):
-                raise ValueError("Invalid recorded tool annotation setting")
+            if "compact_tool_annotations" in body:
+                enabled = body["compact_tool_annotations"]
+                interactive_setting = version in _INTERACTIVE_VERSIONS and enabled is False
+                headless_setting = (
+                    enabled is True and self.stream_category == "coding" and not self.parent
+                    and "headless_route" in body and not {"parent_session", "budget_id", "pool_name"} & body.keys()
+                )
+                if not (interactive_setting or headless_setting):
+                    raise ValueError("Invalid recorded tool annotation setting")
             if "shell_output_excerpt" in body and (
                 self.stream_category != "coding" or version == 1 or "output_reader" not in body
                 or type(body["shell_output_excerpt"]) is not int
@@ -4141,9 +4146,13 @@ class CodingReceipts(JournalWriter):
 
     def can_compact_tool_annotations(self, step: int) -> bool:
         preflight = self.last_preflight or {}
+        enabled = self.opened.get("compact_tool_annotations")
+        eligible = (
+            self.interactive and not self.reactive_context and enabled is not False
+            or enabled is True and not self.context_rejections.get(step)
+        )
         return (
-            self.interactive and not self.planning and not self.budget_id and not self.reactive_context
-            and self.opened.get("compact_tool_annotations") is not False and self.tool_schema_recovery is None
+            eligible and not self.planning and not self.budget_id and self.tool_schema_recovery is None
             and self.inflight is None and preflight.get("step") == step and not preflight.get("context_source")
             and step in self.compact_feedback and preflight.get("compacted_feedback") is True
             and (self.last_preflight_sequence or 0) > self.compact_sequences[step]

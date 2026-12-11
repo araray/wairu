@@ -27,6 +27,120 @@ from wairu.sessions.journal import JournalWriter
 routes = sdk_routes
 
 
+@pytest.mark.parametrize("mode", ["default", "disabled", "reactive"])
+def test_headless_tool_annotations_compact_after_two_local_refusals(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "verifier.py").write_text(
+        'from pathlib import Path\n'
+        'with Path("checks").open("a") as record: record.write("once\\n")\n'
+        'print("start\\n" + "word " * 6000 + "MIDDLE" + "word " * 6000 + "\\nend")\n'
+    )
+    command = shlex.join([sys.executable, "-B", "verifier.py"])
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "verify", "run_command", {"command": command}
+            assert len(self.requests) == 2
+            [call, reply] = fixture.native_feedback(body["messages"], "verify")
+            assert call == ("call", "run_command")
+            assert "start" in reply[1] and "end" in reply[1]
+            assert "MIDDLE" not in reply[1] and "Use read_tool_output with artifact" in reply[1]
+            return "Verified the retained build output."
+
+    host = """
+import os
+from pathlib import Path
+from llmcore.memory.manager import MemoryManager
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+async def window(*args, **kwargs):
+    return 3100 if Path('checks').exists() else 32000
+
+save = CodingReceipts.add
+async def record(self, kind, *args, **body):
+    await save(self, kind, *args, **body)
+    if kind == 'feedback.tool_schemas_compacted':
+        os._exit(74)
+
+MemoryManager._get_precise_context_length = window
+CodingReceipts.add = record
+next_main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        base = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"').replace(
+            "[providers.deepseek]", "[providers.openrouter]",
+        ) + "max_output_tokens=768\n"
+        disabled = "compact_tool_annotations=false\n"
+        if mode == "reactive":
+            base += '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
+        opted_out = base.replace("max_output_tokens=768\n", "max_output_tokens=768\n" + disabled)
+        profile.write_text(opted_out if mode == "disabled" else base)
+        args = [*flags[:2], "--output-format", "jsonl", "--allowed-tools", "run_command,read_tool_output",
+                "--model", f"openrouter:{fixture.MODEL}"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-c", host, *args, "--record-turn", "-p", "Run the verifier and report its output."],
+            env, workspace, 40,
+        )
+        assert not expired and len(script.requests) == 1, (output, error, script.failures)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        assert (workspace / "checks").read_text() == "once\n"
+        assert turn.rejections == {1: 2} and turn.compact_feedback, (output, error, turn.last_preflight)
+        if mode == "disabled":
+            assert code != 0 and b"context_feedback_overflow" in output, (output, error)
+            assert "compact_tool_annotations" not in turn.opened and not turn.tool_schema_recovery
+            return
+
+        assert code == 74, (output, error, turn.last_preflight)
+        assert turn.opened["compact_tool_annotations"] is True
+        assert turn.reactive_context is (mode == "reactive")
+        recovery = turn.tool_schema_recovery
+        assert turn.compact_sequences[1] < recovery["preflight_sequence"] < recovery["sequence"]
+        profile.write_text(opted_out)
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-c", host, *args, "--resume-turn", turn.id], env, workspace, 40,
+        )
+        assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+        assert b"Verified the retained build output." in output and len(script.requests) == 2
+        assert (workspace / "checks").read_text() == "once\n"
+        before, after = [{tool["function"]["name"]: tool["function"] for tool in req["body"]["tools"]}
+                         for req in script.requests]
+        assert list(before) == list(after) and {"run_command", "read_tool_output"} <= before.keys()
+        assert before != after
+        for name, original in before.items():
+            shortened = after[name]
+            assert original.keys() == shortened.keys()
+            assert shortened["description"] == original["description"].partition(". ")[0] + (
+                "." if ". " in original["description"] else ""
+            )
+            assert shortened["parameters"] == {
+                **original["parameters"],
+                "properties": {name: {k: v for k, v in field.items() if k != "description"}
+                               for name, field in original["parameters"]["properties"].items()},
+            }
+        [attempt] = [entry for entry in journal.events(str(workspace), "coding", turn.id, after=recovery["sequence"])
+                     if entry["kind"] == "attempt.started"]
+        assert attempt["body"]["tool_schema_sequence"] == recovery["sequence"]
+
+
 @pytest.mark.parametrize("keep_open", [None, False], ids=["default", "disabled"])
 def test_recorded_lite_retains_wal_during_model_calls(tmp_path, keep_open):
     from benchmarks import replacement as fixture

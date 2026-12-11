@@ -92,7 +92,7 @@ from wairu.sessions.coding_receipts import (
     ProgramApprovalRequired,
     UnsettledTurn,
 )
-from wairu.sessions.deferred_tools import tool_schema_budget_from_config
+from wairu.sessions.deferred_tools import compact_tool_annotations_from_config, tool_schema_budget_from_config
 from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
 from wairu.sessions.headless_prompt import (
     BASE_SPELL,
@@ -734,6 +734,10 @@ def print_command(
                 raise ValueError("The task and opening project guidance exceed the native request guidance limit")
         headless_context = None
         headless_compaction = None
+        compact_tool_annotations = (
+            record_turn and direct_route and effective_engine == "lite" and budget is None and pool is None
+            and compact_tool_annotations_from_config(protocol_section)
+        )
         settings = wairu_config.get("compaction")
         if record_turn:
             from wairu.sessions.headless_compaction import headless_compaction_policy
@@ -945,6 +949,7 @@ def print_command(
                                    if key in receipts.opened}
                     prompt_profile = receipts.opened.get("headless_prompt_version")
                     headless_compaction = receipts.opened.get("headless_compaction")
+                    compact_tool_annotations = receipts.opened.get("compact_tool_annotations") is True
                 else:
                     tool_limits = {"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}
                     if output_limit is not None:
@@ -972,6 +977,7 @@ def print_command(
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
+                    **({"compact_tool_annotations": True} if compact_tool_annotations else {}),
                     **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
                     **({"reserve_check_round": True} if reserve_check_round else {}),
@@ -1043,6 +1049,7 @@ def print_command(
                         version=version,
                         **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                         **({"headless_compaction": headless_compaction} if headless_compaction else {}),
+                        **({"compact_tool_annotations": True} if compact_tool_annotations else {}),
                         **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                         **({"llmcore_session_id": f"headless-{receipts.id}"}
                            if headless_compaction or headless_context or swarm_scope is not None or council_preset is not None else {}),

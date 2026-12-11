@@ -24,8 +24,8 @@ def tool_schema_budget_from_config(section: object, *, override: int | None = No
     return budget
 
 
-def compact_tool_annotations_from_config(section: dict) -> bool:
-    enabled = section.get("compact_tool_annotations", True)
+def compact_tool_annotations_from_config(section: object) -> bool:
+    enabled = section.get("compact_tool_annotations", True) if isinstance(section, dict) else True
     if type(enabled) is not bool:
         raise ValueError("wairu.protocol.compact_tool_annotations must be a boolean")
     return enabled
