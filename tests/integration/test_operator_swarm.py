@@ -2905,10 +2905,11 @@ main()
 
 
 @pytest.mark.parametrize(("managed", "guarded", "protected", "batch_read", "successive"), [
-    (False, False, False, False, False), (True, False, False, False, False), (False, True, False, False, False),
-    (False, False, True, False, False), (False, False, False, True, False), (True, False, False, True, False),
-    (False, False, False, True, True),
-], ids=["reviewer", "worktree", "guarded", "required-excerpt", "reviewer-batch", "worktree-batch", "successive-batches"])
+    (False, False, False, False, None), (True, False, False, False, None), (False, True, False, False, None),
+    (False, False, True, False, None), (False, False, False, True, None), (True, False, False, True, None),
+    (False, False, False, True, "current"), (False, False, False, True, "legacy"),
+], ids=["reviewer", "worktree", "guarded", "required-excerpt", "reviewer-batch", "worktree-batch", "successive-batches",
+        "legacy-successive-batches"])
 def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected, batch_read, successive):
     from benchmarks import replacement
 
@@ -3036,6 +3037,13 @@ if CUT_STEP == 4:
 
 record = RecordedWorkerTurn.add
 async def stop_after_cut(self, kind, *args, **kwargs):
+    if LEGACY_CUT and kind == WORKER_COMPACTION_EVENT and kwargs['step'] == CUT_STEP:
+        # Reproduce the older writer's commit before its strict apply failed.
+        earlier = set(self.rolling_cut['source_ids'])
+        kwargs['saved_text_reads'] = [entry for entry in kwargs['saved_text_reads'] if entry['source'] not in earlier]
+        sequence = await self.record(f'{kind}/{args[0]}', kind, kwargs, before_insert=self.worker.require_current)
+        self._apply(kind, kwargs, sequence)
+        raise AssertionError('Live admission accepted the intentionally incomplete roster')
     await record(self, kind, *args, **kwargs)
     if kind == WORKER_COMPACTION_EVENT and kwargs['step'] == CUT_STEP:
         os._exit(74)
@@ -3080,7 +3088,8 @@ main()
         if protected:
             assignment_args = ["--require-workspace-read", "archive.txt:71-71"]
         launched = replacement.invoke(
-            sys.executable, ["-B", "-c", crash.replace("CUT_STEP", "2"), *common, "run", "--task", "Read and reopen the original answer.",
+            sys.executable, ["-B", "-c", crash.replace("CUT_STEP", "2").replace("LEGACY_CUT", "False"),
+                             *common, "run", "--task", "Read and reopen the original answer.",
                              "--model", f"deepseek:{replacement.MODEL}", *assignment_args], env, workspace, 70,
         )
         assert launched[:2] == (74, False), (launched[3], script.failures)
@@ -3098,10 +3107,23 @@ main()
         profile.write_text(original)
         if successive:
             script.first_ref = source["ref"]
+            legacy = successive == "legacy"
             interrupted = replacement.invoke(
-                sys.executable, ["-B", "-c", crash.replace("CUT_STEP", "4"), *resume], env, workspace, 70,
+                sys.executable, ["-B", "-c", crash.replace("CUT_STEP", "4").replace("LEGACY_CUT", repr(legacy)), *resume],
+                env, workspace, 70,
             )
-            assert interrupted[:2] == (74, False), (interrupted[3], script.failures)
+            assert interrupted[:2] == (1 if legacy else 74, False), (interrupted[3], script.failures)
+            assert len(script.requests) == 4
+            if legacy:
+                [raw_cut] = [row for row in journal.replay(str(workspace), "swarm-turn", turn["id"])
+                             if row["kind"] == "context.worker_compacted" and row["body"]["step"] == 4]
+                assert source not in raw_cut["body"]["saved_text_reads"]
+                assert source["ref"] in raw_cut["body"]["text"]
+                from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
+
+                pending = inspect_swarm_timeline(journal, str(workspace), batch["id"])
+                assert "Saved text reads restored from the prior cut · 1" in format_swarm_timeline(pending)
+                assert all(row["kind"] != "attempt.started" or row["step"] < 4 for row in pending["worker_events"])
             later.write_text("changed second answer 99\n")
             resume = [*common, "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown"]
         code, expired, output, error = replacement.invoke(
@@ -3125,13 +3147,22 @@ main()
             rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
             cuts = {row["body"]["step"]: row for row in rows if row["kind"] == "context.worker_compacted"}
             roster = {entry["call_id"]: entry for entry in cuts[4]["body"]["saved_text_reads"]}
-            first, second = roster["archive"], roster["later"]
-            assert first == source
+            if legacy:
+                assert cuts[4] == raw_cut and "archive" not in roster
+                [diagnostic] = [row for row in events if row["kind"] == "context.worker_compacted"
+                                and row["sequence"] == raw_cut["seq"]]
+                assert diagnostic["restored_saved_text_reads"] == 1
+                assert diagnostic["saved_text_read_count"] == len(roster) + 1
+            else:
+                assert roster["archive"] == source
+            second = roster["later"]
             links = [row["saved_text_page"] for row in events if "saved_text_page" in row]
-            assert [link["source_result_sequence"] for link in links] == [first["receipt"], second["receipt"]]
-            rosters = {row["seq"]: row["body"]["saved_text_reads"] for row in cuts.values()}
+            assert [link["source_result_sequence"] for link in links] == [source["receipt"], second["receipt"]]
+            rosters = {row["seq"]: list(row["body"]["saved_text_reads"]) for row in cuts.values()}
+            if legacy:
+                rosters[raw_cut["seq"]].insert(0, source)
             assert links[0]["context_cut_sequence"] == cuts[4]["seq"]
-            for link, entry in zip(links, (first, second)):
+            for link, entry in zip(links, (source, second)):
                 assert entry in rosters[link["context_cut_sequence"]]
             results = [row["body"]["result"]["tool_name"] for row in rows if row["kind"] == "tool.result"]
             assert results == ["read_file_ranges", "read_file_lines", "read_file_ranges", "read_file_lines",

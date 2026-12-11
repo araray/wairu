@@ -356,6 +356,31 @@ def saved_text_prefix(text, refs):
     return "\n".join(lines)
 
 
+def inherited_saved_text_roster(previous, cut):
+    """Reconstruct the roster omitted by the older literal prefix appender."""
+    if not previous or not (inherited := previous.get("saved_text_reads")):
+        return None
+    current = cut.get("saved_text_reads")
+    text, prefix = cut.get("text"), previous.get("text")
+    if (not isinstance(current, list) or not isinstance(inherited, list)
+            or len(current) + len(inherited) > MAX_SAVED_TEXT_READS
+            or not isinstance(text, str) or not isinstance(prefix, str) or not prefix):
+        return None
+    if "research_references" in cut:
+        from wairu.sessions.research_handoff import strip_research_footer
+
+        prefix = strip_research_footer(prefix)
+    if not text.startswith(prefix + "\n\n"):
+        return None
+    original, extended = previous.get("source_ids"), cut.get("source_ids")
+    if (not isinstance(original, list) or not isinstance(extended, list)
+            or len(extended) <= len(original) or extended[:len(original)] != original
+            or any(not isinstance(entry, dict) or not isinstance(entry.get("source"), str)
+                   or entry["source"] in original for entry in current)):
+        return None
+    return [*inherited, *current]
+
+
 def valid_saved_text_roster(turn, cut):
     roster = cut.get("saved_text_reads")
     if not isinstance(roster, list) or len(roster) > MAX_SAVED_TEXT_READS:

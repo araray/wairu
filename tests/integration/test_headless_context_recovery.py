@@ -1587,6 +1587,26 @@ def test_inherited_saved_text_eviction_preserves_plain_quotes_and_removes_empty_
     assert retained == "Previous history.\n" + "\n".join(map(json_line, expected)) + "\n\n"
 
 
+def test_legacy_saved_text_roster_requires_the_exact_inherited_prefix():
+    from wairu.sessions.saved_text_reads import MAX_SAVED_TEXT_READS, inherited_saved_text_roster
+
+    earlier = {"source": "original-result", "ref": "1" * 32}
+    added = {"source": "later-result", "ref": "2" * 32}
+    previous = {"source_ids": ["original-result"], "text": "Earlier rendering", "saved_text_reads": [earlier]}
+    cut = {"source_ids": ["original-result", "later-result"], "text": "Earlier rendering\n\nLater rendering",
+           "saved_text_reads": [added]}
+    assert inherited_saved_text_roster(previous, cut) == [earlier, added]
+    assert cut["saved_text_reads"] == [added]
+
+    for mismatched in (
+        {"text": "Different rendering\n\nLater rendering"},
+        {"source_ids": ["unrelated-result", "later-result"]},
+        {"saved_text_reads": [earlier, added]},
+        {"saved_text_reads": [added] * MAX_SAVED_TEXT_READS},
+    ):
+        assert inherited_saved_text_roster(previous, {**cut, **mismatched}) is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["context.headless_compacted", "context.interactive_compacted", "context.worker_compacted"])
 async def test_invalid_rolling_cut_is_rejected_before_journaling(tmp_path, kind):

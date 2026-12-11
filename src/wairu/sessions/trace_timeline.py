@@ -1136,6 +1136,8 @@ def format_timeline_entry(entry):
             lines.append(f"  Reused batch reread pointers · {entry['batch_cursor_aliases']}")
         if "saved_text_read_count" in entry:
             lines.append(f"  Saved text reads · {entry['saved_text_read_count']}")
+        if restored := entry.get("restored_saved_text_reads"):
+            lines.append(f"  Saved text reads restored from the prior cut · {restored}")
         if "research_references" in entry:
             lines.append(f"  Saved research references · {entry['research_references']}")
     if ranges := entry.get("source_ranges"):

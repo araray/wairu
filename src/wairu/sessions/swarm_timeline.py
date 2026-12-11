@@ -11,8 +11,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
+from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
 from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
+from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, inherited_saved_text_roster
 from wairu.sessions.spending import format_usd
 from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_control import member_stops_in
@@ -436,9 +438,16 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     draft_source = admitted_draft_check(manifest, worker.member)
     phases = {}
     skipped = {}
+    reopens_text = manifest.get("worker_compaction", {}).get("policy", {}).get("rolling_reopen_text_reads")
+    previous_cut = None
+    legacy_roster = False
 
     def bound_rows():
+        nonlocal previous_cut, legacy_roster
         for row in rows:
+            if reopens_text and row["kind"] == WORKER_COMPACTION_EVENT:
+                legacy_roster = legacy_roster or inherited_saved_text_roster(previous_cut, row["body"]) is not None
+                previous_cut = row["body"]
             if worker.engine is not None and row["kind"] in {"attempt.started", "attempt.settled"}:
                 phases[row["seq"]] = row["body"]
             if row["kind"] == "tool.result" and (blocker := row["body"].get("darwin_blocked_by")):
@@ -560,12 +569,10 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entry["provider_reply_recovered"] = True
     for sequence, blocker in skipped.items():
         entries[sequence].update(outcome="not_dispatched", darwin_blocked_by=blocker)
-    if manifest.get("worker_compaction", {}).get("policy", {}).get("rolling_reopen_text_reads"):
-        from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL
-
+    if reopens_text:
         targets = [entry for entry in entries.values() if entry["kind"] == "tool.result"
                    and entry.get("tool") == SAVED_TEXT_READ_TOOL and entry.get("outcome") == "succeeded"]
-        if targets:
+        if targets or legacy_roster:
             generation = max(g for (ordinal, g), start in starts.items()
                              if ordinal == worker.member and start["origin"] == worker.origin)
             replayed = replay_worker_turn(worker, worker_turn.iteration, manifest, generation)
@@ -575,6 +582,10 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 pages = {}
             else:
                 pages = {page["result_sequence"]: page for page in replayed.saved_text_pages.values()}
+                for sequence, restored in replayed.restored_saved_text_reads.items():
+                    if entry := entries.get(sequence):
+                        entry["restored_saved_text_reads"] = restored
+                        entry["saved_text_read_count"] += restored
             for entry in targets:
                 if page := pages.get(entry["sequence"]):
                     entry["saved_text_page"] = page

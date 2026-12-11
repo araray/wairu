@@ -47,7 +47,7 @@ from wairu.sessions.headless_compaction import (
     worker_rolling_policy,
 )
 from wairu.sessions.saved_text_reads import (
-    MAX_SAVED_TEXT_READS, file_feedback_policy, observe_saved_text_page, offloaded_file_feedback,
+    MAX_SAVED_TEXT_READS, file_feedback_policy, inherited_saved_text_roster, observe_saved_text_page, offloaded_file_feedback,
     retains_whole_file_source, saved_numbered_reads_enabled, saved_text_reads_enabled,
     saved_text_root, worker_saved_text_enabled,
     valid_saved_text_roster, valid_saved_text_source,
@@ -707,6 +707,7 @@ class CodingReceipts(JournalWriter):
         self.worker_tokenizer_fallback: dict[str, Any] | None = None
         self.saved_command_refs: dict[str, int] = {}
         self.saved_text_pages: dict[str, dict[str, int]] = {}
+        self.restored_saved_text_reads: dict[int, int] = {}
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         reviewed_decision = kind == "approval.decided" and self.opened.get("headless_review") and "request_id" in body
@@ -3282,8 +3283,17 @@ class CodingReceipts(JournalWriter):
         self._reset_projection()
         options = {"through": through} if through is not None else {}
         for event in self.journal.replay_in(db, self.workspace, self.category, self.id, **options):
-            self._apply(event["kind"], event["body"], event["seq"])
-            self.tail = event["seq"]
+            kind, body, sequence = event["kind"], event["body"], event["seq"]
+            restored = 0
+            if kind == WORKER_COMPACTION_EVENT and (roster := inherited_saved_text_roster(self.rolling_cut, body)) is not None:
+                # Earlier hosts could append this event before live validation failed.
+                # Rebuild the derived roster while keeping the journal event intact.
+                restored = len(roster) - len(body["saved_text_reads"])
+                body = {**body, "saved_text_reads": roster}
+            self._apply(kind, body, sequence)
+            if restored:
+                self.restored_saved_text_reads[sequence] = restored
+            self.tail = sequence
         if not self.opened:
             raise ValueError("Missing coding turn admission")
         if provenance := self.opened.get("background_reply"):

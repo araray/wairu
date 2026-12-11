@@ -283,8 +283,7 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
         from wairu.sessions.spending import BudgetLedger
         from wairu.sessions.swarm_peers import peer_grant
 
-        for event in receipt.journal.replay_in(db, source.workspace, "swarm-turn", turn.id):
-            turn._apply(event["kind"], event["body"], event["seq"])
+        turn.load_in(db)
         turn.check_spend(BudgetLedger(receipt.journal, source.workspace), reply["spend"], db=db)
         args = calls[0]["arguments"]
         items = args["items"]
