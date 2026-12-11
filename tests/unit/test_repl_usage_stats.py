@@ -875,7 +875,12 @@ async def test_last_turn_counts_local_tools_and_measures_completed_receipt_inter
         })
 
     token = "sk-fixture_PRIVATEkey1234"
-    await finish("read", executed=True, success=True, result={"content": f"fixture-source {token}"})
+    environment_token = 'fixture "quoted" \\ token'
+    monkeypatch.setenv("WAIRU_RECEIPT_FIXTURE_TOKEN", environment_token)
+    await finish("read", executed=True, success=True, result={
+        "content": f"fixture-source {token}\napi_key={token}\nNext line",
+        "nested": [{"api_key": "unprefixed-credential", "line": environment_token}],
+    })
     await finish("check", executed=True, success=True, result={
         "returncode": 2, "stdout": "fixture-source\n= 1 failed, 2 passed in 0.1s =\n",
     })
@@ -943,6 +948,11 @@ async def test_last_turn_counts_local_tools_and_measures_completed_receipt_inter
                                offset=first["next_offset"])["output"]
     payload = first["text"] + second["text"]
     assert "fixture-source [REDACTED]" in payload and token not in payload and "fixture-argument" not in payload
+    assert first["text_sha256"] == second["text_sha256"] and second["next_offset"] is None
+    assert json.loads(payload)["result"] == {
+        "content": "fixture-source [REDACTED]\napi_key=[REDACTED]\nNext line",
+        "nested": [{"api_key": "[REDACTED]", "line": "[REDACTED]"}],
+    }
     with pytest.raises(ValueError, match="in this conversation"):
         inventory_report(SimpleNamespace(session_id="other"), f"receipt {read_sequence} --turn {turn.id[:8]}")
     with pytest.raises(ValueError, match="not a tool result"):

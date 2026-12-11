@@ -20,9 +20,10 @@ _TOKEN = re.compile(
     r"[A-Za-z0-9_-]{12,}"
 )
 _BEARER = re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]+")
+_SECRET_LABEL = r"(?:[\w-]+[_-])?(?:api[_-]?key|token|secret|password)"
+_SECRET_FIELD = re.compile(rf"(?i)(?<![\w-]){_SECRET_LABEL}$")
 _ASSIGNMENT = re.compile(
-    r'''(?ix)(?<![\w-])(?P<label>(?:[\w-]+[_-])?'''
-    r'''(?:api[_-]?key|token|secret|password)["']?\s*[:=]\s*)'''
+    rf'''(?ix)(?<![\w-])(?P<label>{_SECRET_LABEL}["']?\s*[:=]\s*)'''
     r'''(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s,;}"'<>]+)'''
 )
 
@@ -32,6 +33,33 @@ def redact_known_secrets(text: str) -> str:
     text = _ASSIGNMENT.sub(r"\g<label>" + REDACTED, text)
     text = _BEARER.sub(r"\1" + REDACTED, text)
     return _TOKEN.sub(REDACTED, text)
+
+
+def redact_receipt_payload(payload: dict) -> dict:
+    """Mask fields and strings before quoting them for a paged JSON display."""
+    from llmcore.bridge.redact import redact
+
+    def clean_text(text: str) -> str:
+        return redact_known_secrets(redact(text))
+
+    def clean(value):
+        if isinstance(value, str):
+            return clean_text(value)
+        if isinstance(value, (list, tuple)):
+            return [clean(item) for item in value]
+        if isinstance(value, dict):
+            fields = {}
+            for key, item in value.items():
+                label = safe_key = clean_text(key)
+                suffix = 2
+                while safe_key in fields:
+                    safe_key = f"{label} ({suffix})"
+                    suffix += 1
+                fields[safe_key] = REDACTED if _SECRET_FIELD.search(key) else clean(item)
+            return fields
+        return value
+
+    return clean(payload)
 
 
 def transcript_redactor(workspace: Path, rules: Path | None) -> Callable[..., str]:

@@ -729,14 +729,12 @@ def _tool_result_call(turn, sequence):
 
 
 def _tool_output_page(result, offset, limit, *, draft_check=None):
-    from llmcore.bridge.redact import redact
-
-    from wairu.sessions.session_redaction import redact_known_secrets
+    from wairu.sessions.session_redaction import redact_receipt_payload
 
     payload = {key: result[key] for key in ("result", "error", "output_artifacts", "recovery") if key in result}
     if draft_check is not None:
         payload["draft_check"] = draft_check
-    text = redact(redact_known_secrets(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)))
+    text = json.dumps(redact_receipt_payload(payload), ensure_ascii=False, indent=2, sort_keys=True)
     text = re.sub(r"[\x7f-\x9f]", lambda m: f"\\u{ord(m[0]):04x}", text)
     if offset > len(text):
         raise ValueError("The output offset exceeds the saved result display length.")
