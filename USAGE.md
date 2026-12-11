@@ -146,6 +146,11 @@ file leaves its edit unconfirmed. Wairu preserves the current file and
 saves the verdict for later replay. `--require-check COMMAND` can also
 require a passing verifier.
 
+When you use both options, Wairu checks the approved file images at
+verifier dispatch and settlement. A zero shell exit can still leave the
+required check superseded. The report names the affected paths and
+headless mode returns exit code 9 when the edits themselves are confirmed.
+
 When a tool group settles at the limit, Wairu asks for a final answer with
 tools disabled. That request asks the model to report verified results and
 any remaining work. The terminal displays the limit when reached. Headless

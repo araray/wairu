@@ -459,6 +459,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 action = ("verify", "run_command", verifier)
             elif mode.startswith("bound-verifier-"):
                 assert feedback[-1].tool_call_id == "verify"
+                notice = 'approved edits were unconfirmed for ["answer.py"]'
+                assert (notice in context[-1].content) == (mode != "bound-verifier-stable")
                 (workspace / "answer.py").write_text("value = 2\n")
                 return {"message": {"role": "assistant", "content": "The verifier returned zero."}}
             elif mode in ("verifier-only", "late-verifier") and not feedback:

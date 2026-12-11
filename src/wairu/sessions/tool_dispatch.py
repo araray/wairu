@@ -3486,7 +3486,13 @@ class ToolDispatcher:
 
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
         from wairu.plugins.builtin.files import symbol_suggestion_scope
-        from wairu.sessions.required_edits import edit_reminder, edit_reminder_paths, edit_requirement, required_edits_report
+        from wairu.sessions.required_edits import (
+            REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
+            edit_reminder,
+            edit_reminder_paths,
+            edit_requirement,
+            required_edits_report,
+        )
         from wairu.sessions.required_check import (
             CHECK_FINISH_PROMPT,
             CHECK_REMINDER_PROMPT,
@@ -5290,7 +5296,14 @@ class ToolDispatcher:
                 and (check := required_check_report(receipts, pending=True))
                 and check.get("step") == _round
             ):
-                if check["status"] == "inconsistent":
+                if (receipts.opened.get("required_edit_version") == REQUIRED_EDIT_CHECK_GUIDANCE_VERSION
+                        and (paths := check.get("unconfirmed_edit_inputs"))):
+                    continuation += (
+                        f"\n\nThe shell exited with code 0 while approved edits were unconfirmed for {json.dumps(paths)}. "
+                        "Verify the current file images before running the exact required check again. "
+                        "If tools are unavailable, report the superseded check."
+                    )
+                elif check["status"] == "inconsistent":
                     continuation += f"\n\n{check_conflict_detail(check)}. The required check is incomplete."
                 elif (receipts.opened.get("repeated_tool_failure") == PYTEST_COLLECTION_FAILURE_POLICY
                       and (check_hint := check_collection_guidance(receipts, check))):

@@ -8,6 +8,8 @@ from wairu.plugins.patch_files import MAX_FILES, PATCH_FILES, inspect_patch_file
 EXIT_REQUIRED_EDIT_MISSING = 11
 REQUIRED_EDIT_VERSION = 1
 REQUIRED_EDIT_CHECK_INPUTS_VERSION = 2
+REQUIRED_EDIT_CHECK_GUIDANCE_VERSION = 3
+REQUIRED_EDIT_VERIFIER_VERSIONS = (REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_EDIT_CHECK_GUIDANCE_VERSION)
 _LOCAL_FILE_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
 
 
@@ -145,7 +147,7 @@ def valid_required_edit_completion(turn, body):
 
 def observes_verifier_edits(turn, kind, body):
     """Bind the required check to the approved edits it could have verified."""
-    if turn.opened.get("required_edit_version") != REQUIRED_EDIT_CHECK_INPUTS_VERSION:
+    if turn.opened.get("required_edit_version") not in REQUIRED_EDIT_VERIFIER_VERSIONS:
         return False
     step = body.get("step")
     if kind == "tool.result":

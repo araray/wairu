@@ -157,7 +157,7 @@ from wairu.sessions.session_plans import (
 )
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
 from wairu.sessions.required_edits import (
-    REQUIRED_EDIT_CHECK_INPUTS_VERSION,
+    REQUIRED_EDIT_VERIFIER_VERSIONS,
     REQUIRED_EDIT_VERSION,
     edit_reminder_paths,
     observe_verifier_edits,
@@ -727,8 +727,8 @@ class CodingReceipts(JournalWriter):
         if kind == "turn.opened":
             if "required_edit_version" in body and ("required_edit_paths" not in body
                     or type(body["required_edit_version"]) is not int
-                    or body["required_edit_version"] not in (REQUIRED_EDIT_VERSION, REQUIRED_EDIT_CHECK_INPUTS_VERSION)
-                    or (body["required_edit_version"] == REQUIRED_EDIT_CHECK_INPUTS_VERSION and not body.get("required_check"))):
+                    or body["required_edit_version"] not in (REQUIRED_EDIT_VERSION, *REQUIRED_EDIT_VERIFIER_VERSIONS)
+                    or (body["required_edit_version"] in REQUIRED_EDIT_VERIFIER_VERSIONS and not body.get("required_check"))):
                 raise ValueError("Invalid required edit policy version")
             if "required_edit_paths" in body and (
                 self.stream_category != "coding" or not valid_edit_paths(body["required_edit_paths"])

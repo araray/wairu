@@ -107,7 +107,7 @@ from wairu.sessions.headless_prompt import (
 )
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
-from wairu.sessions.required_edits import REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_EDIT_VERSION, required_edit_completion
+from wairu.sessions.required_edits import REQUIRED_EDIT_CHECK_GUIDANCE_VERSION, REQUIRED_EDIT_VERSION, required_edit_completion
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
     HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS,
@@ -1047,7 +1047,7 @@ def print_command(
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
                         **({"required_edit_paths": required_edit_paths,
-                            "required_edit_version": REQUIRED_EDIT_CHECK_INPUTS_VERSION if require_check else REQUIRED_EDIT_VERSION}
+                            "required_edit_version": REQUIRED_EDIT_CHECK_GUIDANCE_VERSION if require_check else REQUIRED_EDIT_VERSION}
                            if required_edit_paths else {}),
                         **({"reserve_check_round": True} if reserve_check_round else {}),
                         **check_fields,

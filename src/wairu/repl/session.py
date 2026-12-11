@@ -103,7 +103,7 @@ from wairu.sessions.tool_outcomes import (
     offload_shell_feedback_from_config, reasoning_tokens_from_config, recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
-from wairu.sessions.required_edits import REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_EDIT_VERSION, required_edit_completion
+from wairu.sessions.required_edits import REQUIRED_EDIT_CHECK_GUIDANCE_VERSION, REQUIRED_EDIT_VERSION, required_edit_completion
 from wairu.spec_verification import observe_spec_completion, spec_completion_failed
 from wairu.tui.components import (
     StreamRenderer,
@@ -2172,7 +2172,7 @@ class REPLSession:
                 if self.check_tail_lines is not None:
                     response_fields["required_check_tail_lines"] = self.check_tail_lines
             if self._required_edit_paths and "required_check" in response_fields:
-                response_fields["required_edit_version"] = REQUIRED_EDIT_CHECK_INPUTS_VERSION
+                response_fields["required_edit_version"] = REQUIRED_EDIT_CHECK_GUIDANCE_VERSION
             if planning and not self._tool_dispatcher.supports_planning():
                 raise UnsettledTurn(
                     "planning_unavailable", "Planning requires native tool feedback from the configured llmcore route",
