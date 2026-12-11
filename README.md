@@ -27,8 +27,8 @@ ecosystem.
 
 ## Wairu and Wairu NEXT
 
-This branch (`feature/wairu-next`) installs two commands that run the same
-program with different default profiles:
+Wairu installs two commands that run the same program with different default
+profiles.
 
 | Command | Defaults |
 |---|---|
@@ -89,10 +89,11 @@ py -3.11 .\scripts\install_next.py "C:\Dev\Wairu"
 & "C:\Dev\Wairu\.venv\Scripts\wairu-next.exe" --version
 ```
 
-The script clones Wairu's `feature/wairu-next` branch and the `main`
-branches of Confy, Grimoire, and llmcore from GitHub. It installs all four
-checkouts in editable mode in the destination's `.venv`. Run it again to
-fast-forward existing checkouts and refresh the environment. The
+The script clones the `main` branches of Wairu, Confy, Grimoire, and llmcore
+from GitHub. It installs all four checkouts in editable mode in the
+destination's `.venv`. Run it again to fast-forward existing checkouts and
+refresh the environment. A clean Wairu checkout on the retired NEXT branch
+moves to `main` when its commits are already included there. The
 `openai` extra supplies the SDK used by OpenAI, DeepSeek, and Kimi. Pass
 `--llmcore-extras openai,anthropic` to include Anthropic or
 `--llmcore-extras=` for a base install.

@@ -12,12 +12,31 @@ import sys
 import venv
 from pathlib import Path
 
-BRANCHES = {"confy": "main", "grimoire": "main", "llmcore": "main", "wairu": "feature/wairu-next"}
+BRANCHES = {"confy": "main", "grimoire": "main", "llmcore": "main", "wairu": "main"}
 
 
 def run(args: list[str], *, capture: bool = False) -> str:
     result = subprocess.run(args, check=True, encoding="utf-8", stdout=subprocess.PIPE if capture else None)
     return result.stdout.strip() if capture else ""
+
+
+def switch_merged_wairu_checkout(repo: list[str], path: Path, tracking: str) -> None:
+    """Move a clean installation off the retired NEXT branch."""
+    if run([*repo, "status", "--porcelain"], capture=True):
+        raise ValueError(f"{path} has local changes. Save them before moving the Wairu checkout to main.")
+    has_main = subprocess.run([*repo, "show-ref", "--verify", "--quiet", "refs/heads/main"], check=False).returncode == 0
+    for revision in ("HEAD", "refs/heads/main") if has_main else ("HEAD",):
+        if subprocess.run([*repo, "merge-base", "--is-ancestor", revision, tracking], check=False).returncode != 0:
+            raise ValueError(f"{path} has commits outside the downloaded main. Review those commits before switching.")
+
+    print(f"Moving {path} to main", flush=True)
+    # Older installer clones only fetched feature/wairu-next. Include main in
+    # their normal Git fetch as well as in this invocation's explicit fetch.
+    run([*repo, "remote", "set-branches", "--add", "origin", "main"])
+    if has_main:
+        run([*repo, "switch", "main"])
+    else:
+        run([*repo, "switch", "--create", "main", "--track", tracking])
 
 
 def checkout(git: list[str], name: str, branch: str, path: Path, *, use_ssh: bool = False) -> None:
@@ -37,12 +56,15 @@ def checkout(git: list[str], name: str, branch: str, path: Path, *, use_ssh: boo
     if origin.removesuffix(".git") not in (https.removesuffix(".git"), ssh.removesuffix(".git")):
         raise ValueError(f"{path} has a different origin. Expected {https} or {ssh}.")
     current = run([*repo, "branch", "--show-current"], capture=True)
-    if current != branch:
+    moving_to_main = name == "wairu" and current == "feature/wairu-next" and branch == "main"
+    if current != branch and not moving_to_main:
         raise ValueError(f"{path} is on {current or 'a detached HEAD'}. Switch to {branch} or use another directory.")
 
     print(f"Fetching {name} [{branch}]", flush=True)
     tracking = f"refs/remotes/origin/{branch}"
     run([*repo, "fetch", "--no-tags", url, f"refs/heads/{branch}:{tracking}"])
+    if moving_to_main:
+        switch_merged_wairu_checkout(repo, path, tracking)
     run([*repo, "merge", "--ff-only", tracking])
 
 
