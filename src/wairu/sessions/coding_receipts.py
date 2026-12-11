@@ -157,7 +157,15 @@ from wairu.sessions.session_plans import (
 )
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
 from wairu.sessions.required_edits import (
-    REQUIRED_EDIT_VERSION, edit_reminder_paths, required_edits_report, valid_edit_paths, valid_required_edit_completion,
+    REQUIRED_EDIT_CHECK_INPUTS_VERSION,
+    REQUIRED_EDIT_VERSION,
+    edit_reminder_paths,
+    observe_verifier_edits,
+    observes_verifier_edits,
+    required_edits_report,
+    valid_edit_paths,
+    valid_required_edit_completion,
+    validate_verifier_edit_observation,
 )
 from wairu.sessions.swarm_index import INDEX_READER, MOUNTED_SEARCH_PROOF
 from wairu.sessions.swarm_source import REVIEW_FILE_READER
@@ -718,7 +726,9 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             if "required_edit_version" in body and ("required_edit_paths" not in body
-                    or type(body["required_edit_version"]) is not int or body["required_edit_version"] != REQUIRED_EDIT_VERSION):
+                    or type(body["required_edit_version"]) is not int
+                    or body["required_edit_version"] not in (REQUIRED_EDIT_VERSION, REQUIRED_EDIT_CHECK_INPUTS_VERSION)
+                    or (body["required_edit_version"] == REQUIRED_EDIT_CHECK_INPUTS_VERSION and not body.get("required_check"))):
                 raise ValueError("Invalid required edit policy version")
             if "required_edit_paths" in body and (
                 self.stream_category != "coding" or not valid_edit_paths(body["required_edit_paths"])
@@ -2318,6 +2328,7 @@ class CodingReceipts(JournalWriter):
             self.blocked = body
         elif kind == "effect.started":
             key = self.call_key(body.get("step"), body["call_id"])
+            validate_verifier_edit_observation(self, kind, body)
             proof = body.get("proof")
             request = self.requests.get(key) or {}
             if "private_council_approval_at" in body and not (isinstance(proof, dict) and "private_council" in proof):
@@ -2525,6 +2536,7 @@ class CodingReceipts(JournalWriter):
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            validate_verifier_edit_observation(self, kind, body)
             reason = self.approvals.get(key, {}).get("denial_reason")
             if result.get("denial_reason") != reason or (reason is not None and (
                 result.get("error_code") != "denied" or result.get("success") is not False
@@ -3330,6 +3342,8 @@ class CodingReceipts(JournalWriter):
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
 
+        if observes_verifier_edits(self, kind, body):
+            body["required_edit_inputs"] = await asyncio.to_thread(observe_verifier_edits, self)
         if kind == HEADLESS_COMPACTION_EVENT and self._rolling_event_error(kind, body) is not None:
             # Durability guard for ordinary headless rolling compaction: the
             # candidate cut fails the same structural validation replay

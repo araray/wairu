@@ -450,7 +450,18 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             feedback = [message for message in context if message.role == "tool"]
             action = None
             verifier = {"command": f"{shlex.quote(sys.executable)} verify.py"}
-            if mode in ("verifier-only", "late-verifier") and not feedback:
+            if mode.startswith("bound-verifier-") and not feedback:
+                action = ("corrected", "patch_file", {"path": "answer.py", "old_string": "value = 1",
+                                                       "new_string": "value = 2"})
+            elif mode.startswith("bound-verifier-") and feedback[-1].tool_call_id == "corrected":
+                if mode == "bound-verifier-before":
+                    (workspace / "answer.py").write_text("value = 1\n")
+                action = ("verify", "run_command", verifier)
+            elif mode.startswith("bound-verifier-"):
+                assert feedback[-1].tool_call_id == "verify"
+                (workspace / "answer.py").write_text("value = 2\n")
+                return {"message": {"role": "assistant", "content": "The verifier returned zero."}}
+            elif mode in ("verifier-only", "late-verifier") and not feedback:
                 action = ("verify", "run_command", verifier)
             elif mode == "late-verifier" and feedback[-1].tool_call_id == "verify":
                 action = ("corrected", "patch_file", {"path": "answer.py", "old_string": "value = 1",
@@ -1947,6 +1958,41 @@ def test_headless_verification_round_is_reserved_after_required_edits(workspace,
     else:
         assert not (workspace / "checks").exists()
         assert (workspace / "notes.txt").read_text() == "recorded\n"
+
+
+@pytest.mark.parametrize("change", ["before", "after", "after-cut", "stable"])
+def test_required_check_binds_the_approved_edit_images(workspace, change):
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+    (workspace / "required-edit-case").write_text(f"bound-verifier-{change.removesuffix('-cut')}")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'target = Path("answer.py")\n'
+        'with Path("checks").open("ab") as log:\n'
+        '    log.write(target.read_bytes())\n'
+        + ('target.write_text("value = 1\\n")\n' if change.startswith("after") else '')
+    )
+    args = ["--require-edit", "answer.py", "--require-check", f"{shlex.quote(sys.executable)} verify.py",
+            "--max-tool-rounds", "2", "-p", PROMPT]
+    if change == "after-cut":
+        turn = interrupted(workspace, "check-result", launch_options=args[:-2])
+        key = next(key for key, row in turn.results.items() if "shell_completion" in row)
+        assert turn.effects[key]["required_edit_inputs"][0]["state"] == "after"
+        assert turn.results[key]["required_edit_inputs"][0]["state"] == "before"
+        (workspace / "answer.py").write_text("value = 2\n")
+        args = ["--resume-turn", turn.id]
+    code, result, stderr = run_host(workspace, args)
+    assert result["required_edits"]["status"] == "passed", (result, stderr)
+    assert (workspace / "checks").read_text() == ("value = 1\n" if change == "before" else "value = 2\n")
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert code == (0 if change == "stable" else EXIT_REQUIRED_CHECK_FAILED), (result, stderr)
+    check = result["required_check"]
+    assert check["status"] == ("passed" if change == "stable" else "superseded") and check["exit_code"] == 0
+    if change != "stable":
+        assert check["unconfirmed_edit_inputs"] == ["answer.py"]
+    calls = (workspace / "requests").read_text()
+    assert run_host(workspace, ["--resume-turn", result["turn_id"]])[:2] == (code, result)
+    assert (workspace / "requests").read_text() == calls
 
 
 def test_required_edit_detects_an_operator_revert_before_turn_closes(workspace):

@@ -7,6 +7,7 @@ from wairu.plugins.patch_files import MAX_FILES, PATCH_FILES, inspect_patch_file
 
 EXIT_REQUIRED_EDIT_MISSING = 11
 REQUIRED_EDIT_VERSION = 1
+REQUIRED_EDIT_CHECK_INPUTS_VERSION = 2
 _LOCAL_FILE_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
 
 
@@ -110,10 +111,25 @@ def required_edit_completion(turn):
     net_edits = _net_edits(turn, paths)
     if "required_edit_version" not in turn.opened:
         return {"required_edits": _report(paths, net_edits)}
-    images = inspect_native_edits(net_edits)
-    observations = [{"path": path, "result_sequence": seq, "state": image["state"]}
-                    for (path, (_, seq, _)), image in zip(net_edits.items(), images, strict=True)]
+    observations = _observe_edit_images(net_edits)
     return {"required_edits": _report(paths, net_edits, observations), "required_edit_observations": observations}
+
+
+def _observe_edit_images(net_edits):
+    images = inspect_native_edits(net_edits)
+    return [{"path": path, "result_sequence": seq, "state": image["state"]}
+            for (path, (_, seq, _)), image in zip(net_edits.items(), images, strict=True)]
+
+
+def _valid_edit_observations(net_edits, observations):
+    if not isinstance(observations, list) or len(observations) != len(net_edits):
+        return False
+    for (path, (_, seq, _)), row in zip(net_edits.items(), observations, strict=True):
+        if (not isinstance(row, dict) or row.keys() != {"path", "result_sequence", "state"}
+                or row["path"] != path or type(row["result_sequence"]) is not int or row["result_sequence"] != seq
+                or row["state"] not in ("before", "after", "diverged")):
+            return False
+    return True
 
 
 def valid_required_edit_completion(turn, body):
@@ -123,14 +139,44 @@ def valid_required_edit_completion(turn, body):
     paths = turn.opened["required_edit_paths"]
     net_edits = _net_edits(turn, paths)
     observations = body.get("required_edit_observations")
-    if not isinstance(observations, list) or len(observations) != len(net_edits):
+    return (_valid_edit_observations(net_edits, observations)
+            and body.get("required_edits") == _report(paths, net_edits, observations))
+
+
+def observes_verifier_edits(turn, kind, body):
+    """Bind the required check to the approved edits it could have verified."""
+    if turn.opened.get("required_edit_version") != REQUIRED_EDIT_CHECK_INPUTS_VERSION:
         return False
-    for (path, (_, seq, _)), row in zip(net_edits.items(), observations, strict=True):
-        if (not isinstance(row, dict) or row.keys() != {"path", "result_sequence", "state"}
-                or row["path"] != path or type(row["result_sequence"]) is not int or row["result_sequence"] != seq
-                or row["state"] not in ("before", "after", "diverged")):
+    step = body.get("step")
+    if kind == "tool.result":
+        if "shell_completion" not in body:
             return False
-    return body.get("required_edits") == _report(paths, net_edits, observations)
+        key = turn.call_key(step, body["result"]["call_id"])
+        return "required_edit_inputs" in turn.effects.get(key, {})
+    if kind != "effect.started":
+        return False
+
+    from wairu.sessions.required_check import matches_required_check_call
+
+    wire_id = body["call_id"]
+    key = turn.call_key(step, wire_id)
+    return turn.approvals.get(key, {}).get("approved") is True and any(
+        call["id"] == wire_id and matches_required_check_call(turn, step, call)
+        for call in turn.steps.get(step, {}).get("calls", ())
+    )
+
+
+def observe_verifier_edits(turn):
+    return _observe_edit_images(_net_edits(turn, turn.opened["required_edit_paths"]))
+
+
+def validate_verifier_edit_observation(turn, kind, body):
+    if observes_verifier_edits(turn, kind, body):
+        if not _valid_edit_observations(_net_edits(turn, turn.opened["required_edit_paths"]),
+                                        body.get("required_edit_inputs")):
+            raise ValueError("Invalid required edit observations for a verifier")
+    elif "required_edit_inputs" in body:
+        raise ValueError("Required edit observations need an admitted verifier")
 
 
 def edit_requirement(paths):

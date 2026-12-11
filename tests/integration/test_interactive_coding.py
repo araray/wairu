@@ -1409,7 +1409,8 @@ def test_interactive_pending_preview_survives_death_and_rejects_changed_file(wor
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
 
-def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_path, monkeypatch):
+@pytest.mark.parametrize("required_check", [False, True], ids=["patch", "verified-patch"])
+def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_path, monkeypatch, required_check):
     pytest.importorskip("avui")
     from benchmarks import replacement
     from tests.integration.test_repl_route_picker import Script
@@ -1480,6 +1481,8 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
         command = [str(entry), "--config", str(tmp_path / "wairu.toml")]
         classic_command = [str(classic_entry), *command[1:], "run", "--engine", "lite", "--record-turns",
                            "--tui-backend", "avui", "--require-edit", "answer.py", "--require-edit", "sibling.py"]
+        if required_check:
+            classic_command.extend(("--require-check", "python3 -B verify.py"))
         with Peer(classic_command, env, tmp_path, 45, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Update both fixture files.\r")
@@ -1530,6 +1533,11 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
             {"path": name, "result_sequence": settled.result_sequences[fresh]} for name in ("answer.py", "sibling.py")
         ],
     }
+    if required_check:
+        key = settled.call_key(5, "verify-patch")
+        expected = [{**row, "state": "after"} for row in settled.closed["required_edits"]["edits"]]
+        assert settled.effects[key]["required_edit_inputs"] == settled.results[key]["required_edit_inputs"] == expected
+        assert settled.closed["required_check"]["status"] == "passed"
     assert len(script.requests) == 8 and not script.failures
     assert all(scoped_rule not in json.dumps(req["body"]["messages"]) for req in script.requests[:-1])
 

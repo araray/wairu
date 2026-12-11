@@ -436,6 +436,8 @@ def required_check_summary(report: dict) -> str:
     state = report["status"].replace("_", " ")
     if "exit_code" in report:
         state += f" (exit {report['exit_code']})"
+    if paths := report.get("unconfirmed_edit_inputs"):
+        state += f" · approved edits unconfirmed during check {json.dumps(paths, ensure_ascii=True)}"
     return state
 
 
@@ -517,8 +519,7 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     matches = (
         (step, turn.call_key(step, call["id"]))
         for step in sorted(turn.steps, reverse=True) for call in reversed(turn.steps[step]["calls"])
-        if call["name"] == "run_command" and call["arguments"].get("command") == command
-        and ((tail_lines is None and timeout is None) or matches_turn_verifier_call(turn, step, call))
+        if matches_required_check_call(turn, step, call)
     )
     latest = next((
         (step, key) for step, key in matches
@@ -667,8 +668,19 @@ def _shell_check_result(turn, step, key, *, detect_stale):
     else:
         summaries = "pytest" if policy in REQUIRED_CHECK_EVIDENCE_VERSIONS else "none"
     report.update(result_sequence=sequence, **settled_shell_verdict(saved["result"], summaries=summaries))
-    if report["status"] == "passed" and detect_stale and _later_effect(turn, sequence):
-        report["status"] = "superseded"
+    if report["status"] == "passed" and detect_stale:
+        start = {row["path"]: (row["result_sequence"], row["state"])
+                 for row in turn.effects.get(key, {}).get("required_edit_inputs", ())}
+        end = {row["path"]: (row["result_sequence"], row["state"])
+               for row in saved.get("required_edit_inputs", ())}
+        observed_paths = start.keys() | end.keys()
+        unconfirmed = [path for path in turn.opened.get("required_edit_paths", ())
+                       if path in observed_paths
+                       and (start.get(path) != end.get(path) or end[path][1] != "after")]
+        if unconfirmed:
+            report["unconfirmed_edit_inputs"] = unconfirmed
+        if unconfirmed or _later_effect(turn, sequence):
+            report["status"] = "superseded"
     return report
 
 
@@ -857,6 +869,14 @@ def matches_verifier_call(call, command: str | None, *, opening: dict | None = N
 def matches_scoped_verifier_call(opening: dict, call: dict) -> bool:
     command = call["arguments"].get("command")
     return command in scoped_verifier_commands(opening) and matches_verifier_call(call, command, opening=opening)
+
+
+def matches_required_check_call(turn, step: int, call) -> bool:
+    opening = turn.opened
+    command = opening.get("required_check")
+    return (command is not None and call["name"] == "run_command" and call["arguments"].get("command") == command
+            and (opening.get("required_check_tail_lines") is None and opening.get("required_check_timeout") is None
+                 or matches_turn_verifier_call(turn, step, call)))
 
 
 def matches_turn_verifier_call(turn, step: int, call) -> bool:
