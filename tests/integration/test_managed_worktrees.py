@@ -954,6 +954,8 @@ def test_verifier_checkout_recovers_from_git_alternate_depth(workspace, tmp_path
         child = tmp_path / f"shared-{depth}"
         git(tmp_path, "clone", "--quiet", "--shared", str(source), str(child))
         source = child
+    for key in ("user.name", "user.email"):
+        git(source, "config", key, git(origin, "config", key))
     monkeypatch.chdir(source)
     destination = tmp_path / "writer"
     assignment = command("create", destination, "--target", "main", "--owns", "left.txt")
