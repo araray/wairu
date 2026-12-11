@@ -3665,7 +3665,8 @@ async def test_separate_cli_graph_reattaches_and_stops_selected_worker_at_80_col
     swarm.journal = journal
     task = asyncio.create_task(swarm.run("Review", "Review {{item}}", ["alpha", "beta", "gamma"]))
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        # The worker enters after the first durable journal write on a cold checkout.
+        await asyncio.wait_for(entered.wait(), 20)
         batch = journal.streams(str(tmp_path), "swarm")[0]["id"]
         cmd = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", batch]
         env = {**os.environ, "TERM": "xterm-256color"}
