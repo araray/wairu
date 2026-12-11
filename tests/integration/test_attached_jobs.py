@@ -126,7 +126,7 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path,
                     (b"RSS sum", release_job),
                     (last_output, b"\x1b"),
                     (b"Run the build.", b"/notices\r"),
-                    ((b"Job exited", b"Reviewer 1 completed"), b"\x11"),
+                    ((b"Swarm review job interrupted", b"/tasks", b"Reviewer 1 completed"), b"\x11"),
                 ],
                 cwd=workspace, dimensions=(26, 100), line_input=False,
             )
