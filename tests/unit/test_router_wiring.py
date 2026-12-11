@@ -317,7 +317,7 @@ class TestRunProviderPinning:
                 pass
 
             def get_session_info(self) -> dict[str, Any]:
-                return {"provider": captured["provider"], "model": captured["model"]}
+                return {"provider": captured["provider"] or "default", "model": captured["model"] or "default"}
 
             async def run(self) -> None:
                 pass

@@ -275,7 +275,7 @@ asyncio.run(WairuAvui(session).run())
         earlier.rename(tmp_path / "moved-after-search")
         return b"\x1b[B\r"
 
-    run_terminal_case([sys.executable, "-B", "-c", script], os.environ.copy(), [
+    run_terminal_case([sys.executable, "-B", "-c", script], {**os.environ, "TERM": "xterm-256color"}, [
         (b"Enter sends", b"/trace find --recent --where fallbacks\r"),
         (b"Capture 2 / Attempt 2", select_from_snapshot),
         (b"Attempt 2 \xc2\xb7 route 2 \xc2\xb7 fallback-seat/earlier-review", b"\x1b"),
@@ -295,7 +295,8 @@ from wairu.tui.avui_app import WairuAvui
 
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
-    run_terminal_case([sys.executable, "-B", "-c", script], {**os.environ, "HOME": str(tmp_path)}, [
+    env = {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color"}
+    run_terminal_case([sys.executable, "-B", "-c", script], env, [
         (b"Enter sends", b"/trace find --where rate-limits --save throttle"),
         (b"Saved trace query @throttle", b'/trace find "native sample.jsonl" portable.jsonl --where @throttle'),
         (b"2 matches", b"/quit"),

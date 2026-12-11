@@ -145,7 +145,8 @@ from wairu.tui.avui_app import WairuAvui
 
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
-    run_terminal_case([sys.executable, "-B", "-c", script], {**os.environ, "HOME": str(tmp_path)}, [
+    env = {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color"}
+    run_terminal_case([sys.executable, "-B", "-c", script], env, [
         (b"Enter sends", b'/trace note observations.jsonl 1 "A private hypothesis." --hypothesis'),
         (b"Saved hypothesis", b"/trace notes observations.jsonl 1"),
         (b"A private hypothesis.", b"/quit"),
@@ -179,7 +180,8 @@ from wairu.tui.avui_app import WairuAvui
 
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
-    run_terminal_case([sys.executable, "-B", "-c", script], {**os.environ, "HOME": str(tmp_path)}, [
+    env = {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color"}
+    run_terminal_case([sys.executable, "-B", "-c", script], env, [
         (b"Enter sends", b"/trace browse comparison.jsonl\r"),
         (b"F7 notes", b" \x1b[B\r"),
         (b"After", b"\x1b[18~"),
