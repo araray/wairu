@@ -212,7 +212,8 @@ async function reviewApproval(path) {
   const {diff, ...request} = offer.request || {};
   card.append(element("pre", JSON.stringify(offer.arguments ?? request, null, 2)));
   if (offer.file?.path) card.append(element("p", offer.file.path));
-  if (offer.diff || offer.file?.diff || diff) card.append(element("pre", offer.diff || offer.file.diff || diff));
+  const patch = offer.diff || offer.file?.diff || diff;
+  if (patch) card.append(element("pre", patch));
   if (offer.shell) card.append(element("pre", JSON.stringify(offer.shell, null, 2)));
   if (offer.coordination) card.append(element("pre", JSON.stringify(offer.coordination, null, 2)));
   if (!offer.review) return;
