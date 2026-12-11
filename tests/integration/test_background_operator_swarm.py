@@ -2336,8 +2336,8 @@ def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_argumen
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("backend", ["classic", "avui"])
-def test_background_swarm_closes_saved_results_from_owner_terminal(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize("backend", ["classic", "avui", "native-tool", "native-cut"])
+def test_background_swarm_closes_saved_results_from_owning_chat(tmp_path, monkeypatch, backend):
     if backend == "avui":
         pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -2354,9 +2354,13 @@ from wairu.sessions.swarm_receipts import SwarmReceipts
 original = SwarmReceipts.record
 
 async def cut(self, command, kind, body, **kwargs):
-    if kind == "batch.closed":
+    close_first = os.environ.get("FIXTURE_AFTER_BATCH_CLOSE") == "1"
+    if kind == "batch.closed" and not close_first:
         os.kill(os.getpid(), signal.SIGKILL)
-    return await original(self, command, kind, body, **kwargs)
+    sequence = await original(self, command, kind, body, **kwargs)
+    if kind == "batch.closed" and close_first:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return sequence
 
 SwarmReceipts.record = cut
 main()
@@ -2409,24 +2413,90 @@ main()
 
     entry = str(Path(sys.executable).with_name("wairu"))
     command = [entry, *flags[:2], "run", "--engine", "lite", "--session", "owner"]
-    command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
-    ready = b"Enter sends" if backend == "avui" else b"wairu ["
-    with Peer(command, env, workspace, 75, tmp_path / "settlement-terminal.log") as peer:
-        peer.terminal(ready)
-        peer.send(b"/tasks\r")
-        peer.terminal(b"ready to settle")
-        if backend == "avui":
-            peer.send(b"\r")
-            peer.terminal(b"S settle")
-            peer.send(b"S")
-            peer.terminal(b"Swarm settled")
-            peer.send(b"\x1b\x1b")
-        else:
-            peer.send(f"/swarm settle {batch} --generation 1 --at {before['through_seq']}\r".encode())
-            peer.terminal(b"Swarm settled")
-        peer.terminal(ready)
-        peer.send(b"/quit\r")
-        assert peer.process.wait(timeout=10) == 0
+    if backend in {"native-tool", "native-cut"}:
+        unexpected_feedback = []
+        if backend == "native-cut":
+            with pytest.raises(JobError, match="in this scope"):
+                asyncio.run(wait_for_swarm(journal, outsider.jobs, job_id, [2], 0, settle_ready=True))
+            interrupted = asyncio.run(wait_for_swarm(
+                journal, jobs, job_id, [2], 0, settle_ready=True, steering_pending=lambda: True,
+            ))
+            assert interrupted["interrupted"] == "steering" and interrupted["batch_state"] == "ready_to_settle"
+            assert read_swarm(journal, str(workspace), batch) == before
+
+        class Parent(Script):
+            def answer(self, body):
+                args = {"job_id": job_id, "members": [2], "wait_seconds": 0, "settle_ready": True}
+                messages = body["messages"]
+                for call_id in ("settle-review", "repeat-review"):
+                    feedback = replacement.native_feedback(messages, call_id)
+                    if len(feedback) < 2:
+                        return call_id, "wait_swarm", args
+                    confirmed = json.loads(feedback[1][1])
+                    if confirmed.get("batch_state") != "completed":
+                        unexpected_feedback.append(confirmed)
+                        return "The saved review remains open."
+                    assert confirmed["batch_id"] == batch and confirmed["batch_state"] == "completed", confirmed
+                    assert confirmed["job_state"] == job["state"] and confirmed["generation"] == 1
+                    assert [worker["ordinal"] for worker in confirmed["members"]] == [2]
+                    assert confirmed["members"][0]["receipt"] == report["members"][1]["receipt"]
+                return "The saved review is complete."
+
+        with replacement.serve(parent := Parent()) as chat_endpoint:
+            with profile.open("a") as config:
+                config.write('\n[wairu.plugins.jobs]\nenabled=true\n'
+                             '\n[providers.parent]\ntype="deepseek"\n'
+                             f'api_key="{replacement.KEY}"\nbase_url="{chat_endpoint}/v1"\n'
+                             f'default_model="{replacement.MODEL}"\n')
+            command.extend(["--no-tui", "--record-turns", "--provider", "parent", "--model", replacement.MODEL])
+            prompt = b"Recover the saved review results.\r"
+            if backend == "native-cut":
+                cut_command = [sys.executable, "-P", "-c", host, *command[1:]]
+                cut_env = {**env, "FIXTURE_AFTER_BATCH_CLOSE": "1"}
+                with Peer(cut_command, cut_env, workspace, 75, tmp_path / "settlement-cut.log") as peer:
+                    peer.terminal(b"wairu [")
+                    peer.send(prompt)
+                    assert peer.process.wait(timeout=30) == -9, (unexpected_feedback, parent.failures)
+                [turn] = journal.streams(str(workspace), "coding")
+                events = list(journal.replay(str(workspace), "coding", turn["id"]))
+                [effect] = [event for event in events if event["kind"] == "effect.started"]
+                assert effect["body"]["call_id"] == "settle-review" and "job_wait_until" in effect["body"]["proof"]
+                assert not any(event["kind"] == "tool.result" for event in events)
+                assert read_swarm(journal, str(workspace), batch)["through_seq"] == before["through_seq"] + 1
+                assert len(parent.requests) == 1
+                command.extend(("--resume-turn", turn["id"]))
+            with Peer(command, env, workspace, 75, tmp_path / "settlement-native.log") as peer:
+                if backend == "native-tool":
+                    peer.terminal(b"wairu [")
+                    peer.send(prompt)
+                expected = b"The saved review is complete."
+                displayed = peer.terminal(
+                    expected, b"The saved review remains open.", b"The request to the model failed", b"invalid native proposal.",
+                )
+                assert displayed == expected, (displayed, unexpected_feedback, parent.failures)
+                peer.terminal(b"wairu [")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            assert len(parent.requests) == 3 and not parent.failures
+    else:
+        command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
+        ready = b"Enter sends" if backend == "avui" else b"wairu ["
+        with Peer(command, env, workspace, 75, tmp_path / "settlement-terminal.log") as peer:
+            peer.terminal(ready)
+            peer.send(b"/tasks\r")
+            peer.terminal(b"ready to settle")
+            if backend == "avui":
+                peer.send(b"\r")
+                peer.terminal(b"S settle")
+                peer.send(b"S")
+                peer.terminal(b"Swarm settled")
+                peer.send(b"\x1b\x1b")
+            else:
+                peer.send(f"/swarm settle {batch} --generation 1 --at {before['through_seq']}\r".encode())
+                peer.terminal(b"Swarm settled")
+            peer.terminal(ready)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
 
     after = read_swarm(journal, str(workspace), batch)
     assert after["state"] == "completed" and after["generation"] == 1

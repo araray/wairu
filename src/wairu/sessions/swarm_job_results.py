@@ -3,18 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 
 from wairu.plugins.swarm import MAX_MEMBERS
-from wairu.sessions.journal import JournalWriter
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter
 from wairu.sessions.process_jobs import (
     ACTIVE_JOB_STATES,
     MAX_JOB_WAIT_SECONDS,
     JobError,
     valid_job_wait_seconds,
 )
-from wairu.sessions.swarm_receipts import operator_settlement_offer, read_swarm
+from wairu.sessions.swarm_receipts import (
+    operator_settlement_offer,
+    read_swarm,
+    settle_operator_swarm,
+)
 from wairu.sessions.swarm_submissions import operator_manifest
-from wairu.sessions.swarm_view import clip_swarm_text, select_worker_attempt, worker_result_page, worker_result_ref
+from wairu.sessions.swarm_view import (
+    clip_swarm_text,
+    select_worker_attempt,
+    worker_result_page,
+    worker_result_ref,
+)
 
 _PENDING = {"queued", "started", "stop_requested"}
 _MAX_SELECTED = 4
@@ -97,8 +107,9 @@ def _selected_status(journal, jobs, job_id, binding, generation, members):
     return {**report, "batch_state": batch_state, "generation": generation}
 
 
-async def wait_for_swarm(journal, jobs, job_id, members, wait_seconds, *, generation=1, mode="any", steering_pending=None):
-    """Wait for named member receipts without joining or restarting their coordinator."""
+async def wait_for_swarm(journal, jobs, job_id, members, wait_seconds, *, generation=1, mode="any",
+                         steering_pending=None, settle_ready=False):
+    """Wait for named member receipts and optionally settle an abandoned, fully recorded batch."""
     if (not isinstance(members, list) or not 1 <= len(members) <= _MAX_SELECTED
             or any(type(ordinal) is not int or not 1 <= ordinal <= MAX_MEMBERS for ordinal in members)
             or len(set(members)) != len(members)):
@@ -109,6 +120,8 @@ async def wait_for_swarm(journal, jobs, job_id, members, wait_seconds, *, genera
         raise JobError(f"Wait must be between 0 and {MAX_JOB_WAIT_SECONDS} seconds")
     if mode not in ("any", "all"):
         raise JobError("Wait for any or all selected swarm members")
+    if type(settle_ready) is not bool:
+        raise JobError("settle_ready must be true or false")
 
     settled = all if mode == "all" else any
     loop = asyncio.get_running_loop()
@@ -116,6 +129,16 @@ async def wait_for_swarm(journal, jobs, job_id, members, wait_seconds, *, genera
     binding = await asyncio.to_thread(jobs.swarm_review, job_id)
     while True:
         report = await asyncio.to_thread(_selected_status, journal, jobs, job_id, binding, generation, members)
+        if settle_ready and (offer := report.get("settlement")):
+            if steering_pending is not None and await asyncio.to_thread(steering_pending):
+                return {**report, "timed_out": False, "interrupted": "steering"}
+            # A concurrent settlement or retry leaves a fresh scoped snapshot for the caller.
+            with suppress(CoordinatorBusy, JournalConflict):
+                await settle_operator_swarm(
+                    journal, jobs.workspace, binding["batch"], offer["generation"], offer["through_seq"],
+                )
+            current = await asyncio.to_thread(_selected_status, journal, jobs, job_id, binding, generation, members)
+            return {**current, "timed_out": False}
         if report["batch_state"] not in {"awaiting_admission", "open"} or (
             report["members"] and settled(row["state"] not in _PENDING for row in report["members"])
         ):

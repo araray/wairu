@@ -2517,6 +2517,12 @@ ten seconds and leaves the reviewers running if it times out or you steer the
 parent. After a retry, use the current batch generation shown by the tool.
 The tool accepts job IDs from the conversation that launched the reviews.
 
+If the coordinator exits after saving every worker result, `wait_swarm`
+reports `ready_to_settle`. The owning agent can call it again with
+`settle_ready=true` and the reported batch generation. Wairu closes the
+batch from its saved results and returns the same selected members at
+their original receipts. The supervisor's process exit stays visible.
+
 In a [recorded Lite session](#capture-a-recorded-interactive-turn), you can
 ask Wairu to propose a background review directly in chat.
 Set `background_reviews = false` under `[wairu.plugins.jobs]` to hide the

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
-from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest, drain_write
+from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
@@ -585,13 +585,13 @@ async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_
     with receipt.claim():
         roster = await asyncio.to_thread(read_swarm, journal, workspace, batch)
         if roster["generation"] != generation:
-            raise ValueError(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
+            raise JournalConflict(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
         cursor = roster["through_seq"]
         state = operator_settlement_state(roster)
         if state is not None and roster["state"] == state and reviewed_at in {None, cursor, cursor - 1}:
             return roster  # The final append may have committed before the caller saw it.
         if reviewed_at is not None and reviewed_at != cursor:
-            raise ValueError("The reviewed roster has changed")
+            raise JournalConflict("The reviewed roster has changed")
         if state is None or roster["state"] != "open":
             raise ValueError("Swarm has unfinished results or cannot settle in its current state. Inspect swarm recovery.")
         receipt.generation, receipt.tail = generation, cursor
