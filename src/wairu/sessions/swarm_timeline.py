@@ -71,7 +71,8 @@ _WORKER_SPEND_STOPS = {
 }
 
 
-def _batch_timeline(rows, size, batch):
+def _batch_timeline(rows, opening, batch):
+    size = len(opening["items"])
     generation = 1
     admitted = dict.fromkeys(range(1, size + 1), 1)
     results, starts = {}, {}
@@ -98,17 +99,17 @@ def _batch_timeline(rows, size, batch):
                 raise ValueError("Invalid resumed swarm roster")
             entry.update(selected_members=ordinals, retry_unknown=body.get("retry_unknown") is True,
                          restart=body.get("restart") is True)
-            if timeout := worker_retry_timeout(body, rows[0]["body"]):
+            if timeout := worker_retry_timeout(body, opening):
                 entry["retry_read_timeout"] = timeout
             if "restart_members" in body:
                 from wairu.sessions.swarm_retry import resumed_fresh_members
 
-                checkpoint = rows[0]["body"].get("worker_checkpoint", {})
+                checkpoint = opening.get("worker_checkpoint", {})
                 entry["restart_members"] = sorted(resumed_fresh_members(body, checkpoint.get("version")))
                 if "owner_recovery" in body:
                     from wairu.sessions.swarm_retry import validate_owner_recovery
 
-                    validate_owner_recovery(body, rows[0]["body"])
+                    validate_owner_recovery(body, opening)
                     entry["owner_recovery"] = True
             for ordinal in ordinals:
                 admitted[ordinal] = generation
@@ -764,7 +765,7 @@ def swarm_batch_events(db, receipt, member, *, through=None):
     size = len(manifest["items"])
     if member is not None and (type(member) is not int or not 1 <= member <= size):
         raise ValueError("Unknown member in this swarm")
-    roster, starts = _batch_timeline(rows, size, batch)
+    roster, starts = _batch_timeline(rows, manifest, batch)
     marker = manifest.get("operator_submission", {})
     if checks := {**manifest.get("fresh_draft_checks", {}), **manifest.get("continued_draft_checks", {})}:
         operator_admission(manifest, workspace)

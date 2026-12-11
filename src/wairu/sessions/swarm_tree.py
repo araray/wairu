@@ -31,7 +31,7 @@ def _batch_node(db, receipt, manifest, parent):
     _nested_binding(manifest)
     rows = receipt.journal.replay_in(db, receipt.workspace, "swarm", receipt.id)
     count = len(manifest["items"])
-    events, _ = _batch_timeline(rows, count, receipt.id)
+    events, _ = _batch_timeline(rows, manifest, receipt.id)
     last = next(row for row in reversed(events) if row["kind"] in ("batch.opened", "batch.resumed", "batch.closed"))
     return {
         "batch_id": receipt.id, "generation": last["generation"], "state": last.get("outcome", "open"),
