@@ -697,7 +697,7 @@ main()
 """]
     provider = Script()
     proposals = []
-    phases = []
+    reflections = []
     arguments = {"path": ("checkout/" if corrected else "") + file.name}
     if native_tool == "write_file":
         arguments["content"] = "AFTER\n"
@@ -708,15 +708,14 @@ main()
 
     def answer(body):
         messages = json.dumps(body["messages"])
-        assert "LITERAL_ORIGINAL_SCOPE" in messages and "NEW_SCOPE_AFTER_RESTART" not in messages
-        if "strategic planning agent" in messages:
-            return "1. Inspect the candidate.\n2. Repair it.\n3. Report."
+        assert "NEW_SCOPE_AFTER_RESTART" not in messages
         if "You are a reflective AI agent" in messages:
             if partial_edit and proposals == ["read", "edit"]:
-                assert "saved_file_edit" in messages and "Only part of the approved edit applied" in messages
-                assert re.search(r'\bfailed[\\"]+:\s*1\b', messages)
-                phases.append("reflect-after-partial")
+                reflections.append("\n".join(row["content"] for row in body["messages"] if isinstance(row["content"], str)))
             return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        assert "LITERAL_ORIGINAL_SCOPE" in messages
+        if "strategic planning agent" in messages:
+            return "1. Inspect the candidate.\n2. Repair it.\n3. Report."
         if not proposals:
             proposals.append("read")
             return "before-read", "read_file_lines", {"path": file.name, "offset": 1, "limit": 1}
@@ -826,11 +825,19 @@ main()
         assert not provider.failures
         assert proposals == (["read", "edit", "answer"] if observe_edit else ["read", "edit", "duplicate", "answer"])
         if partial_edit:
-            assert phases == ["reflect-after-partial"]
+            [reflection] = reflections
+            start = reflection.find('{"source": "saved_file_edit"')
+            assert start >= 0, reflection
+            feedback, _ = json.JSONDecoder().raw_decode(reflection[start:])
+            assert feedback["applied"] == feedback["failed"] == 1
+            assert "Only part of the approved edit applied" in feedback["error"]
         trace = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn)
         assert trace.returncode == 0, trace.stderr
         timeline = json.loads(trace.stdout)
         assert len(timeline["captures"]) == 2 and all(segment["registered"] for segment in timeline["captures"])
+        attempts = [row for row in timeline["events"] if row["kind"] == "attempt.started"]
+        assert len(attempts) == len(provider.requests)
+        assert all(row["outcome"] == "completed" for row in attempts)
         assert [row for row in timeline["darwin"]["native_effects"] if row["tool"] == native_tool] == [
             {"id": effect_id, "tool": native_tool, "state": "failed" if partial_edit else "succeeded", "recovered": True},
         ]
