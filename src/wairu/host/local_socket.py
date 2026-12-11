@@ -61,6 +61,8 @@ def local_socket_path(path: Path, *, listener: bool = False) -> Iterator[Path]:
         yield path
         return
 
+    if not hasattr(os, "O_PATH"):
+        raise ValueError("This platform requires a shorter Unix socket path.")
     flags = os.O_PATH | os.O_DIRECTORY
     try:
         fd = os.open(path.parent, flags | (os.O_NOFOLLOW if listener else 0))

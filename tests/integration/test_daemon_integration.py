@@ -9,10 +9,25 @@ Uses a real Unix domain socket with mock AutonomousSession.
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+
+@asynccontextmanager
+async def listening(server):
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(server._run_ipc_server())
+        try:
+            await asyncio.wait_for(server._ipc_ready.wait(), timeout=5)
+            yield
+        finally:
+            server._shutdown_event.set()
 
 
 class TestDaemonIPCRoundtrip:
@@ -20,8 +35,13 @@ class TestDaemonIPCRoundtrip:
 
     @pytest.fixture
     def socket_path(self, tmp_path):
-        """Unique socket path for each test."""
-        return str(tmp_path / "test_daemon.sock")
+        """Use a deep directory on Linux to exercise both ends of address shortening."""
+        directory = tmp_path
+        if sys.platform == "linux":
+            directory = tmp_path / ("socket-parent-" + "x" * 107)
+            directory.mkdir()
+            assert len(os.fsencode(directory)) > 107
+        return str(directory / "test_daemon.sock")
 
     @pytest.fixture
     def pid_file(self, tmp_path):
@@ -45,19 +65,11 @@ class TestDaemonIPCRoundtrip:
         """Client can ping a running server."""
         from wairu.daemon.client import DaemonClient
 
-        # Start IPC server in background
-        server._ipc_server = await asyncio.start_unix_server(
-            server._handle_ipc_client,
-            path=socket_path,
-        )
-
-        try:
+        async with listening(server):
             client = DaemonClient(socket_path=socket_path, timeout=5.0)
             result = await client.ping()
             assert result is True
-        finally:
-            server._ipc_server.close()
-            await server._ipc_server.wait_closed()
+        assert not Path(socket_path).exists()
 
     @pytest.mark.asyncio
     async def test_server_client_status(self, server, socket_path):
@@ -69,52 +81,30 @@ class TestDaemonIPCRoundtrip:
         server._iteration_count = 3
         server._total_cost = 0.5
 
-        # Start IPC server
-        server._ipc_server = await asyncio.start_unix_server(
-            server._handle_ipc_client,
-            path=socket_path,
-        )
-
-        try:
+        async with listening(server):
             client = DaemonClient(socket_path=socket_path, timeout=5.0)
             status = await client.status()
             assert status["goal"] == "integration test goal"
             assert status["iteration"] == 3
             assert status["total_cost"] == 0.5
-        finally:
-            server._ipc_server.close()
-            await server._ipc_server.wait_closed()
 
     @pytest.mark.asyncio
     async def test_server_client_stop(self, server, socket_path):
         """Client can request stop and server sets shutdown event."""
         from wairu.daemon.client import DaemonClient
 
-        server._ipc_server = await asyncio.start_unix_server(
-            server._handle_ipc_client,
-            path=socket_path,
-        )
-
-        try:
+        async with listening(server):
             client = DaemonClient(socket_path=socket_path, timeout=5.0)
             result = await client.stop()
             assert result is True
             assert server._shutdown_event.is_set()
-        finally:
-            server._ipc_server.close()
-            await server._ipc_server.wait_closed()
 
     @pytest.mark.asyncio
     async def test_server_client_pause_resume(self, server, socket_path):
         """Client can pause and resume the server."""
         from wairu.daemon.client import DaemonClient
 
-        server._ipc_server = await asyncio.start_unix_server(
-            server._handle_ipc_client,
-            path=socket_path,
-        )
-
-        try:
+        async with listening(server):
             client = DaemonClient(socket_path=socket_path, timeout=5.0)
 
             # Pause
@@ -126,9 +116,6 @@ class TestDaemonIPCRoundtrip:
             result = await client.resume()
             assert result is True
             assert server._paused is False
-        finally:
-            server._ipc_server.close()
-            await server._ipc_server.wait_closed()
 
     @pytest.mark.asyncio
     async def test_server_client_goal_status(self, server, socket_path):
@@ -141,60 +128,36 @@ class TestDaemonIPCRoundtrip:
             "progress": 0.5,
         }
 
-        server._ipc_server = await asyncio.start_unix_server(
-            server._handle_ipc_client,
-            path=socket_path,
-        )
-
-        try:
+        async with listening(server):
             client = DaemonClient(socket_path=socket_path, timeout=5.0)
             goal_status = await client.goal_status()
             assert goal_status is not None
             assert goal_status["primary_goal"] == "integration test"
             assert goal_status["progress"] == 0.5
-        finally:
-            server._ipc_server.close()
-            await server._ipc_server.wait_closed()
 
     @pytest.mark.asyncio
     async def test_server_client_metrics(self, server, socket_path):
         """Client can get metrics."""
         from wairu.daemon.client import DaemonClient
 
-        server._ipc_server = await asyncio.start_unix_server(
-            server._handle_ipc_client,
-            path=socket_path,
-        )
-
-        try:
+        async with listening(server):
             client = DaemonClient(socket_path=socket_path, timeout=5.0)
             metrics = await client.metrics()
             assert "running" in metrics
             assert "checkpoint_interval" in metrics
-        finally:
-            server._ipc_server.close()
-            await server._ipc_server.wait_closed()
 
     @pytest.mark.asyncio
     async def test_multiple_clients_sequential(self, server, socket_path):
         """Multiple sequential client requests work correctly."""
         from wairu.daemon.client import DaemonClient
 
-        server._ipc_server = await asyncio.start_unix_server(
-            server._handle_ipc_client,
-            path=socket_path,
-        )
-
-        try:
+        async with listening(server):
             client = DaemonClient(socket_path=socket_path, timeout=5.0)
 
             # Multiple requests in sequence
             for _ in range(5):
                 result = await client.ping()
                 assert result is True
-        finally:
-            server._ipc_server.close()
-            await server._ipc_server.wait_closed()
 
     @pytest.mark.asyncio
     async def test_client_connection_refused(self):

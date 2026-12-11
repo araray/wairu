@@ -25,7 +25,7 @@ import asyncio
 import logging
 import os
 import signal
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,6 +39,7 @@ from wairu.daemon.ipc import (
     read_message,
     write_message,
 )
+from wairu.host.local_socket import local_socket_path
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.recovery import (
     RecoveryManager,
@@ -483,26 +484,27 @@ class DaemonServer:
 
     async def _run_ipc_server(self) -> None:
         """Run the Unix domain socket IPC server."""
-        # Clean up stale socket
-        # Keep startup deterministic; executor-backed async file helpers can hang here.
-        if os.path.exists(self.socket_path):  # noqa: ASYNC240
-            os.unlink(self.socket_path)
-
-        self._ipc_server = await asyncio.start_unix_server(
-            self._handle_ipc_client,
-            path=self.socket_path,
-            start_serving=False,
-        )
-        try:
-            os.chmod(self.socket_path, 0o600 if self._queues_enabled else 0o660)
-            await self._ipc_server.start_serving()
-            self._ipc_ready.set()
-            logger.debug("IPC server listening on %s", self.socket_path)
-            # Wait until shutdown is requested
-            await self._shutdown_event.wait()
-        finally:
-            self._ipc_server.close()
-            await self._ipc_server.wait_closed()
+        with local_socket_path(Path(self.socket_path)) as address:
+            self._ipc_server = await asyncio.start_unix_server(
+                self._handle_ipc_client,
+                path=address,
+                start_serving=False,
+            )
+            bound_socket = address.lstat()
+            try:
+                os.chmod(address, 0o600 if self._queues_enabled else 0o660)
+                await self._ipc_server.start_serving()
+                self._ipc_ready.set()
+                logger.debug("IPC server listening on %s", self.socket_path)
+                await self._shutdown_event.wait()
+            finally:
+                self._ipc_server.close()
+                try:
+                    await self._ipc_server.wait_closed()
+                finally:
+                    with suppress(FileNotFoundError):
+                        if os.path.samestat(address.lstat(), bound_socket):
+                            address.unlink()
 
     async def _handle_ipc_client(
         self,
@@ -787,14 +789,6 @@ class DaemonServer:
         if self._ipc_server:
             try:
                 self._ipc_server.close()
-            except Exception:
-                pass
-
-        # Remove socket file
-        # Keep shutdown deterministic; executor-backed async file helpers can hang here.
-        if os.path.exists(self.socket_path):  # noqa: ASYNC240
-            try:
-                os.unlink(self.socket_path)
             except Exception:
                 pass
 

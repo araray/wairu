@@ -28,7 +28,10 @@ import struct
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any
+
+from wairu.host.local_socket import local_socket_path
 
 logger = logging.getLogger(__name__)
 
@@ -280,10 +283,11 @@ async def send_request(
     )
 
     try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_unix_connection(socket_path),
-            timeout=timeout,
-        )
+        with local_socket_path(Path(socket_path)) as address:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(address),
+                timeout=timeout,
+            )
     except FileNotFoundError as exc:
         raise ConnectionError(
             f"Daemon socket not found: {socket_path} — is the daemon running?"
