@@ -26,7 +26,7 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-.offline .approval-actions { display: none; }
+.offline .approval-actions, .offline #turn-pause button { display: none; }
 body { margin: 0; background: var(--background); color: var(--ink); font: 15px/1.55 system-ui, sans-serif; }
 h1, h2, h3, p { margin: 0; overflow-wrap: anywhere; }
 h1 { font-size: 1.65rem; letter-spacing: -.04em; }

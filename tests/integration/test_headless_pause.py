@@ -1,6 +1,8 @@
 """Exercise cooperative pause and continuation through the installed host."""
 
+import asyncio
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -11,12 +13,15 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
+from uuid import uuid4
 
 import pytest
+from aiohttp import ClientSession
 
 from benchmarks import replacement
-from tests.integration.test_companion_socket import local_host
 from benchmarks.chess_observations import report_trial
+from tests.integration.test_browser_companion import browser_bridge, request
+from tests.integration.test_companion_socket import local_host, ready_socket
 from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
 from tests.unit.test_grimoire_runtime import _scaffold_user_repo, _write_spell
 from wairu.sessions.headless_prompt import BASE_SPELL, CONTINUATION_SPELL, HEADLESS_PROMPT_EVENT
@@ -42,7 +47,8 @@ main()
 """
 
 
-def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch):
+@pytest.mark.parametrize("surface", ["cli", "browser"])
+def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch, surface):
     from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
 
     pytest.importorskip("openrouter")
@@ -92,8 +98,10 @@ def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch)
             raise ValueError("Unexpected model request")
 
     script = Script()
-    with replacement.serve(script) as endpoint:
+    with replacement.serve(script) as endpoint, ExitStack() as clients:
         env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         with profile.open("a") as config:
             config.write("\n[wairu.plugins.jobs]\nenabled=true\n")
         base = [str(entry), "--config", str(profile)]
@@ -102,6 +110,30 @@ def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         parent = [*base, *options, "--record-turn", "-p", "Start a job and wait for it."]
         turn_id = None
+        browser_command = uuid4().hex
+        if surface == "browser":
+            directory = clients.enter_context(TemporaryDirectory(prefix="wairu-pause-"))
+            endpoint_path = Path(directory) / "host.sock"
+            host = clients.enter_context(local_host(workspace, env["HOME"], endpoint_path, env=env))
+
+            async def wait_for_host():
+                async with ready_socket(host, endpoint_path, workspace):
+                    pass
+
+            asyncio.run(wait_for_host())
+            browser = clients.enter_context(browser_bridge(workspace, endpoint_path, "--control"))
+
+        async def pause_in_browser(at=None):
+            path = f"api/turns/{turn_id}"
+            async with ready_socket(host, endpoint_path, workspace), ClientSession() as client:
+                if at is None:
+                    return await request(client, browser, path + f"/pause/{browser_command}")
+                page = await request(client, browser, path)
+                assert page["engine"] == "lite" and page["pause"]["review"]["at"] == at
+                return await request(client, browser, path + "/pause", method="POST",
+                                     data={**page["pause"]["review"], "command_id": browser_command},
+                                     headers={"Origin": browser.url.rstrip("/")})
+
         with subprocess.Popen(parent, cwd=workspace, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as owner:
             try:
@@ -119,9 +151,13 @@ def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch)
                 job_deadline = wait["body"]["proof"]["job_wait_until"]
                 jobs = ProcessJobs(journal, workspace, f"headless-{turn_id}")
                 assert jobs.inspect(script.job)["state"] == "running"
-                pause = subprocess.run([*base, "turn", "pause", turn_id, "--at", str(wait["seq"])], cwd=workspace,
-                                       env=env, capture_output=True, text=True, timeout=5)
-                assert pause.returncode == 0, pause.stderr
+                if surface == "browser":
+                    pause = asyncio.run(pause_in_browser(wait["seq"]))
+                    assert pause["state"] in ("queued", "paused") and pause["turn_id"] == turn_id
+                else:
+                    pause = subprocess.run([*base, "turn", "pause", turn_id, "--at", str(wait["seq"])], cwd=workspace,
+                                           env=env, capture_output=True, text=True, timeout=5)
+                    assert pause.returncode == 0, pause.stderr
                 output, error = owner.communicate(timeout=4)
                 assert owner.returncode == EXIT_HEADLESS_PAUSED, error
                 assert json.loads(output.splitlines()[-1])["status"] == "paused"
@@ -142,6 +178,9 @@ def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch)
                 assert [row for row in history if row["kind"] == "effect.started" and row["body"]["call_id"] == "wait"] == [wait]
                 [admitted] = [row for row in history if row["kind"] == "turn.resumed"]
                 [settled] = [row for row in history if row["kind"] == "tool.result" and row["body"]["result"]["call_id"] == "wait"]
+                if surface == "browser":
+                    resume = asyncio.run(pause_in_browser())
+                    assert resume["state"] == "resumed" and resume["resume_seq"] == admitted["seq"]
                 resumed_wait = journal_elapsed_us(admitted["at"], settled["at"])
                 assert resumed_wait is not None and resumed_wait < wait_seconds * 1_000_000
                 assert len(jobs.list()) == 1 and len(script.requests) == 3 and not script.failures

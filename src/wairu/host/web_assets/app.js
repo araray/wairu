@@ -55,7 +55,7 @@ async function responseFor(path, data, method = data === undefined ? "GET" : "PO
   if (response.ok) return response;
   const reply = await response.json();
   if (response.status === 401 && token) endAccess(reply.error.message);
-  throw Error(reply.error.message);
+  throw Object.assign(Error(reply.error.message), {status: response.status});
 }
 
 async function api(path, data, method) {
@@ -356,6 +356,50 @@ async function openQuestion(path) {
   card.append(send);
 }
 
+const pauseWrites = new Set();
+const pauseLabels = {
+  queued: "Pause queued. Wairu is settling the active step.",
+  paused: "Turn paused. Resume from the owning terminal or editor.",
+  resumed: "The owner resumed this turn.",
+  superseded: "This turn finished before the pause took effect.",
+};
+
+function renderPause(page, turn, generation) {
+  const slot = byId("turn-pause");
+  const storageKey = "wairu.pause." + turn;
+  const stored = page.pause_control ? sessionStorage.getItem(storageKey) : null;
+  const writing = pauseWrites.has(turn);
+  const review = page.pause?.review;
+  const label = pauseLabels[page.pause?.state];
+  const key = JSON.stringify([generation, label, stored, review, writing]);
+  if (slot.dataset.key === key) return;
+  slot.dataset.key = key;
+  slot.replaceChildren();
+  if (label) slot.append(element("p", label));
+  if (writing) {
+    slot.append(element("p", "Requesting pause."));
+  } else if (review || stored) {
+    slot.append(button(stored ? "Retry the same pause" : "Pause turn", async () => {
+      const saved = stored ? JSON.parse(stored) : {...review, command_id: crypto.randomUUID()};
+      if (review?.at === saved.at) saved.tag = review.tag;
+      sessionStorage.setItem(storageKey, JSON.stringify(saved));
+      pauseWrites.add(turn);
+      try {
+        const receipt = await api(code(turn, "pause"), saved);
+        sessionStorage.removeItem(storageKey);
+        if (state.generation === generation) notice(pauseLabels[receipt.state]);
+      } catch (error) {
+        if (error.status >= 400 && error.status < 500 && error.status !== 401) sessionStorage.removeItem(storageKey);
+        if (state.generation === generation) notice(error.message);
+      } finally {
+        pauseWrites.delete(turn);
+      }
+      if (state.generation === generation) await pollTurn().catch(() => status("Disconnected"));
+    }));
+  }
+  slot.hidden = slot.childElementCount === 0;
+}
+
 async function pollTurn() {
   const {turn, cursor, generation} = state;
   if (!turn) return;
@@ -373,6 +417,7 @@ async function pollTurn() {
   const presence = page.owner_active === true ? "owner active" : page.owner_active === false ? "owner offline" : "";
   byId("turn-state").textContent = safe([darwin ? "Darwin" : "", page.turn_state, "through #" + page.through_seq,
     presence, page.local_review ? "Approval in the owning client" : ""].filter(Boolean).join(" · "));
+  renderPause(page, turn, generation);
   byId("records").append(...page.records.map(row => eventRow(row, turn)));
   const reviewPath = darwin ? "darwin-approvals/" : "approvals/";
   approvals(page.pending.map(row => ({label: row.tool + " · #" + row.seq, path: code(turn, reviewPath + row.request_id)})));
@@ -419,6 +464,8 @@ function selectRecord(id) {
   byId("workflow-timeline").hidden = true;
   byId("earlier").hidden = true;
   byId("turn-state").textContent = "";
+  byId("turn-pause").hidden = true;
+  byId("turn-pause").replaceChildren();
   byId("views").hidden = workflow || !id;
   byId("workflow-views").hidden = !workflow || !id;
   byId("selection").textContent = id || (deliverable ? "Select a deliverable catalog" : workflow ? "Select a workflow" : "Select a recorded turn");

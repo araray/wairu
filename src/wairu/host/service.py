@@ -393,15 +393,18 @@ class HostService:
                         raise HostError("cursor_ahead", "Cursor is ahead of the committed stream", through_seq=tail)
                     if recent:
                         after = max(0, tail - limit)
+                    headless = _boolean(params.get("include_headless", False), "include_headless") and not scope["parent"]
                     view = read_transcript_page(
                         db, self.workspace, turn, after, tail if through is None else through, limit,
                         include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
-                        include_headless=_boolean(params.get("include_headless", False), "include_headless") and not scope["parent"],
+                        include_headless=headless,
                         darwin=scope["category"] != "coding",
                     )
                     if snapshot:
                         view.update(after=after, pending=window_approvals(db, self.workspace, turn, tail),
                                     engine="lite" if scope["category"] == "coding" else "darwin")
+                        if headless and scope["category"] == "coding" and through is None and view["next_after"] == tail:
+                            view["pause_target"] = pause_target(db, self.workspace, turn)
                 return self._open_view("coding", view) if snapshot else view
             case "conversation.transcript":
                 require_fields(params, ("anchor_turn_id",),

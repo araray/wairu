@@ -14642,6 +14642,19 @@ allow you to send a complete answer. If the turn has closed, an answer to an
 open background question queues a follow-up in the original conversation.
 The panel is available on the local browser link.
 
+Use **Pause turn** from that same local link to park a recorded headless
+Lite turn or a recorded interactive Darwin turn. For Darwin, set
+`repl_shared_pause = true` in `[wairu.darwin]` before starting the turn.
+The browser shows when the pause is queued and when the owner has reached
+the paused boundary. If the reply is lost, **Retry the same pause** uses
+the original command. Reuse the same browser origin and tab to recover
+that command after a bridge restart.
+
+Resume an interactive Darwin turn with `/resume-turn` in owning AVUI or
+`/resume` in ACP. Resume a headless Lite turn with `--resume-turn ID`
+using its owner CLI. An interrupted model request can still require a
+separate resend decision.
+
 #### Share one turn or workflow through an HTTPS tunnel
 
 Configure your HTTPS tunnel to forward the public origin to the dedicated

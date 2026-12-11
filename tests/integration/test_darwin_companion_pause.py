@@ -17,6 +17,21 @@ from tests.integration.test_recorded_darwin import invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 from wairu.host.protocol import HostError
 
+_CUT_PAUSE_REPLY = """\
+import json
+import os
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+reply = HostConnection.reply
+def cut_after_pause(self, frame):
+    result = reply(self, frame)
+    if json.loads(frame).get('method') == 'turn.pause' and 'result' in json.loads(result):
+        os._exit(84)
+    return result
+HostConnection.reply = cut_after_pause
+main()
+"""
+
 
 def test_companion_pause_survives_a_lost_reply_and_preserves_an_inflight_request(tmp_path, monkeypatch):
     pytest.importorskip("avui")
@@ -42,20 +57,6 @@ def test_companion_pause_survives_a_lost_reply_and_preserves_an_inflight_request
         return wait_for_stop if len(requests) == 1 else "Final Answer: The companion pause recovered."
 
     provider.answer = answer
-    cut_listener = """\
-import json
-import os
-from wairu.cli.main import main
-from wairu.host.protocol import HostConnection
-reply = HostConnection.reply
-def cut_after_pause(self, frame):
-    result = reply(self, frame)
-    if json.loads(frame).get('method') == 'turn.pause' and 'result' in json.loads(result):
-        os._exit(84)
-    return result
-HostConnection.reply = cut_after_pause
-main()
-"""
     socket_path = tmp_path / "host.sock"
     readonly = tmp_path / "read-only.sock"
 
@@ -73,7 +74,7 @@ main()
                            "repl_pause_poll_seconds = 0.05\nrepl_shared_provider_retry = true\n")
         command = [executable, "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "pause-owner"]
-        launcher = (sys.executable, "-B", "-c", cut_listener, "host")
+        launcher = (sys.executable, "-B", "-c", _CUT_PAUSE_REPLY, "host")
         host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=launcher, env=env))
         owner = resources.enter_context(Peer(command, env, workspace, 120, tmp_path / "owner.log"))
         try:

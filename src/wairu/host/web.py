@@ -28,6 +28,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _GRANT = web.RequestKey("grant", BrowserGrant) if hasattr(web, "RequestKey") else "wairu_browser_grant"
 _WORKFLOW_DECIDE = "workflow.approval.decide"
 _DARWIN_DECIDE = "darwin.review.decide"
+_TURN_PAUSE = "turn.pause"
 _QUESTION_METHODS = {"choice": "question", "form": "question.form", "background": "question.background"}
 _MEDIA_PREVIEW_BYTES = 20 * 1024 * 1024
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -188,10 +189,12 @@ class BrowserCompanion:
                 ("/api/turns", self.turns), ("/api/workflows", self.workflows), (turn + "/plan", self.plan),
                 (turn + "/jobs", self.jobs), (turn + "/jobs/{job}", self.job),
                 (turn + "/questions", self.questions), (turn + "/questions/{kind}/{question}", self.question),
+                (turn + "/pause/{command}", self.pause_status),
                 ("/api/deliverables", self.artifact_catalogs),
             ):
                 app.router.add_get(path, handler, allow_head=False)
             app.router.add_post(turn + "/questions/{kind}/{question}", self.answer_question)
+            app.router.add_post(turn + "/pause", self.pause_turn)
             if self.share:
                 app.router.add_get("/api/share/grants", self.list_grants, allow_head=False)
                 app.router.add_post("/api/share/grants", self.create_grant)
@@ -261,16 +264,27 @@ class BrowserCompanion:
 
     async def transcript(self, request):
         options = {key: _integer(request.query[key]) for key in ("after", "through") if key in request.query}
+        current = "through" not in options
         async with self.attach() as host:
             turn = UUID(request.match_info["turn"]).hex
             view = await host.turn_transcript_snapshot(turn, **options)
             if view.get("engine") == "darwin" and host.hello.get("browser_darwin") == 1:
-                await self.darwin_transcript(request, host, view, current="through" not in options)
+                target = await self.darwin_transcript(request, host, view, current=current)
             else:
-                if "through" not in options and view["turn_state"] == "open" and "session.live" in host.hello["capabilities"]:
+                if current and view["turn_state"] == "open" and "session.live" in host.hello["capabilities"]:
                     view["live"] = await host.read_live_response(turn)
                 view["control"] = self.can_decide(request, host)
                 view["question_view"] = request.get(_GRANT) is None and "question.pending" in host.hello["capabilities"]
+                target = view.pop("pause_target", None)
+            if current and request.get(_GRANT) is None and f"{_TURN_PAUSE}.target" in host.hello["capabilities"]:
+                view["pause_control"] = self.can_decide(request, host, _TURN_PAUSE)
+                if target and target["state"] != "idle":
+                    if target["turn_id"] != turn or target["at"] != view["through_seq"]:
+                        raise HostConnectionError("Unexpected pause coordinates")
+                    view["pause"] = {"state": target["state"]}
+                    if target["state"] == "ready" and view["pause_control"]:
+                        at = target["at"]
+                        view["pause"]["review"] = {"at": at, "tag": self.review_tag(request, _TURN_PAUSE, turn, at)}
             return web.json_response(view)
 
     async def darwin_transcript(self, request, host, view, *, current):
@@ -293,6 +307,8 @@ class BrowserCompanion:
             view["pending"] = [review] if review else []
             view["owner_active"] = activity["owner_active"]
             view["local_review"] = activity["local_review"]
+            return activity.get("pause_target")
+        return None
 
     async def transcript_text(self, request):
         seq = _integer(request.match_info["seq"], 1)
@@ -478,6 +494,43 @@ class BrowserCompanion:
                 raise HostError("forbidden", "The workspace host is read-only")
             return web.json_response(await host.call(_DARWIN_DECIDE, turn_id=turn, review_id=review_id,
                                                      approved=body["approved"]))
+
+    async def pause_status(self, request):
+        turn = UUID(request.match_info["turn"]).hex
+        command = UUID(request.match_info["command"]).hex
+        async with self.attach() as host:
+            return web.json_response(await host.turn_pause(turn, command))
+
+    async def pause_turn(self, request):
+        if not self.approval_control(request):
+            raise HostError("forbidden", "This browser companion is read-only")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(reason="Send a JSON pause request")
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Invalid pause request")
+        require_fields(body, ("at", "command_id", "tag"))
+        at = body["at"]
+        if type(at) is not int or not 0 < at < 2**63 or not isinstance(body["command_id"], str):
+            raise ValueError("Invalid pause coordinates")
+        turn = UUID(request.match_info["turn"]).hex
+        command = UUID(body["command_id"]).hex
+        signed = hmac.compare_digest(_digest(body["tag"]), self.review_tag(request, _TURN_PAUSE, turn, at))
+        async with self.attach() as host:
+            if not self.can_decide(request, host, _TURN_PAUSE):
+                raise HostError("forbidden", "The workspace host is read-only")
+            if signed:
+                return web.json_response(await host.pause_turn(turn, command, at=at))
+            # A replacement bridge can only read a receipt admitted under an earlier review key.
+            try:
+                receipt = await host.turn_pause(turn, command)
+            except HostError as error:
+                if error.error["code"] != "not_found":
+                    raise
+            else:
+                if receipt["at"] == at:
+                    return web.json_response(receipt)
+            return _error(409, "review_changed", "Refresh the exact recorded turn before pausing")
 
     async def questions(self, request):
         turn = UUID(request.match_info["turn"]).hex
