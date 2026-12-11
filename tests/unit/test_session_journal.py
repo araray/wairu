@@ -213,8 +213,12 @@ async def test_retained_wal_keeps_an_idle_connection_without_pinning_a_snapshot(
     wal = journal.path.with_name(journal.path.name + "-wal")
     async with journal.retain_wal():
         assert not journal.path.exists()
+        await journal.run_write(append, journal)
+        assert wal.is_file() and wal.stat().st_size > 0
+        with journal.transaction() as reader:
+            assert reader.execute("SELECT tail FROM streams WHERE id='batch'").fetchone()[0] == 1
 
-    await journal.run_write(append, journal)
+    assert not wal.exists()
     async with journal.retain_wal(enabled=False):
         await journal.run_write(append, journal, expected_tail=1, command="closed-scope")
         assert not wal.exists()
@@ -279,8 +283,9 @@ async def main():
     journal = SessionJournal(Path(sys.argv[1]))
     stream = JournalWriter(journal, "repo", "parent", "swarm", sys.argv[2])
     peer = JournalWriter(journal, "repo", "parent", "coding", sys.argv[3])
-    await stream.record("open", "batch.opened", {})
     async with journal.retain_wal():
+        await stream.record("open", "batch.opened", {})
+        assert journal.path.with_name(journal.path.name + "-wal").stat().st_size > 0
         with journal.batch_appends(int(sys.argv[4])):
             await asyncio.gather(
                 stream.record("sent", "request.started", {"dispatch": 1}),

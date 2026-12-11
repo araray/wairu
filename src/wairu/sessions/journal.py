@@ -35,6 +35,7 @@ _writer_locks = WeakValueDictionary()
 _writer_locks_guard = threading.Lock()
 _async_writer_locks = WeakKeyDictionary()
 _append_batch: ContextVar[_AppendBatch | None] = ContextVar("journal_append_batch", default=None)
+_retained_wals: ContextVar[dict[SessionJournal, _RetainedWal]] = ContextVar("journal_retained_wals", default={})
 
 
 def _local_writer_lock(path: Path):
@@ -206,6 +207,30 @@ class UninitializedJournal(ValueError):
     """A creator opened the database file but has yet to publish the schema."""
 
 
+class _RetainedWal:
+    """Keep an idle connection owned by a single producer scope."""
+
+    def __init__(self, connect: Callable[[], sqlite3.Connection | None]) -> None:
+        self._connect = connect
+        self._db = None
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def ensure_open(self) -> None:
+        if self._db is not None:
+            return
+        with self._lock:
+            if not self._closed and self._db is None:
+                self._db = self._connect()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+
+
 class SessionJournal:
     """Private local journal. Opening a reader never creates a database."""
 
@@ -245,7 +270,7 @@ class SessionJournal:
             if (db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
                     and db.execute("PRAGMA user_version").fetchone()[0] == _VERSION):
                 return db
-        except (OSError, sqlite3.OperationalError):
+        except (OSError, sqlite3.Error):
             # An optional idle connection must not become an admission gate.
             pass
         except BaseException:
@@ -262,16 +287,18 @@ class SessionJournal:
         if not enabled:
             yield
             return
-        db, cancelled = await drain_write(asyncio.to_thread(self._idle_wal_connection))
+        retention = _RetainedWal(self._idle_wal_connection)
+        token = _retained_wals.set({**_retained_wals.get(), self: retention})
         try:
+            _, cancelled = await drain_write(asyncio.to_thread(retention.ensure_open))
             if cancelled:
                 raise cancelled
             yield
         finally:
-            if db is not None:
-                _, cancelled = await drain_write(asyncio.to_thread(db.close))
-                if cancelled:
-                    raise cancelled
+            _retained_wals.reset(token)
+            _, cancelled = await drain_write(asyncio.to_thread(retention.close))
+            if cancelled:
+                raise cancelled
 
     @contextmanager
     def transaction(
@@ -294,6 +321,10 @@ class SessionJournal:
                 try:
                     yield db
                     db.commit()
+                    # A fresh journal has no idle connection until the schema commits.
+                    # Attach before closing the writer so SQLite can defer the checkpoint.
+                    if retention := _retained_wals.get().get(self):
+                        retention.ensure_open()
                 finally:
                     db.close()
             return

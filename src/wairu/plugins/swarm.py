@@ -2309,6 +2309,7 @@ class LocalSwarm:
                     **({"member_memory": member_memory_pins} if member_memory_pins else {}),
                     **({"member_engines": engines} if engines else {}),
                 }
+                await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
                 await receipt.record(
                     "open",
                     "batch.opened",
@@ -2375,7 +2376,6 @@ class LocalSwarm:
                         **({"fork": history} if history else {}),
                     },
                 )
-                await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
                 batch_scope.enter_context(self.journal.batch_appends(self._journal_append_batch_size))
                 await batch_scope.enter_async_context(
                     batch_provider_checkpoints(self.journal, self._provider_checkpoint_batch_size)

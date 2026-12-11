@@ -2666,6 +2666,8 @@ async def deliberate(
             )
         return sequence if sequence is not None else True
 
+    if writer and journal_lifetime is not None:
+        await journal_lifetime.enter_async_context(writer.journal.retain_wal())
     if previous:
         if intent and not any(e["kind"] == "owner.decided" for e in previous.pending_events()):
             body = {**intent, "applied_sources": source_refresh} if source_refresh else intent
@@ -2773,7 +2775,6 @@ async def deliberate(
             },
         )
     if writer and journal_lifetime is not None:
-        await journal_lifetime.enter_async_context(writer.journal.retain_wal())
         await journal_lifetime.enter_async_context(
             batch_provider_checkpoints(writer.journal, provider_checkpoint_batch_size)
         )
