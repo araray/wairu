@@ -1034,7 +1034,7 @@ def test_headless_steering_wins_the_race_with_structured_answer_publication(tmp_
                 return "Status is ready."
             return json.dumps({"status": "corrected" if correction in json.dumps(body["messages"]) else "candidate"})
 
-    # The dispatcher already supplied its candidate when usage is collected.
+    # Hold the candidate immediately before the journal's publication fence.
     launch = """
 import asyncio
 import sys
@@ -1044,7 +1044,7 @@ from wairu.cli.main import main
 
 ready, proceed = map(Path, sys.argv[1:3])
 del sys.argv[1:3]
-original = print_cmd._tokens_used
+original = print_cmd._record_headless_result
 async def hold_once(*args):
     if not ready.exists():
         ready.touch()
@@ -1052,7 +1052,7 @@ async def hold_once(*args):
             while not proceed.exists():
                 await asyncio.sleep(.02)
     return await original(*args)
-print_cmd._tokens_used = hold_once
+print_cmd._record_headless_result = hold_once
 main()
 """
     script = Script()
