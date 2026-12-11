@@ -3,6 +3,7 @@
 import asyncio
 import json
 import multiprocessing
+import os
 import re
 import shlex
 import shutil
@@ -1805,6 +1806,149 @@ main()
             byte_page = asyncio.run(SavedTextReader(turn, lambda *_: True).read(script.selector, unicode_tail, 1))
             assert byte_page["encoding"] == "base64" and byte_page["next_offset"] == unicode_tail + 1
             assert b64decode(byte_page["data"]) == script.archived.encode()[unicode_tail:unicode_tail + 1]
+
+
+@pytest.mark.parametrize("rolling", [False, True], ids=["first-cut", "after-rolling-cut"])
+def test_headless_context_retry_keeps_archived_reads_and_shell_feedback(tmp_path, rolling):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    marker, verdict = "original evidence 42", "LOCAL-VERIFIER-RESULT-42"
+    source = workspace / "archive.txt"
+    source.write_text("archived background\n" * 70 + marker + "\n" + "older background\n" * 70)
+    (workspace / "companion.txt").write_text("companion observation\n")
+    (workspace / "current.txt").write_text("preserve this native result\n")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'with Path("calls").open("a") as record: record.write("once\\n")\n'
+        f'print("archive " * 480 + {verdict!r} + " tail" * 480)\n'
+    )
+    command = shlex.join([sys.executable, "verify.py"])
+    task = "Run the verifier and use the archived and current sources to report its result."
+
+    def quotes(messages):
+        return {row["result_for"]: row for msg in messages if msg["role"] == "assistant"
+                for line in (msg.get("content") or "").splitlines() if line.startswith("{")
+                and "result_for" in (row := json.loads(line))}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests) - 1
+            messages = body["messages"]
+            if step == 0:
+                return "verify", "run_command", {"command": command}
+            if step == 1:
+                self.shell = fixture.native_feedback(messages, "verify")[-1][1].encode()
+                self.offset = self.shell.index(verdict.encode())
+                return "archive", "read_file_ranges", {"ranges": [{"path": "archive.txt", "limit": 141},
+                                                                 {"path": "companion.txt", "limit": 1}]}
+            if step == 2:
+                self.archive = fixture.native_feedback(messages, "archive")[-1][1].encode()
+                self.archive_offset = self.archive.index(marker.encode())
+                return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
+            if step == 3:
+                self.active = fixture.native_feedback(messages, "current")
+                assert self.active
+                if rolling:
+                    assert "saved_command" in quotes(messages)["verify"] and "saved_text" in quotes(messages)["archive"]
+                return fixture.HttpFailure(400, {
+                    "type": "BadRequestError", "param": "input_tokens", "code": 400,
+                    "message": "This model's maximum context length is 6144 tokens. However, your prompt contains "
+                               "6145 input tokens, which exceeds this limit even without any output tokens.",
+                })
+            if step == 4:
+                rejected = self.requests[3]["body"]["messages"]
+                self.before, self.after = (len(json.dumps(value).encode()) for value in (rejected, messages))
+                assert self.after < self.before
+                assert fixture.native_feedback(messages, "current") == self.active
+                rows = quotes(messages)
+                self.text_ref = rows["archive"]["saved_text"]
+                self.shell_ref = rows["verify"]["saved_command"]
+                assert not rolling or self.text_ref == quotes(rejected)["archive"]["saved_text"]
+                return "saved-shell", "read_saved_command", {"ref": self.shell_ref, "part": "feedback", "offset": self.offset, "limit": 64}
+            if step == 5:
+                page = json.loads(fixture.native_feedback(messages, "saved-shell")[-1][1])
+                assert page["data"].startswith(verdict) and page["data"].encode() == self.shell[page["start"]:page["end"]]
+                return "saved-source", "read_saved_text", {"ref": self.text_ref, "offset": self.archive_offset, "limit": 128}
+            assert step == 6
+            page = json.loads(fixture.native_feedback(messages, "saved-source")[-1][1])
+            assert page["data"].startswith(marker) and page["data"].encode() == self.archive[page["start"]:page["end"]]
+            return "Verified both historical results from the saved retry."
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.retry.prepared':
+        os._exit(74)
+
+CodingReceipts.add = stop
+main()
+"""
+    script = Script()
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        watermark = 7600 if rolling else 64000
+        with profile.open("a") as settings:
+            settings.write('\n[providers.retry-vllm]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\nfallback_context_length=32768\n'
+                           '\n[wairu.plugins.files]\nbatch_reads=true\n'
+                           '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=2\n'
+                           f'headless_threshold_bytes={watermark}\nheadless_reopen_text_reads=true\nheadless_reopen_shell_commands=true\n')
+        tools = "run_command,read_file_lines,read_file_ranges,read_saved_command,read_saved_text"
+        common = [*flags[:2], "--engine", "lite", "--provider", "retry-vllm", "--model", fixture.MODEL,
+                  "--allowed-tools", tools, "--output-format", "jsonl"]
+        stopped = fixture.invoke(sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 70)
+        assert stopped[:2] == (74, False) and len(script.requests) == 4, (stopped[2:], script.failures, len(script.requests))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        source.write_text("different working copy\n")
+        (workspace / "companion.txt").write_text("different companion\n")
+        profile.write_text(profile.read_text().split("\n[wairu.compaction]\n", 1)[0])
+        code, expired, output, error = fixture.invoke(entry, [*common, "--resume-turn", turn["id"]], env, workspace, 70)
+        assert code == 0 and not expired and not script.failures and len(script.requests) == 7, (error, script.failures)
+        frames = [json.loads(line) for line in output.splitlines()]
+        [projected] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
+        assert projected["saved_text_read_count"] == projected["saved_command_count"] == 1
+        final = frames[-1]
+        assert final["result"]["response"] == "Verified both historical results from the saved retry."
+    assert (workspace / "calls").read_text().splitlines() == ["once"]
+    rows = list(journal.replay(str(workspace), "coding", turn["id"]))
+    [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    cuts = [row["body"] for row in rows if row["kind"] == "context.headless_compacted" and row["seq"] < retry["seq"]]
+    assert bool(cuts) == rolling
+    if rolling:
+        assert retry["body"]["handoff"]["source_ids"] == cuts[-1]["source_ids"]
+    [source_entry] = retry["body"]["saved_text_reads"]
+    [shell_entry] = retry["body"]["saved_commands"]
+    receipts = CodingReceipts(journal, str(workspace), turn["id"])
+    receipts.load()
+    [page] = receipts.saved_text_pages.values()
+    assert page["context_retry_sequence"] == retry["seq"] and page["source_result_sequence"] == source_entry["receipt"]
+    results = [row["body"]["result"]["tool_name"] for row in rows if row["kind"] == "tool.result"]
+    assert results == ["run_command", "read_file_ranges", "read_file_lines", "read_saved_command", "read_saved_text"]
+    assert shell_entry["receipt"] == receipts.result_sequences[receipts.call_key(0, "verify")]
+    (tmp_path / "retry-measurements.json").write_text(json.dumps({
+        "rolling": rolling, "before_bytes": script.before, "after_bytes": script.after,
+        "provider_requests": len(script.requests), "shell_runs": 1,
+    }))
 
 
 @pytest.mark.parametrize("watermark", ["tokens", "bytes", "both", "keep-recent"])

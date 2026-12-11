@@ -317,20 +317,25 @@ def _matching_file_result(turn, step, feedback, path):
     return None
 
 
-def _saved_text_source(turn, ref):
+def active_saved_evidence_cut(turn):
+    """Find the exact historical projection bound to the current model attempt."""
     attempt = turn.provider_attempt or {}
-    cut = turn.rolling_cut or {}
     retry = getattr(turn, "context_retry", None) or {}
-    origin, projected = "context_cut_sequence", _projected_cut(attempt)
-    if worker_saved_text_enabled(turn) and retry.get("handoff") and attempt.get("context_retry_sequence") == retry["sequence"]:
-        # A worker retry replaces its rolling projection for the rest of this turn.
-        cut, origin, projected = retry, "context_retry_sequence", retry["sequence"]
-    if projected == cut.get("sequence"):
-        for entry in cut.get("saved_text_reads", ()):
-            if entry["ref"] == ref and (source := _verified_result(turn, entry["step"], entry["call_id"])):
-                return entry, source, {origin: cut["sequence"]}
+    if (retry.get("handoff") and attempt.get("context_retry_sequence") == retry["sequence"]
+            and (worker_saved_text_enabled(turn) or {"saved_text_reads", "saved_commands"} & retry.keys())):
+        return {**retry, "source_digest": retry["handoff"]["source_digest"]}, "context_retry_sequence"
+    cut = turn.rolling_cut or {}
+    return (cut if _projected_cut(attempt) == cut.get("sequence") else {}), "context_cut_sequence"
+
+
+def _saved_text_source(turn, ref):
+    cut, origin = active_saved_evidence_cut(turn)
+    for entry in cut.get("saved_text_reads", ()):
+        if entry["ref"] == ref and (source := _verified_result(turn, entry["step"], entry["call_id"])):
+            return entry, source, {origin: cut["sequence"]}
     if not turn.opened.get("offload_file_feedback"):
         return None
+    attempt = turn.provider_attempt or {}
     for step, projection in turn.offloaded_feedback.items():
         if step > attempt.get("step", -1):
             continue
@@ -429,12 +434,14 @@ def valid_retry_saved_text_roster(turn, body):
     if "saved_text_reads" not in body:
         return "published_handoff_tokens" not in body
     roster = body["saved_text_reads"]
-    if not isinstance(roster, list) or bool(roster) != ("published_handoff_tokens" in body):
+    worker = worker_saved_text_enabled(turn)
+    if not isinstance(roster, list) or (worker and bool(roster)) != ("published_handoff_tokens" in body):
         return False
-    if roster and (type(tokens := body["published_handoff_tokens"]) is not int or not 0 < tokens < 2**53):
+    if worker and roster and (type(tokens := body["published_handoff_tokens"]) is not int or not 0 < tokens < 2**53):
         return False
     handoff = body.get("handoff")
-    return (worker_saved_text_enabled(turn) and isinstance(handoff, dict) and isinstance(handoff.get("text"), str)
+    headless = turn.headless_context and saved_text_reads_enabled(turn.opened.get("headless_compaction"))
+    return ((worker or headless) and isinstance(handoff, dict) and isinstance(handoff.get("text"), str)
             and isinstance(ids := handoff.get("source_ids"), list) and all(isinstance(source, str) for source in ids)
             and type(body.get("step")) is int and valid_saved_text_roster(turn, {
                 **handoff, "step": body["step"], "saved_text_reads": roster,

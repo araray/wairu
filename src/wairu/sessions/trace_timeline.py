@@ -52,6 +52,7 @@ from wairu.sessions.recorded_provider import (
     provider_outcomes_for_turn_in,
     provider_summary,
 )
+from wairu.sessions.saved_commands import MAX_SAVED_COMMANDS
 from wairu.sessions.saved_text_reads import MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, format_saved_text_range, saved_text_pages_in
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
@@ -404,6 +405,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                         entry["context_retry"] = {"projection": "history", "source_messages": len(ids)}
                         if isinstance(reads := body.get("saved_text_reads"), list) and len(reads) <= MAX_SAVED_TEXT_READS:
                             entry["context_retry"]["saved_text_read_count"] = len(reads)
+                        if isinstance(commands := body.get("saved_commands"), list) and len(commands) <= MAX_SAVED_COMMANDS:
+                            entry["context_retry"]["saved_command_count"] = len(commands)
                     elif isinstance(body.get("feedback"), dict):
                         entry["context_retry"] = {"projection": "feedback", "tool_results": len(body["feedback"])}
                     elif isinstance(body.get("target"), str):
@@ -1106,6 +1109,8 @@ def format_timeline_entry(entry):
             parts.append(f"{retry['tool_results']:,} tool results")
         if "saved_text_read_count" in retry:
             parts.append(f"{retry['saved_text_read_count']:,} saved text reads")
+        if "saved_command_count" in retry:
+            parts.append(f"{retry['saved_command_count']:,} saved commands")
         lines.append("  Retry projection · " + " · ".join(parts))
     if recall := entry.get("memory_recall"):
         detail = f" · {recall['retrieval_time_ms']:,} ms retrieval" if "retrieval_time_ms" in recall else ""

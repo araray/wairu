@@ -8,7 +8,7 @@ from wairu.credentials import _provider_entries, provider_command_environment
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import matches_verifier_call, required_check_annotation, required_check_report
-from wairu.sessions.saved_text_reads import covered_tool_results, saved_text_page
+from wairu.sessions.saved_text_reads import active_saved_evidence_cut, covered_tool_results, saved_text_page
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 from wairu.sessions.tool_outcomes import shell_exit_details
@@ -188,6 +188,19 @@ def valid_saved_command_roster(turn, cut):
     return rendered == [(entry["source"], entry["call_id"], entry["ref"]) for entry in roster]
 
 
+def valid_retry_saved_command_roster(turn, body):
+    if "saved_commands" not in body:
+        return True
+    handoff = body.get("handoff")
+    return (turn.headless_context and saved_commands_enabled(turn.opened.get("headless_compaction"))
+            and isinstance(handoff, dict) and isinstance(handoff.get("text"), str)
+            and isinstance(ids := handoff.get("source_ids"), list) and all(isinstance(source, str) for source in ids)
+            and isinstance(handoff.get("source_digest"), str) and type(body.get("step")) is int
+            and valid_saved_command_roster(turn, {
+                **handoff, "step": body["step"], "saved_commands": body["saved_commands"],
+            }))
+
+
 class SavedCommandReader:
     def __init__(self, turn, allowed, safe_text):
         self.turn = turn
@@ -211,16 +224,14 @@ class SavedCommandReader:
     async def read(self, ref: str, part: str = "command", offset: int = 0, limit: int = MODEL_RANGE_LIMIT):
         from wairu.sessions.tool_dispatch import format_tool_result_content
 
-        cut = self.turn.rolling_cut or {}
-        attempt = self.turn.provider_attempt or {}
+        cut, _ = active_saved_evidence_cut(self.turn)
         roster = cut.get("saved_commands", ())
         entry = next((row for row in roster if row["ref"] == ref), None)
         if entry is None and (receipt := getattr(self.turn, "saved_command_refs", {}).get(ref)) is not None:
             # A prior validated cut may have issued a different selector for a receipt
             # that this cut's bounded roster still carries.
             entry = next((row for row in roster if row["receipt"] == receipt), None)
-        if (entry is None or not self.allowed()
-                or attempt.get("rolling_cut_sequence", attempt.get("pressure_sequence")) != cut["sequence"]):
+        if entry is None or not self.allowed():
             raise ValueError("Saved shell command selector is unavailable")
         step, call_id = entry["step"], entry["call_id"]
         if not (data := _source(self.turn, step, call_id)):

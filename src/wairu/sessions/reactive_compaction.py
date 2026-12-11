@@ -23,7 +23,8 @@ from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUST
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
-from wairu.sessions.saved_text_reads import saved_text_prefix
+from wairu.sessions.saved_commands import saved_commands_enabled
+from wairu.sessions.saved_text_reads import saved_text_prefix, saved_text_reads_enabled
 from wairu.sessions.swarm_history_inputs import steered_opening_message
 
 
@@ -188,24 +189,25 @@ async def _candidate(client, receipts, rejection, active):
     return result
 
 
-async def _worker_candidate(client, receipts, step, request_text, options):
+async def _settled_candidate(client, receipts, step, request_text, options, *, worker=False):
     from wairu.sessions.headless_compaction import _prepare_cut, worker_rolling_policy
 
     source = receipts.opened["llmcore_session_id"]
     session = await client.get_session(source)
     _require_rejected_history(client, receipts, session)
-    policy = worker_rolling_policy(receipts.opened, reactive=True)
+    policy = worker_rolling_policy(receipts.opened, reactive=True) if worker else receipts.opened["headless_compaction"]
     task, task_id = receipts.opened["prompt"], None
-    if step and not task:
+    if worker and step and not task:
         opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
         task, task_id = opening.content, opening.id
     decision = await _prepare_cut(
         session, policy, receipts.rolling_cut, task, request_text, options,
-        worker=True, checkout=receipts.worker.checkout if policy.get("preserve_worktree_reads") else None,
+        worker=worker, checkout=receipts.worker.checkout if policy.get("preserve_worktree_reads") else None,
         receipts=receipts, reactive_step=step, worker_task_id=task_id,
     )
     if decision is None:
-        raise ValueError("No smaller settled worker history handoff is available")
+        raise ValueError("No smaller settled worker history handoff is available" if worker
+                         else "No smaller settled history handoff is available")
     prior = receipts.active_handoff
     ids = set(decision["source_ids"])
     covered = [message for message in session.messages if message.id in ids]
@@ -213,16 +215,16 @@ async def _worker_candidate(client, receipts, step, request_text, options):
         "policy": POLICY, "source_turn": receipts.id, "through_seq": receipts.last_context_rejection["sequence"],
         "source_session": source, "storage": storage_binding(client),
         "previous": prior["proposal"] if prior else None, "previous_sequence": prior["sequence"] if prior else 0,
-        **{key: decision[key] for key in ("source_ids", "source_digest", "text", "retain_assignment")},
+        **{key: decision[key] for key in ("source_ids", "source_digest", "text")},
+        **({"retain_assignment": decision["retain_assignment"]} if worker else {}),
         "estimate": await _local_estimate(covered, decision["text"]),
     }
     projection = {"handoff": handoff}
-    if "saved_text_reads" in decision:
-        projection["saved_text_reads"] = reads = decision["saved_text_reads"]
-        if reads:
-            published = saved_text_prefix(handoff["text"], {})
-            estimate = await _local_estimate((), published, source_tokens=handoff["estimate"]["source_tokens"])
-            projection["published_handoff_tokens"] = estimate["handoff_tokens"]
+    projection.update({field: decision[field] for field in ("saved_text_reads", "saved_commands") if field in decision})
+    if worker and projection.get("saved_text_reads"):
+        published = saved_text_prefix(handoff["text"], {})
+        estimate = await _local_estimate((), published, source_tokens=handoff["estimate"]["source_tokens"])
+        projection["published_handoff_tokens"] = estimate["handoff_tokens"]
     return projection
 
 
@@ -251,9 +253,14 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
             if authorized and not image_rejection:
                 projection = {"target": authorized}
             else:
+                headless = receipts.opened.get("headless_compaction") if receipts.headless_context else None
                 try:
                     if worker_options is not None:
-                        projection = await _worker_candidate(client, receipts, step, request_text, worker_options)
+                        projection = await _settled_candidate(client, receipts, step, request_text, worker_options, worker=True)
+                    elif step and headless and not image_rejection and (
+                        saved_text_reads_enabled(headless) or saved_commands_enabled(headless)
+                    ):
+                        projection = await _settled_candidate(client, receipts, step, request_text, options)
                     else:
                         projection = {"handoff": await _candidate(client, receipts, rejected, options.get("history_handoff"))}
                 except UnsettledTurn:

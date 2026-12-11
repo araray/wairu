@@ -52,7 +52,11 @@ from wairu.sessions.saved_text_reads import (
     saved_text_root, worker_saved_text_enabled,
     valid_retry_saved_text_roster, valid_saved_text_roster, valid_saved_text_source,
 )
-from wairu.sessions.saved_commands import saved_commands_enabled, valid_saved_command_roster
+from wairu.sessions.saved_commands import (
+    saved_commands_enabled,
+    valid_retry_saved_command_roster,
+    valid_saved_command_roster,
+)
 from wairu.sessions.headless_prompt import (
     HEADLESS_COMPACT_PROMPT_VERSIONS,
     HEADLESS_PROMPT_EVENT,
@@ -1793,21 +1797,23 @@ class CodingReceipts(JournalWriter):
             else:
                 valid = ("target" not in body and isinstance(proposal, dict)
                          and proposal.get("source_session") == self.opened["llmcore_session_id"])
-                if valid and self.stream_category == "swarm-turn":
+                worker = self.stream_category == "swarm-turn"
+                if valid and (worker or {"saved_text_reads", "saved_commands"} & body.keys()):
                     active = self.active_handoff or {}
                     valid = (proposal.get("source_turn") == self.id
                              and proposal.get("through_seq") == (rejected or {}).get("sequence")
                              and proposal.get("storage") == (self.provider_attempt or {}).get("completion", {}).get("store")
                              and proposal.get("previous") == active.get("proposal")
                              and proposal.get("previous_sequence") == active.get("sequence", 0)
-                             and type(proposal.get("retain_assignment")) is bool)
+                             and (not worker or type(proposal.get("retain_assignment")) is bool))
             if (
                 self.inflight is not None or not rejected or self.context_retry or self.context_retry_stop
                 or body.get("rejection_sequence") != rejected["sequence"] or body.get("step") != rejected["step"]
-                or not valid or not valid_retry_saved_text_roster(self, body)
+                or not valid or not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)
             ):
                 raise ValueError("Invalid recorded context retry")
             self.context_retry = {**body, "sequence": sequence}
+            self.saved_command_refs.update({entry["ref"]: entry["receipt"] for entry in body.get("saved_commands", ())})
         elif kind == "context.retry.stopped" and self.reactive_context:
             step = body.get("step")
             retry = self.context_retry
@@ -3357,8 +3363,10 @@ class CodingReceipts(JournalWriter):
             body["required_edit_inputs"] = await asyncio.to_thread(observe_verifier_edits, self)
         if kind in ROLLING_COMPACTION_EVENTS and (error := self._rolling_event_error(kind, body)):
             raise RejectedRollingCut(error)
-        if kind == "context.retry.prepared" and not valid_retry_saved_text_roster(self, body):
-            raise UnsettledTurn("context_recovery_stopped", "The prepared retry has invalid archived read bindings")
+        if kind == "context.retry.prepared" and (
+            not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)
+        ):
+            raise UnsettledTurn("context_recovery_stopped", "The prepared retry has invalid saved-evidence bindings")
         if kind == WORKER_TOKENIZER_FALLBACK_EVENT and (error := self._rolling_event_error(kind, body)):
             raise ValueError(error)
 
