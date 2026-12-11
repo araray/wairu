@@ -1688,7 +1688,7 @@ class REPLSession:
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback",
-                           "compact_tool_annotations", *RESERVED_CHECK_FIELDS}
+                           "compact_tool_annotations", "interactive_native_response_repair", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
@@ -2125,6 +2125,7 @@ class REPLSession:
             if getattr(submission, "queued", False) and submission != await self.next_queued_goal_round():
                 raise JournalConflict("The queued goal changed before the round opened.")
             response_fields = {}
+            protocol = self._wairu_config_section("protocol")
             requested = getattr(submission, "response_schema", None)
             schema = ResponseSchema.from_record(requested) if requested is not None else self.response_schema
             if schema is not None:
@@ -2132,6 +2133,11 @@ class REPLSession:
                 system_prompt += "\n\n" + runtime.render("wairu/headless/response_schema", schema=schema.text)
                 response_fields = {"response_schema": schema.record,
                                    "response_repair_instruction": runtime.render("wairu/headless/response_repair")}
+                native_repair = protocol.get("interactive_native_response_repair", False)
+                if type(native_repair) is not bool:
+                    raise ValueError("[wairu.protocol].interactive_native_response_repair must be a boolean.")
+                if native_repair:
+                    response_fields["native_response_repair"] = True
             plan = await self._session_plan(execution=True)
             planning = plan_pin(plan)
             accepted = plan.get("execution")
@@ -2188,7 +2194,6 @@ class REPLSession:
                 raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
             spending = None
             budget_fields = {}
-            protocol = self._wairu_config_section("protocol")
             direct_turn = not planning and self._recorded_budget is None
             output_limit = max_output_tokens_from_config(protocol) if direct_turn else None
             reasoning_tokens = reasoning_tokens_from_config(protocol, output_limit) if direct_turn else 0
@@ -2237,7 +2242,6 @@ class REPLSession:
             private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
-            protocol = self._wairu_config_section("protocol")
             if not planning and not compact_tool_annotations_from_config(protocol):
                 context_options["compact_tool_annotations"] = False
             offload = not planning and offload_shell_feedback_from_config(protocol)

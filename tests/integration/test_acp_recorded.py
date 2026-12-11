@@ -2185,6 +2185,7 @@ async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions
     assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, LOCAL_DRAFT]
 
     recovered = EditorClient(workspace)
+    outcomes = []
     async with _connection(workspace, recovered) as (connection, _):
         await _initialize(connection)
         await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
@@ -2195,7 +2196,9 @@ async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions
             await _prompt(connection, session_id, f"resume {turn_id}")
         assert settled.value.code == -32602
         if structured:
-            assert result.field_meta["wairu.dev/responseValidation"]["status"] == "valid"
+            validation = result.field_meta["wairu.dev/responseValidation"]
+            assert validation["status"] == "valid"
+            outcomes.append((turn_id, {"structured_response": document["const"], "response_validation": validation}))
             blocks = [schema.TextContentBlock(text=STRUCTURED_ACP_PROMPT)]
             for request, wanted in (({"type": "null"}, "valid"), (False, "invalid_response")):
                 reply = await asyncio.wait_for(
@@ -2207,8 +2210,20 @@ async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions
                 assert closed["kind"] == "turn.closed" and closed["response_validation"] == validation
                 if wanted == "valid":
                     assert json.loads(closed["text"]) is None and validation["repair_attempts"] == 0
+                    outcome = {"structured_response": None, "response_validation": validation}
                 else:
                     assert "valid structured response" in closed["text"] and validation["repair_attempts"] == 1
+                    outcome = {"response_validation": validation}
+                outcomes.append((reply.field_meta["wairu.dev/turnId"], outcome))
+    if outcomes:
+        client_env = {**os.environ, "HOME": str(workspace)}
+        command = [str(Path(sys.executable).with_name("wairu")), "host"]
+        async with connect_host(workspace, command=command, env=client_env, read_only=True) as client:
+            for source, outcome in outcomes:
+                settled = host.call("session.transcript", {"turn_id": source})["records"][-1]
+                assert await client.read_structured_response(
+                    source, settled["seq"], expected_schema_sha256=outcome["response_validation"]["schema_sha256"],
+                ) == outcome
     assert _messages(recovered, "user_message_chunk").count(FRESH_ATTACHED) == 1
     followup.load()
     if structured:

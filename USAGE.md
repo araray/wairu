@@ -13811,12 +13811,24 @@ clears it. The terminal shows the validated JSON or a validation failure after
 the one correction opportunity. A recorded turn resumes with its original
 schema and correction instruction even if the schema file has moved.
 
+Set `interactive_native_response_repair = true` under `[wairu.protocol]`
+to use native JSON Schema for the correction of a recorded Lite turn
+on a capable direct route. This applies when the terminal, ACP client
+or attached companion submits an object schema. Recovery uses the
+format saved for that correction. `wairu turn show` reports
+`response_repair_format` when the correction uses native decoding.
+
 Companion clients can include a JSON Schema document in the `response_schema`
 field of `turn.submit` when the host advertises `response_schema: 1`. The
 submission receipt includes `response_schema_sha256`. The admitted turn
 retains the same schema on reconnect. Read `response_validation` on the
 `turn.closed` transcript record. On success its text is canonical JSON,
 available in byte ranges through `session.transcript.text` for large answers.
+The Python client can return the typed value with
+`await client.read_structured_response(turn_id, closed_record["seq"])`.
+Pass `expected_schema_sha256` from the submission receipt to check the
+schema binding. A valid JSON null appears as `structured_response=None`.
+A validation failure returns only `response_validation`.
 
 ACP clients can set `_meta["wairu.dev/responseSchema"]` on a fresh
 `session/prompt`. The capability is advertised in `initialize`. A settled

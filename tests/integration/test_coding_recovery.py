@@ -3287,7 +3287,8 @@ def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
-def test_interactive_schema_keeps_tool_feedback_and_repairs_after_process_death(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native", [False, True], ids=["prompt", "native"])
+def test_interactive_schema_keeps_tool_feedback_and_repairs_after_process_death(tmp_path, monkeypatch, native):
     pytest.importorskip("avui")
     from benchmarks import replacement
     from tests.integration.test_repl_route_picker import Script
@@ -3317,6 +3318,9 @@ app()
               "properties": {"finding": {"type": "string"}}}
     schema_path.write_text(json.dumps(schema))
     structured = {"finding": "GOAL_COMPLETE is literal JSON text."}
+    wire_format = {"type": "json_schema", "json_schema": {
+        "name": "wairu_response_repair", "strict": False, "schema": schema,
+    }} if native else None
 
     class StructuredScript(Script):
         def answer(self, body):
@@ -3326,34 +3330,51 @@ app()
                 return "Structured fixture"
             feedback = [row for row in messages if row["role"] == "tool"]
             if "Record a repeated validation failure" in history:
+                assert "response_format" not in body
                 return "UNVALIDATED_PRIVATE_CANDIDATE"
             if not feedback:
                 assert body.get("tools") and "validates against the following JSON Schema" in history
+                assert "response_format" not in body
                 return "read-source", "read_file_lines", {"path": source.name, "limit": 1}
             assert "Verified fixture value" in feedback[-1]["content"]
             if body.get("tools"):
+                assert "response_format" not in body
                 return '{"wrong":"UNVALIDATED_PRIVATE_CANDIDATE"}'
+            assert body.get("response_format") == wire_format
             return json.dumps(structured)
 
     fixture = StructuredScript()
     with replacement.serve(fixture) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         profile = tmp_path / "wairu.toml"
+        if native:
+            config = profile.read_text().replace('default_provider="deepseek"', 'default_provider="schema-peer"')
+            config = config.replace(
+                '[providers.deepseek]',
+                '[providers.schema-peer]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536',
+            )
+            profile.write_text(config + "interactive_native_response_repair=true\n")
         cli = ["--config", str(profile), "run", "--engine", "lite", "--tui-backend", "avui"]
         original = [sys.executable, "-c", program, *cli, "--record-turns", "--response-schema", str(schema_path)]
         with Peer(original, env, tmp_path, 65, tmp_path / "schema-cut.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Collect a verified finding.\r")
-            assert peer.process.wait(timeout=25) == 73
+            assert peer.process.wait(timeout=55) == 73
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [row] = journal.streams(str(tmp_path), "coding")
         turn = CodingReceipts(journal, str(tmp_path), row["id"])
         turn.load()
         assert turn.interactive and turn.response_schema.document == schema
-        assert turn.response_repair == {"step": 2, "reason": "schema_mismatch"}
+        assert turn.response_repair == {"step": 2, "reason": "schema_mismatch",
+                                        **({"response_format": wire_format} if native else {})}
         assert turn.closed is None and len(turn.results) == 1
         schema_path.unlink()
+        if native:
+            profile.write_text(profile.read_text().replace("interactive_native_response_repair=true",
+                                                           "interactive_native_response_repair=false"))
         launcher = Path(sys.executable).with_name("wairu")
         with Peer([str(launcher), *cli, "--resume-turn", turn.id], env, tmp_path, 75,
                   tmp_path / "schema-resume.log") as peer:
@@ -3377,6 +3398,7 @@ app()
         failed.load()
         assert failed.closed["response_validation"]["status"] == "invalid_response"
         assert failed.closed["response_validation"]["repair_attempts"] == 1
+        assert "response_format" not in failed.response_repair
         ranges = recorded_transcript_ranges(
             journal, str(tmp_path), failed.opened["parent_session"], failed.opened["llmcore_session_id"],
         )

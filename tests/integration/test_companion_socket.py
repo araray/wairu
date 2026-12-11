@@ -17,8 +17,8 @@ from uuid import uuid4
 
 import pytest
 
-from wairu.host.client import HostConnectionError, attach_host
-from wairu.host.protocol import MAX_FRAME, HostError
+from wairu.host.client import HostConnectionError, attach_host, connect_host
+from wairu.host.protocol import MAX_FRAME, TRANSCRIPT_TEXT_LIMIT, HostError
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import SwarmReceipts
 
@@ -1056,6 +1056,43 @@ async def test_attachment_pages_older_history_without_replaying_live_controls(tm
                 final = await client.transcript_window(anchor, conversation=True)
                 assert final["through"] == 223 and final["pending_approvals"] == []
     assert not (observer_home / ".local/share/wairu/journal").exists()
+
+
+async def test_companion_reads_structured_output_across_verified_pages(tmp_path):
+    from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
+
+    workspace, home = tmp_path / "project", tmp_path / "home"
+    workspace.mkdir()
+    home.mkdir()
+    data_home = home / "data"
+    journal = SessionJournal(data_home / "wairu/journal")
+    anchor, answer = uuid4().hex, uuid4().hex
+    schema = ResponseSchema({"type": "object", "properties": {"details": {"type": "string"}},
+                             "required": ["details"]})
+    prefix = "x" * (TRANSCRIPT_TEXT_LIMIT - len('{"details":"') - 1)
+    value = {"details": prefix + "😀" + "y" * 6000}
+    settled = schema.result(AnswerCheck(value=value), False)
+    raw = settled["response"].encode("utf-8")
+    assert raw[TRANSCRIPT_TEXT_LIMIT - 1:TRANSCRIPT_TEXT_LIMIT + 3] == "😀".encode("utf-8")
+    for turn, result in ((anchor, {"response": "Earlier plain answer."}), (answer, settled)):
+        for seq, (kind, fields) in enumerate((
+            ("turn.opened", {"parent_session": "owner", "display_prompt": "Review."}),
+            ("turn.closed", result),
+        ), start=1):
+            journal.append(stream=turn, workspace=str(workspace), category="coding", parent="owner",
+                           expected_tail=seq - 1, command=kind, kind=kind, body=fields)
+
+    launcher = Path(sys.executable).with_name("wairu")
+    env = {**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(data_home)}
+    async with connect_host(workspace, command=(str(launcher), "host"), env=env, read_only=True) as client:
+        expected = {key: settled[key] for key in ("response_validation", "structured_response")}
+        assert await client.read_structured_response(answer, 2) == expected
+        assert await client.read_structured_response(anchor, 4, conversation=True) == expected
+        with pytest.raises(HostConnectionError, match="differs from the expected schema"):
+            await client.read_structured_response(answer, 2, expected_schema_sha256="0" * 64)
+        for turn, coordinate in ((anchor, 2), (answer, 1)):
+            with pytest.raises(HostError, match="No settled structured response"):
+                await client.read_structured_response(turn, coordinate)
 
 
 async def test_saved_transcript_text_opens_from_history_and_exports_exact_bytes(tmp_path, monkeypatch):

@@ -1010,7 +1010,8 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unexpected recorded response schema")
             if "native_response_repair" in body and (
                 body["native_response_repair"] is not True or self.response_schema is None
-                or self.stream_category != "coding" or self.parent or body.get("parent_session")
+                or self.stream_category != "coding"
+                or (not structured_interactive and (self.parent or body.get("parent_session")))
             ):
                 raise ValueError("Invalid native response repair policy")
             if version in _BUDGETED_VERSIONS:
@@ -4930,6 +4931,8 @@ class CodingReceipts(JournalWriter):
                     **({"repair_step": self.response_repair["step"]} if self.response_repair else {}),
                 }
             )} if self.response_schema else {}),
+            **({"response_repair_format": "json_schema"}
+               if self.response_repair and "response_format" in self.response_repair else {}),
             **({
                 "budget_id": self.budget_id,
                 "settled_spend_attempts": [item["spend"]["attempt"] for item in self.steps.values()],
