@@ -285,9 +285,33 @@ def _ballot_observation(observation, basis, *, adapter_matches=None):
     ]}
 
 
+def _finding_observation(observation, admission, *, adapter_matches=None):
+    if observation["state"] != "observed":
+        return observation
+    if admission is None:
+        return {"state": "admission_unavailable"}
+    order, rows = admission["ordinals"], observation["findings"]
+    if len(rows) != len(order):
+        raise ValueError("Blind finding observations differ from the recorded Council admission")
+    count = observation["prepared_count"] if adapter_matches is not None else observation["wire_count"]
+    outside = observation["unadmitted_count"]
+    if (len(rows) == admission["count"] and all(row["status"] != "ambiguous" for row in rows)
+            and sum("position" in row for row in rows) + outside != count):
+        raise ValueError("Blind finding observations leave unaccounted records")
+    if adapter_matches is not None and adapter_matches["query"]["status"] == "matched" and (
+        count != admission["count"] or outside
+        or any(row != {"status": "matched", "position": pos} for pos, row in enumerate(rows, 1))
+    ):
+        raise ValueError("Prepared blind findings conflict with the verified brief")
+    return {**observation, "findings": [
+        {"ordinal": ordinal, **row} for ordinal, row in zip(order, rows, strict=True)
+    ]}
+
+
 def inspect_council_inputs(trace, selector: str) -> dict:
     from wairu.sessions.trace_council_wire import (
         PREPARED_BALLOTS,
+        PREPARED_FINDINGS,
         PREPARED_PASSAGES,
         PREPARED_VOTER_BALLOTS,
         WIRE_BALLOTS,
@@ -340,27 +364,17 @@ def inspect_council_inputs(trace, selector: str) -> dict:
     wire_ballots = []
     wire_findings = []
     admitted_findings = basis.get("blind_findings") if basis else None
+    adapter_findings = attempt.get(PREPARED_FINDINGS)
+    if adapter_findings is not None:
+        adapter_findings = _finding_observation(adapter_findings, admitted_findings, adapter_matches=matches)
     for exchange in attempt.get("http", {}).get("exchanges", ()):
         request = exchange["request"]
         if ballots := request.get(ballot_key):
             wire_ballots.append({"exchange": exchange["exchange"], **_ballot_observation(ballots, ballot_basis)})
         if findings := request.get(WIRE_FINDINGS):
-            if findings["state"] == "observed":
-                if admitted_findings is None:
-                    findings = {"state": "admission_unavailable"}
-                else:
-                    order = admitted_findings["ordinals"]
-                    rows = findings["findings"]
-                    if len(rows) != len(order):
-                        raise ValueError("HTTP finding observations differ from the recorded blind admission")
-                    if (len(rows) == admitted_findings["count"] and all(row["status"] != "ambiguous" for row in rows)
-                            and sum("position" in row for row in rows) + findings["unadmitted_count"]
-                            != findings["wire_count"]):
-                        raise ValueError("HTTP blind finding coverage leaves unaccounted wire findings")
-                    findings = {**findings, "findings": [
-                        {"ordinal": ordinal, **row} for ordinal, row in zip(order, rows, strict=True)
-                    ]}
-            wire_findings.append({"exchange": exchange["exchange"], **findings})
+            wire_findings.append({
+                "exchange": exchange["exchange"], **_finding_observation(findings, admitted_findings),
+            })
         evidence, grant_scope = request.get(WIRE_PASSAGES), request.get(WIRE_GRANT_SCOPE)
         if evidence is None and grant_scope is None:
             continue
@@ -390,6 +404,7 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         **({CODE_SEARCH_RANKS: attempt[CODE_SEARCH_RANKS]} if CODE_SEARCH_RANKS in attempt else {}),
         **({VOTER_PRIOR_BALLOTS: prior} if prior is not None else {}),
         **({"adapter_passages": prepared} if prepared is not None else {}),
+        **({"adapter_blind_findings": adapter_findings} if adapter_findings is not None else {}),
         **({"adapter_ballots": adapter_ballots} if adapter_ballots is not None else {}),
         **({"wire_exchanges": wire} if wire else {}),
         **({"wire_blind_findings": wire_findings} if wire_findings else {}),
@@ -647,18 +662,24 @@ def format_council_inputs(report: dict) -> str:
                     shown = ", ".join(str(pos) for pos in positions)
                     more = f" · {count - len(positions)} more" if count > len(positions) else ""
                     lines.append(f"    Wire positions {shown}{more}")
-    for exchange in report.get("wire_blind_findings", ()):
-        state = exchange["state"].replace("_", " ")
-        lines.append(f"HTTP request {exchange['exchange']} · blind findings · {state}")
-        if exchange["state"] != "observed":
+    finding_observations = [
+        (f"HTTP request {row['exchange']}", "wire", row) for row in report.get("wire_blind_findings", ())
+    ]
+    if prepared := report.get("adapter_blind_findings"):
+        finding_observations.insert(0, ("Adapter", "prepared", prepared))
+    for label, boundary, observation in finding_observations:
+        state = observation["state"].replace("_", " ")
+        lines.append(f"{label} · blind findings · {state}")
+        if observation["state"] != "observed":
             continue
-        for row in exchange["findings"]:
-            position = f" · wire position {row['position']}" if "position" in row else ""
+        lines.append(f"  {observation[f'{boundary}_count']} finding entries")
+        for row in observation["findings"]:
+            position = f" · {boundary} position {row['position']}" if "position" in row else ""
             lines.append(f"  Finding {row['ordinal']} · {row['status']}{position}")
-        lines.append(f"  Findings outside admitted IDs · {exchange['unadmitted_count']}")
-        if positions := exchange["positions"]:
+        lines.append(f"  Findings outside admitted IDs · {observation['unadmitted_count']}")
+        if positions := observation["positions"]:
             shown = ", ".join(str(pos) for pos in positions)
-            omitted = exchange["unadmitted_count"] - len(positions)
+            omitted = observation["unadmitted_count"] - len(positions)
             more = f" · {omitted} more" if omitted else ""
-            lines.append(f"    Wire positions {shown}{more}")
+            lines.append(f"    {boundary.capitalize()} positions {shown}{more}")
     return "\n".join(lines)

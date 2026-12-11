@@ -5756,6 +5756,15 @@ set. The section is available with `--trace-context` alone on a compatible
 llmcore. These observations describe the input at adapter entry. Use HTTP
 capture to see what serialization ultimately sent.
 
+For a blind Swarm review, **Adapter · blind findings** shows the same four
+outcomes for up to 24 admitted findings, in the order they were granted to
+that voter or facilitator. Matches and changes show their one-based positions.
+The section counts all entries with IDs outside the admission. With
+`--trace-http`, compare it to the independent **HTTP request · blind findings**
+section. Add `--sources` in the original workspace to resolve each finding
+ordinal to its pinned worker generation and result receipt. The private trace
+keeps only ordinals, positions, counts and outcomes for this comparison.
+
 For a facilitator attempt, the report identifies its exact start and the
 preceding round seal. It shows which prior ballots were included, withheld by
 source scope or unavailable, and the byte ranges of passages granted to every

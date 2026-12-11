@@ -14,6 +14,7 @@ WIRE_FINDINGS = "council_wire_blind_findings"
 WIRE_BALLOTS = "council_wire_ballots"
 WIRE_VOTER_BALLOTS = "council_wire_voter_ballots"
 PREPARED_PASSAGES = "council_prepared_passages"
+PREPARED_FINDINGS = "council_prepared_findings"
 PREPARED_BALLOTS = "council_prepared_ballots"
 PREPARED_VOTER_BALLOTS = "council_prepared_voter_ballots"
 WIRE_FIELDS = frozenset({WIRE_PASSAGES, WIRE_GRANT_SCOPE, WIRE_FINDINGS, WIRE_BALLOTS, WIRE_VOTER_BALLOTS})
@@ -175,7 +176,7 @@ def prepared_passages(result):
     }
 
 
-def prepared_ballots(evidence):
+def prepared_evidence(evidence):
     if evidence["state"] == "unsupported_request":
         return {"state": "unsupported_brief"}
     if evidence["state"] != "observed":
@@ -187,18 +188,26 @@ def prepared_ballots(evidence):
 
 
 def validate_prepared_ballots(value):
+    return _validate_prepared_scope(value, "ballots", MAX_BALLOTS)
+
+
+def validate_prepared_findings(value):
+    return _validate_prepared_scope(value, "findings", MAX_FINDINGS)
+
+
+def _validate_prepared_scope(value, field, limit):
     if isinstance(value, dict) and value.keys() == {"state"} and value["state"] in (
         "unsupported_brief", "unrecognized_brief",
     ):
         return value
     if not isinstance(value, dict) or value.keys() != {
-        "state", "prepared_count", "ballots", "unadmitted_count", "positions",
+        "state", "prepared_count", field, "unadmitted_count", "positions",
     }:
-        raise ValueError("Invalid prepared Council ballot observation")
-    validate_wire_ballots({
+        raise ValueError(f"Invalid prepared Council {field} observation")
+    _validate_scoped_sample({
         "wire_count": value["prepared_count"],
         **{key: item for key, item in value.items() if key != "prepared_count"},
-    })
+    }, field, limit)
     return value
 
 

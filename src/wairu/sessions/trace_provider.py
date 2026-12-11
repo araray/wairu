@@ -22,9 +22,11 @@ from wairu.sessions.trace_council_inputs import (
 )
 from wairu.sessions.trace_council_wire import (
     PREPARED_BALLOTS,
+    PREPARED_FINDINGS,
     PREPARED_PASSAGES,
     PREPARED_VOTER_BALLOTS,
     validate_prepared_ballots,
+    validate_prepared_findings,
     validate_prepared_passages,
 )
 from wairu.sessions.trace_feedback import validate_feedback_matches
@@ -289,6 +291,8 @@ class ProviderProjection:
             raise ValueError("Prepared ballots require a facilitator attempt")
         if PREPARED_VOTER_BALLOTS in row and participant != "seat":
             raise ValueError("Prepared voter ballots require a seat attempt")
+        if PREPARED_FINDINGS in row and participant not in ("seat", "facilitator"):
+            raise ValueError("Prepared blind findings require a Council participant")
         for role, prefix, validate_basis in (
             ("seat", "council_input", validate_council_input_basis),
             ("facilitator", "facilitator_input", validate_facilitator_input_basis),
@@ -321,6 +325,7 @@ class ProviderProjection:
                     item[matches_key] = matches
             for key, validate in (
                 (PREPARED_PASSAGES, validate_prepared_passages),
+                (PREPARED_FINDINGS, validate_prepared_findings),
                 (PREPARED_BALLOTS if role == "facilitator" else PREPARED_VOTER_BALLOTS, validate_prepared_ballots),
             ):
                 if key not in row or participant != role:

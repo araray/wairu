@@ -53,14 +53,16 @@ from wairu.sessions.trace_council_inputs import CODE_SEARCH_RANKS, VOTER_PRIOR_B
 from wairu.sessions.trace_council_wire import (
     MAX_WIRE_REQUEST,
     PREPARED_BALLOTS,
+    PREPARED_FINDINGS,
     PREPARED_PASSAGES,
     PREPARED_VOTER_BALLOTS,
     WIRE_BALLOTS,
     WIRE_FIELDS,
+    WIRE_FINDINGS,
     WIRE_VOTER_BALLOTS,
     make_brief_probe,
     make_wire_probe,
-    prepared_ballots,
+    prepared_evidence,
     prepared_passages,
     unavailable_evidence,
 )
@@ -604,9 +606,11 @@ class TraceRecorder:
         def observe_query(attempt_id, text):
             evidence = brief_probe(text)
             fields = {PREPARED_PASSAGES: prepared_passages(evidence)}
+            if WIRE_FINDINGS in evidence:
+                fields[PREPARED_FINDINGS] = prepared_evidence(evidence[WIRE_FINDINGS])
             if WIRE_BALLOTS in evidence:
                 key = PREPARED_VOTER_BALLOTS if voter_prior is not None else PREPARED_BALLOTS
-                fields[key] = prepared_ballots(evidence[WIRE_BALLOTS])
+                fields[key] = prepared_evidence(evidence[WIRE_BALLOTS])
             prepared[attempt_id] = fields
 
         def observe_body(observation):
@@ -1151,7 +1155,7 @@ class TraceProjection:
                 raise ValueError("HTTP observation requires an opted-in provider trace")
             input_fields = {"council_input_basis", "council_input_matches",
                             "facilitator_input_basis", "facilitator_input_matches", PREPARED_PASSAGES, PREPARED_BALLOTS,
-                            CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS, PREPARED_VOTER_BALLOTS}
+                            CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS, PREPARED_VOTER_BALLOTS, PREPARED_FINDINGS}
             if (input_fields & row.keys()) and (
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):
