@@ -4425,7 +4425,7 @@ class WairuAvui:
                 rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
             # Transcript blocks follow the bottom. Keep the outcome visible with long reports.
             if self.streaming_block is None:
-                summary = [row for row in rows if row[0] in {"Tool round limit", "Tool stop"}]
+                summary = [row for row in rows if row[0] in {"Local tool calls", "Tool round limit", "Tool stop"}]
                 if activity.current_turn_meter is not None:
                     summary.extend((("Activity", activity.label), *activity.request_rows))
                 for row in summary:
