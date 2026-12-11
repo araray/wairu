@@ -7,7 +7,11 @@ from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import settled_shell_verdict
-from wairu.sessions.test_output import CapturedTestTails, observed_test_output, retain_test_observations
+from wairu.sessions.test_output import (
+    CapturedTestTails,
+    observed_test_output,
+    retain_test_observations,
+)
 from wairu.sessions.worktree_verifiers import (
     DEFAULT_DIAGNOSTIC_BYTES,
     MAX_DIAGNOSTIC_BYTES,
@@ -116,7 +120,11 @@ class DarwinCompletionCheck:
     ) -> str:
         from llmcore.models import ToolCall
 
-        from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt, shell_output_sink
+        from wairu.plugins.builtin.shell import (
+            shell_execution_cwd,
+            shell_exit_receipt,
+            shell_output_sink,
+        )
         from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
 
         report = self.report
