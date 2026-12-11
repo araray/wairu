@@ -128,7 +128,17 @@ def _worker_action(roster, member, *, findings_required=False):
     pending = member.get("pending_guarded_reply")
     buffered_attempt = member.get("pending_buffered_reply")
     pending_buffered = False
-    if restart_reason := fresh_reader_reason(roster, member):
+    from wairu.sessions.provider_replay import replay_change_labels
+
+    changes = result.get("replay_changes") if result.get("recovery_state") == "provider_retry_changed" else None
+    labels = replay_change_labels(changes)
+    restart_reason = fresh_reader_reason(roster, member)
+    if labels:
+        action = "restart" if restart_reason else "resume"
+        reason = f"The authorized resend differs in {labels}. Restore the original values to retry."
+        if restart_reason:
+            reason += " You can also restart this read-only worker with its saved assignment."
+    elif restart_reason:
         action = "restart"
         reason = restart_reason
     elif member.get("dispatch_state") == SAVED_ACCOUNTING_REPLY or result.get("recovery_state") == WORKER_ACCOUNTING_PENDING:
@@ -216,6 +226,7 @@ def _worker_action(roster, member, *, findings_required=False):
         action = "resume"
         reason = "The original worker attempt can be recovered."
     return {**row, "action": action, "reason": reason, "retry_unknown": needs_replay_authority(member),
+            **({"replay_changes": changes} if labels else {}),
             **({"pending_guarded_reply": pending} if pending else {}),
             **({"pending_buffered_reply": True} if pending_buffered else {}),
             **({"buffered_attempt": buffered_attempt} if buffered_attempt else {})}
@@ -368,7 +379,11 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                 choices.append({"action": action, "members": ordinals, "retry_unknown": unknown,
                                 "command": command_for(ordinals, fresh, unknown)})
         for worker in workers:
-            if worker["action"] == "follow":
+            if worker.get("replay_changes") and worker["action"] == "restart":
+                members = [worker["ordinal"]]
+                choices.append({"action": "resume", "after_restore": True, "members": members, "retry_unknown": True,
+                                "command": command_for(members, [], True)})
+            elif worker["action"] == "follow":
                 command = f"wairu swarm follow {shlex.quote(worker['worker_id'])} <instruction>"
                 if worker["require_edit"]:
                     command += " --require-edit"
@@ -432,7 +447,9 @@ def format_swarm_recovery(report: dict) -> str:
             lines.append(f"  Export confirmed edits · {patch}")
     pending_members = {worker["ordinal"] for worker in report["workers"] if _can_check_saved_reply(worker)}
     for choice in report["choices"]:
-        if choice["action"] == "resume_admission":
+        if choice.get("after_restore"):
+            lines.append("Restore the recorded settings before authorizing this resend. Another charge is possible.")
+        elif choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
         elif choice["action"] == "follow":
             lines.append("Replace <instruction> with a quoted instruction for the saved worker.")

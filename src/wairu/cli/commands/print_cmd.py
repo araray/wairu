@@ -1192,7 +1192,8 @@ def print_command(
             if offer:
                 stream.recovery = offer
         if output_format == "json" and receipts is not None:
-            payload = {"turn_id": receipts.id, "state": exc.state, "detail": str(exc)}
+            payload = {"turn_id": receipts.id, "state": exc.state, "detail": str(exc),
+                       **({"replay_changes": list(exc.replay_changes)} if exc.replay_changes else {})}
             if offer:
                 payload["recovery"] = offer
             print(json.dumps(payload))

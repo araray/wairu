@@ -188,6 +188,7 @@ class SubagentResult:
     incomplete_draft: dict[str, Any] | None = None
     cancelled: bool = False
     recovery_state: str | None = None
+    replay_changes: tuple[str, ...] = ()
     timed_out: bool = False
     read_evidence: dict[str, Any] | None = None
     finding_evidence: dict[str, Any] | None = None
@@ -235,6 +236,8 @@ class SubagentResult:
             payload["error"] = self.error
         if self.recovery_state:
             payload["recovery_state"] = self.recovery_state
+        if self.replay_changes:
+            payload["replay_changes"] = list(self.replay_changes)
         if self.session_id:
             payload["session_id"] = self.session_id
         if self.correlation_id:
@@ -818,6 +821,8 @@ class SubagentRunner:
                 if self._recorded_worker:
                     if status := getattr(e, "state", None):
                         result.error = f"{status}: {e}"
+                        if status == "provider_retry_changed":
+                            result.replay_changes = getattr(e, "replay_changes", ())
                         if (
                             not self._recorded_worker.guarded
                             or self._recorded_worker.engine is not None

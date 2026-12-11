@@ -300,13 +300,16 @@ class RejectedRollingCut(ValueError):
 class UnsettledTurn(ValueError):
     """An admitted operation has no conclusive receipt."""
 
-    def __init__(self, state: str, detail: str, *, buffered_failure: dict | None = None) -> None:
+    def __init__(self, state: str, detail: str, *, buffered_failure: dict | None = None,
+                 replay_changes: tuple[str, ...] = ()) -> None:
         self.state = state
         self.buffered_failure = buffered_failure
+        self.replay_changes = replay_changes
         super().__init__(detail)
 
     def diagnostic(self) -> dict:
-        return {"state": self.state, "detail": str(self), **(self.buffered_failure or {})}
+        return {"state": self.state, "detail": str(self), **(self.buffered_failure or {}),
+                **({"replay_changes": list(self.replay_changes)} if self.replay_changes else {})}
 
 
 class DialogueAdvanced(UnsettledTurn):
@@ -1634,6 +1637,11 @@ class CodingReceipts(JournalWriter):
                 or not body.get("completion") or not body.get("replay_pin")
             ):
                 raise ValueError("Capacity recovery requires a pinned unguarded Lite request")
+            if "replay_parts" in body:
+                from wairu.sessions.provider_replay import valid_replay_parts
+
+                if not body.get("replay_pin") or not valid_replay_parts(body["replay_parts"]):
+                    raise ValueError("Invalid provider replay diagnostics")
             if "tool_inventory" in body:
                 from wairu.sessions.tool_inventory_receipts import valid_tool_inventory
 

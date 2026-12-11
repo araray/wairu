@@ -188,6 +188,7 @@ from wairu.sessions.process_jobs import (
     terminal_control_result,
     valid_job_wait_seconds,
 )
+from wairu.sessions.provider_replay import differing_replay_parts, replay_change_labels, replay_parts
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import OUTPUT_LIMIT_REASON, OUTPUT_LIMIT_REPAIR_GUIDANCE, AnswerCheck, ResponseSchema
 from wairu.sessions.spending import (
@@ -5737,12 +5738,18 @@ class ToolDispatcher:
                 prepared_options = {**prepared_options, "session_input_pin": SessionInputPin(**source["session"])}
             if initial is not None:
                 self._system_message_sent = not initial["send_system"]
-            replay_pin = self._provider_replay_pin(
+            replay_basis = self._provider_replay_basis(
                 receipts, step, attempt_text, runtime_digest, prepared_options, initial,
                 has_live_advice=bool(participant_inputs.get("participant_input")),
             )
+            replay_pin = contract_digest(replay_basis) if replay_basis is not None else None
+            parts = replay_parts(replay_basis) if replay_basis is not None else None
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
-                raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
+                changes = differing_replay_parts(previous.get("replay_parts"), parts)
+                detail = "The authorized model input or provider configuration changed"
+                if changes:
+                    detail = "The authorized resend differs in " + replay_change_labels(changes)
+                raise UnsettledTurn("provider_retry_changed", detail, replay_changes=changes)
             read_timeout = (owner_retry or {}).get("http_read_timeout")
             if read_timeout is not None and not supports_retry_read_timeout(
                 self._llmcore, prepared_options.get("provider") or self._provider,
@@ -5827,7 +5834,7 @@ class ToolDispatcher:
                     **({"rolling_cut_sequence": receipts.rolling_cut["sequence"]}
                        if interactive_compaction and receipts.rolling_cut else {}),
                     **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
-                    **({"replay_pin": replay_pin} if replay_pin else {}),
+                    **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
                     **({"capacity_queue": True} if capacity is not None or worker_capacity is not None else {}),
@@ -6403,7 +6410,7 @@ class ToolDispatcher:
             return {"session": session, "store": store, "send_system": receipts.opened["send_system"]}
         return {"session": session, "store": store, "send_system": not self._system_message_sent}
 
-    def _provider_replay_pin(self, receipts, step, request, runtime, options, initial, *, has_live_advice=False):
+    def _provider_replay_basis(self, receipts, step, request, runtime, options, initial, *, has_live_advice=False):
         previous = receipts.steps.get(step - 1)
         continuation = bool(previous and not previous["calls"] and (
             receipts.steering_enabled or has_live_advice or receipts.is_response_repair(step) or receipts.is_final_redraft(step)
@@ -6431,7 +6438,7 @@ class ToolDispatcher:
             }
         if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.scoped_replay:
             config = worker_replay_config(config, receipts.worker.route)
-        return contract_digest({
+        return {
             "input": request_fingerprint(request, runtime, options),
             "history": initial if initial is not None else previous["history"],
             "tools": [tool.model_dump(mode="json") for tool in options.get("tools") or ()],
@@ -6441,7 +6448,7 @@ class ToolDispatcher:
             **({"rolling_cut": contract_digest(receipts.rolling_cut)}
                if isinstance(receipts, RecordedWorkerTurn) and receipts.rolling_cut else {}),
             "context_retry": (receipts.context_retry or {}).get("sequence"),
-        })
+        }
 
     @staticmethod
     def _offload_file_results(receipts, step, options, reader):

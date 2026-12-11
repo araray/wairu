@@ -1,0 +1,53 @@
+"""Diagnose differences in exact provider resends without retaining input values."""
+
+import re
+
+from wairu.sessions.journal import contract_digest
+
+_LABELS = {
+    "input": "request or tool feedback",
+    "history": "saved conversation history",
+    "tools": "tool declarations",
+    "route": "model route",
+    "providers": "provider settings",
+    "routing": "routing settings",
+    "context": "context settings",
+    "runtime": "llmcore runtime settings",
+    "recovery": "saved recovery context",
+}
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def replay_parts(basis: dict) -> dict[str, str]:
+    config = basis["config"]
+    fields = {
+        "input": basis["input"],
+        "history": basis["history"],
+        "tools": basis["tools"],
+        "route": [basis["route"], config.get("worker_route"), config.get("worker_replay_scope")],
+        "providers": config["providers"],
+        "routing": config["routing"],
+        "context": config["context_management"],
+        "runtime": config["llmcore"],
+        "recovery": [basis["handoff"], basis.get("rolling_cut"), basis["context_retry"]],
+    }
+    return {key: contract_digest({"value": value}) for key, value in fields.items()}
+
+
+def valid_replay_parts(value) -> bool:
+    return (
+        isinstance(value, dict) and value.keys() == _LABELS.keys()
+        and all(isinstance(digest, str) and _SHA256.fullmatch(digest) for digest in value.values())
+    )
+
+
+def differing_replay_parts(original, current) -> tuple[str, ...]:
+    if not valid_replay_parts(original) or not valid_replay_parts(current):
+        return ()
+    return tuple(key for key in _LABELS if original[key] != current[key])
+
+
+def replay_change_labels(value) -> str:
+    if not isinstance(value, (tuple, list)) or any(not isinstance(key, str) or key not in _LABELS for key in value):
+        return ""
+    return ", ".join(_LABELS[key] for key in _LABELS if key in value)

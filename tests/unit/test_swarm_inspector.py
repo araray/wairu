@@ -564,6 +564,12 @@ async def test_saved_reply_preflight_reports_each_selected_worker(monkeypatch):
     members[0]["result"]["recovery_state"] = "provider_retry_changed"
     changed = _worker_action(roster, members[0])
     assert changed["action"] == "restart" and "provider configuration changed" in changed["reason"]
+    members[0]["result"]["replay_changes"] = ["providers", "context"]
+    explained = _worker_action(roster, members[0])
+    assert explained["replay_changes"] == ["providers", "context"]
+    assert "provider settings, context settings" in explained["reason"]
+    members[0]["result"]["replay_changes"] = ["private-fixture-setting"]
+    assert _worker_action(roster, members[0]) == changed
     members[0]["worktree"] = members[3]["worktree"]
     assert _worker_action(roster, members[0])["action"] == "resume"
 

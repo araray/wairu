@@ -81,10 +81,11 @@ def test_swarm_cli_can_require_all_workers_to_complete(tmp_path):
     assert len(script.requests) == 4
 
 
-@pytest.mark.parametrize("pending_retry", [False, True], ids=["new", "authorized"])
-def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_path, pending_retry):
+@pytest.mark.parametrize("scenario", ["new", "authorized", "config-changed"])
+def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_path, scenario):
     from benchmarks import replacement as fixture
 
+    pending_retry = scenario == "authorized"
     workspace = tmp_path / "work"
     workspace.mkdir()
     (workspace / "answer.txt").write_text("The fixture answer is 42.\n")
@@ -171,12 +172,33 @@ main()
         run(*retry, expected=2)
         assert run("status", batch)["generation"] == int(generation) and len(script.requests) == 2
 
+        if scenario == "config-changed":
+            original = config.read_text()
+            config.write_text(original.replace("timeout=1", "timeout=3"))
+            refused = run(*retry, "--retry-unknown", expected=1)
+            [member] = refused["members"]
+            assert member["result"]["recovery_state"] == "provider_retry_changed"
+            assert member["result"]["replay_changes"] == ["providers"]
+            assert len(script.requests) == 2
+            recovery = run("recovery", batch)
+            [worker] = recovery["workers"]
+            assert worker["replay_changes"] == ["providers"]
+            assert "provider settings" in worker["reason"]
+            [after_restore] = [choice for choice in recovery["choices"] if choice.get("after_restore")]
+            assert after_restore["members"] == [1] and after_restore["retry_unknown"]
+            assert "--retry-unknown" in after_restore["command"] and "--restart-member" not in after_restore["command"]
+            config.write_text(original)
+            retry = ("resume", batch, "--generation", str(refused["generation"]), "--member", "1",
+                     "--retry-read-timeout", "8")
+
         completed = run(*retry, "--retry-unknown")
         assert completed["state"] == "completed"
         assert len(script.requests) == 3 and script.requests[1] == script.requests[2]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        [pin] = [row["body"]["retry_read_timeout"] for row in journal.events(str(workspace), "swarm", batch)
-                 if row["kind"] == "batch.resumed" and "retry_read_timeout" in row["body"]]
+        pins = [row["body"]["retry_read_timeout"] for row in journal.events(str(workspace), "swarm", batch)
+                if row["kind"] == "batch.resumed" and "retry_read_timeout" in row["body"]]
+        assert len(pins) == (2 if scenario == "config-changed" else 1)
+        pin = pins[-1]
         assert pin["member"] == 1 and pin["seconds"] == 8
         events = journal.events(str(workspace), "swarm-turn", pin["turn_id"])
         assert events[0]["body"]["feedback_assignment_bytes"] == reminder_limit
