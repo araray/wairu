@@ -263,7 +263,10 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
             if event["kind"] == "attempt.settled" and event["body"].get("tool_round_rejected")
         ]
         [attempt] = rejected
-        assert attempt["tool_rejection"] == {"reason": "rejected", "repair": True} and not attempt["calls"]
+        assert attempt["tool_rejection"] == {
+            "reason": "rejected", "repair": True, "issue": {"code": "unadvertised_tool", "call": 1},
+        }
+        assert not attempt["calls"]
     plan = read_plan(journal, str(workspace), session_id)
     assert plan["markdown"] == DRAFT and plan["turn"] == result.field_meta["wairu.dev/turnId"]
     assert target.read_text() == "value = 1\n"
@@ -358,15 +361,13 @@ def test_review_an_existing_plan_from_an_avui_terminal(plan_host):
         terminal.terminal(b"The terminal draft is ready.")
         review = read_plan(journal, str(workspace), "terminal-plan")
         assert review["state"] == "review" and review["criteria"] == criteria
-        terminal.send(b"/quit\r")
+        terminal.send(b"/quit --after-turn\r")
         assert terminal.process.wait(timeout=12) == 0
 
-    with Peer(command, terminal_env, workspace, 45, workspace.parent / "plan-reopen.log") as terminal:
+    with Peer(command, terminal_env, workspace, 45, workspace.parent / "plan-reopen.log", screen=True) as terminal:
         terminal.terminal(b"Enter sends")
         terminal.send(b"/plan show\r")
-        terminal.terminal(b"Change answer.py and run its checks.")
-        terminal.terminal(b"Acceptance criteria")
-        terminal.terminal(b"checks syntax")
+        terminal.visible("Change answer.py and run its checks.", "Acceptance criteria", "checks syntax")
         terminal.send(f"/plan accept {review['revision']} {review['digest']}\r".encode())
         terminal.terminal(b"Plan accepted")
         terminal.send(b"/quit\r")
