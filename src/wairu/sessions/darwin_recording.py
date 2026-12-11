@@ -21,6 +21,7 @@ DARWIN_RECORDING = "darwin-headless"
 DARWIN_COORDINATION_RECORDING_VERSION = 2
 DARWIN_COORDINATION_OBSERVATION_VERSION = 3
 DARWIN_COORDINATION_HOOK_VERSION = 4
+DARWIN_EDITOR_VERSION = 6
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
 SKIPPED_COORDINATION_HOOK_GUIDANCE = (
     "The operator skipped an interrupted coordination post-tool hook. Its outcome remains unknown. "
@@ -123,7 +124,7 @@ class DarwinRecording:
     def binds_coordination_at_dispatch(self) -> bool:
         version = self.opening.get("version")
         return version == DARWIN_COORDINATION_HOOK_VERSION or (
-            version == INTERACTIVE_DARWIN_RESPONSE_VERSION
+            version in (INTERACTIVE_DARWIN_RESPONSE_VERSION, DARWIN_EDITOR_VERSION)
             and bool(self.opening.get("private_council_scope") or self.opening.get("swarm_scope"))
         )
 
@@ -157,12 +158,16 @@ class DarwinRecording:
             interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
             schema_version = INTERACTIVE_DARWIN_RESPONSE_VERSION if interactive else DARWIN_RESPONSE_VERSION
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
-                          DARWIN_COORDINATION_HOOK_VERSION, schema_version) if interactive else (1, schema_version))
+                          DARWIN_COORDINATION_HOOK_VERSION, schema_version, DARWIN_EDITOR_VERSION)
+                         if interactive else (1, schema_version))
             if body.get("version") not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
             if FlyDarwinRoute.from_extra(body) is None:
                 raise ValueError("The Darwin turn has no saved route.")
-            if body["version"] == schema_version:
+            editor = interactive and body["version"] == DARWIN_EDITOR_VERSION
+            if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
+                raise ValueError("Invalid recorded Darwin editor authority.")
+            if body["version"] == schema_version or (editor and "response_contract" in body):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
             elif "response_contract" in body:
                 raise ValueError("Unexpected response contract in a Darwin recording.")

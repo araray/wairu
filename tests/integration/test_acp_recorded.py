@@ -2299,6 +2299,160 @@ async def test_acp_native_structured_correction_matches_typed_companion_result(t
             ) == {"structured_response": expected, "response_validation": validation}
 
 
+async def test_acp_darwin_rechecks_an_approved_buffer_and_resumes_the_original_schema(tmp_path, monkeypatch):
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.response_schema import ResponseSchema
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "answer.py"
+    target.write_text("value = 1\n")
+    response_schema = ResponseSchema({"type": "object", "properties": {"finding": {"type": "string"}},
+                                      "required": ["finding"]})
+    turn_value = {"finding": "The approved edit is present."}
+    repair_started, release = Event(), Event()
+    repairs = []
+
+    def wait_for_loss():
+        repair_started.set()
+        release.wait(timeout=120)
+        return None
+
+    fixture = Script()
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Apply the exact edit.\n2. Return the finding."
+        if "The previous final answer did not satisfy the JSON Schema" in messages:
+            assert body["response_format"] == response_schema.native_repair_format()
+            assert not body.get("tools") and "value = 2" in target.read_text()
+            repairs.append(body)
+            return wait_for_loss if len(repairs) == 1 else json.dumps(turn_value)
+        if target.read_text() == "value = 1\n":
+            return "fixture-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+        return 'Final Answer: {"finding":7}'
+
+    fixture.answer = answer
+    launcher = str(Path(sys.executable).with_name("wairu"))
+    capabilities = schema.ClientCapabilities(fs=schema.FileSystemCapabilities(read_text_file=True))
+    with replacement.serve(fixture) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        config = profile.read_text().replace('default_provider="deepseek"', 'default_provider="schema-peer"')
+        config = config.replace('[providers.deepseek]',
+                                '[providers.schema-peer]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536')
+        config = config.replace('tool_loop="coding"', 'tool_loop="coding"\ninteractive_native_response_repair=true')
+        profile.write_text(config)
+        flags = (launcher, "--config", str(profile), "acp", "--engine", "darwin")
+
+        def launch(client, command=flags):
+            return acp.spawn_agent_process(client, *command, cwd=project, env=env, use_unstable_protocol=True)
+
+        async def initialize(connection):
+            init = await asyncio.wait_for(connection.initialize(protocol_version=1, client_capabilities=capabilities), 25)
+            assert init.agent_capabilities.field_meta["wairu.dev/engine"] == "darwin"
+            assert init.agent_capabilities.prompt_capabilities.image is False
+
+        async def reopen(connection):
+            await initialize(connection)
+            return await connection.load_session(session_id=session_id, cwd=str(project), mcp_servers=[])
+
+        held = EditorClient(project, hold=True)
+        async with launch(held) as (connection, _):
+            await initialize(connection)
+            created = await connection.new_session(cwd=str(project), mcp_servers=[])
+            session_id = created.session_id
+            prompt = schema.TextContentBlock(text="Apply the exact edit and return one finding.")
+            work = asyncio.create_task(connection.prompt(
+                session_id, [prompt], **{"wairu.dev/responseSchema": response_schema.document},
+            ))
+            try:
+                await asyncio.wait_for(held.patch_ready.wait(), timeout=45)
+                await connection.cancel(session_id)
+                cancelled = await asyncio.wait_for(work, timeout=15)
+                assert cancelled.stop_reason == "cancelled"
+            finally:
+                held.allow.set()
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+        turn_id = cancelled.field_meta["wairu.dev/turnId"]
+        assert target.read_text() == "value = 1\n" and held.buffer_reads == []
+
+        dirty = EditorClient(project, dirty=True)
+        async with launch(dirty) as (connection, _):
+            loaded = await reopen(connection)
+            assert loaded.field_meta["wairu.dev/darwinRecovery"]["pending_approval"]["decision"] == "waiting"
+            stopped = await _prompt(connection, session_id, "/resume", timeout=55)
+            assert stopped.field_meta["wairu.dev/turnId"] == turn_id
+            assert stopped.field_meta["wairu.dev/darwinRecovery"]["pending_approval"]["decision"] == "approved"
+        assert target.read_text() == "value = 1\n" and len(dirty.permissions) == 1
+        assert dirty.permissions[0].tool_call_id == held.permissions[0].tool_call_id
+        assert dirty.buffer_reads == [str(target)] and "Editor buffer differs" in _messages(dirty, "agent_message_chunk")
+
+        def try_terminal_recovery():
+            command = [launcher, "--config", str(profile), "run", "--engine", "darwin", "--session", session_id, "--no-tui"]
+            terminal_env = {**env, "TERM": "xterm-256color", "PROMPT_TOOLKIT_NO_CPR": "1"}
+            with Peer(command, terminal_env, project, 60, tmp_path / "terminal-refusal.log") as terminal:
+                terminal.terminal(f"wairu [{session_id[:8]}]".encode(), b"Type ")
+                terminal.send(b"/resume-turn\r")
+                terminal.terminal(b"original editor or terminal surface")
+                terminal.send(b"/quit\r")
+                assert terminal.process.wait(timeout=15) == 0
+
+        await asyncio.to_thread(try_terminal_recovery)
+        assert target.read_text() == "value = 1\n"
+        async with launch(EditorClient(project), (*flags[:-1], "lite")) as (connection, _):
+            await _initialize(connection)
+            with pytest.raises(acp.RequestError):
+                await connection.load_session(session_id=session_id, cwd=str(project), mcp_servers=[])
+
+        resumed = EditorClient(project)
+        async with launch(resumed) as (connection, process):
+            await reopen(connection)
+            work = asyncio.create_task(_prompt(connection, session_id, "/resume", timeout=90))
+            try:
+                assert await asyncio.to_thread(repair_started.wait, 65)
+                process.kill()
+                await process.wait()
+            finally:
+                release.set()
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+        assert target.read_text() == "value = 2\n"
+        assert resumed.permissions == [] and resumed.buffer_reads == [str(target)]
+
+        recovered = EditorClient(project)
+        async with launch(recovered) as (connection, _):
+            loaded = await reopen(connection)
+            status = loaded.field_meta["wairu.dev/darwinRecovery"]
+            assert status["turn_id"] == turn_id and status["response_repair_format"] == "json_schema"
+            attempt = status["pending_provider_at"]
+            with pytest.raises(acp.RequestError, match="Invalid params") as refused:
+                await _prompt(connection, session_id, "/resume")
+            assert "unconfirmed" in refused.value.data["message"] and len(repairs) == 1
+            with pytest.raises(acp.RequestError):
+                await _prompt(connection, session_id, f"/retry-provider {uuid4().hex} {attempt}")
+            reply = await _prompt(connection, session_id, f"/retry-provider {turn_id} {attempt}", timeout=60)
+        assert reply.field_meta["wairu.dev/responseValidation"]["status"] == "valid"
+        assert len(repairs) == 2 and repairs[0] == repairs[1] and not fixture.failures
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        turn = find_darwin_recording(turn_id, journal=journal, workspace=str(project), include_interactive=True)
+        turn.load()
+        assert turn.completed["structured_response"] == turn_value and turn.opening["editor_buffer_guard"]
+        assert len([effect for effect in turn.native_effects.values() if effect["tool"] == "patch_file"]) == 1
+        async with connect_host(project, command=(launcher, "host"), env=env, read_only=True) as companion:
+            settled = await companion.read_structured_response(turn_id, turn.writer.tail)
+            assert settled["structured_response"] == turn_value
+
+
 async def test_acp_companion_prompt_requires_opt_in_and_accepts_bare_resume(workspace):
     client = EditorClient(workspace)
     async with _connection(workspace, client) as (connection, _):

@@ -6,9 +6,9 @@
 > and exits 2. There is no `acp serve` subcommand.
 
 `wairu acp` runs Wairu as an [Agent Client Protocol](https://agentclientprotocol.com/)
-v1 agent on stdio. The editor sends prompts; Wairu runs **recorded Lite**
-turns, streams text, shows tool status, and asks the editor for one-time
-permission on gated tools.
+v1 agent on stdio. Wairu uses recorded Lite by default. The editor sends
+prompts, reads responses and tool status, and receives requests for
+one-time permission on gated tools.
 
 ## Register the agent
 
@@ -32,6 +32,23 @@ placeholders):
 - Global options such as `--config` go **before** `acp`.
 - Model, tools, and hooks come from the Wairu profile, not the editor.
 
+## Run recorded Darwin in the editor
+
+Add `--engine darwin` after `acp` in a separate agent entry. Create a new
+editor session with that entry. Darwin accepts text prompts and the
+`wairu.dev/responseSchema` extension. Before applying an approved native
+single-file change, Wairu checks that the editor buffer and disk still
+match the reviewed pre-image. Save or reconcile a conflicting buffer,
+then send `/resume` to continue the original reviewed operation.
+
+Use `/recovery` to see a pending approval or an unconfirmed provider
+attempt. `/retry-provider TURN_ID NUMBER` authorizes one resend of the
+original request and continues the turn. Cancelling a Darwin prompt
+stops its coordinator and leaves its durable work available to resume.
+Reopen the session using the same Darwin agent entry. Use the Lite agent
+entry for images, embedded resources, grouped patches and editor-applied
+`--edit-handoff`.
+
 Optional launch flags: `--edit-handoff` (the editor applies and saves
 approved edits; Wairu verifies the saved bytes), `--trace-dir DIR` plus
 `--trace-context`, `--trace-http`, `--trace-http-bodies MINUTES`,
@@ -46,7 +63,7 @@ approved edits; Wairu verifies the saved bytes), `--trace-dir DIR` plus
 | File mentions / resource links | Resolved inside the workspace; opened only through normal tools and permissions. |
 | Embedded text | Used verbatim, including unsaved buffer changes. Text and resources share a 32 KiB prompt limit. |
 
-## Recovery commands typed in the editor
+## Lite recovery commands typed in the editor
 
 Send these as their own prompts in the original editor session:
 

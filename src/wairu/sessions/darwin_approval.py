@@ -304,7 +304,7 @@ class DarwinApprovalRecorder:
         shared = (self.pending or {}).get("shared_review")
         if shared is None:
             approved = await prompt()
-            if (self.pending or {}).get("kind") == "coordination":
+            if self.pending and (self.pending.get("kind") == "coordination" or self._recording.opening.get("editor_buffer_guard")):
                 await self._save({"pending_approval": {**self.pending, "decision": "approved" if approved else "denied"}})
             return approved
         from wairu.sessions.darwin_stream import DarwinStop

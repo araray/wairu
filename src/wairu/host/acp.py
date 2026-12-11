@@ -515,7 +515,7 @@ class EditorTurn:
             if preview and preview.diff:
                 details += "\n" + preview.diff
             locations = [ToolCallLocation(path=preview.path)] if preview else None
-        if preview and self.receipts.opened.get("editor_edit_handoff"):
+        if preview and self.receipts and self.receipts.opened.get("editor_edit_handoff"):
             automatic = self.versioned_edit if versioned is None else versioned
             if automatic:
                 details += "\n\nReview the proposed change. An approved edit can be applied by the editor."
@@ -737,6 +737,10 @@ class EditorTurn:
 
 
 class WairuAcp:
+    engine = "lite"
+    session_table = "acp_sessions"
+    commands = _COMMANDS
+
     def __init__(self, workspace, config=None, *, edit_handoff=False, trace_options=None):
         self.workspace = str(workspace)
         self.config = config
@@ -771,25 +775,27 @@ class WairuAcp:
         self.read_buffer = bool(fs and fs.read_text_file)
         metadata = (client_capabilities.field_meta or {}) if client_capabilities else {}
         version = metadata.get(EDITOR_APPLY_CAPABILITY)
-        self.versioned_edit = self.read_buffer and type(version) is int and version == EDITOR_APPLY_VERSION
+        self.versioned_edit = (
+            self.engine == "lite" and self.read_buffer and type(version) is int and version == EDITOR_APPLY_VERSION
+        )
         elicitation = client_capabilities.elicitation if client_capabilities else None
         self.elicit_form = elicitation is not None and elicitation.form is not None
         session = client_capabilities.session if client_capabilities else None
-        if session is not None and session.notices is not None:
+        if self.engine == "lite" and session is not None and session.notices is not None:
             self.goal_notices = True
             self.inbox_monitor = asyncio.create_task(self._watch_inbox())
         return InitializeResponse(protocol_version=1,
                                   agent_capabilities=AgentCapabilities(
                                       load_session=True, prompt_capabilities=PromptCapabilities(
-                                          image=True, embedded_context=True,
+                                          image=self.engine == "lite", embedded_context=self.engine == "lite",
                                       ),
-                                      field_meta={"wairu.dev/responseSchema": 1,
+                                      field_meta={"wairu.dev/responseSchema": 1, "wairu.dev/engine": self.engine,
                                                   **({EDITOR_APPLY_CAPABILITY: EDITOR_APPLY_VERSION} if self.versioned_edit else {})},
                                   ),
                                   agent_info=Implementation(name="wairu", title="Wairu", version=__version__),
                                   field_meta={"wairu.dev/swarmControl": {
                                       action: "_" + method for method, action in SWARM_CONTROL_METHODS.items()
-                                  }})
+                                  }} if self.engine == "lite" else None)
 
     def _check_scope(self, cwd, additional_directories, mcp_servers):
         if not self.initialized:
@@ -801,8 +807,9 @@ class WairuAcp:
 
     def _register(self, session_id):
         with self.journal.transaction(write=True) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS acp_sessions (workspace TEXT, id TEXT, PRIMARY KEY (workspace,id)) WITHOUT ROWID")
-            db.execute("INSERT INTO acp_sessions VALUES (?,?)", (self.workspace, session_id))
+            db.execute(f"CREATE TABLE IF NOT EXISTS {self.session_table} "
+                       "(workspace TEXT, id TEXT, PRIMARY KEY (workspace,id)) WITHOUT ROWID")
+            db.execute(f"INSERT INTO {self.session_table} VALUES (?,?)", (self.workspace, session_id))
 
     def _anchor(self, session_id):
         with self.journal.transaction() as db:
@@ -822,14 +829,15 @@ class WairuAcp:
 
     async def _command_palette(self, session_id):
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
-            AvailableCommand(name=name, description=description) for name, description in _COMMANDS.items()
+            AvailableCommand(name=name, description=description) for name, description in self.commands.items()
         ]))
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
         self._check_scope(cwd, additional_directories, mcp_servers)
         session_id = uuid4().hex
         await asyncio.to_thread(self._register, session_id)
-        await self._prime_job_notices(session_id)
+        if self.engine == "lite":
+            await self._prime_job_notices(session_id)
         self.sessions.add(session_id)
         await self._command_palette(session_id)
         return NewSessionResponse(session_id=session_id)
@@ -989,6 +997,17 @@ class WairuAcp:
 
     async def _provider_recovery(self, turn_id):
         return await asyncio.to_thread(self.host.call, "turn.provider_retry.inspect", {"turn_id": turn_id})
+
+    async def _provider_status(self, bridge, arguments):
+        from wairu.provider_status import provider_status, provider_status_args, provider_status_rows
+
+        try:
+            instance = provider_status_args(arguments or "providers")
+            view = await asyncio.to_thread(provider_status, self.config, instance=instance)
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
+        await bridge.send_text("\n".join(f"{label} · {value}" for label, value in provider_status_rows(view)))
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/providers": view})
 
     async def _recovery_command(self, bridge, pending):
         from wairu.sessions.turn_recovery import format_turn_recovery
@@ -1386,19 +1405,7 @@ class WairuAcp:
                     swarm_task = True
                     text = parts[2] if action == "task" else text.split(maxsplit=1)[1]
             if command == "/status":
-                from wairu.provider_status import (
-                    provider_status,
-                    provider_status_args,
-                    provider_status_rows,
-                )
-
-                try:
-                    instance = provider_status_args(" ".join(parts[1:]) or "providers")
-                    view = await asyncio.to_thread(provider_status, self.config, instance=instance)
-                except ValueError as exc:
-                    raise _invalid(str(exc)) from exc
-                await bridge.send_text("\n".join(f"{label} · {value}" for label, value in provider_status_rows(view)))
-                return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/providers": view})
+                return await self._provider_status(bridge, " ".join(parts[1:]))
             if command == "/todos":
                 from wairu.sessions.session_tasks import format_tasks, read_tasks
 
@@ -1821,7 +1828,7 @@ class WairuAcp:
             await bridge.cancel()
 
 
-async def serve_acp(workspace, config, *, edit_handoff=False, trace_options=None):
+async def serve_acp(workspace, config, *, engine="lite", edit_handoff=False, trace_options=None):
     """Give protocol framing its own pipe descriptor and send all other output to stderr."""
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=_ACP_BUFFER)
@@ -1831,7 +1838,12 @@ async def serve_acp(workspace, config, *, edit_handoff=False, trace_options=None
     sys.stdout.flush()
     protocol_pipe = os.fdopen(os.dup(1), "wb", buffering=0)
     os.dup2(2, 1)
-    agent = WairuAcp(workspace, config, edit_handoff=edit_handoff, trace_options=trace_options)
+    agent_class = WairuAcp
+    if engine == "darwin":
+        from wairu.host.acp_darwin import DarwinAcp
+
+        agent_class = DarwinAcp
+    agent = agent_class(workspace, config, edit_handoff=edit_handoff, trace_options=trace_options)
     try:
         transport, protocol = await loop.connect_write_pipe(
             lambda: asyncio.streams.FlowControlMixin(loop=loop), protocol_pipe,

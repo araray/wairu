@@ -3041,6 +3041,8 @@ class REPLSession:
             return clean_assistant_text(darwin_response)
         if structured_darwin:
             return _UnavailableReply("Could not prepare the recorded Darwin turn with its response schema.")
+        if getattr(self._ui, "requires_recorded_darwin", False) is True:
+            return _UnavailableReply("Could not prepare the recorded Darwin editor turn. Check the configured provider.")
         if not self._record_coding_turns and self.required_check is not None:
             return _UnavailableReply("Required shell verification could not be prepared for this Darwin turn.")
         if (not self._record_coding_turns and self._llmcore is not None and submission is None
@@ -3846,8 +3848,10 @@ class REPLSession:
     def can_admit_response_schema(self, engine: str) -> bool:
         if engine == "lite":
             return self._record_coding_turns
-        return (engine == "darwin" and not self._record_coding_turns
-                and self._wairu_config_section("darwin").get("repl_record_turns") is True)
+        return (engine == "darwin" and not self._record_coding_turns and (
+            self._wairu_config_section("darwin").get("repl_record_turns") is True
+            or getattr(self._ui, "requires_recorded_darwin", False) is True
+        ))
 
     def set_engine(self, engine: str) -> tuple[bool, str]:
         """Switch the runtime engine for subsequent turns (task, ``/engine``).
@@ -4124,6 +4128,7 @@ class REPLSession:
         record_turn = section.get("repl_record_turns", False)
         if type(record_turn) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_record_turns must be a boolean.")
+        record_turn = record_turn or getattr(self._ui, "requires_recorded_darwin", False) is True
         stream_decisions = section.get("repl_stream_native_decisions", False)
         if type(stream_decisions) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_stream_native_decisions must be a boolean.")
@@ -4329,6 +4334,10 @@ class REPLSession:
         allowed = getattr(self._active_persona, "tool_allow", None)
         registry = getattr(manager, "_tool_manager", None)
         unavailable = {COUNCIL_CONSULT_TOOL, "agent_swarm", DIALOGUE_LOOKUP_TOOL} - admitted_tools
+        if getattr(self._ui, "requires_recorded_darwin", False) is True:
+            from wairu.plugins.patch_files import PATCH_FILES
+
+            unavailable.add(PATCH_FILES)
         if unavailable and callable(names := getattr(registry, "get_tool_names", None)):
             loaded = names()
             if unavailable.intersection(loaded):
@@ -4376,13 +4385,22 @@ class REPLSession:
 
         from wairu.sessions.coding_receipts import local_edit
         from wairu.sessions.darwin_stream import (
+            DarwinStop,
             darwin_review_path_correction,
             decide_darwin_tool_approval,
             deny_darwin_tool_approval,
             prepare_darwin_file_approval,
             prepare_darwin_shell_approval,
         )
-        from wairu.sessions.mutation_preview import bind_mutation_revision
+        from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, bind_mutation_revision
+
+        native_edit = local_edit(tool_def)
+        editor = getattr(self._ui, "requires_recorded_darwin", False) is True
+        if editor:
+            from wairu.plugins.patch_files import PATCH_FILES
+
+            if (tool_def.name in MUTATING_FILE_TOOLS or tool_def.name == PATCH_FILES) and not native_edit:
+                raise PermissionError("Use a native single-file edit for the recorded Darwin editor buffer check.")
 
         context = None if coordination_review is not None else await asyncio.to_thread(
             self._darwin_approval_context, tool_def, arguments,
@@ -4395,7 +4413,7 @@ class REPLSession:
             context = ApprovalContext(tool_def.name, str(tool_def.risk_level),
                                       review_arguments=coordination_review)
             saved = coordination_decision
-        elif local_edit(tool_def):
+        elif native_edit:
             preview = context.preview if context is not None else None
             if preview is None or preview.error or preview.proposed_revision is None:
                 await prepare_darwin_file_approval(tool_def.name, arguments, None)
@@ -4419,22 +4437,21 @@ class REPLSession:
                 context.review_arguments = review
         if saved == "denied":
             raise PermissionError(f"Tool '{tool_def.name}' was denied at the saved approval")
-        if saved == "approved":
-            return preview
+        if saved != "approved":
+            displayed = deepcopy(arguments)
 
-        displayed = deepcopy(arguments)
+            async def prompt():
+                approved = await self._repl_approve_tool(tool_def, displayed, context)
+                if approved and contract_digest(displayed) != contract_digest(arguments):
+                    raise PermissionError(f"Tool '{tool_def.name}' arguments changed during review")
+                return approved
 
-        async def prompt():
-            approved = await self._repl_approve_tool(tool_def, displayed, context)
-            if approved and contract_digest(displayed) != contract_digest(arguments):
-                raise PermissionError(f"Tool '{tool_def.name}' arguments changed during review")
-            return approved
-
-        approved = await decide_darwin_tool_approval(prompt, recorded=saved is not None)
-        if not approved:
-            if saved is not None:
-                await deny_darwin_tool_approval(tool_def.name, arguments)
-            raise PermissionError(f"Tool '{tool_def.name}' denied by user")
+            if not await decide_darwin_tool_approval(prompt, recorded=saved is not None):
+                if saved is not None:
+                    await deny_darwin_tool_approval(tool_def.name, arguments)
+                raise PermissionError(f"Tool '{tool_def.name}' denied by user")
+        if editor and preview is not None and (problem := await self._ui.check_editor_buffer(preview)):
+            raise DarwinStop("approval_changed", problem)
         return preview
 
     def _darwin_approval_context(self, tool_def: Any, arguments: dict) -> Optional[Any]:

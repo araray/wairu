@@ -999,6 +999,7 @@ def acp_command(
     ctx: typer.Context,
     workspace: Optional[Path] = typer.Option(None, "--workspace", exists=True, file_okay=False, dir_okay=True,
                                              help="Bind the stdio agent to this workspace."),
+    engine: str = typer.Option("lite", "--engine", help="Recorded editor runtime (lite or darwin)."),
     edit_handoff: bool = typer.Option(False, "--edit-handoff", help="Ask the editor to apply and save approved file edits."),
     trace_dir: Path | None = typer.Option(
         None, "--trace-dir", file_okay=False, resolve_path=True,
@@ -1016,10 +1017,15 @@ def acp_command(
         help="Capture recorded swarm workers and retain their private HTTP bodies for this many minutes.",
     ),
 ):
-    """Serve recorded Lite sessions over ACP v1 on stdio."""
+    """Serve recorded editor sessions over ACP v1 on stdio."""
     import asyncio
     import os
 
+    engine = engine.strip().lower()
+    if engine not in {"lite", "darwin"}:
+        raise typer.BadParameter("Choose lite or darwin.", param_hint="--engine")
+    if engine == "darwin" and edit_handoff:
+        raise typer.BadParameter("Editor-applied handoff requires --engine lite.", param_hint="--edit-handoff")
     try:
         from wairu.host.acp import serve_acp
     except ModuleNotFoundError as exc:
@@ -1034,7 +1040,7 @@ def acp_command(
     config = ctx.obj.get("config_path") if ctx.obj else None
     config = config.resolve() if config else None
     os.chdir(root)
-    asyncio.run(serve_acp(root, config, edit_handoff=edit_handoff, trace_options=trace_options))
+    asyncio.run(serve_acp(root, config, engine=engine, edit_handoff=edit_handoff, trace_options=trace_options))
 
 
 @app.command(name="run")

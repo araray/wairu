@@ -24,6 +24,7 @@ from wairu.sessions.darwin_headless import (
 from wairu.sessions.darwin_read_observation import read_observation_limit
 from wairu.sessions.darwin_recording import (
     DARWIN_COORDINATION_HOOK_VERSION,
+    DARWIN_EDITOR_VERSION,
     DarwinRecording,
     latest_interactive_darwin,
     snapshot_limits,
@@ -139,6 +140,9 @@ async def start_recorded_darwin(
     share_reviews = cfg.get("repl_share_approvals", False)
     if type(share_reviews) is not bool:
         raise ValueError("[wairu.darwin].repl_share_approvals must be a boolean.")
+    editor = getattr(session._ui, "requires_recorded_darwin", False) is True
+    if editor and getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
+        raise ValueError("The installed llmcore cannot restore recorded editor approvals.")
     if share_reviews:
         limit = cfg.get("repl_shared_approval_bytes", DEFAULT_REVIEW_BYTES)
         if type(limit) is not int or not 1 <= limit <= DEFAULT_REVIEW_BYTES:
@@ -239,6 +243,8 @@ async def start_recorded_darwin(
         version = DARWIN_COORDINATION_HOOK_VERSION if coordination else 1
         if response_contract is not None:
             version = INTERACTIVE_DARWIN_RESPONSE_VERSION
+        if editor:
+            version = DARWIN_EDITOR_VERSION
         if (coordination
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
@@ -255,6 +261,7 @@ async def start_recorded_darwin(
             **({"private_council_scope": council_scope} if council_scope else {}),
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
+            **({"editor_buffer_guard": True} if editor else {}),
         }, route, limits.timeout_seconds if limits else None, version=version, dialogue_scope=dialogue_scope)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
@@ -271,6 +278,9 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
             latest.assert_can_resume(retry_provider_at)
         if latest.completed is not None:
             return _render(session, latest.completed)
+        editor = getattr(session._ui, "requires_recorded_darwin", False) is True
+        if latest.opening.get("editor_buffer_guard", False) is not editor:
+            raise ValueError("Resume this recorded Darwin turn from its original editor or terminal surface.")
         if latest.opening.get("verify_after_edits"):
             gate = DarwinEditGate(latest)
             if (not await gate.close_from_pass() and latest.extra.get("final_ready")
@@ -318,6 +328,8 @@ async def _drive(session, manager, recording, route, check) -> str:
     from wairu.sessions.trace_catalog import index_capture
 
     opening = recording.opening
+    if started := getattr(session._ui, "darwin_turn_started", None):
+        started(recording)
     validate_dialogue(opening.get("prior_dialogue"), opening["context"])
     tools = session._plugin_registry.get_all_tools() if session._plugin_registry is not None else ()
     limits = DarwinHeadlessLimits(opening["max_model_attempts"], None)
