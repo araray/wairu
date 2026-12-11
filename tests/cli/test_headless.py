@@ -111,7 +111,15 @@ def test_turn_watch_keeps_approval_timing_across_a_cursor_and_reused_call_ids(tm
         ("attempt.started", {"step": 1}),
         ("attempt.settled", {"step": 1, "calls": [{"id": "reused", "name": "run_command"}]}),
         ("effect.started", second), ("tool.result", {**second, **finish}),
-        ("turn.closed", {"answer": "private watch answer"}),
+        ("turn.closed", {
+            "answer": "private watch answer",
+            "required_check": {"status": "superseded", "exit_code": 0, "result_sequence": 11,
+                               "unconfirmed_edit_inputs": ["private watch input.py"]},
+            "required_edits": {"status": "missing", "edits": [], "missing": ["private watch input.py"],
+                               "unconfirmed": ["private watch input.py"]},
+            "spec_verification": {"status": "unverified", "inputs_revision": "changed", "tasks_revision": "matched",
+                                  "task_paths": ["private watch tasks.md"]},
+        }),
     )
     with journal.transaction(write=True) as db:
         for index, (kind, body) in enumerate(rows):
@@ -127,6 +135,12 @@ def test_turn_watch_keeps_approval_timing_across_a_cursor_and_reused_call_ids(tm
     assert launched["approval_to_effect_us"] == 1_000_000 and "approval_to_effect_us" not in again
     assert all(literal not in response.stdout for literal in ("private watch", "private shell result"))
     assert frames[-1]["state"] == "closed" and frames[-1]["through_seq"] == len(rows)
+    assert frames[-1]["completion"] == {
+        "required_check": {"status": "superseded", "exit_code": 0, "result_sequence": 11},
+        "required_edits": {"status": "missing", "edits_count": 0, "missing_count": 1, "unconfirmed_count": 1},
+        "spec_verification": {"status": "unverified", "inputs_revision": "changed", "tasks_revision": "matched",
+                              "tracking_file_count": 1},
+    }
 
 
 def test_watch_once_labels_a_saved_unsettled_provider_checkpoint_as_idle(tmp_path, monkeypatch):
