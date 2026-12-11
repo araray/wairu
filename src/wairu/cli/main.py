@@ -2154,7 +2154,7 @@ def host_command(
 def web_command(
     socket_path: Path = typer.Option(..., "--socket", help="Attach to an owner-private host in this workspace."),
     port: int = typer.Option(0, min=0, max=65535, help="Loopback port. Zero selects a free port."),
-    control: bool = typer.Option(False, "--control", help="Allow reviewed approval decisions on a writable host."),
+    control: bool = typer.Option(False, "--control", help="Allow reviewed approvals and local question answers on a writable host."),
     share_origin: str | None = typer.Option(None, help="Opt in to shares with this configured HTTPS tunnel origin."),
     share_port: int = typer.Option(0, min=0, max=65535, help="Separate loopback port for the tunnel upstream."),
 ) -> None:

@@ -365,7 +365,7 @@ async function pollTurn() {
   state.control = page.control;
   const darwin = page.engine === "darwin";
   for (const item of byId("views").querySelectorAll('[data-view="plan"], [data-view="diff"], [data-view="jobs"]')) {
-    item.hidden = darwin;
+    item.hidden = darwin || (state.shared === true && item.dataset.view !== "diff");
   }
   if (darwin && byId("views").querySelector('button[hidden][aria-pressed="true"]')) await showView("transcript");
   byId("earlier").hidden = state.start === 0;

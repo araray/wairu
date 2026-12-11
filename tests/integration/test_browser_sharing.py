@@ -249,6 +249,10 @@ async def test_installed_browser_shares_exact_records_and_revokes_during_live_ou
                         record_live_text("Active work is still streaming.")
                         await browser_expect(observe, "document.querySelector('#live-text').innerText.includes('still streaming')")
                         await browser_expect(local, "document.querySelector('#live-text').innerText.includes('still streaming')")
+                        assert await asyncio.to_thread(observe,
+                            "document.querySelector('[data-view=plan]').hidden"
+                            " && document.querySelector('[data-view=jobs]').hidden"
+                            " && !document.querySelector('[data-view=diff]').hidden")
                         await asyncio.to_thread(local, "document.querySelector('#active-shares button').click()")
                         await browser_expect(observe, "document.querySelector('#connection').innerText === 'Access ended'")
                         assert await asyncio.to_thread(observe,
