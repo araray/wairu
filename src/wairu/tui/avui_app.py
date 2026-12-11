@@ -4423,9 +4423,12 @@ class WairuAvui:
                     observed += f" · {tally.unmetered_calls} unmetered"
                 rows.append(("Prompt prediction · this run", observed))
                 rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
-            # Transcript blocks follow the bottom. Inline reports open at the top.
-            if self.streaming_block is None and activity.current_turn_meter is not None:
-                for row in (("Activity", activity.label), *activity.request_rows):
+            # Transcript blocks follow the bottom. Keep the outcome visible with long reports.
+            if self.streaming_block is None:
+                summary = [row for row in rows if row[0] in {"Tool round limit", "Tool stop"}]
+                if activity.current_turn_meter is not None:
+                    summary.extend((("Activity", activity.label), *activity.request_rows))
+                for row in summary:
                     if row in rows:
                         rows.remove(row)
                         rows.append(row)

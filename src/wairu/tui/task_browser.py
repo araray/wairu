@@ -574,6 +574,10 @@ class TaskBrowser(Stack):
         elif self.launch_swarm is not None and not self.focused_launch:
             back = "Esc swarms"
         actions = [back, "Enter details"]
+        if self.follow_targets:
+            actions.append("f follow up")
+        if self.message_targets:
+            actions.append("m message")
         if self.council_targets:
             actions.append("v council")
         if self.has_review_tree:
@@ -600,10 +604,6 @@ class TaskBrowser(Stack):
             actions.append("c stop")
             if live_response_supported():
                 actions.append("L live")
-        if self.message_targets:
-            actions.append("m message")
-        if self.follow_targets:
-            actions.append("f follow up")
         self.hint.set_text(" · ".join(actions))
 
     async def _settle_swarm(self, batch, offer):
