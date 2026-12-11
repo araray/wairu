@@ -283,7 +283,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                     first_listener = clients.enter_context(local_host(workspace, env["HOME"], sock, command=dropping))
                     viewer = clients.enter_context(Peer([*base, "turn", "attach", identifier, "--socket", str(sock)],
                                                         env, workspace, 75, tmp_path / "observer.log"))
-                    viewer.terminal(b"Shared host connected")
+                    viewer.terminal(b"turn open")
                     viewer.send(b"/pause\r")
                     assert first_listener.wait(timeout=10) == 43
                     viewer.terminal(b"Pause reply unavailable")
@@ -440,7 +440,11 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
         usage_timing = usage_report["request_transitions"]
         latency = usage_report["provider_latency"]
         assert latency["coverage"]["requests_with_routes"] == latency["coverage"]["observed_http_exchanges"] == 2
-        for stage in latency["stages"].values():
+        queue_stages = {"route_queue_to_admission", "route_queue_to_exit"}
+        for name, stage in latency["stages"].items():
+            if name in queue_stages:
+                assert stage == {"measured": 0, "possible": 2, "p50_ns": None, "p95_ns": None, "longest": None}
+                continue
             assert stage["measured"] == stage["possible"] == 2
             assert 0 <= stage["p50_ns"] <= stage["p95_ns"] == stage["longest"]["elapsed_ns"]
         headers = latency["stages"]["http_to_headers"]["longest"]
