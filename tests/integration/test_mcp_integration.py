@@ -754,6 +754,7 @@ main()
                 self.lock = Lock()
                 self.requests = []
                 self.failures = []
+                self.approved = False
 
             def answer(self, body):
                 messages = body["messages"]
@@ -763,11 +764,12 @@ main()
                 if reply:
                     role, content, _ = reply[-1]
                     assert role == "reply"
-                    if content.startswith("Error: [denied] Tool execution denied"):
-                        return "Approval was required."
                     assert json.loads(content) == {"text": "Received record_message"}
                     return "The message was recorded."
                 tools = {tool["function"]["name"] for tool in body.get("tools", ())}
+                if not self.approved:
+                    assert "find_tools" not in tools and remote_tool not in tools
+                    return "Approval was required."
                 search = fixture.native_feedback(messages, "mcp-search")
                 if not search:
                     assert "find_tools" in tools
@@ -817,13 +819,12 @@ main()
             assert not timed_out and code == 0, stderr.decode()
             denied = json.loads(stdout)
             assert denied["response"] == "Approval was required."
-            assert [row for row in denied["tool_calls"] if row["name"] == remote_tool] == [
-                {"name": remote_tool, "approved": False, "ok": False},
-            ]
+            assert not denied["tool_calls"]
             assert not calls.exists()
             with pytest.raises(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), 0)
             pid_file.unlink()
+            script.approved = True
 
             code, timed_out, _, stderr = fixture.invoke(
                 sys.executable, ["-c", cut, *root, *options, *approval, "--record-turn", *prompt], env, workspace, 45,
@@ -882,13 +883,13 @@ main()
         llm = ScriptedLLMCore("unused", {})
         search = wire("find_tools", {"query": "echo"})
         echo = wire("echo__echo", {"text": "hello mcp"})
-        llm._raw_seq = [proposal(search, echo), proposal(search), proposal(echo), None, proposal(echo)]
+        llm._raw_seq = [proposal(search, echo), None, proposal(search), proposal(echo), None, proposal(echo), None]
         dispatcher = ToolDispatcher(llm, "sid", sources=[source], coding_loop=True)
         dispatcher.set_tool_allowlist(["find_tools", "echo__echo"])
         try:
             rejected = await dispatcher.run_turn("Search and invoke together", "SYS")
-            assert "exclusive tool" in rejected.response_text
             assert not rejected.tools_executed
+            assert "exclusive tool" in llm.chat_calls[-1]["message"]
 
             completed = await dispatcher.run_turn("Search first, then echo", "SYS")
             assert [result["tool_name"] for result in completed.tools_executed] == ["find_tools", "echo__echo"]
@@ -898,11 +899,11 @@ main()
             assert "echo: hello mcp" in str(completed.tools_executed[1]["result"])
             assert [
                 [tool.name for tool in (request["tools"] or [])] for request in llm.chat_calls
-            ] == [["find_tools"], ["find_tools"], ["find_tools", "echo__echo"], ["find_tools", "echo__echo"]]
+            ] == [["find_tools"]] * 3 + [["find_tools", "echo__echo"]] * 2
 
             rejected = await dispatcher.run_turn("Invoke a previously loaded tool", "SYS")
-            assert "outside the advertised catalog" in rejected.response_text
             assert not rejected.tools_executed
+            assert "outside the advertised catalog" in llm.chat_calls[-1]["message"]
         finally:
             await source.close()
 
