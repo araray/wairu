@@ -28,6 +28,14 @@ class CredentialError(Exception):
     """A credential operation failed with a message safe to show the operator."""
 
 
+class ProviderStartupError(ValueError):
+    """A local model route could not start, with optional safe credential metadata."""
+
+    def __init__(self, message: str, *, requirement: dict[str, str] | None = None):
+        super().__init__(message)
+        self.requirement = requirement
+
+
 class DetachedReviewCredentialsError(ValueError):
     """The interactive credential source cannot serve a detached review."""
 
@@ -800,12 +808,12 @@ def _has_authenticated_client(session, name: str) -> bool:
     )
 
 
-def missing_provider_credential(session: Any, provider: str) -> dict[str, str] | None:
+def missing_provider_credential(session: Any, provider: str, *, config=None) -> dict[str, str] | None:
     """Report credential metadata for a provider that needs local setup."""
     if _has_authenticated_client(session, provider):
         return None
     try:
-        settings = _provider_settings(session).get(provider)
+        settings = _provider_settings(session, config=config).get(provider)
     except (CredentialError, ImportError):
         return None
     if settings is None:
@@ -818,6 +826,42 @@ def missing_provider_credential(session: Any, provider: str) -> dict[str, str] |
     if binding and (env := next(iter(binding.env_names), None)):
         requirement["environment_variable"] = env
     return requirement
+
+
+def format_missing_provider_credential(requirement: dict[str, str]) -> str:
+    provider = requirement["provider"]
+    detail = f"API key required for {provider}."
+    if variable := requirement.get("environment_variable"):
+        return (f"{detail} Export {variable}, unlock the provider's saved key, or run "
+                f"`wairu auth add {provider}` with the same config profile.")
+    return f"{detail} Check the provider's credential source with `wairu auth list {provider}` using the same config profile."
+
+
+def provider_startup_error(session: Any, provider: str | None) -> ProviderStartupError:
+    """Describe a provider-stage failure using configuration metadata only."""
+    instance = provider_instance_name(provider)
+    try:
+        config = _load_provider_config(session)
+    except (CredentialError, ImportError):
+        config = None
+    if config is not None:
+        instance = instance or provider_instance_name(config.get("llmcore.default_provider"))
+        if instance and (requirement := missing_provider_credential(session, instance, config=config)):
+            return ProviderStartupError(format_missing_provider_credential(requirement), requirement=requirement)
+    label = f"provider {instance}" if instance else "the configured provider"
+    inspect = f"wairu auth list {instance}" if instance else "wairu auth list"
+    return ProviderStartupError(f"Could not initialize {label}. Check the active profile with `{inspect}`.")
+
+
+def unavailable_route_credential(client: Any, provider: str) -> ProviderStartupError | None:
+    """Diagnose a failed direct lookup in a client that loaded other providers."""
+    config = getattr(client, "config", None)
+    if config is None or not callable(getattr(client, "get_available_providers", None)):
+        return None
+    requirement = missing_provider_credential(SimpleNamespace(_llmcore=client), provider, config=config)
+    if requirement:
+        return ProviderStartupError(format_missing_provider_credential(requirement), requirement=requirement)
+    return None
 
 
 def missing_recorded_provider_credential(

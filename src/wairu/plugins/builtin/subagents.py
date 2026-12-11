@@ -450,6 +450,7 @@ class SubagentsPlugin(WairuPlugin):
     def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> WorkerRoute:
         from llmcore.exceptions import ConfigError
 
+        from wairu.credentials import unavailable_route_credential
         from wairu.repl.model_catalog import openrouter_policy_scope
 
         if name := pool_grant(grant):
@@ -491,6 +492,8 @@ class SubagentsPlugin(WairuPlugin):
                 **({"guarded_stream": True} if guarded_stream else {}),
             )
         except ConfigError as exc:
+            if credential := unavailable_route_credential(self._llmcore, instance):
+                raise credential from None
             raise ValueError(str(exc)) from exc
         from llmcore.usage import ChatUsage
 

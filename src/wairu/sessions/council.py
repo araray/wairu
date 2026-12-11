@@ -255,6 +255,8 @@ class Seat:
     ) -> Seat:
         from llmcore.exceptions import ConfigError
 
+        from wairu.credentials import unavailable_route_credential
+
         descriptor = self.engine_descriptor
         if self.engine == "darwin":
             available = participant_engine(llm, self.engine, replayable=bool(self.openrouter_quote))
@@ -281,6 +283,8 @@ class Seat:
                 **({"guarded_stream": True} if guarded_stream and not self.openrouter_quote else {}),
             )
         except ConfigError as exc:
+            if credential := unavailable_route_credential(llm, self.provider):
+                raise credential from None
             raise ValueError(str(exc)) from exc
         if not resolved.instance or not resolved.provider or resolved.model != self.model:
             raise ValueError(f"Cannot pin council route {self.target}")

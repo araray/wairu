@@ -1,0 +1,114 @@
+"""Check credential recovery through the installed coordination commands."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from benchmarks import replacement
+from tests.integration.test_repl_route_picker import Script
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_receipts import read_swarm
+
+
+@pytest.mark.parametrize("surface", ["swarm", "swarm-secondary", "council", "council-secondary", "headless"])
+def test_missing_named_route_has_a_safe_startup_diagnostic(tmp_path, surface):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    fixture_value = "fixture-unrelated-provider-value"
+    route = f"review:{replacement.MODEL}"
+
+    with replacement.serve(script := Script()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        path = Path(flags[1])
+        with path.open("a") as config:
+            config.write('\n[providers.review]\ntype="deepseek"\napi_key_env_var="FIXTURE_REVIEW_KEY"\n'
+                         f'base_url="{endpoint}/v1"\ndefault_model="{replacement.MODEL}"\n'
+                         '\n[providers.unrelated]\ntype="deepseek"\n'
+                         f'base_url="{endpoint}/v1"\napi_key="{fixture_value}"\n')
+        args = {
+            "swarm": ("swarm", "run", "--task", "Review the fixture", "--model", route),
+            "swarm-secondary": ("swarm", "run", "--task", "Review the fixture", "--task", "Review the evidence",
+                                "--model", f"deepseek:{replacement.MODEL}", "--model", route),
+            "council": ("council", "run", "--question", "How should the fixture be reviewed?",
+                        "--option", "A", "--option", "B", "--seat", f"lead={route}",
+                        "--seat", f"reviewer=deepseek:{replacement.MODEL}", "--record"),
+            "council-secondary": ("council", "run", "--question", "How should the fixture be reviewed?",
+                                  "--option", "A", "--option", "B", "--seat", f"lead=deepseek:{replacement.MODEL}",
+                                  "--seat", f"reviewer={route}", "--record", "--order", "fixed"),
+            "headless": ("-p", "Review the fixture", "--model", route, "--output-format", "json", "--record-turn"),
+        }[surface]
+        entry = Path(sys.executable).with_name("wairu")
+        code, expired, out, err = replacement.invoke(entry, [*flags[:2], *args], env, workspace, 40)
+        assert not expired and not script.requests and not script.failures
+
+    text = " ".join((out + err).decode().split())
+    assert fixture_value not in text and "Traceback" not in text
+    assert "API key required for review" in text
+    assert "FIXTURE_REVIEW_KEY" in text and "wairu auth add review" in text
+    if surface == "headless":
+        assert code == 3
+        report = json.loads(out)
+        assert report["state"] == "provider_credentials_required"
+        assert report["credential_required"] == {"provider": "review", "environment_variable": "FIXTURE_REVIEW_KEY"}
+    else:
+        assert code == 2
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    if journal.path.exists():
+        assert not journal.streams(str(workspace), "coding" if surface == "headless" else surface.split("-")[0])
+
+
+def test_saved_swarm_retry_remains_untouched_until_its_key_is_restored(tmp_path):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+
+    class Reviews(Script):
+        second_calls = 0
+
+        def answer(self, body):
+            assignment = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            if "Review the second fixture" in assignment:
+                self.second_calls += 1
+                if self.second_calls == 1:
+                    return "This needs owner attention. NEEDS_ESCALATION"
+            return "Review done. GOAL_COMPLETE"
+
+    with replacement.serve(script := Reviews()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        with Path(flags[1]).open("a") as config:
+            config.write('\n[providers.review]\ntype="deepseek"\napi_key_env_var="FIXTURE_REVIEW_KEY"\n'
+                         f'base_url="{endpoint}/v1"\ndefault_model="{replacement.MODEL}"\n')
+        entry = Path(sys.executable).with_name("wairu")
+
+        def run(*args, with_key=True):
+            child_env = {**env, **({"FIXTURE_REVIEW_KEY": replacement.KEY} if with_key else {})}
+            code, expired, out, err = replacement.invoke(entry, [*flags[:2], "swarm", *args], child_env, workspace, 40)
+            assert not expired and not script.failures
+            return code, out, err
+
+        code, out, err = run("run", "--task", "Review the first fixture", "--task", "Review the second fixture",
+                             "--model", f"deepseek:{replacement.MODEL}", "--model", f"review:{replacement.MODEL}")
+        assert code == 0, err
+        initial = json.loads(out)
+        assert [row["state"] for row in initial["members"]] == ["completed", "failed"]
+        batch = initial["batch_id"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        before = list(journal.replay(str(workspace), "swarm", batch))
+        resume = ("resume", batch, "--generation", "1", "--at", str(initial["through_seq"]), "--member", "2", "--restart")
+        code, out, err = run(*resume, with_key=False)
+        text = " ".join(err.decode().split())
+        assert code == 2 and not out and "API key required for review" in text and "FIXTURE_REVIEW_KEY" in text
+        assert list(journal.replay(str(workspace), "swarm", batch)) == before and len(script.requests) == 2
+
+        code, out, err = run(*resume)
+        assert code == 0, err
+        final = read_swarm(journal, str(workspace), batch)
+        assert final == json.loads(out) and final["state"] == "completed" and final["generation"] == 2
+        assert final["members"][0] == initial["members"][0]
+        assert len(script.requests) == 3 and script.second_calls == 2

@@ -51,7 +51,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from wairu.credentials import CredentialError, provider_instance_name
+from wairu.credentials import (
+    CredentialError,
+    ProviderStartupError,
+    format_missing_provider_credential,
+    provider_instance_name,
+)
 from wairu.sessions.stream_idle import (
     headless_retry_idle_once_from_config, stream_idle_seconds_from_config,
 )
@@ -1393,6 +1398,12 @@ async def _run_headless(
                if key_from_dotenv is not None else {}),
             **({"validate_config": validate_config, "disable_warm_up": True} if darwin_recording is not None else {}),
         )
+    except ProviderStartupError as exc:
+        if exc.requirement:
+            _report_missing_headless_key(exc.requirement, output_format, stream, receipts)
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_PROVIDER_UNAVAILABLE
     except CredentialError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_PROVIDER_UNAVAILABLE
@@ -2357,12 +2368,7 @@ def _resolve_prompt(prompt: str) -> str:
 
 
 def _report_missing_headless_key(requirement, output_format, stream, receipts):
-    provider = requirement["provider"]
-    detail = f"API key required for {provider}."
-    if variable := requirement.get("environment_variable"):
-        detail += f" Export {variable}, unlock the provider's saved key, or run `wairu auth add {provider}` with the same config profile."
-    else:
-        detail += f" Check the provider's credential source with `wairu auth list {provider}` using the same config profile."
+    detail = format_missing_provider_credential(requirement)
     fields = {"state": "provider_credentials_required", "credential_required": requirement, "detail": detail}
     if stream is not None:
         stream.credential_failure = fields
@@ -2394,6 +2400,7 @@ async def _create_llmcore(
     control plane wairu renders from.
     """
     from llmcore.api import LLMCore
+    from llmcore.exceptions import InitializationError
 
     from wairu.config import llmcore_config_path
     from wairu.credentials import (
@@ -2401,6 +2408,7 @@ async def _create_llmcore(
         isolated_launch_options,
         llmcore_credential_options,
         load_launch_provider_key,
+        provider_startup_error,
         require_launch_provider_key,
     )
 
@@ -2437,6 +2445,12 @@ async def _create_llmcore(
         )
         if keys is not None:
             await require_launch_provider_key(client, provider, keys, resolved_bindings)
+    except InitializationError as exc:
+        if exc.stage != "providers":
+            raise
+        if key_from_dotenv is not None:
+            raise ProviderStartupError("Unable to initialize the selected provider with its dotenv key.") from None
+        raise await asyncio.to_thread(provider_startup_error, SimpleNamespace(config_path=config), provider) from None
     finally:
         if keys is not None:
             keys.clear()

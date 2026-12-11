@@ -1750,6 +1750,10 @@ def review_owner(session: REPLSession | None) -> str:
 
 async def interactive_council_client(session, seats):
     """Borrow the chat client, or open a separate client when chat is unconfigured."""
+    from llmcore.exceptions import InitializationError
+
+    from wairu.credentials import provider_startup_error
+
     if session._llmcore is not None:
         return session._llmcore
     first = next((seat for seat in seats if seat.provider), None)
@@ -1757,6 +1761,10 @@ async def interactive_council_client(session, seats):
         raise ValueError("Select a direct model with /model before opening a council made entirely of pools.")
     try:
         return await session._build_route_client(first.provider, first.model)
+    except InitializationError as exc:
+        if exc.stage == "providers":
+            raise await asyncio.to_thread(provider_startup_error, session, first.provider) from None
+        raise ValueError("Could not initialize the council model client. Check the active profile.") from None
     except Exception as exc:
         raise ValueError("Could not initialize the council route. Check the provider credentials with /auth.") from exc
 
