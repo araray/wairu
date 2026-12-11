@@ -1,6 +1,7 @@
 """Exercise startup routes and recovery in the installed terminals."""
 
 import json
+import os
 import re
 import stat
 import subprocess
@@ -345,6 +346,28 @@ def test_headless_explicit_route_uses_the_named_instance_and_keeps_the_namespace
     [request] = fixture.requests
     assert request["path"] == "/v1/chat/completions"
     assert request["body"]["model"] == model and not fixture.failures
+
+
+def test_headless_never_guesses_a_destination_if_the_profile_reader_is_unavailable(tmp_path):
+    fixture = Script()
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as config:
+            config.write('\n[providers.review]\ntype="deepseek"\n'
+                         f'base_url="{base}/review/v1"\napi_key="{replacement.KEY}"\n')
+        result = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "from llmcore.api import LLMCore; LLMCore.load_config = None; from wairu.cli.main import main; main()",
+             "--config", str(profile), "-p", "Reply with the fixture answer.", "--model", "review:deepseek-chat"],
+            cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        )
+
+    assert result.returncode == 1
+    assert "Could not resolve the model prefix in the provider profile" in result.stderr
+    assert not fixture.requests and not fixture.failures
 
 
 @pytest.mark.parametrize("key_source", ["environment", "session"])

@@ -578,11 +578,19 @@ def configured_openrouter_endpoint(settings: Mapping[str, Any]) -> str | None:
     return None
 
 
-def configured_providers(session: Any, *, config=None, load_dotenv_file: bool = True) -> dict[str, dict[str, str]]:
+def configured_providers(session: Any, *, config=None, load_dotenv_file: bool = True,
+                         require_reader: bool = False) -> dict[str, dict[str, str]]:
     """Names and default models from the effective config, even before a client starts."""
     try:
+        if require_reader and config is None:
+            from llmcore.api import LLMCore
+
+            if not callable(getattr(LLMCore, "load_config", None)):
+                raise CredentialError("This llmcore build cannot read the provider profile before startup.")
         providers = _provider_settings(session, config=config, load_dotenv_file=load_dotenv_file)
     except (CredentialError, ImportError):
+        if require_reader:
+            raise
         return {}
     result = {}
     for name, settings in providers.items():

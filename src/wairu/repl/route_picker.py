@@ -629,14 +629,19 @@ def parse_launch_model(
     """Resolve a configured instance prefix while preserving an adapter's slash IDs and tags."""
     from types import SimpleNamespace
 
-    from wairu.credentials import configured_providers, provider_instance_name
+    from wairu.credentials import CredentialError, configured_providers, provider_instance_name
 
     if model is None or (":" not in model and (provider is not None or "/" not in model)):
         return provider, model, False
-    providers = configured_providers(
-        SimpleNamespace(config_path=config_path),
-        **({} if load_dotenv_file else {"load_dotenv_file": False}),
-    )
+    try:
+        providers = configured_providers(
+            SimpleNamespace(config_path=config_path), load_dotenv_file=load_dotenv_file, require_reader=True,
+        )
+    except (CredentialError, ImportError):
+        raise ValueError(
+            "Could not resolve the model prefix in the provider profile. Check the profile and your llmcore "
+            "installation, or specify --provider INSTANCE and a model ID without a colon."
+        ) from None
     instance, delimiter, reference = split_model_reference(model, providers)
     # An explicit provider makes a slash part of the adapter's model ID.
     if instance is None or (provider is not None and delimiter == "/"):

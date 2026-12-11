@@ -43,7 +43,9 @@ class TestCLIBasic:
     def test_qualified_model_keeps_adapter_namespace_and_tags(self, monkeypatch):
         from wairu.repl.route_picker import parse_launch_model
 
-        monkeypatch.setattr("wairu.credentials.configured_providers", lambda session: {"openrouter": {}, "ollama": {}})
+        monkeypatch.setattr("wairu.credentials.configured_providers", lambda session, **kwargs: {
+            "openrouter": {}, "ollama": {},
+        })
         assert parse_launch_model(None, None, "openrouter:team/model") == ("openrouter", "team/model", True)
         assert parse_launch_model(None, None, "openrouter/team/model") == ("openrouter", "team/model", True)
         assert parse_launch_model(None, None, "ollama/llama3:8b") == ("ollama", "llama3:8b", True)

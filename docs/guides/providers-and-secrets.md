@@ -118,6 +118,12 @@ Wairu, then restart. OpenAI and DeepSeek use llmcore's `openai` extra. Kimi uses
 Headless runs exit **3** with `state: provider_dependency_missing` and a
 `dependency_required` object in JSON or the final JSONL frame.
 
+When a launch uses `--model INSTANCE:MODEL`, Wairu checks the instance in the
+effective provider profile before dispatch. An unreadable profile or an
+missing configuration reader stops the launch before any model request.
+Separate `--provider INSTANCE --model MODEL` flags bypass prefix lookup for
+model IDs without a colon. The build still needs exact-route support.
+
 ## Related
 
 - [Configuration reference](../reference/configuration.md)
