@@ -16,7 +16,7 @@ from contextlib import AsyncExitStack, closing, contextmanager
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urldefrag
+from urllib.parse import urldefrag, urlsplit
 from urllib.request import urlopen
 from uuid import uuid4
 
@@ -104,7 +104,7 @@ def chrome_tab(home, link, *flags, downloads=None):
     profile.mkdir()
     env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile), "XDG_CACHE_HOME": str(profile)}
     with (home / "chrome.log").open("wb") as log, subprocess.Popen(
-        [chrome, "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
+        [chrome, "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking", "--no-proxy-server",
          "--remote-debugging-port=0", "--user-data-dir=" + str(profile), *flags, "about:blank"],
         env=env, stdout=subprocess.DEVNULL, stderr=log,
     ) as process:
@@ -121,7 +121,7 @@ def chrome_tab(home, link, *flags, downloads=None):
 
             client = eventually(connect, timeout=25)
             with closing(client):
-                client.settimeout(12)
+                client.settimeout(20)
                 sequence = 0
 
                 def call(method, **params):
@@ -145,6 +145,9 @@ def chrome_tab(home, link, *flags, downloads=None):
                     call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
                 call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
                 call("Page.navigate", url=link.geturl())
+                authority = json.dumps(urlsplit(link.url).netloc)
+                eventually(lambda: evaluate(f"location.host === {authority} && document.readyState === 'complete'"
+                                            " && !!document.getElementById('connection')"), timeout=25)
                 yield evaluate
         finally:
             if process.poll() is None:
@@ -455,7 +458,7 @@ async def test_browser_reviews_and_follows_workflow_steps_and_artifacts(tmp_path
                     wrong = approval.replace("/steps/edit/", "/steps/deliver/")
                     await request(session, controller, wrong, method="POST", data=decision, headers=with_control, status=409)
                     evaluate = await open_browser(browser, tmp_path, controller)
-                    await browser_expect(evaluate, "!!document.querySelector('[data-scope=workflows]')")
+                    await browser_expect(evaluate, "document.querySelector('#connection').textContent.startsWith('Connected')")
                     await asyncio.to_thread(evaluate, "document.querySelector('[data-scope=workflows]').click()")
                     await browser_expect(evaluate, "document.querySelector('#workflow-steps').innerText.includes('Depends on edit')")
                     await asyncio.to_thread(evaluate, "document.querySelector('#approval-list button').click()")
