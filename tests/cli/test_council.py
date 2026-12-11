@@ -272,6 +272,32 @@ def test_council_request_pins_output_limit_before_voting(tmp_path, monkeypatch):
     assert len(client.calls) == 2 and all(call[2]["max_tokens"] == 4096 for call in client.calls)
 
 
+def test_reviewed_roster_reuses_only_the_settled_route_row():
+    from wairu.sessions.council import Seat, reviewed_council_roster
+
+    lead, peer = (Seat.from_spec(spec) for spec in ("lead=saved:m1", "peer=live:m2"))
+    pinned, _, opening = reviewed_council_roster(Provider({}), [lead, peer], None, 1, None, 4096)
+    lead_row, _ = opening["seats"]
+    retained = {("voter", "lead"): lead_row}
+
+    class SurvivingRoute(Provider):
+        def preview_chat_target(self, target, **kwargs):
+            assert target == "live:m2#live"
+            result = super().preview_chat_target(target, **kwargs)
+            result.instance = self.instance
+            return result
+
+        instance = "live"
+
+    llm = SurvivingRoute({})
+    result, _, resumed = reviewed_council_roster(llm, pinned, None, 1, None, 4096, retained_rows=retained)
+    assert result == pinned and resumed == opening
+
+    llm.instance = "another-instance"
+    _, _, changed = reviewed_council_roster(llm, pinned, None, 1, None, 4096, retained_rows=retained)
+    assert changed["seats"][0] == lead_row and changed["sha256"] != opening["sha256"]
+
+
 def test_published_persona_seat_uses_exact_instructions_and_keeps_its_identity(tmp_path, monkeypatch):
     from grimoire import Grimoire
     from grimoire.models import MessageBlock, MessageRole, Spell

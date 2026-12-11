@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -112,3 +113,93 @@ def test_saved_swarm_retry_remains_untouched_until_its_key_is_restored(tmp_path)
         assert final == json.loads(out) and final["state"] == "completed" and final["generation"] == 2
         assert final["members"][0] == initial["members"][0]
         assert len(script.requests) == 3 and script.second_calls == 2
+
+
+@pytest.mark.parametrize("boundary", ["final-round", "owner-review", "automatic-followup", "facilitator"])
+def test_council_resume_uses_saved_ballot_when_its_provider_is_unavailable(tmp_path, boundary):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    lead_model = "deepseek-lead"
+    host = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+original = JournalWriter.record
+
+async def cut(self, command, kind, body, **kwargs):
+    sequence = await original(self, command, kind, body, **kwargs)
+    expected = int(os.environ['FIXTURE_COUNCIL_CUT_ROUND'])
+    if (kind == 'facilitator.returned' and expected == 0
+            or kind == 'seat.returned' and body['record']['seat'] == 'lead' and body['round'] == expected):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return sequence
+
+JournalWriter.record = cut
+main()
+"""
+
+    class Votes(Script):
+        def answer(self, body):
+            if boundary == "facilitator" and body["model"] == lead_model:
+                return json.dumps({"challenges": []})
+            return json.dumps({"choice": "A", "rationale": "Reviewed the fixture.",
+                               "strongest_objection": "Check the edge case.", "verification": "Run the fixture."})
+
+    with replacement.serve(script := Votes()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        with Path(flags[1]).open("a") as config:
+            config.write('\n[providers.saved]\ntype="deepseek"\napi_key_env_var="FIXTURE_LEAD_KEY"\n'
+                         f'base_url="{endpoint}/lead/v1"\ndefault_model="{lead_model}"\n')
+        observed_round = {"facilitator": 0, "final-round": 2}.get(boundary, 1)
+        active_env = {**env, "FIXTURE_LEAD_KEY": replacement.KEY, "FIXTURE_COUNCIL_CUT_ROUND": str(observed_round)}
+        lead = "deepseek:deepseek-critic" if boundary == "facilitator" else f"saved:{lead_model}"
+        opening = [*flags[:2], "council", "run", "--question", "Which option?", "--option", "A", "--option", "B",
+                   "--seat", f"lead={lead}", "--seat", f"peer=deepseek:{replacement.MODEL}",
+                   "--order", "fixed", "--max-rounds", "2", "--record"]
+        if boundary == "owner-review":
+            opening.append("--review-between-rounds")
+        if boundary == "facilitator":
+            opening.extend(("--facilitator", f"saved:{lead_model}"))
+        code, expired, _, err = replacement.invoke(sys.executable, ["-B", "-c", host, *opening], active_env, workspace, 45)
+        assert code == -signal.SIGKILL and not expired and not script.failures, (err, script.failures)
+        count = len(script.requests)
+        assert count == (3 if boundary == "facilitator" else 2 * observed_round - 1)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [council] = journal.streams(str(workspace), "council")
+        identifier = council["id"]
+        before = list(journal.replay(str(workspace), "council", identifier))
+        original = before[-1]
+        if boundary == "facilitator":
+            assert original["kind"] == "facilitator.returned" and original["body"]["status"] == "published"
+        else:
+            assert original["kind"] == "seat.returned" and original["body"]["record"]["status"] == "voted"
+
+        entry = Path(sys.executable).with_name("wairu")
+        resume = [*flags[:2], "council", "resume", identifier]
+        code, expired, out, err = replacement.invoke(entry, resume, env, workspace, 40)
+        assert not expired and not script.failures, (err, script.failures)
+        if boundary == "automatic-followup":
+            assert code == 2 and b"API key required for saved" in err
+            assert list(journal.replay(str(workspace), "council", identifier)) == before
+            assert len(script.requests) == count
+            return
+        assert code == 0, err
+        memo = json.loads(out)
+        assert memo["status"] == ("awaiting_owner" if boundary == "owner-review" else "advisory")
+        assert memo["votes"] == {"A": 2, "B": 0}
+        after = list(journal.replay(str(workspace), "council", identifier))
+        assert after[:len(before)] == before
+        new_events = after[len(before):]
+        new_seats = [event["body"]["seat"] for event in new_events if event["kind"] == "seat.started"]
+        if boundary == "facilitator":
+            assert [request["body"]["model"] for request in script.requests[count:]] == ["deepseek-critic", replacement.MODEL]
+            assert new_seats == ["lead", "peer"]
+            assert not any(event["kind"].startswith("facilitator.") for event in new_events)
+        else:
+            assert memo["seats"][0] == original["body"]["record"]
+            assert [request["body"]["model"] for request in script.requests[count:]] == [replacement.MODEL]
+            assert new_seats == ["peer"]

@@ -1785,18 +1785,26 @@ async def _drive(
     active = refresh["review_seats"] if refresh else [s.name for s in seats]
     if retry := (previous.opened.get("ballot_retry") if previous else round_options.get("ballot_retry")):
         active = retry["replacements"]
+    facilitator = round_options.get("facilitator")
+    settled, facilitator_settled = previous.settled_routes() if continuing else (set(), False)
+    needed = [seat for seat in seats if seat.name in active and seat.name not in settled]
+    if continuing and facilitator and not refresh and not facilitator_settled:
+        needed.append(facilitator)
     if continuing and (previous.needs_no_provider() or not active):
         runtime = llm = None
     elif session is None:
         runtime = None if continuing else build_grimoire_runtime(grimoire or {})
-        first = next(seat for seat in seats if seat.name in active)
+        first = needed[0] if needed else None
+        if continuing:
+            first = next((seat for seat in needed if seat.provider), first)
         startup = runtime.llmcore_options() if runtime else {}
         llm = await _create_llmcore(
-            config, first.provider, first.model, startup.pop("grimoire_instance", None), **startup,
+            config, first.provider if first else None, first.model if first else None,
+            startup.pop("grimoire_instance", None), **startup,
         )
     else:
         runtime = None if continuing else session._require_grimoire_runtime()
-        llm = await interactive_council_client(session, (seat for seat in seats if seat.name in active))
+        llm = await interactive_council_client(session, needed)
     trace = None
     exit_code = 1
     try:

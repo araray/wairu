@@ -539,12 +539,12 @@ def _structured_ballot_for(policy, name):
     return mode is True or (isinstance(mode, list) and name in mode)
 
 
-def _admit_ballot_routes(llm, seats, policy):
+def _admit_ballot_routes(llm, seats, policy, *, settled=()):
     mode = (policy or {}).get("structured_ballots")
     if not mode:
         return policy
     if mode == "auto":
-        names = sorted(seat.name for seat in seats if (
+        names = sorted(seat.name for seat in seats if seat.name not in settled and (
             (seat.openrouter_quote or {}).get("structured_outputs") is True
             or _native_ballot_supported(_ballot_provider(llm, seat), seat)
         ))
@@ -558,7 +558,7 @@ def _admit_ballot_routes(llm, seats, policy):
     if isinstance(mode, list) and not set(mode) <= {seat.name for seat in seats}:
         raise ValueError("Structured ballot policy names a seat outside the roster")
     for seat in seats:
-        if not _structured_ballot_for(policy, seat.name):
+        if seat.name in settled or not _structured_ballot_for(policy, seat.name):
             continue
         if seat.openrouter_quote:
             if seat.openrouter_quote.get("structured_outputs") is not True:
@@ -889,6 +889,7 @@ def council_roster(
     decision_prompts_sha256: str | None = None, quorum: dict | None = None, live_efforts: dict | None = None,
     require_citations: bool = False, generation_policy: dict | None = None, workspace_output_limit: int | None = None,
     max_parallel: int = LEGACY_COUNCIL_PARALLEL, required_rationale: dict | None = None, carried_seats=(),
+    retained_rows: dict | None = None,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -896,11 +897,17 @@ def council_roster(
     _require_engine_admission(seats, facilitator, budget_id)
     ordered = council_order(order, facilitator, rounds) != "concurrent"
     latest = council_knowledge(knowledge, order) == "latest"
+    retained_rows = retained_rows or {}
+    settled = {name for role, name in retained_rows if role == "voter"}
     pin = partial(Seat.pin, llm=llm, output_limit=output_limit if budget_id else None, guarded_stream=guarded_stream,
                   bind_destinations=bind_destinations, live_efforts=live_efforts)
-    pinned = [seat if seat.name in carried_seats else pin(seat) for seat in seats]
-    moderator = pin(facilitator) if facilitator else None
-    generation_policy = _admit_ballot_routes(llm, [seat for seat in pinned if seat.name not in carried_seats], generation_policy)
+    pinned = [seat if seat.name in carried_seats or seat.name in settled else pin(seat) for seat in seats]
+    moderator = facilitator
+    if facilitator and ("facilitator", facilitator.name) not in retained_rows:
+        moderator = pin(facilitator)
+    generation_policy = _admit_ballot_routes(
+        llm, [seat for seat in pinned if seat.name not in carried_seats], generation_policy, settled=settled,
+    )
     if decision_method == "paired" and len({seat.model_identity() for seat in pinned}) != 2:
         raise ValueError("Paired synthesis needs two distinct configured model identities")
     participants = [(seat, method_calls(decision_method, index, rounds), "voter") for index, seat in enumerate(pinned)]
@@ -913,11 +920,23 @@ def council_roster(
                  POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT)
     voting_candidates = {}
     voting_routes = set()
-    for seat, count, role in participants:
-        if seat.name in carried_seats:
-            rows.append({**seat.record(), "role": role, "calls": 0, "attempt_ceiling_nusd": 0, "carried": True})
+    for seat in pinned:
+        if seat.pool and seat.name not in carried_seats:
+            for offer in seat.pool.offers:
+                key = (offer["provider"], offer["model"])
+                voting_candidates.setdefault(key, []).append(seat.name)
+                voting_routes.add((offer["instance"], offer["model"]))
+        else:
             voting_candidates.setdefault(seat.model_identity(), []).append(seat.name)
             voting_routes.add((seat.instance, seat.model))
+    for seat, count, role in participants:
+        if (row := retained_rows.get((role, seat.name))) is not None:
+            if any(row.get(key) != value for key, value in seat.record().items()):
+                raise ValueError("The saved roster row differs from the settled Council route")
+            rows.append(row)
+            continue
+        if seat.name in carried_seats:
+            rows.append({**seat.record(), "role": role, "calls": 0, "attempt_ceiling_nusd": 0, "carried": True})
             continue
         generation = _seat_generation(llm, seat, output_limit or _LEGACY_OUTPUT_TOKENS,
                                       generation_policy, workspace_output_limit)
@@ -933,11 +952,6 @@ def council_roster(
                     for offer, quote in zip(seat.pool.offers, quotes, strict=True)
                 ],
             })
-            if role == "voter":
-                for offer in seat.pool.offers:
-                    key = (offer["provider"], offer["model"])
-                    voting_candidates.setdefault(key, []).append(seat.name)
-                    voting_routes.add((offer["instance"], offer["model"]))
             continue
         card, pricing_card = _council_cards(llm, seat)
         if card and card.model_type not in TEXT_COUNCIL_TYPES:
@@ -965,9 +979,6 @@ def council_roster(
             "tariff_provider": quote.provider if quote else None,
             **({"generation": generation} if generation_policy else {}),
         })
-        if role == "voter":
-            voting_candidates.setdefault(seat.model_identity(), []).append(seat.name)
-            voting_routes.add((seat.instance, seat.model))
     projection = {
         "schema": "wairu.council.roster.v1",
         **({"decision_method": decision_method, "decision_prompts_sha256": decision_prompts_sha256}
@@ -2191,6 +2202,9 @@ async def deliberate(
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
     )
     review_seats.difference_update(retry_ballots)
+    settled, facilitator_settled = previous.settled_routes() if previous else (set(), False)
+    route_checks = review_seats - settled
+    live_facilitator = facilitator if not facilitator_settled else None
     scheduler = None
     configured_only = not (scheduled or managed)
     has_effort = any(seat.effort is not None for seat in seats) or (facilitator is not None and facilitator.effort is not None)
@@ -2218,7 +2232,15 @@ async def deliberate(
             and previous is None
         ):
             try:
-                live_efforts = await council_effort_catalogs(llm, [seat for seat in seats if seat.name not in retry_ballots], facilitator)
+                live_efforts = await council_effort_catalogs(
+                    llm, [seat for seat in seats if seat.name not in retry_ballots and seat.name not in settled],
+                    live_facilitator,
+                )
+                retained_rows = {
+                    (row["role"], row["name"]): row for row in (preview or {}).get("seats", ())
+                    if (row["role"] == "voter" and row["name"] in settled)
+                    or (row["role"] == "facilitator" and facilitator_settled)
+                }
                 binding_required = bind_decision_destinations or workflow_owned or finding_owned or bool(
                     evidence and evidence.get("reviewer_profile_version") == 2
                 )
@@ -2231,6 +2253,7 @@ async def deliberate(
                     bind_destinations=True if binding_required else (None if expected_roster or ballot_retry or hold_read_timeouts else False),
                     expected=expected_roster, live_efforts=live_efforts, require_citations=require_citations,
                     max_parallel=max_parallel, required_rationale=required_rationale, carried_seats=retry_ballots,
+                    retained_rows=retained_rows,
                 )
             except ValueError as exc:
                 if expected_roster is not None:
@@ -2245,7 +2268,7 @@ async def deliberate(
                 )
         elif preset or owner_review or roles or has_effort:
             live_efforts = await council_effort_catalogs(
-                llm, [seat for seat in seats if seat.name in review_seats], facilitator if not source_refresh else None,
+                llm, [seat for seat in seats if seat.name in route_checks], live_facilitator if not source_refresh else None,
             )
             optional_destination = (
                 None if previous is None and ((recorded_rounds and not pause_between_rounds) or hold_read_timeouts)
@@ -2255,14 +2278,14 @@ async def deliberate(
                 seat.pin(llm, output_limit if budget_id else None, guarded_stream=guarded_stream, live_efforts=live_efforts,
                          bind_destinations=bind_decision_destinations or bool(seat.destination_bindings())
                          or optional_destination)
-                if seat.name in review_seats else seat
+                if seat.name in route_checks else seat
                 for seat in seats
             ]
             moderator = (
                 facilitator.pin(llm, output_limit if budget_id else None, guarded_stream=guarded_stream, live_efforts=live_efforts,
                                 bind_destinations=bool(decision_method or facilitator.destination_bindings())
                                 or optional_destination)
-                if facilitator and not source_refresh
+                if live_facilitator and not source_refresh
                 else facilitator
             )
             if previous and (pinned != seats or moderator != facilitator):
@@ -2271,12 +2294,14 @@ async def deliberate(
     if previous is None and preview is not None:
         generation_policy = preview.get("generation_policy")
     elif not replay_only:
-        generation_policy = _admit_ballot_routes(llm, [seat for seat in seats if seat.name not in retry_ballots], generation_policy)
+        generation_policy = _admit_ballot_routes(
+            llm, [seat for seat in seats if seat.name not in retry_ballots], generation_policy, settled=settled,
+        )
     catalog_policy = previous.opened.get("model_identity_policy") if previous else None
     catalog_identities = {}
     if not replay_only and not consultation and (previous is None or catalog_policy == VLLM_IDENTITY_POLICY):
         catalog_identities = await vllm_council_catalogs(
-            llm, [seat for seat in seats if seat.name not in retry_ballots], timeout=seat_seconds,
+            llm, [seat for seat in seats if seat.name not in retry_ballots and seat.name not in settled], timeout=seat_seconds,
         )
         if previous is None and catalog_identities:
             catalog_policy = VLLM_IDENTITY_POLICY
