@@ -29,6 +29,16 @@ from wairu.sessions.workflows import Workflows, WorkflowTools
 BENCHMARKS = Path(__file__).resolve().parents[2] / "benchmarks"
 WAIRU_IMPORT_ROOT = Path(wairu.__file__).resolve().parents[1]
 SOURCE = {"step": "ranked", "output": "files"}
+MODEL_AUTHORITY = {
+    "instance": "fixture",
+    "provider": "fixture",
+    "model": "review-model",
+    "destination_revision": "a" * 64,
+    "budget": "budget",
+    "target": "fixture:review-model#fixture",
+    "store": "store",
+    "output_limit": 40,
+}
 RITUAL = """\
 id: team/ranked
 steps:
@@ -285,7 +295,7 @@ async def test_ranked_model_map_checks_revocation_before_each_admission(ranked_w
     definition = plan(host, [ranked_step(fixture, limit=1), step(
         "ask", ASK, {"instruction": "Summarize this file.", "evidence": {"item": True}},
         for_each=SOURCE, item_budget_nusd=1000,
-    )], model={"budget": "fixture"})
+    )], model=MODEL_AUTHORITY)
     run = store.open(definition)["id"]
     writer, invoke = JournalWriter.record, host.invoke
     reads = []
@@ -316,14 +326,10 @@ async def test_ranked_model_map_checks_revocation_before_each_admission(ranked_w
 
 async def test_native_review_retains_search_rank_and_fences_an_approved_offer(ranked_workspace):
     fixture = ranked_workspace
-    authority = {
-        "instance": "fixture", "provider": "fixture", "model": "review-model", "destination_revision": "a" * 64,
-        "budget": "budget", "target": "target", "store": "store", "output_limit": 40,
-    }
     store, host = fixture.workflows, fixture.host
     definition = plan(host, [ranked_step(fixture), step("review", REVIEW, {
         "description": "Review the exact indexed files", "prompt_template": "Read {{item}}", "items": SOURCE,
-    })], model=authority)
+    })], model=MODEL_AUTHORITY)
     run = store.open(definition)["id"]
 
     def provider_not_called(*args):
