@@ -13811,15 +13811,17 @@ Resume a recorded run with its saved schema and the original approval flags.
 You can omit `--response-schema` on resume, even if the file has moved. If you
 provide the file, its canonical schema digest must match the recorded one.
 
-For an interactive session, use `wairu run --record-turns --response-schema
-./report.schema.json`. In AVUI or the classic terminal, `/schema FILE` selects
-a schema for new turns, `/schema` shows the current selection, and `/schema off`
-clears it. The terminal shows the validated JSON or a validation failure after
-the one correction opportunity. A recorded turn resumes with its original
-schema and correction instruction even if the schema file has moved.
+For an interactive Lite session, use `wairu run --record-turns --response-schema
+./report.schema.json`. For Darwin, enable `repl_record_turns = true` under
+`[wairu.darwin]` and use `wairu run --engine darwin --response-schema
+./report.schema.json`. In AVUI or the classic terminal, `/schema FILE` selects a
+schema for new turns, `/schema` shows the current selection, and `/schema off`
+clears it. A recorded turn uses its original schema and correction after a
+restart, even if the schema file has moved. Reopen the owning Darwin session
+with `wairu run --engine darwin --session SESSION_ID`, then use `/resume-turn`.
 
 Set `interactive_native_response_repair = true` under `[wairu.protocol]`
-to use native JSON Schema for the correction of a recorded Lite turn
+to use native JSON Schema for the correction of a recorded Lite or Darwin turn
 on a capable direct route. This applies when the terminal, ACP client
 or attached companion submits an object schema. Recovery uses the
 format saved for that correction. `wairu turn show` reports
@@ -13836,6 +13838,8 @@ The Python client can return the typed value with
 Pass `expected_schema_sha256` from the submission receipt to check the
 schema binding. A valid JSON null appears as `structured_response=None`.
 A validation failure returns only `response_validation`.
+For a Darwin turn, pass its closing sequence from `wairu turn show TURN_ID`
+to the same client method.
 
 ACP clients can set `_meta["wairu.dev/responseSchema"]` on a fresh
 `session/prompt`. The capability is advertised in `initialize`. A settled
