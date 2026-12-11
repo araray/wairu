@@ -967,6 +967,14 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
     moved_key = "fixture-moved-vault-key"
     keys = iter((key, moved_key))
     entries = {}
+    authorizations = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                authorizations.append(self.headers.get("Authorization"))
+            return parsed
 
     class Vault:
         def persistent_collection(self):
@@ -989,6 +997,7 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
         assert instance == "vault-endpoint"
         return "vault"
 
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
     monkeypatch.setattr(credentials, "SecretServiceKeyring", Vault)
     monkeypatch.setattr(credentials, "read_provider_secret", prompt)
     monkeypatch.setattr(credentials, "read_provider_key_storage", choose_storage)
@@ -1032,6 +1041,7 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
         finally:
             await changed._llmcore.close()
     assert len(entries) == 2
+    assert authorizations == [f"Bearer {key}", f"Bearer {moved_key}"]
     assert [(call["path"], call["body"]["model"]) for call in script.requests] == [
         ("/vault/v1/chat/completions", "custom-chat"),
         ("/moved/v1/chat/completions", "moved-chat"),
