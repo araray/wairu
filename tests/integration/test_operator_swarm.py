@@ -745,14 +745,14 @@ def test_recorded_swarm_follows_a_stalled_worker_from_its_verified_reads(tmp_pat
         assert len(script.requests) == 7
 
 
-@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("when", ["before", "after", "deadline"])
 def test_member_result_settlement_failure_preserves_running_sibling(tmp_path, when):
     import wairu
     from benchmarks import replacement as fixture
 
     workspace = tmp_path / "work"
     workspace.mkdir()
-    marker = tmp_path / "result-settlement-failed"
+    marker = tmp_path / "result-publication-interrupted"
     manifest = workspace / "reviews.json"
     manifest.write_text(json.dumps({
         "description": "Isolate final result settlement",
@@ -761,17 +761,27 @@ def test_member_result_settlement_failure_preserves_running_sibling(tmp_path, wh
         "model": f"deepseek:{fixture.MODEL}",
     }))
     host = r"""
+import asyncio
 import os
 from pathlib import Path
 
 from wairu.cli.main import main
 from wairu.sessions.swarm_receipts import SwarmReceipts
+from wairu.subagents import SubagentRunner
 
 original = SwarmReceipts.record
+run_turn = SubagentRunner._run_recorded_worker_turn
+
+async def delay_after_closed_turn(self, *args, **kwargs):
+    result = await run_turn(self, *args, **kwargs)
+    if os.getenv("FIXTURE_RESULT_FAILURE") == "deadline" and self._child_index == 1:
+        Path(os.environ["FIXTURE_RESULT_MARKER"]).touch()
+        await asyncio.Event().wait()
+    return result
 
 async def record(self, command, kind, body, **kwargs):
     timing = os.getenv("FIXTURE_RESULT_FAILURE")
-    if timing and kind == "member.result" and body["ordinal"] == 1:
+    if timing in {"before", "after"} and kind == "member.result" and body["ordinal"] == 1:
         if timing == "after":
             await original(self, command, kind, body, **kwargs)
         Path(os.environ["FIXTURE_RESULT_MARKER"]).touch()
@@ -779,6 +789,7 @@ async def record(self, command, kind, body, **kwargs):
     return await original(self, command, kind, body, **kwargs)
 
 SwarmReceipts.record = record
+SubagentRunner._run_recorded_worker_turn = delay_after_closed_turn
 main()
 """
 
@@ -802,7 +813,7 @@ main()
                 deadline = time.monotonic() + 25
                 while not marker.exists():
                     if time.monotonic() >= deadline:
-                        raise ValueError("The acknowledgement failure never fired")
+                        raise ValueError("The final reply did not reach the interruption point")
                     time.sleep(0.05)
                 time.sleep(0.2)
                 return "Sibling answer. GOAL_COMPLETE"
@@ -821,7 +832,8 @@ main()
             assert code == 0 and not expired and not script.failures, (out, err, script.failures)
             return json.loads(out)
 
-        report = run("run", "--manifest", str(manifest), failure=when)
+        options = ("--member-timeout", "10") if when == "deadline" else ()
+        report = run("run", "--manifest", str(manifest), *options, failure=when)
         assert marker.exists() and len(script.requests) == 2
         first, sibling = report["members"]
         assert sibling["state"] == "completed" and sibling["result"]["summary"] == "Sibling answer."
@@ -830,21 +842,33 @@ main()
             assert report["state"] == "completed"
             assert first["state"] == "completed" and first["result"]["summary"] == "First answer."
             return
-        assert report["state"] == "partial" and first["state"] == "started"
-        assert first["result_settlement_pending"] and "result" not in first
-        from wairu.sessions.swarm_view import project_swarm_view
+        assert report["state"] == "partial"
+        if when == "deadline":
+            assert first["state"] == "failed" and first["result"]["timed_out"] is True
+        else:
+            assert first["state"] == "started"
+            assert first["result_settlement_pending"] and "result" not in first
+            from wairu.sessions.swarm_view import project_swarm_view
 
-        [node] = [row for row in project_swarm_view(batch, report)["nodes"] if row["id"] == first["id"]]
-        assert node["state"] == "result settlement pending"
+            [node] = [row for row in project_swarm_view(batch, report)["nodes"] if row["id"] == first["id"]]
+            assert node["state"] == "result settlement pending"
+        assert first["dispatch_state"] == "saved_worker_turn"
         recovered = run("recovery", batch)
-        assert "could not record" in recovered["workers"][0]["reason"]
+        recovery = recovered["workers"][0]
+        assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
+        assert "saved result" in recovery["reason"]
         assert recovered["workers"][1]["action"] is None
         prior_sibling = sibling
-        settled = run("resume", batch, "--generation", "1", "--member", "1", "--retry-unknown")
+        settled = run("resume", batch, "--generation", "1", "--member", "1")
+        assert settled["state"] == "completed" and settled["generation"] == 2
         [first, sibling] = settled["members"]
         assert first["state"] == "completed" and first["result"]["summary"] == "First answer."
         assert "result_settlement_pending" not in first
-        assert first["history"][-1]["result_settlement_pending"]
+        prior = first["history"][-1]
+        if when == "deadline":
+            assert prior["result"]["timed_out"] is True
+        else:
+            assert prior["result_settlement_pending"]
         assert sibling == prior_sibling
         assert len(script.requests) == 2
 

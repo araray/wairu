@@ -962,8 +962,10 @@ main()
 
 @pytest.mark.parametrize(
     ("history_turns", "boundary"),
-    [(1, "saved-plan"), (3, "saved-plan"), (3, "closed-interim"), (3, "closed-terminal"), (3, "unknown-plan")],
-    ids=["previous-turn-only", "rolling-history", "between-turns", "before-publication", "unconfirmed-phase"],
+    [(1, "saved-plan"), (3, "saved-plan"), (3, "closed-interim"), (3, "closed-terminal"),
+     (3, "unknown-plan"), (3, "closed-deadline")],
+    ids=["previous-turn-only", "rolling-history", "between-turns", "before-publication", "unconfirmed-phase",
+         "deadline-before-publication"],
 )
 def test_darwin_keeps_a_numbered_read_across_a_report_only_turn(tmp_path, history_turns, boundary):
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
@@ -976,6 +978,7 @@ def test_darwin_keeps_a_numbered_read_across_a_report_only_turn(tmp_path, histor
     revision = byte_revision(b"state=pending\n")
     entry = Path(sys.executable).with_name("wairu")
     cut = """
+import asyncio
 import os
 import signal
 from wairu.cli.main import main
@@ -993,6 +996,8 @@ async def add(self, kind, key, **options):
         or (boundary == "closed-interim" and self.iteration == 1 and kind == "turn.closed")
         or (boundary == "closed-terminal" and self.iteration == 2 and kind == "turn.closed")):
         os.kill(os.getpid(), signal.SIGKILL)
+    if boundary == "closed-deadline" and self.iteration == 2 and kind == "turn.closed":
+        await asyncio.Event().wait()
     return settled
 RecordedWorkerTurn.add = add
 main()
@@ -1045,27 +1050,36 @@ main()
                 stream.write("turn_history_turns=1\n")
             stream.write("[wairu.subagents]\nmax_iterations_per_child=3\n[wairu.plugins.files]\nbatch_reads=true\n")
 
-        def command(*args, interrupted=False, expected=0):
-            launch = (sys.executable, ["-c", cut]) if interrupted else (entry, [])
+        def command(*args, inject_cut=False, expected=0):
+            launch = (sys.executable, ["-c", cut]) if inject_cut else (entry, [])
+            killed = inject_cut and boundary != "closed-deadline"
             code, expired, out, err = fixture.invoke(launch[0], [*launch[1], *flags[:2], *args], env, origin, 60)
-            assert not expired and code == (-signal.SIGKILL if interrupted else expected), (
+            assert not expired and code == (-signal.SIGKILL if killed else expected), (
                 (out + err).decode(errors="replace"), writer.failures,
             )
             assert not writer.failures, writer.failures
-            if interrupted:
+            if killed:
                 return None
             if expected:
                 return (out + err).decode()
             return json.loads(out)
 
         prepared = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
-        command("swarm", "run", "--task", assignment, "--model", f"deepseek:{fixture.MODEL}",
-                "--worktree", f"1={prepared['assignment']}", "--member-engine", "1=darwin", "--require-edit", "1",
-                interrupted=True)
-        requests_at_cut = {"closed-interim": 5, "closed-terminal": 8}.get(boundary, 6)
+        options = ("--member-timeout", "20") if boundary == "closed-deadline" else ()
+        initial = command(
+            "swarm", "run", "--task", assignment, "--model", f"deepseek:{fixture.MODEL}",
+            "--worktree", f"1={prepared['assignment']}", "--member-engine", "1=darwin", "--require-edit", "1",
+            *options, inject_cut=True,
+        )
+        if boundary == "closed-deadline":
+            [failed] = initial["members"]
+            assert failed["state"] == "failed" and failed["result"]["timed_out"] is True
+            assert failed["dispatch_state"] == "saved_darwin_turn"
+        terminal_cut = boundary in {"closed-terminal", "closed-deadline"}
+        requests_at_cut = 8 if terminal_cut else 5 if boundary == "closed-interim" else 6
         assert len(writer.requests) == requests_at_cut
         assert (checkout / "source.txt").read_text() == (
-            "state=approved\n" if boundary == "closed-terminal" else "state=pending\n"
+            "state=approved\n" if terminal_cut else "state=pending\n"
         )
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [batch] = journal.streams(str(origin), "swarm")
@@ -1087,6 +1101,8 @@ main()
         report = command(*resume)
         [member] = report["members"]
         assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
+        if boundary == "closed-deadline":
+            assert member["history"][-1]["result"]["timed_out"] is True
 
     assert (checkout / "source.txt").read_text() == "state=approved\n"
     assert (origin / "source.txt").read_text() == "state=pending\n"

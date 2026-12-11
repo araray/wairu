@@ -839,9 +839,12 @@ def _mark_saved_worker_requests(
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
                 }:
                     continue
+                settled_at_cutoff = result.get("timed_out") is True and boundary in {
+                    SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
+                }
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
-                }:
+                } or settled_at_cutoff:
                     member.update(projection)
 
 

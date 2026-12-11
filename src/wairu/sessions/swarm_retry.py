@@ -137,7 +137,7 @@ def needs_replay_authority(member):
     if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
         return False
     if (member.get("result") or {}).get("timed_out") is True and boundary not in {
-        SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY,
+        SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
     }:
         return True
     if boundary == SAVED_DRAFT_CHECK:
