@@ -3318,6 +3318,14 @@ main()
     assert "Use read_saved_text with a saved_text selector" not in publication["body"]["text"]
     assert publication["body"]["source_digest"] == retry["body"]["handoff"]["source_digest"]
     assert publication["body"]["estimate"]["handoff_tokens"] == retry["body"]["published_handoff_tokens"]
+    rejected, retried = [request["body"]["messages"] for request in script.requests[2:4]]
+    (tmp_path / "retry-metrics.json").write_text(json.dumps({
+        "rejected_message_bytes": len(json.dumps(rejected).encode()),
+        "retried_message_bytes": len(json.dumps(retried).encode()),
+        "prior_rolling_cut": prior_cut, "required_row": required,
+        "retained_source_messages": len(retry["body"]["handoff"]["source_ids"]),
+        "reopened_bytes": link["end"] - link["start"], "provider_requests": len(script.requests),
+    }) + "\n")
 
 
 def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path):
