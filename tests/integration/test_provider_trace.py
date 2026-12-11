@@ -180,8 +180,10 @@ def test_stream_observation_keeps_the_latest_valid_reported_model():
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-def test_trace_matches_each_sdk_retry_to_its_own_native_input(routes, observations, monkeypatch):
+@pytest.mark.parametrize("retry_owner", ["manager", "sdk"])
+def test_trace_matches_each_retry_to_its_own_native_input(routes, observations, monkeypatch, retry_owner):
     from llmcore.memory.manager import MemoryManager
+    from llmcore.providers.manager import ProviderManager
     from llmcore.routing.context_manifest import AttemptContextPolicy
     from typer.testing import CliRunner
 
@@ -193,6 +195,10 @@ def test_trace_matches_each_sdk_retry_to_its_own_native_input(routes, observatio
         pytest.skip("requires native input and HTTP observability")
     config, sends = routes
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
+    if retry_owner == "sdk":
+        # Exercise multiple exchanges from a client that owns its own retries.
+        retry = ProviderManager._run_chat_attempts
+        monkeypatch.setattr(ProviderManager, "_run_chat_attempts", retry.__wrapped__)
     sends.record_raw_requests = True
     sends.http_failure = lambda _: (503, "busy", {"Retry-After": "0.01"}) if len(sends) == 1 else None
     path = config.parent / "retry.jsonl"
@@ -202,14 +208,10 @@ def test_trace_matches_each_sdk_retry_to_its_own_native_input(routes, observatio
     assert "Checked." in response["response"] and len(sends.raw_requests) == 2
 
     report = cli(["trace", "show", str(path)])
-    [attempt] = report["provider_attempts"]
-    assert attempt["outcome"] == "returned"
-    exchanges = cli(["trace", "http", str(path), "1"])["exchanges"]
-    [progress] = cli(["trace", "context", str(path)])["attempts"]
-    assert [row["response_status"] for row in progress["http"]["requests"]] == [503, 200]
-    for number, (request, exchange, actual) in enumerate(zip(
-        progress["http"]["requests"], exchanges, sends.raw_requests, strict=True,
-    ), 1):
+    attempts = report["provider_attempts"]
+    progressions = cli(["trace", "context", str(path)])["attempts"]
+
+    def check_exchange(request, exchange, actual, number):
         body = json.loads(actual)
         normalized = json.dumps({key: body[key] for key in ("messages", "tools", "response_format") if key in body},
                                 ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -217,7 +219,31 @@ def test_trace_matches_each_sdk_retry_to_its_own_native_input(routes, observatio
                     "input_bytes": len(normalized.encode())}
         assert request["exchange"] == exchange["exchange"] == number
         assert request["byte_count"] == exchange["request"]["byte_count"] == len(actual)
-        assert request["native_input"] == exchange["native_input"] == estimate == attempt["native_inputs"][number - 1]
+        assert request["native_input"] == exchange["native_input"] == estimate
+        return estimate
+
+    if retry_owner == "manager":
+        first, second = attempts
+        assert first["provider_request"] == second["provider_request"]
+        assert first["provider_attempt"] != second["provider_attempt"]
+        assert [item["outcome"] for item in attempts] == ["failed", "returned"]
+        for attempt, progress, actual, status in zip(attempts, progressions, sends.raw_requests, (503, 200), strict=True):
+            [request] = progress["http"]["requests"]
+            [exchange] = cli(["trace", "http", str(path), attempt["provider_attempt"]])["exchanges"]
+            assert request["response_status"] == status
+            assert progress["provider_attempt"] == attempt["provider_attempt"]
+            assert attempt["native_inputs"] == [check_exchange(request, exchange, actual, 1)]
+        return
+
+    [attempt] = attempts
+    [progress] = progressions
+    assert attempt["outcome"] == "returned"
+    exchanges = cli(["trace", "http", str(path), "1"])["exchanges"]
+    assert [row["response_status"] for row in progress["http"]["requests"]] == [503, 200]
+    for number, (request, exchange, actual) in enumerate(zip(
+        progress["http"]["requests"], exchanges, sends.raw_requests, strict=True,
+    ), 1):
+        assert attempt["native_inputs"][number - 1] == check_exchange(request, exchange, actual, number)
     assert attempt["native_input"] == progress["native_inputs"][-1]
     assert prompt not in json.dumps(progress, ensure_ascii=False)
     tree = CliRunner().invoke(app, ["trace", "context", str(path), "--tree"])
@@ -582,7 +608,7 @@ async def test_real_fallback_explains_native_exchange_budget_pruning(routes, mon
         "id": "private-fixture-tool-id", "type": "function",
         "function": {"name": "read_file_lines", "arguments": "{}"},
     }])
-    feedback = Message(role="tool", content="x " * 800, tool_call_id="private-fixture-tool-id")
+    feedback = Message(role="tool", content="token " * 1400, tool_call_id="private-fixture-tool-id")
     backend = await _create_llmcore(config, None, None)
     trace_file = config.parent / "provenance.jsonl"
     journal = SessionJournal(config.parent / "preparation-journal")
@@ -665,7 +691,7 @@ async def test_required_feedback_preflight_respects_pool_and_distinguishes_prior
         )
     windows = {
         "deepseek-fixture": 8192 if mode == "prior_sdk_send" else 900,
-        "kimi-fixture": 1800 if mode == "larger_route" else 900,
+        "kimi-fixture": 3200 if mode == "larger_route" else 900,
     }
 
     async def context_window(self, adapter, model):
@@ -677,7 +703,7 @@ async def test_required_feedback_preflight_respects_pool_and_distinguishes_prior
     raw_call = {"id": "same-id", "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"}}
     history = [
         Message(role="assistant", content="", tool_calls=[raw_call]),
-        Message(role="tool", content="old " * 1800, tool_call_id="same-id"),
+        Message(role="tool", content="old " * 3600, tool_call_id="same-id"),
         Message(role="assistant", content="", tool_calls=[raw_call]),
         Message(role="tool", content="current " * 800, tool_call_id="same-id"),
     ]
@@ -808,7 +834,7 @@ async def test_history_handoff_preserves_bound_history_across_sdk_routes(routes,
     succeeds = mode in {"larger_route", "both_fit"}
     windows = {
         "deepseek-fixture": 4096 if mode in {"prior_sdk_send", "both_fit"} else 900,
-        "kimi-fixture": 1800 if succeeds else 900,
+        "kimi-fixture": 3200 if succeeds else 900,
     }
 
     async def context_window(self, adapter, model):
