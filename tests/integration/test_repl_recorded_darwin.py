@@ -1633,9 +1633,11 @@ main()
                     assert source.read_text() == "BEFORE\n"
                     viewer.kill()
 
-        with Peer([*attach, str(socket_path)], companion_env, workspace, 55, tmp_path / "attachment.log") as viewer:
-            viewer.terminal(b"Apply the exact fixture edit")
+        attachment = tmp_path / "attachment.log"
+        with Peer([*attach, str(socket_path)], companion_env, workspace, 85, attachment) as viewer:
             viewer.terminal(b"Approval waiting")
+            if b"Apply the exact fixture edit" not in attachment.read_bytes():
+                viewer.terminal(b"Apply the exact fixture edit")
             viewer.send(b"\x1br")
             viewer.terminal(b"+AFTER")
             viewer.terminal(b"Alt+A allow")
@@ -1656,6 +1658,16 @@ main()
                 viewer.terminal(b"Decision recorded")
                 owner.terminal(b"The attached review settled.")
                 viewer.terminal(b"The attached review settled.")
+                closing = asyncio.run(page(host, socket_path, turn_id))["through_seq"]
+                viewer.send(f"/text {closing}\r".encode())
+                viewer.terminal(f"sequence {closing}".encode())
+                viewer.terminal(b"The attached review settled.")
+                viewer.send(b"\x1b")
+                viewer.terminal(b"Shared Darwin")
+                viewer.send(b"/history\r")
+                viewer.terminal(b"Open text at top")
+                viewer.send(b"\x1b")
+                viewer.terminal(b"Shared Darwin")
                 owner.send(b"/quit\r")
                 assert owner.process.wait(timeout=10) == 0
             viewer.send(b"/quit\r")

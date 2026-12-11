@@ -216,6 +216,8 @@ main()
             [reply] = snapshot["records"]
             assert snapshot["turn_state"] == "closed" and reply["required_check"]["status"] == "passed"
             assert reply["seq"] == closing and json.loads(reply["text"]) == expected
+            activity = await client.darwin_activity(turn_id, after=closing - 1)
+            assert activity["interactive"] is False and activity["review"] is None and activity["state"] == "closed"
 
     asyncio.run(read_saved())
 
