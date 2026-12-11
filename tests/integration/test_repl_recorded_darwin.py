@@ -1867,7 +1867,7 @@ main()
                     assert admission_barrier.exists(), "The admission checkpoint was not reached"
                 else:
                     assert dispatched.wait(COORDINATION_TERMINAL_TIMEOUT)
-                peer.send(b"\x03\x03")
+                peer.send(b"\x03")
                 saved = b"The turn is saved. Use /recovery"
                 assert peer.terminal(saved, b"Turn cancelled") == saved
                 stopped = _recorded_darwin_status(workspace, env, profile)
