@@ -3181,6 +3181,15 @@ class ToolDispatcher:
             return mode
         return None
 
+    def darwin_editor_patch(self, workspace):
+        if self._editor_patch_mode() != "buffer":
+            return None
+        entries = self._aggregate_tools(local_only=True)
+        if any(tool.name == PATCH_FILES for tool, _ in entries):
+            return None
+        if patch := self._local_patch_binding(entries, workspace, editor_mode="buffer"):
+            return patch.definition()
+
     async def undo_last(self):
         return await asyncio.to_thread(
             self._undo_manager.undo_last, resolve_patch=self._undo_resolver(PATCH_FILES),

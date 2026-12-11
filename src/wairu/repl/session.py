@@ -4337,7 +4337,8 @@ class REPLSession:
         if getattr(self._ui, "requires_recorded_darwin", False) is True:
             from wairu.plugins.patch_files import PATCH_FILES
 
-            unavailable.add(PATCH_FILES)
+            if PATCH_FILES not in admitted_tools:
+                unavailable.add(PATCH_FILES)
         if unavailable and callable(names := getattr(registry, "get_tool_names", None)):
             loaded = names()
             if unavailable.intersection(loaded):
@@ -4383,6 +4384,7 @@ class REPLSession:
         """Review the proposal and return the displayed preview for native edits."""
         from copy import deepcopy
 
+        from wairu.sessions.batch_patch import PATCH_FILES, bound_patch
         from wairu.sessions.coding_receipts import local_edit
         from wairu.sessions.darwin_stream import (
             DarwinStop,
@@ -4396,11 +4398,9 @@ class REPLSession:
 
         native_edit = local_edit(tool_def)
         editor = getattr(self._ui, "requires_recorded_darwin", False) is True
-        if editor:
-            from wairu.plugins.patch_files import PATCH_FILES
-
-            if (tool_def.name in MUTATING_FILE_TOOLS or tool_def.name == PATCH_FILES) and not native_edit:
-                raise PermissionError("Use a native single-file edit for the recorded Darwin editor buffer check.")
+        batch = bound_patch(tool_def) if editor and tool_def.name == PATCH_FILES else None
+        if editor and (tool_def.name in MUTATING_FILE_TOOLS or tool_def.name == PATCH_FILES) and not (native_edit or batch):
+            raise PermissionError("Use a native file tool for the recorded Darwin editor buffer check.")
 
         context = None if coordination_review is not None else await asyncio.to_thread(
             self._darwin_approval_context, tool_def, arguments,
@@ -4413,6 +4413,16 @@ class REPLSession:
             context = ApprovalContext(tool_def.name, str(tool_def.risk_level),
                                       review_arguments=coordination_review)
             saved = coordination_decision
+        elif batch is not None:
+            from wairu.sessions.tool_dispatch import ApprovalContext
+
+            try:
+                _, preview = await asyncio.to_thread(batch.prepare, arguments)
+            except (ValueError, OSError) as exc:
+                await prepare_darwin_file_approval(tool_def.name, arguments, None)
+                raise PermissionError(str(exc)) from exc
+            context = ApprovalContext(tool_def.name, str(tool_def.risk_level), preview=preview)
+            saved = await prepare_darwin_file_approval(tool_def.name, arguments, preview)
         elif native_edit:
             preview = context.preview if context is not None else None
             if preview is None or preview.error or preview.proposed_revision is None:
@@ -4450,8 +4460,11 @@ class REPLSession:
                 if saved is not None:
                     await deny_darwin_tool_approval(tool_def.name, arguments)
                 raise PermissionError(f"Tool '{tool_def.name}' denied by user")
-        if editor and preview is not None and (problem := await self._ui.check_editor_buffer(preview)):
-            raise DarwinStop("approval_changed", problem)
+        if editor and preview is not None:
+            problem = (await self._ui.check_editor_patch(preview.files, "before") if batch is not None
+                       else await self._ui.check_editor_buffer(preview))
+            if problem:
+                raise DarwinStop("approval_changed", problem)
         return preview
 
     def _darwin_approval_context(self, tool_def: Any, arguments: dict) -> Optional[Any]:

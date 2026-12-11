@@ -66,7 +66,8 @@ async def test_native_decision_verifies_fragments_and_drains_the_usage_trailer(c
 
 
 @pytest.mark.asyncio
-async def test_recovered_shell_identity_survives_output_changes_until_a_confirmed_edit(tmp_path):
+@pytest.mark.parametrize("pending_read", [False, True])
+async def test_recovered_shell_identity_survives_output_changes_until_a_confirmed_edit(tmp_path, pending_read):
     from wairu.plugins.text_edits import byte_revision
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
     from wairu.sessions.mutation_preview import MutationPreview
@@ -83,8 +84,22 @@ async def test_recovered_shell_identity_survives_output_changes_until_a_confirme
     call = await first.begin("run_command", arguments, reviewed_shell=True)
     await first.settle(call, {"success": True, "result": {"returncode": 1}})
 
+    if pending_read:
+        from llmcore.agents.cognitive.models import ActResumeCheckpoint
+        from llmcore.models import ToolCall, ToolResult
+
+        from wairu.sessions.darwin_read_observation import READ_OBSERVATION
+        from wairu.sessions.journal import contract_digest
+
+        action = ActResumeCheckpoint(
+            session_id="shell-session", iteration=2,
+            action=ToolCall(id="read", name="read_editor_lines", arguments={"path": "source.txt"}),
+        )
+        result = ToolResult(tool_call_id="read", content="unsaved")
+        observation = {"act": action.model_dump(mode="json"), "result": result.model_dump(mode="json"), "bytes": 7}
+        store.extra[READ_OBSERVATION] = {**observation, "digest": contract_digest(observation)}
     resumed = DarwinEffectCheckpoint(store, tmp_path, "shell-session")
-    await resumed.restore(store.extra)
+    assert "run_command" in await resumed.restore(store.extra)
     with pytest.raises(PermissionError, match="already ran"):
         resumed.check("run_command", {**arguments, "output_tail_lines": 20})
 

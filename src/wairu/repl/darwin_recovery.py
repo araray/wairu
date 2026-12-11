@@ -24,6 +24,7 @@ from wairu.sessions.darwin_headless import (
 from wairu.sessions.darwin_read_observation import read_observation_limit
 from wairu.sessions.darwin_recording import (
     DARWIN_COORDINATION_HOOK_VERSION,
+    DARWIN_EDITOR_PATCH_VERSION,
     DARWIN_EDITOR_READER_VERSION,
     DARWIN_EDITOR_VERSION,
     DarwinRecording,
@@ -148,6 +149,9 @@ async def start_recorded_darwin(
     editor_reader = (
         session._tool_dispatcher.darwin_editor_reader(Path.cwd()) if editor and session._tool_dispatcher else None
     )
+    editor_patch = (
+        session._tool_dispatcher.darwin_editor_patch(Path.cwd()) if editor and session._tool_dispatcher else None
+    )
     if share_reviews:
         limit = cfg.get("repl_shared_approval_bytes", DEFAULT_REVIEW_BYTES)
         if type(limit) is not int or not 1 <= limit <= DEFAULT_REVIEW_BYTES:
@@ -250,6 +254,12 @@ async def start_recorded_darwin(
             version = INTERACTIVE_DARWIN_RESPONSE_VERSION
         if editor:
             version = DARWIN_EDITOR_READER_VERSION if editor_reader is not None else DARWIN_EDITOR_VERSION
+        if editor_patch is not None:
+            if not all(getattr(cycle, capability, False) is True for capability in (
+                "supports_act_resume", "supports_native_decision_resume", "supports_observe_resume",
+            )):
+                raise ValueError("The installed llmcore cannot recover recorded grouped patches.")
+            version = DARWIN_EDITOR_PATCH_VERSION
         if (coordination
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
@@ -268,6 +278,7 @@ async def start_recorded_darwin(
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
             **({"editor_buffer_guard": True} if editor else {}),
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
+            **({"editor_patch": "buffer"} if editor_patch is not None else {}),
         }, route, limits.timeout_seconds if limits else None, version=version, dialogue_scope=dialogue_scope)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
@@ -377,6 +388,15 @@ async def _drive(session, manager, recording, route, check) -> str:
             )
             if definition is None or not (name := _register_repl_tool(session, manager, definition)):
                 raise ValueError("Reconnect with ACP file-read capability and the recorded editor tool permissions.")
+            admitted_tools.add(name)
+            tools = (*tools, definition)
+        if opening.get("editor_patch"):
+            definition = (
+                session._tool_dispatcher.darwin_editor_patch(recording.writer.workspace)
+                if session._tool_dispatcher else None
+            )
+            if definition is None or not (name := _register_repl_tool(session, manager, definition)):
+                raise ValueError("Reconnect to this Darwin turn with the recorded editor patch permissions.")
             admitted_tools.add(name)
             tools = (*tools, definition)
         if lookup := opening.get("dialogue_lookup"):

@@ -15,6 +15,8 @@ def reviewed_arguments(arguments: dict, receipt: dict) -> dict:
 
 
 def _preview_digest(preview) -> str:
+    if preview.files:
+        return contract_digest({"files": preview.files, "diff": preview.diff})
     return contract_digest({
         "path": preview.path, "before": preview.revision, "after": preview.proposed_revision, "diff": preview.diff,
     })

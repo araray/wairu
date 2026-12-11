@@ -294,6 +294,7 @@ async def run_headless_darwin_turn(
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
+        from wairu.sessions.batch_patch import PATCH_FILES, bound_patch
         from wairu.sessions.darwin_effects import (
             FILE_OBSERVATION,
             OBSERVATION_KEYS,
@@ -369,6 +370,12 @@ async def run_headless_darwin_turn(
                 reader = next((tool for tool in tools if tool.name == "read_file_lines"), None)
                 if reader is not None:
                     compiler_resolver = workspace_read_resolver(reader)
+        editor_patch = None
+        if recording.opening.get("editor_patch"):
+            editor_patch = next((bound_patch(tool) for tool in tools if tool.name == PATCH_FILES), None)
+            if (editor_patch is None or not editor_patch.workspace_only or not supports_observe_resume
+                    or (persona_tool_allow is not None and PATCH_FILES not in persona_tool_allow)):
+                raise DarwinUnavailable("The recorded Darwin grouped patch requires its original editor tool.")
         effects = DarwinEffectCheckpoint(
             recording, Path(recording.writer.workspace), session_id,
             turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
@@ -380,6 +387,7 @@ async def run_headless_darwin_turn(
             compiler_resolver=compiler_resolver,
             diagnostic_context_lines=darwin_config.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES),
             diagnostic_prefix_bytes=darwin_config.get("repl_diagnostic_prefix_bytes", 0),
+            editor_patch=editor_patch,
         )
         if interactive is not None:
             supports_act_resume = getattr(cycle, "supports_act_resume", False) is True
@@ -404,8 +412,10 @@ async def run_headless_darwin_turn(
                 if supports_decision_resume:
                     from wairu.sessions.coding_receipts import local_edit
 
-                    native_tools = tuple(tool.name for tool in tools
-                                         if local_edit(tool) and darwin_tool_metadata(tool)["requires_approval"])
+                    native_tools = tuple(tool.name for tool in tools if (
+                        local_edit(tool) and darwin_tool_metadata(tool)["requires_approval"]
+                        or editor_patch is not None and tool.name == PATCH_FILES and bound_patch(tool) is editor_patch
+                    ))
                 shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if supports_decision_resume else None
                 approvals = DarwinApprovalRecorder(
                     recording, checkpoint_limits, native_tools=native_tools,

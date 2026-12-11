@@ -23,7 +23,8 @@ DARWIN_COORDINATION_OBSERVATION_VERSION = 3
 DARWIN_COORDINATION_HOOK_VERSION = 4
 DARWIN_EDITOR_VERSION = 6
 DARWIN_EDITOR_READER_VERSION = 7
-_EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION)
+DARWIN_EDITOR_PATCH_VERSION = 8
+_EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
 SKIPPED_COORDINATION_HOOK_GUIDANCE = (
     "The operator skipped an interrupted coordination post-tool hook. Its outcome remains unknown. "
@@ -169,13 +170,20 @@ class DarwinRecording:
             editor = interactive and body["version"] in _EDITOR_VERSIONS
             if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
                 raise ValueError("Invalid recorded Darwin editor authority.")
-            if body["version"] == DARWIN_EDITOR_READER_VERSION:
+            if body["version"] == DARWIN_EDITOR_READER_VERSION or (
+                body["version"] == DARWIN_EDITOR_PATCH_VERSION and "editor_reader" in body
+            ):
                 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
 
                 if type(body.get("editor_reader")) is not int or body["editor_reader"] != EDITOR_READER_VERSION:
                     raise ValueError("Invalid recorded Darwin editor reader.")
             elif "editor_reader" in body:
                 raise ValueError("Unexpected editor reader in a Darwin recording.")
+            if body["version"] == DARWIN_EDITOR_PATCH_VERSION:
+                if body.get("editor_patch") != "buffer":
+                    raise ValueError("Invalid recorded Darwin grouped patch authority.")
+            elif "editor_patch" in body:
+                raise ValueError("Unexpected grouped patch in a Darwin recording.")
             if body["version"] == schema_version or (editor and "response_contract" in body):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
             elif "response_contract" in body:

@@ -37,9 +37,14 @@ placeholders):
 Add `--engine darwin` after `acp` in a separate agent entry. Create a new
 editor session with that entry. Darwin accepts text prompts and the
 `wairu.dev/responseSchema` extension. Before applying an approved native
-single-file change, Wairu checks that the editor buffer and disk still
-match the reviewed pre-image. Save or reconcile a conflicting buffer,
+single-file or grouped change, Wairu checks the input buffers and
+revalidates the reviewed file images on disk. Save or reconcile a conflicting buffer,
 then send `/resume` to continue the original reviewed operation.
+
+Grouped patches use one approval for the whole diff. After an
+interruption, Wairu inspects each saved file image before reporting the
+result to Darwin. Review the reported paths if only part of the patch
+landed. Resume observes the recorded operation without replaying its writes.
 
 When the editor advertises ACP file reads, Darwin can use
 `read_editor_lines` to inspect unsaved workspace text. Numbered pages
@@ -55,7 +60,7 @@ attempt. `/retry-provider TURN_ID NUMBER` authorizes one resend of the
 original request and continues the turn. Cancelling a Darwin prompt
 stops its coordinator and leaves its durable work available to resume.
 Reopen the session using the same Darwin agent entry. Use the Lite agent
-entry for images, embedded resources, grouped patches and editor-applied
+entry for images, embedded resources and editor-applied
 `--edit-handoff`.
 
 Optional launch flags: `--edit-handoff` (the editor applies and saves

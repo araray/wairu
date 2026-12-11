@@ -12,11 +12,13 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
+from wairu.plugins.patch_files import PATCH_FILES
+from wairu.sessions.batch_patch import valid_patch_proof
 from wairu.sessions.compiler_feedback import CompilerDiagnosticPrefix, compiler_error_locations, valid_compiler_locations
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION
 from wairu.sessions.darwin_tool_lineage import valid_trace_call
 from wairu.sessions.darwin_source_guidance import compiler_read_suggestions
-from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision
 from wairu.sessions.tool_outcomes import shell_exit_details, shell_result_summary, tool_failure, tool_outcome_ok
 from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
@@ -28,11 +30,28 @@ if TYPE_CHECKING:
 
 EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_failed"})
 FILE_OBSERVATION = "pending_file_observation"
-OBSERVATION_KEYS = ("pending_shell_observation", FILE_OBSERVATION, "pending_coordination_observation", READ_OBSERVATION)
+_EFFECT_OBSERVATIONS = ("pending_shell_observation", FILE_OBSERVATION, "pending_coordination_observation")
+OBSERVATION_KEYS = (*_EFFECT_OBSERVATIONS, READ_OBSERVATION)
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _RECOVERY_CONTEXT_LIMIT = 16
 _COMPILER_READ_GUIDANCE = ("Compiler output already captured. Use the focused workspace read suggestions "
                            "to inspect the current source near the diagnostic before editing.")
+_PATCH_STATES = ("before", "after", "diverged")
+
+
+def _patch_states(proof, payload):
+    """Keep the file classifications only when they match the approved manifest."""
+    files = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(files, list) or len(files) != len(proof["files"]):
+        return None
+    states = []
+    for image, result in zip(proof["files"], files, strict=True):
+        if not isinstance(result, dict) or (state := result.get("state")) not in _PATCH_STATES:
+            return None
+        if result != {**image, "state": state}:
+            return None
+        states.append(state)
+    return states
 
 
 def claim_fly_checkpoint(state_manager):
@@ -83,7 +102,7 @@ class DarwinEffectCheckpoint:
         observe_coordination_results: bool = False,
         bind_coordination_at_dispatch: bool = False,
         compiler_resolver=None, diagnostic_context_lines: int = DEFAULT_DIAGNOSTIC_CONTEXT_LINES,
-        diagnostic_prefix_bytes: int = 0,
+        diagnostic_prefix_bytes: int = 0, editor_patch=None,
     ):
         self._manager = manager
         self.workspace = str(workspace.resolve())
@@ -99,6 +118,7 @@ class DarwinEffectCheckpoint:
         self._compiler_resolver = compiler_resolver
         self._diagnostic_context_lines = diagnostic_context_lines
         self._diagnostic_prefix_bytes = diagnostic_prefix_bytes
+        self.editor_patch = editor_patch
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
@@ -141,6 +161,16 @@ class DarwinEffectCheckpoint:
                 if result is None:
                     raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
                 recorded = {**recorded, "state": "succeeded" if result["ok"] else "failed", "evidence": {}}
+            elif skip is None and (patch := recorded.get("patch_files")):
+                try:
+                    result = await asyncio.to_thread(self.editor_patch.recover, patch, self._manager.writer.journal)
+                except (CoordinatorBusy, OSError, ValueError) as exc:
+                    raise ValueError("Could not inspect the recorded patch images. Reopen the saved turn to retry.") from exc
+                states = _patch_states(patch, result)
+                if states is None:
+                    raise ValueError("Recovered patch images differ from the approved manifest.")
+                state = "succeeded" if all(image == "after" for image in states) else "failed"
+                recorded = {**recorded, "state": state, "evidence": {"patch_states": states}}
             elif skip is None and (verified := await self._observe_file_effect(recorded)) is not None:
                 recorded = verified
             else:
@@ -153,7 +183,7 @@ class DarwinEffectCheckpoint:
             self._recovered[recorded["signature"]] = recorded
         if recorded is not None or history:
             await self._save(None, history={})
-        observing = {binding["effect"] for key in OBSERVATION_KEYS
+        observing = {binding["effect"] for key in _EFFECT_OBSERVATIONS
                      if (binding := self._observation_binding(extra, key)) is not None}
         receipts = [receipt for receipt in self._recovered.values() if receipt["id"] not in observing]
         if not receipts:
@@ -165,7 +195,11 @@ class DarwinEffectCheckpoint:
             lines.append(f"{omitted} older invocations are protected from replay. The latest receipts follow.")
         for receipt in receipts[-_RECOVERY_CONTEXT_LIMIT:]:
             fields = receipt.get("evidence", {})
-            evidence = [f"{name}={value}" for name, value in fields.items() if name != "post_image_observed"]
+            evidence = [f"{name}={value}" for name, value in fields.items()
+                        if name not in {"post_image_observed", "patch_states"}]
+            if states := fields.get("patch_states"):
+                for image, state in zip(receipt["patch_files"]["files"], states, strict=True):
+                    evidence.append(f"{json.dumps(Path(image['path']).relative_to(self.workspace).as_posix())}={state}")
             if fields.get("post_image_observed"):
                 evidence.append("approved post-image observed")
                 evidence.append("file=" + json.dumps(receipt["file_edit"]["path"]))
@@ -277,6 +311,21 @@ class DarwinEffectCheckpoint:
         from llmcore.models import ToolResult
 
         action, effect = self._observation_action(binding)
+        if patch := effect.get("patch_files"):
+            if not self.observe_file_edits or effect["state"] not in {"succeeded", "failed"}:
+                raise ValueError("The saved grouped patch does not have a confirmed image observation.")
+            states = effect["evidence"]["patch_states"]
+            failed = effect["state"] == "failed"
+            feedback = {"source": "saved_patch_files", "status": "stopped" if failed else "applied", "files": [
+                {**image, "state": state} for image, state in zip(patch["files"], states, strict=True)
+            ]}
+            if failed:
+                feedback["error"] = "The interrupted patch did not reach every approved post-image."
+            return ObserveResumeCheckpoint(
+                **action.model_dump(),
+                result=ToolResult(tool_call_id=action.action.id, content=json.dumps(feedback, ensure_ascii=False),
+                                  is_error=failed),
+            )
         proof = effect.get("file_edit")
         if not self.observe_file_edits or not proof or not _confirmed_edit(effect, proof):
             raise ValueError("The saved Darwin observation does not match a confirmed local edit.")
@@ -409,7 +458,7 @@ class DarwinEffectCheckpoint:
 
     @staticmethod
     def _file_observation_fields(effect: dict, approval: dict) -> dict:
-        if not effect.get("file_edit"):
+        if not (effect.get("file_edit") or effect.get("patch_files")):
             return {}
         observation = {"effect": effect["id"], "act": approval["act"]}
         if correction := approval.get("path_correction"):
@@ -489,7 +538,7 @@ class DarwinEffectCheckpoint:
                 raise ValueError("Invalid Darwin shell feedback.")
         evidence = receipt.get("evidence", {})
         if not isinstance(evidence, dict) or evidence.keys() - {
-            "exit_code", "timed_out", "job_id", "revision", "post_image_observed", "failed_edits",
+            "exit_code", "timed_out", "job_id", "revision", "post_image_observed", "failed_edits", "patch_states",
         }:
             raise ValueError("Invalid Darwin effect evidence.")
         if (
@@ -518,6 +567,23 @@ class DarwinEffectCheckpoint:
                     or (receipt["tool"] == "edit_file") != ("failed_edits" in proof)
                     or ("failed_edits" in proof and (type(proof["failed_edits"]) is not int or proof["failed_edits"] < 0))):
                 raise ValueError("Invalid Darwin file edit proof.")
+        if "patch_files" in receipt:
+            patch = receipt["patch_files"]
+            if (self.editor_patch is None or receipt["tool"] != PATCH_FILES or not valid_patch_proof(patch)
+                    or patch["token"] != receipt["id"]
+                    or any(not Path(row["path"]).is_relative_to(self.workspace) or ".." in Path(row["path"]).parts
+                           for row in patch["files"])):
+                raise ValueError("Invalid Darwin grouped patch proof.")
+            if receipt["state"] in {"succeeded", "failed"}:
+                states = evidence.get("patch_states")
+                if (not isinstance(states, list) or len(states) != len(patch["files"])
+                        or any(state not in _PATCH_STATES for state in states)
+                        or (receipt["state"] == "succeeded") != all(state == "after" for state in states)):
+                    raise ValueError("Invalid Darwin grouped patch observations.")
+            elif "patch_states" in evidence:
+                raise ValueError("Unexpected unsettled Darwin grouped patch observations.")
+        elif "patch_states" in evidence:
+            raise ValueError("Darwin grouped patch observations require an approved patch.")
         if {"post_image_observed", "failed_edits"} & evidence.keys():
             proof = receipt.get("file_edit")
             if (evidence.get("post_image_observed") is not True or proof is None
@@ -594,7 +660,7 @@ class DarwinEffectCheckpoint:
         self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
         reviewed_shell: bool = False, trace_call: dict | None = None, council_scope: dict | None = None,
         swarm_scope: dict | None = None, swarm_routes: str | None = None,
-        file_approval: dict | None = None,
+        file_approval: dict | None = None, patch_files: list[dict] | None = None,
         coordination_action: ActResumeCheckpoint | None = None,
         coordination_snapshot: dict | None = None, coordination_post_hook: str | None = None,
     ) -> dict:
@@ -624,6 +690,8 @@ class DarwinEffectCheckpoint:
         if reviewed_shell:
             receipt["reviewed_shell"] = True
             receipt["shell_command"] = contract_digest({"command": arguments["command"]})
+        if patch_files is not None:
+            receipt["patch_files"] = {"files": patch_files, "token": receipt["id"]}
         if review is not None and review.proposed_text is not None and review.revision != review.proposed_revision:
             path = Path(review.path)
             relative = str(path.relative_to(self.workspace)) if path.is_relative_to(self.workspace) else None
@@ -650,6 +718,9 @@ class DarwinEffectCheckpoint:
         await self._save(receipt, history=history, closes_approval=closes_approval, fields=fields)
         return receipt
 
+    async def commit_editor_patch(self, receipt: dict, plan):
+        return await self.editor_patch.commit(plan, receipt["patch_files"]["token"], self._manager.writer.journal)
+
     def compiler_prefix_capture(self) -> CompilerDiagnosticPrefix | None:
         if self._compiler_resolver is not None and self._safe_shell_text is not None and self._diagnostic_prefix_bytes:
             return CompilerDiagnosticPrefix(self._diagnostic_prefix_bytes)
@@ -675,7 +746,13 @@ class DarwinEffectCheckpoint:
             evidence["job_id"] = job_id
         if isinstance(payload, dict) and _REVISION.fullmatch(str(payload.get("revision", ""))):
             evidence["revision"] = payload["revision"]
-        if shell.get("state") == "detached":
+        if patch := receipt.get("patch_files"):
+            states = _patch_states(patch, payload)
+            state = "unknown"
+            if states is not None:
+                evidence["patch_states"] = states
+                state = "succeeded" if all(image == "after" for image in states) else "failed"
+        elif shell.get("state") == "detached":
             state = "detached"
         elif tool_outcome_ok(receipt["tool"], execution):
             state = "succeeded"

@@ -2571,6 +2571,152 @@ main()
         assert turn.opening["editor_reader"] == 1 and turn.completed["response"] == final
 
 
+@pytest.mark.parametrize("cut", [None, "first.py", "second.py"], ids=["complete", "partial-cut", "full-cut"])
+async def test_acp_darwin_recovers_one_reviewed_grouped_patch(tmp_path, cut):
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.patch_undo import PatchUndo
+
+    project = tmp_path / "project"
+    project.mkdir()
+    first, second = project / "first.py", project / "second.py"
+    for source in (first, second):
+        source.write_text("VALUE = 1\n")
+    first.chmod(0o640)
+    second.chmod(0o750)
+    arguments = {"files": [{
+        "path": source.name, "expected_revision": byte_revision(source.read_bytes()),
+        "edits": [{"old": "VALUE = 1", "new": "VALUE = 2"}],
+    } for source in (first, second)]}
+    marker = tmp_path / "patch-installed"
+    proposal_count = 0
+    feedback = []
+    partial = cut == first.name
+    final = "The patch stopped after the first file." if partial else "Both reviewed edits are present."
+    fixture = Script()
+
+    def answer(body):
+        nonlocal proposal_count
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Apply the reviewed patch.\n2. Report which images are present."
+        if not proposal_count:
+            assert "patch_files" in {item["function"]["name"] for item in body["tools"]}
+            proposal_count += 1
+            return "grouped-edit", "patch_files", arguments
+        feedback.append(messages)
+        return f"Final Answer: {final}"
+
+    class PatchClient(EditorClient):
+        async def request_permission(self, session_id, tool_call, options, **kwargs):
+            assert tool_call.title == "patch_files" and tool_call.kind == "edit"
+            assert [item.path for item in tool_call.locations] == [str(first), str(second)]
+            diff = tool_call.content[0].content.text
+            assert diff.count("+VALUE = 2") == 2
+            return await super().request_permission(session_id, tool_call, options, **kwargs)
+
+        async def read_text_file(self, session_id, path, **kwargs):
+            assert path in (str(first), str(second))
+            self.buffer_reads.append(path)
+            return {"content": "VALUE = 'unsaved'\n" if self.dirty and path == str(second) else Path(path).read_text()}
+
+    fixture.answer = answer
+    with replacement.serve(fixture) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        args = ("--config", str(profile), "acp", "--engine", "darwin")
+        launcher = str(Path(sys.executable).with_name("wairu"))
+
+        def launch(client, prefix=(launcher,)):
+            return acp.spawn_agent_process(client, *prefix, *args, cwd=project, env=env, use_unstable_protocol=True)
+
+        async def initialize(connection):
+            caps = schema.ClientCapabilities(fs=schema.FileSystemCapabilities(read_text_file=True))
+            init = await asyncio.wait_for(connection.initialize(protocol_version=1, client_capabilities=caps), 25)
+            assert init.agent_capabilities.field_meta["wairu.dev/engine"] == "darwin"
+
+        async def reopen(connection):
+            await initialize(connection)
+            return await connection.load_session(session_id=session.session_id, cwd=str(project), mcp_servers=[])
+
+        dirty = PatchClient(project, dirty=True)
+        async with launch(dirty) as (connection, _):
+            await initialize(connection)
+            session = await connection.new_session(cwd=str(project), mcp_servers=[])
+            parked = await _prompt(connection, session.session_id, "Apply both reviewed edits.", timeout=45)
+        status = parked.field_meta["wairu.dev/darwinRecovery"]
+        assert status["pending_approval"] == {"tool": "patch_files", "decision": "approved"}
+        assert "second.py: Editor buffer differs" in _messages(dirty, "agent_message_chunk")
+        assert dirty.buffer_reads == [str(first), str(second)] and len(dirty.permissions) == 1
+        assert first.read_text() == second.read_text() == "VALUE = 1\n"
+        assert not list(project.glob(".wairu-patch-*"))
+
+        editor = PatchClient(project)
+        if cut is None:
+            async with launch(editor) as (connection, _):
+                await reopen(connection)
+                result = await _prompt(connection, session.session_id, "/resume", timeout=60)
+        else:
+            entry = f"""
+import time
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.plugins.patch_files import _Target
+
+install = _Target.install
+def cut_after_install(self, *args, **kwargs):
+    install(self, *args, **kwargs)
+    if self.path.name == {cut!r}:
+        Path({str(marker)!r}).touch()
+        time.sleep(120)
+
+_Target.install = cut_after_install
+main()
+"""
+            async with launch(editor, (sys.executable, "-B", "-c", entry)) as (connection, process):
+                await reopen(connection)
+                work = asyncio.create_task(_prompt(connection, session.session_id, "/resume", timeout=90))
+                try:
+                    async with asyncio.timeout(50):
+                        while not marker.is_file():
+                            assert not work.done(), work.exception()
+                            await asyncio.sleep(0.05)
+                    process.kill()
+                    await process.wait()
+                finally:
+                    work.cancel()
+                    await asyncio.gather(work, return_exceptions=True)
+            assert first.read_text() == "VALUE = 2\n"
+            assert second.read_text() == ("VALUE = 1\n" if partial else "VALUE = 2\n")
+            installed_times = [path.stat().st_mtime_ns for path in (first, second)]
+            recovered = PatchClient(project)
+            async with launch(recovered) as (connection, _):
+                loaded = await reopen(connection)
+                assert loaded.field_meta["wairu.dev/darwinRecovery"]["pending_file_observation"]["tool"] == "patch_files"
+                result = await _prompt(connection, session.session_id, "/resume", timeout=60)
+            assert recovered.permissions == [] and recovered.buffer_reads == []
+            assert any("saved_patch_files" in message for message in feedback)
+            assert [path.stat().st_mtime_ns for path in (first, second)] == installed_times
+        assert result.stop_reason == "end_turn" and result.field_meta["wairu.dev/turnId"] == status["turn_id"]
+        assert editor.permissions == [] and editor.buffer_reads == [str(first), str(second)]
+        assert proposal_count == 1 and not fixture.failures and any("Executed patch_files" in text for text in feedback)
+        assert first.read_text() == "VALUE = 2\n"
+        assert second.read_text() == ("VALUE = 1\n" if partial else "VALUE = 2\n")
+        assert [stat.S_IMODE(path.stat().st_mode) for path in (first, second)] == [0o640, 0o750]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        turn = find_darwin_recording(status["turn_id"], journal=journal, workspace=str(project), include_interactive=True)
+        turn.load()
+        assert turn.opening["editor_patch"] == "buffer" and turn.completed["response"] == final
+        [effect] = [row for row in turn.native_effects.values() if row["tool"] == "patch_files"]
+        assert effect["state"] == ("failed" if partial else "succeeded")
+        assert effect["recovered"] == (cut is not None)
+        assert PatchUndo(journal, project).latest()[0] == effect["id"]
+        assert not list(project.glob(".wairu-patch-*"))
+
+
 async def test_acp_companion_prompt_requires_opt_in_and_accepts_bare_resume(workspace):
     client = EditorClient(workspace)
     async with _connection(workspace, client) as (connection, _):

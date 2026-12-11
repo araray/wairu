@@ -1306,7 +1306,7 @@ def build_darwin_tool_handler(
     metadata = darwin_tool_metadata(tool_def)
     native_edit = local_edit(tool_def)
     source_read = is_observation_reader(tool_def)
-    native_batch = name == PATCH_FILES and tool_def.execution_target != "remote" and bound_patch(tool_def) is not None
+    batch = bound_patch(tool_def) if name == PATCH_FILES and tool_def.execution_target != "remote" else None
     resolve_edit_path = None
     if native_edit and name in ("patch_file", "edit_file"):
         resolve_edit_path = partial(implementation.__self__._resolve, write=True)
@@ -1442,6 +1442,7 @@ def build_darwin_tool_handler(
         # 4. Approval — the final gate on the EXACT call about to execute.
         execution_arguments = arguments
         preview = None
+        patch_plan = None
         active = _host_tool_outcome.get()
         if active is not None and active.name != name:
             active = None
@@ -1464,7 +1465,17 @@ def build_darwin_tool_handler(
                 if reviewed != arguments:
                     raise PermissionError(f"Tool '{name}' arguments changed during approval")
                 if preview is not None:
-                    execution_arguments = await _bind_reviewed_edit(tool_def, arguments, preview)
+                    if batch is not None and effects is not None and effects.editor_patch is batch:
+                        if not approvals or (approvals.pending or {}).get("decision") != "approved":
+                            raise PermissionError("The grouped patch requires an exact recorded editor approval.")
+                        try:
+                            patch_plan, current = await asyncio.to_thread(batch.prepare, arguments)
+                        except (OSError, ValueError) as exc:
+                            raise DarwinStop("approval_changed", "The approved patch targets changed.") from exc
+                        if (preview.files, preview.diff) != (current.files, current.diff):
+                            raise DarwinStop("approval_changed", "The approved patch targets changed.")
+                    else:
+                        execution_arguments = await _bind_reviewed_edit(tool_def, arguments, preview)
             except PermissionError:
                 if active is not None:
                     active.event("approval.denied")
@@ -1499,7 +1510,7 @@ def build_darwin_tool_handler(
             if approvals is not None:
                 shell_cwd = approvals.shell_dispatch_cwd(tool_def, arguments)
                 pending = approvals.pending or {}
-                if (native_edit and effects.observe_file_edits and preview is not None
+                if ((native_edit or patch_plan is not None) and effects.observe_file_edits and preview is not None
                         and pending.get("kind") == "file" and pending.get("decision") in ("waiting", "approved")):
                     file_approval = pending
                 if source is not None and effects.observe_coordination_results:
@@ -1519,6 +1530,7 @@ def build_darwin_tool_handler(
                 **({"reviewed_shell": True} if shell_cwd is not None else {}),
                 **({"trace_call": link} if link is not None else {}),
                 **({"file_approval": file_approval} if file_approval is not None and not has_post_hook else {}),
+                **({"patch_files": preview.files} if patch_plan is not None else {}),
                 **({"council_scope": coordination_scope} if private_council is not None else {}),
                 **({"swarm_scope": coordination_scope, "swarm_routes": swarm_routes} if swarm is not None else {}),
                 **({"coordination_action": coordination_action, "coordination_snapshot": coordination_snapshot,
@@ -1580,6 +1592,9 @@ def build_darwin_tool_handler(
                         if cwd_token is not None:
                             shell_execution_cwd.reset(cwd_token)
                         shell_exit_receipt.reset(token)
+                elif patch_plan is not None:
+                    payload = await effects.commit_editor_patch(receipt, patch_plan)
+                    result = {"success": True, "result": payload}
                 else:
                     result = await execute_tool(tool_def, execution_arguments)
             if receipt is not None:
@@ -1599,8 +1614,7 @@ def build_darwin_tool_handler(
             if isinstance(structured, dict):
                 structured["edit_path_resolution"] = {"requested_path": path, "path": edit_path}
         if returned and isinstance(structured, dict) and (
-            (native_edit and isinstance(structured.get("revision"), str))
-            or (native_batch and structured.get("status") == "applied")
+            (native_edit and isinstance(structured.get("revision"), str)) or batch is not None
         ):
             invalidate_reads = getattr(_workspace_state.get(), "invalidate_workspace_reads", None)
             if callable(invalidate_reads):
