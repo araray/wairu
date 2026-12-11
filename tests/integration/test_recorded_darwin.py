@@ -795,7 +795,8 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
     assert "verify.py" not in watched.stdout and "The verifier ran." not in watched.stdout
 
 
-def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path):
+@pytest.mark.parametrize("masked_go", [False, True], ids=["nonzero", "masked-go"])
+def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_go):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     target = workspace / "candidate.txt"
@@ -803,13 +804,15 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path):
     ledger = tmp_path / "invocations"
     barrier = tmp_path / "native-exit"
     secret_marker = "sk-fixtureOnlyNeverSendThisText"
+    failed_exit = 0 if masked_go else 7
     (tmp_path / "verify.py").write_text(
         "from pathlib import Path\n"
         "value = Path('candidate.txt').read_text().strip()\n"
         f"with Path({str(ledger)!r}).open('a') as log: print(value, file=log)\n"
         "if value != 'AFTER':\n"
         f"    print('Set candidate to AFTER. token={secret_marker}')\n"
-        "    raise SystemExit(7)\n"
+        + ("    print('FAIL\\texample.org/fixture\\t0.004s\\nFAIL')\n" if masked_go else "")
+        + f"    raise SystemExit({failed_exit})\n"
     )
     provider = Script()
 
@@ -821,6 +824,8 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path):
             return "read", "read_file_lines", {"path": target.name, "offset": 1, "limit": 1}
         if target.read_text() == "BEFORE\n":
             assert "Set candidate to AFTER. token=[REDACTED]" in messages and secret_marker not in messages
+            if masked_go:
+                assert "go_test" in messages and "inconsistent" in messages
             return "edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
         return "Final Answer: Repaired the candidate."
 
@@ -842,7 +847,11 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path):
 
     payload = json.loads(recovered.stdout)
     assert payload["response"] == "Repaired the candidate."
-    assert payload["required_check"]["checkpoint"]["exit_code"] == 7
+    checkpoint = payload["required_check"]["checkpoint"]
+    assert checkpoint["exit_code"] == failed_exit
+    assert checkpoint["status"] == ("inconsistent" if masked_go else "failed")
     assert payload["required_check"]["status"] == "passed"
-    assert [row["exit_code"] for row in payload["tool_calls"] if row["name"] == "run_command"] == [7, 0]
+    checks = [row for row in payload["tool_calls"] if row["name"] == "run_command"]
+    assert [row["exit_code"] for row in checks] == [failed_exit, 0]
+    assert [row["ok"] for row in checks] == [False, True]
     assert target.read_text() == "AFTER\n" and ledger.read_text() == "BEFORE\nAFTER\n"
