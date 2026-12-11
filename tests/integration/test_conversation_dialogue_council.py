@@ -18,15 +18,24 @@ from wairu.sessions.spending import BudgetLedger
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["live", "reopen", "darwin-to-lite", "excerpt-reopen"])
+@pytest.mark.parametrize("scenario", ["live", "reopen", "darwin-to-lite", "excerpt-reopen", "mixed-reopen"])
 async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(tmp_path, monkeypatch, capsys, scenario):
     workspace = tmp_path / "repo"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
     earlier = "Record the rollout choice."
     source_text = "The previous decision used rollout λ-19."
-    excerpt = scenario == "excerpt-reopen"
-    excluded = "Unrelated note outside the grant. " * 70
+    mixed = scenario == "mixed-reopen"
+    excerpt = scenario in {"excerpt-reopen", "mixed-reopen"}
+    rule_text = "Repository rule R-209 requires a rollback check."
+    if mixed:
+        fixture.git(workspace, "init", "-q")
+        (workspace / "rules.txt").write_text(rule_text + "\n")
+        fixture.git(workspace, "add", "rules.txt")
+        fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "Save candidate rule")
+    excluded = "Unrelated note outside the grant. " * (90 if mixed else 70)
+    source_bytes = 2400 if mixed else 1600
     saved_answer = f"{source_text}\n{excluded}" if excerpt else source_text
     prompt = "Ask the Council to check the earlier decision."
     question = "What evidence can be verified about the rollout?"
@@ -55,7 +64,12 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
         assert excluded not in json.dumps(brief, ensure_ascii=False)
         citation = None
         if passages:
-            [passage] = passages
+            [passage] = [row for row in passages if row.get("origin") == "dialogue"]
+            if mixed:
+                [repository] = [row for row in passages if row is not passage]
+                assert repository["lines"] == [{"line": 1, "text": rule_text}]
+            else:
+                assert len(passages) == 1
             [line] = [row["line"] for row in passage["lines"] if row["text"] == source_text]
             assert passage["origin"] == "dialogue"
             assert passage["untrusted_content"] and "conversation_sha256" not in passage["dialogue"]
@@ -93,7 +107,7 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
                        '[agents.convergence]\nrequire_final_answer=true\n'
                        '[wairu.darwin]\nrepl_record_turns=true\nrepl_history_turns=0\n'
                        + ('[wairu.history]\nlookup_bytes=1024\n'
-                          '[wairu.coordination]\ncouncil_tool_source_bytes=1600\n' if excerpt else '')
+                          f'[wairu.coordination]\ncouncil_tool_source_bytes={source_bytes}\n' if excerpt else '')
                        + '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
                        '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
                        f'seats=["reader=deepseek:{fixture.MODEL}","observer=deepseek:{fixture.MODEL}"]\n')
@@ -131,18 +145,19 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
                 selector += ":5-5"
                 assert f"Council source · {selector}" in shown
                 assert source_text in shown and "Unrelated note" not in shown
-            notice = await council_tool_command(source_session, [*options, f"reader={selector}"])
+            citations = ["--cite", "reader=rules.txt:1-1"] if mixed else []
+            notice = await council_tool_command(source_session, [*options, f"reader={selector}", *citations])
             assert "Conversation evidence pinned" in notice
             approval = source_session._agent_council.review_arguments({"question": question, "deliverables": ["Check"]})
             assert "observer" not in approval["source_grants"]
-            [grant] = approval["source_grants"]["reader"]
+            [grant] = [row for row in approval["source_grants"]["reader"] if "turn_id" in row]
             assert (grant["turn_id"], grant["closing_sequence"]) == (turn, sequence)
             assert "text" not in grant
             if excerpt:
                 assert (grant["first_exchange_line"], grant["last_exchange_line"]) == (5, 5)
             prompts = AsyncMock(return_value="y")
             monkeypatch.setattr(source_session._prompt_session, "prompt_async", prompts)
-            if scenario in {"reopen", "excerpt-reopen"}:
+            if scenario in {"reopen", "excerpt-reopen", "mixed-reopen"}:
                 class Interrupted(BaseException):
                     pass
 
@@ -173,6 +188,9 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
                     pytest.fail("Council recovery must use its pinned exchange")
 
                 monkeypatch.setattr("wairu.sessions.council_dialogue.read_dialogue", reject_new_source_scan)
+                if mixed:
+                    (workspace / "rules.txt").write_text("A newer uncommitted statement.\n")
+                    monkeypatch.setattr("wairu.sessions.council_sources.freeze_evidence", reject_new_source_scan)
                 await source_session.process_input(f"/council resume {child}")
                 await source_session.process_input("/resume-turn")
                 selection = source_session.session_selection
@@ -188,8 +206,11 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             else:
                 await source_session.process_input(prompt)
             assert source_session.get_transcript()[-1]["content"] == "The Council finished the review."
-            assert not provider.failures and sorted(map(len, briefs)) == [0, 1]
-            [scope] = result["source_coverage"]["ranges"]
+            assert not provider.failures and sorted(map(len, briefs)) == [0, 2 if mixed else 1]
+            ranges = result["source_coverage"]["ranges"]
+            [scope] = [row for row in ranges if "turn_id" in row]
+            if mixed:
+                assert {row["origin"] for row in ranges} == {"dialogue", "git"}
             assert (scope["turn_id"], scope["closing_sequence"], scope["engine"]) == (turn, sequence, earlier_engine)
             if excerpt:
                 [cited] = [row["source_citation"] for row in result["role_findings"] if row.get("source_citation")]

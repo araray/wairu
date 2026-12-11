@@ -20,13 +20,14 @@ from wairu.sessions.council_consultation import require_consultation_packet
 from wairu.sessions.council_memo import read_council_memo
 from wairu.sessions.council_polls import prepare_poll
 from wairu.sessions.council_research import research_entries
+from wairu.sessions.darwin_dialogue import read_dialogue
 from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_timeline import read_swarm_research_findings
 
 
 class ConversationModel:
-    def __init__(self, finding=False, swarm=False):
+    def __init__(self, finding=False, swarm=False, dialogue=False):
         self.lock = Lock()
         self.failures, self.requests = [], []
         self.reader_args = {}
@@ -34,6 +35,7 @@ class ConversationModel:
         self.consultation = None
         self.finding = finding
         self.swarm = swarm
+        self.dialogue = dialogue
         self.batch_id = None
 
     def answer(self, body):
@@ -53,6 +55,12 @@ class ConversationModel:
             [line] = entry["lines"]
             self.vote_sources.append(entry["origin"])
             if entry["origin"] == "research":
+                if self.dialogue:
+                    dialogue = other.pop()
+                    assert dialogue["origin"] == "dialogue" and dialogue["untrusted_content"]
+                    assert dialogue["lines"] == [{"line": 1, "text": "I read the archived source."}]
+                    assert "conversation_sha256" not in dialogue["dialogue"]
+                    assert "source_commit" not in brief
                 assert entry["untrusted_content"]
                 if self.finding:
                     assert [(row["research"]["claim"]["stance"], row["lines"][0]["text"])
@@ -67,6 +75,7 @@ class ConversationModel:
             else:
                 assert not other
                 assert entry["origin"] == "git" and line["text"] == "Local migration check."
+                assert "dialogue_source_policy" not in brief
                 assert "λ café." not in json.dumps(brief, ensure_ascii=False)
                 assert not any(text in json.dumps(brief) for text in CLAIM_QUOTES.values())
             return json.dumps({"findings": {"Check": {
@@ -97,9 +106,10 @@ class ConversationModel:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["passage", "finding", "swarm"])
+@pytest.mark.parametrize("source", ["passage", "finding", "swarm", "swarm-and-dialogue"])
 async def test_same_conversation_research_is_available_to_private_council(tmp_path, monkeypatch, capsys, source):
-    finding, swarm = source != "passage", source == "swarm"
+    dialogue = source == "swarm-and-dialogue"
+    finding, swarm = source != "passage", source in {"swarm", "swarm-and-dialogue"}
     workspace = tmp_path / "repo"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
@@ -109,7 +119,7 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
     fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "commit", "-qm", "Record local migration check")
     host_store = tmp_path / "host-store"
-    model = ConversationModel(finding, swarm)
+    model = ConversationModel(finding, swarm, dialogue)
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         for key, value in env.items():
@@ -212,15 +222,25 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
                     research_entries([selector], ["reader"], config, conversation=session.session_id)
 
             budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
+            dialogue_options = []
+            if dialogue:
+                [exchange] = read_dialogue(journal, str(workspace), session.session_id, limit=1,
+                                           all_native_sessions=True)
+                locator = f"{exchange['turn_id']}@{exchange['sequence']}:5-5"
+                dialogue_options = ["--cite-dialogue", f"reader={locator}"]
             activated = await council_tool_command(
                 session, ["on", "release", "--budget", budget, "--consultation", "--require-source-citations",
-                          "--cite-receipt", selector, "--cite", "observer=rules.txt:1-1"],
+                          "--cite-receipt", selector, "--cite", "observer=rules.txt:1-1", *dialogue_options],
             )
             assert "Archived web evidence pinned" in activated
             approval = session._agent_council.review_arguments(
                 {"question": "Which details support the migration?", "deliverables": ["Check"]},
             )
             reviews = approval["source_grants"]["reader"]
+            if dialogue:
+                history = reviews.pop()
+                assert history["first_exchange_line"] == history["last_exchange_line"] == 5
+                assert not ({"text", "conversation_sha256"} & history.keys())
             assert len(reviews) == (2 if finding else 1)
             assert all(review["receipt_scope"] == "conversation" and "text" not in review for review in reviews)
             if finding:
@@ -241,6 +261,10 @@ async def test_same_conversation_research_is_available_to_private_council(tmp_pa
             await session.process_input("Ask the private Council to verify the migration.")
             assert session.get_transcript()[-1]["content"] == "Both reviewers checked the migration."
             assert set(model.vote_sources) == {"research", "git"} and len(model.vote_sources) == 2
+            if dialogue:
+                summary = model.consultation["source_coverage"]
+                assert summary["dialogue_sources"] is True
+                assert {row["origin"] for row in summary["ranges"]} == {"dialogue", "research", "git"}
             assert not model.failures
             child = model.consultation["council_id"]
             memo = read_council_memo(journal, str(workspace), child)

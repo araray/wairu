@@ -417,7 +417,7 @@ def granted_draft_patch(packet, allowed):
     if draft is None:
         return None
     patch_keys = draft.get("patch_scopes", packet["entries"])
-    return next((key for key in allowed if key in patch_keys), None)
+    return next((key for key in allowed if key in patch_keys and packet["entries"][key].get("origin") != "dialogue"), None)
 
 
 def draft_passage_scope(draft, entry_id):

@@ -3,7 +3,7 @@
 import re
 from itertools import chain, islice, zip_longest
 
-from wairu.sessions.council_dialogue import dialogue_reference
+from wairu.sessions.council_dialogue import DIALOGUE_BASE_SHA256, dialogue_reference
 from wairu.sessions.council_research import (
     RESEARCH_SCHEMA,
     conversation_research_digest,
@@ -37,13 +37,16 @@ class FindingCitationRequired(ValueError):
 
 
 def require_consultation_packet(packet, digest, seats=None, *, require_source_citations=False, conversation=None):
-    from wairu.sessions.council_dialogue import DIALOGUE_SCHEMA, verify_dialogue_entries
+    from wairu.sessions.council_dialogue import DIALOGUE_SCHEMA, dialogue_base_packet, verify_dialogue_entries
     from wairu.sessions.council_sources import GIT_SCHEMA, WORKSPACE_SCHEMA, verify_research_packet
     from wairu.sessions.council_swarm_draft import DRAFT_SCHEMAS, require_foreground_draft_packet
     from wairu.sessions.journal import contract_digest
 
     fields = {"schema", "commit", "order", "entries", "seats", "sha256"}
     schema = packet.get("schema") if isinstance(packet, dict) else None
+    combined = isinstance(packet, dict) and DIALOGUE_BASE_SHA256 in packet
+    if combined:
+        fields.add(DIALOGUE_BASE_SHA256)
     if schema == WORKSPACE_SCHEMA:
         fields.add("code_receipts")
     if schema in DRAFT_SCHEMAS:
@@ -54,8 +57,6 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
             or packet.keys() != fields or digest != packet["sha256"]
             or digest != contract_digest({key: value for key, value in packet.items() if key != "sha256"})):
         raise ValueError("The private Council source packet changed or has an unsupported scope")
-    if (protocol := research_protocol(packet)) is not None:
-        verify_research_packet(packet, protocol)
     workspace = packet["schema"] == WORKSPACE_SCHEMA
     if (workspace and packet["commit"] is not None) or (packet["schema"] == GIT_SCHEMA and (
         not isinstance(packet["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", packet["commit"])
@@ -73,14 +74,6 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
     for entry in entries.values():
         if not isinstance(entry, dict) or (require_source_citations and not isinstance(entry.get("text"), str)):
             raise ValueError("Invalid entry in the private Council source packet")
-        if entry.get("origin") == "research":
-            if protocol is None:
-                raise ValueError("Archive passages need a recorded research grant")
-            if scope := entry["research"].get("conversation_sha256"):
-                if not conversation or scope != conversation_research_digest(conversation):
-                    raise ValueError("A research receipt belongs to a different private Council conversation.")
-        if entry.get("origin") == "dialogue" and schema != DIALOGUE_SCHEMA:
-            raise ValueError("Conversation passages require a recorded dialogue grant.")
         if {"first_line", "last_line"} & entry.keys() and (
             type(entry.get("first_line")) is not int or type(entry.get("last_line")) is not int
             or not 0 < entry["first_line"] <= entry["last_line"]
@@ -88,12 +81,33 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
             or entry["last_line"] - entry["first_line"] + 1 != len(entry["text"].splitlines())
         ):
             raise ValueError("Invalid line range in the private Council source packet")
-    if workspace:
-        _verify_workspace_ranked_grants(packet)
-    if schema in DRAFT_SCHEMAS:
-        require_foreground_draft_packet(packet, conversation)
-    if schema == DIALOGUE_SCHEMA:
-        verify_dialogue_entries(packet, conversation)
+    dialogue = {key: entry for key, entry in entries.items() if entry.get("origin") == "dialogue"}
+    if combined:
+        if schema == DIALOGUE_SCHEMA or not dialogue or len(dialogue) == len(entries):
+            raise ValueError("Combined evidence needs both dialogue and another source.")
+        base = dialogue_base_packet(packet)
+        require_consultation_packet(base, base["sha256"], grants.keys(), conversation=conversation)
+        verify_dialogue_entries(dialogue, conversation)
+    elif schema == DIALOGUE_SCHEMA:
+        if len(dialogue) != len(entries) or packet["commit"] is not None:
+            raise ValueError("Invalid private Council dialogue revision scope.")
+        verify_dialogue_entries(dialogue, conversation)
+    else:
+        if dialogue:
+            raise ValueError("Conversation passages require a recorded dialogue grant.")
+        if (protocol := research_protocol(packet)) is not None:
+            verify_research_packet(packet, protocol)
+        for entry in entries.values():
+            if entry.get("origin") == "research":
+                if protocol is None:
+                    raise ValueError("Archive passages need a recorded research grant")
+                if scope := entry["research"].get("conversation_sha256"):
+                    if not conversation or scope != conversation_research_digest(conversation):
+                        raise ValueError("A research receipt belongs to a different private Council conversation.")
+        if workspace:
+            _verify_workspace_ranked_grants(packet)
+        if schema in DRAFT_SCHEMAS:
+            require_foreground_draft_packet(packet, conversation)
     if require_source_citations:
         from wairu.sessions.council_sources import citation_line_fields
 
@@ -523,6 +537,7 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
     ) if parent_evidence_bytes else ""
     archive_only = packet.get("schema") == RESEARCH_SCHEMA
     from wairu.sessions.council_dialogue import DIALOGUE_SCHEMA
+    from wairu.sessions.council_sources import source_origin
     from wairu.sessions.council_swarm_draft import (
         DRAFT_SCHEMAS,
         MIXED_DRAFT_SCHEMA,
@@ -532,6 +547,7 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
     draft = packet["draft"] if packet.get("schema") in DRAFT_SCHEMAS else None
     mixed_draft = packet["schema"] == MIXED_DRAFT_SCHEMA
     dialogue = packet["schema"] == DIALOGUE_SCHEMA
+    mixed_dialogue = DIALOGUE_BASE_SHA256 in packet
     if dialogue:
         basis = {"basis": "selected_conversation_exchanges"}
     elif packet.get("research"):
@@ -546,6 +562,8 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
         basis = {"basis": "selected_research_passages"}
     else:
         basis = {"basis": "selected_git_ranges"} if packet["commit"] else {"basis": "selected_workspace_ranges"}
+    if mixed_dialogue:
+        basis.update(basis="selected_mixed_ranges", dialogue_sources=True)
     scope_guidance = "" if archive_only or dialogue else (
         "Selected excerpts cannot establish that a check is absent from the rest of a file. "
         "Verify such claims in the workspace or state that the absence is unverified."
@@ -569,12 +587,20 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
             location_guidance += "When present, exchange_line identifies the line in the original exchange. "
     else:
         location_guidance = "Use file_line with the matching range path, seat and round. Excerpt_line is local to the range. "
+    if mixed_dialogue:
+        location_guidance += (
+            "Match each dialogue excerpt to its recorded turn and closing sequence. "
+            "When present, exchange_line identifies the line in the original exchange. "
+        )
     ranges = []
     for key, number in range_ids.items():
-        row = {"range_id": number, **source_range(packet["entries"][key])}
+        entry = packet["entries"][key]
+        row = {"range_id": number, **source_range(entry)}
+        if mixed_dialogue:
+            row["origin"] = source_origin(entry)
         if draft:
             row.update(draft_passage_scope(draft, key))
-        if mixed_draft:
+        if mixed_draft and entry.get("origin") != "dialogue":
             row["source_kind"] = "verified_patch" if key in draft["patch_scopes"] else "committed_file"
         ranges.append(row)
     return {

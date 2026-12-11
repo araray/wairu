@@ -238,12 +238,15 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         if memo.get("stop_reason") in COUNCIL_STOP_TEXT:
             report["stop_reason"] = memo["stop_reason"]
         if packet and (draft := packet.get("draft")):
+            from wairu.sessions.council_dialogue import dialogue_base_packet
+
+            draft_packet = dialogue_base_packet(packet)
             report["recorded_swarm_draft"] = {key: value for key, value in draft.items() if key != "conversation_sha256"}
             if "patch_scopes" in draft:
-                report["recorded_swarm_draft"]["seat_grants"] = packet["seats"]
+                report["recorded_swarm_draft"]["seat_grants"] = draft_packet["seats"]
                 supporting = {
                     key: {field: entry[field] for field in ("source", "revision", "first_line", "last_line", "content_sha256")}
-                    for key, entry in packet["entries"].items() if key not in draft["patch_scopes"]
+                    for key, entry in draft_packet["entries"].items() if key not in draft["patch_scopes"]
                 }
                 if supporting:
                     report["recorded_swarm_draft"]["supporting_passages"] = supporting

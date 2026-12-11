@@ -14,6 +14,7 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.saved_commands import approval_evidence_allowed
 
 DIALOGUE_SCHEMA = "wairu.council.dialogue-passages.v1"
+DIALOGUE_BASE_SHA256 = "dialogue_base_sha256"
 _SELECTOR = re.compile(r"([\w.-]+)=([0-9a-fA-F-]{32,36})@([1-9][0-9]{0,17})(?::([^:]+))?")
 _RANGE_FIELDS = ("first_exchange_line", "last_exchange_line")
 
@@ -84,12 +85,40 @@ def freeze_dialogue_sources(journal, workspace: str, conversation: str, specs: l
     return _packet(None, list(entries), entries, grants, schema=DIALOGUE_SCHEMA)
 
 
-def verify_dialogue_entries(packet: dict, conversation: str | None) -> None:
-    if packet["commit"] is not None or not conversation:
+def combine_dialogue_sources(base: dict, dialogue: dict) -> dict:
+    from wairu.sessions.council_sources import _seal_packet
+
+    if base["entries"].keys() & dialogue["entries"].keys() or base["seats"].keys() != dialogue["seats"].keys():
+        raise ValueError("Council evidence must have distinct passages for the same roster.")
+    return _seal_packet({
+        **{key: value for key, value in base.items() if key != "sha256"},
+        DIALOGUE_BASE_SHA256: base["sha256"],
+        "order": [*base["order"], *dialogue["order"]],
+        "entries": {**base["entries"], **dialogue["entries"]},
+        "seats": {seat: [*ids, *dialogue["seats"][seat]] for seat, ids in base["seats"].items()},
+    })
+
+
+def dialogue_base_packet(packet: dict) -> dict:
+    """Recover the original packet without copying passage text into a second journal field."""
+    if DIALOGUE_BASE_SHA256 not in packet:
+        return packet
+    base = {key: entry for key, entry in packet["entries"].items() if entry.get("origin") != "dialogue"}
+    return {
+        **{key: value for key, value in packet.items() if key != DIALOGUE_BASE_SHA256},
+        "sha256": packet[DIALOGUE_BASE_SHA256],
+        "entries": base,
+        "order": [key for key in packet["order"] if key in base],
+        "seats": {seat: [key for key in ids if key in base] for seat, ids in packet["seats"].items()},
+    }
+
+
+def verify_dialogue_entries(entries: dict, conversation: str | None) -> None:
+    if not entries or not conversation:
         raise ValueError("Conversation evidence requires a recorded private Council conversation.")
     scope = contract_digest({"conversation": conversation})
     required = {"turn_id", "closing_sequence", "engine", "conversation_sha256"}
-    for key, entry in packet["entries"].items():
+    for key, entry in entries.items():
         proof = entry.get("dialogue")
         if not isinstance(proof, dict) or proof.keys() not in (required, required.union(_RANGE_FIELDS)):
             raise ValueError("The private Council dialogue source proof is invalid.")

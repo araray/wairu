@@ -246,6 +246,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     consent = "automatic within this named budget" if automatic else "approve each consultation"
     source_note = ""
     if packet:
+        from wairu.sessions.council_dialogue import DIALOGUE_BASE_SHA256
+
         if limits["council_tool_draft_receipts"]:
             source_note = f" Verified Swarm draft pinned in packet {packet['sha256'][:12]}."
             if limits["council_tool_draft_repair_only"]:
@@ -262,6 +264,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             source_note = f" Committed sources pinned at {packet['commit'][:12]}."
         else:
             source_note = f" Workspace search evidence pinned at {packet['sha256'][:12]}."
+        if DIALOGUE_BASE_SHA256 in packet:
+            source_note += " Conversation evidence pinned in the same grant."
     return (f"Private Council tool enabled · {preset.name} · {source.admission.mode} · "
             f"{max_calls} calls for {ttl / 60:g} min · {consent}.\n"
             f"Up to {roster['max_model_calls']} model requests per call. Disable with /council tool off."

@@ -914,7 +914,7 @@ def _verify_repository_entry(packet, row, span):
 
 def packet_at(events, through):
     from wairu.sessions.council_blind import LINKED_BLIND_SWARM_PROTOCOLS, passage_protocol
-    from wairu.sessions.council_dialogue import DIALOGUE_SCHEMA
+    from wairu.sessions.council_dialogue import DIALOGUE_BASE_SHA256, DIALOGUE_SCHEMA
 
     packet = events[0]["body"].get("source_packet")
     for event in reversed(events):
@@ -926,7 +926,7 @@ def packet_at(events, through):
             packet = event["body"]["applied_sources"]["packet"]
             break
     opening = events[0]["body"]
-    if packet and packet.get("schema") == DIALOGUE_SCHEMA:
+    if packet and (packet.get("schema") == DIALOGUE_SCHEMA or DIALOGUE_BASE_SHA256 in packet):
         from wairu.sessions.council_consultation import require_consultation_packet
 
         require_consultation_packet(packet, (opening.get("consultation") or {}).get("source_sha256"),
@@ -979,6 +979,8 @@ def packet_at(events, through):
 def _project_source_grants(packet, grants, original_voters, *, required_rationale=None):
     if packet.get("sha256") != contract_digest({key: value for key, value in packet.items() if key != "sha256"}):
         raise ValueError("The source packet failed digest verification")
+    if any(source_origin(row) == "dialogue" for row in packet["entries"].values()):
+        raise ValueError("Conversation evidence stays in its private Council.")
     retained = {entry for ids in grants.values() for entry in ids}
     if not retained:
         raise ValueError("The selected voters have no source passages to reuse")
@@ -1076,7 +1078,7 @@ def scoped_material(material: dict, packet: dict, allowed: list[str], *, line_ci
 
             passage = {**passage, "dialogue": dialogue_reference(passage), "untrusted_content": True}
         passages.append(passage)
-    if passages and (draft := packet.get("draft")):
+    if any(source_origin(row) != "dialogue" for row in passages) and (draft := packet.get("draft")):
         from wairu.sessions.council_swarm_draft import (
             MIXED_DRAFT_SCHEMA,
             draft_passage_scope,
@@ -1087,6 +1089,7 @@ def scoped_material(material: dict, packet: dict, allowed: list[str], *, line_ci
         if packet["schema"] == MIXED_DRAFT_SCHEMA:
             passages = [
                 {**row, "source_kind": "verified_patch" if key == patch else "committed_file"}
+                if source_origin(row) != "dialogue" else row
                 for key, row in zip(allowed, passages, strict=True)
             ]
             scoped["source_commit"] = packet["commit"]

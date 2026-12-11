@@ -4424,13 +4424,18 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                 call = f"draft-review-{mode}"
                 if pair := fixture.native_feedback(messages, call):
                     result = json.loads(pair[-1][1])
-                    assert result["source_coverage"]["basis"] == "verified_swarm_draft"
+                    assert result["source_coverage"]["basis"] == (
+                        "selected_mixed_ranges" if mode == "mixed" else "verified_swarm_draft"
+                    )
                     assert result["source_coverage"]["verification"]["check"] == "confirmed-answer"
                     assert "+confirmed update" not in pair[-1][1] and "+private note" not in pair[-1][1]
                     if mode == "mixed":
                         coverage = result["source_coverage"]
                         assert coverage["supporting_file_passages"] is True and "comparison_base" in coverage
-                        assert {row["source_kind"] for row in coverage["ranges"]} == {"verified_patch", "committed_file"}
+                        assert coverage["dialogue_sources"] is True
+                        assert {row["source_kind"] for row in coverage["ranges"] if row["origin"] != "dialogue"} == {
+                            "verified_patch", "committed_file",
+                        }
                         citations = {row["seat"]: row["source_citation"] for row in result["role_findings"]}
                         assert citations["observer"]["file_line"] == 4 and "file_line" not in citations["reader"]
                         assert "Observer contract from draft" not in pair[-1][1]
@@ -4448,7 +4453,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                            "objection": "A narrow check has limited reach.", "verification": "Inspect the cited edit.",
                            "brief_quote": "", "source_citation": None}
                 if mode == "mixed":
-                    by_kind = {entry["source_kind"]: entry for entry in brief["source_passages"]}
+                    by_kind = {entry.get("source_kind", entry.get("origin")): entry for entry in brief["source_passages"]}
                     supporting = by_kind["committed_file"]
                     compatible = {"Reader contract from draft.", "Observer contract from draft."}
                     [line_text] = [row["text"] for row in supporting["lines"]]
@@ -4456,6 +4461,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                     assert "live uncited text" not in wire and line_text in compatible
                     assert supporting["source"] == "swarm-draft.patch"
                     if patch := by_kind.get("verified_patch"):
+                        assert "dialogue" not in by_kind and "dialogue_source_policy" not in brief
                         assert patch["source"] == supporting["source"] and patch["entry_id"] != supporting["entry_id"]
                         assert line_text == "Reader contract from draft." and supporting["first_line"] == 2
                         assert brief["source_commit"] == brief["swarm_draft"]["head"]
@@ -4465,6 +4471,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                         finding["source_citation"] = {"entry_id": patch["entry_id"], "line": line}
                         self.reviewed.append((mode, "patch and file"))
                     else:
+                        assert by_kind["dialogue"]["lines"] == [{"line": 1, "text": "FOREGROUND_DELIVERED"}]
                         assert "swarm_draft" not in brief and "+confirmed update" not in wire
                         assert "Reader contract from draft" not in wire and line_text == "Observer contract from draft."
                         assert supporting["first_line"] == 4 and brief["source_commit"]
@@ -4648,6 +4655,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                     from uuid import uuid4
 
                     from wairu.sessions.council_consultation import require_consultation_packet
+                    from wairu.sessions.darwin_dialogue import read_dialogue
                     from wairu.sessions.swarm_receipts import read_swarm
 
                     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
@@ -4657,6 +4665,9 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                     peer.send(f"/swarm result {batch['id']} 2\r".encode())
                     peer.terminal(b"Verified draft selector")
                     budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "512")["budget_id"]
+                    [exchange] = read_dialogue(journal, str(origin), "owner", limit=1, all_native_sessions=True)
+                    assert exchange["response"] == "FOREGROUND_DELIVERED"
+                    dialogue = f"--cite-dialogue observer={exchange['turn_id']}@{exchange['sequence']}:5-5"
                     enable = (f"/council tool on release --budget {budget} --consultation --automatic "
                               f"--cite-draft reader={selector}")
                     peer.send((enable + " --draft-path observer=notes.txt\r").encode())
@@ -4666,7 +4677,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                         "files": f" --cite-draft observer={selector} --draft-path reader=answer.txt --draft-path observer=notes.txt",
                         "repair": " --repair-only",
                         "mixed": (" --repair-only --draft-path reader=answer.txt --cite reader=swarm-draft.patch:2-2"
-                                  " --cite observer=swarm-draft.patch:4-4"),
+                                  f" --cite observer=swarm-draft.patch:4-4 {dialogue}"),
                     }
                     grant_messages = {
                         "whole": b"Verified Swarm draft pinned",
@@ -4695,7 +4706,11 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                         assert packet["draft"]["receipt"] == receipt and packet["draft"]["batch"] == batch["id"]
                         if mode != "whole":
                             memo = cli("council", "memo", child, "--format", "json")["recorded_swarm_draft"]
-                            assert memo["seat_grants"] == packet["seats"] and memo["patch_scopes"] == packet["draft"]["patch_scopes"]
+                            base_grants = {
+                                seat: [key for key in ids if packet["entries"][key].get("origin") != "dialogue"]
+                                for seat, ids in packet["seats"].items()
+                            }
+                            assert memo["seat_grants"] == base_grants and memo["patch_scopes"] == packet["draft"]["patch_scopes"]
                             if mode == "mixed":
                                 assert sorted(passage["first_line"] for passage in memo["supporting_passages"].values()) == [2, 4]
                                 (origin / "swarm-draft.patch").write_text(supporting_text)

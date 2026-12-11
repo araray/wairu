@@ -7,7 +7,8 @@ from typer.testing import CliRunner
 from tests.unit.test_dialogue_lookup import _turn
 from wairu.cli.commands.turn import app as turn_app
 from wairu.sessions.council_consultation import require_consultation_packet
-from wairu.sessions.council_dialogue import freeze_dialogue_sources
+from wairu.sessions.council_dialogue import combine_dialogue_sources, freeze_dialogue_sources
+from wairu.sessions.council_sources import _file_entry, _packet, passage_type, scoped_material, select_packet_voters
 from wairu.sessions.journal import SessionJournal, contract_digest
 
 
@@ -82,3 +83,32 @@ def test_dialogue_range_matches_cli_evidence_and_pins_original_coordinates(tmp_p
     private_turn = _turn(journal, workspace, parent, "Private settings", f"Safe line.\n{secret}")
     with pytest.raises(ValueError, match="recognized credential"):
         freeze_dialogue_sources(journal, workspace, parent, [f"reader={private_turn}@2:5-5"], required, 1024)
+
+
+def test_combined_dialogue_packet_preserves_the_original_repository_grants(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, parent = str(tmp_path), "owner"
+    turn = _turn(journal, workspace, parent, "What was decided?", "Keep the old rollout order.")
+    seats = ["reader", "reviewer"]
+    dialogue = freeze_dialogue_sources(journal, workspace, parent, [f"reader={turn}@2:5-5"], seats, 1024)
+    text = "Run the repository verification."
+    entry = _file_entry(passage_type()("rules.txt", "b" * 40, 0, len(text.encode()), text))
+    key = entry["entry_id"]
+    base = _packet("a" * 40, [key], {key: entry}, {"reader": [], "reviewer": [key]})
+    combined = combine_dialogue_sources(base, dialogue)
+    require_consultation_packet(combined, combined["sha256"], seats, require_source_citations=True, conversation=parent)
+
+    reader = scoped_material({}, combined, combined["seats"]["reader"])
+    assert reader["source_passages"][0]["origin"] == "dialogue"
+    assert "source_commit" not in reader and text not in json.dumps(reader)
+    reviewer = scoped_material({}, combined, combined["seats"]["reviewer"])
+    assert reviewer["source_passages"] == [entry]
+    assert "dialogue_source_policy" not in reviewer
+    with pytest.raises(ValueError, match="stays in its private Council"):
+        select_packet_voters(combined, ["reader"])
+
+    changed = copy.deepcopy(combined)
+    changed["seats"]["reader"].append(key)
+    changed["sha256"] = contract_digest({field: value for field, value in changed.items() if field != "sha256"})
+    with pytest.raises(ValueError, match="source packet changed"):
+        require_consultation_packet(changed, changed["sha256"], seats, conversation=parent)

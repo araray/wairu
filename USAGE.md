@@ -6275,8 +6275,7 @@ Wairu keeps the private batch, turn and result coordinates in the journal.
 
 To give a private Council seat a settled exchange from the same
 conversation, use `/history find PHRASE` to locate it and `/history read
-TURN` to copy its Council source selector. Use a separate consultation
-grant for conversation exchanges.
+TURN` to copy its Council source selector.
 
 ```text
 /council tool on release --budget ID --consultation --cite-dialogue 'analyst=TURN@CLOSING_SEQUENCE'
@@ -6301,6 +6300,15 @@ Scripts can read the same range as JSON with
 `wairu turn dialogue CONVERSATION --turn TURN --lines 5-12`. An excerpt
 citation includes the original exchange line alongside its local line
 and byte offsets.
+
+Use `--cite-dialogue` with `--cite`, `--cite-receipt`, or `--cite-draft`
+to compare a saved decision with another source in one Council. Repeat
+the seat name to give that seat both sources. Each seat receives only
+the evidence named for it.
+
+```text
+/council tool on release --budget ID --consultation --cite-dialogue 'analyst=TURN@CLOSING_SEQUENCE:5-12' --cite 'analyst=docs/migration.md:12-19'
+```
 
 A completed writer with a passing draft check can also supply the exact
 patch to its conversation's private Council. Open `/swarm result BATCH MEMBER`

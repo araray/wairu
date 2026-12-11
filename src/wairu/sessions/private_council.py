@@ -84,8 +84,8 @@ def private_council_limits(config, preset):
         raise ValueError("Private Council source grants require consultation mode.")
     if search_receipts and (citations or ref != "HEAD"):
         raise ValueError("Choose either committed Council source ranges or workspace search receipts.")
-    if dialogue_receipts and (citations or search_receipts or research_receipts or draft_receipts or ref != "HEAD"):
-        raise ValueError("Choose conversation exchanges as the source for this private Council grant.")
+    if dialogue_receipts and ref != "HEAD" and not citations:
+        raise ValueError("Use --source-ref with committed file passages.")
     if draft_receipts and (search_receipts or research_receipts or ref != "HEAD"):
         raise ValueError("Use --cite for file passages at the verified draft revision with --cite-draft.")
     if (draft_paths or repair_only) and not draft_receipts:
@@ -106,6 +106,7 @@ def private_council_limits(config, preset):
 
 async def freeze_private_council_sources(limits, seats, config, *, conversation=None, client=None):
     from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
+    from wairu.sessions.council_dialogue import combine_dialogue_sources, freeze_dialogue_sources
     from wairu.sessions.council_swarm_draft import (
         combine_foreground_draft_passages,
         freeze_foreground_draft,
@@ -119,20 +120,21 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
     if not (citations or receipts or dialogue or drafts):
         return None
     names = [seat.name for seat in seats]
+    dialogue_packet = None
     if dialogue:
         import asyncio
         from pathlib import Path
 
-        from wairu.sessions.council_dialogue import freeze_dialogue_sources
         from wairu.sessions.journal import default_journal
 
         if not conversation:
             raise ValueError("Choose the private Council dialogue grant inside its recorded conversation.")
-        packet = await asyncio.to_thread(
+        dialogue_packet = await asyncio.to_thread(
             freeze_dialogue_sources, default_journal(), str(Path.cwd().resolve()), conversation, dialogue,
             names, limits["council_tool_source_bytes"], client=client,
         )
-    elif drafts:
+    packet = None
+    if drafts:
         import asyncio
 
         packet = await asyncio.to_thread(
@@ -145,12 +147,14 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
                 config_path=config, include_line_ranges=True,
             )
             packet = combine_foreground_draft_passages(packet, files)
-    else:
+    elif citations or receipts:
         packet = await scan_evidence_in_thread(
             freeze_evidence, citations, None, None, names,
             limits["council_tool_source_ref"] if citations else None, config_path=config,
             cite_receipt=receipts, include_line_ranges=True, research_conversation=conversation,
         )
+    if dialogue_packet is not None:
+        packet = combine_dialogue_sources(packet, dialogue_packet) if packet is not None else dialogue_packet
     require_consultation_packet(
         packet, packet["sha256"], (seat.name for seat in seats),
         require_source_citations=limits["council_tool_require_source_citations"], conversation=conversation,
