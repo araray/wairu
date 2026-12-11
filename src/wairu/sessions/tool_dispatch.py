@@ -5040,7 +5040,9 @@ class ToolDispatcher:
                         repair_step = _round + 1
                         repair_reason = check.reason
                         if native_response_repair:
-                            repair_format = self._native_response_repair_format(response_schema, provider, model, receipts)
+                            repair_format = self._native_response_repair_format(
+                                response_schema, provider, model, receipts, pinned=bool(route_options.get("target")),
+                            )
                         if receipts:
                             await receipts.add("response.repair_requested", str(repair_step),
                                                step=repair_step, reason=repair_reason,
@@ -9361,15 +9363,22 @@ class ToolDispatcher:
 
     def _native_response_repair_format(
         self, schema: ResponseSchema, provider: str | None, model: str | None, receipts: CodingReceipts | None,
+        *, pinned: bool,
     ) -> dict | None:
         route = self._member_route
         if (self._coding_pool is not None or (route is not None and route.openrouter_quote)
                 or (receipts is not None and receipts.opened.get("context_retry_target"))):
             return None
         response_format = schema.native_repair_format()
-        instance = (route.instance or route.provider) if route is not None else provider or self._provider
-        if not instance or response_format is None:
+        if response_format is None:
             return None
+        if route is None and not pinned:
+            routing = self._llmcore.routing.settings()
+            if routing.get("enabled") and any(
+                routing.get(key) for key in ("default_pool", "default_lane", "classifier_chain")
+            ):
+                return None
+        instance = (route.instance or route.provider) if route is not None else provider or self._provider
         adapter = self._llmcore.get_provider(instance)
         supports = getattr(adapter, "supports_chat_response_schema", None)
         model = route.model if route is not None else model or self._model or adapter.default_model

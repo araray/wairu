@@ -2235,7 +2235,8 @@ async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions
     assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, LOCAL_DRAFT, FRESH_ATTACHED]
 
 
-async def test_acp_native_structured_correction_matches_typed_companion_result(tmp_path):
+@pytest.mark.parametrize("automatic", [False, True], ids=["configured-default", "automatic-lane"])
+async def test_acp_native_structured_correction_matches_typed_companion_result(tmp_path, automatic):
     from benchmarks import replacement
     from tests.integration.test_repl_route_picker import Script
     from wairu.sessions.response_schema import ResponseSchema
@@ -2244,6 +2245,8 @@ async def test_acp_native_structured_correction_matches_typed_companion_result(t
     document = {"type": "object", "properties": {"finding": {"type": "string"}}, "required": ["finding"]}
     expected = {"finding": "The editor received verified evidence."}
     native = ResponseSchema(document)
+    repair_format = None if automatic else native.native_repair_format()
+    effective_model = "routed-editor-model" if automatic else replacement.MODEL
     formatted = []
 
     class StructuredScript(Script):
@@ -2251,6 +2254,7 @@ async def test_acp_native_structured_correction_matches_typed_companion_result(t
             messages = body["messages"]
             if replacement.TITLE in json.dumps(messages) and not body.get("tools"):
                 return "Editor fixture"
+            assert body["model"] == effective_model
             formatted.append(body.get("response_format"))
             feedback = [row for row in messages if row["role"] == "tool"]
             if not feedback:
@@ -2269,7 +2273,11 @@ async def test_acp_native_structured_correction_matches_typed_companion_result(t
         config = profile.read_text().replace('default_provider="deepseek"', 'default_provider="schema-peer"')
         config = config.replace('[providers.deepseek]',
                                 '[providers.schema-peer]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536')
-        profile.write_text(config + "interactive_native_response_repair=true\n")
+        config += "interactive_native_response_repair=true\n"
+        if automatic:
+            config += ('[routing]\nenabled=true\ndefault_lane="editor"\n[routing.lanes]\n'
+                       f'editor="vllm:{effective_model}#schema-peer"\n')
+        profile.write_text(config)
         editor = EditorClient(tmp_path)
         async with acp.spawn_agent_process(editor, launcher, *flags[:2], "acp", cwd=tmp_path,
                                            env=env, use_unstable_protocol=True) as (connection, _):
@@ -2280,11 +2288,11 @@ async def test_acp_native_structured_correction_matches_typed_companion_result(t
             )
         validation = reply.field_meta["wairu.dev/responseValidation"]
         assert validation == {"status": "valid", "repair_attempts": 1, "schema_sha256": native.digest}
-        assert formatted == [None, None, native.native_repair_format()] and not fixture.failures
+        assert formatted == [None, None, repair_format] and not fixture.failures
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         turn = CodingReceipts(journal, str(tmp_path), reply.field_meta["wairu.dev/turnId"])
         turn.load()
-        assert turn.status()["response_repair_format"] == "json_schema"
+        assert turn.status().get("response_repair_format") == ("json_schema" if repair_format else None)
         async with connect_host(tmp_path, command=(launcher, "host"), env=env, read_only=True) as client:
             assert await client.read_structured_response(
                 turn.id, turn.tail, expected_schema_sha256=native.digest,
