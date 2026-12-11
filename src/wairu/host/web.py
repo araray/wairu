@@ -7,6 +7,7 @@ import re
 import secrets
 from base64 import b64encode
 from contextlib import AsyncExitStack
+from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
 from uuid import UUID
@@ -22,6 +23,7 @@ from wairu.sessions.darwin_activity import format_darwin_receipt
 from wairu.sessions.produced_artifacts import PRODUCED_KINDS
 from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
 from wairu.sessions.turn_recovery import describe_recovery_phase, recorded_route_row, resend_cursor, retry_timeout_cursor
+from wairu.sessions.turn_steering import MAX_STEER_BYTES, validate_steer_text
 from wairu.sessions.user_questions import ANSWER_JSON_BYTES
 
 _LOCAL = "127.0.0.1"
@@ -30,6 +32,8 @@ _GRANT = web.RequestKey("grant", BrowserGrant) if hasattr(web, "RequestKey") els
 _WORKFLOW_DECIDE = "workflow.approval.decide"
 _DARWIN_DECIDE = "darwin.review.decide"
 _TURN_PAUSE = "turn.pause"
+_TURN_STEER = "turn.steer"
+_STEER_RECEIPT = "turn.steer.receipt"
 _RETRY_INSPECT = "turn.provider_retry.inspect"
 _RETRY_AUTHORIZE = "turn.provider_retry.authorize"
 _RETRY_RECEIPT = "turn.provider_retry.receipt"
@@ -194,12 +198,14 @@ class BrowserCompanion:
                 (turn + "/jobs", self.jobs), (turn + "/jobs/{job}", self.job),
                 (turn + "/questions", self.questions), (turn + "/questions/{kind}/{question}", self.question),
                 (turn + "/pause/{command}", self.pause_status),
+                (turn + "/steering/{command}", self.steering_status),
                 (turn + "/provider-retry", self.provider_recovery),
                 ("/api/deliverables", self.artifact_catalogs),
             ):
                 app.router.add_get(path, handler, allow_head=False)
             app.router.add_post(turn + "/questions/{kind}/{question}", self.answer_question)
             app.router.add_post(turn + "/pause", self.pause_turn)
+            app.router.add_post(turn + "/steering", self.steer_turn)
             app.router.add_post(turn + "/provider-retry", self.authorize_provider_retry)
             if self.share:
                 app.router.add_get("/api/share/grants", self.list_grants, allow_head=False)
@@ -274,6 +280,7 @@ class BrowserCompanion:
         async with self.attach() as host:
             turn = UUID(request.match_info["turn"]).hex
             view = await host.turn_transcript_snapshot(turn, **options)
+            steering_at = view.pop("steering_at", None)
             if view.get("engine") == "darwin" and host.hello.get("browser_darwin") == 1:
                 target = await self.darwin_transcript(request, host, view, current=current)
             else:
@@ -292,6 +299,13 @@ class BrowserCompanion:
                     if target["state"] == "ready" and view["pause_control"]:
                         at = target["at"]
                         view["pause"]["review"] = {"at": at, "tag": self.review_tag(request, _TURN_PAUSE, turn, at)}
+            if current and request.get(_GRANT) is None and self.can_decide(request, host, _TURN_STEER):
+                view["steering_control"] = True
+                if steering_at is not None:
+                    if type(steering_at) is not int or not 0 < steering_at == view["next_after"] == view["through_seq"]:
+                        raise HostConnectionError("Unexpected steering coordinates")
+                    view["steering"] = {"at": steering_at, "tag": self.review_tag(request, _TURN_STEER, turn, steering_at),
+                                        "max_bytes": MAX_STEER_BYTES}
             return web.json_response(view)
 
     async def darwin_transcript(self, request, host, view, *, current):
@@ -541,6 +555,44 @@ class BrowserCompanion:
                 if receipt["at"] == at:
                     return web.json_response(receipt)
             return _error(409, "review_changed", "Refresh the exact recorded turn before pausing")
+
+    async def steering_status(self, request):
+        turn = UUID(request.match_info["turn"]).hex
+        command = UUID(request.match_info["command"]).hex
+        async with self.attach() as host:
+            return web.json_response(await host.turn_steering(turn, command))
+
+    async def steer_turn(self, request):
+        if not self.approval_control(request):
+            raise HostError("forbidden", "This browser companion is read-only")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(reason="Send a JSON steering request")
+        body = await request.clone(client_max_size=MAX_STEER_BYTES * 6 + 1024).json()
+        if not isinstance(body, dict):
+            raise ValueError("Invalid steering request")
+        require_fields(body, ("at", "command_id", "tag", "text"))
+        at = body["at"]
+        if type(at) is not int or not 0 < at < 2**63 or not isinstance(body["command_id"], str):
+            raise ValueError("Invalid steering coordinates")
+        turn = UUID(request.match_info["turn"]).hex
+        command = UUID(body["command_id"]).hex
+        text = body["text"]
+        validate_steer_text(text)
+        signed = hmac.compare_digest(_digest(body["tag"]), self.review_tag(request, _TURN_STEER, turn, at))
+        async with self.attach() as host:
+            if not self.can_decide(request, host, _TURN_STEER):
+                raise HostError("forbidden", "The workspace host is read-only")
+            if signed:
+                return web.json_response(await host.steer_turn(turn, command, at=at, text=text))
+            if _STEER_RECEIPT in host.hello["capabilities"]:
+                try:
+                    return web.json_response(await host.steering_receipt(
+                        turn, command, at=at, text_sha256=sha256(text.encode()).hexdigest(),
+                    ))
+                except HostError as error:
+                    if error.error["code"] != "not_found":
+                        raise
+        return _error(409, "review_changed", "Refresh the exact recorded turn before sending a correction")
 
     async def provider_recovery(self, request):
         turn = UUID(request.match_info["turn"]).hex

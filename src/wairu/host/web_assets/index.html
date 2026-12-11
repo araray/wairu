@@ -83,6 +83,14 @@
       </nav>
       <p id="notice" role="status" hidden></p>
       <div id="turn-pause" class="row" aria-label="Turn pause" hidden></div>
+      <section id="turn-steering" class="panel" aria-label="Turn steering" hidden>
+        <form id="steering-form">
+          <label for="steering-text">Steer this turn</label>
+          <textarea id="steering-text" rows="3" required></textarea>
+          <button type="submit" id="steering-send">Send correction</button>
+        </form>
+        <p id="steering-status" role="status" hidden></p>
+      </section>
       <section id="approvals" class="approvals" aria-label="Pending approvals" hidden>
         <h3>Pending approvals</h3>
         <div id="approval-list" class="row"></div>

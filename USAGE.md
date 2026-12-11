@@ -14642,6 +14642,22 @@ allow you to send a complete answer. If the turn has closed, an answer to an
 open background question queues a follow-up in the original conversation.
 The panel is available on the local browser link.
 
+Use **Steer this turn** on an eligible recorded turn to send a correction
+while Wairu works. Start the browser with `--control` and use a writable
+host. For a Darwin REPL turn, set `repl_shared_steering = true` in
+`[wairu.darwin]` before opening the turn. For a recorded Lite REPL turn,
+set `accept_attached_prompts = true` in `[wairu.protocol]`. For a recorded
+headless Lite turn, start it with `--allow-steering`.
+
+The correction waits for the next eligible model step. Review any pending
+tool action separately. If the turn advances before the correction is
+saved, read the updated transcript and submit again. If the reply is
+lost, **Retry the same correction** checks the original submission. Use
+a fixed `--port` and reopen the new bridge link in the same tab to recover
+that submission after a bridge restart. The browser shows the most recent
+correction's delivery state and keeps settled corrections beside the final
+reply. Share links can still show the recorded transcript.
+
 Use **Pause turn** from that same local link to park a recorded headless
 Lite turn or a recorded interactive Darwin turn. For Darwin, set
 `repl_shared_pause = true` in `[wairu.darwin]` before starting the turn.

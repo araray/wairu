@@ -1112,6 +1112,10 @@ class HostClient:
         """Inspect admission and settlement of an existing steering command."""
         return await self.call("turn.steer.status", turn_id=turn_id, command_id=command_id)
 
+    async def steering_receipt(self, turn_id: str, command_id: str, *, at: int, text_sha256: str) -> dict[str, Any]:
+        """Recover a receipt only if its exact cursor and correction match."""
+        return await self.call("turn.steer.receipt", turn_id=turn_id, command_id=command_id, at=at, text_sha256=text_sha256)
+
     async def darwin_activity(self, turn_id: str, *, after: int = 0, through: int | None = None) -> dict[str, Any]:
         scope = {} if through is None else {"through": through}
         page = await self.call("darwin.turn.follow", turn_id=turn_id, after=after, **scope)

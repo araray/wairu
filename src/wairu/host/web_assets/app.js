@@ -122,6 +122,11 @@ function eventRow(row, turn) {
   heading.append(element("strong", labels[row.kind] || row.kind.replace(".", " ")),
                  element("small", "#" + row.seq + (row.tool ? " · " + row.tool : "")));
   card.append(heading);
+  for (const correction of row.steering || []) {
+    const note = element("details");
+    note.append(element("summary", "Operator correction"), element("pre", correction.text));
+    card.append(note);
+  }
   if (row.text) {
     card.append(element("pre", row.text));
     if (new TextEncoder().encode(row.text).length < row.text_bytes) {
@@ -400,6 +405,91 @@ function renderPause(page, turn, generation) {
   slot.hidden = slot.childElementCount === 0;
 }
 
+const steeringWrites = new Set();
+const steeringKey = turn => "wairu.steering." + turn;
+const steeringLabels = {
+  queued: "Correction queued for the next eligible model step.",
+  admitted: "Correction included in the model request.",
+  delivered: "Correction delivered.",
+  unconfirmed: "Correction delivery could not be confirmed.",
+  undelivered: "Turn ended before the correction was delivered.",
+  rejected: "Correction rejected.",
+};
+
+function renderSteering() {
+  const {turn, steeringControl, steeringReview} = state;
+  const saved = steeringControl ? JSON.parse(sessionStorage.getItem(steeringKey(turn))) : null;
+  const writing = steeringWrites.has(turn);
+  const pending = saved?.pending;
+  const input = byId("steering-text");
+  const send = byId("steering-send");
+  if (pending) input.value = pending.text;
+  input.readOnly = Boolean(pending);
+  send.disabled = writing || (!steeringReview && !pending);
+  send.textContent = pending && !writing ? "Retry the same correction" : "Send correction";
+  const label = writing ? "Sending correction." : pending ? "Correction receipt unavailable. Retry this submission." :
+    steeringLabels[saved?.receipt?.state];
+  const feedback = byId("steering-status");
+  if (feedback.textContent !== (label || "")) feedback.textContent = label || "";
+  feedback.hidden = !label;
+  byId("steering-form").hidden = !steeringReview && !pending;
+  byId("turn-steering").hidden = !steeringControl || (byId("steering-form").hidden && !label);
+  return saved?.receipt;
+}
+
+async function pollSteering(page, turn, generation) {
+  state.steeringControl = page.steering_control === true;
+  state.steeringReview = page.steering;
+  const receipt = renderSteering();
+  if (!receipt || !["queued", "admitted"].includes(receipt.state)) return;
+  const latest = await api(code(turn, "steering/" + receipt.command_id));
+  const saved = JSON.parse(sessionStorage.getItem(steeringKey(turn)));
+  if (saved?.receipt?.command_id === receipt.command_id) {
+    sessionStorage.setItem(steeringKey(turn), JSON.stringify({receipt: latest}));
+    if (state.generation === generation) renderSteering();
+  }
+}
+
+byId("steering-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const {turn, generation, steeringReview, steeringControl} = state;
+  if (!steeringControl || steeringWrites.has(turn) || document.body.classList.contains("offline")) return;
+  const key = steeringKey(turn);
+  const existing = JSON.parse(sessionStorage.getItem(key));
+  let pending = existing?.pending;
+  const input = byId("steering-text");
+  if (!pending) {
+    if (!steeringReview) return;
+    const {at, tag, max_bytes} = steeringReview;
+    const text = input.value;
+    if (!text.trim() || text.includes("\0") || new TextEncoder().encode(text).length > max_bytes) {
+      notice("Enter a correction with up to " + max_bytes + " UTF-8 bytes.");
+      return;
+    }
+    pending = {at, tag, text, command_id: crypto.randomUUID()};
+    sessionStorage.setItem(key, JSON.stringify({pending}));
+  }
+  steeringWrites.add(turn);
+  renderSteering();
+  try {
+    const receipt = await api(code(turn, "steering"), pending);
+    sessionStorage.setItem(key, JSON.stringify({receipt}));
+    if (state.generation === generation) {
+      input.value = "";
+      notice();
+    }
+  } catch (error) {
+    if (error.status >= 400 && error.status < 500 && error.status !== 401) {
+      if (existing?.receipt) sessionStorage.setItem(key, JSON.stringify(existing));
+      else sessionStorage.removeItem(key);
+    }
+    if (state.generation === generation) notice(error.message);
+  } finally {
+    steeringWrites.delete(turn);
+    if (state.turn === turn) renderSteering();
+  }
+});
+
 async function pollTurn() {
   const {turn, cursor, generation} = state;
   if (!turn) return;
@@ -414,6 +504,7 @@ async function pollTurn() {
   }
   byId("views").querySelector('[data-view="recovery"]').hidden = !page.provider_recovery;
   if (byId("views").querySelector('button[hidden][aria-pressed="true"]')) await showView("transcript");
+  if (state.generation !== generation) return;
   byId("earlier").hidden = state.start === 0;
   const presence = page.owner_active === true ? "owner active" : page.owner_active === false ? "owner offline" : "";
   byId("turn-state").textContent = safe([darwin ? "Darwin" : "", page.turn_state, "through #" + page.through_seq,
@@ -424,6 +515,8 @@ async function pollTurn() {
   approvals(page.pending.map(row => ({label: row.tool + " · #" + row.seq, path: code(turn, reviewPath + row.request_id)})));
   updateShareTarget();
   renderLive(page.live);
+  await pollSteering(page, turn, generation);
+  if (state.generation !== generation) return;
   if (page.question_view) await pollQuestions(turn, generation);
 }
 
@@ -467,6 +560,10 @@ function selectRecord(id) {
   byId("turn-state").textContent = "";
   byId("turn-pause").hidden = true;
   byId("turn-pause").replaceChildren();
+  state.steeringControl = false;
+  state.steeringReview = null;
+  byId("steering-text").value = "";
+  renderSteering();
   byId("views").hidden = workflow || !id;
   byId("views").querySelector('[data-view="recovery"]').hidden = true;
   byId("workflow-views").hidden = !workflow || !id;

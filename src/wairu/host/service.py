@@ -106,7 +106,7 @@ from wairu.sessions.turn_cancellation import (
     cancel_headless_turn, cancel_status, cancel_target, headless_cancel_target, queue_cancel,
 )
 from wairu.sessions.turn_pausing import pause_darwin_turn, pause_headless_turn, pause_receipt_in, pause_target
-from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
+from wairu.sessions.turn_steering import attached_steering_at, queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
 from wairu.sessions.user_questions import darwin_question_scope, question_status, resolve_question
 
@@ -125,7 +125,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "schedule.list", "schedule.show", "schedule.history", "schedule.notifications", "schedule.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
-         "turn.steer.status", "turn.provider_retry.inspect", "turn.provider_retry.receipt", "turn.archive.inspect", "interaction.read",
+         "turn.steer.status", "turn.steer.receipt", "turn.provider_retry.inspect", "turn.provider_retry.receipt", "turn.archive.inspect",
+         "interaction.read",
          "darwin.review.read", "darwin.turn.follow", "darwin.response", "darwin.response.page",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          TURN_PROVIDER_PHASES, TURN_PROVIDER_CLIENT_TIMING, TURN_CONTEXT_CHANGE, TURN_TOOL_PROPOSAL_ISSUES,
@@ -405,6 +406,10 @@ class HostService:
                                     engine="lite" if scope["category"] == "coding" else "darwin")
                         if headless and scope["category"] == "coding" and through is None and view["next_after"] == tail:
                             view["pause_target"] = pause_target(db, self.workspace, turn)
+                        if through is None and view["next_after"] == tail and (scope["parent"] or headless):
+                            at = attached_steering_at(db, self.workspace, turn)
+                            if at is not None:
+                                view["steering_at"] = at
                 return self._open_view("coding", view) if snapshot else view
             case "conversation.transcript":
                 require_fields(params, ("anchor_turn_id",),
@@ -612,11 +617,15 @@ class HostService:
                 if receipt is None:
                     raise HostError("not_found", "Unknown pause for this turn")
                 return receipt
-            case "turn.steer" | "turn.steer.status":
+            case "turn.steer" | "turn.steer.status" | "turn.steer.receipt":
                 is_write = method == "turn.steer"
-                require_fields(params, ("turn_id", "command_id", "at", "text") if is_write else ("turn_id", "command_id"))
+                exact = method == "turn.steer.receipt"
+                fields = ("turn_id", "command_id")
+                require_fields(params, (*fields, "at", "text" if is_write else "text_sha256") if is_write or exact else fields)
                 turn = _stream_id(params["turn_id"], "turn_id")
                 command = _stream_id(params["command_id"], "command_id")
+                at = _number(params["at"], "at", 1) if is_write or exact else None
+                digest = _digest(params["text_sha256"], "text_sha256") if exact else None
                 with self.journal.transaction() as db:
                     target = db.execute(
                         "SELECT parent,category FROM streams WHERE workspace=? AND id=? AND category IN ('coding','darwin-interactive')",
@@ -626,7 +635,6 @@ class HostService:
                         raise HostError("not_found", "Unknown recorded turn in this workspace")
                     headless = target["category"] == "coding" and not target["parent"]
                 if is_write:
-                    at = _number(params["at"], "at", 1)
                     try:
                         validate_steer_text(params["text"])
                     except ValueError as exc:
@@ -634,7 +642,7 @@ class HostService:
                     return queue_steering(self.journal, self.workspace, turn, command, at, params["text"], headless=headless)
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    receipt = steering_status(db, self.workspace, turn, command)
+                    receipt = steering_status(db, self.workspace, turn, command, at=at, text_sha256=digest)
                 if receipt is None:
                     raise HostError("not_found", "Unknown steering command for this turn")
                 return receipt

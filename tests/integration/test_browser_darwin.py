@@ -44,9 +44,13 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
     ]}
     provider = Script()
     proposals = []
+    correction = "Keep the approved edit. Mention <b>the browser correction</b> in the report."
+    carrying_requests = []
 
     def respond(body):
         messages = json.dumps(body["messages"])
+        if correction in messages and "You are a reflective AI agent" not in messages:
+            carrying_requests.append(messages)
         if "strategic planning agent" in messages:
             return "1. Ask for the label and note.\n2. Make the reviewed edit.\n3. Report its outcome."
         if "You are a reflective AI agent" in messages:
@@ -61,6 +65,7 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                 "path": target.name, "old_string": "value = 1", "new_string": "value = 2",
             }
         assert target.read_text() == "value = 2\n"
+        assert messages.count(correction) == 1
         return "Final Answer: The reviewed edit is complete."
 
     provider.answer = respond
@@ -70,7 +75,7 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n"
-                           "repl_questions = true\nrepl_share_questions = true\n")
+                           "repl_questions = true\nrepl_share_questions = true\nrepl_shared_steering = true\n")
         command = [launcher, "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "browser-owner"]
         with Peer(command, env, workspace, 120, tmp_path / "owner.log") as owner:
@@ -90,6 +95,7 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                         assert [(row["id"], row["engine"]) for row in index["streams"]] == [(identifier, "darwin")]
                         activity = await request(session, link, path)
                         assert activity["engine"] == "darwin" and activity["owner_active"] is True
+                        steering_path = path + "/steering"
                         assert any(row["kind"] == "darwin.activity" and "model started" in row["text"]
                                    for row in activity["records"])
                         assert await request(session, link, path + "/questions", auth=False, status=401)
@@ -108,6 +114,9 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                             read_only = await request(session, observer, address)
                             assert "review" not in read_only and read_only["questions"] == question["questions"]
                             await request(session, observer, address, method="POST", data=submission,
+                                          headers={"Origin": observer.url.rstrip("/")}, status=403)
+                            assert "steering" not in await request(session, observer, path)
+                            await request(session, observer, steering_path, method="POST",
                                           headers={"Origin": observer.url.rstrip("/")}, status=403)
 
                         evaluate = await open_browser(browser, tmp_path, link)
@@ -128,6 +137,13 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                         await asyncio.to_thread(evaluate, "document.querySelector('#approval-list button').click()")
                         await browser_expect(evaluate, "document.querySelector('#approval-detail').innerText.includes('+value = 2')")
                         live = await request(session, link, path)
+                        at = live["through_seq"]
+                        assert live["steering"]["at"] == at
+                        historical = await request(session, link, path + f"?after=0&through={at}")
+                        assert "steering" not in historical
+                        await request(session, link, steering_path, method="POST", headers=origin, status=409,
+                                      data={"at": activity["steering"]["at"], "tag": activity["steering"]["tag"],
+                                            "text": correction, "command_id": uuid4().hex})
                         [pending] = live["pending"]
                         approval = f"{path}/darwin-approvals/{pending['request_id']}"
                         offer = await request(session, link, approval)
@@ -140,18 +156,63 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                                                     "role": "controller", "minutes": 5}, status=201)
                         share = urldefrag(grant["link"])
                         share_headers = {"Origin": share_origin}
-                        assert (await request(relay, share, path))["question_view"] is False
+                        remote = await request(relay, share, path)
+                        assert remote["question_view"] is False and "steering" not in remote
+                        await request(relay, share, steering_path, method="POST", headers=share_headers, status=404)
                         await request(relay, share, address, status=404)
                         shared = await request(relay, share, approval)
                         assert shared["file"] == offer["file"] and shared["review"] != offer["review"]
                         await request(relay, share, approval, method="POST", headers=share_headers,
                                       data={**offer["review"], "approved": True}, status=409)
 
+                        # Drop a successful HTTP response after the native queue committed.
+                        await browser_expect(evaluate, "!document.querySelector('#turn-steering').hidden")
+                        await asyncio.to_thread(evaluate,
+                            "const savedFetch = window.fetch;"
+                            "window.fetch = async (url, options) => {"
+                            " const result = await savedFetch(url, options);"
+                            " if (url.endsWith('/steering') && options.method === 'POST' && result.ok) {"
+                            "   window.fetch = savedFetch; throw Error('Fixture lost steering receipt');"
+                            " } return result;"
+                            "};"
+                            f"document.querySelector('#steering-text').value = {json.dumps(correction)};"
+                            "document.querySelector('#steering-send').click()")
+                        await browser_expect(evaluate, "document.querySelector('#steering-send')"
+                                             ".textContent === 'Retry the same correction'")
+                        key = f"wairu.steering.{identifier}"
+                        saved = await asyncio.to_thread(evaluate, f"JSON.parse(sessionStorage.getItem('{key}')).pending")
+                        assert saved["text"] == correction and saved["at"] == at
+                        status_path = f"{steering_path}/{saved['command_id']}"
+                        assert (await request(session, link, status_path))["state"] == "queued"
+                        await request(relay, share, status_path, status=404)
+                        with browser_bridge(workspace, endpoint, "--control") as replacement_link:
+                            replacement_origin = {"Origin": replacement_link.url.rstrip("/")}
+                            receipt = await request(session, replacement_link, steering_path, method="POST",
+                                                    headers=replacement_origin, data=saved)
+                            assert receipt["state"] == "queued" and "text" not in receipt
+                            for changed in ({"text": "A different correction"}, {"at": at - 1},
+                                            {"command_id": uuid4().hex}):
+                                await request(session, replacement_link, steering_path, method="POST",
+                                              headers=replacement_origin, data={**saved, **changed}, status=409)
+                        await asyncio.to_thread(evaluate, "document.querySelector('#steering-send').click()")
+                        await browser_expect(evaluate, "document.querySelector('#steering-status')"
+                                             ".innerText.includes('Correction queued')")
+                        assert await asyncio.to_thread(evaluate,
+                            f"!JSON.parse(sessionStorage.getItem('{key}')).pending")
+                        assert target.read_text() == "value = 1\n"
+                        assert await request(session, link, approval) == offer
+
                         await asyncio.to_thread(evaluate, "[...document.querySelectorAll('#approval-detail button')]"
                                                 ".find(b => b.textContent.startsWith('Approve')).click()")
                         await browser_expect(evaluate, "document.querySelector('#notice').innerText.includes('Approval recorded')")
                         await browser_expect(evaluate, "document.querySelector('#records')"
                                              ".innerText.includes('The reviewed edit is complete')")
+                        await browser_expect(evaluate, "document.querySelector('#steering-status')"
+                                             ".textContent === 'Correction delivered.'")
+                        assert (await request(session, link, status_path))["state"] == "delivered"
+                        assert await asyncio.to_thread(evaluate,
+                            "document.querySelector('#records details pre').textContent.includes('<b>')"
+                            " && !document.querySelector('#records details pre b')")
                         assert await asyncio.to_thread(evaluate, "document.documentElement.scrollWidth <= innerWidth")
 
                         first = await request(session, link, approval)
@@ -165,7 +226,7 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                                       data={**offer["review"], "approved": False}, status=409)
                         saved = await request(session, link, address)
                         assert saved["state"] == "answered" and "answer" not in saved
-    assert proposals == ["question", "edit"] and not provider.failures
+    assert proposals == ["question", "edit"] and len(carrying_requests) == 1 and not provider.failures
 
 
 async def test_browser_queues_an_answer_for_a_closed_darwin_turn(tmp_path, monkeypatch):

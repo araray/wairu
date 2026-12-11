@@ -1,9 +1,10 @@
 """Ordered, revision-bound operator guidance for recorded coding turns."""
 
 import json
+from hashlib import sha256
 
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict
-from wairu.sessions.turn_cancellation import require_no_cancel
+from wairu.sessions.turn_cancellation import cancellation_requested_in, require_no_cancel
 
 MAX_STEERS_PER_TURN = 8
 MAX_STEER_BYTES = 4096
@@ -151,6 +152,40 @@ def _receipt(db, row):
     }
 
 
+def _target(db, workspace, turn):
+    return db.execute(
+        """SELECT s.tail,s.category,s.parent,json_type(e.body,'$.attached_steering')='true' AS attached,
+                  json_type(e.body,'$.owner_steering')='true' AS owner,
+                  json_type(e.body,'$.headless_steering')='true' AS headless,
+                  json_type(e.body,'$.darwin_steering')='integer' AND json_extract(e.body,'$.darwin_steering')=1 AS darwin,
+                  json_type(e.body,'$.editor_buffer_guard')='true' AS darwin_editor,
+                  json_type(e.body,'$.darwin_owner_steering')='true' AS darwin_owner,
+                  json_type(e.body,'$.darwin_attached_steering')='true' AS darwin_attached
+           FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+           WHERE s.workspace=? AND s.id=? AND ((s.category='coding' AND e.kind='turn.opened')
+               OR (s.category='darwin-interactive' AND e.kind='darwin.opened'))""",
+        (workspace, turn),
+    ).fetchone()
+
+
+def attached_steering_at(db, workspace, turn):
+    """Read the current cursor only when the native turn granted companion steering."""
+    target = _target(db, workspace, turn)
+    if target is None:
+        return None
+    if target["category"] == "darwin-interactive":
+        from wairu.sessions.darwin_steering import DARWIN_TERMINAL
+
+        granted = target["darwin"] and (target["darwin_editor"] or target["darwin_attached"])
+        terminal = DARWIN_TERMINAL
+    else:
+        granted = target["attached"] if target["parent"] else target["headless"]
+        terminal = _TERMINAL
+        if granted and cancellation_requested_in(db, workspace, turn):
+            return None
+    return target["tail"] if granted and not db.execute(terminal, (turn,)).fetchone() else None
+
+
 def queue_steering(journal, workspace, turn, command, at, text, *, headless=False, editor_parent=None):
     validate_steer_text(text)
     if not valid_steering_command_id(command):
@@ -158,19 +193,7 @@ def queue_steering(journal, workspace, turn, command, at, text, *, headless=Fals
     owner = at is None
     with journal.transaction(write=True) as db:
         install_steering_inbox(db)
-        target = db.execute(
-            """SELECT s.tail,s.category,s.parent,json_type(e.body,'$.attached_steering')='true' AS attached,
-                      json_type(e.body,'$.owner_steering')='true' AS owner,
-                      json_type(e.body,'$.headless_steering')='true' AS headless,
-                      json_type(e.body,'$.darwin_steering')='integer' AND json_extract(e.body,'$.darwin_steering')=1 AS darwin,
-                      json_type(e.body,'$.editor_buffer_guard')='true' AS darwin_editor,
-                      json_type(e.body,'$.darwin_owner_steering')='true' AS darwin_owner,
-                      json_type(e.body,'$.darwin_attached_steering')='true' AS darwin_attached
-               FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-               WHERE s.workspace=? AND s.id=? AND ((s.category='coding' AND e.kind='turn.opened')
-                   OR (s.category='darwin-interactive' AND e.kind='darwin.opened'))""",
-            (workspace, turn),
-        ).fetchone()
+        target = _target(db, workspace, turn)
         darwin = target is not None and target["category"] == "darwin-interactive"
         if editor_parent is not None and (not darwin or not target["darwin_editor"] or target["parent"] != editor_parent):
             raise JournalConflict("The recorded turn belongs to another editor session")
@@ -214,8 +237,10 @@ def queue_steering(journal, workspace, turn, command, at, text, *, headless=Fals
         return _receipt(db, _row(db, workspace, turn, command))
 
 
-def steering_status(db, workspace, turn, command):
+def steering_status(db, workspace, turn, command, *, at=None, text_sha256=None):
     if row := _row(db, workspace, turn, command):
+        if at is not None and (row["at"] != at or sha256(row["text"].encode()).hexdigest() != text_sha256):
+            raise JournalConflict("The steering command ID already names different input")
         return _receipt(db, row)
     return None
 

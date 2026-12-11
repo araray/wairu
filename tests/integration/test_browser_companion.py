@@ -27,9 +27,11 @@ from tests.integration.test_coding_recovery import PROMPT
 from tests.integration.test_coding_recovery import workspace as coding_workspace
 from tests.integration.test_companion_socket import local_host, ready_socket
 from tests.integration.test_interactive_coding import (
+    FIRST_STEER,
     _complete,
     _eventually,
     _pending,
+    _seed_conversation,
     _start,
     _stop,
 )
@@ -212,6 +214,57 @@ async def test_browser_renders_saved_spec_verdict_after_a_passing_shell_check(tm
                     assert page["control"] is False and "sha256" not in json.dumps(closed["spec_verification"])
 
 
+async def test_browser_steers_an_attached_lite_turn(workspace, monkeypatch):
+    monkeypatch.setenv("HOME", str(workspace))
+    _seed_conversation(workspace)
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\naccept_attached_prompts=true\n")
+    (workspace / "steer-approval").touch()
+    (workspace / "verify.py").write_text("print('file checked')\n")
+    profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
+    owner, _, output = _start(workspace, profile, initial=True)
+    try:
+        turn = await asyncio.to_thread(_eventually, owner, output, lambda: _pending(workspace))
+        [approval] = turn.pending_approval_requests()
+        route = "api/turns/" + turn.id
+        steer = route + "/steering"
+        action = route + "/approvals/" + approval["request_id"]
+        with TemporaryDirectory(prefix="ws-steer-") as directory:
+            endpoint = Path(directory) / "host.sock"
+            with local_host(workspace, workspace, endpoint) as listener:
+                async with ready_socket(listener, endpoint, workspace), ClientSession() as session:
+                    with browser_bridge(workspace, endpoint, "--control") as link:
+                        page = await request(session, link, route)
+                        historical = await request(session, link, route + "?after=0&through=" + str(page["through_seq"]))
+                        assert "steering" not in historical
+                        review = await request(session, link, action)
+                        origin = {"Origin": link.url.rstrip("/")}
+                        maximum = page["steering"]["max_bytes"]
+                        suffix_bytes = maximum - len(FIRST_STEER) - 1
+                        correction = FIRST_STEER + "\n" + "é" * (suffix_bytes // 2) + "!" * (suffix_bytes % 2)
+                        assert len(correction.encode()) == maximum
+                        post = {key: page["steering"][key] for key in ("at", "tag")}
+                        post.update(command_id=uuid4().hex, text=correction)
+                        await request(session, link, steer, method="POST", headers=origin,
+                                      data={**post, "text": correction + "!"}, status=400)
+                        receipt = await request(session, link, steer, method="POST", headers=origin, data=post)
+                        assert receipt["state"] == "queued" and "text" not in receipt
+                        assert await request(session, link, action) == review
+                        await request(session, link, action, method="POST", headers=origin,
+                                      data={**review["review"], "approved": True})
+                        exit_code, result, error = await asyncio.to_thread(output.get, True, 30)
+                        assert exit_code == 0 and "Verified the edit." in result, (result, error)
+                        stored = await request(session, link, steer + "/" + post["command_id"])
+                        assert stored["state"] == "delivered" and stored["step"] == 2
+                        closed = await request(session, link, route)
+                        assert "steering" not in closed
+                        settled = [entry["text"] for row in closed["records"] for entry in row.get("steering", [])]
+                        assert settled == [correction]
+        assert (workspace / "steered-feedback").exists()
+    finally:
+        await asyncio.to_thread(_stop, owner, output)
+
+
 @pytest.mark.parametrize("approval_ui", ["http", "chrome"])
 async def test_browser_companion_observes_exact_receipts_and_survives_host_restart(workspace, approval_ui):
     if approval_ui == "chrome" and not (shutil.which("google-chrome") or shutil.which("chromium")):
@@ -247,6 +300,7 @@ async def test_browser_companion_observes_exact_receipts_and_survives_host_resta
                     assert (await request(session, control, "api/turns"))["control"] is True
                     page = await request(session, viewer, route)
                     assert page["records"][0]["text"] == PROMPT and page["pending"][0]["seq"] == pending["sequence"]
+                    assert "steering" not in await request(session, control, route)
                     text = await request(session, viewer, route + "/text/1")
                     assert b64decode(text["base64"]).decode() == PROMPT
                     assert (await request(session, viewer, route + "/plan"))["state"] == "inactive"
