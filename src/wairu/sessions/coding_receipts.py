@@ -1684,6 +1684,10 @@ class CodingReceipts(JournalWriter):
                 if (not valid_tool_inventory(inventory)
                         or inventory["runtime"] != body.get("completion", {}).get("runtime", inventory["runtime"])):
                     raise ValueError("Invalid saved tool inventory")
+            if "mcp_catalog_sha256" in body and (
+                self.category != "coding" or "tool_inventory" not in body or not _valid_digest(body["mcp_catalog_sha256"])
+            ):
+                raise ValueError("Invalid recorded MCP catalog binding")
             if self.opened.get("compaction") and (
                 not self.context_pressure
                 or body.get("pressure_sequence") != self.pressure_sequence(step)

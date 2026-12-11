@@ -617,6 +617,8 @@ main()
 
     @pytest.mark.parametrize("deferred", [False, True])
     def test_recorded_approval_refuses_a_changed_mcp_descriptor_after_restart(self, tmp_path, monkeypatch, deferred):
+        from wairu.sessions.journal import SessionJournal
+
         pytest.importorskip("avui")
         pytest.importorskip("openai")
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -711,11 +713,17 @@ main()
                     assert "original proposal" not in json.dumps(selected)
 
             asyncio.run(read_attached())
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            event_scope = (str(workspace.resolve()), "coding", turn["id"])
+            [catalog_digest] = {event["body"]["mcp_catalog_sha256"] for event in journal.events(*event_scope)
+                                if event["kind"] == "attempt.started"}
+            assert len(catalog_digest) == 64
+            requests = len(script.requests)
             run = [*launch, "--resume-turn", turn["id"]]
             calls.with_suffix(".descriptor").touch()
             with Peer(run, env, workspace, 45, tmp_path / "changed.log") as peer:
-                peer.terminal(b"contract_changed")
-                assert not calls.exists()
+                peer.terminal(b"contract_changed: The recorded MCP tool catalog changed")
+                assert not calls.exists() and len(script.requests) == requests
                 peer.send(f"/tools saved {turn['id']} {last}\r".encode())
                 peer.terminal(b"Source readiness")
                 peer.terminal(b"Provider observation")
@@ -728,6 +736,8 @@ main()
                 peer.terminal(b"The original message was recorded.")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=15) == 0
+            assert {event["body"]["mcp_catalog_sha256"] for event in journal.events(*event_scope)
+                    if event["kind"] == "attempt.started"} == {catalog_digest}
         assert [json.loads(line) for line in calls.read_text().splitlines()] == [
             ["record_message", {"text": "original proposal"}],
         ]
@@ -847,7 +857,9 @@ main()
             descriptor.touch()
             code, timed_out, stdout, stderr = fixture.invoke(entry, resume, env, workspace, 45)
             assert not timed_out and code == 1, stderr.decode()
-            assert json.loads(stdout)["state"] == "contract_changed"
+            refused = json.loads(stdout)
+            assert refused["state"] == "contract_changed"
+            assert "The recorded MCP tool catalog changed" in refused["detail"]
             assert not calls.exists()
             descriptor.unlink()
 
