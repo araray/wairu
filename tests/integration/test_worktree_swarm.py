@@ -3680,15 +3680,16 @@ def test_mixed_swarm_routes_failed_checks_to_their_own_writers(tmp_path, monkeyp
             assert code == status and not expired and not script.failures, (output, error, script.failures)
             return json.loads(output) if output else error.decode()
 
-        def wait_for_job(job):
+        def wait_for_job(job, expected_status=0):
             deadline = time.monotonic() + 45
             while (state := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
                 assert time.monotonic() < deadline
                 time.sleep(0.05)
-            assert state["state"] == "exited" and state["returncode"] == 0 and not script.failures, state
+            assert state["state"] == "exited" and state["returncode"] == expected_status, state
+            assert not script.failures, script.failures
             return run("swarm", "status", job["swarm_batch"])
 
-        def guided_launch(selections, log):
+        def guided_launch(selections, log, *, expected_status=0):
             page = saved_reviewer_page(jobs, workspace_writers=True)
             available = [row.pin["agent_id"] for row in page["reviewers"]]
             old_jobs = {row["id"] for row in jobs.list()}
@@ -3725,7 +3726,7 @@ def test_mixed_swarm_routes_failed_checks_to_their_own_writers(tmp_path, monkeyp
                 peer.send(b"\r")
                 peer.terminal(b"Background swarm")
                 [job] = [row for row in jobs.list() if row["id"] not in old_jobs]
-            return wait_for_job(job)
+            return wait_for_job(job, expected_status)
 
         writers = {}
         for name in ("alpha", "beta"):
@@ -3776,7 +3777,7 @@ def test_mixed_swarm_routes_failed_checks_to_their_own_writers(tmp_path, monkeyp
             report = run("swarm", "resume", batch, "--generation", "1", status=1)
         else:
             report = guided_launch([(alpha, "alpha", False, "Repair alpha"), (beta, "beta", False, "Repair beta")],
-                                   "guided-repairs.log")
+                                   "guided-repairs.log", expected_status=1)
             batch = report["batch_id"]
         first, second, fresh = report["members"]
         for name, member in (("alpha", first), ("beta", second)):

@@ -277,7 +277,7 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
         [turn] = ledger.journal.streams(str(workspace), "coding")
         balance = ledger.status(budget, attempts=True)
         draft = b"Check the result after the edit finishes."
-        with Peer(command, env, workspace, 65, tmp_path / "resumed-stats.log") as peer:
+        with Peer(command, env, workspace, 65, tmp_path / "resumed-stats.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(draft + b"\r")
             peer.terminal(b"Resume saved turn")
@@ -290,9 +290,11 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.terminal("Recorded input / output · 20 / 5 tokens · 25 total".encode())
             peer.terminal(f"Turn spending · USD · {format_usd(balance['settled'])} settled".encode())
             peer.send(b"/usage last --attempts\r")
-            peer.terminal(b"Step 1")
-            peer.terminal("Model usage · 20 in / 5 out · provider-reported".encode())
-            peer.terminal(f"Budget settlement · {format_usd(balance['settled'])} USD".encode())
+            peer.visible(
+                "Step 1",
+                "Model usage · 20 in / 5 out · provider-reported",
+                f"Budget settlement · {format_usd(balance['settled'])} USD",
+            )
             assert ledger.status(budget, attempts=True) == balance
             assert len(model.requests) == 1 and source.read_text() == fixture.ORIGINAL
             peer.send(b"/allow 1\r")
