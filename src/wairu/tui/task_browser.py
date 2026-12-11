@@ -385,10 +385,12 @@ class TaskBrowser(Stack):
             self._start(self._refresh_tasks)
 
     async def _run(self, action, *args):
+        operation = self.operation
         try:
             await action(*args)
         except (OSError, ValueError, sqlite3.Error) as exc:
-            self.hint.set_text(plain_output(str(exc)))
+            if self.operation is operation:
+                self.hint.set_text(plain_output(str(exc)))
 
     def _menu(self, entries, previous):
         self.selection.model.replace_all(entries)
@@ -476,6 +478,7 @@ class TaskBrowser(Stack):
         await self._open_worker_result(refs, ref, 1)
 
     async def _refresh_swarm(self, batch, following=False, *, tree_root=None):
+        operation = self.operation
         finished_retry = None
         if (self.message_target is not None or self.retry_review is not None or self.result_page is not None
                 or self.comparison is not None or self.worker_diff is not None or self.assignment_view is not None):
@@ -485,7 +488,10 @@ class TaskBrowser(Stack):
             if job["state"] not in ACTIVE_JOB_STATES:
                 finished_retry = job
         view = await asyncio.to_thread(self.store.swarm, batch)
-        if (self.message_target is not None or self.retry_review is not None or self.result_page is not None
+        # A watch read can overlap an owner action. Keep the newer view if
+        # that action started, even if it has already completed.
+        if (self.operation is not operation
+                or self.message_target is not None or self.retry_review is not None or self.result_page is not None
                 or self.comparison is not None or self.worker_diff is not None or self.assignment_view is not None):
             return
         nodes = {node["id"]: node for node in view["nodes"] if node.get("parent") in (None, batch)}
@@ -608,11 +614,12 @@ class TaskBrowser(Stack):
     async def _follow_swarm(self, batch):
         while self.batch == batch:
             await asyncio.sleep(1)
-            if (self.batch == batch and self.swarm_inspection is None
+            if (self.batch == batch and (self.operation is None or self.operation.done())
+                    and self.swarm_inspection is None
                     and self.message_target is None and self.retry_review is None
                     and self.result_page is None and self.comparison is None and self.worker_diff is None
                     and self.assignment_view is None):
-                self._start(self._refresh_swarm, batch, True)
+                await self._run(self._refresh_swarm, batch, True)
 
     async def _load_swarm_tree(self, batch, *, before=None):
         return await asyncio.to_thread(self.store.swarm_tree, batch, before=before)

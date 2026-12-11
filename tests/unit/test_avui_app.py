@@ -1105,6 +1105,7 @@ async def test_incomplete_foreground_turn_pauses_waiting_followup(interrupt):
 async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_path, monkeypatch):
     import sys
     import time
+    from threading import Event as ThreadEvent
 
     from avui.runtime import Event
 
@@ -1203,17 +1204,45 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
             other.worker_message_text(worker_id, queued["sequence"])
         assert draft not in backend.plain_text()
 
-        choose(view, worker_id, view.nodes)
-        text("i")
-        await wait_for(lambda: "Worker 2 inbox" in backend.plain_text())
-        assert draft not in backend.plain_text()
-        assert view.selection.cursor_key == queued["sequence"]
-        key("Enter")
-        await wait_for(lambda: draft in backend.plain_text() and host.surface.tree.focused_widget is view.detail)
-        assert "from operator" in backend.plain_text() and not approval.done()
+        roster_read = view.store.swarm
+        poll_started, release_poll = ThreadEvent(), ThreadEvent()
+        next_poll_started, release_next_poll = ThreadEvent(), ThreadEvent()
 
-        second = await asyncio.to_thread(send, view.message_targets[worker_id], "second-note", "Check edge cases too")
-        await wait_for(lambda: len(view.message_inboxes[worker_id]) == 2)
+        def delay_poll(batch):
+            if not poll_started.is_set():
+                snapshot = roster_read(batch)
+                poll_started.set()
+                assert release_poll.wait(10), "the first roster poll was not released"
+                return snapshot
+            if release_poll.is_set():
+                next_poll_started.set()
+                assert release_next_poll.wait(10), "the next roster poll was not released"
+            return roster_read(batch)
+
+        with monkeypatch.context() as polling:
+            polling.setattr(view.store, "swarm", delay_poll)
+            try:
+                await wait_for(poll_started.is_set)
+                choose(view, worker_id, view.nodes)
+                text("i")
+                await wait_for(lambda: "Worker 2 inbox" in backend.plain_text())
+                assert draft not in backend.plain_text()
+                assert view.selection.cursor_key == queued["sequence"]
+                key("Enter")
+                await wait_for(lambda: draft in backend.plain_text() and host.surface.tree.focused_widget is view.detail)
+                assert "from operator" in backend.plain_text() and not approval.done()
+
+                second = await asyncio.to_thread(
+                    send, view.message_targets[worker_id], "second-note", "Check edge cases too",
+                )
+                text("r")
+                await wait_for(lambda: len(view.message_inboxes[worker_id]) == 2)
+                release_poll.set()
+                await wait_for(next_poll_started.is_set)
+                assert len(view.message_inboxes[worker_id]) == 2
+            finally:
+                release_poll.set()
+                release_next_poll.set()
         assert view.selection.model.at(0)["label"] == f"#{second['sequence']} · g1 · queued"
         assert draft in backend.plain_text() and "Check edge cases too" not in backend.plain_text()
         assert view.selection.cursor_key == queued["sequence"]
