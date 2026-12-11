@@ -740,8 +740,6 @@ main()
             peer.send(b'/history find "release references"\r')
             peer.terminal("darwin ·".encode())
             peer.terminal(source_turn.encode())
-            peer.send(f"/history read {source_turn} --lines 5-5\r".encode())
-            peer.terminal("Council source ·".encode(), b":5-5", first.encode())
             assert len(provider.requests) == calls_before
             exchange(peer, vague, darwin_answer)
             peer.send(b"/quit\r")
@@ -776,4 +774,12 @@ main()
         page = json.loads(shown.stdout)
         assert page["council_source"] == f"{source_turn}@{row['sequence']}:5-5"
         assert page["lines"] == [{"number": 5, "text": first}]
+        calls_before = len(provider.requests)
+        with Peer([*entry, *lite], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "exact-lines.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/history read {source_turn} --lines 5-5\r".encode())
+            peer.terminal("Council source ·".encode())
+            peer.terminal(page["council_source"].encode())
+            peer.terminal(first.encode())
+        assert len(provider.requests) == calls_before
 

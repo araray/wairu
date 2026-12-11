@@ -26,7 +26,7 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
     earlier = "Record the rollout choice."
     source_text = "The previous decision used rollout λ-19."
     excerpt = scenario == "excerpt-reopen"
-    excluded = "Unrelated note outside the grant. " * 200
+    excluded = "Unrelated note outside the grant. " * 70
     saved_answer = f"{source_text}\n{excluded}" if excerpt else source_text
     prompt = "Ask the Council to check the earlier decision."
     question = "What evidence can be verified about the rollout?"
@@ -92,7 +92,8 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
                        '[agents.reflection]\nmode="on_failure"\n'
                        '[agents.convergence]\nrequire_final_answer=true\n'
                        '[wairu.darwin]\nrepl_record_turns=true\nrepl_history_turns=0\n'
-                       + ('[wairu.coordination]\ncouncil_tool_source_bytes=1600\n' if excerpt else '')
+                       + ('[wairu.history]\nlookup_bytes=1024\n'
+                          '[wairu.coordination]\ncouncil_tool_source_bytes=1600\n' if excerpt else '')
                        + '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
                        '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
                        f'seats=["reader=deepseek:{fixture.MODEL}","observer=deepseek:{fixture.MODEL}"]\n')
@@ -122,6 +123,9 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             if excerpt:
                 with pytest.raises(ValueError, match="byte allowance"):
                     await council_tool_command(source_session, [*options, f"reader={selector}"])
+                await source_session.process_input(f"/history read {turn} --lines 6-6")
+                oversized = capsys.readouterr().out
+                assert "display byte allowance" in oversized and "Unrelated note" not in oversized
                 await source_session.process_input(f"/history read {turn} --lines 5-5")
                 shown = capsys.readouterr().out
                 selector += ":5-5"

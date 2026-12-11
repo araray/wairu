@@ -37,6 +37,13 @@ class DialogueLookupPolicy:
                 "limit": self.limit, "bytes": self.bytes}
 
     @classmethod
+    def from_config(cls, config: dict) -> DialogueLookupPolicy:
+        defaults = cls()
+        return cls(**{
+            name: config.get(f"lookup_{name}", getattr(defaults, name)) for name in ("candidates", "limit", "bytes")
+        })
+
+    @classmethod
     def from_record(cls, record: dict) -> DialogueLookupPolicy:
         if (not isinstance(record, dict) or record.keys() != {"version", "lite_session", "candidates", "limit", "bytes"}
                 or type(record["version"]) is not int or record["version"] not in (1, 2)
@@ -51,10 +58,7 @@ def lookup_admission(journal, workspace, parent, lite_session, config) -> dict |
         raise ValueError("[wairu.history].lookup must be a boolean.")
     if not enabled:
         return None
-    defaults = DialogueLookupPolicy()
-    policy = DialogueLookupPolicy(**{
-        name: config.get(f"lookup_{name}", getattr(defaults, name)) for name in ("candidates", "limit", "bytes")
-    })
+    policy = DialogueLookupPolicy.from_config(config)
     if not read_dialogue(journal, workspace, parent, limit=1, lite_session=lite_session):
         return None
     return policy.record(lite_session)

@@ -1055,7 +1055,11 @@ class REPLCommandHandler:
         return True
 
     async def _lookup_history(self, args: str) -> bool:
-        from wairu.sessions.dialogue_lookup import lookup_dialogue, lookup_dialogue_lines
+        from wairu.sessions.dialogue_lookup import (
+            DialogueLookupPolicy,
+            lookup_dialogue,
+            lookup_dialogue_lines,
+        )
         from wairu.sessions.journal import default_journal
 
         try:
@@ -1068,9 +1072,11 @@ class REPLCommandHandler:
                     if tokens and tokens[0] == "--lines":
                         if len(tokens) != 2:
                             raise ValueError("Use /history read TURN --lines FIRST-LAST.")
+                        policy = DialogueLookupPolicy.from_config(self.session._wairu_config_section("history"))
                         page = await asyncio.to_thread(
                             lookup_dialogue_lines, default_journal(), str(Path.cwd().resolve()),
                             self.session.session_id, turn_id, tokens[1], client=self.session._llmcore,
+                            max_bytes=policy.bytes,
                         )
                         console.print(Text(f"Council source · {page['council_source']}", style="dim"))
                         for row in page["lines"]:
