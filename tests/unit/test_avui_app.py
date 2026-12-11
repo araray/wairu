@@ -3874,6 +3874,39 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
         await run
 
 
+async def test_plan_inspection_reads_the_saved_draft_during_an_active_turn():
+    calls = []
+
+    class PlanSession(ReviewSession):
+        async def review_session_plan(self, arguments):
+            calls.append(arguments)
+            return "Plan revision 2 · Repair the failing check"
+
+    session = PlanSession()
+    backend = HeadlessBackend(HeadlessConfig(Size(100, 26)))
+    host = WairuAvui(session, backend)
+    mounted = asyncio.create_task(host.run())
+    release = asyncio.Event()
+    try:
+        await wait_for(lambda: getattr(session, "ui", None) is host)
+        turn = host.turn = asyncio.create_task(release.wait())
+        host.composer.set_text("/plan show")
+        assert host.composer.submit()
+        await wait_for(lambda: "Repair the failing check" in backend.plain_text())
+        assert calls == ["show"] and host.composer.value == ""
+        assert host.turn is turn and not turn.done()
+
+        draft = "/plan accept 2 " + "a" * 64
+        host.composer.set_text(draft)
+        assert host.composer.submit()
+        assert host.composer.value == draft and host._held_slash_command == (draft, turn)
+        assert calls == ["show"]
+    finally:
+        release.set()
+        host.app.stop(reason="test complete")
+        await mounted
+
+
 async def test_busy_slash_command_keeps_draft_until_ready():
     release = asyncio.Event()
     old_release = asyncio.Event()

@@ -1040,6 +1040,11 @@ class WairuAvui:
                 return
             args = command[len("/trace"):].lstrip()
             self.inspection = asyncio.create_task(self._inspect_recorded_trace(args))
+        elif token == "plan" and command.casefold().split()[1:] in ([], ["show"]):
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            self.inspection = asyncio.create_task(self._inspect_plan())
         elif command.split()[:2] == ["/council", "inspect"]:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -4581,6 +4586,16 @@ class WairuAvui:
 
         try:
             report = await asyncio.to_thread(tower_report, args)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
+        else:
+            self._show_report(_escape_terminal_controls(report))
+
+    async def _inspect_plan(self) -> None:
+        from wairu.repl.commands import _escape_terminal_controls
+
+        try:
+            report = await self.session.review_session_plan("show")
         except (ValueError, OSError, sqlite3.Error) as exc:
             self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
         else:
