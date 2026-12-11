@@ -55,27 +55,23 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # wairu's hard dependency llmcore (and llmcore's own dependency confy)
-      # is NOT published on PyPI — the "llmcore" and "confy" projects there
-      # are unrelated third-party packages. Install both from their public
-      # GitHub repositories before resolving wairu itself.
+      # Resolve the declared ecosystem dependencies from their GitHub repos.
+      # The OpenAI SDK serves the loopback DeepSeek fixtures.
       - name: Install ecosystem dependencies from GitHub
         run: |
           pip install \
             "confy @ git+https://github.com/araray/confy.git" \
-            "llmcore @ git+https://github.com/araray/llmcore.git"
+            "grimoire @ git+https://github.com/araray/grimoire.git" \
+            "llmcore[openai] @ git+https://github.com/araray/llmcore.git"
 
-      # No optional extras: see the header comment for why [rag] cannot be
-      # installed here. grimoire is intentionally NOT installed either: it
-      # is not a declared dependency of wairu, and PyPI's "grimoire" is an
-      # unrelated third-party project.
+      # Install the standard test profile.
       - name: Install wairu
         run: pip install -e ".[test]"
 
       # Hard deps must actually be importable — fail fast here rather than
       # letting tests skip politely on a broken install.
       - name: Guard hard dependencies importable
-        run: python -c "import typer, llmcore, wairu; print('typer/llmcore/wairu importable')"
+        run: python -c "import grimoire, llmcore, typer, wairu; print('grimoire/llmcore/typer/wairu importable')"
 
       - name: Version drift check (__version__ vs distribution metadata)
         run: |
@@ -92,11 +88,7 @@ jobs:
           print(f"wairu {meta}: __version__ matches distribution metadata")
           EOF
 
-      # Deselects: the three Darwin cross-repo smoke tests that import
-      # semantiscan/grimoire directly (not installable here, see header).
-      # Everything else (unit, cli, daemon, integration) runs against mocks
-      # and stays green without the [rag] extra — verified by blocking
-      # semantiscan/grimoire imports and running the suite locally.
+      # The three Darwin smoke tests listed below use the Semantiscan extra.
       #
       # Coverage ratchet: this exact invocation measured 76.404% total
       # coverage on 2026-07-05 with semantiscan/grimoire imports blocked,
