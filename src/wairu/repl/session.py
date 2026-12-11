@@ -2135,11 +2135,12 @@ class REPLSession:
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
             stream=submission.turn_id if submission is not None else None,
         )
-        async with AsyncExitStack() as capture, receipts.coordinate_interactive():
+        protocol = self._wairu_config_section("protocol")
+        keep_wal = keep_coding_journal_open_from_config(protocol)
+        async with AsyncExitStack() as capture, receipts.coordinate_interactive(keep_wal=keep_wal):
             if getattr(submission, "queued", False) and submission != await self.next_queued_goal_round():
                 raise JournalConflict("The queued goal changed before the round opened.")
             response_fields = {}
-            protocol = self._wairu_config_section("protocol")
             requested = getattr(submission, "response_schema", None)
             schema = ResponseSchema.from_record(requested) if requested is not None else self.response_schema
             if schema is not None:
@@ -2915,7 +2916,10 @@ class REPLSession:
         try:
             action = "Recovering saved answer for" if receipts.saved_answer_only else "Reopening recorded turn"
             self._recorded_notice(f"{action} {receipts.id}")
-            async with AsyncExitStack() as capture, receipts.coordinate_interactive():
+            keep_wal = keep_coding_journal_open_from_config(self._wairu_config_section("protocol")) and not (
+                receipts.closed or receipts.archived or receipts.saved_answer_only
+            )
+            async with AsyncExitStack() as capture, receipts.coordinate_interactive(keep_wal=keep_wal):
                 if callback := getattr(self._ui, "recorded_turn_preparing", None):
                     callback(receipts)
                 await asyncio.to_thread(receipts.load)

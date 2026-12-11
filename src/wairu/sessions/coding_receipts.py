@@ -3489,15 +3489,16 @@ class CodingReceipts(JournalWriter):
                 raise
 
     @asynccontextmanager
-    async def coordinate_interactive(self) -> AsyncIterator[None]:
+    async def coordinate_interactive(self, *, keep_wal: bool = False) -> AsyncIterator[None]:
         with self.claim():
-            try:
-                yield
-            except UnsettledTurn as exc:
-                diagnostic = exc.diagnostic()
-                if self.opened and not self.saved_answer_only and self.blocked != diagnostic:
-                    await self.add("recovery.blocked", str(self.tail), **diagnostic)
-                raise
+            async with self.journal.retain_wal(enabled=keep_wal):
+                try:
+                    yield
+                except UnsettledTurn as exc:
+                    diagnostic = exc.diagnostic()
+                    if self.opened and not self.saved_answer_only and self.blocked != diagnostic:
+                        await self.add("recovery.blocked", str(self.tail), **diagnostic)
+                    raise
 
     async def open_interactive(self, *, submission=None, reference_dirs=None, reserve_check_round=False,
                                observed_dialogue: str | None = None, **body) -> None:
