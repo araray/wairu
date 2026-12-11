@@ -29,7 +29,9 @@ def restore_session_from_state(session: Any, state: Any) -> bool:
         return False
 
     approved_tools = extra.get("approved_tools")
-    if isinstance(approved_tools, list) and hasattr(session, "_approved_tools"):
+    # Older checkpoints conflated interactive confirmations with name grants.
+    if (extra.get("approved_tools_explicit") is True
+            and isinstance(approved_tools, list) and hasattr(session, "_approved_tools")):
         session._approved_tools = {str(tool) for tool in approved_tools if str(tool)}
 
     pending_tool_approval = extra.get("pending_tool_approval")
@@ -38,7 +40,8 @@ def restore_session_from_state(session: Any, state: Any) -> bool:
         "_darwin_pending_tool_approval",
     ):
         session._darwin_pending_tool_approval = [
-            item for item in pending_tool_approval if isinstance(item, dict)
+            {key: value for key, value in item.items() if key != "request_id"}
+            for item in pending_tool_approval if isinstance(item, dict)
         ]
 
     darwin_state = extra.get("darwin_state")

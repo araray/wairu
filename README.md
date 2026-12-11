@@ -12,218 +12,189 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Wairu is a command-line agent that pairs a streaming interactive REPL with an
-autonomous "fly" mode, native tool calling with human-in-the-loop approval, and
-a headless one-shot mode for scripting and CI. It is the CLI face of a five-repo
-ecosystem: [llmcore](https://github.com/araray/llmcore) (providers, storage,
-sandbox, and the Darwin cognitive cycle) is the required backbone, with optional
-integrations for [semantiscan](https://github.com/araray/semantiscan)
-(retrieval + long-term memory), [grimoire](https://github.com/araray/grimoire)
-(typed skill/tool contracts), and confy (layered configuration).
+Wairu is a coding agent for your terminal. You can chat with it
+interactively, run one headless turn from a script or CI job, or connect it
+to an editor or another agent. It calls tools natively, asks for approval
+before gated actions, and records turns so you can inspect and resume
+interrupted work.
 
-## Highlights
+[llmcore](https://github.com/araray/llmcore) is the required backbone. It
+provides provider adapters, routing, storage, spending guards and the Darwin
+cognitive cycle. [semantiscan](https://github.com/araray/semantiscan)
+(retrieval and memory), [grimoire](https://github.com/araray/grimoire) (typed
+skills and workflows) and confy (layered configuration) complete the
+ecosystem.
 
-- **Interactive REPL** (`wairu run`) — conversational agent with streaming
-  output, native tool calling, interactive approval prompts, session resume,
-  and a rich slash-command set (`/help`, `/tools`, `/cost`, `/undo`,
-  `/persona`, `/memory`, `/skills`, `/resume`, and more).
-- **Autonomous mode** (`wairu fly`) — goal-driven execution with resource
-  constraints (iterations / cost / wall-clock), checkpoint/resume, and
-  transcript export.
-- **Headless / scripting mode** (`wairu -p`) — one agentic turn, no UI, plain
-  text or JSON on stdout, with a non-interactive tool-approval policy. Built
-  for shell pipelines and CI.
-- **MCP client and server** — consume any Model Context Protocol server's tools
-  (`wairu mcp add …`) and expose wairu's own tools to other agents
-  (`wairu mcp serve`).
-- **Deep research** (`wairu research`) — a research-tuned preset with a deduped
-  citation ledger, opt-in per-run document ingestion, a claim-verification
-  pass, and cited-report export (`--output report.md`).
-- **Long-term memory** (opt-in) — cross-session episodic/semantic memory backed
-  by semantiscan, recalled into context before each turn.
-- **Personas & skills** (opt-in) — named prompt/model/toolset bundles (F7) and
-  Grimoire runes/rituals surfaced as skills and recipes (F8).
-- **Multimodal I/O** — attach images to a prompt for vision models; OCR,
-  transcription, and (approval-gated) image / speech generation.
-- **Subagents** — delegate a scoped subtask, or fan a list out in parallel, to
-  isolated child agents (`task` / `batch_task` tools).
-- **Content moderation** (opt-in) — a two-stage input/output gateway on the
-  tool dispatcher.
-- **Two execution engines** — a default lite `chat()` loop and an opt-in Darwin
-  8-phase cognitive engine with a streaming loop (`--engine darwin`).
+## Wairu and Wairu NEXT
 
-Every capability beyond the core REPL/fly loop is **off or conservative by
-default**; you opt in per run, per session, or in config. See
-[USAGE.md](USAGE.md) for the full reference and
-[docs/IMPROVEMENT_PLAN_2026-07.md](docs/IMPROVEMENT_PLAN_2026-07.md) for the
-capability roadmap (workstreams F1–F12).
+This branch (`feature/wairu-next`) installs two commands that run the same
+program with different default profiles:
 
-## Installation
+| Command | Defaults |
+|---|---|
+| `wairu` | Uses the defaults from your profile. |
+| `wairu-next` | Defaults to recorded Lite turns in the interactive terminal, with scoped workspace instructions, batched reads and AVUI on a TTY. Without the `avui` package, it falls back to the classic terminal. Use `--record-turn` to record a headless turn. |
 
-```bash
-# From source (development install)
-pip install -e .
+Examples below use `wairu-next`. See
+[CLI reference: entry points](docs/reference/cli.md#entry-points).
 
-# With optional extras
-pip install -e ".[rag]"     # semantiscan-backed memory / retrieval
-pip install -e ".[mcp]"     # MCP client + server (mcp SDK)
-pip install -e ".[all]"     # everything, including dev tooling
+## What it does
+
+- **Interactive terminal** (`wairu-next run`): streaming chat with tool
+  approvals, slash commands, queued follow-ups and steering. It uses AVUI,
+  Textual or the classic terminal.
+- **Headless turns** (`wairu-next -p`): one turn per process with `text`,
+  `json` or versioned `jsonl` output and
+  [documented exit codes](docs/reference/headless-output.md#exit-codes).
+- **Recorded turns and recovery**: inspect, resume, pause, steer or archive
+  saved work with `wairu-next turn …`. A provider request is sent again only
+  after you authorize it.
+- **Guards**: approval policies, workspace budgets, required shell checks
+  (`--require-check`), JSON Schema answers (`--response-schema`) and loop
+  stops for repeated tool work.
+- **Evidence**: context previews, usage and tool receipts, private traces
+  (`wairu-next trace`), and a workspace code index (`wairu-next index`).
+- **Multi-model review** *(experimental)*: read-only reviewer swarms
+  (`swarm`) and voting councils (`council`). Swarm findings and cited passages
+  can be passed to a council as pinned evidence.
+- **Integrations**: ACP editor agent (`acp`), MCP client and server (`mcp`),
+  a local companion host (`host`, `web`), Git worktree assignments
+  (`worktree`) and Grimoire workflows (`workflow`).
+- **Opt-in extras**: the Darwin engine, `fly` autonomous goals, `research`
+  with cited reports, long-term memory, personas, skills, multimodal I/O
+  and moderation.
+
+The [feature status table](docs/MANUAL.md#9-feature-status) shows which
+features are core, conditional, experimental or opt-in.
+
+<p align="center">
+  <img src="docs/diagrams/entry-points-runtime.svg"
+       alt="The terminal, headless CLI and ACP editor share the recorded Lite loop. llmcore delivers model requests, Wairu handles tool approvals and execution, and the private journal preserves committed evidence."
+       width="900">
+</p>
+
+The terminal, headless CLI and ACP editor can use the recorded Lite loop.
+The companion host inspects and controls recorded work, and the MCP server
+exposes selected tools to other agents. Use `--engine darwin` on commands
+that offer engine selection.
+
+## Quickstart
+
+On Windows, run this from PowerShell with Python 3.11 or newer and Git
+available. The Wairu repository is private, so sign in to GitHub through
+your Git credential helper. If your GitHub access uses SSH, pass `--ssh`.
+
+```powershell
+py -3.11 .\scripts\install_next.py "C:\Dev\Wairu"
+& "C:\Dev\Wairu\.venv\Scripts\wairu-next.exe" --version
 ```
 
-Requires Python 3.11+ and `llmcore>=0.49.14` (pulled in automatically).
+The script clones Wairu's `feature/wairu-next` branch and the `main`
+branches of Confy, Grimoire, and llmcore from GitHub. It installs all four
+checkouts in editable mode in the destination's `.venv`. Run it again to
+fast-forward existing checkouts and refresh the environment. The
+`openai` extra supplies the SDK used by OpenAI, DeepSeek, and Kimi. Pass
+`--llmcore-extras openai,anthropic` to include Anthropic or
+`--llmcore-extras=` for a base install.
 
-## Quick start
+**1. Use an existing virtual environment.** In this workspace, use
+`/av/venvs/wairu`. On other machines, choose a dedicated venv you already
+have.
 
-Wairu talks to whatever LLM provider you configure. API keys are read from
-environment variables — never hardcode them. This example uses the remote
-DeepSeek provider:
-
-```bash
-# Provide your key via the environment (or load it from a .env file)
-export DEEPSEEK_API_KEY=sk-...
-
-# One-shot headless turn (great for trying it out or scripting)
-wairu -p "List the Python files in src/ and summarize what each does" \
-  --provider deepseek --model deepseek-chat
-
-# Machine-readable output for pipelines
-wairu -p "Find the TODOs in this repo" \
-  --provider deepseek --model deepseek-chat \
-  --output-format json
-
-# Let the agent actually run tools without a human to approve (CI / sandboxes)
-wairu -p "Run the test suite and report failures" \
-  --provider deepseek --model deepseek-chat \
-  --permission-mode approve-all
+```sh
+WAIRU_VENV=/av/venvs/wairu          # or your own dedicated venv
+"$WAIRU_VENV/bin/python" -m pip install -e .   # from this checkout, if not yet installed
+. "$WAIRU_VENV/bin/activate"
 ```
 
-Interactive session:
+For the pinned NEXT preview with AVUI, guarded llmcore and indexed evidence,
+use the [preview bundle](deploy/README.md#install-the-pinned-preview).
 
-```bash
-wairu run --provider deepseek --model deepseek-chat
-# then chat naturally; use /help to list slash commands, /tools to see tools,
-# /quit to exit.
+**2. Inspect the current configuration.** This command runs locally
+without a model call.
+
+```sh
+wairu-next status
 ```
 
-Autonomous goal:
+**3. Connect a provider.** Keys come from the environment, the system
+keyring or a dotenv entry you name. Replace the placeholder with your
+provider's key for this shell.
 
-```bash
-wairu fly "Add missing docstrings to src/wairu/plugins/" \
-  --provider deepseek --model deepseek-chat \
-  --max-iterations 15 --max-cost 2.0
+```sh
+export DEEPSEEK_API_KEY='YOUR_KEY_HERE'
+wairu-next status --check-provider deepseek --check-chat
 ```
 
-> The shipped `default_provider` is `ollama` (local, no key). Set your own
-> provider/model in `~/.config/wairu/config.toml` (`wairu init`) or pass
-> `--provider` / `--model` per invocation. Any llmcore-supported provider works
-> (anthropic, openai, google, deepseek, openrouter, mistral, xai, ollama, …).
+Without a key, the shipped default provider is local `ollama`.
 
-## Commands at a glance
+**4. Run a turn.** Routes use `INSTANCE:MODEL`. The model ID can include
+slashes, as in `openrouter:z-ai/glm-5.3-flash`.
 
-| Command | Purpose |
-|---------|---------|
-| `wairu run` | Interactive streaming REPL (default when no command is given) |
-| `wairu fly "<goal>"` | Autonomous goal-driven execution |
-| `wairu research "<topic>"` | Deep-research preset (citations + cited report) |
-| `wairu -p "<prompt>"` | Headless one-shot turn (text or JSON) |
-| `wairu goal <action>` | Manage persistent goals |
-| `wairu mcp <action>` | Manage MCP servers; serve wairu's own tools |
-| `wairu status` | Show configuration, providers, storage, sessions |
-| `wairu config <action>` | Inspect / edit / validate configuration |
-| `wairu plugin <action>` | List and toggle plugins |
-| `wairu daemon <action>` | Background 24/7 autonomous operation |
-| `wairu init` | Create `~/.config/wairu/config.toml` (+ `WAIRU.md`) |
+```sh
+# Headless and read-only: deny-all removes gated tools such as edits and shell
+wairu-next -p "Summarize each package under src/ in one line." \
+  --model deepseek:deepseek-chat --permission-mode deny-all
 
-Global flags (before any subcommand): `--version/-v`, `--config/-c`,
-`--verbose/-V`, `--debug`, and the headless set `--print/-p`,
-`--output-format`, `--allowed-tools`, `--permission-mode`, `--image`,
-`--provider`, `--model`. Full details in [USAGE.md](USAGE.md).
+# Machine-readable progress for scripts and agents
+wairu-next -p "Find the TODOs in this repo" \
+  --model deepseek:deepseek-chat --permission-mode deny-all --output-format jsonl
 
-## Configuration
-
-Wairu uses a layered TOML configuration. Resolution order (later wins): package
-defaults → `~/.config/wairu/config.toml` → `--config`/`$WAIRU_CONFIG` file. Run
-`wairu init` to generate a fully-commented starter config, then edit it.
-
-```bash
-wairu init              # write ~/.config/wairu/config.toml (+ WAIRU.md if in a project)
-wairu config show       # effective config with source annotations
-wairu config path       # where configs are read from
+# Interactive terminal (/help, /model, /tools, /quit)
+wairu-next run --model deepseek:deepseek-chat
 ```
 
-API keys always come from environment variables, e.g.:
+For the full walkthrough, see [Getting started](docs/guides/getting-started.md).
 
-```bash
-export ANTHROPIC_API_KEY=sk-ant-...
-export OPENAI_API_KEY=sk-...
-export DEEPSEEK_API_KEY=sk-...
-export OPENROUTER_API_KEY=sk-or-...
-```
+## Integrate and deploy
 
-Every configurable behavior lives under a `[wairu.*]` section (autonomous,
-darwin, context, resilience, protocol, moderation, budget, project, hooks,
-router, model_tiers, grimoire, persona, memory, semantiscan, mcp, research,
-plugins.*, daemon, solver, transcript). See the
-[configuration reference in USAGE.md](USAGE.md#configuration-reference).
+| Goal | Start here |
+|---|---|
+| Scripts and CI | [Automate Wairu](docs/guides/headless-automation.md), [headless output and exit codes](docs/reference/headless-output.md) |
+| Supervise Wairu from another agent | [AI agent operating guide](docs/AGENT_GUIDE.md) |
+| Editors (ACP) | [ACP editors](docs/guides/editor-acp.md) |
+| Python clients and the companion host | [Python and integration API](docs/reference/python-api.md) |
+| MCP servers, skills, personas, hooks | [Customize Wairu](docs/guides/customize.md) |
+| Pinned preview and the systemd service | [deploy/README.md](deploy/README.md) |
 
-## Architecture
+## Documentation
 
-Wairu is a thin, opinionated CLI over llmcore's cognitive infrastructure:
+- [Documentation index](docs/README.md): every guide and reference, by task
+- [Manual](docs/MANUAL.md): how Wairu works, in nine short sections
+- [Getting started](docs/guides/getting-started.md): install, connect a provider, run a first task
+- [Cheat sheet](docs/CHEATSHEET.md): one page of commands, flags and exit codes
+- [AI agent guide](docs/AGENT_GUIDE.md): safe automation patterns for agents
+- [CLI command reference](docs/reference/cli.md) and
+  [configuration reference](docs/reference/configuration.md)
+- [Python and integration API reference](docs/reference/python-api.md)
+- [USAGE.md](USAGE.md): long-form reference for every feature
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│                          Wairu CLI                           │
-│  run · fly · research · -p (headless) · mcp · daemon · …      │
-│  ── tool dispatcher (HITL approval, moderation, hooks) ──     │
-│  ── plugins: shell files web semantiscan todos memory        │
-│               media subagents research + MCP bridge ──        │
-└───────────────┬──────────────────────────────────────────────┘
-                │
-   ┌────────────┴───────────┐   ┌──────────────┐   ┌───────────┐
-   │        llmcore         │   │ semantiscan  │   │ grimoire  │
-   │ providers · storage ·  │   │ retrieval +  │   │ typed     │
-   │ sandbox · Darwin       │   │ long-term    │   │ skill/    │
-   │ 8-phase cognitive cycle│   │ memory       │   │ tool runes│
-   └────────────────────────┘   └──────────────┘   └───────────┘
-```
-
-- **llmcore** (required): provider abstraction, session/vector storage, code
-  sandbox, and the Darwin cognitive cycle
-  (PERCEIVE→PLAN→THINK→VALIDATE→ACT→OBSERVE→REFLECT→UPDATE).
-- **semantiscan** (optional, `[rag]` extra): retrieval strategies and the
-  four-tier memory store behind long-term memory.
-- **grimoire** (optional): typed tool/skill contracts (runes) and recipes
-  (rituals).
+For the exact options of any command, run `wairu-next COMMAND --help`.
+Plans under `docs/` such as the
+[improvement plan](docs/IMPROVEMENT_PLAN_2026-07.md) describe direction,
+not shipped behavior.
 
 ## Development
 
-```bash
-git clone https://github.com/araray/wairu.git
-cd wairu
-python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+Use an existing dedicated venv. In this workspace, that is `/av/venvs/wairu`.
 
-pytest tests/                      # run the suite
-pytest tests/ --cov=wairu          # with coverage
-ruff check src/ tests/             # lint (must be clean)
-mypy src/wairu                     # type check
+```sh
+WAIRU_VENV=/av/venvs/wairu
+"$WAIRU_VENV/bin/python" -m pip install -e ".[dev]"
+
+"$WAIRU_VENV/bin/pytest" tests/                  # run the suite
+"$WAIRU_VENV/bin/pytest" tests/ --cov=wairu      # with coverage
+"$WAIRU_VENV/bin/ruff" check src/ tests/         # lint (must be clean)
+"$WAIRU_VENV/bin/mypy" src/wairu                 # type check
 ```
 
-Live-provider and sandbox end-to-end tests are gated behind opt-in markers
-(`live_llm`, `sandbox_e2e`) and are not run by default.
+Live-provider and sandbox end-to-end tests are behind opt-in markers
+(`live_llm`, `sandbox_e2e`) and do not run by default.
 
-## Requirements
-
-- Python 3.11+
-- llmcore >= 0.49.14
-- typer >= 0.12, rich >= 14.3, prompt_toolkit >= 3.0, pydantic >= 2.0
-
-## See also
-
-- [USAGE.md](USAGE.md) — full command, slash-command, tool, and config reference
-- [docs/IMPROVEMENT_PLAN_2026-07.md](docs/IMPROVEMENT_PLAN_2026-07.md) — the
-  master plan and capability roadmap (F1–F12)
+Requirements: Python 3.11+, llmcore >= 0.52.0, typer >= 0.12,
+rich >= 14.3, prompt_toolkit >= 3.0 and pydantic >= 2.0. Source:
+<https://github.com/araray/wairu>.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+MIT License. See [LICENSE](LICENSE) for details.

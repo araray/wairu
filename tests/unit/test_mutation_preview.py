@@ -18,13 +18,44 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from unittest.mock import AsyncMock
 
+import json
+import pytest
+
 from wairu.sessions.mutation_preview import (
     MUTATING_FILE_TOOLS,
+    bind_mutation_revision,
     compute_mutation_preview,
+    literal_replacement_diff,
+    mutation_preview_is_current,
     mutation_target_path,
     unified_diff_text,
 )
 from wairu.sessions.tool_dispatch import ApprovalContext, ToolDispatcher
+
+
+def test_reviewed_edit_accepts_only_the_complete_matching_digest(tmp_path):
+    target = tmp_path / "owned.txt"
+    target.write_text("before\n")
+    arguments = {"path": str(target), "old_string": "before", "new_string": "after"}
+    preview = compute_mutation_preview("patch_file", arguments)
+    digest = preview.revision.removeprefix("sha256:")
+    for revision in (digest, digest.upper(), preview.revision):
+        bound = bind_mutation_revision({**arguments, "expected_revision": revision}, preview)
+        assert bound["expected_revision"] == preview.revision
+    for revision in (digest[:20], "0" * 64, "absent"):
+        with pytest.raises(ValueError, match="Stale file revision"):
+            bind_mutation_revision({**arguments, "expected_revision": revision}, preview)
+
+
+def test_literal_replacement_diff_omits_oversized_excerpts_and_keeps_later_small_changes():
+    result = literal_replacement_diff("edit_file", {"edits": [
+        {"old": "before", "new": "😀" * 512},
+        {"old": "keep\nremove\nold\n", "new": "keep\nnew\n"},
+        {"old": "unchanged", "new": "unchanged"},
+    ]})
+    assert result == {"omitted_replacements": 1, "excerpts": [{
+        "replacement": 2, "diff": "@@ -2,2 +2 @@\n-remove\n-old\n+new",
+    }]}
 
 # =========================================================================
 # compute_mutation_preview
@@ -158,6 +189,83 @@ class TestComputeMutationPreview:
         assert preview.diff == ""
         assert preview.error is not None
 
+    def test_atomic_edit_file_does_not_offer_a_partial_diff(self, tmp_path):
+        target = tmp_path / "mixed.txt"
+        target.write_text("unique\nduplicate\nduplicate\n")
+        preview = compute_mutation_preview("edit_file", {
+            "path": str(target), "atomic": True,
+            "edits": [{"old": "unique", "new": "changed"}, {"old": "duplicate", "new": "ambiguous"}],
+        })
+        assert preview.rejected_batch and preview.failed_edits == 1
+        assert "No edits were applied" in preview.error and "2 times" in preview.error
+        assert "Re-read the file and select an exact match that occurs once" in preview.error
+        assert not preview.diff and preview.proposed_revision is None
+        assert target.read_text() == "unique\nduplicate\nduplicate\n"
+
+    def test_empty_edit_anchor_explains_how_to_insert_beside_existing_text(self, tmp_path):
+        from wairu.sessions.mutation_preview import edit_rejection_feedback
+
+        target = tmp_path / "module.py"
+        target.write_text("return original\n")
+        preview = compute_mutation_preview("edit_file", {
+            "path": str(target), "atomic": True,
+            "edits": [{"old": "", "new": "inserted"}],
+        })
+        assert preview.rejected_batch and not preview.rejected_anchor
+        assert preview.edit_locations == ()
+        feedback = edit_rejection_feedback(preview, target.name)
+        assert "'old' requires nonempty text already in the file" in feedback
+        assert "repeat it in 'new' with the insertion before or after it" in feedback
+        assert "Re-read" not in feedback
+        assert target.read_text() == "return original\n"
+
+    def test_atomic_rejection_reads_point_to_the_original_lines(self, tmp_path):
+        from wairu.sessions.mutation_preview import edit_rejection_feedback
+
+        target = tmp_path / "mixed.txt"
+        content = "before\r\nπwrap\u2028hit anchor\r\nother\r\nprefix hit anchor\r\nkept long anchor\r\n"
+        target.write_bytes(content.encode())
+        preview = compute_mutation_preview("edit_file", {
+            "path": str(target), "atomic": True,
+            "edits": [
+                {"old": "before", "new": "before\ninserted"},
+                {"old": "hit anchor", "new": "done"},
+                {"old": "kept long anchor\nmissing second", "new": "new block"},
+            ],
+        })
+        assert preview.rejected_batch
+        assert [(item.edit, item.line, item.column, item.basis) for item in preview.edit_locations] == [
+            (1, 3, 0, "exact_anchor"), (1, 5, 7, "exact_anchor"), (2, 6, 0, "surviving_anchor_line"),
+        ]
+        feedback = edit_rejection_feedback(preview, target.name)
+        assert "kept long anchor" not in feedback and "hit anchor" not in feedback
+        assert target.read_bytes() == content.encode()
+
+    def test_ambiguous_crlf_multiline_feedback_offers_before_read(self, tmp_path):
+        from wairu.sessions.mutation_preview import edit_rejection_feedback
+
+        target = tmp_path / "crlf.txt"
+        block = "    pad\r\nassert marker\r\n    return ok\r\n"
+        target.write_bytes(b"    opener\r\n" + block.encode() * 7)
+        preview = compute_mutation_preview("edit_file", {
+            "path": str(target), "atomic": True,
+            "edits": [{"old": "assert marker\n    return ok", "new": "assert marker\n    return done"}],
+        })
+        assert preview.rejected_batch
+        lines = [item.line for item in preview.edit_locations]
+        assert lines == [3, 6, 21]
+        feedback = edit_rejection_feedback(preview, target.name)
+        payload = json.loads(feedback[feedback.index("["):])
+        assert all(entry["basis"] == "exact_anchor" for entry in payload)
+        assert all(entry["before_read"] == {
+            "path": target.name, "offset": max(1, entry["line"] - 2), "column_offset": 0,
+            "limit": entry["line"] - max(1, entry["line"] - 2), "max_chars": 768,
+            "expected_revision": preview.revision,
+        } for entry in payload)
+        assert payload[0]["before_read"]["limit"] == 2
+        assert "assert marker" not in feedback and "return ok" not in feedback
+        assert target.read_bytes().count(b"return ok") == 7
+
     def test_target_path_expansion(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         resolved = mutation_target_path("write_file", {"path": "rel.txt"})
@@ -171,6 +279,25 @@ class TestComputeMutationPreview:
 
     def test_mutating_tool_names_frozen(self):
         assert MUTATING_FILE_TOOLS == {"patch_file", "edit_file", "write_file"}
+
+    @pytest.mark.parametrize("change", ["bytes", "created", "redirected"])
+    def test_current_preview_compares_target_and_bytes(self, tmp_path, change):
+        target = tmp_path / "target.txt"
+        if change != "created":
+            target.write_bytes(b"reviewed\n")
+        arguments = {"path": str(target), "content": "replacement\n"}
+        preview = compute_mutation_preview("write_file", arguments)
+        assert mutation_preview_is_current("write_file", arguments, None, preview)
+
+        if change == "redirected":
+            redirected = tmp_path / "different.txt"
+            redirected.write_bytes(target.read_bytes())
+            target.unlink()
+            target.symlink_to(redirected)
+        else:
+            target.write_bytes(b"operator\n")
+
+        assert not mutation_preview_is_current("write_file", arguments, None, preview)
 
 
 # =========================================================================
@@ -343,3 +470,83 @@ class TestApprovalContextDispatch:
         result = await d.run_turn("run", "SYS")
         assert result.tools_executed[0]["success"] is True
         assert result.pending_approvals == []
+
+
+async def test_workspace_policy_is_applied_before_preview_and_snapshot(tmp_path):
+    from wairu.plugins.builtin.shell import ShellPlugin
+    from wairu.sessions.undo import UndoManager
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "other"
+    outside.write_text("private file")
+    (root / "link").symlink_to(outside)
+    shell = ShellPlugin({"allowed_dirs": [str(root)]})
+    await shell.initialize()
+    args = {"path": str(root / "link"), "content": "change"}
+    llm = _FakeLLMCore(["", "done"], [_tool_call_raw("write_file", args), None])
+    undo = UndoManager(root)
+    undo.record = AsyncMock(side_effect=AssertionError("attempted out-of-scope snapshot"))
+    contexts = []
+
+    async def approve(tool, arguments, context):
+        contexts.append(context)
+        return True
+
+    dispatcher = ToolDispatcher(llm, "session", tools=shell.get_tools(), approval_callback=approve,
+                                undo_manager=undo)
+    await dispatcher.run_turn("change", "system")
+    assert len(contexts) == 1 and contexts[0].preview is None
+    undo.record.assert_not_called()
+    assert outside.read_text() == "private file"
+
+
+async def test_changing_file_while_granting_approval_invalidates_edit(tmp_path):
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.undo import UndoManager
+
+    files = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+    await files.initialize()
+    target = tmp_path / "shared.py"
+    target.write_text("value = 1\n")
+    args = {"path": str(target), "old_string": "value = 1", "new_string": "value = 2"}
+    llm = _FakeLLMCore(["", "done"], [_tool_call_raw("patch_file", args), None])
+
+    async def approve(tool, arguments, context):
+        assert context.preview.revision and "+value = 2" in context.preview.diff
+        target.write_text("# concurrent edit\nvalue = 1\n")
+        return True
+
+    undo = UndoManager(tmp_path)
+    dispatcher = ToolDispatcher(llm, "sid", tools=files.get_tools(), approval_callback=approve,
+                                undo_manager=undo)
+    result = await dispatcher.run_turn("change", "system")
+    assert "Stale file revision" in result.tools_executed[0]["result"]["error"]
+    assert target.read_text() == "# concurrent edit\nvalue = 1\n"
+    assert undo.list_snapshots() == []
+
+
+async def test_undo_uses_approved_post_image_after_reopening(tmp_path):
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.undo import UndoManager
+
+    files = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+    await files.initialize()
+    target = tmp_path / "shared.py"
+    target.write_text("value = 1\n")
+    revision = (await files.read_file_lines(str(target)))["revision"]
+    args = {"path": str(target), "old_string": "value = 1", "new_string": "value = 2",
+            "expected_revision": revision}
+    llm = _FakeLLMCore(["", "done"], [_tool_call_raw("patch_file", args), None])
+    dispatcher = ToolDispatcher(llm, "sid", tools=files.get_tools(),
+                                approval_callback=AsyncMock(return_value=True),
+                                undo_manager=UndoManager(tmp_path))
+    await dispatcher.run_turn("change", "system")
+    assert target.read_text() == "value = 2\n"
+    target.write_text("human revision\n")
+    reopened = UndoManager(tmp_path)
+    assert not reopened.undo_last().ok
+    assert target.read_text() == "human revision\n"
+    assert len(reopened.list_snapshots()) == 1
+    target.write_text("value = 2\n")
+    assert reopened.undo_last().ok and target.read_text() == "value = 1\n"

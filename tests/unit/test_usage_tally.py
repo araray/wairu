@@ -22,9 +22,27 @@ import pytest
 from wairu.sessions.usage import (
     BudgetWatcher,
     UsageTally,
+    WorkerSpendLimit,
+    WorkerSpendStopped,
     build_budget_watcher,
     format_usage_footer,
 )
+
+def test_worker_spend_combines_one_preferred_amount_per_request():
+    spend = WorkerSpendLimit(0.005)
+    spend.record(0.002, 0.009)
+    spend.record(0, 1)
+    spend.require_next_request()
+    spend.record(None, 0.003)
+    with pytest.raises(WorkerSpendStopped, match="worker_cost_limit"):
+        spend.require_next_request()
+
+
+def test_worker_spend_refuses_the_next_request_if_the_amount_is_unknown():
+    spend = WorkerSpendLimit(0.005)
+    spend.record(float("nan"), None)
+    with pytest.raises(WorkerSpendStopped, match="worker_cost_unavailable"):
+        spend.require_next_request()
 
 # =========================================================================
 # UsageTally
@@ -196,6 +214,48 @@ def _make_dispatcher(llm: Any):
 
 
 class TestDispatcherUsageAccumulation:
+    def test_media_provider_receipt_keeps_identity_without_inventing_units(self, make_mock_llmcore):
+        from wairu.sessions.provider_tool_usage import read_tool_usage
+        from wairu.sessions.tool_routes import (
+            ToolRoute,
+            capture_provider_tool_usage,
+            provider_tool_scope,
+            record_media_provider_call,
+        )
+
+        dispatcher = _make_dispatcher(make_mock_llmcore())
+        with (
+            provider_tool_scope(ToolRoute("office", "chat-model"), observe_usage=lambda tool, usage: (
+                dispatcher._record_usage(usage, provider_tool=tool)
+            )),
+            capture_provider_tool_usage("generate_speech") as calls,
+        ):
+            record_media_provider_call("generate_speech", "fixture", SimpleNamespace(model="speech-model", data=b"audio"))
+        body = {"result": {"tool_name": "generate_speech"}, "executed": True, "pending": None,
+                "provider_tool_usage": {"version": 1, "calls": calls}}
+        assert read_tool_usage(body) == ("generate_speech", [{
+            "provider": "fixture", "configured_instance": "office", "model": "speech-model",
+        }])
+        assert dispatcher.usage_tally.unmetered_calls == 1
+        with pytest.raises(ValueError, match="Invalid recorded provider tool usage"):
+            read_tool_usage({**body, "executed": False})
+
+    def test_provider_tool_usage_preserves_parent_message_and_route(self, make_mock_llmcore):
+        dispatcher = _make_dispatcher(make_mock_llmcore())
+        main = _usage(100, 20, provider="primary", model="parent-model")
+        main.assistant_message_id = "parent-message"
+        dispatcher._record_usage(main)
+        auxiliary = _usage(40, 10, provider="secondary", model="search-model")
+        auxiliary.assistant_message_id = "isolated-message"
+        auxiliary.reported_cost_usd = 0.003
+        dispatcher._record_usage(auxiliary, provider_tool="web_search")
+
+        assert dispatcher._assistant_message_id == "parent-message"
+        assert dispatcher.last_service == {"provider": "primary", "model": "parent-model"}
+        assert dispatcher.usage_tally.total_tokens == 170
+        assert dispatcher.usage_tally.provider_tools == {"web_search": 1}
+        assert dispatcher.usage_tally.fee_calls == 1 and dispatcher.usage_tally.reported_fees_usd == 0.003
+
     @pytest.mark.asyncio
     async def test_without_usage_support_calls_are_unmetered(self, make_mock_llmcore):
         """conftest MockLLMCore has no chat_with_usage → plain chat path."""
@@ -260,7 +320,7 @@ class TestDispatcherUsageAccumulation:
             def estimate_cost(self, **kwargs: Any) -> Any:
                 assert kwargs["provider_name"] == "mock"
                 assert kwargs["model_name"] == "m1"
-                return SimpleNamespace(pricing_source="model_card", total_cost=0.01)
+                return SimpleNamespace(pricing_source="model_card", total_cost=0.01, currency="USD")
 
         dispatcher = _make_dispatcher(PricedUsageMock())
         await dispatcher.run_turn("do it", "system prompt")
@@ -293,26 +353,26 @@ class TestDispatcherUsageAccumulation:
         assert tally.unmetered_calls == 2
 
     @pytest.mark.asyncio
-    async def test_non_tuple_usage_result_falls_back_to_plain_chat(self, make_mock_llmcore):
-        """Regression: a bare AsyncMock double auto-creates chat_with_usage
-        returning a MagicMock — the dispatcher must not surface that object
-        as the response text; it re-serves the call via plain chat()."""
+    @pytest.mark.parametrize("failure", ["envelope", "exception"])
+    async def test_bad_usage_response_does_not_repeat_the_call(self, make_mock_llmcore, failure):
+        """The usage method may already have dispatched a provider request."""
 
         class WeirdUsageMock(make_mock_llmcore):
             async def chat_with_usage(
                 self, message: str = "", session_id: str = "", **kwargs: Any
             ) -> Any:
-                return object()  # not the (text, usage) contract
+                await self.chat(message=message, session_id=session_id, **kwargs)
+                if failure == "exception":
+                    raise TypeError("invalid usage after dispatch")
+                return object()
 
         llm = WeirdUsageMock()
         dispatcher = _make_dispatcher(llm)
 
-        result = await dispatcher.run_turn("do it", "system prompt")
-
-        assert "GOAL_COMPLETE" in result.response_text
-        assert llm.call_count == 2  # plain chat() served both rounds
-        assert dispatcher.usage_tally.calls == 0
-        assert dispatcher.usage_tally.unmetered_calls == 2
+        kind, message = (TypeError, "after dispatch") if failure == "exception" else (ValueError, "no usage result envelope")
+        with pytest.raises(kind, match=message):
+            await dispatcher.run_turn("do it", "system prompt")
+        assert llm.call_count == 1
 
     @pytest.mark.asyncio
     async def test_streamed_response_usage_from_introspection_cache(self):

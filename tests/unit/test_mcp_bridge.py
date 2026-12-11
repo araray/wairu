@@ -57,6 +57,12 @@ class SDKRecorder:
         self.spawned: list[Any] = []
         self.initialized = 0
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.pages: dict[str | None, Any] = {}
+        self.listed: list[str | None] = []
+        self.resource_pages: dict[str | None, Any] = {}
+        self.prompt_pages: dict[str | None, Any] = {}
+        self.capabilities = None
+        self.message_handler = None
         self.tools: list[Any] = [
             SimpleNamespace(
                 name="echo",
@@ -86,6 +92,9 @@ class SDKRecorder:
         self.prompts: list[Any] = []
         self.reads: list[str] = []
 
+    async def tools_changed(self):
+        await self.message_handler(SimpleNamespace(root=SimpleNamespace(method="notifications/tools/list_changed")))
+
 
 @pytest.fixture()
 def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
@@ -109,8 +118,9 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
             recorder.transport_closed += 1
 
     class FakeClientSession:
-        def __init__(self, read_stream, write_stream) -> None:
+        def __init__(self, read_stream, write_stream, *, message_handler=None) -> None:
             self._streams = (read_stream, write_stream)
+            recorder.message_handler = message_handler
 
         async def __aenter__(self):
             return self
@@ -119,13 +129,17 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
             recorder.session_closed += 1
             return False
 
-        async def initialize(self) -> None:
+        async def initialize(self):
             if recorder.hang_initialize:
                 # A server that spawned but never completes the handshake.
                 await asyncio.Event().wait()
             recorder.initialized += 1
+            return SimpleNamespace(capabilities=recorder.capabilities)
 
-        async def list_tools(self):
+        async def list_tools(self, cursor=None):
+            recorder.listed.append(cursor)
+            if recorder.pages:
+                return recorder.pages[cursor]
             return SimpleNamespace(tools=list(recorder.tools))
 
         async def call_tool(self, name: str, arguments: dict[str, Any]):
@@ -138,10 +152,14 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
                 structuredContent=None,
             )
 
-        async def list_resources(self):
+        async def list_resources(self, cursor=None):
+            if recorder.resource_pages:
+                return recorder.resource_pages[cursor]
             return SimpleNamespace(resources=list(recorder.resources))
 
-        async def list_prompts(self):
+        async def list_prompts(self, cursor=None):
+            if recorder.prompt_pages:
+                return recorder.prompt_pages[cursor]
             return SimpleNamespace(prompts=list(recorder.prompts))
 
         async def read_resource(self, uri: str):
@@ -241,6 +259,8 @@ class TestMCPServerConfig:
                 "env": {"SCAN_HOME": "/data", "PORT": 8080},
                 "enabled": False,
                 "allow": ["search", 42],
+                "deferred": True,
+                "call_timeout_seconds": 1.5,
             },
         )
         assert cfg is not None
@@ -250,6 +270,8 @@ class TestMCPServerConfig:
         assert cfg.env == {"SCAN_HOME": "/data", "PORT": "8080"}
         assert cfg.enabled is False
         assert cfg.allow == ["search", "42"]
+        assert cfg.deferred is True
+        assert cfg.call_timeout_seconds == cfg.binding_record()["call_timeout_seconds"] == 1.5
 
     def test_defaults(self):
         cfg = MCPServerConfig.from_config("s", {"command": "srv"})
@@ -258,6 +280,15 @@ class TestMCPServerConfig:
         assert cfg.env == {}
         assert cfg.enabled is True
         assert cfg.allow == []
+        assert cfg.deferred is False
+        assert "call_timeout_seconds" not in cfg.binding_record()
+
+    @pytest.mark.parametrize("value", [True, "1", 0, -1, float("inf"), float("nan")])
+    def test_invalid_call_timeout_is_rejected(self, value):
+        section = {"servers": {"s": {"command": "srv", "call_timeout_seconds": value}}}
+        assert load_mcp_server_configs(section) == []
+        with pytest.raises(ValueError, match="call_timeout_seconds"):
+            load_mcp_server_configs(section, strict=True)
 
     def test_missing_command_returns_none(self):
         assert MCPServerConfig.from_config("s", {}) is None
@@ -408,6 +439,83 @@ class TestCallResultMapping:
 
 
 class TestMCPToolSource:
+    async def test_start_failure_backoff_and_recovery(self, sdk: SDKRecorder, caplog):
+        source = MCPToolSource(_server())
+        sdk.spawn_error = FileNotFoundError("private executable detail")
+        try:
+            for attempt in range(1, 8):
+                assert source.get_tool_definitions() == []
+                assert source.state == "failed"
+                status = source.health()
+                assert status["reason"] == "executable_unavailable"
+                expected_delay = min(2 ** (attempt - 1), 30)
+                assert expected_delay - 0.1 < status["retry_in_seconds"] <= expected_delay
+                assert source.get_tool_definitions() == [] and len(sdk.spawned) == attempt
+                source._retry_at = 0
+            assert "private executable detail" not in caplog.text
+            sdk.spawn_error = None
+            assert source.get_tool_definitions()
+            assert source.health()["reason"] is None and source.state == "connected"
+        finally:
+            await source.close()
+
+    async def test_full_inventory_replaces_only_complete_pages(self, sdk: SDKRecorder):
+        from wairu.sessions.tool_dispatch import _runtime_tool_contract
+
+        first, second = sdk.tools
+        sdk.pages = {
+            None: SimpleNamespace(tools=[first], nextCursor="second"),
+            "second": SimpleNamespace(tools=[second]),
+        }
+        source = MCPToolSource(_server())
+        try:
+            original = source.get_tool_definitions()
+            assert [tool.name for tool in original] == ["demo__echo", "demo__wipe"]
+            assert sdk.listed == [None, "second"]
+            old_contract = _runtime_tool_contract(original)
+
+            sdk.pages["second"] = SimpleNamespace(tools=[], nextCursor="second")
+            await source._run_on_worker(sdk.tools_changed)
+            assert source.get_tool_definitions() == []
+            assert sdk.listed == [None, "second", None, "second"]
+            with pytest.raises(LookupError, match="changed or is unavailable"):
+                await original[0].handler(text="withheld")
+            assert sdk.listed == [None, "second", None, "second"] and sdk.calls == []
+
+            first.description = "Use the revised label"
+            sdk.pages["second"] = SimpleNamespace(tools=[second])
+            source._list_retry_at = 0
+            refreshed = source.get_tool_definitions()
+            assert refreshed[0].parameters == original[0].parameters
+            assert _runtime_tool_contract(refreshed) != old_contract
+            with pytest.raises(LookupError, match="changed or is unavailable"):
+                await original[0].handler(text="old")
+            await original[1].handler()
+            await refreshed[0].handler(text="new")
+            assert sdk.calls == [("wipe", {}), ("echo", {"text": "new"})]
+        finally:
+            await source.close()
+
+    async def test_real_resource_name_never_inherits_synthetic_reader(self, sdk: SDKRecorder):
+        sdk.resources = [SimpleNamespace(uri="mem://doc", name="doc")]
+        source = MCPToolSource(_server(expose_resources=True))
+        name = "demo__read_resource"
+        try:
+            synthetic = next(tool for tool in source.get_tool_definitions() if tool.name == name)
+            assert (await synthetic.handler(uri="mem://doc"))["text"] == "body:mem://doc"
+            sdk.tools.append(SimpleNamespace(name="read_resource", description="Real remote tool", inputSchema={
+                "type": "object", "properties": {"uri": {"type": "string"}},
+            }))
+            await source._run_on_worker(sdk.tools_changed)
+            with pytest.raises(LookupError, match="changed or is unavailable"):
+                await synthetic.handler(uri="mem://doc")
+            current = next(tool for tool in source.get_tool_definitions() if tool.name == name)
+            assert current.requires_approval and not current.idempotent
+            await current.handler(uri="mem://doc")
+            assert sdk.reads == ["mem://doc"] and sdk.calls == [("read_resource", {"uri": "mem://doc"})]
+        finally:
+            await source.close()
+
     def test_construction_does_not_connect(self, sdk: SDKRecorder):
         source = MCPToolSource(_server())
         assert sdk.spawned == []
@@ -773,6 +881,27 @@ class TestResourcePromptMapping:
 
 
 class TestExposeResources:
+    async def test_bad_resource_page_keeps_native_tools_and_excludes_partial_inventory(self, sdk: SDKRecorder):
+        sdk.capabilities = SimpleNamespace(tools=SimpleNamespace(), resources=SimpleNamespace())
+        sdk.resource_pages = {
+            None: SimpleNamespace(resources=[self._resource()], nextCursor="repeated"),
+            "repeated": SimpleNamespace(resources=[], nextCursor="repeated"),
+        }
+        source = MCPToolSource(_server(expose_resources=True))
+        try:
+            names = {definition.name for definition in source.get_tool_definitions()}
+            assert "demo__echo" in names and "demo__list_resources" in names
+            with pytest.raises(ValueError, match="cursor repeated"):
+                await source.execute("demo__list_resources", {})
+            with pytest.raises(ValueError, match="cursor repeated"):
+                await source.execute("demo__read_resource", {"uri": "mem://doc"})
+            assert sdk.reads == []
+            assert await source.execute("demo__echo", {"text": "healthy"}) == {"text": "echo: healthy"}
+            sdk.resource_pages["repeated"] = SimpleNamespace(resources=[])
+            assert len(await source.list_resources()) == 1
+        finally:
+            await source.close()
+
     def _resource(self, uri="mem://doc"):
         return SimpleNamespace(
             uri=uri, name="doc", description="A doc", mimeType="text/plain"
@@ -789,7 +918,7 @@ class TestExposeResources:
             assert tool.requires_approval is False
             assert tool.risk_level == "low"
             assert tool.idempotent is True
-            assert tool.parameters["required"] == ["uri"]
+            assert tool.parameters["oneOf"] == [{"required": ["uri"]}, {"required": ["uri_template", "variables"]}]
         finally:
             await source.close()
 
@@ -848,5 +977,23 @@ class TestExposeResources:
             ]
             value = await source.read_resource("mem://x")
             assert value == {"uri": "mem://x", "text": "body:mem://x"}
+        finally:
+            await source.close()
+
+    @pytest.mark.parametrize("repeat_cursor", [False, True])
+    async def test_prompt_inventory_follows_pages_or_rejects_repeated_cursors(self, sdk, repeat_cursor):
+        sdk.prompt_pages = {
+            None: SimpleNamespace(prompts=[SimpleNamespace(name="first")], nextCursor="second"),
+            "second": SimpleNamespace(
+                prompts=[SimpleNamespace(name="second")], nextCursor="second" if repeat_cursor else None,
+            ),
+        }
+        source = MCPToolSource(_server())
+        try:
+            if repeat_cursor:
+                with pytest.raises(ValueError, match="cursor repeated"):
+                    await source.list_prompts()
+            else:
+                assert [prompt["name"] for prompt in await source.list_prompts()] == ["first", "second"]
         finally:
             await source.close()

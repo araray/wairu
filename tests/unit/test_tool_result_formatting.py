@@ -87,6 +87,10 @@ class TestFormatResultValue:
         assert "(no stdout output)" in formatted
         assert "Exit code: 0" in formatted
 
+    def test_structured_streams_keep_the_complete_result(self):
+        result = {"stdout": ["first", "second"], "stderr": {"warnings": []}, "content": "summary", "returncode": 0}
+        assert json.loads(_format_result_value("extension__report", result)) == result
+
     def test_file_result_with_content(self):
         """read_file result should extract content directly."""
         result = {

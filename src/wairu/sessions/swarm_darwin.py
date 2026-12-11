@@ -1,0 +1,1664 @@
+"""Project hosted Darwin phases onto the recorded worker's effect broker."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import re
+from contextlib import ExitStack, aclosing, nullcontext
+from dataclasses import asdict
+from uuid import NAMESPACE_URL, uuid5
+
+from wairu.sessions.batch_patch import PATCH_FILES
+from wairu.sessions.coding_receipts import UnsettledTurn
+from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.context_retry_evidence import record_context_rejection
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.spending import format_usd, valid_managed_charge_fields
+from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
+from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
+from wairu.sessions.swarm_read_redirect import (
+    DIRECTIVE,
+    NUMBERED_MATCHING,
+    edit_correction_page,
+    find_read_redirect,
+    read_redirect_rejection,
+    redirect_pages,
+)
+from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
+from wairu.sessions.swarm_routes import MemberRoute, pinned_route
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
+from wairu.sessions.tool_outcomes import format_tool_proposal_issue, tool_outcome_ok, valid_tool_proposal_issue
+from wairu.sessions.turn_steering import SteeringAdvanced
+from wairu.sessions.turn_usage import valid_model_usage
+from wairu.sessions.usage import (
+    UsageRoute,
+    WorkerSpendStopped,
+    estimate_route_cost,
+    nonnegative_usd,
+)
+
+_PROTOCOL = "llmcore.hosted-darwin-tools.v2"
+_BATCH_PROTOCOL = "llmcore.hosted-darwin-tools.v3"
+_REPAIR_PROTOCOL = "llmcore.hosted-darwin-tools.v4"
+_PHASES = frozenset({"cognitive.plan", "cognitive.think", "cognitive.reflect", "cognitive.finalize"})
+_LIMIT_FINALIZATIONS = frozenset({"forced_finalize", "synthesis_fallback", "tool_attempt_limit"})
+_CONTEXT_COUNTS = frozenset({
+    "system_bytes", "user_bytes", "prior_message_bytes", "prior_messages", "tool_schema_bytes", "tool_count",
+})
+_HISTORY_LIMITS = frozenset({
+    "iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars", "retry_excerpt_chars",
+})
+_DESCRIPTOR_OPTIONS = (
+    "reflection_mode", "reflect_initial_context", "require_final_answer", "compact_context", "history_limits",
+    "max_proposal_repairs",
+    "compact_observation_actions", "finalize_on_tool_limit", "allow_host_handoff",
+    "retry_history_iterations",
+)
+_LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
+_ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
+_TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
+_WRITE_TOOLS = WORKTREE_EDITS | {PATCH_FILES}
+_EDIT_EVIDENCE_SPELL = "wairu/subagents/post_edit_evidence"
+_REVISION_CONTEXT_SPELL = "wairu/subagents/revision_context"
+_READ_REDIRECT_SPELL = "wairu/subagents/read_redirect"
+_TOOL_BUDGET_SPELL = "wairu/subagents/tool_budget"
+_EDIT_CORRECTION_SPELL = "wairu/subagents/edit_correction_evidence"
+_TURN_HISTORY_SPELL = "wairu/subagents/darwin_turn_history"
+DRAFT_CHECK_FEEDBACK = "native_v1"
+
+
+def _valid_guidance(guidance):
+    return (
+        isinstance(guidance, dict)
+        and set(guidance) == {"spell", "layer", "source_revision", "text"}
+        and all(isinstance(guidance[key], str) and guidance[key].strip() for key in ("spell", "text"))
+        and all(guidance[key] is None or isinstance(guidance[key], str) for key in ("layer", "source_revision"))
+    )
+
+
+def _valid_edit_evidence(policy):
+    return (
+        isinstance(policy, dict) and set(policy) == {"max_paths", "guidance"}
+        and type(policy["max_paths"]) is int and policy["max_paths"] > 0
+        and _valid_guidance(policy["guidance"])
+    )
+
+
+def _valid_history_limits(limits):
+    return (
+        isinstance(limits, dict) and limits.keys() <= _HISTORY_LIMITS
+        and all(type(value) is int and value > 0 for value in limits.values())
+    )
+
+
+def _valid_revision_context(policy):
+    return (
+        isinstance(policy, dict)
+        and policy.keys() - {"guidance", "repeated_read_excerpt_chars"} == {"max_paths", "max_ranges"}
+        and all(type(policy[key]) is int and policy[key] > 0 for key in policy if key != "guidance")
+        and ("guidance" not in policy or _valid_guidance(policy["guidance"]))
+    )
+
+
+def _valid_edit_correction_evidence(policy):
+    return (
+        isinstance(policy, dict) and policy.keys() == {"excerpt_chars", "probe_bytes", "guidance"}
+        and all(type(policy[key]) is int and policy[key] > 0 for key in ("excerpt_chars", "probe_bytes"))
+        and _valid_guidance(policy["guidance"])
+    )
+
+
+def _supports_reserved_edit_scope():
+    from llmcore.agents.cognitive.hosted_tools import run_hosted_darwin_tools
+
+    return "select_tool_names" in inspect.signature(run_hosted_darwin_tools).parameters
+
+
+def _valid_turn_history_bytes(value):
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    return type(value) is int and 0 <= value <= MAX_HANDOFF_BYTES
+
+
+def _valid_turn_history(policy):
+    return (
+        isinstance(policy, dict) and policy.keys() - {"max_turns"} == {"max_bytes", "guidance"}
+        and _valid_turn_history_bytes(policy["max_bytes"]) and policy["max_bytes"] > 0
+        and ("max_turns" not in policy or (type(policy["max_turns"]) is int and policy["max_turns"] > 1))
+        and _valid_guidance(policy["guidance"])
+    )
+
+
+def read_darwin_binding(binding):
+    if not isinstance(binding, dict) or set(binding) - {
+        "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
+        "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
+        "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
+        "max_phase_input_tokens", "turn_history", "continue_after_limit", "scope_limit_continuation",
+    } != set(_ENGINE_ARGS):
+        raise ValueError("Invalid recorded Darwin worker binding")
+    descriptor = binding["descriptor"]
+    batch_limit = descriptor.get("native_calls_per_reply") if isinstance(descriptor, dict) else None
+    repairs = descriptor.get("max_proposal_repairs", 0) if isinstance(descriptor, dict) else None
+    if (
+        type(batch_limit) is not int or batch_limit < 1
+        or type(repairs) is not int or repairs < 0 or ("max_proposal_repairs" in descriptor and not repairs)
+        or descriptor.get("protocol") != (_REPAIR_PROTOCOL if repairs else _BATCH_PROTOCOL if batch_limit > 1 else _PROTOCOL)
+        or descriptor.get("recovery") != "host_phase_replay" or descriptor.get("tools") != "host_native"
+        or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
+        or ("reflect_initial_context" in descriptor and descriptor["reflect_initial_context"] is not True)
+        or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
+        or ("finalize_on_tool_limit" in descriptor and descriptor["finalize_on_tool_limit"] is not True)
+        or ("allow_host_handoff" in descriptor and (
+            descriptor["allow_host_handoff"] is not True or descriptor.get("finalize_on_tool_limit") is not True
+        ))
+        or ("compact_context" in descriptor and descriptor["compact_context"] is not True)
+        or ("compact_observation_actions" in descriptor and (
+            descriptor["compact_observation_actions"] is not True or descriptor.get("compact_context") is not True
+        ))
+        or ("history_limits" in descriptor and (
+            not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
+            or ("retry_excerpt_chars" in descriptor["history_limits"] and not descriptor.get("retry_history_iterations"))
+        ))
+        or ("retry_history_iterations" in descriptor and (
+            type(descriptor["retry_history_iterations"]) is not int or descriptor["retry_history_iterations"] < 1
+        ))
+        or ("max_phase_input_tokens" in binding and (
+            type(binding["max_phase_input_tokens"]) is not int or binding["max_phase_input_tokens"] < 1
+            or not descriptor.get("retry_history_iterations")
+        ))
+        or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
+        or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
+        or ("max_draft_repair_turns" in binding and (
+            type(binding["max_draft_repair_turns"]) is not int or binding["max_draft_repair_turns"] < 1
+        ))
+        or ("post_edit_evidence" in binding and not _valid_edit_evidence(binding["post_edit_evidence"]))
+        or ("revision_context" in binding and not _valid_revision_context(binding["revision_context"]))
+        or ("read_redirect" in binding and (
+            not repairs or not isinstance(redirect := binding["read_redirect"], dict)
+            or redirect.keys() - {"guidance", "matching"} != {"probe_bytes", "excerpt_chars"}
+            or any(type(redirect[key]) is not int or redirect[key] < 1 for key in ("probe_bytes", "excerpt_chars"))
+            or ("guidance" in redirect and not _valid_guidance(redirect["guidance"]))
+            or ("matching" in redirect and redirect["matching"] != NUMBERED_MATCHING)
+        ))
+        or ("draft_check_feedback" in binding and binding["draft_check_feedback"] != DRAFT_CHECK_FEEDBACK)
+        or ("phase_steering" in binding and binding["phase_steering"] is not True)
+        or ("show_spend_availability" in binding and binding["show_spend_availability"] is not True)
+        or ("follow_history" in binding and not _valid_follow_history(binding["follow_history"]))
+        or ("turn_history" in binding and not _valid_turn_history(binding["turn_history"]))
+        or ("continue_after_limit" in binding and binding["continue_after_limit"] is not True)
+        or ("scope_limit_continuation" in binding and (
+            binding["scope_limit_continuation"] is not True or not binding.get("continue_after_limit")
+            or "turn_history" not in binding
+        ))
+        or ("tool_budget_guidance" in binding and not _valid_guidance(binding["tool_budget_guidance"]))
+        or ("edit_tool_reserve" in binding and (
+            not repairs or type(binding["edit_tool_reserve"]) is not int
+            or not 0 < binding["edit_tool_reserve"] < binding["max_tool_attempts"]
+        ))
+        or ("apply_edit_tool_reserve" in binding and (
+            binding["apply_edit_tool_reserve"] is not True or "edit_tool_reserve" not in binding
+        ))
+        or ("narrow_edit_corrections" in binding and (
+            binding["narrow_edit_corrections"] is not True or "edit_tool_reserve" not in binding
+        ))
+        or ("scope_reserved_edit_decisions" in binding and (
+            binding["scope_reserved_edit_decisions"] is not True or "edit_tool_reserve" not in binding
+        ))
+        or ("edit_correction_evidence" in binding and (
+            not (binding.get("narrow_edit_corrections") or binding.get("scope_reserved_edit_decisions"))
+            or not _valid_edit_correction_evidence(binding["edit_correction_evidence"])
+        ))
+    ):
+        raise ValueError("Invalid recorded Darwin worker binding")
+    return binding
+
+
+def _valid_follow_history(history):
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    return (
+        isinstance(history, dict) and history.keys() - {"guidance"} == {"source_digest", "text", "quoted_messages", "max_bytes"}
+        and isinstance(history["source_digest"], str) and re.fullmatch("[a-f0-9]{64}", history["source_digest"])
+        and type(history["max_bytes"]) is int and 0 < history["max_bytes"] <= MAX_HANDOFF_BYTES
+        and isinstance(history["text"], str) and 0 < len(history["text"].encode()) <= history["max_bytes"]
+        and type(history["quoted_messages"]) is int and history["quoted_messages"] > 0
+        and ("guidance" not in history or _valid_guidance(history["guidance"]))
+    )
+
+
+def member_engine(opened, ordinal):
+    if "member_engines" not in opened:
+        return None
+    bindings = opened["member_engines"]
+    if not isinstance(bindings, list) or len(bindings) != len(opened["items"]):
+        raise ValueError("Engine bindings require an entry for every worker")
+    value = bindings[ordinal - 1]
+    return read_darwin_binding(value) if value is not None else None
+
+
+def _supports_darwin_workers(client):
+    return (
+        callable(getattr(client, "describe_hosted_tool_engine", None))
+        and callable(getattr(client, "run_hosted_tool_engine", None))
+        and getattr(client, "supports_saved_buffered_tool_results", False) is True
+    )
+
+
+def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
+    if not _supports_darwin_workers(client):
+        raise ValueError("Darwin workers require llmcore with hosted tool replay and saved native responses")
+
+    from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
+    from llmcore.agents.cognitive.hosted_tools import HostedToolModelRequest
+
+    from wairu.sessions.darwin_stream import reflection_context_enabled
+
+    describe = client.describe_hosted_tool_engine
+    phase_steering = config.get("phase_steering", True)
+    if type(phase_steering) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.phase_steering to true or false")
+    show_tool_budget = config.get("show_tool_budget", False)
+    if type(show_tool_budget) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.show_tool_budget to true or false")
+    show_tool_budget = show_tool_budget and hasattr(HostedToolModelRequest, "budget")
+    show_spend = config.get("show_spend_availability", True)
+    if type(show_spend) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.show_spend_availability to true or false")
+    reflection_mode = config.get("reflection_mode", "on_action")
+    policy = {"reflection_mode": reflection_mode} if reflection_mode != "on_action" else {}
+    if reflection_context_enabled(
+        config, supported="reflect_initial_context" in inspect.signature(describe).parameters,
+        scope="wairu.swarm_darwin",
+    ):
+        policy["reflect_initial_context"] = True
+    for setting in ("require_final_answer", "compact_context", "finalize_on_tool_limit"):
+        value = config.get(setting, False)
+        if type(value) is not bool:
+            raise ValueError(f"Set wairu.swarm_darwin.{setting} to true or false")
+        if value:
+            policy[setting] = True
+    compact_actions = config.get("compact_observation_actions", False)
+    if type(compact_actions) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.compact_observation_actions to true or false")
+    if compact_actions and policy.get("compact_context"):
+        policy["compact_observation_actions"] = True
+    batch_limit = config.get("max_calls_per_reply", 1)
+    if type(batch_limit) is not int or batch_limit < 1:
+        raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
+    if batch_limit > 1:
+        policy["max_calls_per_reply"] = batch_limit
+    repairs = config.get("max_proposal_repairs", 0)
+    if type(repairs) is not int or repairs < 0:
+        raise ValueError("Set wairu.swarm_darwin.max_proposal_repairs to a nonnegative integer")
+    draft_repair_turns = config.get("max_draft_repair_turns", 0)
+    if type(draft_repair_turns) is not int or draft_repair_turns < 0:
+        raise ValueError("Set wairu.swarm_darwin.max_draft_repair_turns to a nonnegative integer")
+    skip_failed_synthesis = config.get("skip_failed_draft_synthesis", False)
+    if type(skip_failed_synthesis) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.skip_failed_draft_synthesis to true or false")
+    if (skip_failed_synthesis and draft_repair_turns and policy.get("finalize_on_tool_limit")
+            and "allow_host_handoff" in inspect.signature(describe).parameters):
+        policy["allow_host_handoff"] = True
+    if repairs:
+        policy["max_proposal_repairs"] = repairs
+    edit_reserve = config.get("reserve_edit_tool_positions", 0)
+    if type(edit_reserve) is not int or edit_reserve < 0:
+        raise ValueError("Set wairu.swarm_darwin.reserve_edit_tool_positions to a nonnegative integer")
+    narrow = config.get("narrow_edit_corrections", False)
+    if type(narrow) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.narrow_edit_corrections to true or false")
+    scope_edits = config.get("scope_reserved_edit_decisions", False)
+    if type(scope_edits) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.scope_reserved_edit_decisions to true or false")
+    edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
+    edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
+    if (
+        any(type(value) is not int or value < 0 for value in (edit_excerpt_chars, edit_probe_bytes))
+        or (edit_excerpt_chars and not edit_probe_bytes)
+    ):
+        raise ValueError("Set nonnegative Darwin edit correction limits and a positive probe size when excerpts are enabled")
+    tool_attempts = config.get("max_tool_attempts")
+    history_limits = config.get("history_limits", {})
+    if not _valid_history_limits(history_limits):
+        raise ValueError("Set wairu.swarm_darwin.history_limits fields to positive integers")
+    if history_limits:
+        policy["history_limits"] = history_limits
+    retry_history = config.get("retry_history_iterations", 0)
+    if type(retry_history) is not int or retry_history < 0:
+        raise ValueError("Set wairu.swarm_darwin.retry_history_iterations to a nonnegative integer")
+    if "retry_excerpt_chars" in history_limits and not retry_history:
+        raise ValueError("Set retry_history_iterations to enable Darwin retry excerpts")
+    if retry_history:
+        if "retry_history_iterations" not in inspect.signature(client.describe_hosted_tool_engine).parameters:
+            raise ValueError("Darwin context retries require llmcore's hosted history projection")
+        policy["retry_history_iterations"] = retry_history
+    input_limit = config.get("max_phase_input_tokens", 0)
+    if type(input_limit) is not int or input_limit < 0:
+        raise ValueError("Set wairu.swarm_darwin.max_phase_input_tokens to a nonnegative integer")
+    if input_limit:
+        from llmcore.context.recovery import ContextRecovery
+
+        if not retry_history or not hasattr(ContextRecovery, "max_input_tokens"):
+            raise ValueError("Darwin input limits require shorter history retries and native llmcore input limits")
+    turn_history_bytes = config.get("turn_history_bytes", 0)
+    if not _valid_turn_history_bytes(turn_history_bytes):
+        raise ValueError("Set wairu.swarm_darwin.turn_history_bytes within the llmcore handoff byte limit")
+    turn_history_turns = config.get("turn_history_turns", 1)
+    if type(turn_history_turns) is not int or turn_history_turns < 1:
+        raise ValueError("Set wairu.swarm_darwin.turn_history_turns to a positive integer")
+    continue_after_limit = config.get("continue_after_limit", False)
+    if type(continue_after_limit) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.continue_after_limit to true or false")
+    scope_limit_continuation = config.get("scope_limit_continuation", False)
+    if type(scope_limit_continuation) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.scope_limit_continuation to true or false")
+    scope_limit_continuation = bool(
+        scope_limit_continuation and continue_after_limit and turn_history_bytes and _supports_reserved_edit_scope()
+    )
+    evidence_paths = config.get("post_edit_evidence_paths", 0)
+    if type(evidence_paths) is not int or evidence_paths < 0:
+        raise ValueError("Set wairu.swarm_darwin.post_edit_evidence_paths to a nonnegative integer")
+    revision_paths = config.get("revision_context_paths", 0)
+    revision_ranges = config.get("revision_context_ranges", 2)
+    if type(revision_paths) is not int or revision_paths < 0 or type(revision_ranges) is not int or revision_ranges < 1:
+        raise ValueError("Set revision_context_paths to a nonnegative integer and revision_context_ranges to a positive integer")
+    repeated_read_chars = config.get("repeated_read_excerpt_chars", 0)
+    if type(repeated_read_chars) is not int or repeated_read_chars < 0:
+        raise ValueError("Set wairu.swarm_darwin.repeated_read_excerpt_chars to a nonnegative integer")
+    probe_bytes = config.get("redirect_read_probe_bytes", 0)
+    excerpt_chars = config.get("redirect_read_excerpt_chars", 0)
+    if any(type(value) is not int or value < 0 for value in (probe_bytes, excerpt_chars)):
+        raise ValueError("Set the Darwin read redirect budgets to nonnegative integers")
+    try:
+        descriptor = describe("darwin", replayable=True, **policy)
+    except TypeError as exc:
+        raise ValueError("The installed llmcore cannot bind this Darwin worker policy") from exc
+    evidence = {}
+    read_redirect = probe_bytes and excerpt_chars and repairs and read_redirect_rejection() is not None
+    reserve = {}
+    if repairs and edit_reserve and type(tool_attempts) is int and tool_attempts > 1:
+        reserve["edit_tool_reserve"] = min(edit_reserve, tool_attempts - 1)
+        if narrow and "allowed_tools" in HostedProposalRejection.model_fields:
+            reserve["narrow_edit_corrections"] = True
+        if scope_edits:
+            if not _supports_reserved_edit_scope():
+                raise ValueError("The installed llmcore cannot scope Darwin's reserved edit decisions")
+            reserve["scope_reserved_edit_decisions"] = True
+    edit_evidence = edit_excerpt_chars and (reserve.get("narrow_edit_corrections") or reserve.get("scope_reserved_edit_decisions"))
+    if evidence_paths or revision_paths or read_redirect or show_tool_budget or edit_evidence or turn_history_bytes:
+        from wairu.integrations.grimoire_runtime import bundled_runtime
+
+        runtime = runtime or bundled_runtime()
+        if turn_history_bytes:
+            evidence["turn_history"] = {
+                "max_bytes": turn_history_bytes, "guidance": runtime.capture_spell(_TURN_HISTORY_SPELL, system=True),
+                **({"max_turns": turn_history_turns} if turn_history_turns > 1 else {}),
+            }
+        if show_tool_budget:
+            evidence["tool_budget_guidance"] = runtime.capture_spell(_TOOL_BUDGET_SPELL, system=True)
+        if evidence_paths:
+            guidance = runtime.capture_spell(_EDIT_EVIDENCE_SPELL, system=True)
+            evidence["post_edit_evidence"] = {"max_paths": evidence_paths, "guidance": guidance}
+        if revision_paths:
+            guidance = runtime.capture_spell(_REVISION_CONTEXT_SPELL, system=True)
+            evidence["revision_context"] = {
+                "max_paths": revision_paths, "max_ranges": revision_ranges, "guidance": guidance,
+                **({"repeated_read_excerpt_chars": repeated_read_chars} if repeated_read_chars else {}),
+            }
+        if read_redirect:
+            guidance = runtime.capture_spell(_READ_REDIRECT_SPELL, system=True)
+            if not _valid_guidance(guidance) or read_redirect_rejection(guidance["text"]) is None:
+                raise ValueError("Darwin read redirection requires one printable line of Grimoire guidance")
+            evidence["read_redirect"] = {
+                "probe_bytes": probe_bytes, "excerpt_chars": excerpt_chars, "guidance": guidance,
+                "matching": NUMBERED_MATCHING,
+            }
+        if edit_evidence:
+            evidence["edit_correction_evidence"] = {
+                "excerpt_chars": edit_excerpt_chars, "probe_bytes": edit_probe_bytes,
+                "guidance": runtime.capture_spell(_EDIT_CORRECTION_SPELL, system=True),
+            }
+    return read_darwin_binding({
+        **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
+        "descriptor": descriptor,
+        **({"max_phase_input_tokens": input_limit} if input_limit else {}),
+        **({"continue_after_limit": True} if continue_after_limit else {}),
+        **({"scope_limit_continuation": True} if scope_limit_continuation else {}),
+        **({"phase_steering": True} if phase_steering else {}),
+        **({"show_spend_availability": True} if guarded and show_spend else {}),
+        **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
+        **reserve,
+        **evidence,
+    })
+
+
+def validate_member_engines(opened, worktrees, routes):
+    if "member_engines" not in opened:
+        return
+    from wairu.sessions.swarm_continuations import continuation_records
+    from wairu.sessions.swarm_submissions import admitted_draft_check
+
+    sources = continuation_records(opened)
+    for ordinal in range(1, len(opened["items"]) + 1):
+        if (engine := member_engine(opened, ordinal)) is None:
+            continue
+        route = routes[ordinal - 1] if routes else None
+        if (not worktrees or not worktrees[ordinal - 1]
+                or not pinned_route(route) or not route.destination_bindings()
+                or not (opened.get("worker_checkpoint") or opened.get("worker_transport"))):
+            raise ValueError("Darwin requires a worktree, a pinned route and recorded model phases")
+        if isinstance(route, CodingPool) and not (opened.get("budget_id") and opened.get("worker_transport")):
+            raise ValueError("Darwin pools require an admitted guarded budget")
+        if engine.get("show_spend_availability") and not opened.get("budget_id"):
+            raise ValueError("Darwin spending context requires an admitted workspace budget")
+        history = engine.get("follow_history")
+        if (bool(history) != (ordinal <= len(sources))
+                or (history and (history["source_digest"] != sources[ordinal - 1]["history"]["digest"]
+                                 or history["quoted_messages"] > sources[ordinal - 1]["history"]["messages"]))):
+            raise ValueError("Darwin follow-up history differs from the admitted source")
+        if "draft_check_feedback" in engine and not admitted_draft_check(opened, ordinal):
+            raise ValueError("Darwin draft feedback needs an admitted writer check")
+        if "max_draft_repair_turns" in engine and (
+            "draft_check_feedback" not in engine or engine["max_draft_repair_turns"] >= opened["policy"]["iterations"]
+        ):
+            raise ValueError("Darwin draft repairs require a checked writer and a remaining turn allowance")
+        if bool(engine.get("apply_edit_tool_reserve")) != (
+            "edit_tool_reserve" in engine and ordinal in required_edit_members(opened)
+        ):
+            raise ValueError("The Darwin edit reserve requires an admitted required-edit assignment")
+
+
+def phase_identity(request):
+    return {
+        "request_id": request.request_id,
+        "operation": request.operation,
+        "input_sha256": request.input_sha256,
+    }
+
+
+def _tool_limit_finalization(receipts, binding, operation):
+    return (
+        operation == "cognitive.finalize" and binding["descriptor"].get("finalize_on_tool_limit") is True
+        and _remaining_tool_positions(receipts, binding) == 0
+    )
+
+
+def _decision_budget(receipts, binding, operation):
+    if operation != "cognitive.think" or "tool_budget_guidance" not in binding:
+        return None
+    positions = _remaining_tool_positions(receipts, binding)
+    return {"tool_positions": positions, "later_model_requests": binding["max_model_attempts"] - len(receipts.steps) - 1}
+
+
+def valid_darwin_budget(budget):
+    return (isinstance(budget, dict) and budget.keys() == {"tool_positions", "later_model_requests"}
+            and all(type(value) is int and value >= 0 for value in budget.values()))
+
+
+def valid_darwin_limit_reason(reason):
+    return isinstance(reason, str) and reason in _LIMIT_FINALIZATIONS
+
+
+def _remaining_tool_positions(receipts, binding, *, before=None):
+    consumed = sum(len(row["calls"]) for step, row in receipts.steps.items() if before is None or step < before)
+    return binding["max_tool_attempts"] - consumed
+
+
+def _unreserved_tool_positions(receipts, binding, *, before=None):
+    if not binding.get("apply_edit_tool_reserve") or any(
+        (before is None or row["step"] < before) and row["executed"]
+        and (name := row["result"]["tool_name"]) in _WRITE_TOOLS and tool_outcome_ok(name, row["result"])
+        for row in receipts.results.values()
+    ):
+        return None
+    return max(0, _remaining_tool_positions(receipts, binding, before=before) - binding["edit_tool_reserve"])
+
+
+def _reserved_edit_decision(receipts, binding, step, operation):
+    if operation == "cognitive.think" and receipts.opened.get("darwin_limit_edit_focus") and not any(
+        ordinal < step and row["darwin_input"]["operation"] == "cognitive.think"
+        for ordinal, row in receipts.steps.items()
+    ):
+        return True
+    return (
+        bool(binding.get("scope_reserved_edit_decisions")) and operation == "cognitive.think"
+        and _remaining_tool_positions(receipts, binding, before=step) > 0
+        and _unreserved_tool_positions(receipts, binding, before=step) == 0
+    )
+
+
+def _exceeds_unreserved(calls, allowance):
+    return allowance is not None and sum(call["name"] not in _WRITE_TOOLS for call in calls) > allowance
+
+
+def _phase_input(
+    request, evidence, revisions, binding, redirected, budget, unreserved, edit_page=None, available=None,
+    *, reduced_history=False,
+):
+    messages = list(request.messages)
+    if not messages or messages[-1].role != "user":
+        from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
+
+        raise AdviceModelRefused("engine_prompt_unsupported")
+    prompt = messages.pop().content
+    if reduced_history:
+        prompt = request.reduced_history_prompt
+        if not prompt:
+            raise UnsettledTurn("replay_changed", "Darwin no longer renders the admitted shorter history")
+    if revisions:
+        sources = {key: value for key, value in revisions.items() if key != "content_sha256"}
+        prompt += "\n\n" + render_revision_context(sources, binding["revision_context"])
+    if redirected:
+        prompt += "\n\nSaved numbered excerpts for this correction:\n" + json.dumps(
+            redirected, sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+        )
+    if budget is not None:
+        prompt += (
+            f"\n\nNative tool positions remaining: {budget['tool_positions']}. "
+            f"Model requests remaining after this one: {budget['later_model_requests']}.\n"
+            + binding["tool_budget_guidance"]["text"]
+        )
+    if available is not None:
+        prompt += f"\n\nShared spending available at preparation · {format_usd(available)}. Check funds at dispatch."
+    if unreserved is not None:
+        prompt += f"\n\nTool positions available for inspections before the required edit: {unreserved}."
+    if edit_page:
+        guidance = binding["edit_correction_evidence"]["guidance"]["text"]
+        prompt += "\n\n" + guidance + "\n" + json.dumps(edit_page, ensure_ascii=True, sort_keys=True)
+    system = "\n\n".join(message.content for message in messages if message.role == "system")
+    if guidance := binding.get("follow_history", {}).get("guidance"):
+        system = "\n\n".join((system, guidance["text"]))
+    if evidence:
+        guidance = binding["post_edit_evidence"]["guidance"]["text"]
+        system = "\n\n".join((system, render_edit_evidence(guidance, evidence["files"])))
+    inputs = [message for message in messages if message.role != "system"]
+    return prompt, system, inputs
+
+
+def _redirect_context(receipts, step):
+    previous = receipts.steps.get(step - 1, {}).get("darwin_read_redirect")
+    if previous:
+        return redirect_pages(receipts, step - 1, previous, receipts.worker.engine["read_redirect"]["excerpt_chars"])
+    return None
+
+
+def _redirect_record(pages):
+    return None if pages is None else {
+        "pages": len(pages), "excerpt_chars": sum(len(page["excerpt"]) for page in pages),
+        "sha256": contract_digest(pages),
+    }
+
+
+def _redirect_detail(binding):
+    return binding.get("read_redirect", {}).get("guidance", {}).get("text", DIRECTIVE)
+
+
+def _edit_correction_record(page):
+    return None if page is None else {
+        "receipt": page["receipt"], "range": page["range"], "rows": len(page["lines"]),
+        "content_sha256": contract_digest(page),
+    }
+
+
+def _phase_context(phase_input, tools):
+    prompt, system, inputs = phase_input
+    schemas = json.dumps([tool.model_dump(mode="json") for tool in tools], separators=(",", ":"), ensure_ascii=False)
+    return {
+        "system_bytes": len(system.encode()),
+        "user_bytes": len(prompt.encode()),
+        "prior_message_bytes": sum(len(message.content.encode()) for message in inputs),
+        "prior_messages": len(inputs),
+        "tool_schema_bytes": len(schemas.encode()) if tools else 0,
+        "tool_count": len(tools),
+    }
+
+
+def valid_darwin_context(summary, operation):
+    return (
+        isinstance(summary, dict) and summary.keys() == _CONTEXT_COUNTS
+        and all(type(value) is int and 0 <= value < 2**63 for value in summary.values())
+        and (not summary["prior_message_bytes"] or summary["prior_messages"] > 0)
+        and bool(summary["tool_schema_bytes"]) == bool(summary["tool_count"])
+        and (not summary["tool_count"] or operation == "cognitive.think")
+    )
+
+
+def phase_calls(receipts, step, calls):
+    prefix = f"{receipts.id}/tool/{step + 1}"
+    return [
+        {"id": f"{prefix}/{position}" if len(calls) > 1 else prefix, "name": call.name, "arguments": call.arguments}
+        for position, call in enumerate(calls, 1)
+    ]
+
+
+def _batch_blocker(receipts, step, call_id):
+    for call in receipts.steps[step]["calls"]:
+        if call["id"] == call_id:
+            return None
+        saved = receipts.results.get(receipts.call_key(step, call["id"]))
+        if saved is None:
+            raise ValueError("Darwin effects must settle in provider order")
+        if not tool_outcome_ok(call["name"], saved["result"]):
+            return call["id"]
+    raise ValueError("The Darwin effect was not admitted")
+
+
+def skipped_batch_result(call, blocker):
+    return {
+        "darwin_blocked_by": blocker, "executed": False, "pending": None,
+        "result": {
+            "tool_name": call["name"], "call_id": call["id"], "success": False, "result": None,
+            "error_code": "batch_predecessor_failed", "error": "An earlier call in the native tool batch failed.",
+        },
+    }
+
+
+def validate_batch_event(receipts, kind, body):
+    step = body.get("step")
+    calls = receipts.steps.get(step, {}).get("calls", ())
+    if len(calls) <= 1 and "darwin_blocked_by" not in body:
+        return
+    call_id = body["result"]["call_id"] if kind == "tool.result" else body["call_id"]
+    call = next((item for item in calls if item["id"] == call_id), None)
+    if call is None or len(calls) <= 1:
+        raise ValueError("The Darwin batch event lacks an admitted call")
+    blocker = _batch_blocker(receipts, step, call_id)
+    if blocker is None and "darwin_blocked_by" not in body:
+        return
+    if kind != "tool.result" or blocker is None or body != {"step": step, **skipped_batch_result(call, blocker)}:
+        raise ValueError("A blocked Darwin batch position cannot authorize or execute an effect")
+
+
+def _phase_session(turn, step):
+    return uuid5(NAMESPACE_URL, f"wairu:darwin-phase:{turn}:{step}").hex
+
+
+def _phase_completion_key(session, retry, guarded):
+    if guarded and retry:
+        return uuid5(NAMESPACE_URL, f"wairu:darwin-phase-retry:{session}:{retry['sequence']}").hex
+    return session
+
+
+def combine_range_calls(calls):
+    """Use the built-in numbered-range batch without changing the order of reads."""
+    from wairu.plugins.builtin.files import READ_FILE_RANGES, READ_FILE_RANGES_LIMIT
+
+    if not isinstance(calls, list) or len(calls) < 2:
+        return None
+    ranges, seen = [], set()
+    for call in calls:
+        if (
+            not isinstance(call, dict) or set(call) != {"id", "name", "arguments"}
+            or call["name"] != READ_FILE_RANGES
+            or not isinstance(call["id"], str) or not call["id"].strip() or call["id"] in seen
+            or not isinstance(arguments := call["arguments"], dict) or set(arguments) != {"ranges"}
+            or not isinstance(rows := arguments["ranges"], list) or not rows
+            or len(ranges) + len(rows) > READ_FILE_RANGES_LIMIT
+            or any(not isinstance(row, dict) for row in rows)
+        ):
+            return None
+        ranges.extend(rows)
+        seen.add(call["id"])
+    return {"id": calls[0]["id"], "name": READ_FILE_RANGES, "arguments": {"ranges": ranges}}
+
+
+def project_phase(receipts, kind, body, sequence=None):
+    """Validate both the append candidate and the reconstructed journal row."""
+    from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt
+
+    from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+
+    step = body["step"]
+    prior = receipts.provider_attempt
+    route = receipts.worker.route
+    pool = route if isinstance(route, CodingPool) else None
+    if pool and receipts.pool != pool:
+        raise ValueError("Darwin phase requires its admitted pool")
+    if kind == "context.retry.stopped":
+        rejection = receipts.darwin_context_rejection
+        if (not prior or not rejection or not rejection["retry_history"] or receipts.inflight != step
+                or prior.get("darwin_context_retry") != rejection["sequence"] or body != {
+                    "step": step, "attempt_sequence": prior["sequence"], "not_sent": True, "code": "retry_refused",
+                    "reason": "The shortened Darwin request was refused before dispatch.",
+                }):
+            raise ValueError("Invalid Darwin context retry stop")
+        if sequence is not None:
+            receipts.darwin_context_rejection = {**rejection, "retry_history": False}
+            receipts.inflight = None
+        return
+    if kind == "attempt.context_rejected":
+        from llmcore.context.recovery import ChatInputRejection
+
+        fields = {"step", "attempt_sequence", "rejection", "retry_history"}
+        if body.get("request_not_sent") is True:
+            from llmcore.context.recovery import LocalInputLimitRejection
+
+            fields.add("request_not_sent")
+            rejected = LocalInputLimitRejection(**body["rejection"])
+            cap = receipts.worker.engine.get("max_phase_input_tokens")
+            if not cap or rejected.input_limit != min(cap, max(0, rejected.context_window - rejected.reserved_tokens)):
+                raise ValueError("Darwin input rejection differs from its admitted limit")
+        else:
+            rejected = ChatInputRejection(**body["rejection"])
+        if pool:
+            pool.offer({"provider": rejected.provider, "instance": rejected.instance, "model": rejected.model})
+        elif (rejected.provider, rejected.instance, rejected.model) != (route.provider, route.instance, route.model):
+            raise ValueError("Darwin context rejection names a different route")
+        if (set(body) != fields
+                or not receipts.worker.engine["descriptor"].get("retry_history_iterations")
+                or not prior or receipts.inflight != step or body["attempt_sequence"] != prior["sequence"]
+                or type(body["retry_history"]) is not bool
+                or (body["retry_history"] and receipts.darwin_context_rejection is not None)):
+            raise ValueError("Invalid Darwin context rejection")
+        if sequence is not None:
+            record = {**body, "sequence": sequence}
+            receipts.darwin_context_rejection = record
+            receipts.pending_provider_retry = {**record, "source": "darwin_context"} if body["retry_history"] else None
+            receipts.inflight = None
+            receipts.blocked = None
+        return
+    if kind in {"attempt.capacity_retry", "attempt.owner_retry", "attempt.undispatched_retry"}:
+        owner_retry = kind == "attempt.owner_retry"
+        no_send = kind == "attempt.undispatched_retry"
+        fields = {"step", "attempt_sequence", "observed_sequence"}
+        if owner_retry:
+            fields.add("retry_generation")
+        if (
+            body.keys() != fields or not prior or not prior.get("darwin_dispatch_sha256") or receipts.inflight is None
+            or (kind == "attempt.capacity_retry" and not prior.get("capacity_queue"))
+            or (no_send and not receipts.worker.guarded)
+            or (owner_retry and (type(body["retry_generation"]) is not int
+                or not prior["worker_generation"] < body["retry_generation"] <= receipts.worker.generation))
+            or receipts.inflight != step or body["attempt_sequence"] != prior["sequence"]
+            or body["observed_sequence"] != (receipts.tail if sequence is None else sequence - 1)
+        ):
+            raise ValueError("Invalid Darwin phase retry receipt")
+        if sequence is not None:
+            source = "spend_ledger" if no_send else "capacity_queue" if not owner_retry else None
+            receipts.pending_provider_retry = {**body, "sequence": sequence, **({"source": source} if source else {})}
+            receipts.inflight = None
+            receipts.blocked = None
+        return
+
+    identity = body["darwin_input"]
+    binding = read_darwin_binding(receipts.worker.engine)
+    repair_limit = binding["descriptor"].get("max_proposal_repairs", 0)
+    if (
+        not receipts.opened or receipts.closed or type(step) is not int or step != len(receipts.steps)
+        or step >= binding["max_model_attempts"]
+        or not isinstance(identity, dict) or set(identity) != {"request_id", "operation", "input_sha256"}
+        or identity["request_id"] != f"{receipts.id}/model/{step + 1}" or identity["operation"] not in _PHASES
+        or not isinstance(identity["input_sha256"], str) or not re.fullmatch("[a-f0-9]{64}", identity["input_sha256"])
+    ):
+        raise ValueError("Darwin phase does not match its recorded worker turn")
+    if kind == "attempt.started":
+        completion = body.get("completion", {})
+        guarded = receipts.worker.guarded
+        retry = receipts.pending_provider_retry
+        session = _phase_session(receipts.id, step)
+        fields = {"key", "session", "store", "stream", "runtime"}
+        if guarded:
+            fields.add("spend")
+        rejected = receipts.steps.get(step - 1, {}).get("darwin_reply", {}).get("proposal_rejection")
+        input_binding = body.get("guarded_input")
+        prompt_digest = body.get("darwin_steered_prompt_sha256")
+        steering = binding.get("phase_steering") and receipts.worker.steering
+        if (
+            (steering and not receipts._valid_input(step, input_binding))
+            or (not steering and "guarded_input" in body)
+            or bool(input_binding) != ("darwin_steered_prompt_sha256" in body)
+            or (input_binding and (not isinstance(prompt_digest, str) or not re.fullmatch("[a-f0-9]{64}", prompt_digest)))
+        ):
+            raise ValueError("Invalid recorded Darwin steering input")
+        if (
+            "darwin_read_group" in body or receipts.inflight is not None or not all(
+                receipts.call_key(step - 1, proposal["id"]) in receipts.results
+                for proposal in receipts.steps.get(step - 1, {}).get("calls", ())
+            )
+            or type(body.get("worker_generation")) is not int
+            or not receipts.worker.origin <= body["worker_generation"] <= receipts.worker.generation
+            or set(completion) != fields
+            or completion["key"] != _phase_completion_key(session, retry, guarded)
+            or not isinstance(completion["session"], dict) or completion["session"].get("session_id") != session
+            or completion["session"].get("digest") is not None
+            or type(completion["stream"]) is not bool or not isinstance(completion["store"], str)
+            or (guarded and (completion["spend"] is not True or not completion["stream"]))
+            or completion["runtime"] != contract_digest(receipts.worker.route.record())
+        ):
+            raise ValueError("Darwin cannot open a phase before the previous operation settles")
+        digest = body.get("darwin_dispatch_sha256")
+        if "darwin_dispatch_sha256" in body and (not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
+            raise ValueError("Invalid Darwin dispatch input digest")
+        if "capacity_queue" in body and (body["capacity_queue"] is not True or not completion["stream"] or not digest):
+            raise ValueError("Invalid Darwin queue tracking evidence")
+        if (bool(binding.get("show_spend_availability")) != ("darwin_spend_available" in body)
+                or ("darwin_spend_available" in body and (
+                    not guarded or type(body["darwin_spend_available"]) is not int or body["darwin_spend_available"] < 0
+                ))):
+            raise ValueError("Invalid recorded Darwin spending context")
+        if retry is not None:
+            frozen = {key: value for key, value in prior.items() if key not in {"sequence", "worker_generation", "owner_retry_sequence"}}
+            if guarded:
+                frozen["completion"] = {**frozen["completion"], "key": completion["key"]}
+            if retry.get("source") == "darwin_context":
+                before, after = prior["darwin_context"], body["darwin_context"]
+                if (after["user_bytes"] >= before["user_bytes"]
+                        or {**after, "user_bytes": before["user_bytes"]} != before):
+                    raise ValueError("The sealed Darwin context retry changed more than the history prompt")
+                frozen.update(darwin_context=after, darwin_dispatch_sha256=digest, darwin_context_retry=retry["sequence"])
+                if input_binding:
+                    frozen["darwin_steered_prompt_sha256"] = prompt_digest
+            expected = {**frozen, "worker_generation": body["worker_generation"], "owner_retry_sequence": retry["sequence"]}
+            if body != expected or body["worker_generation"] < retry.get("retry_generation", 0):
+                raise ValueError("The recovered Darwin phase differs from its original dispatch")
+        elif "owner_retry_sequence" in body or "darwin_context_retry" in body:
+            raise ValueError("Darwin phase retry lacks its original authorization receipt")
+        if ("darwin_repair_of" in body) != (rejected is not None) or (
+            rejected is not None and (
+                type(body["darwin_repair_of"]) is not int or body["darwin_repair_of"] != step
+                or identity["operation"] != "cognitive.think"
+                or sum("darwin_repair_of" in row for row in receipts.steps.values()) >= repair_limit
+            )
+        ):
+            raise ValueError("The Darwin proposal repair differs from its preceding rejection")
+        evidence = post_edit_evidence(
+            receipts, step, identity["operation"], binding.get("post_edit_evidence"),
+        )
+        revisions = revision_context(receipts, step, identity["operation"], binding.get("revision_context"))
+        redirected = _redirect_record(_redirect_context(receipts, step))
+        scoped = _reserved_edit_decision(receipts, binding, step, identity["operation"])
+        editors = body.get("darwin_reserved_edit_tools")
+        if scoped != ("darwin_reserved_edit_tools" in body) or (scoped and (
+            not isinstance(editors, list) or not editors
+            or any(not isinstance(name, str) or name not in _WRITE_TOOLS for name in editors)
+            or len(set(editors)) != len(editors)
+            or not isinstance(context := body.get("darwin_context"), dict) or context.get("tool_count") != len(editors)
+        )):
+            raise ValueError("Darwin tool catalog differs from the reserved edit authority")
+        if "darwin_edit_correction_source" in body:
+            page = edit_correction_page(receipts, step, binding.get("edit_correction_evidence"), scoped=scoped)
+            if page is None or body["darwin_edit_correction_source"] != _edit_correction_record(page):
+                raise ValueError("Darwin edit correction source differs from the recorded numbered page")
+        tool_limit = _tool_limit_finalization(receipts, binding, identity["operation"])
+        budget = _decision_budget(receipts, binding, identity["operation"])
+        if (
+            ("darwin_edit_evidence" in body) != (evidence is not None)
+            or (evidence is not None and contract_digest(body["darwin_edit_evidence"]) != contract_digest(evidence))
+            or ("darwin_context" in body and not valid_darwin_context(body["darwin_context"], identity["operation"]))
+            or ("darwin_revision_context" in body) != (revisions is not None)
+            or (revisions is not None and contract_digest(body["darwin_revision_context"]) != contract_digest(revisions))
+            or ("darwin_tool_limit" in body) != tool_limit
+            or (tool_limit and body["darwin_tool_limit"] is not True)
+            or ("darwin_budget" in body) != (budget is not None)
+            or (budget is not None and (not valid_darwin_budget(body["darwin_budget"]) or body["darwin_budget"] != budget))
+            or body.get("darwin_redirect_context") != redirected
+            or ("darwin_redirect_context" in body) != (redirected is not None)
+        ):
+            raise ValueError("Darwin phase context or evidence is invalid")
+        if sequence is not None:
+            receipts.inflight = step
+            receipts.provider_attempt = {**body, "sequence": sequence}
+            receipts.pending_provider_retry = None
+            if steering:
+                receipts._step_inputs[step] = input_binding
+            receipts.blocked = None
+        return
+    phase = HostedPhaseReceipt.model_validate_json(json.dumps(body["darwin_reply"], allow_nan=False))
+    proposals = phase_calls(receipts, step, phase.tool_calls)
+    rejection = getattr(phase, "proposal_rejection", None)
+    allowed_tools = getattr(rejection, "allowed_tools", ())
+    unreserved = _unreserved_tool_positions(receipts, binding)
+    if rejection is not None and (
+        not repair_limit or phase.operation != "cognitive.think" or phase.text or proposals or "darwin_read_group" in body
+    ):
+        raise ValueError("A rejected Darwin proposal cannot contain callable tools or answer text")
+    if allowed_tools and (
+        not binding.get("narrow_edit_corrections") or unreserved != 0
+        or rejection.status != "tool_attempt_limit" or not set(allowed_tools) <= _WRITE_TOOLS
+    ):
+        raise ValueError("A reduced Darwin correction must preserve the required edit allowance")
+    if "darwin_proposal_issue" in body and (
+        rejection is None or not valid_tool_proposal_issue(issue := body["darwin_proposal_issue"])
+        or rejection.detail != format_tool_proposal_issue(issue)
+    ):
+        raise ValueError("Darwin's saved schema issue differs from its correction feedback")
+    redirected = rejection is not None and rejection.status == "redundant_read"
+    if ("darwin_read_redirect" in body) != redirected or (
+        redirected and (not binding.get("read_redirect") or rejection.detail != _redirect_detail(binding)
+                        or (prior and "darwin_repair_of" in prior)
+                        or len(redirect_pages(receipts, step, body["darwin_read_redirect"], 0))
+                        > READ_FILE_RANGES_LIMIT * binding["descriptor"]["native_calls_per_reply"])
+    ):
+        raise ValueError("Invalid Darwin read redirection")
+    if "darwin_read_group" in body:
+        combined = combine_range_calls(body["darwin_read_group"])
+        if combined is None or contract_digest({"calls": [combined]}) != contract_digest({
+            "calls": [call.model_dump(mode="json") for call in phase.tool_calls],
+        }):
+            raise ValueError("Darwin's grouped range reads differ from the admitted native feedback")
+    if (
+        receipts.inflight != step or not prior or identity != prior["darwin_input"]
+        or body.get("darwin_repair_of") != prior.get("darwin_repair_of")
+        or any(key in body for key in (
+            "darwin_edit_evidence", "darwin_context", "darwin_revision_context", "darwin_tool_limit",
+            "darwin_edit_correction_source", "darwin_reserved_edit_tools", "darwin_redirect_context",
+            "darwin_budget", "darwin_spend_available", "guarded_input",
+            "darwin_steered_prompt_sha256",
+        ))
+        or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
+        or body["text"] != phase.text or body["calls"] != proposals
+        or len(proposals) > binding["descriptor"]["native_calls_per_reply"]
+        or _exceeds_unreserved(proposals, unreserved)
+        or ("darwin_reserved_edit_tools" in prior
+            and any(call["name"] not in prior["darwin_reserved_edit_tools"] for call in proposals))
+        or len({call.id for call in phase.tool_calls}) != len(proposals)
+        or (proposals and (phase.operation != "cognitive.think" or any(call["name"] not in _TOOLS for call in proposals)))
+        or (proposals and sum(len(row["calls"]) for row in receipts.steps.values()) + len(proposals)
+            > binding["max_tool_attempts"])
+        or not isinstance(usage := body.get("worker_usage"), dict) or set(usage) != set(receipts._USAGE_FIELDS)
+        or any(value is not None and type(value) not in (str, int) for value in usage.values())
+        or (usage["prompt_tokens"] or 0, usage["completion_tokens"] or 0) != (phase.prompt_tokens, phase.completion_tokens)
+        or (not pool and (usage["adapter_provider"], usage["configured_instance"], usage["model"]) != (
+            route.provider, route.instance, route.model,
+        ))
+        or not valid_model_usage(body.get("model_usage"))
+        or (body["worker_estimated_cost_usd"] is not None and nonnegative_usd(body["worker_estimated_cost_usd"]) is None)
+        or ("darwin_provider_recovered" in body and body["darwin_provider_recovered"] is not True)
+    ):
+        raise ValueError("Darwin reply differs from its admitted model phase")
+    if receipts.worker.guarded:
+        spend = body.get("spend")
+        expected = {
+            "attempt": prior["completion"]["key"], "model": usage["model"],
+            "prompt_tokens": usage["prompt_tokens"], "completion_tokens": usage["completion_tokens"],
+        }
+        if pool:
+            if not isinstance(spend, dict) or not isinstance(spend.get("attempt"), str):
+                raise ValueError("Darwin reply lacks its pool spending receipt")
+            pool.require_spend(spend, prior["completion"]["key"])
+            expected.update(attempt=spend["attempt"], provider=usage["adapter_provider"], instance=usage["configured_instance"])
+        if receipts.managed_budget_route:
+            if not isinstance(spend, dict) or not valid_managed_charge_fields(spend):
+                raise ValueError("Darwin reply lacks its managed OpenRouter settlement")
+            expected.update(generation_sha256=spend["generation_sha256"], reported_fee_usd=spend["reported_fee_usd"])
+        if (spend != expected or any(type(expected[key]) is not int or expected[key] < 0
+                                     for key in ("prompt_tokens", "completion_tokens"))):
+            raise ValueError("Darwin reply lacks the original phase's spending receipt")
+    elif "spend" in body:
+        raise ValueError("Unexpected Darwin phase spending receipt")
+    if sequence is not None:
+        receipts.steps[step] = body
+        receipts.step_sequences[step] = sequence
+        receipts.inflight = None
+        receipts.blocked = None
+        receipts.darwin_context_rejection = None
+
+
+def validate_darwin_close(receipts, body):
+    step = len(receipts.steps) - 1
+    latest = receipts.steps.get(step, {})
+    phase = latest.get("darwin_input", {}).get("operation")
+    binding = receipts.worker.engine
+    if "darwin_limit_reason" in body:
+        reason = body["darwin_limit_reason"]
+        if (not binding.get("continue_after_limit") or phase != "cognitive.finalize" or not valid_darwin_limit_reason(reason)
+                or (reason == "tool_attempt_limit" and not _tool_limit_finalization(receipts, binding, phase))):
+            raise ValueError("Darwin finalization reason differs from the settled phase")
+    if "darwin_host_handoff" in body:
+        calls = latest.get("calls", ())
+        if (body["darwin_host_handoff"] is not True or not binding["descriptor"].get("allow_host_handoff")
+                or not receipts.allows_draft_repair() or not body.get("draft_repair") or body["response"] != ""
+                or receipts.inflight is not None or phase != "cognitive.think" or not calls
+                or _remaining_tool_positions(receipts, binding) != 0
+                or any(receipts.call_key(step, call["id"]) not in receipts.results for call in calls)):
+            raise ValueError("Darwin handoff requires a settled tool limit and an admitted draft repair")
+        return
+    text = latest.get("text", "")
+    if phase == "cognitive.think":
+        marker = "Final Answer:"
+        text = text[len(marker):].strip() if text.startswith(marker) else ""
+    if (
+        receipts.inflight is not None or phase not in {"cognitive.think", "cognitive.finalize"}
+        or latest.get("calls") or latest.get("darwin_reply", {}).get("proposal_rejection")
+        or not text or body["response"] != text
+    ):
+        raise ValueError("Darwin worker closure requires its settled final answer")
+
+
+def _proposal_rejection(status, issue, fallback, *, catalog=None, calls=()):
+    from llmcore.agents.cognitive.hosted_replay import HOSTED_PROPOSAL_DIAGNOSTIC_LIMIT, HostedProposalRejection
+
+    if valid_tool_proposal_issue(issue):
+        detail = format_tool_proposal_issue(issue)
+        if catalog and issue["code"] == "argument_schema" and "violations" not in issue:
+            tool = calls[issue["call"] - 1]["name"]
+            fields = sorted(catalog[tool].get("properties", {}))
+            if fields:
+                detail += f" Use the declared fields for `{tool}` ({', '.join(fields)})."
+                issue = None
+        if len(detail) <= HOSTED_PROPOSAL_DIAGNOSTIC_LIMIT and detail.isprintable():
+            return HostedProposalRejection(status=status, detail=detail), issue
+    return HostedProposalRejection(status=status, detail=fallback), None
+
+
+async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers, saved_reply):
+    from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
+    from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
+    from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
+    from llmcore.context.recovery import ChatInputRejection, ContextRecovery
+    from llmcore.exceptions import LLMCoreError, StreamCompletionUnconfirmed
+    from llmcore.models import ToolCall
+    from llmcore.routing.reservations import SpendError
+    from llmcore.sessions import SessionInputPin
+
+    from wairu.sessions.coding_archive import read_bound_saved_completion
+    from wairu.sessions.managed_accounting import saved_reply_accounting_pending
+    from wairu.sessions.recorded_provider import record_provider_outcomes
+    from wairu.sessions.stream_idle import StreamIdleExpiry, attach_stream_idle_watchdog
+    from wairu.sessions.tool_dispatch import _ToolProposalError, _validate_coding_group, extract_tool_calls
+    from wairu.sessions.turn_usage import capture_model_usage
+
+    client = dispatcher._llmcore
+    route = receipts.worker.route
+    completion = attempt["completion"]
+    session = completion["session"]["session_id"]
+    managed = receipts.managed_budget_route is not None
+    pool = receipts.pool
+    if pool:
+        try:
+            pool.require_current(client, dispatcher._spend_guard.output_limit)
+        except ValueError as exc:
+            raise UnsettledTurn("contract_changed", str(exc)) from exc
+        route_options = {"pool": pool.name}
+    else:
+        dispatcher._require_worker_destination(route)
+        route_options = route.request_options()
+    if phase_input is not None:
+        prompt, system, inputs = phase_input
+        if await dispatcher._moderate_input(prompt):
+            raise AdviceModelRefused("policy_blocked")
+        schedule = dispatcher._request_schedule
+        options = dispatcher.recorded_output_options(
+            receipts.opened.get("max_output_tokens"), None if pool else route.instance or route.provider,
+            None if pool else route.model,
+            receipts.opened.get("response_token_reserve"),
+        )
+        spend_guard = dispatcher._spend_guard
+        if spend_guard is not None:
+            options["spend_guard"] = spend_guard
+        if completion["stream"]:
+            if attempt.get("capacity_queue"):
+                schedule = schedule.for_request(receipts.id, attempt["sequence"])
+            options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
+        if receipts.worker.engine["descriptor"].get("retry_history_iterations"):
+            rejection = receipts.darwin_context_rejection if attempt.get("darwin_context_retry") else None
+            receipt_type = ChatInputRejection
+            if rejection and rejection.get("request_not_sent") is True:
+                from llmcore.context.recovery import LocalInputLimitRejection
+
+                receipt_type = LocalInputLimitRejection
+            input_limit = receipts.worker.engine.get("max_phase_input_tokens")
+            options["context_recovery"] = ContextRecovery(
+                retry_after=receipt_type(**rejection["rejection"]) if rejection else None,
+                **({"max_input_tokens": input_limit} if input_limit else {}),
+            )
+        with ExitStack() as trace:
+            if recorder := dispatcher._recorder:
+                trace.enter_context(recorder.bind_context_sequences(
+                    None, None, model_start=(attempt["step"], attempt["sequence"]),
+                ))
+                trace.enter_context(recorder.attempt(
+                    len(request.tools), len(inputs), 0, darwin_phase=request.operation.removeprefix("cognitive."),
+                ))
+            if managed:
+                trace.enter_context(dispatcher._accounting_scope(
+                    completion, attempt["step"], attempt["sequence"], source="dispatch",
+                    defer=dispatcher._supports_deferred_accounting(),
+                ))
+            try:
+                async with record_provider_outcomes(receipts, attempt["step"], attempt["sequence"]):
+                    observation = dispatcher._provider_trace_options(client.chat, {"tools": request.tools})
+                    guard = (
+                        attach_stream_idle_watchdog(
+                            client.chat, observation, dispatcher._stream_idle_seconds, after_admission=True,
+                        )
+                        if completion["stream"] else None
+                    )
+                    async with guard.guarded() if guard is not None else nullcontext():
+                        request_result = await client.chat(
+                            prompt, system_message=system, extra_messages=inputs, session_id=session,
+                            session_input_pin=SessionInputPin(**completion["session"]), completion_key=completion["key"],
+                            tools=list(request.tools) or None, retain_tool_requests=managed or bool(request.tools),
+                            enable_rag=False, stream=completion["stream"], **route_options, **options, **observation,
+                        )
+                        if completion["stream"]:
+                            async with aclosing(request_result):
+                                async for _ in request_result:
+                                    pass
+            except StreamIdleExpiry as exc:
+                raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
+            except StreamCompletionUnconfirmed as exc:
+                raise UnsettledTurn("provider_outcome_unknown", "The model stream ended without a verified reply") from exc
+            except SpendError as exc:
+                state = spend_guard.failure_status(exc) if spend_guard else "budget_unconfirmed"
+                if managed and (pending := saved_reply_accounting_pending(exc)) is not None:
+                    recovered = await dispatcher._lookup_saved_completion(receipts, initial_pending=pending, session_id=session)
+                    if recovered:
+                        saved_reply = recovered[1]
+                        state = None
+                if state == "budget_denied":
+                    await asyncio.to_thread(receipts.note_budget_denied)
+                if state is not None:
+                    raise AdviceModelRefused(state) from None
+    reply = saved_reply if saved_reply is not None else await read_bound_saved_completion(client, completion, session)
+    if reply is None:
+        raise AdviceModelRefused("provider_outcome_unknown")
+    if attempt.get("guarded_input"):
+        try:
+            history = (await client.get_session(session)).messages
+        except LLMCoreError as exc:
+            raise AdviceModelRefused("history_unavailable") from exc
+        if (len(history) < 2 or history[-1].id != reply.assistant.id or history[-2].role != "user"
+                or contract_digest({"prompt": history[-2].content}) != attempt["darwin_steered_prompt_sha256"]):
+            raise AdviceModelRefused("worker_input_changed")
+    if not pool:
+        dispatcher._verify_worker_reply(route, reply.usage)
+    if reply.stream_finish_reason == "length" or getattr(reply.usage, "finish_reason", None) == "length":
+        raise AdviceModelRefused("output_limit")
+    descriptor = receipts.worker.engine["descriptor"]
+    repairable = bool(descriptor.get("max_proposal_repairs") and request.operation == "cognitive.think" and request.tools)
+    rejection = issue = None
+    provider_rejection = reply.assistant.metadata.get("llmcore_tool_proposal_rejection")
+    try:
+        if provider_rejection:
+            raise ValueError("The provider reported an invalid proposal")
+        calls = extract_tool_calls({"message": {"tool_calls": reply.assistant.tool_calls}}, strict=True)
+    except ValueError:
+        if not repairable:
+            if provider_rejection:
+                raise AdviceModelRefused("invalid_model_reply") from None
+            raise
+        calls = []
+        rejection, issue = _proposal_rejection(
+            "invalid_model_reply", reply.assistant.metadata.get("llmcore_tool_proposal_issue"),
+            "Return complete native calls with JSON object arguments.",
+        )
+    if await dispatcher._moderate_model_output(reply.assistant.content, calls):
+        raise AdviceModelRefused("policy_blocked")
+    if calls and (repairable or (len(calls) > 1 and descriptor["native_calls_per_reply"] > 1)):
+        catalog = {tool.name: tool.parameters for tool in request.tools}
+        try:
+            _validate_coding_group(calls, catalog, schema_limits=True, schema_fields=True)
+        except ValueError as exc:
+            if not repairable:
+                raise AdviceModelRefused("invalid_tool_arguments") from None
+            rejection, issue = _proposal_rejection(
+                "invalid_tool_arguments", exc.issue if isinstance(exc, _ToolProposalError) else None,
+                "Use the declared tool fields and their JSON types.",
+                catalog=catalog, calls=calls,
+            )
+            calls = []
+    model_usage = capture_model_usage(reply)
+    usage = receipts.usage_record(reply.usage, model_usage)
+    priced = UsageRoute.observed(usage["adapter_provider"], usage["model"], usage["configured_instance"])
+    prompt_count, completion_count = usage["prompt_tokens"], usage["completion_tokens"]
+    fields = {
+        "worker_usage": usage, "model_usage": model_usage,
+        "worker_estimated_cost_usd": (
+            estimate_route_cost(client, priced, prompt_count, completion_count)
+            if priced and prompt_count is not None and completion_count is not None else None
+        ),
+    }
+    if receipts.worker.guarded:
+        spend = dispatcher._recorded_spending(reply, completion["key"], receipts)
+        await dispatcher._require_coding_settlement(spend, receipts)
+        fields["spend"] = spend
+    if (repairable and not request.repair_of and redirect_readers and calls
+            and len({call["id"] for call in calls}) == len(calls) <= descriptor["native_calls_per_reply"]
+            and request.ordinal < receipts.worker.engine["max_model_attempts"]
+            and sum("darwin_repair_of" in row for row in receipts.steps.values()) < descriptor["max_proposal_repairs"]):
+        repeated = await asyncio.to_thread(
+            find_read_redirect, receipts, attempt["step"], calls, redirect_readers,
+            receipts.worker.engine["read_redirect"]["probe_bytes"],
+        )
+        if repeated:
+            rejection = read_redirect_rejection(_redirect_detail(receipts.worker.engine))
+            if rejection is None:
+                raise AdviceModelRefused("engine_changed")
+            fields["darwin_read_redirect"] = repeated
+            calls = []
+    if (descriptor["native_calls_per_reply"] == 1
+            and len(calls) > 1 and (combined := combine_range_calls(calls))):
+        if request.operation != "cognitive.think" or combined["name"] not in {tool.name for tool in request.tools}:
+            raise AdviceModelRefused("unadmitted_tool_call")
+        fields["darwin_read_group"] = calls
+        calls = [combined]
+    unreserved = _unreserved_tool_positions(receipts, receipts.worker.engine)
+    if _exceeds_unreserved(calls, unreserved):
+        allowed_tools = (
+            tuple(tool.name for tool in request.tools if tool.name in _WRITE_TOOLS)
+            if unreserved == 0 and receipts.worker.engine.get("narrow_edit_corrections") else ()
+        )
+        detail = f"Only {unreserved} tool positions are available for inspections before the required edit. "
+        detail += (
+            "Use the settled evidence and an attached edit tool."
+            if allowed_tools else "Use the settled evidence to propose the next edit or select a smaller inspection."
+        )
+        rejection = HostedProposalRejection(
+            status="tool_attempt_limit", detail=detail,
+            **({"allowed_tools": allowed_tools} if allowed_tools else {}),
+        )
+        issue = None
+        fields.pop("darwin_read_group", None)
+        calls = []
+    if issue is not None:
+        fields["darwin_proposal_issue"] = issue
+    return HostedToolModelReply(
+        reply.assistant.content if rejection is None else "", prompt_count or 0, completion_count or 0,
+        tuple(ToolCall.model_validate(call) for call in calls),
+        **({"proposal_rejection": rejection} if rejection is not None else {}),
+    ), fields
+
+
+async def run_darwin_worker(dispatcher, receipts):
+    """Run admitted phases through a host-owned transport and recorded tools."""
+    if not _supports_darwin_workers(dispatcher._llmcore):
+        raise UnsettledTurn("engine_changed", "The installed llmcore lacks the worker's hosted tool replay capability")
+
+    from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
+    from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedProposalRejection, HostedReplay
+    from llmcore.agents.cognitive.hosted_tools import HostedToolDeferred
+    from llmcore.context.recovery import ContextRequestRejected, ContextRetryRefused
+    from llmcore.models import ToolResult
+    from llmcore.usage import ChatUsage
+
+    from wairu.sessions.coding_archive import storage_binding
+    from wairu.sessions.tool_dispatch import (
+        ToolTurnResult,
+        _is_builtin_file_reader,
+        _is_builtin_range_reader,
+        convert_tools_to_llmcore,
+        format_tool_result_content,
+    )
+
+    worker = receipts.worker
+    binding = read_darwin_binding(worker.engine)
+    route = worker.route
+    if (
+        not pinned_route(route) or not route.destination_bindings() or not worker.checkout or worker.compaction
+        or (isinstance(route, CodingPool) and (not worker.guarded or receipts.pool != route))
+    ):
+        raise UnsettledTurn("contract_changed", "Darwin requires a pinned worktree route and recorded model phases")
+    if worker.guarded:
+        guard = dispatcher._spend_guard
+        if (guard is None or guard.budget != worker.budget
+                or guard.owner != worker.owner(worker.generation) or dispatcher._request_schedule is None):
+            raise UnsettledTurn("contract_changed", "Darwin requires its admitted shared budget and guarded stream")
+    descriptor = binding["descriptor"]
+    if descriptor.get("retry_history_iterations"):
+        from wairu.sessions.reactive_compaction import require_worker_context_recovery
+
+        require_worker_context_recovery(dispatcher._llmcore, receipts)
+        if binding.get("max_phase_input_tokens"):
+            from llmcore.context.recovery import ContextRecovery
+
+            if not hasattr(ContextRecovery, "max_input_tokens"):
+                raise UnsettledTurn("engine_changed", "The installed llmcore cannot restore Darwin input limits")
+    if binding.get("read_redirect") and read_redirect_rejection(_redirect_detail(binding)) is None:
+        raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen redirected Darwin reads")
+    if binding.get("narrow_edit_corrections") and "allowed_tools" not in HostedProposalRejection.model_fields:
+        raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen narrowed Darwin corrections")
+    scope_limit = receipts.opened.get("darwin_limit_edit_focus")
+    scope_edits = scope_limit or binding.get("scope_reserved_edit_decisions")
+    if scope_edits and not _supports_reserved_edit_scope():
+        raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen scoped Darwin edit decisions")
+    policy = {
+        key: descriptor[key] for key in _DESCRIPTOR_OPTIONS
+        if key in descriptor
+    }
+    if descriptor["native_calls_per_reply"] > 1:
+        policy["max_calls_per_reply"] = descriptor["native_calls_per_reply"]
+    try:
+        current = dispatcher._llmcore.describe_hosted_tool_engine("darwin", replayable=True, **policy)
+    except (AttributeError, TypeError) as exc:
+        raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen this Darwin worker policy") from exc
+    if current != descriptor:
+        raise UnsettledTurn("engine_changed", "The admitted Darwin prompts changed")
+
+    entries = dispatcher._aggregate_tools(local_only=True)
+    tools = convert_tools_to_llmcore([
+        td for td, _ in entries if td.name in _TOOLS and dispatcher._is_tool_allowed(td.name)
+    ])
+    names = {tool.name for tool in tools}
+    if (scope_limit or (scope_edits and binding.get("apply_edit_tool_reserve"))) and not names & _WRITE_TOOLS:
+        raise UnsettledTurn("tool_denied", "The required Darwin edit has no authorized editor")
+    hooks = dispatcher._hooks
+    redirect_readers = {}
+    if binding.get("read_redirect") and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
+        redirect_readers = {
+            td.name: td.handler.__self__.allowed_dirs for td, source in entries
+            if source is None and td.name in names and not td.requires_approval and td.execution_target != "remote"
+            and (_is_builtin_file_reader(td) or _is_builtin_range_reader(td))
+        }
+    prior = tuple(
+        HostedPhaseReceipt.model_validate_json(json.dumps(row["darwin_reply"], allow_nan=False))
+        for row in receipts.steps.values()
+    )
+    executed = []
+    phase_usage = {}
+    await dispatcher.restore_worker_usage(receipts)
+
+    recovered_phase = False
+    verifier_failure = None
+    handoff_repair = None
+
+    async def request_handoff(limit):
+        nonlocal handoff_repair
+        if not receipts.allows_draft_repair() or receipts.inflight is not None:
+            return False
+        from wairu.sessions.swarm_draft_checks import draft_repair_for_turn
+
+        latest = receipts.steps[len(receipts.steps) - 1]
+        if (latest["darwin_input"]["request_id"] != limit.model_request_id
+                or tuple(call["id"] for call in latest["calls"]) != limit.effect_ids):
+            raise ValueError("The hosted handoff differs from the last settled native proposal")
+        handoff_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
+        return handoff_repair is not None
+
+    def select_tool_names(ordinal, _, offered):
+        if _reserved_edit_decision(receipts, binding, ordinal - 1, "cognitive.think"):
+            return tuple(name for name in offered if name in _WRITE_TOOLS)
+        return offered
+
+    async def dispatch_phase(request):
+        nonlocal phase_usage, recovered_phase
+        step = request.ordinal - 1
+        rejection = receipts.darwin_context_rejection
+        if rejection and not rejection["retry_history"]:
+            raise AdviceModelRefused("context_recovery_stopped")
+        identity = phase_identity(request)
+        scoped = _reserved_edit_decision(receipts, binding, step, request.operation)
+        budget = _decision_budget(receipts, binding, request.operation)
+        if budget is not None:
+            allowance = getattr(request, "budget", None)
+            if allowance is None or asdict(allowance) != budget:
+                raise AdviceModelRefused("engine_changed")
+        attempt = receipts.provider_attempt
+        phase_input = None
+        saved_reply = None
+        if receipts.inflight is not None:
+            if receipts.inflight != step or attempt["darwin_input"] != identity:
+                raise AdviceModelRefused("replay_changed")
+            try:
+                completion = attempt["completion"]
+                recovered = await dispatcher._lookup_saved_completion(receipts, session_id=completion["session"]["session_id"])
+                if recovered:
+                    saved_reply = recovered[1]
+            except UnsettledTurn as exc:
+                raise AdviceModelRefused(exc.state) from None
+            if saved_reply is None:
+                await receipts.retry_darwin_phase()
+                if receipts.inflight is not None:
+                    raise AdviceModelRefused("provider_outcome_unknown")
+        recovering = receipts.inflight is not None
+        if not recovering:
+            retry = receipts.pending_provider_retry
+            if retry and (retry["step"] != step or attempt["darwin_input"] != identity):
+                raise AdviceModelRefused("replay_changed")
+            context_retry = attempt.get("darwin_context_retry") if retry else None
+            if retry and retry.get("source") == "darwin_context":
+                context_retry = rejection["sequence"]
+            if dispatcher._worker_spend is not None:
+                try:
+                    dispatcher._worker_spend.require_next_request()
+                except WorkerSpendStopped as exc:
+                    raise AdviceModelRefused(str(exc).partition(":")[0]) from None
+            client = dispatcher._llmcore
+            session = _phase_session(receipts.id, step)
+            pin = asdict(await client.get_session_input_pin(session))
+            completion = {
+                "key": _phase_completion_key(session, retry, worker.guarded), "session": pin, "store": storage_binding(client),
+                "runtime": contract_digest(route.record()), "stream": dispatcher._request_schedule is not None,
+                **({"spend": True} if worker.guarded else {}),
+            }
+            evidence = post_edit_evidence(
+                receipts, step, request.operation, binding.get("post_edit_evidence"),
+            )
+            revisions = await asyncio.to_thread(
+                revision_context, receipts, step, request.operation, binding.get("revision_context"),
+            )
+            redirected = await asyncio.to_thread(_redirect_context, receipts, step)
+            edit_page = None
+            if binding.get("edit_correction_evidence") and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
+                edit_page = await asyncio.to_thread(
+                    edit_correction_page, receipts, step, binding["edit_correction_evidence"],
+                    verify_now=True, scoped=scoped,
+                )
+            unreserved = _unreserved_tool_positions(receipts, binding) if request.tools else None
+            available = None
+            if binding.get("show_spend_availability"):
+                if retry:
+                    available = attempt["darwin_spend_available"]
+                else:
+                    balance = await asyncio.to_thread(guard.ledger.status, guard.budget)
+                    available = balance["available"]
+            original = _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved, edit_page,
+                                    available=available, reduced_history=context_retry is not None)
+            repair_of = getattr(request, "repair_of", None)
+            while True:
+                phase_input = original
+                admission = {}
+                if binding.get("phase_steering") and worker.steering:
+                    prompt, system, inputs = original
+                    input_binding, prompt, guidance = await dispatcher._assemble_worker_input(receipts, step, prompt)
+                    admission["guarded_input"] = input_binding
+                    if input_binding:
+                        phase_input = prompt, "\n\n".join([system, *guidance]), inputs
+                        admission["darwin_steered_prompt_sha256"] = contract_digest({"prompt": prompt})
+                prompt, system, _ = phase_input
+                admission["darwin_dispatch_sha256"] = contract_digest({"prompt": prompt, "system": system})
+                if completion["stream"]:
+                    admission["capacity_queue"] = True
+                if retry:
+                    admission["owner_retry_sequence"] = retry["sequence"]
+                if context_retry is not None:
+                    admission["darwin_context_retry"] = context_retry
+                try:
+                    await receipts.add(
+                        "attempt.started", f"{step}-after-{retry['sequence']}" if retry else str(step),
+                        step=step, darwin_input=identity, completion=completion,
+                        darwin_context=_phase_context(phase_input, request.tools),
+                        **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
+                        **({"darwin_edit_evidence": evidence} if evidence else {}),
+                        **({"darwin_revision_context": revisions} if revisions else {}),
+                        **({"darwin_edit_correction_source": _edit_correction_record(edit_page)} if edit_page else {}),
+                        **({"darwin_reserved_edit_tools": [tool.name for tool in request.tools]} if scoped else {}),
+                        **({"darwin_tool_limit": True} if _tool_limit_finalization(receipts, binding, request.operation) else {}),
+                        **({"darwin_budget": budget} if budget is not None else {}),
+                        **({"darwin_spend_available": available} if available is not None else {}),
+                        **({"darwin_redirect_context": _redirect_record(redirected)} if redirected else {}),
+                        **admission,
+                    )
+                except (SteeringAdvanced, QueuedInstructionWithdrawn):
+                    continue
+                break
+            attempt = receipts.provider_attempt
+        try:
+            reply, phase_usage = await _complete_phase(
+                dispatcher, receipts, request, attempt, phase_input, redirect_readers, saved_reply,
+            )
+        except UnsettledTurn as exc:
+            raise AdviceModelRefused(exc.state) from None
+        except ContextRequestRejected as exc:
+            if exc.request_not_sent:
+                from llmcore.context.recovery import LocalInputLimitRejection
+
+                if not binding.get("max_phase_input_tokens") or not isinstance(exc.receipt, LocalInputLimitRejection):
+                    raise AdviceModelRefused("context_recovery_stopped") from None
+            if not descriptor.get("retry_history_iterations"):
+                raise AdviceModelRefused("context_recovery_stopped") from None
+            can_retry = bool(request.reduced_history_prompt) and rejection is None
+            await receipts.add(
+                "attempt.context_rejected", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
+                rejection=record_context_rejection(exc.receipt), retry_history=can_retry,
+                **({"request_not_sent": True} if exc.request_not_sent else {}),
+            )
+            if not can_retry:
+                raise AdviceModelRefused("context_recovery_stopped") from None
+            return None
+        except ContextRetryRefused:
+            if attempt.get("darwin_context_retry"):
+                await receipts.add(
+                    "context.retry.stopped", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
+                    not_sent=True, code="retry_refused", reason="The shortened Darwin request was refused before dispatch.",
+                )
+            raise AdviceModelRefused("context_recovery_stopped") from None
+        recovered_phase = recovering
+        return reply
+
+    async def dispatch(request):
+        reply = await dispatch_phase(request)
+        return await dispatch_phase(request) if reply is None else reply
+
+    async def save(phase):
+        step = len(receipts.steps)
+        start = receipts.provider_attempt
+        reject_field = {"proposal_rejection"} if getattr(phase, "proposal_rejection", None) is None else None
+
+        def confirm_phase(db):
+            if "spend" in phase_usage:
+                receipts.check_spend(dispatcher._spend_guard.ledger, phase_usage["spend"], db=db)
+            receipts._confirm_input(db, start, None)
+
+        await receipts.add(
+            "attempt.settled", str(step), step=step, darwin_input=phase_identity(phase),
+            darwin_reply=phase.model_dump(mode="json", exclude=reject_field),
+            attempt_sequence=start["sequence"],
+            text=phase.text, calls=phase_calls(receipts, step, phase.tool_calls),
+            before_insert=confirm_phase if start.get("guarded_input") or worker.guarded else None,
+            **({"darwin_repair_of": start["darwin_repair_of"]} if "darwin_repair_of" in start else {}),
+            **({"darwin_provider_recovered": True} if recovered_phase else {}), **phase_usage,
+        )
+        dispatcher._record_usage(
+            ChatUsage(**phase_usage["worker_usage"]), sample=phase_usage["model_usage"],
+            estimated_cost=phase_usage["worker_estimated_cost_usd"], trace_usage=not recovered_phase,
+            **({"source": "ledger"} if worker.guarded else {}),
+        )
+
+    def matches_request(request):
+        step = int(request.model_request_id.rsplit("/", 1)[1]) - 1
+        saved = receipts.steps[step]
+        proposals = saved["calls"]
+        for native, proposal in zip(saved["darwin_reply"]["tool_calls"], proposals, strict=True):
+            if (request.call.model_dump(mode="json") == proposal and native["id"] == request.provider_call_id
+                    and saved["darwin_input"]["request_id"] == request.model_request_id):
+                return step, proposal
+        raise HostedToolDeferred("effect_unconfirmed")
+
+    def feedback(call, result, *, batch=False):
+        # The journal restores object keys in canonical order.
+        ordered = json.loads(json.dumps(result, sort_keys=True, allow_nan=False))
+        return ToolResult(
+            tool_call_id=call["id"], content=format_tool_result_content(ordered, include_error_code=True),
+            is_error=not tool_outcome_ok(call["name"], result) if batch else result.get("success") is not True,
+        )
+
+    async def checked_feedback(step, calls, results):
+        nonlocal verifier_failure
+        from wairu.sessions.swarm_draft_checks import with_draft_check
+
+        historical = step + 1 < len(receipts.steps) or receipts.inflight is not None
+        try:
+            return await asyncio.to_thread(with_draft_check, receipts, step, calls, results, historical=historical)
+        except StopBeforeDispatch:
+            raise asyncio.CancelledError(MEMBER_STOP) from None
+        except UnsettledTurn as exc:
+            verifier_failure = exc
+            raise HostedToolDeferred("effect_unconfirmed") from None
+
+    checked = binding.get("draft_check_feedback") == DRAFT_CHECK_FEEDBACK
+
+    async def effect(request):
+        step, proposal = matches_request(request)
+        proposals = receipts.steps[step]["calls"]
+        batched = len(proposals) > 1
+        if batched and _batch_blocker(receipts, step, proposal["id"]) is not None:
+            raise HostedToolDeferred("effect_unconfirmed")
+        await asyncio.to_thread(worker.check_worktree_input)
+        result = await dispatcher._recorded_call(
+            receipts, step, proposal, entries,
+            await dispatcher._moderate_model_output(receipts.steps[step]["text"], [proposal]), advertised_names=names,
+            tools_executed=executed, pending_approvals=[],
+        )
+        if checked and not batched:
+            [result] = await checked_feedback(step, proposals, [result])
+        return feedback(proposal, result, batch=batched)
+
+    async def record_skipped(request, blocker):
+        step, proposal = matches_request(request)
+        result = skipped_batch_result(proposal, blocker)
+        if saved := receipts.results.get(receipts.call_key(step, proposal["id"])):
+            if saved != {"step": step, **result}:
+                raise ValueError("A recovered skipped call differs from its blocked batch position")
+        else:
+            validate_batch_event(receipts, "tool.result", {"step": step, **result})
+            await receipts.add_call("tool.result", step, proposal["id"], **result)
+
+    async def finish_batch(requests, outcomes):
+        step, _ = matches_request(requests[0])
+        proposals = receipts.steps[step]["calls"]
+        sources = [receipts.results[receipts.call_key(step, proposal["id"])]["result"] for proposal in proposals]
+        results = await checked_feedback(step, proposals, sources)
+        return tuple(
+            feedback(proposal, result, batch=True) if outcome is not None else None
+            for proposal, result, outcome in zip(proposals, results, outcomes, strict=True)
+        )
+
+    replay = HostedReplay(save, prior, effect)
+    if descriptor["native_calls_per_reply"] > 1:
+        replay = HostedReplay(save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None)
+
+    question, context = receipts.opened["prompt"], receipts.opened["system_prompt"]
+    if (history_policy := binding.get("turn_history")) and receipts.iteration:
+        from wairu.sessions.swarm_darwin_archive import darwin_turn_history
+
+        max_turns = history_policy.get("max_turns", 1)
+        try:
+            question, history, numbered_read = await asyncio.to_thread(
+                darwin_turn_history, worker, receipts.iteration, question, history_policy["max_bytes"],
+                max_turns=max_turns,
+            )
+        except ValueError as exc:
+            raise UnsettledTurn("history_changed", str(exc)) from exc
+        if scope_limit and not numbered_read:
+            raise UnsettledTurn("history_changed", "Darwin continuation no longer has its admitted numbered source")
+        question += "\n\n" + history_policy["guidance"]["text"]
+        if history:
+            source = "preceding Darwin turn" if min(max_turns, receipts.iteration) == 1 else "recent Darwin turns"
+            question += f"\n\nSettled evidence from the {source}:\n" + history
+    if history := binding.get("follow_history"):
+        if "guidance" in history:
+            context += "\n\nHistorical evidence from the previous assignment:\n" + history["text"]
+        else:
+            question += "\n\nVerified public history from the previous assignment:\n" + history["text"]
+    provider, model = ("pool", route.name) if isinstance(route, CodingPool) else (route.instance or route.provider, route.model)
+    result = await dispatcher._llmcore.run_hosted_tool_engine(
+        "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=question,
+        context=context, provider=provider, model=model,
+        tools=tools, request_model=dispatch, request_tool=effect, replay=replay,
+        **({"select_tool_names": select_tool_names} if scope_edits else {}),
+        **({"request_handoff": request_handoff} if descriptor.get("allow_host_handoff") else {}), **policy,
+    )
+    if verifier_failure is not None:
+        raise verifier_failure
+    if result.status == "host_handoff" and result.host_handoff is not None and handoff_repair is not None:
+        return ToolTurnResult(tools_executed=executed, draft_repair=handoff_repair, darwin_host_handoff=True)
+    if result.status != "returned":
+        raise UnsettledTurn(result.status, "The Darwin worker stopped at its last recorded operation")
+    limit_reason = (result.termination_reason if binding.get("continue_after_limit")
+                    and valid_darwin_limit_reason(result.termination_reason) else None)
+    return ToolTurnResult(response_text=result.response, tools_executed=executed, darwin_limit_reason=limit_reason)

@@ -15,38 +15,59 @@ import asyncio
 import inspect
 import json
 import logging
-import tomllib
+import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from wairu.sessions import signals
 from wairu.sessions.context_window import ContextWindowPolicy
-from wairu.sessions.correlation import correlation_scope
+from wairu.sessions.correlation import correlation_scope, record_attribution
+from wairu.sessions.deferred_approvals import DeferredToolApprovals
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.mutation_preview import MutationPreview
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
+    ApprovalContext,
     ToolDispatcher,
     convert_tools_to_llmcore,
+    coding_loop_from_config,
     tool_role_mode_from_config,
 )
+from wairu.sessions.tool_outcomes import tool_effect_ok
 
 logger = logging.getLogger(__name__)
 _EXECUTION_ENGINES = {"lite", "darwin", "auto"}
 
 
-def _merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Recursively merge TOML config dictionaries."""
-    merged = dict(base)
-    for key, value in override.items():
-        existing = merged.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            merged[key] = _merge_config(existing, value)
-        else:
-            merged[key] = value
-    return merged
+def _llmcore_startup_message(error: Exception) -> str:
+    from llmcore import exceptions
+
+    failure_type = getattr(exceptions, "InitializationError", ())
+    if isinstance(error, failure_type):
+        if error.stage == "storage":
+            fields = [name for name in error.fields if re.fullmatch(r"storage\.[a-z_]+(?:\.[a-z_]+)*", name)]
+            if fields:
+                return f"llmcore rejected storage configuration. Check {', '.join(fields)} in the active profile."
+            return "llmcore could not open its storage. Check the configured session and vector stores."
+        hint = {
+            "configuration": "Check the active profile and its configuration sources.",
+            "providers": "Check the configured provider and its credentials.",
+            "search": "Check the configured search providers.",
+            "media": "Check the media configuration.",
+            "runtimes": "Check the runtime configuration.",
+            "routing": "Check the model routing configuration.",
+            "sessions": "Check the configured session store.",
+            "embedding": "Check the embedding provider and model.",
+            "memory": "Check the memory configuration.",
+            "grimoire": "Check the configured Grimoire layers and required spells.",
+        }.get(error.stage)
+        if hint is not None:
+            return f"llmcore could not initialize {error.stage}. {hint}"
+    return "llmcore could not start. Check the active profile and installed dependencies."
 
 
 class SessionManager:
@@ -91,6 +112,9 @@ class SessionManager:
         auto_decompose: bool = False,
         persona: Optional[str] = None,
         research: bool = False,
+        isolate_goals: bool = False,
+        before_work: Callable[["AutonomousSession"], Awaitable[None]] | None = None,
+        validate_config: Callable[[Any], None] | None = None,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -105,11 +129,18 @@ class SessionManager:
             execution_engine: Autonomous execution engine: "lite", "darwin", or "auto"
             session_id: Optional existing session ID to resume
             warm_up: Enable llmcore provider and embedding warm-up during startup
+            isolate_goals: Persist this run's goals in its own workspace and session scope
+            before_work: Admit work after runtime setup and before startup planning or hooks
+            validate_config: Check llmcore's effective profile before opening runtime resources
 
         Returns:
             AutonomousSession instance
         """
         session_id = session_id or str(uuid.uuid4())[:8]
+        goal_store_path = None
+        if isolate_goals:
+            key = contract_digest({"workspace": str(Path.cwd().resolve()), "session": session_id})
+            goal_store_path = self._session_dir / "goals" / f"{key}.json"
 
         session = AutonomousSession(
             session_id=session_id,
@@ -125,9 +156,20 @@ class SessionManager:
             auto_decompose=auto_decompose,
             persona=persona,
             research=research,
+            goal_store_path=goal_store_path,
+            validate_config=validate_config,
         )
 
-        await session.initialize()
+        try:
+            await session.initialize(before_work=before_work)
+        except BaseException:
+            try:
+                await session.close()
+            except Exception as exc:
+                logger.debug("Failed to close an incomplete autonomous startup (%s)", type(exc).__name__)
+            raise
+        if session.startup_error is not None:
+            return session
 
         # Save session metadata
         await self._save_session_metadata(
@@ -135,8 +177,8 @@ class SessionManager:
             {
                 "type": "autonomous",
                 "goal": goal,
-                "provider": provider,
-                "model": model,
+                "provider": session.provider,
+                "model": session.model,
                 "execution_engine": session.execution_engine,
                 "warm_up": bool(warm_up),
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -342,6 +384,8 @@ class AutonomousSession:
         auto_decompose: bool = False,
         persona: Optional[str] = None,
         research: bool = False,
+        goal_store_path: Path | None = None,
+        validate_config: Callable[[Any], None] | None = None,
     ):
         self.session_id = session_id
         self.goal = goal
@@ -351,6 +395,8 @@ class AutonomousSession:
         self.max_cost_usd = max_cost_usd
         self.deadline = deadline
         self._manager = manager
+        self._validate_config = validate_config
+        self._goal_store_path = goal_store_path
         self._requested_execution_engine = self._normalize_execution_engine(execution_engine)
         self._execution_engine = self._requested_execution_engine
         self.warm_up = bool(warm_up)
@@ -366,11 +412,14 @@ class AutonomousSession:
         # Default OFF so plain fly/REPL are unchanged.
         self._research_flag: bool = bool(research)
         self._research_mode: bool = False
+        self._research_check_cost = 0.0
+        self._research_check_tokens = 0
 
         # Runtime state
         self._iteration = 0
         self._total_cost = 0.0
         self._llmcore: Optional[Any] = None
+        self._llmcore_startup_error: str | None = None
         self._darwin_manager: Optional[Any] = None
         self._darwin_unavailable_reason: Optional[str] = None
         self._darwin_pending_tool_approval: list[dict[str, Any]] = []
@@ -384,11 +433,10 @@ class AutonomousSession:
         self._darwin_observability: Optional[Any] = None
         self._darwin_observability_sink: Optional[Any] = None
         self._darwin_observability_cursor = 0
-        # 2.7 usage accounting: iterations already flushed to llmcore's
-        # session interactions via record_agent_usage (cursor keyed to the
-        # agent-state object so a fresh state restarts the count).
-        self._darwin_usage_state_key: Optional[int] = None
-        self._darwin_usage_recorded = 0
+        self._darwin_effects = None
+        self._darwin_attempts = None
+        self._darwin_model_checkpoint_available = False
+        self._darwin_recovery_context = ""
         # W0: shared Grimoire control plane — the runtime owns the layered
         # instance; _grimoire aliases runtime.grimoire (the facade handed to
         # LLMCore.create and every grimoire consumer in this session).
@@ -426,9 +474,9 @@ class AutonomousSession:
         # loaded lazily on first dispatcher turn and closed in close().
         self._grimoire_sources: list[Any] = []
 
-        # Tool approval whitelist — populated by ``approve_tool()`` when
-        # the user grants permission through the escalation UI.
+        # Explicit programmatic grants and the UI's separate one-use grants.
         self._approved_tools: set[str] = set()
+        self._deferred_tool_approvals = DeferredToolApprovals()
 
         # F3: [wairu.hooks] runner (None = hooks disabled, the default).
         self._hook_runner: Optional[Any] = None
@@ -465,16 +513,26 @@ class AutonomousSession:
         """Effective execution engine for this session."""
         return self._execution_engine
 
+    @property
+    def startup_error(self) -> str | None:
+        """Report an unavailable required runtime before an iteration can start."""
+        if self._llmcore_startup_error is not None:
+            return self._llmcore_startup_error
+        if self._requested_execution_engine == "darwin":
+            return self._darwin_unavailable_reason
+        return None
+
     # ------------------------------------------------------------------
     # Initialisation
     # ------------------------------------------------------------------
 
-    async def initialize(self) -> None:
+    async def initialize(
+        self, *, before_work: Callable[["AutonomousSession"], Awaitable[None]] | None = None,
+    ) -> None:
         """Initialize the autonomous session with LLMCore and cognitive components.
 
-        Attempts to set up each autonomous infrastructure component in order.
-        Failures are logged but non-fatal — the session will degrade
-        gracefully to a simple LLMCore.chat() loop.
+        The runtime and caller admission precede goal planning and hooks.
+        Optional infrastructure failures can fall back to the basic model loop.
         """
         try:
             # Prefer EnhancedAgentState (has working_memory for cross-iteration
@@ -509,6 +567,8 @@ class AutonomousSession:
 
         # 2. Initialize LLMCore for actual LLM calls (shares the grimoire).
         await self._init_llmcore()
+        if self.startup_error is not None:
+            return
 
         # 2b. Load the F3 project context (WAIRU.md) once; it is appended
         # to every system prompt built for this session.
@@ -527,6 +587,10 @@ class AutonomousSession:
         # LLMCore is available because the manager shares LLMCore's providers,
         # storage, memory, tracing, prompts, and config.
         await self._init_darwin_manager()
+        if self.startup_error is not None:
+            return
+        if before_work is not None:
+            await before_work(self)
 
         # 5. Initialize GoalManager for goal decomposition + progress
         await self._init_goal_manager()
@@ -577,7 +641,7 @@ class AutonomousSession:
         # It owns the chat → tool-call → execute → feed-back loop and tracks
         # whether the system message has been sent (P5 fix).  Approval is
         # deferred in fly mode: the callback returns False for unapproved
-        # tools so the fly UI can prompt and pre-approve via approve_tool().
+        # tools so the fly UI can review each proposed invocation.
         self._init_tool_dispatcher()
 
     async def _init_hooks(self) -> None:
@@ -585,7 +649,11 @@ class AutonomousSession:
         try:
             from wairu.sessions.hooks import build_hook_runner
 
-            self._hook_runner = build_hook_runner(self._wairu_config_section("hooks"))
+            self._hook_runner = build_hook_runner(
+                self._wairu_config_section("hooks"), provider_config=self._load_runtime_config(),
+            )
+            if self._hook_runner is not None:
+                self._hook_runner.protect_provider_keys(getattr(getattr(self, "_llmcore", None), "config", None))
         except Exception as e:
             logger.warning("Hook config skipped: %s", e)
             self._hook_runner = None
@@ -644,6 +712,7 @@ class AutonomousSession:
             hooks=self._hook_runner,
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
+            coding_loop=coding_loop_from_config(self._wairu_config_section("protocol")),
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
             moderation=self._moderation_guard,
             # F7: active persona tool allowlist (None = all tools allowed).
@@ -699,6 +768,41 @@ class AutonomousSession:
             logger.debug("Research-state snapshot failed: %s", exc)
         return out
 
+    def set_research_evidence_observer(self, observe) -> None:
+        """Subscribe to this run's built-in document research tools."""
+        plugin = self._plugin_registry.get("research") if self._plugin_registry is not None else None
+        setter = getattr(plugin, "set_evidence_observer", None)
+        if callable(setter):
+            setter(observe)
+
+    def set_research_corpus_checkpoint(self, save, saved=None) -> None:
+        """Bind this run's corpus lifecycle to its autonomous checkpoint."""
+        plugin = self._plugin_registry.get("research") if self._plugin_registry is not None else None
+        setter = getattr(plugin, "set_corpus_checkpoint", None)
+        if callable(setter):
+            citations = setter(save, saved)
+            state = self._agent_state
+            if citations and state is not None and hasattr(state, "get_working_memory"):
+                from wairu.sessions.research_state import merge_sources
+
+                sources, _ = merge_sources(state.get_working_memory("sources", []) or [], citations)
+                state.set_working_memory("sources", sources)
+        elif saved is not None:
+            raise ValueError("The research plugin for this saved corpus is unavailable.")
+
+    async def finish_research_corpus(self) -> None:
+        """Release the corpus of a conclusively finished study."""
+        plugin = self._plugin_registry.get("research") if self._plugin_registry is not None else None
+        finish = getattr(plugin, "finish_corpus", None)
+        if callable(finish):
+            await finish()
+
+    def research_corpus_retirement(self) -> dict | None:
+        """Get the terminal cleanup target from the active study plugin."""
+        plugin = self._plugin_registry.get("research") if self._plugin_registry is not None else None
+        describe = getattr(plugin, "corpus_retirement", None)
+        return describe() if callable(describe) else None
+
     def _log_budget_warnings(self) -> None:
         """Log each newly crossed ``[wairu.budget]`` threshold once (F12)."""
         if self._budget_watcher is None:
@@ -721,9 +825,9 @@ class AutonomousSession:
         config degrades to no MCP tools with a warning.
         """
         try:
-            from wairu.plugins.mcp_bridge import build_mcp_sources
+            from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
 
-            self._mcp_sources = list(build_mcp_sources(self._wairu_config_section("mcp")))
+            self._mcp_sources = list(build_mcp_sources(load_mcp_config(self._manager.config_path)))
         except Exception as e:
             logger.warning("MCP tool sources skipped: %s", e)
             self._mcp_sources = []
@@ -753,8 +857,11 @@ class AutonomousSession:
 
     async def _init_llmcore(self) -> None:
         """Initialize LLMCore for LLM calls (sharing the grimoire instance)."""
+        self._llmcore_startup_error = None
         try:
             from llmcore.api import LLMCore
+
+            from wairu.credentials import llmcore_credential_options
 
             config_overrides = {}
             if self.provider:
@@ -776,6 +883,8 @@ class AutonomousSession:
             create_kwargs: dict[str, Any] = {
                 "config_file_path": config_path,
                 "config_overrides": config_overrides if config_overrides else None,
+                **llmcore_credential_options(LLMCore.create),
+                **({"validate_config": self._validate_config} if self._validate_config is not None else {}),
             }
             # W0: hand llmcore the SHARED layered grimoire so its prompt
             # registry and wairu's renders (and runtime rune registrations)
@@ -796,10 +905,12 @@ class AutonomousSession:
                 self._llmcore = await LLMCore.create(**create_kwargs)
             self._init_grimoire_prompt_registry()
             logger.info("LLMCore initialized for autonomous session")
-        except ImportError as e:
-            logger.warning(f"llmcore not available for autonomous mode: {e}")
+        except ImportError:
+            self._llmcore_startup_error = "llmcore could not be imported. Check the active Wairu installation."
         except Exception as e:
-            logger.warning(f"Failed to initialize LLMCore for autonomous mode: {e}")
+            self._llmcore_startup_error = _llmcore_startup_message(e)
+        if self._llmcore_startup_error is not None:
+            logger.warning("%s", self._llmcore_startup_error)
 
     async def _init_darwin_manager(self) -> None:
         """Initialize llmcore's Darwin enhanced agent manager when requested."""
@@ -843,12 +954,18 @@ class AutonomousSession:
                 manager = factory(**factory_kwargs)
             if inspect.isawaitable(manager):
                 manager = await manager
+            from wairu.sessions.darwin_stream import keep_wairu_tool_catalog
+
+            self._darwin_model_checkpoint_available = keep_wairu_tool_catalog(manager)
             self._darwin_manager = manager
             self._execution_engine = "darwin"
             self._darwin_unavailable_reason = None
             logger.info("Darwin execution engine initialized")
         except Exception as e:
-            self._set_darwin_unavailable(f"Darwin manager initialization failed: {e}")
+            logger.debug("Darwin manager initialization failed (%s)", type(e).__name__)
+            self._set_darwin_unavailable(
+                "Darwin could not initialize with the active configuration. Check the engine and Grimoire settings."
+            )
 
     def _ensure_darwin_observability(self) -> Optional[Any]:
         """Create a llmcore observability bridge for Darwin runs."""
@@ -908,27 +1025,29 @@ class AutonomousSession:
         try:
             from llmcore.autonomous.goals import GoalManager, GoalStore
 
-            goal_store_path = self._manager._data_dir / "llmcore_goals.json"
+            goal_store_path = self._goal_store_path or self._manager._data_dir / "llmcore_goals.json"
+            if self._goal_store_path is not None:
+                goal_store_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             store = GoalStore(str(goal_store_path))
-            # Pass LLMCore as llm_provider so goal decomposition can work
-            self._goal_manager = GoalManager(
-                storage=store,
-                llm_provider=self._llmcore,
-            )
-            await self._goal_manager.initialize()
+            settings = self._load_runtime_config().get("autonomous", {}).get("goals")
+            options = {"storage": store, "prompt_registry": self._grimoire_prompt_registry}
+            if settings:
+                from llmcore.config.autonomous_config import GoalsAutonomousConfig
 
-            # Set the primary goal.  Auto-decomposition (an LLM call per
-            # sub-goal) is off by default for fly, and enabled by `wairu
-            # research` for medium/deep depths via self.auto_decompose.
+                self._goal_manager = GoalManager.from_config(GoalsAutonomousConfig.model_validate(settings), **options)
+            else:
+                self._goal_manager = GoalManager(**options)
+            await self._goal_manager.initialize()
+            if self._goal_store_path is not None:
+                stored_goals = await self._goal_manager.get_all_goals()
+                if any(goal.parent_id is None and goal.description == self.goal for goal in stored_goals):
+                    return
+
+            # Fly admits its planning calls against the study checkpoint and
+            # budget. Goal initialization only records the primary goal.
             try:
-                await self._goal_manager.set_primary_goal(
-                    self.goal,
-                    auto_decompose=self.auto_decompose,
-                )
-                logger.info(
-                    "GoalManager: primary goal set (auto_decompose=%s)",
-                    self.auto_decompose,
-                )
+                await self._goal_manager.set_primary_goal(self.goal, auto_decompose=False)
+                logger.info("GoalManager: primary goal set")
             except TypeError:
                 # Older GoalManager.set_primary_goal() may not accept
                 # auto_decompose kwarg — fall back to basic set
@@ -941,6 +1060,60 @@ class AutonomousSession:
             logger.debug("GoalManager not available (llmcore.autonomous not installed)")
         except Exception as e:
             logger.info(f"GoalManager init skipped: {e}")
+
+    async def plan_lite_research(self, attempts) -> tuple[list[str], dict, dict | None]:
+        """Generate one tool-free research plan through the admitted model route."""
+        from llmcore.models import Message, Role
+
+        from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, _MeteredDarwinProvider
+        from wairu.sessions.research_context import prepare_research_planning_context
+        from wairu.sessions.research_run import LITE_RESEARCH_PLAN, seal_lite_research_plan
+
+        usage = DarwinUsage(tally=self.get_usage_tally(), admission=lambda: self._admit_darwin(usage.summary()),
+                            max_model_attempts=1, fly_attempts=attempts)
+        steps: list[str] = []
+        try:
+            usage.admit()
+            goals = self._goal_manager
+            provider = self._llmcore.get_provider(self.provider)
+            model = self.model or provider.default_model
+            instance = self._llmcore._provider_manager.configured_name(provider, preferred=self.provider)
+            messages = [Message(role=Role(row["role"]), content=row["content"])
+                        for row in goals.decomposition_messages(self.goal)]
+            async with asyncio.timeout(usage.admit()):
+                context, output_options = await prepare_research_planning_context(
+                    self._llmcore, provider, instance or self.provider, model, messages, self._max_context_tokens(),
+                )
+            if not output_options:
+                return steps, usage.summary(), context
+
+            def checkpoint_plan(response):
+                nonlocal steps
+                try:
+                    content = provider.extract_response_content(response)
+                    steps = [goal.description for goal in goals.parse_decomposition(content)]
+                except Exception as exc:
+                    logger.warning("Research planning returned an invalid plan (%s)", type(exc).__name__)
+                return {LITE_RESEARCH_PLAN: seal_lite_research_plan(self.session_id, steps, context=context)}
+
+            transport = _MeteredDarwinProvider(
+                provider, usage, instance, None, "goal_decomposition", checkpoint_result=checkpoint_plan,
+            )
+            async with asyncio.timeout(usage.admit()):
+                await transport.chat_completion(model=model, context=messages, stream=False, **output_options)
+        except DarwinStop as stop:
+            if stop.reason not in ("cost_limit", "deadline"):
+                raise
+        except Exception as exc:
+            logger.warning("Research planning could not produce a plan (%s)", type(exc).__name__)
+
+        summary = usage.summary()
+        self._total_cost += summary["budget_cost_usd"] or 0.0
+        return steps, summary, None
+
+    def use_research_plan(self, steps: list[str]) -> None:
+        """Carry a saved plan into the Lite iteration prompt."""
+        self._plan = steps.copy()
 
     async def _init_context_synthesizer(self) -> None:
         """Initialize ContextSynthesizer with goal, recent and semantic sources.
@@ -1153,6 +1326,7 @@ class AutonomousSession:
             from wairu.sessions.research_state import (
                 RESEARCH_STATE_DEFAULTS,
                 merge_sources,
+                merge_verifications,
                 sources_from_tool_result,
                 verifications_from_tool_result,
             )
@@ -1170,13 +1344,12 @@ class AutonomousSession:
                 incoming.extend(
                     sources_from_tool_result(entry.get("tool_name"), entry.get("result"))
                 )
-                # F9 Full: capture the latest research_verify verdicts so the
-                # exported report can render the claim-verification table.
                 verified = verifications_from_tool_result(
                     entry.get("tool_name"), entry.get("result")
                 )
                 if verified is not None:
-                    state.set_working_memory("verifications", verified)
+                    prior = state.get_working_memory("verifications", []) or []
+                    state.set_working_memory("verifications", merge_verifications(prior, verified))
 
             if incoming:
                 existing = list(state.get_working_memory("sources", []) or [])
@@ -1243,7 +1416,9 @@ class AutonomousSession:
             # F6: the memory plugin must resolve its [wairu.memory]
             # long_term gate from THIS session's effective config (which
             # honors --config), not from its own user-config fallback.
-            plugin_config: dict[str, dict[str, Any]] = {}
+            from wairu.plugins.registry import workspace_plugin_config
+
+            plugin_config = workspace_plugin_config(self._wairu_config_section("plugins"))
             memory_section = self._wairu_config_section("memory")
             if memory_section:
                 plugin_config["memory"] = dict(memory_section)
@@ -1305,9 +1480,12 @@ class AutonomousSession:
         (shared with REPL mode).  Non-fatal: a plugin without a ``set_llmcore``
         hook simply keeps operating standalone.
         """
+        if self._plugin_registry is None or self._llmcore is None:
+            return
+
         from wairu.plugins.registry import inject_llmcore_into_plugins
 
-        inject_llmcore_into_plugins(self._plugin_registry, self._llmcore)
+        inject_llmcore_into_plugins(self._plugin_registry, self._llmcore, session_id=self.session_id)
 
     def _inject_research_state_into_plugins(self) -> None:
         """Give research-aware plugins a live accessor to the deduped sources (F9).
@@ -1341,28 +1519,57 @@ class AutonomousSession:
             # F9 Full: give research_verify the live draft/findings for claim
             # auto-extraction.
             inject_research_memory_into_plugins(self._plugin_registry, self.get_research_state)
+            research_plugin = self._plugin_registry.get("research")
+            set_judge = getattr(research_plugin, "set_claim_judge", None)
+            if callable(set_judge):
+                set_judge(self._judge_research_claims)
+            capture = getattr(research_plugin, "capture_web_fetch", None)
+            set_observer = getattr(self._plugin_registry.get("web"), "set_research_observer", None)
+            if callable(capture) and callable(set_observer):
+                set_observer(capture)
         except Exception as e:
             logger.debug(f"Research-state injection skipped: {e}")
 
+    async def _judge_research_claims(self, prompt: str) -> str:
+        """Make a stateless assessment on the run's selected route and account for its usage."""
+        from wairu.sessions.research_claims import MAX_VERIFIER_OUTPUT
+
+        chat = getattr(self._llmcore, "chat_with_usage", None)
+        if not callable(chat) or self._total_cost + self._research_check_cost >= self.max_cost_usd:
+            raise RuntimeError("Research verifier is unavailable within the run budget")
+        if self.deadline is not None and datetime.now(timezone.utc) >= self.deadline:
+            raise RuntimeError("Research verification exceeded the run deadline")
+        system = self._require_grimoire_runtime().render_system("research/claim_verification")
+        answer, usage = await chat(
+            prompt, system_message=system, provider_name=self.provider, model_name=self.model,
+            save_session=False, enable_rag=False, stream=False, tools=[], max_tokens=MAX_VERIFIER_OUTPUT,
+        )
+        if usage.is_available:
+            input_tokens, output_tokens = usage.prompt_tokens or 0, usage.completion_tokens or 0
+            self._research_check_tokens += input_tokens + output_tokens
+            record_attribution(
+                provider=usage.provider, model=usage.model,
+                input_tokens=input_tokens, output_tokens=output_tokens, session_id=f"fly-{self.session_id}",
+            )
+            if usage.provider and usage.model:
+                try:
+                    estimate = self._llmcore.estimate_cost(
+                        provider_name=usage.provider, model_name=usage.model,
+                        prompt_tokens=input_tokens, completion_tokens=output_tokens,
+                    )
+                    if estimate.pricing_source != "unavailable":
+                        self._research_check_cost += estimate.total_cost
+                except Exception as exc:
+                    logger.debug("Research verifier cost estimate unavailable: %s", type(exc).__name__)
+        return answer
+
     def _load_runtime_config(self) -> dict[str, Any]:
-        """Load Wairu config from defaults plus the active user/config path."""
-        if self._runtime_config is not None:
-            return self._runtime_config
+        """Resolve this session's file configuration once."""
+        from wairu.config.resolver import resolve_config
 
-        config: dict[str, Any] = {}
-        try:
-            from wairu.config import get_user_config_path, load_default_config
-
-            config = load_default_config()
-            config_path = self._manager.config_path or get_user_config_path()
-            if config_path and Path(config_path).exists():
-                with Path(config_path).open("rb") as file:
-                    config = _merge_config(config, tomllib.load(file))
-        except Exception as e:
-            logger.debug("Wairu config load skipped: %s", e)
-
-        self._runtime_config = config
-        return config
+        if self._runtime_config is None:
+            self._runtime_config = resolve_config(self._manager.config_path, scope="runtime").values
+        return self._runtime_config
 
     def _wairu_config_section(self, name: str) -> dict[str, Any]:
         """Return a nested ``[wairu.<name>]`` config section."""
@@ -1649,12 +1856,12 @@ class AutonomousSession:
         :func:`~wairu.sessions.darwin_stream.build_darwin_tool_handler`
         pipeline (persona → pre_tool → moderation → approval → execute →
         record → post_tool).  The fly approval strategy queues the pending
-        approval for the escalation UI and raises; pre-approved tool names
-        (:meth:`approve_tool`) pass.  NOTE (behavior change, release-noted):
+        approval for the escalation UI and raises; a matching one-use grant
+        or explicit programmatic pre-approval allows the call.
         approval now runs AFTER pre_tool/moderation — a vetoed or
         moderation-blocked call no longer queues a pending approval.
         """
-        from wairu.sessions.darwin_stream import build_darwin_tool_handler
+        from wairu.sessions.darwin_stream import build_darwin_tool_handler, tool_argument_feedback_enabled
 
         return build_darwin_tool_handler(
             tool_def,
@@ -1662,6 +1869,7 @@ class AutonomousSession:
             hooks=lambda: self._hook_runner,
             moderation=lambda: self._moderation_guard,
             approval=self._darwin_approval_strategy,
+            tool_argument_feedback=tool_argument_feedback_enabled(self._wairu_config_section("darwin")),
             # F9: stash the raw structured result — the one place it is
             # still a dict (llmcore stringifies + truncates the return
             # value) — so tool-exec records keep the shape source
@@ -1669,19 +1877,40 @@ class AutonomousSession:
             recorder=self._record_darwin_tool_result,
         )
 
-    async def _darwin_approval_strategy(self, tool_def: Any, arguments: dict[str, Any]) -> None:
-        """Fly ApprovalStrategy: queue for the escalation UI, then raise.
-
-        Pre-approved names (granted via :meth:`approve_tool` after a prior
-        escalation) pass silently; anything else records the pending
-        approval and raises so the cycle pauses for the human.
-        """
+    async def _darwin_approval_strategy(
+        self, tool_def: Any, arguments: dict[str, Any],
+    ) -> MutationPreview | None:
+        """Offer the exact invocation or consume its one-use approval."""
         if tool_def.name in self._approved_tools:
-            return
-        self._add_darwin_pending_tool_approval(tool_def, arguments)
-        raise PermissionError(
-            f"Tool '{tool_def.name}' requires Wairu approval before execution"
+            return None
+
+        from wairu.sessions.coding_receipts import local_edit
+        from wairu.sessions.mutation_preview import (
+            bind_mutation_revision,
+            compute_mutation_preview,
         )
+
+        preview = None
+        bound = None
+        if local_edit(tool_def):
+            preview = await asyncio.to_thread(
+                compute_mutation_preview, tool_def.name, arguments, definition=tool_def,
+            )
+            if preview is None or preview.error or preview.proposed_revision is None:
+                detail = preview.error if preview and preview.error else "target or revision unavailable"
+                raise PermissionError(f"Could not prepare the file edit for review: {detail}")
+            try:
+                bound = bind_mutation_revision(arguments, preview)
+            except ValueError as exc:
+                raise PermissionError(str(exc)) from exc
+
+        offer = self._deferred_tool_approvals.review(tool_def, arguments, preview, bound)
+        if offer is not None:
+            if offer not in self._darwin_pending_tool_approval:
+                self._darwin_pending_tool_approval.append(offer)
+            raise PermissionError(f"Tool '{tool_def.name}' requires Wairu approval before execution")
+
+        return preview
 
     def _reset_darwin_tool_results(self) -> None:
         """Drop any buffered raw tool results before a fresh Darwin run/stream."""
@@ -1717,39 +1946,6 @@ class AutonomousSession:
         if not bucket:
             return None
         return bucket.pop(0)
-
-    def _add_darwin_pending_tool_approval(
-        self,
-        tool_def: Any,
-        arguments: dict[str, Any],
-    ) -> None:
-        """Track a Darwin tool call that needs Wairu approval UI handling."""
-        pending = {
-            "tool_name": tool_def.name,
-            "arguments": arguments,
-            "risk_level": getattr(tool_def, "risk_level", "unknown"),
-            "description": getattr(tool_def, "description", ""),
-        }
-        # F3: mutating file tools carry a diff preview for the approval UI.
-        try:
-            from wairu.sessions.mutation_preview import compute_mutation_preview
-
-            preview = compute_mutation_preview(str(tool_def.name), arguments)
-            if preview is not None and preview.diff:
-                pending["diff"] = preview.diff
-                pending["diff_path"] = preview.path
-                pending["diff_is_creation"] = preview.is_creation
-        except Exception as e:
-            logger.debug("Darwin approval preview skipped: %s", e)
-
-        for existing in self._darwin_pending_tool_approval:
-            if (
-                existing.get("tool_name") == pending["tool_name"]
-                and existing.get("arguments") == pending["arguments"]
-            ):
-                return
-
-        self._darwin_pending_tool_approval.append(pending)
 
     @staticmethod
     def _darwin_tool_metadata(tool_def: Any) -> dict[str, Any]:
@@ -1893,7 +2089,7 @@ class AutonomousSession:
     # Iteration loop
     # ------------------------------------------------------------------
 
-    async def run_iteration(self, prompt_augmentation: str = "") -> dict:
+    async def run_iteration(self, prompt_augmentation: str = "", *, recovered_passages: list[dict] | None = None) -> dict:
         """
         Run one iteration of the cognitive cycle.
 
@@ -1925,34 +2121,35 @@ class AutonomousSession:
         # semantiscan bus, tool execution) can be attributed back to the
         # iteration.  No-op on environments without llmcore.shared_events.
         correlation_id = f"fly-{self.session_id}-i{self._iteration}"
-        with correlation_scope(correlation_id):
+        with self._deferred_tool_approvals.attempt(), correlation_scope(correlation_id):
             if self._execution_engine == "darwin":
                 result = await self._run_darwin_iteration(
                     prompt_augmentation=prompt_augmentation,
                 )
             elif self._llmcore is not None:
-                result = await self._run_llmcore_iteration(
-                    prompt_augmentation=prompt_augmentation,
-                )
+                from wairu.sessions.research_context import ResearchContextLimit
+
+                try:
+                    result = await self._run_llmcore_iteration(
+                        prompt_augmentation=prompt_augmentation,
+                        **({"recovered_passages": recovered_passages} if recovered_passages else {}),
+                    )
+                except ResearchContextLimit:
+                    self._iteration -= 1
+                    raise
             else:
                 # No LLM configured at all — do not emit silent empty
                 # iterations that look like progress.  Surface it loudly and
                 # stop, rather than "completing" the goal with no work done.
-                logger.error(
-                    "No language model is configured (llmcore unavailable); "
-                    "cannot run the goal. Check the provider/model and API key."
-                )
+                message = self.startup_error or "No language model is configured. Check the provider, model and credentials."
+                logger.error("%s", message)
                 result = {
                     "iteration": self._iteration,
                     "phase": "error",
-                    "response": (
-                        "No language model is configured, so the goal cannot "
-                        "run. Set a provider and model whose API key is "
-                        "exported, then retry."
-                    ),
+                    "response": message,
                     "goal_complete": True,
                     "needs_escalation": True,
-                    "escalation_message": "No LLM configured; aborting run.",
+                    "escalation_message": message,
                     "cost": 0.0,
                     "engine": "lite",
                     "provider": self.provider,
@@ -2018,6 +2215,13 @@ class AutonomousSession:
 
     async def _post_iteration(self, result: dict) -> None:
         """Post-iteration bookkeeping: update goals, recent context, resources."""
+        if self._research_check_cost or self._research_check_tokens:
+            result["cost"] = result.get("cost", 0.0) + self._research_check_cost
+            self._total_cost += self._research_check_cost
+            for field in ("tokens", "tokens_used"):
+                result[field] = result.get(field, 0) + self._research_check_tokens
+            self._research_check_cost = 0.0
+            self._research_check_tokens = 0
         response_text = result.get("response") or ""
 
         # F6: track episodic-capture inputs (outcome snippet + tools used).
@@ -2095,11 +2299,15 @@ class AutonomousSession:
         if self._darwin_manager is None:
             return self._darwin_unavailable_result()
 
+        from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, darwin_tool_catalog_scope, record_darwin_usage
+
+        usage = DarwinUsage(admission=lambda: self._admit_darwin(usage.summary()), effects=self._darwin_effects,
+                            fly_attempts=self._darwin_attempts)
         try:
             self._darwin_pending_tool_approval = []
             self._reset_darwin_tool_results()
             run_kwargs: dict[str, Any] = {
-                "goal": self.goal,
+                "goal": self._darwin_goal(),
                 "context": prompt_augmentation or None,
                 "max_iterations": 1,
                 "provider_name": self.provider,
@@ -2112,21 +2320,47 @@ class AutonomousSession:
             persona_id = self._persona_llmcore_id()
             if persona_id:
                 run_kwargs["persona"] = persona_id
-            if self._agent_state is not None:
-                run_kwargs["agent_state"] = self._agent_state
+            from wairu.sessions.darwin_state import bind_darwin_state
 
-            result = await self._darwin_manager.run(**run_kwargs)
-            result_agent_state = self._result_value(result, "agent_state", None)
-            if result_agent_state is not None:
-                self._agent_state = result_agent_state
+            self._agent_state = bind_darwin_state(
+                self._agent_state, goal=self.goal, session_id=run_kwargs["session_id"],
+            )
+            run_kwargs["agent_state"] = self._agent_state
+            previous_iteration = self._agent_state.iteration_count
+
+            try:
+                with usage.track(self._agent_state), darwin_tool_catalog_scope(
+                    self._darwin_manager, self._persona_tool_allow()
+                ):
+                    usage.admit()
+                    result = await self._darwin_manager.run(**run_kwargs)
+                result_agent_state = self._result_value(result, "agent_state", None)
+                if result_agent_state is not None:
+                    self._agent_state = result_agent_state
+            finally:
+                await record_darwin_usage(
+                    self._llmcore, run_kwargs["session_id"], getattr(self._agent_state, "iterations", None),
+                    observed=usage, after_iteration=previous_iteration,
+                )
 
             response_text = self._result_value(result, "final_answer", "")
             error = self._result_value(result, "error", None)
             success = bool(self._result_value(result, "success", False))
+            state_answer = self._result_value(result_agent_state, "final_answer", None)
+            if (
+                success and not error and self._result_value(result_agent_state, "is_finished", False) is True
+                and isinstance(state_answer, str) and state_answer.strip()
+            ):
+                # The bounded cycle can return an iteration-limit notice after
+                # it has already committed the final answer to its state.
+                response_text = state_answer
             tokens = int(self._result_value(result, "total_tokens", 0) or 0)
             darwin_iterations = int(self._result_value(result, "iteration_count", 0) or 0)
             iteration_summaries = self._darwin_iteration_summaries(result)
-            tools_executed = self._darwin_tools_executed(iteration_summaries)
+            tools_executed = self._darwin_tools_executed([
+                summary for summary in iteration_summaries
+                if type(number := summary.get("iteration_number")) is not int or number > previous_iteration
+            ])
             darwin_state = self._darwin_agent_state_snapshot(result)
             observability_events = self._darwin_observability_events()
 
@@ -2166,10 +2400,15 @@ class AutonomousSession:
                 result_dict["pending_tool_approval"] = pending_approval
             if observability_events:
                 result_dict["darwin_observability_events"] = observability_events
+            self._apply_darwin_usage(result_dict, usage.summary())
+            return result_dict
+        except DarwinStop as stop:
+            result_dict = self._darwin_stop_result(stop.reason, stop.detail)
+            self._apply_darwin_usage(result_dict, usage.summary())
             return result_dict
         except Exception as e:
             logger.exception("Darwin iteration failed")
-            return {
+            failure = {
                 "iteration": self._iteration,
                 "phase": "error",
                 "response": "",
@@ -2186,10 +2425,69 @@ class AutonomousSession:
                 "model": self.model,
                 "darwin_iterations": 0,
             }
+            self._apply_darwin_usage(failure, usage.summary())
+            return failure
+
+    def _admit_darwin(self, unaccounted: dict) -> float | None:
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        remaining = None
+        if self.deadline is not None:
+            remaining = (self.deadline - datetime.now(self.deadline.tzinfo)).total_seconds()
+            if remaining <= 0:
+                raise DarwinStop("deadline")
+        cost = self._total_cost + self._research_check_cost + (unaccounted["budget_cost_usd"] or 0.0)
+        if cost >= self.max_cost_usd:
+            raise DarwinStop("cost_limit")
+        return remaining
+
+    def _darwin_goal(self) -> str:
+        # Darwin's PLAN and THINK read the goal. The cycle's context field is
+        # used by finalization, so recovery evidence must arrive earlier.
+        return "\n\n".join(filter(None, (self.goal, self._darwin_recovery_context)))
+
+    def _darwin_stop_result(self, reason: str, detail: str, *, streaming: bool = False) -> dict:
+        state = self._agent_state
+        summary = None
+        if state is not None:
+            state.termination_reason = reason
+            state.pending_tool_call = None
+            state.pending_validation = None
+            state.awaiting_human_approval = False
+            state.pending_approval_prompt = None
+            if (iteration := state.current_iteration) is not None:
+                # A limit can land between ACT and reflection. Preserve the
+                # tool receipt and history before emitting the checkpoint.
+                iteration.update_token_totals_from_phases()
+                state.complete_iteration(success=False)
+                summary = iteration.to_history_summary()
+
+        result = self._darwin_streaming_result({
+            "status": "stopped", "is_final": True, "stop_reason": reason,
+            "darwin_iteration": state.iteration_count if state is not None else 0,
+        })
+        result.pop("pending_tool_approval", None)
+        result["needs_escalation"] = False
+        result["escalation_message"] = ""
+        result["streaming"] = streaming
+        result["response"] = detail
+        if summary is not None:
+            result["tools_executed"] = self._darwin_tools_executed([summary])
+        return result
+
+    def _apply_darwin_usage(self, result: dict, usage: dict) -> None:
+        if not usage["model_attempts"]:
+            return
+        result["usage"] = usage
+        result["tokens"] = result["tokens_used"] = usage["total_tokens"]
+        cost = usage["budget_cost_usd"]
+        result["pricing_available"] = cost is not None
+        result["cost"] = cost or 0.0
+        self._total_cost += result["cost"]
 
     def _darwin_unavailable_result(self) -> dict:
         """Build a standard iteration result for unavailable Darwin execution."""
-        message = self._darwin_unavailable_reason or "Darwin execution engine unavailable"
+        message = self.startup_error or self._darwin_unavailable_reason or "Darwin execution engine unavailable"
         return {
             "iteration": self._iteration,
             "phase": "error",
@@ -2236,7 +2534,6 @@ class AutonomousSession:
         self,
         prompt_augmentation: str = "",
         max_iterations: Optional[int] = None,
-        approval_callback: Optional[Any] = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream Darwin cognitive iterations as Wairu iteration-result dicts (F4).
 
@@ -2265,11 +2562,6 @@ class AutonomousSession:
                 (e.g. the approved-tool retry note).
             max_iterations: Darwin iteration budget for this segment
                 (default: the session's ``max_iterations``).
-            approval_callback: Optional ``(prompt) -> bool`` HITL callback
-                forwarded to llmcore's activity-fallback execution path.
-                Plugin-tool approval continues to flow through the bridged
-                handlers (``pending_tool_approval`` + :meth:`approve_tool`),
-                unchanged from the bounded path.
         """
         if self._darwin_manager is None or not self.darwin_streaming_available:
             result = await self.run_iteration(prompt_augmentation=prompt_augmentation)
@@ -2282,23 +2574,25 @@ class AutonomousSession:
         if budget <= 0:
             return
 
-        from wairu.sessions.darwin_stream import stream_cognitive_updates
+        from wairu.sessions.darwin_state import bind_darwin_state
+        from wairu.sessions.darwin_stream import (
+            DarwinStop, DarwinUsage, record_darwin_usage, stream_cognitive_updates,
+        )
 
-        if self._agent_state is None:
-            try:
-                from llmcore.agents.cognitive.models import EnhancedAgentState
-
-                self._agent_state = EnhancedAgentState(
-                    goal=self.goal,
-                    session_id=f"fly-{self.session_id}",
-                )
-            except Exception as e:
-                logger.debug("Darwin streaming state creation failed: %s", e)
+        self._agent_state = bind_darwin_state(
+            self._agent_state, goal=self.goal, session_id=f"fly-{self.session_id}",
+        )
+        previous_iteration = self._agent_state.iteration_count
+        accounted = 0
+        usage = DarwinUsage(
+            admission=lambda: self._admit_darwin(usage.summary(accounted)), effects=self._darwin_effects,
+            fly_attempts=self._darwin_attempts,
+        )
 
         self._darwin_pending_tool_approval = []
         self._reset_darwin_tool_results()
-        # [wairu.darwin] skip_validation (default True): wairu governs every
-        # tool at its bridged handler, so llmcore's internal VALIDATE phase is
+        # [wairu.darwin] skip_validation (default True): Wairu governs plugin
+        # tools at its bridged handler, so llmcore's internal VALIDATE phase is
         # redundant; set False to re-enable it as an extra safety layer.
         sv = self._wairu_config_section("darwin").get("skip_validation")
         if sv is None:
@@ -2311,17 +2605,19 @@ class AutonomousSession:
             self._darwin_manager,
             agent_state=self._agent_state,
             session_id=f"fly-{self.session_id}",
-            goal=self.goal,
+            goal=self._darwin_goal(),
             max_iterations=budget,
             provider=self.provider,
             model=self.model,
             context=prompt_augmentation,
-            approval_callback=approval_callback,
             # F7: apply the persona to the Darwin cognitive cycle when the
             # profile maps to an llmcore builtin (None = default persona).
             persona=self._persona_llmcore_id(),
             skip_validation=skip_validation,
+            usage=usage,
+            tool_allow=self._persona_tool_allow(),
         )
+        self._deferred_tool_approvals.begin_attempt()
         try:
             while True:
                 # Resource check at the update boundary (may throttle/sleep).
@@ -2333,24 +2629,25 @@ class AutonomousSession:
                 correlation_id = f"fly-{self.session_id}-i{self._iteration + 1}"
                 try:
                     with correlation_scope(correlation_id):
+                        usage.admit()
                         update = await stream.__anext__()
                 except StopAsyncIteration:
                     return
+                except DarwinStop as stop:
+                    self._iteration += 1
+                    result = self._darwin_stop_result(stop.reason, stop.detail, streaming=True)
                 except Exception as e:
                     logger.exception("Darwin streaming iteration failed")
                     self._iteration += 1
                     result = self._darwin_unavailable_result()
                     result["escalation_message"] = f"Darwin streaming failed: {e}"
-                    result["correlation_id"] = correlation_id
                     result["streaming"] = True
                     result["is_final"] = True
-                    with correlation_scope(correlation_id):
-                        await self._post_iteration(result)
-                    yield result
-                    return
-
-                self._iteration += 1
-                result = self._darwin_streaming_result(update)
+                else:
+                    self._iteration += 1
+                    result = self._darwin_streaming_result(update)
+                self._apply_darwin_usage(result, usage.summary(accounted))
+                accounted = len(usage.records)
                 result["correlation_id"] = correlation_id
                 if resource_warning:
                     result["resource_warning"] = resource_warning
@@ -2360,44 +2657,15 @@ class AutonomousSession:
                 if result.get("is_final"):
                     return
         finally:
-            await stream.aclose()
-            # 2.7: flush THIS segment's per-phase token/cost usage into the
-            # llmcore session (best-effort) so token stats cover Darwin runs.
-            await self._flush_darwin_usage()
-
-    async def _flush_darwin_usage(self) -> None:
-        """Flush new Darwin iteration usage into the llmcore session (2.7).
-
-        Called at every streaming-segment end.  The enhanced agent state
-        accumulates ``CycleIteration`` records across segments, so a cursor
-        (reset when the state object changes) ensures each iteration's
-        per-phase ``PhaseUsage`` is recorded exactly once via
-        ``LLMCore.record_agent_usage`` — best-effort, log-on-failure.
-        """
-        state = self._agent_state
-        if state is None or self._llmcore is None:
-            return
-        state_key = id(state)
-        if self._darwin_usage_state_key != state_key:
-            self._darwin_usage_state_key = state_key
-            self._darwin_usage_recorded = 0
-        iterations = list(getattr(state, "iterations", None) or [])
-        new_iterations = iterations[self._darwin_usage_recorded :]
-        if not new_iterations:
-            return
-        self._darwin_usage_recorded = len(iterations)
-
-        from wairu.sessions.darwin_stream import record_darwin_usage
-
-        flushed = await record_darwin_usage(
-            self._llmcore, f"fly-{self.session_id}", new_iterations
-        )
-        if flushed:
-            logger.debug(
-                "Recorded %d Darwin usage record(s) for session fly-%s",
-                flushed,
-                self.session_id,
-            )
+            self._deferred_tool_approvals.end_attempt()
+            try:
+                await stream.aclose()
+            finally:
+                await record_darwin_usage(
+                    self._llmcore, f"fly-{self.session_id}", getattr(self._agent_state, "iterations", None),
+                    observed=usage, after_iteration=previous_iteration,
+                )
+                self._total_cost += usage.summary(accounted)["budget_cost_usd"] or 0.0
 
     def _darwin_streaming_result(self, update: dict[str, Any]) -> dict[str, Any]:
         """Map one normalized streaming update onto the iteration-result shape.
@@ -2414,6 +2682,7 @@ class AutonomousSession:
         message = str(update.get("message") or "")
         action = update.get("action")
         observation = update.get("observation")
+        tool_failed = update.get("tool_failed") is True
 
         pending_approval = list(self._darwin_pending_tool_approval)
         self._darwin_pending_tool_approval = []
@@ -2440,19 +2709,16 @@ class AutonomousSession:
             record: dict[str, Any] = {
                 "tool_name": str(action),
                 "arguments": {},
-                "success": not bool(error),
+                "success": not (error or tool_failed),
             }
-            if error:
-                if observation:
+            structured = self._take_darwin_tool_result(str(action))
+            if structured is not None:
+                record["result"] = structured
+                record["success"] = tool_effect_ok(str(action), record)
+            if observation:
+                if not record["success"]:
                     record["error"] = str(observation)
-            else:
-                # F9: reattach the raw structured result captured at the bridged
-                # handler so source extraction works on the streaming Darwin
-                # path too; the summarized observation is only a string.
-                structured = self._take_darwin_tool_result(str(action))
-                if structured is not None:
-                    record["result"] = structured
-                elif observation:
+                elif structured is None:
                     record["result"] = str(observation)
             tools_executed.append(record)
 
@@ -2478,6 +2744,7 @@ class AutonomousSession:
             "action": action,
             "action_args": update.get("action_args"),
             "observation": observation,
+            "tool_failed": tool_failed,
             "plan_step": update.get("plan_step"),
             "status": status,
         }
@@ -2657,15 +2924,16 @@ class AutonomousSession:
             }
 
             content = str(tool_result.get("content") or "")
+            # Consume payloads from this iteration even when ACT rejected the
+            # result, so the next call cannot inherit a previous tool's output.
+            structured = self._take_darwin_tool_result(tool_name)
+            if structured is not None:
+                record["result"] = structured
+                record["success"] = tool_effect_ok(tool_name, record)
             if is_error:
                 record["error"] = content
-            else:
-                # F9: prefer the raw structured result captured at the bridged
-                # handler (a dict source extraction understands) over llmcore's
-                # truncated str(result) content; fall back to content when no
-                # structured result was buffered for this tool.
-                structured = self._take_darwin_tool_result(tool_name)
-                record["result"] = structured if structured is not None else content
+            elif structured is None:
+                record["result"] = content
 
             if "truncated" in tool_result:
                 record["truncated"] = bool(tool_result["truncated"])
@@ -2770,7 +3038,9 @@ class AutonomousSession:
         except (TypeError, ValueError):
             return 0.0
 
-    async def _run_llmcore_iteration(self, prompt_augmentation: str = "") -> dict:
+    async def _run_llmcore_iteration(
+        self, prompt_augmentation: str = "", *, recovered_passages: list[dict] | None = None,
+    ) -> dict:
         """Run a real cognitive iteration using LLMCore.chat().
 
         If ContextSynthesizer is available, uses it to build a rich
@@ -2785,28 +3055,39 @@ class AutonomousSession:
             prompt_augmentation: Optional solver-provided text to prepend
                 to the iteration prompt.
         """
-        # Build system prompt — use synthesizer if available
-        system_prompt = await self._build_system_prompt()
+        turn_options = {}
+        from wairu.sessions.research_context import ResearchContextLimit
 
-        # W2: per-iteration prompt from the "wairu/fly/iteration" spell.
-        # The conditional sections are computed EXACTLY as the historical
-        # f-string composition (grimoire has no conditionals): the solver
-        # augmentation block and the plan block carry their own trailing
-        # blank lines when present and are empty strings otherwise.
-        augmentation_section = f"{prompt_augmentation}\n\n" if prompt_augmentation else ""
-        if self._plan:
-            plan_text = "\n".join(f"  {i + 1}. {s}" for i, s in enumerate(self._plan))
-            plan_block = f"Current plan:\n{plan_text}\n\n"
+        if self._research_flag:
+            from wairu.sessions.research_context import fit_research_iteration_prompt
+            from wairu.sessions.research_receipt import render_recovered_passages
+
+            passages = recovered_passages or []
+            system_prompts: dict[bool, str] = {}
+
+            async def render(count: int, include_background: bool):
+                if include_background not in system_prompts:
+                    system_prompts[include_background] = await self._build_system_prompt(
+                        include_synthesized=include_background,
+                    )
+                brief = render_recovered_passages(passages[-count:]) if count else ""
+                augmentation = "\n\n".join(filter(None, (brief, prompt_augmentation)))
+                return system_prompts[include_background], self._render_iteration_prompt(
+                    augmentation, include_plan=include_background,
+                )
+
+            fitted = await fit_research_iteration_prompt(
+                self._llmcore, self.provider, self.model,
+                input_limit=self._max_context_tokens(), passages=len(passages), render=render,
+            )
+            system_prompt, iteration_prompt = fitted.system, fitted.query
+            turn_options["research_response_reserve"] = fitted.response_reserve
+            context = {"recovered_passages": fitted.passages, "available_passages": len(passages),
+                       "background_included": fitted.includes_background}
         else:
-            plan_block = ""
-        iteration_prompt = self._require_grimoire_runtime().render(
-            "wairu/fly/iteration",
-            augmentation_section=augmentation_section,
-            goal=self.goal,
-            iteration=str(self._iteration),
-            max_iterations=str(self.max_iterations),
-            plan_block=plan_block,
-        )
+            system_prompt = await self._build_system_prompt()
+            iteration_prompt = self._render_iteration_prompt(prompt_augmentation)
+            context = None
 
         # ── Run the chat + tool-dispatch loop via the shared dispatcher ──
         # The dispatcher owns the chat → tool_calls → execute → feed-back loop
@@ -2823,7 +3104,7 @@ class AutonomousSession:
                 except Exception as e:
                     logger.debug("Tool refresh failed (non-fatal): %s", e)
 
-            turn = await self._tool_dispatcher.run_turn(iteration_prompt, system_prompt)
+            turn = await self._tool_dispatcher.run_turn(iteration_prompt, system_prompt, **turn_options)
             response_text = turn.response_text
             tools_executed = turn.tools_executed
             pending_approvals = turn.pending_approvals
@@ -2870,8 +3151,9 @@ class AutonomousSession:
             escalation_msg = control_signal.escalation_message
 
             # If any tool was denied pending approval, escalate so the
-            # UI layer can prompt the user and call approve_tool().
+            # UI layer can prompt for the precise invocation.
             if pending_approvals:
+                goal_complete = False
                 needs_escalation = True
                 first = pending_approvals[0]
                 escalation_msg = (
@@ -2896,8 +3178,12 @@ class AutonomousSession:
             }
             if pending_approvals:
                 result_dict["pending_tool_approval"] = pending_approvals
+            if context is not None:
+                result_dict["research_iteration_context"] = context
             return result_dict
 
+        except ResearchContextLimit:
+            raise
         except Exception as e:
             logger.error(f"LLMCore iteration failed: {e}")
             return {
@@ -2918,30 +3204,35 @@ class AutonomousSession:
         self,
         tool_def: Any,
         arguments: dict[str, Any],
+        context: ApprovalContext | None = None,
     ) -> bool:
-        """Request HITL approval for a tool that requires it.
-
-        If the tool has already been pre-approved via :meth:`approve_tool`,
-        returns ``True`` immediately.  Otherwise fires a non-blocking
-        escalation (for logging/notification) and returns ``False`` so the
-        caller can surface the approval requirement in the iteration result.
-
-        The fly command detects the ``pending_tool_approval`` key in the
-        result, prompts the user, and calls :meth:`approve_tool` if
-        granted — the LLM will typically re-invoke the tool on the next
-        iteration and the pre-approval whitelist will let it through.
-
-        Args:
-            tool_def: The ToolDefinition requiring approval.
-            arguments: The arguments the LLM wants to pass.
-
-        Returns:
-            True if approved (pre-approved), False otherwise.
-        """
-        # Fast path: already approved for this session
+        """Check a one-use Lite grant or attach a non-blocking review offer."""
         if tool_def.name in self._approved_tools:
             logger.debug("Tool '%s' already pre-approved", tool_def.name)
             return True
+
+        if context is not None:
+            from wairu.sessions.coding_receipts import local_edit
+            from wairu.sessions.mutation_preview import bind_mutation_revision
+
+            preview = context.preview
+            review_arguments = context.review_arguments
+            if local_edit(tool_def):
+                if preview is None or preview.error or preview.proposed_revision is None:
+                    detail = preview.error if preview and preview.error else "target or revision unavailable"
+                    context.pending_offer = {
+                        "tool_name": tool_def.name,
+                        "arguments": arguments,
+                        "review_error": f"Could not prepare the file edit for review: {detail}",
+                    }
+                    return False
+                review_arguments = bind_mutation_revision(arguments, preview)
+            context.pending_offer = self._deferred_tool_approvals.review(
+                tool_def, arguments, preview, review_arguments,
+            )
+            if context.pending_offer is None:
+                context.approved_arguments_sha256 = contract_digest(arguments)
+                return True
 
         desc = (
             f"Tool '{tool_def.name}' (risk={tool_def.risk_level}) "
@@ -2993,7 +3284,21 @@ class AutonomousSession:
         # ``pending_tool_approval`` so the UI layer can prompt.
         return False
 
-    async def _build_system_prompt(self) -> str:
+    def _render_iteration_prompt(self, augmentation: str, *, include_plan: bool = True) -> str:
+        plan_block = ""
+        if include_plan and self._plan:
+            plan_text = "\n".join(f"  {i + 1}. {step}" for i, step in enumerate(self._plan))
+            plan_block = f"Current plan:\n{plan_text}\n\n"
+        return self._require_grimoire_runtime().render(
+            "wairu/fly/iteration",
+            augmentation_section=f"{augmentation}\n\n" if augmentation else "",
+            goal=self.goal,
+            iteration=str(self._iteration),
+            max_iterations=str(self.max_iterations),
+            plan_block=plan_block,
+        )
+
+    async def _build_system_prompt(self, *, include_synthesized: bool = True) -> str:
         """Build the system prompt, using ContextSynthesizer if available.
 
         The static base text is the ``wairu/fly/system`` spell rendered
@@ -3012,7 +3317,7 @@ class AutonomousSession:
         prompt = static_prompt
 
         # Context synthesis
-        if self._context_synthesizer is not None:
+        if include_synthesized and self._context_synthesizer is not None:
             try:
                 ctx = await self._context_synthesizer.synthesize(
                     current_task=self.goal,
@@ -3234,7 +3539,7 @@ class AutonomousSession:
         return tasks
 
     def approve_tool(self, tool_name: str) -> None:
-        """Grant pre-approval for a tool that requires HITL confirmation.
+        """Explicitly grant session-wide pre-approval from application code.
 
         Once approved, subsequent invocations of *tool_name* within this
         session will be executed without prompting.
@@ -3244,6 +3549,10 @@ class AutonomousSession:
         """
         self._approved_tools.add(tool_name)
         logger.info("Tool '%s' pre-approved for this session", tool_name)
+
+    def approve_pending_tool(self, offer: dict[str, Any]) -> bool:
+        """Authorize one matching retry of the displayed invocation."""
+        return self._deferred_tool_approvals.approve(offer)
 
     def get_darwin_state_snapshot(self) -> Optional[dict[str, Any]]:
         """Return the latest JSON-safe Darwin state snapshot for persistence."""

@@ -14,7 +14,10 @@ Tests cover:
 
 from __future__ import annotations
 
+import asyncio
 import os
+import shlex
+import sys
 import tempfile
 from pathlib import Path
 from typing import ClassVar
@@ -308,6 +311,17 @@ class TestWairuPlugin:
         assert len(tools) == 3
         names = {t.name for t in tools}
         assert names == {"greet", "add", "danger"}
+
+    def test_handler_and_policy_are_local_to_each_plugin_instance(self):
+        first, second = SamplePlugin(), SamplePlugin()
+        left = next(t for t in first.get_tools() if t.name == "greet")
+        left.requires_approval = True
+        left.tags.append("private-role")
+        right = next(t for t in second.get_tools() if t.name == "greet")
+        assert left.handler.__self__ is first
+        assert right.handler.__self__ is second
+        assert not right.requires_approval
+        assert "private-role" not in right.tags
 
     @pytest.mark.asyncio
     async def test_tool_discovery_caching(self):
@@ -715,11 +729,150 @@ class TestShellPlugin:
         assert result["timed_out"] is True
         assert result["returncode"] == -1
 
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups and flock")
+    @pytest.mark.parametrize("stop", ["cancel", "timeout"])
+    async def test_stopping_command_releases_descendant_lock(self, shell, tmp_path, stop):
+        import fcntl
+
+        ready = tmp_path / "ready"
+        lock_path = tmp_path / "held"
+        child = (
+            "import fcntl, sys, time; from pathlib import Path; "
+            "lock = open(sys.argv[1], 'w'); fcntl.flock(lock, fcntl.LOCK_EX); "
+            "print('child started', flush=True); Path(sys.argv[2]).touch(); time.sleep(10)"
+        )
+        command = shlex.join([sys.executable, "-c", child, str(lock_path), str(ready)]) + " & wait"
+        task = asyncio.create_task(shell.run_command(command, timeout=2 if stop == "timeout" else 20))
+        async with asyncio.timeout(4):
+            while not ready.exists():  # noqa: ASYNC110 - the child signals via filesystem
+                await asyncio.sleep(0.01)
+            if stop == "timeout":
+                result = await task
+                assert result["timed_out"] and result["stdout"] == "child started\n"
+            else:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            with lock_path.open("r") as probe:
+                while True:
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        await asyncio.sleep(0.01)
+
+    async def test_caps_are_per_stream_and_count_characters(self, shell):
+        shell.max_output = 4
+        script = (
+            "import sys; "
+            "sys.stdout.buffer.write(('é' * 2000000).encode()); "
+            "sys.stderr.buffer.write(b'1234' + b'5' * 2000000)"
+        )
+        result = await shell.run_command(shlex.join([sys.executable, "-c", script]))
+        assert result["returncode"] == 0
+        assert result["stdout"] == "éééé\n... (truncated at 4 chars)"
+        assert result["stderr"] == "1234\n... (truncated at 4 chars)"
+
+    async def test_native_output_tail_preserves_exit_and_streams(self, shell):
+        shell.max_output = 16
+        script = (
+            "import sys; sys.stdout.buffer.write('old\\r\\nﬁrst\\r\\n😀last'.encode()); "
+            "sys.stderr.write('earlier\\nerror\\n'); sys.exit(7)"
+        )
+        result = await shell.run_command(shlex.join([sys.executable, "-c", script]), output_tail_lines=1)
+        assert result["returncode"] == 7 and result["timed_out"] is False
+        assert result["stdout"] == "... (11 chars omitted) ...\n😀last"
+        assert result["stderr"] == "... (8 chars omitted) ...\nerror\n"
+        with pytest.raises(ValueError, match="output_tail_lines"):
+            await shell.run_command("exit 0", output_tail_lines=True)
+
+    @pytest.mark.parametrize(("limit", "expected"), [
+        (12, "ab😀cdefgh�Z"),
+        (8, "ab\n... (3 chars omitted) ...\nefgh�Z"),
+        (1, "... (10 chars omitted) ...\nZ"),
+        (0, "... (11 chars omitted) ..."),
+    ])
+    def test_shell_excerpt_counts_decoded_characters_across_pipe_reads(self, limit, expected):
+        from wairu.sessions.local_process import _OutputPreview
+
+        data = "ab😀cdefgh".encode()
+        capture = _OutputPreview(limit, excerpt=True)
+        capture.append(data[:4])
+        capture.append(data[4:] + b"\xff")
+        capture.append(b"Z")
+
+        assert capture.finish() == expected
+        assert capture.truncated is (limit < 11)
+
+    async def test_spill_retains_64_mib_before_the_display_cap(self, shell, tmp_path):
+        from wairu.plugins.builtin.shell import shell_output_sink
+        from wairu.sessions.tool_artifacts import STREAM_LIMIT, ShellOutputSpill, read_artifact
+
+        shell.max_output = 32
+        script = (
+            "import sys; out = sys.stdout.buffer; "
+            "n = 1024 * 1024; block = b'x' * n; "
+            "out.write(b'head'); [out.write(block) for _ in range(63)]; "
+            "out.write(block[:-9]); out.write(b'\\xfftail'); out.flush(); "
+            "sys.stderr.write('early error\\n' + 'z' * 120 + '\\nlate error'); sys.exit(3)"
+        )
+        directory = tmp_path / "tool-output" / "turn"
+        with ShellOutputSpill(directory) as spill:
+            token = shell_output_sink.set(spill)
+            try:
+                result = await shell.run_command(shlex.join([sys.executable, "-c", script]))
+            finally:
+                shell_output_sink.reset(token)
+
+        assert result["returncode"] == 3 and len(result["stdout"]) < 80
+        stdout, stderr = (result["output_artifacts"][name] for name in ("stdout", "stderr"))
+        assert stdout["observed_bytes"] == stdout["retained_bytes"] == STREAM_LIMIT
+        assert stdout["head"].startswith("head") and stdout["tail"].endswith("�tail")
+        assert read_artifact(directory, stdout, STREAM_LIMIT - 5, 16) == b"\xfftail"
+        assert read_artifact(directory, stderr, 0, 16).startswith(b"early error\n")
+        assert not list(directory.glob("*.part"))
+
+    def test_spill_reports_quota_gap_and_expires_reads(self, tmp_path, monkeypatch):
+        from wairu.sessions import tool_artifacts as artifacts
+
+        monkeypatch.setattr(artifacts, "TURN_LIMIT", 8)
+        directory = tmp_path / "tool-output" / "turn"
+        with artifacts.ShellOutputSpill(directory) as spill:
+            spill.append(1, b"abcdefghijk")
+            spill.append(2, b"error")
+            records = spill.publish((True, True))
+        assert records["stdout"]["gap"] == "quota"
+        assert records["stdout"]["retained_bytes"] == 8
+        assert records["stdout"]["observed_bytes"] == 11
+        assert records["stderr"]["gap"] == "quota" and "artifact_id" not in records["stderr"]
+        assert artifacts.read_artifact(directory, records["stdout"], 4, 16) == b"efgh"
+        with pytest.raises(ValueError, match="outside the retained stream"):
+            artifacts.read_artifact(directory, records["stdout"], 8, 16)
+        monkeypatch.setattr(artifacts.time, "time", lambda: records["stdout"]["expires_at"])
+        with pytest.raises(ValueError, match="expired"):
+            artifacts.read_artifact(directory, records["stdout"], 0, 16)
+        with artifacts.ShellOutputSpill(directory):
+            assert not list(directory.glob("*.bin"))
+
     @pytest.mark.asyncio
     async def test_run_command_blocked(self, shell):
-        result = await shell.run_command(command="rm -rf /")
+        from wairu.sessions.tool_outcomes import shell_result_summary
+
+        result = await shell.run_command(command="echo 'rm -rf /'")
         assert result["returncode"] == -1
         assert "Blocked" in result["stderr"]
+        assert shell_result_summary("run_command", {"success": True, "result": result}) == {"state": "blocked"}
+
+    @pytest.mark.asyncio
+    async def test_run_command_without_an_exit_receipt(self, shell, monkeypatch):
+        from wairu.sessions.tool_outcomes import shell_result_summary
+
+        async def fail(*_args, **_kwargs):
+            raise OSError("Fixture process unavailable")
+
+        monkeypatch.setattr("wairu.plugins.builtin.shell.run_local_command", fail)
+        result = await shell.run_command(command="echo hello")
+        assert shell_result_summary("run_command", {"success": True, "result": result}) == {"state": "unconfirmed"}
 
     @pytest.mark.asyncio
     async def test_run_command_nonzero_exit(self, shell):

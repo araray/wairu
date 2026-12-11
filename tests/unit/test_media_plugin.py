@@ -10,6 +10,7 @@ files beyond tiny byte fixtures written to ``tmp_path``.
 from __future__ import annotations
 
 import base64
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -323,6 +324,149 @@ class TestOcrTranscribe:
         # A file *path* (str), not bytes, is handed to the provider.
         assert captured["audio"] == str(f)
 
+    async def test_transcribe_uses_configured_speech_route_and_keeps_provider_segments(self, tmp_path):
+        from llmcore.models_multimodal import TranscriptionResult, TranscriptionSegment, TranscriptionWord
+
+        from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
+
+        audio = tmp_path / "fixture.wav"
+        audio.write_bytes(b"RIFF....")
+        calls, observations = [], []
+
+        class SpeechProvider(FakeProvider):
+            async def transcribe_audio(self, path, *, model):
+                calls.append((path, model))
+                return TranscriptionResult(
+                    text="Bay 62", model=model, duration_seconds=2, segments=[TranscriptionSegment(
+                        text="Bay 62", start=0, end=2, speaker="speaker-1", words=[TranscriptionWord(
+                            word="62", start=1, end=2, probability=0.7,
+                        )],
+                    )], metadata={"private": "provider data"},
+                )
+
+        class Client(FakeLLMCore):
+            def get_available_providers(self):
+                return ["text", "speech"]
+
+            def get_provider(self, name=None):
+                return self._provider if name == "speech" else FakeProvider()
+
+        llm = Client(SpeechProvider())
+        plugin = await _make_plugin(llm, {"transcription_route": "speech:owner/whisper"})
+        text_route = ToolRoute("text", "chat")
+        with provider_tool_scope(text_route, observe_usage=lambda name, usage: observations.append((name, usage))):
+            result = await plugin.transcribe(str(audio))
+        assert result["status"] == "success" and result["configured_instance"] == "speech"
+        assert result["model"] == "owner/whisper" and result["duration_seconds"] == 2
+        assert result["segments"][0]["speaker"] == "speaker-1"
+        assert result["segments"][0]["words"][0]["probability"] == 0.7
+        assert "metadata" not in result
+        [(name, usage)] = observations
+        assert name == "transcribe" and (usage.configured_instance, usage.model) == ("speech", "owner/whisper")
+
+        with provider_tool_scope(text_route, guarded=True):
+            denied = await plugin.transcribe(str(audio))
+        assert denied["status"] == "error" and "admission" in denied["error"]
+        invalid = await _make_plugin(llm, {"transcription_route": "speech"})
+        assert (await invalid.transcribe(str(audio)))["status"] == "error"
+        unavailable = await _make_plugin(llm, {"transcription_route": "missing:owner/whisper"})
+        assert (await unavailable.transcribe(str(audio)))["status"] == "error"
+        assert calls == [(str(audio), "owner/whisper")]
+
+    async def test_dictation_uploads_only_a_private_audio_snapshot(self, tmp_path):
+        recording = tmp_path / "spoken note.wav"
+        payload = b"RIFF\x10\x00\x00\x00WAVEdata"
+        recording.write_bytes(payload)
+        sent = []
+
+        class SpeechProvider(FakeProvider):
+            async def transcribe_audio(self, path, *, model):
+                recording.write_bytes(b"changed after snapshot")
+                local = Path(path)
+                assert local.name == "recording.wav" and local.read_bytes() == payload
+                assert model == "mini"
+                sent.append(local)
+                return SimpleNamespace(text="Review the build.")
+
+        class Client(FakeLLMCore):
+            def get_available_providers(self):
+                return ["speech"]
+
+        llm = Client(SpeechProvider())
+        unconfigured = await _make_plugin(llm)
+        with pytest.raises(ValueError, match="transcription_route"):
+            await unconfigured.transcribe_draft(recording)
+        limited = await _make_plugin(llm, {"transcription_route": "speech:mini", "max_bytes": 12})
+        with pytest.raises(ValueError, match="media limit"):
+            await limited.transcribe_draft(recording)
+        plugin = await _make_plugin(llm, {"transcription_route": "speech:mini"})
+        assert await plugin.transcribe_draft(recording) == "Review the build."
+        [snapshot] = sent
+        assert not snapshot.parent.exists()
+        with pytest.raises(ValueError, match="recording"):
+            await plugin.transcribe_draft(recording)
+        assert len(sent) == 1
+
+    async def test_dictation_usage_keeps_native_counts_and_unconfirmed_calls(self, monkeypatch, tmp_path):
+        import asyncio
+
+        from llmcore.media import MediaUsage
+
+        from wairu.repl.usage_stats import usage_rows
+        from wairu.sessions import speech_usage
+        from wairu.sessions.journal import JournalWriter, SessionJournal
+
+        recording = tmp_path / "personal recording.wav"
+        recording.write_bytes(b"RIFF\x10\x00\x00\x00WAVEdata")
+        journal = SessionJournal(tmp_path / "journal")
+        monkeypatch.setattr(speech_usage, "default_journal", lambda: journal)
+        monkeypatch.chdir(tmp_path)
+        parent = "test-dictation"
+        scopes = (str(tmp_path.resolve()), parent, speech_usage.DICTATION_USAGE)
+
+        reports = iter((
+            MediaUsage("fakeprov", "mini", basis="tokens", input_tokens=58, output_tokens=17,
+                       input_audio_tokens=58, input_text_tokens=0, raw={"raw": "PRIVATE"}),
+            MediaUsage("fakeprov", "mini", basis="per_second", seconds=1.5),
+            None,
+        ))
+
+        class SpeechProvider(FakeProvider):
+            async def transcribe_audio(self, path, *, model):
+                usage = next(reports, False)
+                if usage is False:
+                    raise asyncio.CancelledError
+                return SimpleNamespace(text="PRIVATE", model=model, duration_seconds=0.5, usage=usage)
+
+        class Client(FakeLLMCore):
+            def get_available_providers(self):
+                return ["speech"]
+
+        plugin = await _make_plugin(Client(SpeechProvider()), {"transcription_route": "speech:mini"})
+        for _ in range(3):
+            assert await plugin.transcribe_draft(recording, usage=JournalWriter(journal, *scopes)) == "PRIVATE"
+        with pytest.raises(asyncio.CancelledError):
+            await plugin.transcribe_draft(recording, usage=JournalWriter(journal, *scopes))
+        with pytest.raises((ValueError, FileNotFoundError)):
+            await plugin.transcribe_draft(tmp_path / "missing.wav", usage=JournalWriter(journal, *scopes))
+
+        reopened = SessionJournal(tmp_path / "journal")
+        monkeypatch.setattr(speech_usage, "default_journal", lambda: reopened)
+        monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: reopened)
+        report = dict(await usage_rows(SimpleNamespace(get_session_info=lambda: {"session_id": parent}), "recorded"))
+        assert report["Dictation speech"] == "speech:mini · 3/4 completed · 2/4 with provider usage"
+        assert report["Dictation audio input"] == "58 tokens · 1/4 reports"
+        assert report["Dictation text input"] == "0 tokens · 1/4 reports"
+        assert report["Dictation output"] == "17 tokens · 1/4 reports"
+        assert report["Dictation billed audio"] == "1.5 s · 1/4 reports"
+        assert "Dictation total" not in report
+        assert not speech_usage.dictation_usage_rows(scopes[0], "another-conversation")
+        assert not speech_usage.dictation_usage_rows("/another-workspace", parent)
+        streams = reopened.streams(scopes[0], scopes[2])
+        assert sorted(stream["tail"] for stream in streams) == [1, 2, 2, 2]
+        stored = str([reopened.events(scopes[0], scopes[2], stream["id"]) for stream in streams])
+        assert "PRIVATE" not in stored and recording.name not in stored
+
 
 # ---------------------------------------------------------------------------
 # Generation (write, approval-gated)
@@ -330,6 +474,45 @@ class TestOcrTranscribe:
 
 
 class TestGeneration:
+    async def test_guarded_media_generation_stops_before_approval(self):
+        from unittest.mock import AsyncMock
+
+        from wairu.sessions.tool_dispatch import ToolDispatcher
+        from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
+
+        llmcore = FakeLLMCore(FakeProvider())
+        plugin = await _make_plugin(llmcore)
+        tool = next(tool for tool in plugin.get_tools() if tool.name == "generate_speech")
+        approve = AsyncMock(return_value=True)
+        dispatcher = ToolDispatcher(llmcore, "fixture", tools=[tool], approval_callback=approve)
+        call = {"id": "fixture", "name": tool.name, "arguments": {"text": "hello", "out_path": "speech.wav"}}
+        with provider_tool_scope(ToolRoute("operator", "chat-model"), guarded=True):
+            [result] = await dispatcher._execute_tool_round(
+                [call], [(tool, None)], advertised_names={tool.name}, tools_executed=[], pending_approvals=[],
+            )
+
+        approve.assert_not_awaited()
+        assert result["error_code"] == "unavailable" and "budgeted turn" in result["error"]
+
+    @pytest.mark.parametrize("guarded", [False, True])
+    async def test_speech_with_unavailable_tool_route_does_not_call_a_default(self, tmp_path, monkeypatch, guarded):
+        from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
+
+        llmcore = FakeLLMCore(FakeProvider())
+
+        def reject_lookup(_name):
+            pytest.fail("This tool request must stop before provider lookup")
+
+        monkeypatch.setattr(llmcore, "get_provider", reject_lookup)
+        plugin = await _make_plugin(llmcore)
+        output = tmp_path / "speech.wav"
+        with provider_tool_scope(ToolRoute("operator", "chat-model") if guarded else None, guarded=guarded):
+            result = await plugin.generate_speech("hello", str(output))
+
+        assert result["status"] == "error"
+        assert ("budgeted turn" if guarded else "could not be confirmed") in result["error"]
+        assert not output.exists()
+
     async def test_generate_image_unsupported(self, tmp_path):
         llm = FakeLLMCore(FakeProvider())
         plugin = await _make_plugin(llm)
@@ -353,6 +536,7 @@ class TestGeneration:
         result = await plugin.generate_image("a fox", str(out))
         assert result["status"] == "success"
         assert result["written"] is True
+        assert "artifact" not in result
         assert out.read_bytes() == payload
 
     async def test_generate_image_url_only_not_written(self, tmp_path):
@@ -365,11 +549,13 @@ class TestGeneration:
 
         out = tmp_path / "out.png"
         llm = FakeLLMCore(ImgProvider())
-        plugin = await _make_plugin(llm)
+        plugin = await _make_plugin(llm, config={"retain_artifacts": True})
+        await plugin.on_session_start("main")
         result = await plugin.generate_image("a fox", str(out))
         assert result["status"] == "success"
         assert result["written"] is False
         assert result["url"] == "https://x/y.png"
+        assert "artifact" not in result
         assert not out.exists()
 
     async def test_generate_speech_unsupported(self, tmp_path):
@@ -393,3 +579,21 @@ class TestGeneration:
         assert result["written"] is True
         assert out.read_bytes() == payload
         assert result["format"] == "mp3"
+
+    async def test_failed_media_retention_reports_that_the_file_was_written(self, tmp_path, monkeypatch):
+        from wairu.sessions import tool_artifacts
+
+        class TtsProvider(FakeProvider):
+            async def generate_speech(self, text: str, **kwargs: Any) -> Any:
+                return SimpleNamespace(audio_data=b"ID3 fixture", format="mp3")
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(tool_artifacts, "WORKSPACE_LIMIT", 1)
+        plugin = await _make_plugin(FakeLLMCore(TtsProvider()), config={"retain_artifacts": True})
+        await plugin.on_session_start("main")
+        out = tmp_path / "speech.mp3"
+        result = await plugin.generate_speech("hello", str(out))
+        assert result["status"] == "success" and result["written"] is True
+        assert result["artifact_state"] == "unavailable" and "artifact" not in result
+        assert out.read_bytes() == b"ID3 fixture"

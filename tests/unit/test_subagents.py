@@ -19,6 +19,9 @@ chat → tool-call → execute → feed-back loop with NO real LLM. Covers:
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,9 +35,28 @@ from wairu.subagents import (
     RESTRICTED_TOOL_NAMES,
     ScopedToolSource,
     SubagentRunner,
+    _MemberCutoff,
     run_subagents_parallel,
     scope_tool_entries,
 )
+
+
+async def test_member_deadline_allows_bounded_settlement_of_a_received_reply():
+    scheduled = []
+    cutoff = _MemberCutoff(SimpleNamespace(when=lambda: 10.0, reschedule=scheduled.append), 4.0)
+    now = 8.0
+    cutoff._loop = SimpleNamespace(time=lambda: now)
+
+    cutoff.received()
+    assert scheduled == [14.0]
+    cutoff.admit()
+    assert scheduled == [14.0, 10.0]
+    now = 10.0
+    cutoff.received()
+    assert scheduled == [14.0, 10.0]
+    with pytest.raises(asyncio.CancelledError, match="wairu-member-deadline"):
+        cutoff.admit()
+
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -153,16 +175,15 @@ class TestScopeToolEntries:
 
     def test_restricted_delegation_tools_always_dropped(self):
         read = _mk_tool("read_file")
-        task = _mk_tool("task", risk_level="high", requires_approval=True)
-        batch = _mk_tool("batch_task", risk_level="high", requires_approval=True)
-        # Even if explicitly requested, the delegation tools never survive.
+        delegation = ["task", "batch_task", "agent_swarm", "agent_council", "delegate_review"]
+        tools = [_mk_tool(name, risk_level="low", requires_approval=False) for name in delegation]
         scoped = scope_tool_entries(
-            _entries(read, task, batch),
-            requested=["read_file", "task", "batch_task"],
+            _entries(read, *tools),
+            requested=["read_file", *delegation],
         )
         names = {td.name for td, _ in scoped}
         assert names == {"read_file"}
-        assert RESTRICTED_TOOL_NAMES == {"task", "batch_task"}
+        assert RESTRICTED_TOOL_NAMES == set(delegation)
 
     def test_requested_intersected_with_parent_tools(self):
         read = _mk_tool("read_file")
@@ -225,6 +246,50 @@ class TestSubagentRunner:
         assert "GOAL_COMPLETE" not in result.summary
         assert "Read it." in result.summary
         assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("partial", [
+        "GOAL_COMPLETE is withheld. Two source facts are still missing.",
+        "Two source facts are still missing. I withheld `GOAL_COMPLETE`",
+        "<think>I consider GOAL_COMPLETE</think>Two source facts are still missing.",
+    ])
+    async def test_worker_continues_after_a_mention_of_the_completion_token(self, partial):
+        class Reviewer(MockLLMCore):
+            async def chat(self, **kwargs):
+                self.final_text = partial if self.chat_count == 0 else "Verified the two remaining facts. GOAL_COMPLETE"
+                return await super().chat(**kwargs)
+
+        runner = SubagentRunner(
+            Reviewer(), parent_session_id="parent", tool_entries=_entries(_mk_tool("read_file")), max_iterations=2,
+        )
+        result = await runner.run("Complete the source review")
+        assert result.ok and result.iterations == 2
+        assert result.summary == "Verified the two remaining facts."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("first_reply", "continues"), [
+        ("NEEDS_ESCALATION is unnecessary. I can finish the remaining repair.", True),
+        ("I withheld the wording NEEDS_ESCALATION", True),
+        ("The repair is blocked. NEEDS_ESCALATION", False),
+        ("The repair is blocked. NEEDS_ESCALATION: A fixture is missing.", False),
+        ("The repair is blocked.\n\nNEEDS_ESCALATION: A fixture is missing.", False),
+        ("The repair is blocked.\n\nNEEDS_ESCALATION", False),
+        ("The draft still fails.\n\nNEEDS_ESCALATION: none — resolvable in a next iteration.", False),
+        ("The draft still fails.\n\nNEEDS_ESCALATION: not applicable — the next iteration can finish the edit.", False),
+    ])
+    async def test_worker_only_escalates_on_a_final_directive(self, first_reply, continues):
+        class RepairModel(MockLLMCore):
+            async def chat(self, **kwargs):
+                self.final_text = first_reply if self.chat_count == 0 else "Repaired. GOAL_COMPLETE"
+                return await super().chat(**kwargs)
+
+        runner = SubagentRunner(
+            RepairModel(), parent_session_id="parent", tool_entries=_entries(_mk_tool("read_file")), max_iterations=2,
+        )
+        result = await runner.run("Repair the failing test")
+        assert result.ok is continues
+        assert result.iterations == (2 if continues else 1)
+        assert result.error == (None if continues else "subagent requested escalation")
 
     @pytest.mark.asyncio
     async def test_worker_cannot_call_non_allowlisted_tool(self):
@@ -476,6 +541,33 @@ class TestFanOut:
         with pytest.raises(ValueError):
             await run_subagents_parallel([], ["a"], max_parallel=1)
 
+    @pytest.mark.asyncio
+    async def test_stop_monitor_retries_journal_contention_without_cancelling_the_batch(self):
+        started = asyncio.Event()
+        polls = 0
+
+        class Runner:
+            async def run(self, description):
+                started.set()
+                await asyncio.Event().wait()
+
+        async def requested_stops():
+            nonlocal polls
+            if not started.is_set():
+                return set()
+            polls += 1
+            if polls == 1:
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return {1}
+
+        results = await asyncio.wait_for(
+            run_subagents_parallel([Runner()], ["work"], requested_stops=requested_stops), timeout=2,
+        )
+        assert polls == 2
+        assert results[0].cancelled and results[0].error == "Stopped by operator"
+
 
 # ---------------------------------------------------------------------------
 # SubagentsPlugin — the task tool surface
@@ -483,6 +575,12 @@ class TestFanOut:
 
 
 class TestSubagentsPlugin:
+    @pytest.mark.asyncio
+    async def test_configured_native_tool_round_limit_reaches_worker(self):
+        plugin = SubagentsPlugin({"max_tool_rounds_per_iteration": 12})
+        await plugin.initialize()
+        assert plugin._runner_from_scope([], 2)._max_tool_rounds == 12
+
     @pytest.mark.asyncio
     async def test_disabled_by_default_advertises_nothing(self):
         plugin = SubagentsPlugin({})
@@ -507,6 +605,49 @@ class TestSubagentsPlugin:
         result = await task.handler(description="hi")
         assert result["ok"] is False
         assert "not wired" in result["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("guarded", [True, False], ids=["guarded", "unconfirmed-route"])
+    async def test_task_requires_parent_route_and_unguarded_authority(self, guarded):
+        from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
+
+        mock = MockLLMCore()
+        parent = ToolDispatcher(mock, "parent-sess", tools=[_mk_tool("read_file")])
+        plugin = SubagentsPlugin({"enabled": True})
+        await plugin.initialize()
+        plugin.set_llmcore(mock)
+        plugin.configure_parent(dispatcher=parent, provider="startup", model="old")
+        route = ToolRoute("selected", "new") if guarded else None
+
+        with provider_tool_scope(route, guarded=guarded):
+            result = await plugin.task(description="Inspect the workspace")
+
+        assert result["ok"] is False and result["iterations"] == 0
+        assert ("own admission" if guarded else "could not be confirmed") in result["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("configured", "expected"), [(185, 185.0), (0, None)])
+    async def test_child_dispatcher_uses_the_profile_stream_deadline(self, monkeypatch, configured, expected):
+        mock = MockLLMCore()
+        mock.config = {"wairu": {"protocol": {"stream_idle_seconds": configured}}}
+        deadlines = []
+
+        def dispatcher(client, session, **options):
+            deadlines.append(options["stream_idle_seconds"])
+            return ToolDispatcher(client, session, **options)
+
+        monkeypatch.setattr("wairu.subagents.ToolDispatcher", dispatcher)
+        read = _mk_tool("read_file")
+        parent = ToolDispatcher(mock, "parent-sess", tools=[read])
+        plugin = SubagentsPlugin({"enabled": True})
+        await plugin.initialize()
+        plugin.set_llmcore(mock)
+        plugin.configure_parent(dispatcher=parent)
+
+        result = await plugin.task(description="Inspect the workspace")
+
+        assert result["ok"] is True
+        assert deadlines == [expected]
 
     @pytest.mark.asyncio
     async def test_task_spawns_scoped_worker_end_to_end(self):
@@ -575,3 +716,59 @@ class TestSubagentsPlugin:
         batch = next(t for t in plugin.get_tools() if t.name == "batch_task")
         result = await batch.handler(tasks=[])
         assert result["ok"] is False
+
+
+@pytest.mark.parametrize(
+    "response", ["matching", "wrong", "missing", "malformed", "wrong-instance"]
+)
+async def test_pinned_worker_verifies_each_completion_before_executing_its_tools(response):
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+
+    from wairu.sessions.swarm_routes import MemberRoute
+
+    class Pinned(MockLLMCore):
+        async def chat_with_usage(self, **kwargs):
+            assert kwargs["target"] == "private:lab/review:1#private"
+            assert kwargs["model_name"] == "lab/review:1"
+            text = await super().chat(**kwargs)
+            if response == "malformed":
+                return text
+            provider = {
+                "matching": "adapter",
+                "wrong": "another",
+                "missing": None,
+                "wrong-instance": "adapter",
+            }[response]
+            return text, SimpleNamespace(
+                provider=provider,
+                model="lab/review:1",
+                reported_model="build-17",
+                configured_instance="other" if response == "wrong-instance" else "private",
+            )
+
+        async def chat(self, **kwargs):
+            pytest.fail("Retried using an unpinned chat method")
+
+    client = Pinned(tool_to_call="inspect")
+    read = AsyncMock(return_value={"ok": True})
+    runner = SubagentRunner(
+        client,
+        parent_session_id="parent",
+        tool_entries=_entries(_mk_tool("inspect", handler=read)),
+        member_route=MemberRoute("private/lab/review:1", "adapter", "private"),
+    )
+    result = await runner.run("Inspect workspace")
+    if response == "matching":
+        assert result.ok and client.chat_count == 2
+        read.assert_awaited_once()
+        assert result.last_service == {
+            "provider": "adapter",
+            "model": "lab/review:1",
+            "reported_model": "build-17",
+            "configured_instance": "private",
+        }
+    else:
+        assert not result.ok and client.chat_count == 1 and not result.tools_used
+        read.assert_not_awaited()
+        assert result.error and ("pinned route" in result.error.lower() or "usage envelope" in result.error)

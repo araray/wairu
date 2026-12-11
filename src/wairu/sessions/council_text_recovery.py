@@ -1,0 +1,141 @@
+"""Keep a provider-confirmed Council vote across a crash in local settlement."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+
+from wairu.sessions.journal import contract_digest, drain_write
+from wairu.sessions.openrouter_recovery import RecoveredCouncilReply
+from wairu.sessions.private_council import CouncilDeliveryRevoked
+from wairu.sessions.spending import BudgetLedger, _has_table
+
+
+def _usage(reply):
+    return {key: reply[key] for key in ("prompt_tokens", "completion_tokens")}
+
+
+def _check_reply(reply, quote, seat):
+    if (reply["destination_revision"] != seat["destination_revision"]
+            or reply["model"] != seat["model"] or quote["model"] != seat["model"]
+            or quote["provider"] != seat["adapter"] or "charge_basis" in quote
+            or not isinstance(reply["text"], str) or reply["finish_reason"] not in ("stop", "length")
+            or type(reply["prompt_tokens"]) is not int or not 0 <= reply["prompt_tokens"] <= quote["input_limit"]
+            or type(reply["completion_tokens"]) is not int or not 0 <= reply["completion_tokens"] <= quote["output_limit"]):
+        raise ValueError("The saved Council text does not match the admitted destination and tariff")
+
+
+def _fingerprint(budget, owner, attempt, start_seq, quote, reply):
+    return contract_digest({"budget": budget, "owner": owner, "attempt": attempt, "start": start_seq,
+                            "quote": quote, "reply": reply})
+
+
+def _stage(guard, writer, start_seq, seat, check, attempt, proof):
+    ledger, budget, owner = guard.ledger, guard.budget, guard.owner
+    if ledger.journal.path.stat().st_mode & 0o077:
+        return False
+    reply = asdict(proof)
+    with ledger.journal.transaction(write=True, timeout=guard.settlement_wait_seconds) as db:
+        row = ledger._dispatched_attempt(db, budget, owner, attempt)
+        quote = json.loads(row["quote"])
+        _check_reply(reply, quote, seat)
+        start = db.execute("SELECT body FROM events WHERE stream=? AND seq=? AND kind='seat.started'",
+                           (writer.id, start_seq)).fetchone()
+        if start is None or json.loads(start["body"]).get("budget_owner") != owner or row["state"] != "started":
+            raise ValueError("The verified reply has no matching Council seat start")
+        if check is not None:
+            try:
+                check(db)
+            except CouncilDeliveryRevoked:
+                # A real dispatch still needs its charge after its delivery grant closes.
+                return False
+        digest = _fingerprint(budget, owner, attempt, start_seq, quote, reply)
+        db.execute("""CREATE TABLE IF NOT EXISTS council_verified_text_replies (
+            budget TEXT NOT NULL, attempt TEXT NOT NULL, start_seq INTEGER NOT NULL,
+            reply TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY(budget, attempt),
+            FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
+        db.execute("INSERT INTO council_verified_text_replies VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
+                   (budget, attempt, start_seq, json.dumps(reply, sort_keys=True), digest))
+        saved = db.execute("SELECT digest FROM council_verified_text_replies WHERE budget=? AND attempt=?",
+                           (budget, attempt)).fetchone()
+        if saved["digest"] != digest:
+            raise ValueError("The attempt already has a different verified text reply")
+    return True
+
+
+def retain_seat_reply(guard, writer, start_seq, seat, limit, *, check=None):
+    async def stage(attempt, proof):
+        saved, cancelled = await drain_write(writer.journal.run_write(
+            _stage, guard, writer, start_seq, seat, check, attempt, proof,
+        ))
+        guard.verified_text_reply_staged = saved
+        if cancelled:
+            raise cancelled
+
+    guard.verified_text_reply_limit = limit
+    guard.stage_verified_text_reply = stage
+
+
+def _read(ledger, budget, start, seat):
+    owner, start_seq = start["body"]["budget_owner"], start["seq"]
+    with ledger.journal.transaction() as db:
+        if not _has_table(db, "council_verified_text_replies"):
+            return None
+        ledger._budget(db, budget)
+        rows = db.execute("""SELECT a.attempt, a.quote, a.state, r.reply, r.digest
+            FROM council_verified_text_replies r JOIN spend_attempts a USING (budget,attempt)
+            WHERE r.budget=? AND a.owner=? AND r.start_seq=? LIMIT 2""", (budget, owner, start_seq)).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ValueError("Multiple verified replies match this Council seat start")
+        row = rows[0]
+        attempt, reply, quote = row["attempt"], json.loads(row["reply"]), json.loads(row["quote"])
+        if row["digest"] != _fingerprint(budget, owner, attempt, start_seq, quote, reply):
+            raise ValueError("The saved Council text reply no longer matches its spending attempt")
+        _check_reply(reply, quote, seat)
+        return attempt, reply, row["state"]
+
+
+def recover_seat_replies(review, *, check=None):
+    """Commit only the original verified usage before admitting a recovered seat result."""
+    writer = review.writer
+    boundary = review.active_boundary()
+    if boundary is None:
+        return
+    ledger = BudgetLedger(writer.journal, writer.workspace)
+    budget = review.opened["budget_id"]
+    starts = {event["seq"]: event for event in review.eligible_events()}
+    seats = {seat["name"]: seat for seat in review.opened["pinned_seats"]}
+    for item in review.unconfirmed():
+        name = item["seat"]
+        if item["role"] != "seat" or name not in seats or not seats[name].get("destination_revision"):
+            continue
+        start = starts.get(item["started_seq"])
+        if start is None:
+            continue
+        body, seat = start["body"], seats[name]
+        if (body.get("round") != boundary["round"] or body.get("brief_revision") != boundary["brief_revision"]
+                or not body.get("budget_owner") or "memory_selection" in body):
+            continue
+        saved = _read(ledger, budget, start, seat)
+        if saved is None:
+            continue
+        attempt, reply, state = saved
+        owner = body["budget_owner"]
+        if check is not None:
+            with ledger.journal.transaction() as db:
+                check(db)
+        usage, model = _usage(reply), reply["model"]
+        if state == "started":
+            guard = ledger.bind(budget, owner)
+            ledger.finish(budget, owner, attempt, usage, model, write_timeout=guard.settlement_wait_seconds)
+        ledger.require_settled(budget, owner, attempt, model, usage)
+        review.recovered[("seat", name)] = RecoveredCouncilReply(start, {
+            "requested": body["requested"], "resolved": f"{seat['adapter']}:{model}",
+            "configured_instance": seat["instance"], "reported_model": model, "budget_owner": owner,
+            "destination_revision": reply["destination_revision"], "status": "returned",
+            "usage": {**usage, "total_tokens": sum(usage.values()), "token_source": "provider"},
+            "response": reply["text"], "finish_reason": reply["finish_reason"], "completion_recovered": True,
+        })

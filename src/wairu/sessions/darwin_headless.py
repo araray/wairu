@@ -16,7 +16,7 @@ exactly like the lite path.
 
 The turn returns a :class:`DarwinHeadlessResult` carrying the final answer
 plus per-turn diagnostics — iteration count, terminal mode
-(``converged`` / ``forced`` / ``fallback`` / ``error``), and the executed
+(``converged`` / ``forced`` / ``interrupted``), and the executed
 tool calls — so ``-p --output-format json`` and the Darwin-vs-Lite
 benchmark can compare the two engines on equal footing.
 
@@ -33,21 +33,56 @@ in :func:`~wairu.sessions.darwin_stream.terminal_mode_from_termination_reason`):
     The cycle forced an answer at the budget edge (forced finalize /
     synthesis fallback / max-iterations synthesis) — an answer exists, it
     just was not a native convergence.
-``fallback``
-    No answer (approval pause, update-stop, or an unknown reason); the
-    caller should fall back to the lite engine.
-``error``
-    The stream raised (or the cycle aborted) before producing an answer.
+``interrupted``
+    The started cycle stopped without an answer. A tool or activity may
+    already have run. Only a setup failure permits automatic Lite fallback.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import time
+from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, Optional, Sequence
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
+
+if TYPE_CHECKING:
+    from wairu.sessions.darwin_check import DarwinCompletionCheck
+    from wairu.sessions.darwin_recording import DarwinRecording
+    from wairu.sessions.darwin_response import DarwinResponse
+    from wairu.sessions.mutation_preview import MutationPreview
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.trace import TraceRecorder
+    from wairu.sessions.usage import UsageTally
 
 logger = logging.getLogger(__name__)
+
+
+class DarwinUnavailable(RuntimeError):
+    """Darwin could not be set up before entering its cycle."""
+
+
+@dataclass(frozen=True)
+class DarwinHeadlessLimits:
+    max_model_attempts: int | None
+    timeout_seconds: float | None
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any], *, surface: str = "headless") -> DarwinHeadlessLimits | None:
+        attempt_key, timeout_key = f"{surface}_max_model_attempts", f"{surface}_cycle_timeout_seconds"
+        attempts = config.get(attempt_key)
+        timeout = config.get(timeout_key)
+        if attempts is not None and (type(attempts) is not int or attempts <= 0):
+            raise ValueError(f"[wairu.darwin].{attempt_key} must be a positive integer.")
+        if timeout is not None and (
+            type(timeout) not in (int, float) or not 0 < timeout < math.inf
+        ):
+            raise ValueError(f"[wairu.darwin].{timeout_key} must be a finite positive number.")
+        return cls(attempts, timeout) if attempts is not None or timeout is not None else None
 
 
 @dataclass
@@ -55,11 +90,9 @@ class DarwinHeadlessResult:
     """Outcome of one headless Darwin turn.
 
     Attributes:
-        response: The final answer text (empty when ``terminal_mode`` is
-            ``fallback``/``error`` — the caller then runs the lite path).
+        response: The final answer text, empty for an interrupted turn.
         iterations: Highest Darwin iteration number observed in the stream.
-        terminal_mode: ``converged`` | ``forced`` | ``fallback`` | ``error``
-            (W5 — ``grace`` retired; see the module docstring).
+        terminal_mode: ``converged`` | ``forced`` | ``interrupted``.
         termination_reason: llmcore's raw ``termination_reason`` for WHY the
             cycle stopped (``finish_tool``, ``forced_finalize``,
             ``max_iterations``, ...) — the un-mapped signal behind
@@ -76,6 +109,29 @@ class DarwinHeadlessResult:
     termination_reason: Optional[str] = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
+    usage: dict[str, int | float | None] = field(default_factory=dict)
+    provider_failure: dict[str, Any] | None = None
+    required_check: dict[str, Any] | None = None
+    breaker_reason: str | None = None
+    structured_output: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class DarwinInteractiveHost:
+    """An existing terminal tool bridge and providers for a recorded segment."""
+
+    manager: Any
+    show_update: Callable[[dict], None]
+    tally: UsageTally
+    observer_factory: Callable[..., Any]
+    attempt_writer: JournalWriter
+    native_decision_prompt: bool
+    verifier_post_hook: bool = False
+    coordination_tools: tuple[str, ...] = ()
+    recovered_coordination: tuple[str, ...] = ()
+    hook_runner: Any = None
+    editor_handoff: Any = None
+    question_tools: tuple[str, ...] = ()
 
 
 async def run_headless_darwin_turn(
@@ -86,14 +142,31 @@ async def run_headless_darwin_turn(
     provider: Optional[str],
     model: Optional[str],
     tools: Sequence[Any],
-    approval_callback: Any,
+    approval_callback: Any = None,
     hooks: Optional[Any] = None,
     moderation: Optional[Any] = None,
     skip_validation: bool = True,
     max_iterations: int = 10,
-    activity_fallback_approves: bool = False,
     rune_catalog: Optional[Any] = None,
     persona_tool_allow: Optional[list[str]] = None,
+    on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
+    effort: str | None = None,
+    listed_effort: bool = False,
+    pin_route: bool = False,
+    limits: DarwinHeadlessLimits | None = None,
+    claim_interrupt: Callable[[], bool] | None = None,
+    trace: TraceRecorder | None = None,
+    initial_context: str = "",
+    inline_images: Sequence[dict[str, Any]] = (),
+    required_check: DarwinCompletionCheck | None = None,
+    recording: DarwinRecording | None = None,
+    tool_argument_feedback: bool = True,
+    synthesis_on_progress_stall: bool = True,
+    reflect_initial_context: bool | None = None,
+    interactive: DarwinInteractiveHost | None = None,
+    response_contract: DarwinResponse | None = None,
+    response_snapshot_limits: dict | None = None,
+    on_response_repair: Callable[..., None] | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -114,50 +187,308 @@ async def run_headless_darwin_turn(
         skip_validation: Bypass llmcore's internal VALIDATE phase (default
             True — wairu already gates every tool at the bridged handler).
         max_iterations: Darwin iteration budget for this turn.
-        activity_fallback_approves: Value returned by the synchronous
-            activity-fallback HITL callback llmcore may consult on its
-            no-matching-tool path.  Headless has no human, so this defaults
-            to ``False`` (fail-closed) and is set ``True`` only under an
-            ``approve-all`` policy.
         rune_catalog: Optional W3
             :class:`~wairu.plugins.rune_catalog.RuneCatalog` — stamps the
             rune-carried policy onto the definitions before bridging.
         persona_tool_allow: The configured ``[wairu.persona]`` default's
             tool allowlist (W4 — headless GAINS the persona enforcement the
             other surfaces already had); ``None`` = no restriction.
+        on_tool_outcome: Optional observer for completed public tool records.
+        effort: Optional validated reasoning effort for the selected route.
+        listed_effort: Use the provider's catalog-specific effort parameter.
+        pin_route: Require the selected provider and model even with default effort.
+        limits: Optional host limits on the cycle duration and actual model attempts.
+        claim_interrupt: Identify and consume the CLI's SIGINT cancellation.
+        trace: Optional semantic recorder for provider and tool observations.
+        initial_context: Captured workspace guidance carried separately from the goal.
+        reflect_initial_context: Include the admitted context in unrecorded reflection requests.
+        inline_images: Required local image snapshots on the selected direct vision route.
+        required_check: An exact native verifier to run before publishing a final answer.
 
     Returns:
         A :class:`DarwinHeadlessResult`.
 
     Raises:
-        RuntimeError: When the llmcore build lacks the cognitive-cycle
-            streaming surface (the caller should fall back to lite).
+        DarwinUnavailable: When setup fails before cycle entry.
     """
     from wairu.sessions.darwin_stream import (
+        DarwinStop,
+        DarwinUsage,
         build_darwin_tool_handler,
+        cognitive_cycle_of,
+        darwin_model_calls_metered,
+        keep_wairu_tool_catalog,
         record_darwin_usage,
         register_plugin_tools,
         stream_cognitive_updates,
         streaming_available,
+        supports_native_decision_stream,
         terminal_mode_from_termination_reason,
     )
 
-    factory = getattr(llmcore, "create_enhanced_agent_manager", None)
-    if factory is None:
-        raise RuntimeError("LLMCore does not expose create_enhanced_agent_manager()")
-    manager = factory()
-    if asyncio.iscoroutine(manager):
-        manager = await manager
+    if inline_images:
+        from wairu.sessions.handoff_images import require_vision_model, validate_draft_images
+
+        provider = provider or llmcore.config.get("llmcore.default_provider")
+        if not provider:
+            raise DarwinUnavailable("Select a direct vision provider for the image")
+        try:
+            model = require_vision_model(llmcore, provider, model)
+            if any(set(image) != {"data", "media_type"} for image in inline_images):
+                raise ValueError("Darwin requires self-contained local image data")
+            validate_draft_images(inline_images)
+        except ValueError as exc:
+            raise DarwinUnavailable(str(exc)) from exc
+        pin_route = True
+
+    if interactive is None:
+        factory = getattr(llmcore, "create_enhanced_agent_manager", None)
+        if factory is None:
+            raise DarwinUnavailable("LLMCore does not expose create_enhanced_agent_manager()")
+        try:
+            manager = factory()
+            if asyncio.iscoroutine(manager):
+                manager = await manager
+            model_calls_wrapped = keep_wairu_tool_catalog(manager)
+        except Exception as e:
+            raise DarwinUnavailable("Could not initialize Darwin's agent manager") from e
+    else:
+        manager = interactive.manager
+        model_calls_wrapped = darwin_model_calls_metered(manager)
     if not streaming_available(manager):
-        raise RuntimeError("llmcore cognitive-cycle streaming surface unavailable")
+        raise DarwinUnavailable("llmcore cognitive-cycle streaming surface unavailable")
+    from wairu.sessions.darwin_stream import reflection_context_enabled
 
-    executed: list[dict[str, Any]] = []
+    supports_reflection_context = getattr(cognitive_cycle_of(manager), "supports_initial_context_in_reflection", False) is True
+    if recording is not None:
+        reflect_initial_context = recording.opening["darwin_config"].get("reflect_initial_context", False)
+    try:
+        reflect_context = reflection_context_enabled(
+            {"reflect_initial_context": reflect_initial_context} if reflect_initial_context is not None else {},
+            supported=supports_reflection_context,
+        )
+    except ValueError as exc:
+        raise DarwinUnavailable(str(exc)) from exc
+    if response_contract is not None:
+        initial_context = "\n\n".join(filter(None, (initial_context, response_contract.instruction)))
+    if ((initial_context or required_check is not None)
+            and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
+        raise DarwinUnavailable("The installed llmcore cannot carry workspace instructions into Darwin decisions")
+    if (limits or recording is not None or response_contract is not None) and not model_calls_wrapped:
+        raise DarwinUnavailable("llmcore cognitive-cycle model admission unavailable")
+    if inline_images and not model_calls_wrapped:
+        raise DarwinUnavailable("llmcore cognitive-cycle image admission unavailable")
+    if required_check is not None:
+        if not model_calls_wrapped:
+            raise DarwinUnavailable("The required check needs the local native shell")
+        try:
+            required_check.bind_native_shell(tools)
+        except ValueError as exc:
+            raise DarwinUnavailable(str(exc)) from exc
+        if recording is None or not recording.opening.get("verify_after_edits"):
+            initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
-    async def _policy_approval_strategy(tool_def: Any, arguments: dict[str, Any]) -> None:
+    effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = steering = None
+    read_observation = None
+    correct_read_prefixes = False
+    correct_edit_prefixes = False
+    native_decision_stream_bytes = None
+    earlier = recording.extra if recording is not None else {}
+    executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
+    if recording is not None:
+        from wairu.sessions.batch_patch import PATCH_FILES, bound_patch
+        from wairu.sessions.darwin_effects import (
+            FILE_OBSERVATION,
+            OBSERVATION_KEYS,
+            DarwinEffectCheckpoint,
+        )
+        from wairu.sessions.darwin_read_observation import (
+            READ_OBSERVATION,
+            DarwinReadObservation,
+            is_observation_reader,
+            read_observation_limit,
+        )
+        from wairu.sessions.darwin_recording import (
+            DARWIN_COORDINATION_OBSERVATION_VERSION,
+            SKIPPED_COORDINATION_HOOK_GUIDANCE,
+            snapshot_limits,
+        )
+        from wairu.sessions.darwin_stream import darwin_tool_metadata
+        from wairu.sessions.journal import contract_digest
+        from wairu.sessions.tool_dispatch import tool_argument_schema
+        from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
+
+        darwin_config = recording.opening["darwin_config"]
+        correct_edit_prefixes = interactive is not None and darwin_config.get("repl_correct_edit_prefixes") is True
+        observe_file_edits = interactive is not None and darwin_config.get("repl_observe_file_edits") is True
+        read_observation_bytes = read_observation_limit(darwin_config) if interactive is not None else 0
+        shared_review_bytes = darwin_config.get("repl_shared_approval_bytes") if interactive is not None else None
+        runtime = contract_digest({"agents": llmcore.config.get("agents", {}), "tools": [
+            {"name": tool.name, "schema": tool_argument_schema(tool), "authority": darwin_tool_metadata(tool),
+             "idempotent": tool.idempotent}
+            for tool in tools
+        ], **({"edit_path_correction": 1} if correct_edit_prefixes else {}),
+           **({"edit_observation": 1} if observe_file_edits else {}),
+           **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
+           **({"reflect_initial_context": True} if reflect_context else {}),
+           **({"shared_darwin_reviews": 1} if shared_review_bytes is not None else {})})
+        if earlier.get("runtime", runtime) != runtime:
+            raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
+        checkpoint_limits = snapshot_limits(darwin_config)
+        cycle = cognitive_cycle_of(manager)
+        supports_observe_resume = interactive is not None and getattr(cycle, "supports_observe_resume", False) is True
+        if read_observation_bytes or earlier.get(READ_OBSERVATION) is not None:
+            if not (read_observation_bytes and supports_observe_resume):
+                raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin file read.")
+            from wairu.sessions.saved_commands import approval_evidence_allowed
+
+            read_observation = DarwinReadObservation(
+                recording, read_observation_bytes, checkpoint_limits, partial(approval_evidence_allowed, llmcore),
+            )
+        if earlier.get("pending_shell_observation") and not supports_observe_resume:
+            raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin result.")
+        handoff = interactive.editor_handoff if interactive is not None else None
+        if bool(handoff) != bool(recording.opening.get("editor_handoff")) or (handoff and not supports_observe_resume):
+            raise DarwinUnavailable("The recorded editor handoff needs its ACP session and Darwin observation support.")
+        if (observe_file_edits or (earlier.get(FILE_OBSERVATION) and not handoff)) and not (
+            observe_file_edits and supports_observe_resume
+            and getattr(cycle, "supports_native_decision_resume", False) is True
+            and getattr(cycle, "supports_act_resume", False) is True
+        ):
+            raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin file edit.")
+        if sum(earlier.get(key) is not None for key in OBSERVATION_KEYS) > 1:
+            raise ValueError("Conflicting saved Darwin observation boundaries.")
+        binds_coordination_at_dispatch = recording.binds_coordination_at_dispatch
+        observes_coordination = binds_coordination_at_dispatch or recording.opening["version"] == DARWIN_COORDINATION_OBSERVATION_VERSION
+        if ((observes_coordination or earlier.get("pending_coordination_observation"))
+                and getattr(cycle, "supports_unregistered_observe_resume", False) is not True):
+            raise DarwinUnavailable("The installed llmcore cannot observe saved Darwin coordination results.")
+        safe_shell_text = compiler_resolver = None
+        if interactive is not None:
+            from wairu.sessions.darwin_source_guidance import workspace_read_resolver
+            from wairu.sessions.saved_commands import shell_evidence_allowed
+
+            safe_shell_text = partial(shell_evidence_allowed, llmcore)
+            correct_read_prefixes = darwin_config.get("repl_correct_read_prefixes") is True
+            if (darwin_config.get("repl_diagnostic_read_hints") is True
+                    and (persona_tool_allow is None or "read_file_lines" in persona_tool_allow)):
+                reader = next((tool for tool in tools if tool.name == "read_file_lines"), None)
+                if reader is not None:
+                    compiler_resolver = workspace_read_resolver(reader)
+        editor_patch = None
+        if recording.opening.get("editor_patch"):
+            editor_patch = next((bound_patch(tool) for tool in tools if tool.name == PATCH_FILES), None)
+            if (editor_patch is None or not editor_patch.workspace_only or not supports_observe_resume
+                    or (persona_tool_allow is not None and PATCH_FILES not in persona_tool_allow)):
+                raise DarwinUnavailable("The recorded Darwin grouped patch requires its original editor tool.")
+        effects = DarwinEffectCheckpoint(
+            recording, Path(recording.writer.workspace), session_id,
+            turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
+            safe_shell_text=safe_shell_text, shell_feedback_chars=checkpoint_limits["max_observation_chars"],
+            observe_shell_results=supports_observe_resume,
+            observe_file_edits=observe_file_edits,
+            observe_coordination_results=observes_coordination,
+            bind_coordination_at_dispatch=binds_coordination_at_dispatch,
+            compiler_resolver=compiler_resolver,
+            diagnostic_context_lines=darwin_config.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES),
+            diagnostic_prefix_bytes=darwin_config.get("repl_diagnostic_prefix_bytes", 0),
+            editor_patch=editor_patch,
+            editor_handoff=handoff,
+        )
+        if interactive is not None:
+            supports_act_resume = getattr(cycle, "supports_act_resume", False) is True
+            supports_decision_resume = getattr(cycle, "supports_native_decision_resume", False) is True
+            if (native_decision_stream_bytes := darwin_config.get("repl_stream_decision_bytes")) is not None:
+                if type(native_decision_stream_bytes) is not int or native_decision_stream_bytes < 1:
+                    raise ValueError("The recorded Darwin stream byte limit is invalid.")
+                if not (supports_act_resume and supports_decision_resume
+                        and supports_native_decision_stream(llmcore, llmcore.get_provider(provider), model)):
+                    raise DarwinUnavailable("The saved Darwin route needs native stream verification and decision recovery.")
+            if (earlier.get("pending_approval") or binds_coordination_at_dispatch) and not supports_act_resume:
+                raise DarwinUnavailable("The installed llmcore cannot reopen the saved native proposal.")
+            if (interactive.coordination_tools or interactive.question_tools) and not (supports_act_resume and supports_decision_resume):
+                raise DarwinUnavailable("The installed llmcore cannot record and reopen these native proposals.")
+            if earlier.get("pending_native_decision") and not (supports_act_resume and supports_decision_resume):
+                raise DarwinUnavailable("The installed llmcore cannot reopen the saved Darwin decision.")
+            if supports_act_resume:
+                from wairu.sessions.darwin_approval import DarwinApprovalRecorder, recorded_local_shell
+                from wairu.sessions.saved_commands import approval_evidence_allowed
+
+                native_tools = ()
+                if supports_decision_resume:
+                    from wairu.sessions.coding_receipts import local_edit
+
+                    native_tools = tuple(tool.name for tool in tools if (
+                        local_edit(tool) and darwin_tool_metadata(tool)["requires_approval"]
+                        or editor_patch is not None and tool.name == PATCH_FILES and bound_patch(tool) is editor_patch
+                    ))
+                shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if supports_decision_resume else None
+                approvals = DarwinApprovalRecorder(
+                    recording, checkpoint_limits, native_tools=(*native_tools, *interactive.question_tools),
+                    shell=shell, safe_shell_text=safe_shell_text, shared_review_bytes=shared_review_bytes,
+                    coordination_tools=interactive.coordination_tools,
+                    recovered_coordination=interactive.recovered_coordination,
+                    safe_approval_evidence=partial(approval_evidence_allowed, llmcore),
+                )
+                act_resume = approvals.saved_action()
+                decision_resume = approvals.saved_decision()
+        if "runtime" not in earlier:
+            await recording.checkpoint(session_id=session_id, extra={"runtime": runtime})
+        if "darwin_effect" in earlier:
+            recovered = await effects.restore(earlier)
+            initial_context = "\n\n".join(filter(None, (initial_context, recovered)))
+        if recording.skipped_coordination_hooks:
+            initial_context = "\n\n".join(filter(None, (initial_context, SKIPPED_COORDINATION_HOOK_GUIDANCE)))
+        observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
+        if earlier.get(READ_OBSERVATION) is not None:
+            eligible_readers = {
+                tool.name for tool in tools if is_observation_reader(tool)
+                and (persona_tool_allow is None or tool.name in persona_tool_allow)
+            }
+            observe_resume = read_observation.load(earlier[READ_OBSERVATION], eligible_readers)
+        if observe_resume is not None and (act_resume is not None or decision_resume is not None):
+            raise ValueError("Conflicting saved Darwin continuation boundaries.")
+        attempts = recording.model_attempts()
+        from wairu.sessions.darwin_retry import SHARED_PROVIDER_RETRY
+
+        if recording.opening.get("darwin_steering") == 1 or recording.opening.get(SHARED_PROVIDER_RETRY):
+            from wairu.sessions.darwin_steering import DarwinSteering
+
+            steering = DarwinSteering(recording)
+        if recording.retry_provider_at is not None:
+            await recording.checkpoint(session_id=session_id, extra={"authorized_provider_retry": recording.retry_provider_at})
+        if required_check is not None:
+            required_check.report.update(earlier.get("check_report", {}))
+        if recording.opening.get("verify_after_edits"):
+            from wairu.sessions.darwin_edit_gate import DarwinEditGate
+
+            if interactive is None or required_check is None:
+                raise DarwinUnavailable("Verified edits require a recorded Darwin terminal and its saved verifier.")
+            edit_gate = DarwinEditGate(recording)
+            initial_context = "\n\n".join(filter(None, (initial_context, edit_gate.guidance())))
+    decision_context = initial_context
+    if recording is not None and required_check is not None:
+        initial_context = "\n\n".join(filter(None, (initial_context, earlier.get("check_feedback"))))
+
+    def publish(outcome):
+        executed.append(outcome)
+        if on_tool_outcome is not None:
+            on_tool_outcome(outcome)
+
+    async def _policy_approval_strategy(tool_def: Any, arguments: dict[str, Any]) -> MutationPreview | None:
         """Headless ApprovalStrategy: the declarative policy decides."""
         approved = await _invoke_policy_approval(approval_callback, tool_def, arguments)
         if not approved:
             raise PermissionError(f"Tool '{tool_def.name}' denied by approval policy")
+        if recording is not None:
+            from wairu.sessions.coding_receipts import local_edit
+            from wairu.sessions.mutation_preview import compute_mutation_preview
+
+            if local_edit(tool_def):
+                preview = await asyncio.to_thread(compute_mutation_preview, tool_def.name, arguments, definition=tool_def)
+                if preview is None:
+                    raise PermissionError(f"Tool '{tool_def.name}' has no verifiable edit preview.")
+                return preview
 
     def make_handler(tool_def: Any) -> Any:
         """Bridged llmcore implementation for one Wairu tool.
@@ -177,12 +508,11 @@ async def run_headless_darwin_turn(
             hooks=lambda: hooks,
             moderation=lambda: moderation,
             approval=_policy_approval_strategy,
-            on_outcome=lambda name, approved, ok: executed.append(
-                {"name": name, "approved": approved, "ok": ok}
-            ),
+            on_outcome=publish,
+            tool_argument_feedback=tool_argument_feedback,
         )
 
-    if tools:
+    if tools and interactive is None:
         count = register_plugin_tools(
             manager,
             list(tools),
@@ -194,84 +524,246 @@ async def run_headless_darwin_turn(
         logger.info("Headless Darwin: bridged %d tool(s)", count)
 
     try:
-        from llmcore.agents.cognitive.models import EnhancedAgentState
+        from wairu.sessions.darwin_state import WairuDarwinState, bind_darwin_state
 
-        state = EnhancedAgentState(goal=prompt, session_id=session_id)
+        if snapshot := earlier.get("state"):
+            state = bind_darwin_state(WairuDarwinState.from_resume_snapshot(snapshot), goal=prompt, session_id=session_id)
+            state.goal, state.context = prompt, initial_context
+            state.invalidate_workspace_reads()
+        else:
+            state = WairuDarwinState(goal=prompt, session_id=session_id, context=initial_context)
     except Exception as e:
-        raise RuntimeError(f"llmcore EnhancedAgentState unavailable: {e}") from e
+        raise DarwinUnavailable("llmcore EnhancedAgentState unavailable") from e
 
-    def _activity_approval(_prompt: str) -> bool:
-        return activity_fallback_approves
-
-    iterations = 0
+    prior_iterations = earlier.get("iteration", 0)
+    iterations = prior_iterations
+    exhausted = iterations >= max_iterations and not state.final_answer
+    if exhausted and edit_gate is None:
+        return DarwinHeadlessResult("", iterations, "interrupted", termination_reason="max_iterations")
+    if effects is not None:
+        if earlier.get("pending_coordination_observation") and any((observe_resume, act_resume, decision_resume)):
+            raise ValueError("Conflicting saved Darwin continuation boundaries.")
+        hook_runner = interactive.hook_runner if interactive is not None else None
+        if coordination_observation := await effects.saved_coordination_observation(
+            earlier, hook_runner=hook_runner, state=state,
+        ):
+            observe_resume = coordination_observation
     final_error: Optional[str] = None
     final_reason: Optional[str] = None
-    try:
-        async for update in stream_cognitive_updates(
-            manager,
-            agent_state=state,
-            session_id=session_id,
-            goal=prompt,
-            max_iterations=max_iterations,
-            provider=provider,
-            model=model,
-            approval_callback=_activity_approval,
-            skip_validation=skip_validation,
-        ):
-            iterations = max(iterations, int(update.get("darwin_iteration", 0) or 0))
-            if update.get("is_final"):
-                final_error = update.get("error")
-                final_reason = update.get("termination_reason") or final_reason
-    except Exception as e:
-        logger.warning("Headless Darwin stream failed: %s", e)
-        await record_darwin_usage(
-            llmcore, session_id, getattr(state, "iterations", None)
-        )
-        return DarwinHeadlessResult(
-            response="",
-            iterations=iterations,
-            terminal_mode="error",
-            termination_reason=_reason_text(
-                getattr(state, "termination_reason", None) or final_reason
-            ),
-            tool_calls=executed,
-            error=str(e),
-        )
+    breaker_reason = None
+    host_stop: str | None = None
+    stream_failed = False
+    structured_output = None
+    clock = asyncio.get_running_loop().time
+    timeout = limits.timeout_seconds if limits is not None else None
+    if recording is not None and recording.opening.get("deadline") is not None:
+        timeout = max(0, recording.opening["deadline"] - time.time())
+    deadline = clock() + timeout if timeout is not None else None
 
-    # 2.7: flush the cycle's per-phase token/cost usage into the llmcore
-    # session (best-effort) so get_session_token_stats — and the headless
-    # JSON's tokens_used — report Darwin turns.
-    await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None))
+    def check_deadline() -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise DarwinStop("deadline")
+        return remaining
 
-    # W5: map WHY the run stopped (the final update's termination_reason,
-    # else the state's) to the terminal mode.  The cycle guarantees an
-    # answer on forced paths, so an empty answer degrades the mode to
-    # fallback/error — never a wairu-side synthesis (grace is retired).
-    reason = getattr(state, "termination_reason", None) or final_reason
-    mode = terminal_mode_from_termination_reason(reason)
-    answer = (getattr(state, "final_answer", None) or "").strip()
-    if answer:
-        return DarwinHeadlessResult(
-            response=answer,
-            iterations=iterations,
-            terminal_mode=mode if mode in ("converged", "forced") else "converged",
-            termination_reason=_reason_text(reason),
-            tool_calls=executed,
-            error=final_error,
-        )
-
-    logger.info(
-        "Headless Darwin produced no answer (termination_reason=%s, mode=%s)",
-        reason,
-        mode,
+    model_capacity = limits.max_model_attempts if limits else None
+    if attempts is not None and model_capacity is not None:
+        model_capacity = max(0, model_capacity - attempts.started)
+    usage = DarwinUsage(
+        trace=trace, admission=check_deadline if deadline is not None else None,
+        max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
+        read_observation=read_observation,
+        required_check=required_check,
+        approvals=approvals,
+        correct_read_prefixes=correct_read_prefixes,
+        correct_edit_prefixes=correct_edit_prefixes,
+        native_decision_stream_bytes=native_decision_stream_bytes,
+        steering=steering,
+        **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
+            "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
     )
+    usage.answer_truncated = earlier.get("answer_truncated", False)
+    convergence = getattr(getattr(cognitive_cycle_of(manager), "agents_config", None), "convergence", None)
+    finalize_reserve = getattr(convergence, "finalize_when_remaining", 0)
+    checkpoint_room = 2
+    if getattr(convergence, "forced_finalize_enabled", False) and 0 < finalize_reserve < max_iterations:
+        checkpoint_room = max(checkpoint_room, finalize_reserve + 1)
+
+    async def verify_edits(iteration: int, *, final: bool = False) -> bool:
+        candidate = await edit_gate.candidate()
+        if candidate is not None and not edit_gate.attempted(candidate):
+            feedback = await edit_gate.verify(
+                candidate, required_check, manager._tool_manager, executed, iteration,
+                post_hook=interactive.verifier_post_hook,
+            )
+            state.invalidate_workspace_reads()
+            if not await edit_gate.confirm(candidate):
+                feedback += "\nThe named file images changed during verification. The saved result does not cover the current files."
+            state.context = "\n\n".join(filter(None, (decision_context, feedback)))
+        if await edit_gate.close_from_pass():
+            settled = recording.extra
+            state.final_answer = settled["state"]["final_answer"]
+            state.termination_reason = settled["state"]["termination_reason"]
+            required_check.report.update(settled["check_report"])
+            return True
+        verdict = edit_gate.verdict.get("report", {}) if candidate is not None and edit_gate.attempted(candidate) else {}
+        if verdict.get("status") == "passed":
+            verdict = {}  # The byte check failed after the shell exit.
+        if final or verdict.get("status") in ("denied", "blocked"):
+            state.final_answer = "The required verifier did not confirm edits to " + ", ".join(edit_gate.paths) + "."
+            required_check.report = verdict or {"status": "missing", "command_sha256": required_check.report["command_sha256"]}
+            snapshot = state.to_resume_snapshot(**checkpoint_limits)
+            snapshot["final_answer"] = state.final_answer
+            await recording.checkpoint(session_id=session_id, extra={
+                "state": snapshot, "iteration": iteration, "final_ready": True, "terminal_verified": True,
+                "check_report": dict(required_check.report),
+            })
+            return True
+        return False
+
+    async def verify_before_publish(update: dict[str, Any]) -> None:
+        iteration = prior_iterations + update["darwin_iteration"]
+        if recording is not None:
+            snapshot = state.to_resume_snapshot(**checkpoint_limits)
+            if state.final_answer:
+                snapshot["final_answer"] = state.final_answer
+            final_ready = bool(update["is_final"] and state.final_answer)
+            await recording.checkpoint(session_id=session_id, extra={
+                "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
+                "final_ready": final_ready,
+                **({"answer_truncated": usage.answer_truncated} if final_ready and response_contract else {}),
+                **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
+                **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),
+                **{key: None for key in OBSERVATION_KEYS
+                   if (pending := recording.extra.get(key)) and state.iteration_count >= pending["act"]["iteration"]},
+            })
+        if required_check is None:
+            return
+        if edit_gate is not None:
+            if await verify_edits(iteration, final=bool(update["is_final"] and state.final_answer)):
+                update.update(is_final=True, is_complete=True, status="complete",
+                              termination_reason=state.termination_reason, edit_gate_finished=True)
+            return
+        if update["is_final"]:
+            if state.final_answer and not earlier.get("terminal_verified"):
+                await verify(None)
+            return
+        remaining = max_iterations - iteration
+        if (update["status"] == "in_progress" and remaining >= checkpoint_room and usage.has_model_capacity(2)
+                and required_check.checkpoint_due(iteration)):
+            feedback = await verify(iteration)
+            state.invalidate_workspace_reads()
+            state.context = "\n\n".join(filter(None, (state.context, feedback)))
+
+    async def verify(iteration: int | None) -> str:
+        if recording is None:
+            return await required_check.run(manager._tool_manager, session_id, iteration=iteration)
+
+        async def checkpoint(extra: dict) -> None:
+            await recording.checkpoint(session_id=session_id, extra=extra)
+
+        return await required_check.run_recorded(
+            manager._tool_manager, session_id, iteration=iteration, checkpoint=checkpoint, tool_calls=executed,
+        )
+
+    updates = stream_cognitive_updates(
+        manager,
+        agent_state=state,
+        session_id=session_id,
+        goal=prompt,
+        max_iterations=max(1, max_iterations - prior_iterations),
+        provider=provider,
+        model=model,
+        skip_validation=skip_validation,
+        effort=effort,
+        listed_effort=listed_effort,
+        pin_route=pin_route,
+        usage=usage,
+        before_publish=verify_before_publish if required_check is not None or recording is not None else None,
+        synthesis_on_progress_stall=synthesis_on_progress_stall,
+        tool_allow=persona_tool_allow,
+        native_decision_prompt=interactive.native_decision_prompt if interactive else None,
+        act_resume=act_resume,
+        decision_resume=decision_resume,
+        observe_resume=observe_resume,
+        reflect_initial_context=reflect_context,
+    )
+    cycle_timeout = asyncio.timeout_at(deadline)
+    try:
+        async with cycle_timeout, aclosing(updates):
+            finished = bool(response_contract and earlier.get("final_ready")
+                            and (required_check is None or earlier.get("terminal_verified")))
+            if edit_gate is not None and not any((act_resume, decision_resume, observe_resume)):
+                with usage.track(state):
+                    finished = await verify_edits(prior_iterations, final=exhausted)
+            if not finished and not exhausted:
+                async for update in updates:
+                    iterations = max(iterations, prior_iterations + int(update.get("darwin_iteration", 0) or 0))
+                    if interactive is not None and (response_contract is None or not update["is_final"]):
+                        interactive.show_update({**update, "darwin_iteration": iterations, "max_iterations": max_iterations})
+                    if update.get("is_final"):
+                        from wairu.sessions.trace_darwin import circuit_breaker_reason
+
+                        final_error = update.get("error")
+                        final_reason = update.get("termination_reason") or final_reason
+                        breaker_reason = circuit_breaker_reason(update)
+                    if update.get("edit_gate_finished"):
+                        break
+            if response_contract is not None and state.final_answer and not final_error:
+                structured_output = await response_contract.settle(
+                    state, provider=provider, model=model, llmcore=llmcore, recording=recording, usage=usage,
+                    moderation=moderation, snapshot_limits=checkpoint_limits if recording else response_snapshot_limits or {},
+                    effort=effort, listed_effort=listed_effort, on_repair=on_response_repair,
+                    verifier=required_check.report if required_check is not None else None,
+                )
+    except DarwinStop as stop:
+        host_stop = stop.reason
+        final_error = stop.detail or None
+    except asyncio.CancelledError:
+        if claim_interrupt is None or not claim_interrupt():
+            raise
+        host_stop = "operator_interrupt"
+    except Exception as e:
+        if act_resume is not None or decision_resume is not None or observe_resume is not None:
+            from llmcore.agents.cognitive.phases.cycle import ActResumeError
+
+            if isinstance(e, ActResumeError):
+                raise ValueError(str(e)) from None
+        stream_failed = True
+        if cycle_timeout.expired():
+            host_stop = "deadline"
+        else:
+            final_error = str(e)
+            logger.warning("Headless Darwin stream interrupted (%s)", type(e).__name__)
+    finally:
+        try:
+            await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None), observed=usage)
+        except asyncio.CancelledError:
+            if claim_interrupt is None or not claim_interrupt():
+                raise
+            host_stop = "operator_interrupt"
+
+    reason = host_stop or getattr(state, "termination_reason", None) or final_reason
+    answer = "" if stream_failed or host_stop else (getattr(state, "final_answer", None) or "").strip()
+    if answer:
+        mode = "forced" if terminal_mode_from_termination_reason(reason) == "forced" else "converged"
+    else:
+        mode = "interrupted"
+        logger.info("Headless Darwin turn interrupted (termination_reason=%s)", reason)
     return DarwinHeadlessResult(
-        response="",
+        response=answer,
         iterations=iterations,
-        terminal_mode="error" if mode == "error" else "fallback",
+        terminal_mode=mode,
         termination_reason=_reason_text(reason),
         tool_calls=executed,
         error=final_error,
+        usage=recording.usage_summary() if recording is not None else usage.summary(),
+        provider_failure=usage.failure if not answer else None,
+        required_check=required_check.report if required_check is not None else None,
+        breaker_reason=breaker_reason,
+        structured_output=structured_output,
     )
 
 
@@ -294,4 +786,4 @@ async def _invoke_policy_approval(
         return False
 
 
-__all__ = ["DarwinHeadlessResult", "run_headless_darwin_turn"]
+__all__ = ["DarwinHeadlessResult", "DarwinUnavailable", "run_headless_darwin_turn"]

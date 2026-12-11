@@ -25,7 +25,9 @@ feedback loop can surface and the model can maintain them.
 from __future__ import annotations
 
 import hashlib
+import html
 import re
+import unicodedata
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -202,6 +204,10 @@ def sources_from_tool_result(tool_name: str, result: Any) -> list[dict[str, Any]
             )
             if src:
                 out.append(src)
+    elif tool_name == "research_ingest" and result.get("status") == "success":
+        source = result.get("citation_source")
+        if isinstance(source, dict) and source.get("id") and source.get("url"):
+            out.append(source)
     return out
 
 
@@ -283,21 +289,6 @@ def render_citations(
 # Claim verification (F9 "Full" — grounding pass)
 # --------------------------------------------------------------------------
 
-# The three verdicts a claim can receive. ``supported`` = grounded in at least
-# one gathered source / ingested passage; ``unsupported`` = a grounded corpus
-# WAS searched and turned up no supporting evidence; ``uncertain`` = no corpus
-# was available to ground against and no gathered source matched (we can neither
-# confirm nor refute it offline).
-CLAIM_STATUS_SUPPORTED: str = "supported"
-CLAIM_STATUS_UNSUPPORTED: str = "unsupported"
-CLAIM_STATUS_UNCERTAIN: str = "uncertain"
-
-# Fraction of a claim's significant terms that must appear in an evidence text
-# for it to count as supporting the claim. Deliberately conservative.
-_SUPPORT_TERM_THRESHOLD: float = 0.5
-# A corpus passage whose retrieval score clears this bar is treated as relevant
-# support even if lexical overlap is thin (the retriever already judged it).
-_CORPUS_SCORE_THRESHOLD: float = 0.35
 # Shortest text (chars) accepted as a candidate claim during extraction.
 _MIN_CLAIM_LEN: int = 20
 
@@ -335,18 +326,8 @@ def significant_terms(text: str) -> set[str]:
     (:data:`_STOPWORDS`) are dropped so claim/evidence comparison is driven by
     meaningful terms.
     """
-    tokens = re.split(r"[^a-z0-9]+", str(text or "").lower())
-    return {t for t in tokens if len(t) >= 3 and t not in _STOPWORDS}
-
-
-def _support_fraction(claim_terms: set[str], evidence_text: str) -> float:
-    """Fraction of ``claim_terms`` that also appear in ``evidence_text``."""
-    if not claim_terms:
-        return 0.0
-    evidence = significant_terms(evidence_text)
-    if not evidence:
-        return 0.0
-    return len(claim_terms & evidence) / len(claim_terms)
+    tokens = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", str(text or "")).casefold())
+    return {term for term in tokens if (len(term) >= 3 or term.isdecimal()) and term not in _STOPWORDS}
 
 
 def extract_claims(
@@ -394,73 +375,6 @@ def extract_claims(
     return claims
 
 
-def verify_claim(
-    claim: str,
-    sources: list[dict[str, Any]] | None,
-    corpus_hits: list[dict[str, Any]] | None = None,
-    corpus_searched: bool = False,
-    threshold: float = _SUPPORT_TERM_THRESHOLD,
-) -> dict[str, Any]:
-    """Decide whether ``claim`` is grounded in the gathered evidence.
-
-    Pure decision logic — the network/retrieval is the caller's job. Checks the
-    claim's significant terms against every accumulated source (title + snippet)
-    and against any ``corpus_hits`` (ingested-passage content, or a strong
-    retrieval score). See :data:`CLAIM_STATUS_SUPPORTED` etc. for the verdict
-    semantics.
-
-    Args:
-        claim: The claim text to check.
-        sources: Accumulated deduped source records (``id``/``title``/``snippet``).
-        corpus_hits: Grounded-retrieval results for this claim, each a dict that
-            may carry ``source_id``/``url``, ``content`` and ``score``.
-        corpus_searched: ``True`` when a grounded corpus was actually queried
-            for this claim (distinguishes ``unsupported`` from ``uncertain``).
-        threshold: Minimum claim-term overlap fraction to count as support.
-
-    Returns:
-        ``{"claim", "status", "source_ids"}`` — ``source_ids`` lists the ids of
-        the supporting evidence (empty unless ``status == "supported"``).
-    """
-    claim_terms = significant_terms(claim)
-    supporting: list[str] = []
-
-    for src in sources or []:
-        if not isinstance(src, dict):
-            continue
-        sid = str(src.get("id") or "")
-        if not sid:
-            continue
-        text = f"{src.get('title', '')} {src.get('snippet', '')}"
-        if _support_fraction(claim_terms, text) >= threshold and sid not in supporting:
-            supporting.append(sid)
-
-    for hit in corpus_hits or []:
-        if not isinstance(hit, dict):
-            continue
-        sid = str(hit.get("source_id") or hit.get("url") or "")
-        if not sid:
-            continue
-        try:
-            score = float(hit.get("score") or 0.0)
-        except (TypeError, ValueError):
-            score = 0.0
-        relevant = (
-            score >= _CORPUS_SCORE_THRESHOLD
-            or _support_fraction(claim_terms, hit.get("content", "")) >= threshold
-        )
-        if relevant and sid not in supporting:
-            supporting.append(sid)
-
-    if supporting:
-        status = CLAIM_STATUS_SUPPORTED
-    elif corpus_searched:
-        status = CLAIM_STATUS_UNSUPPORTED
-    else:
-        status = CLAIM_STATUS_UNCERTAIN
-    return {"claim": str(claim), "status": status, "source_ids": supporting}
-
-
 def verifications_from_tool_result(tool_name: str, result: Any) -> list[dict[str, Any]] | None:
     """Extract a verification list from a ``research_verify`` tool result.
 
@@ -477,6 +391,17 @@ def verifications_from_tool_result(tool_name: str, result: Any) -> list[dict[str
     if not isinstance(entries, list):
         return None
     return [e for e in entries if isinstance(e, dict)]
+
+
+def merge_verifications(previous: list[dict], current: list[dict]) -> list[dict]:
+    """Keep the latest assessment of each claim across multiple tool calls."""
+    entries = {}
+    for entry in (*previous, *current):
+        if isinstance(entry, dict) and isinstance(entry.get("claim"), str) and entry["claim"].strip():
+            key = entry["claim"].strip()
+            entries.pop(key, None)
+            entries[key] = entry
+    return list(entries.values())[-100:]
 
 
 # --------------------------------------------------------------------------
@@ -517,6 +442,8 @@ def render_research_report(state: dict[str, Any] | None, accessed: str = "") -> 
     sources = [s for s in (state.get("sources") or []) if isinstance(s, dict)]
     verifications = [v for v in (state.get("verifications") or []) if isinstance(v, dict)]
     open_questions = [str(q) for q in (state.get("open_questions") or []) if str(q).strip()]
+    receipt = state.get("evidence_receipt")
+    claim_digests = set(receipt["claim_digests"]) if receipt is not None else set()
 
     citations = render_citations(sources, accessed=str(accessed or "").strip())
     # Map a source id → its 1-based citation number so the verification table
@@ -544,15 +471,46 @@ def render_research_report(state: dict[str, Any] | None, accessed: str = "") -> 
 
     if verifications:
         lines += ["", "## Claim Verification", ""]
-        lines += ["| Claim | Status | Sources |", "| --- | --- | --- |"]
-        for entry in verifications:
+        if claim_digests:
+            from wairu.sessions.research_receipt import observation_digest
+
+        lines += (["| Claim | Status | Sources | Evidence SHA-256 |", "| --- | --- | --- | --- |"] if claim_digests else
+                  ["| Claim | Status | Sources |", "| --- | --- | --- |"])
+        evidence_rows = []
+        for number, entry in enumerate(verifications, 1):
             claim = _md_cell(entry.get("claim", ""))
-            status = _md_cell(entry.get("status", CLAIM_STATUS_UNCERTAIN))
+            status = _md_cell(entry.get("status", "insufficient"))
             refs = []
             for sid in entry.get("source_ids") or []:
                 num = id_to_num.get(str(sid))
                 refs.append(f"[{num}]" if num else _md_cell(str(sid)))
-            lines.append(f"| {claim} | {status} | {', '.join(refs) if refs else '—'} |")
+            row = f"| {claim} | {status} | {', '.join(refs) if refs else '—'} |"
+            if claim_digests:
+                digest = observation_digest(str(entry.get("claim") or ""))
+                row += f" `{digest}` |" if digest in claim_digests else " — |"
+            lines.append(row)
+            for evidence in entry.get("evidence") or ():
+                sid = evidence["source_id"]
+                source = f"[{id_to_num[sid]}]" if sid in id_to_num else _md_cell(sid)
+                start, end = evidence["char_span"]
+                coordinate = "captured text" if evidence["source_kind"] == "web_capture" else "indexed passage"
+                pages = evidence.get("pages")
+                locator = f"{coordinate} characters [{start}, {end})"
+                if pages:
+                    locator += f", pp. {pages[0]}-{pages[1]}"
+                locator += f", SHA-256 `{evidence['revision_sha256']}`"
+                quote = re.sub(r"([\\`*_[\]{}()#!|~])", r"\\\1", html.escape(evidence["quote"]))
+                evidence_rows.append(
+                    f"| {number} | {evidence['relation']} | {source} · {locator} | {' '.join(quote.splitlines())} |"
+                )
+        if evidence_rows:
+            lines += ["", "### Quoted Evidence", "",
+                      "| Claim row | Assessment | Source span | Quote |", "| --- | --- | --- | --- |", *evidence_rows]
+
+    if receipt is not None:
+        lines += ["", "## Imported Document Evidence", "",
+                  f"Receipt SHA-256 `{receipt['sha256']}`.",
+                  f"Saved {receipt['count']} passage observations. Omitted {receipt['omitted']}."]
 
     if open_questions:
         lines += ["", "## Open Questions", ""]
@@ -570,9 +528,6 @@ def render_research_report(state: dict[str, Any] | None, accessed: str = "") -> 
 
 
 __all__ = [
-    "CLAIM_STATUS_SUPPORTED",
-    "CLAIM_STATUS_UNCERTAIN",
-    "CLAIM_STATUS_UNSUPPORTED",
     "RESEARCH_STATE_DEFAULTS",
     "extract_claims",
     "make_source",
@@ -583,5 +538,4 @@ __all__ = [
     "significant_terms",
     "sources_from_tool_result",
     "verifications_from_tool_result",
-    "verify_claim",
 ]

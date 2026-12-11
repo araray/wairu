@@ -18,6 +18,7 @@ pytest.importorskip("grimoire")
 PACK = Path(__file__).resolve().parents[2] / "src" / "wairu" / "prompts"
 
 SPELL_IDS = {
+    "research/claim_verification",
     "research/query_decomposition",
     "research/source_evaluation",
     "research/finding_synthesis",
@@ -26,6 +27,7 @@ SPELL_IDS = {
 }
 
 SAMPLE_VARIABLES = {
+    "research/claim_verification": {},
     "research/query_decomposition": {"topic": "Compare DPO and PPO for RLHF"},
     "research/source_evaluation": {"question": "Is DPO more stable?", "source": "Blog X (2026)"},
     "research/finding_synthesis": {"topic": "DPO vs PPO", "findings": "- DPO simpler [1]"},

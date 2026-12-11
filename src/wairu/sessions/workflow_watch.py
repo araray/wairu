@@ -1,0 +1,212 @@
+"""Follow workflow steps and the native traces of their verified child calls."""
+
+import json
+from datetime import datetime, timedelta
+from time import sleep
+
+from wairu.host.job_access import plain_output
+from wairu.sessions.council_trace_watch import CouncilTraceWatch
+from wairu.sessions.council_watch import format_council_watch, read_council_watch
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.swarm_parent import workflow_parent_start
+from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
+from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
+from wairu.sessions.trace_catalog import workflow_model_captures_in
+from wairu.sessions.workflow_council_binding import council_workflow_receipts
+from wairu.sessions.workflow_model_observation import (
+    format_workflow_model_activity,
+    workflow_model_activity_in,
+    workflow_model_scope_in,
+)
+from wairu.sessions.workflow_model_trace_watch import WorkflowModelTraceWatch
+from wairu.sessions.workflow_plan import ASK, COUNCIL, REVIEW
+from wairu.sessions.workflow_views import observed_workflow
+from wairu.sessions.workflows import ACTIVE_STATES
+
+_SCHEMA = "wairu.workflow.watch.v1"
+_CHILD_OPENINGS = {COUNCIL: ("council", "council.opened"), REVIEW: ("swarm", "batch.opened")}
+_TIME_MARKS = {
+    "step.approval_requested": "approval_requested_at",
+    "step.decided": "approval_decided_at",
+    "step.started": "started_at",
+    "step.finished": "finished_at",
+}
+
+
+def _step_times(db, run, through):
+    times = {}
+    for row in db.execute("""
+        SELECT kind, at, json_extract(body,'$.step') AS step FROM events
+        WHERE stream=? AND seq<=? AND kind IN ('step.approval_requested','step.decided','step.started','step.finished')
+        ORDER BY seq
+    """, (run, through)):
+        times.setdefault(row["step"], {})[_TIME_MARKS[row["kind"]]] = row["at"]
+    for marks in times.values():
+        for start, end, label in (
+            ("approval_requested_at", "approval_decided_at", "approval_wait_ms"),
+            ("started_at", "finished_at", "step_wall_ms"),
+        ):
+            if start in marks and end in marks:
+                duration = datetime.fromisoformat(marks[end]) - datetime.fromisoformat(marks[start])
+                if duration >= timedelta(0):
+                    marks[label] = duration // timedelta(milliseconds=1)
+    return times
+
+
+def _child_binding(db, store, run, step, tool, child):
+    category, kind = _CHILD_OPENINGS[tool]
+    parent = f"workflow-{run}"
+    row = db.execute("""
+        SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=? AND e.kind=?
+    """, (child, store.workspace, parent, category, kind)).fetchone()
+    if row is None:
+        return None
+    writer = JournalWriter(store.journal, store.workspace, parent, category, child)
+    opened = json.loads(row["body"])
+    if category == "council":
+        binding = council_workflow_receipts(db, writer, opened)
+        owner, node, start = binding["run"], binding["step"], binding["started_sequence"]
+    else:
+        binding = workflow_parent_start(db, writer, opened["parent_effect"], opened)
+        owner, node, start = binding["run_id"], binding["step"], binding["start_sequence"]
+    if (owner, node) != (run, step):
+        raise ValueError("Native child belongs to another workflow step")
+    return {"kind": category, "id": child, "approval_sequence": binding["approval_sequence"],
+            "start_sequence": start}
+
+
+def _snapshot(store, run_id, step, *, recorded_captures=False):
+    run = observed_workflow(store, run_id)
+    records = run["steps"]
+    if step is not None and step not in records:
+        raise ValueError("Choose an admitted workflow step or mapped child")
+    tools = {spec["id"]: spec["tool"] for spec in run["plan"]["steps"]}
+    steps, model_captures = [], []
+    with store.journal.transaction() as db:
+        db.execute("BEGIN")
+        times = _step_times(db, run_id, run["through_seq"])
+        for sid, record in records.items():
+            parent = record.get("map_step") or record.get("program_step")
+            if step is not None and step not in (sid, parent):
+                continue
+            tool = record.get("program_tool") or tools[parent or sid]
+            row = {"step": sid, "tool": tool, "state": record["state"], **times.get(sid, {})}
+            if parent:
+                row["parent_step"] = parent
+            if row["state"] == "awaiting_approval":
+                row.update(approval=record["approval"])
+                if "approval_expires_at" in record:
+                    row["approval_expires_at"] = record["approval_expires_at"]
+            if tool == ASK and "started_at" in row:
+                scope = workflow_model_scope_in(db, store.workspace, run_id, sid, record, run["through_seq"])
+                if scope is not None:
+                    if activity := workflow_model_activity_in(db, scope, record):
+                        row["model_activity"] = activity
+                    if recorded_captures:
+                        model_captures.extend(reversed(workflow_model_captures_in(db, store.workspace, scope)))
+            if tool in _CHILD_OPENINGS and (child := record.get("call_id")) is not None:
+                try:
+                    binding = _child_binding(db, store, run_id, sid, tool, child)
+                except (KeyError, TypeError, ValueError):
+                    row["child_state"] = "unavailable"
+                else:
+                    if binding is not None and binding["start_sequence"] <= run["through_seq"]:
+                        row["child"] = binding
+            steps.append(row)
+    snapshot = {"schema": _SCHEMA, "type": "watch.workflow", "workflow_id": run_id,
+                "state": run["state"], "through_seq": run["through_seq"],
+                "coordinator_active": store._writer(run_id).claimed(), "steps": steps,
+                **({"scheduled": True} if "schedule" in run else {})}
+    return snapshot, model_captures
+
+
+def watch_workflow(store, run_id, emit, *, step=None, once=False, recorded_captures=False):
+    """Observe a run from admission to settlement without claiming its lease."""
+    previous = None
+    feeds = {}
+    journal, workspace = store.journal, store.workspace
+
+    def emit_model_trace(scope, record):
+        emit({**record, "schema": _SCHEMA, "workflow_id": run_id, "workflow_step": scope["step"],
+              "call_id": scope["call_id"], "approval_sequence": scope["approval_sequence"], "child_kind": "model"})
+
+    models = WorkflowModelTraceWatch(emit_model_trace) if recorded_captures else None
+    while True:
+        snapshot, model_captures = _snapshot(store, run_id, step, recorded_captures=recorded_captures)
+        sources = []
+        for row in snapshot["steps"]:
+            if (child := row.get("child")) is None:
+                continue
+            ident = child["id"]
+            if child["kind"] == "council":
+                if recorded_captures:
+                    if ident not in feeds:
+                        feeds[ident] = CouncilTraceWatch(journal, workspace, ident)
+                    feeds[ident].read(fixed=once)
+                child["activity"], entries = read_council_watch(journal, workspace, ident)
+            else:
+                child["activity"] = swarm_watch_snapshot(journal, workspace, ident)
+                entries = None
+            sources.append((row["step"], child, entries))
+        if snapshot != previous:
+            emit(snapshot)
+        terminal = snapshot["state"] not in ACTIVE_STATES
+        active_trace = models.poll(model_captures, drain=once or terminal) if models is not None else False
+        if recorded_captures:
+            for sid, child, entries in sources:
+                ident = child["id"]
+
+                def emit_trace(record, sid=sid, kind=child["kind"], ident=ident):
+                    emit({**record, "schema": _SCHEMA, "workflow_id": run_id, "workflow_step": sid,
+                          "child_kind": kind, "child_id": ident})
+
+                if child["kind"] == "council":
+                    feed = feeds[ident]
+                    feed.publish(entries, emit_trace)
+                    while (once or terminal) and feed.backlog:
+                        feed.read(fixed=once)
+                        _, entries = read_council_watch(journal, workspace, ident)
+                        feed.publish(entries, emit_trace)
+                    active_trace |= feed.active
+                else:
+                    if ident not in feeds:
+                        feeds[ident] = SwarmTraceWatch(journal, workspace, ident, (), emit_trace)
+                    active_trace |= feeds[ident].poll(drain=once or terminal)
+        if once or (terminal and not active_trace):
+            return
+        previous = snapshot
+        sleep(1)
+
+
+def format_workflow_watch(record):
+    from wairu.cli.turn_trace_watch import format_trace_watch
+
+    if record["type"] != "watch.workflow":
+        location = record["workflow_step"]
+        if record["child_kind"] == "swarm":
+            location += f" · Member {record['member']} · g{record['generation']}"
+        elif "participant" in record:
+            participant = f"Seat {record['seat']}" if record["participant"] == "seat" else "Facilitator"
+            location += f" · Round {record['round']} · {participant}"
+        line = f"{location} · {format_trace_watch(record)}"
+        if record["type"] == "watch.trace_state" and "path" in record:
+            line += f" · {record['path']}"
+        return plain_output(line)
+    coordinator = "coordinator active" if record["coordinator_active"] else "coordinator idle"
+    lines = [f"Workflow {record['workflow_id']} · {record['state'].replace('_', ' ')} · {coordinator}"
+             f" · through #{record['through_seq']}"]
+    for row in record["steps"]:
+        parts = [f"  {row['step']}", row["tool"], row["state"].replace("_", " ")]
+        for key, label in (("approval_wait_ms", "approval wait"), ("step_wall_ms", "step wall time")):
+            if key in row:
+                parts.append(f"{label} {row[key]:,} ms")
+        if row.get("child_state") == "unavailable":
+            parts.append("child unavailable")
+        lines.append(" · ".join(parts))
+        if activity := row.get("model_activity"):
+            lines.extend("    " + line for line in format_workflow_model_activity(activity))
+        if child := row.get("child"):
+            formatter = format_council_watch if child["kind"] == "council" else format_swarm_watch
+            lines.extend("    " + line for line in formatter(child["activity"]).splitlines())
+    return plain_output("\n".join(lines))

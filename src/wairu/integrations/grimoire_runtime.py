@@ -29,15 +29,19 @@ unchanged (broken environment, not a config issue).
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.exceptions import ConfigurationError
 from wairu.sessions import signals
+
+if TYPE_CHECKING:
+    from grimoire.models import SkillDoc
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +84,11 @@ class RequiredSpell:
 #: gates the bundled ``wairu-core`` pack on the same manifest.
 REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
     RequiredSpell("wairu/headless/system"),
+    RequiredSpell("wairu/tools/native_guidance"),
+    RequiredSpell("wairu/headless/response_schema", {"schema": '{"type":"object"}'}),
+    RequiredSpell("wairu/headless/response_repair"),
+    RequiredSpell("wairu/council/independent_review"),
+    RequiredSpell("wairu/council/facilitate"),
     RequiredSpell("wairu/repl/system"),
     RequiredSpell("wairu/fly/system", dict(TOKEN_VARS)),
     RequiredSpell(
@@ -93,10 +102,24 @@ REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
         },
     ),
     RequiredSpell("wairu/fly/continuation_tool_results", dict(TOKEN_VARS)),
-    RequiredSpell("wairu/fly/retry_tools_approved", {"approved_tools": "run_command"}),
+    RequiredSpell("wairu/fly/retry_tools_approved", {
+        "approved_tools": '[{"name":"run_command","arguments":{"command":"pwd"}}]',
+    }),
     RequiredSpell("wairu/turn/continuation_direct_answer"),
     RequiredSpell("wairu/subagents/worker_system", dict(TOKEN_VARS)),
+    RequiredSpell("wairu/subagents/post_edit_evidence"),
     RequiredSpell("wairu/subagents/continuation", dict(TOKEN_VARS)),
+    RequiredSpell("wairu/subagents/continue_after_tool_limit", {
+        "continuation": "Continue the unfinished review.", "assignment": "Review the schema.",
+    }),
+    RequiredSpell("wairu/subagents/peer_assignment", {
+        "member": "1", "generation": "1", "positions": "2", "assignment": "Review the schema."
+    }),
+    RequiredSpell("wairu/subagents/guarded_peer_assignment", {
+        "member": "1", "positions": "2", "assignment": "Review the schema.",
+    }),
+    RequiredSpell("wairu/subagents/peer_observation", {"envelope": '{"member":2,"observation":"File checked"}'}),
+    RequiredSpell("wairu/subagents/cross_peer_assignment", {"worker": "reviewer", "assignment": "Review"}),
     RequiredSpell(
         "wairu/solvers/premature_complete",
         {**TOKEN_VARS, "progress_pct": "10", "next_step_block": ""},
@@ -153,6 +176,25 @@ class GrimoireRuntime:
         """Name of the configured user overlay layer (``None`` = bundled only)."""
         return self._user_layer
 
+    def skilldocs(self) -> list[tuple[SkillDoc, str]]:
+        """Read knowledge and its provenance from one composed repository view."""
+        repo = self._grimoire.repo
+        resolve_layer = getattr(repo, "resolve_layer", None)
+        return [
+            (document, resolve_layer(document.id, "skilldoc") if resolve_layer else repo.manifest.name)
+            for document in repo.list_skilldocs()
+        ]
+
+    def llmcore_options(self) -> dict[str, Any]:
+        """Carry the host's review-role dependency check into llmcore startup."""
+        options = {"grimoire_instance": self.grimoire}
+        if self.user_layer is not None:
+            from llmcore.api import LLMCore
+
+            if "defer_grimoire_rune_requirement" in inspect.signature(LLMCore.create).parameters:
+                options["defer_grimoire_rune_requirement"] = self.defers_rune_requirement
+        return options
+
     def resolve_spell_id(self, spell_id: str) -> str:
         """Apply the ``[wairu.grimoire] prompt_map`` override for ``spell_id``."""
         return self._prompt_map.get(spell_id, spell_id)
@@ -192,6 +234,18 @@ class GrimoireRuntime:
         """
         resolved = self.resolve_spell_id(spell_id)
         conjured = self._grimoire.conjure_spell(resolved, variables=dict(variables))
+        return self._system_text(resolved, conjured)
+
+    def capture_spell(self, spell_id: str, *, system: bool = False, **variables: Any) -> dict[str, Any]:
+        """Return one rendered spell and its source revision from the same render."""
+        resolved = self.resolve_spell_id(spell_id)
+        conjured = self._grimoire.conjure_spell(resolved, variables=dict(variables))
+        text = self._system_text(resolved, conjured) if system else "\n\n".join(block.content for block in conjured.blocks)
+        provenance = conjured.provenance
+        return {"spell": resolved, "layer": self._layer_hint(resolved),
+                "source_revision": provenance.spell_hash if provenance is not None else None, "text": text}
+
+    def _system_text(self, resolved: str, conjured: Any) -> str:
         bad_roles = sorted(
             {
                 str(getattr(block.role, "value", block.role))
@@ -260,12 +314,25 @@ class GrimoireRuntime:
             for diagnostic in getattr(result, "diagnostics", [])
             if str(getattr(diagnostic, "severity", "")).lower().endswith("error")
         ]
+        errors = [error for error in errors if not self.defers_rune_requirement(layer_name, error)]
         if errors:
             raise ConfigurationError(
                 f"Grimoire layer {layer_name!r} has {len(errors)} validation "
                 f"error(s); first: {errors[0]}",
                 config_key="wairu.grimoire.user_repo_path",
             )
+
+    def defers_rune_requirement(self, layer_name: str, diagnostic) -> bool:
+        """Resolve review dependencies against the scoped worker tools at admission."""
+        from wairu.sessions.swarm_roles import WORKER_ROLE_OUTPUTS
+
+        if layer_name != self.user_layer or getattr(diagnostic, "field", None) != "requires_runes":
+            return False
+        spell = diagnostic.artifact_id
+        if self._layer_hint(spell) != layer_name:
+            return False
+        role = self._grimoire.get_spell(spell).attributes.get("grimoire_role")
+        return isinstance(role, dict) and role.get("schema") == "grimoire.role.v1" and role.get("output") in WORKER_ROLE_OUTPUTS
 
     def add_reload_hook(self, hook: Callable[["GrimoireRuntime"], None]) -> None:
         """Register a callback replayed after every :meth:`reload`.
@@ -306,6 +373,7 @@ def build_grimoire_runtime(
     section: Any,
     *,
     validate: bool = True,
+    overlay_writable: bool = True,
 ) -> GrimoireRuntime:
     """Compose the shared layered Grimoire runtime from ``[wairu.grimoire]``.
 
@@ -327,6 +395,8 @@ def build_grimoire_runtime(
             is treated as ``{}``).
         validate: Run :meth:`GrimoireRuntime.validate_startup` before
             returning (default; tests may skip it).
+        overlay_writable: Allow creating and writing the user layer. Read-only
+            inspectors set this to False.
 
     Returns:
         A ready :class:`GrimoireRuntime`.
@@ -370,7 +440,7 @@ def build_grimoire_runtime(
         (WAIRU_LAYER, get_bundled_prompts_path(), False),
     ]
     if user_repo_path:
-        roots.append((USER_LAYER, Path(user_repo_path).expanduser(), True))
+        roots.append((USER_LAYER, Path(user_repo_path).expanduser(), overlay_writable))
 
     try:
         grimoire = Grimoire.layered(roots, strict=strict, load_strict=True)

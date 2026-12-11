@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Clone Wairu NEXT and its dependencies from GitHub and install them in a venv."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import venv
+from pathlib import Path
+
+BRANCHES = {"confy": "main", "grimoire": "main", "llmcore": "main", "wairu": "feature/wairu-next"}
+
+
+def run(args: list[str], *, capture: bool = False) -> str:
+    result = subprocess.run(args, check=True, encoding="utf-8", stdout=subprocess.PIPE if capture else None)
+    return result.stdout.strip() if capture else ""
+
+
+def checkout(git: list[str], name: str, branch: str, path: Path, *, use_ssh: bool = False) -> None:
+    https = f"https://github.com/araray/{name}.git"
+    ssh = f"git@github.com:araray/{name}.git"
+    url = ssh if use_ssh else https
+    if not path.exists():
+        print(f"Cloning {name} [{branch}]", flush=True)
+        run([*git, "clone", "--single-branch", "--branch", branch, "--", url, str(path)])
+        return
+
+    if not (path / ".git").exists():
+        raise ValueError(f"{path} already exists. Choose a directory for the GitHub checkout.")
+    repo = [*git, "-C", str(path)]
+    # Read the stored URL rather than an effective URL rewritten by Git's insteadOf rules.
+    origin = run([*repo, "config", "--get", "remote.origin.url"], capture=True)
+    if origin.removesuffix(".git") not in (https.removesuffix(".git"), ssh.removesuffix(".git")):
+        raise ValueError(f"{path} has a different origin. Expected {https} or {ssh}.")
+    current = run([*repo, "branch", "--show-current"], capture=True)
+    if current != branch:
+        raise ValueError(f"{path} is on {current or 'a detached HEAD'}. Switch to {branch} or use another directory.")
+
+    print(f"Fetching {name} [{branch}]", flush=True)
+    tracking = f"refs/remotes/origin/{branch}"
+    run([*repo, "fetch", "--no-tags", url, f"refs/heads/{branch}:{tracking}"])
+    run([*repo, "merge", "--ff-only", tracking])
+
+
+def virtualenv_python(path: Path) -> Path:
+    executable = path / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if not executable.is_file():
+        if path.exists() and not (path / "pyvenv.cfg").is_file():
+            raise ValueError(f"{path} already exists. Choose a directory for the virtual environment.")
+        print(f"Creating virtual environment at {path}", flush=True)
+        venv.EnvBuilder(with_pip=True).create(path)
+    if not (path / "pyvenv.cfg").is_file():
+        raise ValueError(f"{path} is missing pyvenv.cfg.")
+    probe = run([str(executable), "-I", "-c",
+                 "import importlib.util, json, sys; "
+                 "print(json.dumps([sys.prefix, list(sys.version_info[:2]), "
+                 "importlib.util.find_spec('pip') is not None]))"], capture=True)
+    prefix, version, has_pip = json.loads(probe)
+    if Path(prefix).resolve() != path.resolve():
+        raise ValueError(f"{executable} does not belong to the requested virtual environment.")
+    if version < [3, 11]:
+        raise ValueError(f"{path} uses Python {version[0]}.{version[1]}. Choose a Python 3.11+ environment.")
+    if not has_pip:
+        run([str(executable), "-I", "-m", "ensurepip", "--upgrade"])
+    return executable
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, nargs="?", default=Path("wairu-next"),
+                        help="Where to keep the four checkouts and .venv (default: ./wairu-next)")
+    for name, branch in BRANCHES.items():
+        parser.add_argument(f"--{name}-branch", default=branch, help=f"GitHub branch (default: {branch})")
+    parser.add_argument("--ssh", action="store_true", help="Use GitHub SSH for the private Wairu repository")
+    parser.add_argument("--llmcore-extras", default="openai",
+                        help="Comma-separated llmcore extras (default: openai, use an empty value for a base install)")
+    args = parser.parse_args()
+
+    if sys.version_info < (3, 11):
+        parser.error("Run this installer with Python 3.11 or newer.")
+    if not (git_executable := shutil.which("git")):
+        parser.error("Install Git and make sure it is on PATH.")
+    git = [git_executable, "-c", "core.longpaths=true"] if os.name == "nt" else [git_executable]
+    directory = args.directory.expanduser().resolve()
+
+    try:
+        branches = {name: getattr(args, f"{name}_branch") for name in BRANCHES}
+        for branch in branches.values():
+            if branch.startswith("-"):
+                raise ValueError(f"Invalid Git branch {branch!r}.")
+            run([*git, "check-ref-format", f"refs/heads/{branch}"])
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, branch in branches.items():
+            checkout(git, name, branch, directory / name, use_ssh=args.ssh and name == "wairu")
+
+        python = virtualenv_python(directory / ".venv")
+        pip = [str(python), "-I", "-m", "pip"]
+        editables = []
+        for name in branches:
+            extras = args.llmcore_extras if name == "llmcore" else ""
+            editables.extend(["-e", f"{directory / name}[{extras}]" if extras else str(directory / name)])
+        run([*pip, "install", *editables])
+        run([*pip, "check"])
+
+        launcher = python.with_name("wairu-next.exe" if os.name == "nt" else "wairu-next")
+        if not launcher.is_file():
+            raise ValueError(f"Wairu did not install its launcher at {launcher}.")
+        print(f"Wairu NEXT launcher: {launcher}")
+        return 0
+    except subprocess.CalledProcessError as error:
+        print(f"Installation stopped after a command returned exit code {error.returncode}.", file=sys.stderr)
+    except (OSError, ValueError) as error:
+        print(f"Installation stopped. {error}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

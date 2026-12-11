@@ -1,0 +1,2371 @@
+"""Exercise journaled interactive Darwin turns at the native write boundary."""
+
+import asyncio
+import json
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from threading import Event
+
+import pytest
+
+from benchmarks import replacement
+from tests.integration.test_recorded_darwin import invoke, profile_for
+from tests.integration.test_repl_route_picker import Script
+from wairu.sessions.trace import inspect_trace
+
+COORDINATION_TERMINAL_TIMEOUT = 120
+
+
+def _capture_post_tool(tmp_path, workspace, profile):
+    recorded = tmp_path / "post-tool-ran"
+    hook = workspace / "post.py"
+    hook.write_text(
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "summary = json.load(sys.stdin)\n"
+        "summary['risk'] = os.environ['WAIRU_TOOL_RISK']\n"
+        f"with Path({str(recorded)!r}).open('a') as file: print(json.dumps(summary), file=file)\n"
+    )
+    with profile.open("a") as stream:
+        stream.write("\n[wairu.hooks]\npost_tool = " + json.dumps([sys.executable, "-B", str(hook)]) + "\n")
+    return recorded
+
+
+def _recorded_darwin_status(workspace, env, profile):
+    [turn] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+    return json.loads(invoke(workspace, env, profile, "turn", "show", turn["id"]).stdout)
+
+
+def test_avui_resumes_recorded_darwin_schema_on_the_original_route(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from wairu.host.client import HostConnectionError, connect_host
+    from wairu.host.protocol import HostError
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.response_schema import ResponseSchema
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("ORIGINAL_DARWIN_EVIDENCE\n")
+    schema = ResponseSchema({"type": "object", "properties": {"finding": {"type": "string"}}, "required": ["finding"]})
+    schema_file = workspace / "answer.schema.json"
+    schema_file.write_text(schema.text)
+    requested, release = Event(), Event()
+    provider = Script()
+    corrections = []
+    value = {"finding": "GOAL_COMPLETE belongs in this value."}
+
+    def drop_reply():
+        requested.set()
+        release.wait(COORDINATION_TERMINAL_TIMEOUT)
+        return None
+
+    def answer(body):
+        context = json.dumps(body["messages"])
+        if "strategic planning agent" in context:
+            return "1. Read the scoped evidence.\n2. Report the finding."
+        if "The previous final answer did not satisfy the JSON Schema" in context:
+            corrections.append(body)
+            assert "ORIGINAL_DARWIN_EVIDENCE" in context and "CHANGED_AFTER_READ" not in context
+            assert not body.get("tools") and body.get("response_format") == schema.native_repair_format()
+            return drop_reply if len(corrections) == 1 else json.dumps(value)
+        assert "validates against the following JSON Schema" in context
+        if "ORIGINAL_DARWIN_EVIDENCE" not in context:
+            return "read", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+        return 'Final Answer: {"finding": 7}'
+
+    provider.answer = answer
+    cut = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+base = DarwinRecording.checkpoint
+async def checkpoint(self, *, extra, **kwargs):
+    await base(self, extra=extra, **kwargs)
+    if os.environ['WAIRU_TEST_CUT'] in extra:
+        os._exit(72)
+DarwinRecording.checkpoint = checkpoint
+main()
+"""
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        settings = profile.read_text().replace('default_provider="deepseek"', 'default_provider="schema-peer"')
+        settings = settings.replace('[providers.deepseek]',
+                                    '[providers.schema-peer]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536')
+        settings = settings.replace('tool_loop="coding"', 'tool_loop="coding"\ninteractive_native_response_repair=true')
+        profile.write_text(settings + "repl_record_turns = true\nrepl_max_model_attempts = 8\n")
+        flags = ["--config", str(profile), "run", "--engine", "darwin", "--session", "schema-owner", "--tui-backend", "avui"]
+        start = [sys.executable, "-B", "-c", cut, *flags, "--response-schema", str(schema_file)]
+        with Peer(start, {**env, "WAIRU_TEST_CUT": "response_repair"}, workspace, 120, tmp_path / "opening.log") as owner:
+            owner.terminal(b"Enter sends")
+            owner.send(b"Read the evidence and report a typed finding.\r")
+            assert owner.process.wait(timeout=70) == 72
+        assert corrections == [] and len(provider.requests) == 3
+        schema_file.unlink()
+        (workspace / "evidence.txt").write_text("CHANGED_AFTER_READ\n")
+        profile.write_text(profile.read_text().replace("interactive_native_response_repair=true",
+                                                      "interactive_native_response_repair=false"))
+
+        try:
+            with Peer([str(entry), *flags], env, workspace, 120, tmp_path / "unconfirmed.log") as owner:
+                owner.terminal(b"Enter sends")
+                owner.send(b"/recovery\r")
+                owner.terminal(b"Saved native JSON Schema correction")
+                owner.send(b"/resume-turn\r")
+                assert requested.wait(timeout=65)
+                owner.kill()
+        finally:
+            release.set()
+        with Peer([sys.executable, "-B", "-c", cut, *flags], {**env, "WAIRU_TEST_CUT": "structured_outcome"},
+                  workspace, 120, tmp_path / "retried.log") as owner:
+            owner.terminal(b"Enter sends")
+            owner.send(b"/resume-turn\r")
+            owner.terminal(b"Darwin model attempt 4 is unconfirmed")
+            assert len(corrections) == 1
+            owner.send(b"/resume-turn --retry-provider-at 4\r")
+            assert owner.process.wait(timeout=65) == 72
+        assert len(corrections) == 2 and corrections[0] == corrections[1] and not provider.failures
+
+    with Peer([str(entry), *flags], env, workspace, 120, tmp_path / "offline.log") as owner:
+        owner.terminal(b"Enter sends")
+        owner.send(b"/resume-turn\r")
+        owner.terminal(b"GOAL_COMPLETE belongs in this value.")
+        owner.send(b"/quit\r")
+        assert owner.process.wait(timeout=16) == 0
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    [turn] = journal.streams(str(workspace), "darwin-interactive")
+    recording = find_darwin_recording(turn["id"], journal=journal, workspace=str(workspace), include_interactive=True)
+    recording.load()
+    assert recording.completed["structured_response"] == value
+    assert recording.completed["response_validation"] == {"status": "valid", "repair_attempts": 1, "schema_sha256": schema.digest}
+    assert len(recording.completed["tool_calls"]) == 1 and recording.completed["usage"]["model_attempts"] == 5
+
+    async def read_saved():
+        command = (str(entry), "host")
+        turn, closing = recording.writer.id, recording.writer.tail
+        async with connect_host(workspace, command=command, env=env, read_only=True, request_timeout=45) as client:
+            assert client.hello["transcript_darwin"] == 1
+            prefix = await client.turn_transcript_snapshot(turn, through=closing - 1)
+            assert prefix["turn_state"] == "open" and prefix["through_seq"] == closing - 1
+            assert [row["kind"] for row in prefix["records"]] == ["turn.opened"]
+            assert await client.transcript_window(turn, limit=1) == {
+                "turn_id": turn, "after": closing - 1, "through": closing, "pending_approvals": [],
+            }
+            pages = [page async for page in client.transcript_pages(turn, limit=1, follow=True)]
+            opened, answer = [row for page in pages for row in page["records"]]
+            assert opened["text"] == "Read the evidence and report a typed finding."
+            assert pages[-1]["turn_state"] == "closed" and answer["seq"] == closing
+            assert answer["engine"] == "darwin" and json.loads(answer["text"]) == value
+            assert all("ORIGINAL_DARWIN_EVIDENCE" not in json.dumps(page) for page in pages)
+            _, data = await client.transcript_text_range(turn, closing, limit=21, expected=answer)
+            assert data == answer["text"].encode()[:21]
+            result = await client.read_structured_response(turn, closing,
+                                                          expected_schema_sha256=schema.digest)
+            assert result == {"structured_response": value, "response_validation": recording.completed["response_validation"]}
+            with pytest.raises(HostConnectionError, match="differs from the expected schema"):
+                await client.read_structured_response(recording.writer.id, recording.writer.tail,
+                                                      expected_schema_sha256="0" * 64)
+            with pytest.raises(HostError, match="No settled structured response"):
+                await client.read_structured_response(recording.writer.id, recording.writer.tail - 1)
+        async with connect_host(tmp_path, command=command, env=env, read_only=True, request_timeout=45) as other:
+            with pytest.raises(HostError, match="No settled structured response"):
+                await other.read_structured_response(recording.writer.id, recording.writer.tail)
+            with pytest.raises(HostError, match="Unknown stream"):
+                await other.transcript_text_range(turn, closing)
+
+    asyncio.run(read_saved())
+
+
+@pytest.mark.parametrize("terminal", ["avui", "classic"])
+def test_terminal_schema_command_publishes_only_valid_darwin_json(tmp_path, monkeypatch, terminal):
+    if terminal == "avui":
+        pytest.importorskip("avui")
+    from wairu.host.client import connect_host
+    from wairu.repl.transcript import recorded_darwin_rows
+    from wairu.sessions.darwin_dialogue import read_dialogue
+    from wairu.sessions.journal import SessionJournal
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    schema_file = workspace / "answer.schema.json"
+    schema_file.write_text('{"type":"object","properties":{"finding":{"type":"string"}},"required":["finding"]}')
+    provider = Script()
+
+    def answer(body):
+        context = json.dumps(body["messages"])
+        if "strategic planning agent" in context:
+            return "1. Answer the fixture."
+        if "The previous final answer did not satisfy the JSON Schema" in context:
+            assert not body.get("tools")
+            return "PRIVATE_INVALID_CORRECTION"
+        if "Provide a deliberately invalid example" in context:
+            return 'Final Answer: {"finding": 7, "marker":"PRIVATE_INVALID_DRAFT"}'
+        return 'Final Answer: {"finding":"Literal GOAL_COMPLETE in the answer"}'
+
+    provider.answer = answer
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(profile.read_text() + "repl_record_turns = true\n")
+        backend = ["--tui-backend", "avui"] if terminal == "avui" else ["--no-tui"]
+        ready = b"Enter sends" if terminal == "avui" else b"wairu [schema-command]>"
+        flags = ["--config", str(profile), "run", "--engine", "darwin", "--session", "schema-command", *backend]
+        with Peer([str(entry), *flags], env, workspace, 120, tmp_path / "schema.log") as owner:
+            owner.terminal(ready)
+            owner.send(f"/schema {shlex.quote(str(schema_file))}\r".encode())
+            owner.terminal(b"for new turns")
+            owner.send(b"Provide a valid structured finding.\r")
+            owner.terminal(b"Literal GOAL_COMPLETE in the answer")
+            owner.send(b"Provide a deliberately invalid example.\r")
+            owner.terminal(b"The model did not produce a valid structured response")
+            owner.send(b"/schema off\r")
+            owner.terminal(b"Response schema off for new turns")
+            owner.send(b"/quit\r")
+            assert owner.process.wait(timeout=16) == 0
+    assert b"PRIVATE_INVALID" not in (tmp_path / "schema.log").read_bytes() and not provider.failures
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    settled = read_dialogue(journal, str(workspace), "schema-command", limit=3)
+    assert len(settled) == 1 and "Literal GOAL_COMPLETE" in settled[0]["response"]
+    display = read_dialogue(journal, str(workspace), "schema-command", limit=3, include_darwin_diagnostics=True)
+    failed, _ = display
+    diagnostic = list(recorded_darwin_rows([failed]))[-1]
+    assert diagnostic["kind"] == "diagnostic" and "invalid json" in diagnostic["content"]
+
+    async def read_failure():
+        async with connect_host(workspace, command=(str(entry), "host"), env=env, read_only=True, request_timeout=45) as client:
+            result = await client.read_structured_response(failed["turn_id"], failed["sequence"])
+            assert result.keys() == {"response_validation"} and result["response_validation"]["reason"] == "invalid_json"
+            _, data = await client.transcript_text_range(failed["turn_id"], failed["sequence"])
+            assert data.startswith(b"The model did not produce a valid structured response")
+            assert b"PRIVATE_INVALID" not in data
+
+    asyncio.run(read_failure())
+
+
+@pytest.mark.parametrize("cut", [
+    "live", "one-turn", "decision", "review", "parent", "partial", "seal", "worker-failure", "failed-post-hook",
+    "failed-skip-hook", "structured-decision",
+])
+def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
+    pytest.importorskip("avui")
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.darwin_shared_review import read_shared_review
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+    from wairu.sessions.swarm_usage import read_conversation_swarm_usage
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    values = {"alpha.txt": "READ-ALPHA-913", "beta.txt": "READ-BETA-438"}
+    for path, value in values.items():
+        (workspace / path).write_text(value + "\n")
+    provider = Script()
+    prompt = "Delegate the two independent checks and report the results."
+    structured = cut == "structured-decision"
+    if structured:
+        cut = "decision"
+    skipping = cut == "failed-skip-hook"
+    with_hook = cut in {"failed-post-hook", "failed-skip-hook"}
+    failed_worker = cut == "worker-failure" or with_hook
+    final = "One worker failed and the other read was verified." if failed_worker else "Both delegated reads were verified."
+    assignment = "Inspect the assigned file "
+    worker_calls = {path: 0 for path in values}
+    workers_started = Event()
+    proposed = False
+    verified = False
+    phases = []
+
+    def answer(body):
+        nonlocal proposed, verified
+        messages = body["messages"]
+        text = json.dumps(messages)
+        names = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if "strategic planning agent" in text:
+            phases.append("plan")
+            return "1. Assign the review.\n2. Report the result."
+        if any(message["role"] == "user" and prompt in message["content"] for message in messages):
+            expected_values = (values["beta.txt"], "Tool 'agent_swarm' reported failure") if failed_worker else values.values()
+            if all(value in text for value in expected_values):
+                if not verified:
+                    phases.append("observe")
+                assert "Executed agent_swarm" in text and "Historical Swarm result" not in text
+                assert ("The operator skipped an interrupted coordination post-tool hook" in text) == skipping
+                if with_hook or cut in {"parent", "partial", "seal"}:
+                    assert "agent_swarm" not in names
+                verified = True
+                if "You are a reflective AI agent" in text:
+                    return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+                return f"Final Answer: {json.dumps(final) if structured else final}"
+            assert not proposed and "agent_swarm" in names
+            proposed = True
+            phases.append("propose")
+            return "delegate-checks", "agent_swarm", {
+                "description": "Review the two files",
+                "prompt_template": assignment + "{{item}}.",
+                "items": list(values),
+            }
+        [path] = [path for path in values if assignment + path in text]
+        assert "agent_swarm" not in names and prompt not in text
+        worker_calls[path] += 1
+        if failed_worker and path == "alpha.txt":
+            return replacement.HttpFailure(400, {"type": "invalid_request_error", "message": "Fixture worker rejection"})
+        if worker_calls[path] == 1:
+            assert "read_file_lines" in names
+            proposal = f"read-{path}", "read_file_lines", {"path": path, "offset": 1, "limit": 1}
+            if cut in {"live", "one-turn"}:
+                if all(worker_calls.values()):
+                    workers_started.set()
+
+                def await_sibling():
+                    assert workers_started.wait(12)
+                    return proposal
+
+                return await_sibling
+            return proposal
+        assert worker_calls[path] == 2
+        feedback = replacement.native_feedback(messages, f"read-{path}")
+        assert values[path] in json.dumps(feedback)
+        assert all(value not in text for candidate, value in values.items() if candidate != path)
+        return f"Verified {values[path]}\nGOAL_COMPLETE"
+
+    provider.answer = answer
+    barrier = tmp_path / "swarm-barrier"
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("repl_record_turns = true\nrepl_max_iterations = 6\nrepl_share_approvals = true\n"
+                         f"[wairu.subagents]\nmax_parallel = {2 if cut in {'live', 'one-turn'} else 1}\n")
+        if with_hook:
+            ran_hook = _capture_post_tool(tmp_path, workspace, profile)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "darwin-swarm"]
+        if structured:
+            schema = tmp_path / "answer.schema.json"
+            schema.write_text('{"type":"string"}')
+            options += ["--response-schema", str(schema)]
+        fault = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+append = JournalWriter.record
+
+async def record(self, command, kind, body, **kwargs):
+    if ({skipping!r} and kind == "darwin.checkpoint" and body.get("pending_tool_hook", 0) is None
+            and body.get("pending_coordination_post_hook", 0) is None):
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    sequence = await append(self, command, kind, body, **kwargs)
+    effect = body.get("darwin_effect") or {{}}
+    proposal = (body.get("pending_native_decision") or {{}}).get("proposal", {{}})
+    if ({cut!r} == "parent" and kind == "darwin.checkpoint" and effect.get("swarm") and effect["state"] == "started"
+            or {cut!r} == "decision" and proposal.get("action", {{}}).get("name") == "agent_swarm"
+            or {cut!r} == "partial" and kind == "member.result" and body["ordinal"] == 1
+            or {cut!r} in ("seal", "failed-post-hook") and kind == "batch.closed" and body.get("coding_result")):
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return sequence
+
+JournalWriter.record = record
+main()
+"""]
+        live = cut in {"live", "one-turn", "worker-failure"}
+        before_approval = cut in {"decision", "review"}
+        with Peer([*(entry if live else fault), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                  tmp_path / "owner.log") as peer:
+            peer.terminal(b"Enter sends")
+            if cut == "one-turn":
+                peer.send(f"/swarm task {prompt}\r".encode())
+            else:
+                peer.send(b"/swarm on\r")
+                peer.terminal(b"Local swarm on.")
+                peer.send(prompt.encode() + b"\r")
+            if cut != "decision":
+                peer.terminal(b"/allow 1")
+                assert not any(worker_calls.values())
+                if cut != "review":
+                    peer.send(b"/allow 1\r")
+            if live:
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            elif cut == "review":
+                peer.kill()
+            else:
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert barrier.is_file()
+                peer.kill()
+        if before_approval:
+            [turn] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            view = read_shared_review(journal, str(workspace), turn["id"])["review"]
+            if cut == "review":
+                assert view["decision"] == "waiting" and view["coordination"]["items"] == list(values)
+            else:
+                assert view is None
+            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"/allow 1")
+                assert not any(worker_calls.values())
+                restored = read_shared_review(journal, str(workspace), turn["id"])["review"]
+                assert restored["tool"] == "agent_swarm" and restored["coordination"]["items"] == list(values)
+                if view is not None:
+                    assert restored == view
+                peer.send(b"/allow 1\r")
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        elif not live:
+            expected = {"parent": [0, 0], "partial": [2, 0], "seal": [2, 2]}
+            if with_hook:
+                assert ran_hook.exists() is skipping
+                assert worker_calls["alpha.txt"] >= 1 and worker_calls["beta.txt"] == 2
+                settled_requests = dict(worker_calls)
+            else:
+                assert list(worker_calls.values()) == expected[cut]
+            with journal.transaction() as db:
+                [row] = db.execute(
+                    """SELECT json_extract(body, '$.darwin_effect.swarm.batch') AS batch
+                       FROM events WHERE kind='darwin.checkpoint'
+                         AND json_extract(body, '$.darwin_effect.state')='started'
+                         AND json_extract(body, '$.darwin_effect.swarm.batch') IS NOT NULL""",
+                ).fetchall()
+            batch = row["batch"]
+            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume.log") as peer:
+                peer.terminal(b"Enter sends")
+                if cut in {"parent", "partial"}:
+                    peer.send(b"/recovery\r")
+                    peer.terminal(f"Swarm batch {batch}".encode())
+                    peer.send(b"/resume-turn\r")
+                    peer.terminal(b"has no sealed result")
+                    assert list(worker_calls.values()) == expected[cut]
+                    generation = " --generation 1" if cut == "partial" else ""
+                    peer.send(f"/swarm recover {batch}{generation}\r".encode())
+                    peer.terminal(values["beta.txt"].encode())
+                peer.send(b"/resume-turn\r")
+                if skipping:
+                    peer.terminal(b"hook for agent_swarm has an unknown outcome")
+                    status = _recorded_darwin_status(workspace, env, profile)
+                    assert status["skippable_post_tool_hook"]["tool"] == "agent_swarm"
+                    cursor = f"{status['turn_id'][:8]}/{status['through_seq']}"
+                    peer.send(f"/recovery skip-hook {cursor} --resume\r".encode())
+                assert peer.terminal(final.encode(), b"/allow 1") == final.encode()
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+
+    assert not provider.failures and proposed and verified
+    assert phases == ["plan", "propose", "observe"]
+    with journal.transaction() as db:
+        [batch] = db.execute("SELECT id FROM streams WHERE category='swarm'").fetchall()
+    batch_id = batch["id"]
+    roster = read_swarm(journal, str(workspace), batch_id)
+    assert roster["coding_result_sealed"]
+    assert [row["state"] for row in roster["members"]] == ["failed" if failed_worker else "completed", "completed"]
+    parent = inspect_swarm_timeline(journal, str(workspace), batch_id)["parent"]
+    assert parent["kind"] == "darwin"
+    recording = find_darwin_recording(parent["turn_id"], include_interactive=True, journal=journal, workspace=str(workspace))
+    recording.load()
+    assert recording.completed["response"] == (json.dumps(final) if structured else final)
+    if structured:
+        assert recording.completed["structured_response"] == final
+        assert recording.completed["response_validation"]["status"] == "valid"
+        assert recording.binds_coordination_at_dispatch
+    assert recording.extra.get("pending_coordination_observation") is None
+    assert recording.extra.get("pending_coordination_post_hook") is None
+    assert recording.native_effects[parent["effect"]]["swarm_id"] == batch_id
+    assert recording.native_effects[parent["effect"]]["state"] == ("failed" if failed_worker else "succeeded")
+    usage = read_conversation_swarm_usage(journal, str(workspace), recording.writer.parent)
+    assert usage["batches"] == 1
+    exact_usage = read_conversation_swarm_usage(
+        journal, str(workspace), recording.writer.parent, turn_id=recording.writer.id,
+    )
+    assert exact_usage["roots"] == [batch_id]
+    assert exact_usage["usage_samples"] == usage["usage_samples"]
+    if failed_worker:
+        assert worker_calls["alpha.txt"] >= 1 and worker_calls["beta.txt"] == 2
+    else:
+        assert list(worker_calls.values()) == [2, 2] and usage["usage_samples"] == 4
+    if with_hook:
+        assert worker_calls == settled_requests
+        [payload] = [json.loads(line) for line in ran_hook.read_text().splitlines()]
+        assert payload["tool"] == "agent_swarm" and payload["success"] is False and payload["risk"] == "high"
+        assert values["beta.txt"] in payload["result"]
+    if skipping:
+        assert recording.status()["last_skipped_post_tool_hook"]["effect"] == parent["effect"]
+
+
+@pytest.mark.parametrize("cut", [
+    "live", "review", "deny", "parent", "seat", "memo", "automatic-memo",
+    "before-post-hook", "during-post-hook", "post-hook", "skip-hook-repl", "skip-hook-cli",
+])
+def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
+    pytest.importorskip("avui")
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.darwin_shared_review import decide_shared_review, read_shared_review
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.spending import BudgetLedger
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+    seats = ("council-analyst", "council-reviewer")
+    reviewed = set()
+    prompt = "Use private Council advice to decide how to store the recovery journal."
+    question = "Which journal format tolerates interrupted writes?"
+    recommendation = "Stable transactional writes."
+    final = "The verified Council recommends SQLite."
+    denied_final = "The Council consultation was denied."
+    close_prompt = "Confirm that the private Council tool is closed."
+    issued = False
+    delivered = False
+    phases = []
+    automatic = cut == "automatic-memo"
+    skipping = cut in {"skip-hook-repl", "skip-hook-cli"}
+    interrupted_hook = skipping or cut == "during-post-hook"
+    with_hook = interrupted_hook or cut in {"before-post-hook", "post-hook"}
+
+    def answer(body):
+        nonlocal issued, delivered
+        messages = json.dumps(body["messages"])
+        if body["model"] in seats:
+            assert question in messages and prompt not in messages
+            assert body["model"] not in reviewed
+            reviewed.add(body["model"])
+            return json.dumps({"choice": "SQLite", "rationale": recommendation,
+                               "strongest_objection": "A new dependency.", "verification": "Test rollback."})
+        if "strategic planning agent" in messages:
+            if close_prompt not in messages:
+                phases.append("plan")
+            return "1. Inspect the admitted advice.\n2. Report the result."
+        names = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if close_prompt in messages:
+            assert "agent_council" not in names and final in messages
+            return "Final Answer: The private Council tool is closed."
+        if cut == "deny" and issued:
+            assert not reviewed
+            assert "denied" in messages.lower()
+            if "You are a reflective AI agent" in messages:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return f"Final Answer: {denied_final}"
+        if recommendation in messages:
+            if not delivered:
+                phases.append("observe")
+            assert "Executed agent_council" in messages and "Historical private Council result" not in messages
+            assert ("The operator skipped an interrupted coordination post-tool hook" in messages) == skipping
+            if cut not in {"live", "review"}:
+                assert "agent_council" not in names
+            delivered = True
+            if "You are a reflective AI agent" in messages:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return f"Final Answer: {final}"
+        assert not issued and "agent_council" in names
+        issued = True
+        phases.append("propose")
+        return "consult-storage", "agent_council", {"question": question, "options": ["SQLite", "JSON"]}
+
+    provider.answer = answer
+    offline_decision = cut in {"review", "deny"}
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(1_000_000, 256)
+        cards = tmp_path / "cards"
+        (cards / "deepseek").mkdir(parents=True)
+        for model in seats:
+            (cards / "deepseek" / f"{model}.json").write_text(json.dumps({
+                "provider": "deepseek", "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
+                "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+            }))
+        with profile.open("a") as stream:
+            stream.write(f"""repl_record_turns = true
+repl_max_iterations = 6
+repl_share_approvals = {str(offline_decision).lower()}
+[model_cards]
+user_cards_path = {json.dumps(str(cards))}
+[wairu.council]
+max_output_tokens = 256
+[wairu.council.presets.recovery]
+revision = 1
+order = "fixed"
+seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
+""")
+        entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "private-darwin-council"]
+        if with_hook:
+            ran_hook = _capture_post_tool(tmp_path, workspace, profile)
+        barrier = tmp_path / "council-barrier"
+        recovered_barrier = tmp_path / "council-recovered-barrier"
+        instrumented = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+append = JournalWriter.record
+
+async def record(self, command, kind, body, **kwargs):
+    settles_hook = (kind == "darwin.checkpoint" and body.get("pending_tool_hook", 0) is None
+                    and body.get("pending_coordination_post_hook", 0) is None)
+    if {interrupted_hook!r} and settles_hook:
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    sequence = await append(self, command, kind, body, **kwargs)
+    if ({cut!r} == "before-post-hook" and kind == "darwin.checkpoint"
+            and body.get("darwin_recovered_effects") and body.get("darwin_effect", 0) is None):
+        Path({str(recovered_barrier)!r}).touch()
+        await asyncio.Event().wait()
+    effect = body.get("darwin_effect") or {{}}
+    if ({cut!r} == "parent" and kind == "darwin.checkpoint" and effect.get("private_council")
+            and effect["state"] == "started"
+            or {cut!r} == "seat" and kind == "seat.returned"
+            or {cut!r} in ("memo", "automatic-memo", "before-post-hook") and kind == "council.closed"
+            or {cut!r} == "post-hook" and settles_hook):
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return sequence
+
+JournalWriter.record = record
+main()
+"""]
+        with Peer([*(instrumented if cut != "live" else entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                  tmp_path / "owner.log") as peer:
+            peer.terminal(b"Enter sends")
+            grant = f"/council tool on recovery --budget {budget}" + (" --automatic" if automatic else "")
+            peer.send((grant + "\r").encode())
+            peer.terminal(b"Private Council tool enabled")
+            peer.send(prompt.encode() + b"\r")
+            if not automatic:
+                peer.terminal(b"/allow 1")
+                assert reviewed == set()
+            if offline_decision:
+                peer.kill()
+            elif not automatic:
+                peer.send(b"/allow 1\r")
+            if cut not in {"live", "review", "deny"}:
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert barrier.is_file()
+                if with_hook:
+                    assert ran_hook.exists() is (cut != "before-post-hook")
+                if cut == "skip-hook-cli":
+                    status = _recorded_darwin_status(workspace, env, profile)
+                    refused = invoke(workspace, env, profile, "turn", "skip-hook", status["turn_id"],
+                                     "--at", str(status["through_seq"]))
+                    assert refused.returncode != 0 and "coordinator" in refused.stderr.lower()
+                peer.kill()
+            elif cut == "live":
+                peer.terminal(final.encode())
+                peer.send(b"/council tool off\r")
+                peer.terminal(b"Private Council tool disabled")
+                peer.send(close_prompt.encode() + b"\r")
+                peer.terminal(b"The private Council tool is closed.")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        if offline_decision:
+            [turn] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            wait = read_shared_review(journal, str(workspace), turn["id"])["review"]
+            assert wait["decision"] == "waiting" and wait["coordination"]["question"] == question
+            assert wait["coordination"]["budget"] == budget
+            receipt = decide_shared_review(journal, str(workspace), turn["id"], wait["review_id"], cut == "review")
+            assert receipt["approved"] is (cut == "review") and not reviewed
+            ending = denied_final if cut == "deny" else final
+            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                assert peer.terminal(ending.encode(), b"/allow 1") == ending.encode()
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        elif cut != "live":
+            expected_seats = set() if cut == "parent" else {seats[0]} if cut == "seat" else set(seats)
+            assert not delivered and reviewed == expected_seats
+            with journal.transaction() as db:
+                [saved] = db.execute(
+                    """SELECT json_extract(body, '$.darwin_effect.private_council.child') AS child
+                       FROM events WHERE kind='darwin.checkpoint'
+                         AND json_extract(body, '$.darwin_effect.state')='started'
+                         AND json_extract(body, '$.darwin_effect.private_council.child') IS NOT NULL""",
+                ).fetchall()
+            child = saved["child"]
+            if cut == "before-post-hook":
+                status = _recorded_darwin_status(workspace, env, profile)
+                refused = invoke(workspace, env, profile, "turn", "skip-hook", status["turn_id"],
+                                 "--at", str(status["through_seq"]))
+                assert refused.returncode != 0 and "no interrupted" in refused.stderr
+                request_count = len(provider.requests)
+                with Peer([*instrumented, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                          tmp_path / "first-resume.log") as peer:
+                    peer.terminal(b"Enter sends")
+                    peer.send(b"/resume-turn\r")
+                    while not recovered_barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                        time.sleep(0.025)
+                    assert recovered_barrier.is_file()
+                    peer.kill()
+                assert not ran_hook.exists()
+                assert len(provider.requests) == request_count
+            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume.log") as peer:
+                peer.terminal(b"Enter sends")
+                if cut in {"parent", "seat"}:
+                    peer.send(b"/recovery\r")
+                    peer.terminal(f"Private Council {child}".encode())
+                    peer.send(b"/resume-turn\r")
+                    peer.terminal(b"has no authorized sealed result")
+                    assert reviewed == expected_seats
+                    peer.send(f"/council resume {child}\r".encode())
+                    peer.terminal(b"Recommendation")
+                    assert reviewed == set(seats)
+                request_count = len(provider.requests)
+                peer.send(b"/resume-turn\r")
+                if interrupted_hook:
+                    peer.terminal(b"hook for agent_council has an unknown outcome")
+                    assert len(provider.requests) == request_count
+                if skipping:
+                    status = _recorded_darwin_status(workspace, env, profile)
+                    reviewed_at = status["through_seq"]
+                    turn_id = status["turn_id"]
+                    cursor = f"{turn_id[:8]}/{reviewed_at}"
+                    assert status["skippable_post_tool_hook"]["tool"] == "agent_council"
+                    peer.send(b"/recovery\r")
+                    peer.terminal(f"/recovery skip-hook {cursor}".encode())
+                    if cut == "skip-hook-cli":
+                        def skip(at):
+                            return invoke(workspace, env, profile, "turn", "skip-hook", turn_id, "--at", str(at))
+
+                        refused = skip(reviewed_at - 1)
+                        assert refused.returncode != 0 and "Recorded turn changed" in refused.stderr
+                        first = skip(reviewed_at)
+                        assert first.returncode == 0, first.stderr
+                        receipt = json.loads(first.stdout)
+                        assert receipt["reviewed_at"] == reviewed_at and receipt["sequence"] == reviewed_at + 1
+                        assert receipt["state"] == "skipped" and receipt["outcome"] == "unknown"
+                        assert json.loads(skip(reviewed_at).stdout) == receipt
+                        assert len(provider.requests) == request_count
+                        peer.send(b"/resume-turn\r")
+                    else:
+                        peer.send(f"/recovery skip-hook {cursor} --resume\r".encode())
+                if cut != "during-post-hook":
+                    assert peer.terminal(final.encode(), b"/allow 1") == final.encode()
+                if cut == "skip-hook-cli":
+                    assert json.loads(skip(reviewed_at).stdout) == receipt
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+
+    assert not provider.failures and issued
+    if cut == "deny":
+        assert not reviewed and not delivered
+        with journal.transaction() as db:
+            assert db.execute("SELECT count(*) FROM streams WHERE category='council'").fetchone()[0] == 0
+        return
+    assert reviewed == set(seats)
+    if with_hook:
+        [payload] = [json.loads(line) for line in ran_hook.read_text().splitlines()]
+        assert payload["tool"] == "agent_council" and payload["success"] is True and payload["risk"] == "high"
+        assert recommendation in payload["result"]
+    with journal.transaction() as db:
+        [council] = db.execute("SELECT id, parent FROM streams WHERE category='council'").fetchall()
+        opened, *_, closed = list(journal.replay_in(db, str(workspace), "council", council["id"]))
+    effect = opened["body"]["private_council"]
+    assert effect["child"] == council["id"] and council["parent"] == f"session/{effect['parent']}"
+    assert closed["body"]["private_delivery"] == "authorized"
+    attempts = ledger.status(budget, attempts=True, owner_prefix=f"council/{council['id']}/")["attempts"]
+    assert [attempt["state"] for attempt in attempts] == ["settled", "settled"]
+    parent = find_darwin_recording(effect["turn"], include_interactive=True, journal=journal, workspace=str(workspace))
+    parent.load()
+    if cut == "during-post-hook":
+        assert not delivered and phases == ["plan", "propose"]
+        assert parent.pending and parent.extra["pending_tool_hook"] == {"phase": "post_tool", "tool": "agent_council"}
+        return
+    assert delivered and phases == ["plan", "propose", "observe"]
+    assert parent.completed["response"] == final
+    assert parent.extra.get("pending_coordination_observation") is None
+    assert parent.extra.get("pending_coordination_post_hook") is None
+    assert parent.native_effects[effect["invocation"]]["state"] == "succeeded"
+    assert parent.native_effects[effect["invocation"]]["council_id"] == council["id"]
+    if automatic:
+        assert parent.opening["private_council_scope"]["automatic"] is True
+        assert not any(row["body"].get("pending_approval") for row in journal.events(
+            str(workspace), parent.writer.category, parent.writer.id, after=0,
+        ))
+    if with_hook:
+        watched = invoke(workspace, env, profile, "turn", "watch", effect["turn"], "--once", "--json")
+        assert watched.returncode == 0, watched.stderr
+        events = [event for line in watched.stdout.splitlines() for event in json.loads(line).get("events", ())]
+        [observed] = [event for event in events if event["type"] == "darwin.observation_committed"]
+        assert observed == {"type": "darwin.observation_committed", "effect": effect["invocation"],
+                            "tool": "agent_council", "iteration": 1}
+        assert [event["type"] for event in events if event.get("phase") == "post_tool"] == [
+            "darwin.hook_started", "darwin.hook_skipped" if skipping else "darwin.hook_settled",
+        ]
+    if skipping:
+        [skipped] = parent.skipped_coordination_hooks.values()
+        assert skipped["effect"] == effect["invocation"] and skipped["reviewed_at"] == reviewed_at
+        assert parent.status()["last_skipped_post_tool_hook"] == skipped
+        [frame] = [event for event in events if event["type"] == "darwin.hook_skipped"]
+        assert frame["effect"] == effect["invocation"] and frame["outcome"] == "unknown"
+        timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", effect["turn"], "--tree")
+        assert timeline.returncode == 0, timeline.stderr
+        assert f"Journal #{skipped['sequence']} · Post-tool hook skipped · agent_council · unknown" in timeline.stdout
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["owner-only", "lost-companion-reply"])
+def test_avui_steers_a_recorded_darwin_turn_without_changing_its_approval(tmp_path, monkeypatch, shared):
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.turn_steering import steering_receipts
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entry = str(Path(sys.executable).with_name("wairu"))
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_text("BEFORE\n")
+    provider = Script()
+    first, second = b"Explain the saved edit", b"Mention the verification scope"
+
+    def answer(body):
+        messages = json.dumps(body["messages"]).encode()
+        if b"strategic planning agent" in messages:
+            return "1. Apply the approved fixture edit.\n2. Report its outcome."
+        if len(provider.requests) == 2:
+            assert first not in messages and second not in messages
+            return "native-edit", "patch_file", {"path": source.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        if b"You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        assert first in messages and (second in messages) == shared
+        if shared:
+            assert messages.index(first) < messages.index(second)
+        assert source.read_text() == "AFTER\n"
+        return "Final Answer: The steered edit settled."
+
+    provider.answer = answer
+    cut = """\
+import json
+import os
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+reply = HostConnection.reply
+def cut_after_commit(self, frame):
+    result = reply(self, frame)
+    if json.loads(frame).get('method') == 'turn.steer' and 'result' in json.loads(result):
+        os._exit(72)
+    return result
+HostConnection.reply = cut_after_commit
+main()
+"""
+    socket_path = tmp_path / "host.sock"
+
+    async def feed(listener, turn):
+        async with ready_socket(listener, socket_path, workspace) as client:
+            return await client.darwin_activity(turn)
+
+    with replacement.serve(provider) as endpoint, ExitStack() as resources:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n"
+                           f"repl_shared_steering = {str(shared).lower()}\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        command = [entry, "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "steering-owner"]
+        launcher = (sys.executable, "-B", "-c", cut, "host") if shared else (entry, "host")
+        host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=launcher, env=env))
+        owner = resources.enter_context(Peer(command, env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "owner.log"))
+        owner.terminal(b"Enter sends")
+        owner.send(b"Apply the exact fixture edit and report its outcome.\r")
+        owner.terminal(b"/allow 1")
+        [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        turn = row["id"]
+        original = asyncio.run(feed(host, turn))
+        assert original["steering_enabled"] is shared and original["review"]
+        owner.send(first + b"\x13\x13")
+        owner.terminal(b"Steering queued for the next model step")
+        [owner_receipt] = steering_receipts(journal, str(workspace), turn)
+        assert owner_receipt["state"] == "queued"
+
+        attach = [entry, "turn", "attach", turn, "--socket", str(socket_path)]
+        viewer_env = {**env, "XDG_DATA_HOME": str(tmp_path / "viewer-data")}
+        viewer = resources.enter_context(Peer(attach, viewer_env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "viewer.log"))
+        if shared:
+            viewer.terminal(b"Ctrl+S steer")
+            viewer.send(b"/steer " + second + b"\r")
+            assert host.wait(timeout=10) == 72
+            viewer.terminal(b"reply unavailable. Retry the unchanged correction")
+            queued = steering_receipts(journal, str(workspace), turn)
+            assert len(queued) == 2 and [row["state"] for row in queued] == ["queued", "queued"]
+            host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=(entry, "host"), env=env))
+            viewer.terminal(b"Ctrl+S steer")
+            viewer.send(b"\r")
+            viewer.terminal(b"queued for the next model step")
+            assert steering_receipts(journal, str(workspace), turn) == queued
+        else:
+            viewer.terminal(b"Approval waiting")
+            viewer.send(b"/steer " + second + b"\r")
+            viewer.terminal(b"This Darwin turn cannot accept steering now")
+            assert steering_receipts(journal, str(workspace), turn) == [owner_receipt]
+
+        unchanged = asyncio.run(feed(host, turn))
+        assert (unchanged["through_seq"], unchanged["review"]) == (original["through_seq"], original["review"])
+        assert source.read_text() == "BEFORE\n" and len(provider.requests) == 2
+        owner.send(b"/allow 1\r")
+        for terminal in (owner, viewer):
+            terminal.terminal(b"Steer \xc2\xb7 " + first)
+            if shared:
+                terminal.terminal(b"Steer \xc2\xb7 " + second)
+            terminal.terminal(b"The steered edit settled.")
+        receipts = steering_receipts(journal, str(workspace), turn)
+        assert [row["state"] for row in receipts] == ["delivered"] * (2 if shared else 1)
+        assert len({row["attempt_seq"] for row in receipts}) == 1
+        events = json.loads(invoke(workspace, env, profile, "turn", "show", turn, "--events").stdout)
+        [decision] = [event for event in events if event["kind"] == "darwin.review.decided"]
+        assert decision["body"]["approved"] is True
+        assert source.read_text() == "AFTER\n" and not provider.failures
+        assert not (Path(viewer_env["XDG_DATA_HOME"]) / "wairu" / "journal").exists()
+
+
+@pytest.mark.parametrize("boundary", [
+    "post-image", "observe-edit", "observe-settled-edit", "observe-after-post-hook",
+    "observe-corrected-edit", "observe-write-file", "observe-partial-edit", "changed-after-write", "pre-tool-hook",
+])
+def test_avui_recovers_a_darwin_patch_after_the_write_before_receipt(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    instructions = workspace / "AGENTS.md"
+    instructions.write_text("Keep LITERAL_ORIGINAL_SCOPE in the active guidance.\n")
+    file = workspace / "candidate.txt"
+    file.write_text("BEFORE\n")
+    observe_edit = boundary.startswith("observe-")
+    corrected = boundary == "observe-corrected-edit"
+    partial_edit = boundary == "observe-partial-edit"
+    native_tool = "edit_file" if partial_edit else "write_file" if boundary == "observe-write-file" else "patch_file"
+    native_settled = boundary in {"observe-settled-edit", "observe-after-post-hook", "observe-partial-edit"}
+    barrier = tmp_path / "native-write"
+    ledger = tmp_path / "checks"
+    guard_ledger = tmp_path / "pre-tool"
+    post_ledger = tmp_path / "post-tool"
+    post = tmp_path / "post.py"
+    post.write_text(
+        "import os\nfrom pathlib import Path\n"
+        f"with Path({str(post_ledger)!r}).open('a') as log: print(os.environ['WAIRU_TOOL_NAME'], file=log)\n"
+    )
+    guard = tmp_path / "guard.py"
+    guard.write_text(
+        "import os, time\n"
+        "from pathlib import Path\n"
+        f"with Path({str(guard_ledger)!r}).open('a') as log: print(os.environ['WAIRU_TOOL_NAME'], file=log)\n"
+        + (f"if os.environ['WAIRU_TOOL_NAME'] == 'patch_file':\n    Path({str(barrier)!r}).touch()\n    time.sleep(12)\n"
+           if boundary == "pre-tool-hook" else "")
+    )
+    (tmp_path / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "assert Path('candidate.txt').read_text() == 'AFTER\\n'\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print('verified', file=log)\n"
+    )
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+from wairu.sessions.darwin_recording import DarwinRecording
+
+settle = DarwinEffectCheckpoint.settle
+checkpoint = DarwinRecording.checkpoint
+boundary = {boundary!r}
+tool = {native_tool!r}
+settled = {native_settled!r}
+
+async def stop_after_write(self, receipt, result):
+    native_edit = receipt["tool"] == tool and result["success"]
+    if native_edit and not settled:
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(40)
+    await settle(self, receipt, result)
+    if native_edit and settled and boundary != "observe-after-post-hook":
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(40)
+
+async def stop_after_post_hook(self, *, extra, **kwargs):
+    hook = self.extra.get("pending_tool_hook") or {{}}
+    await checkpoint(self, extra=extra, **kwargs)
+    if (boundary == "observe-after-post-hook" and hook.get("phase") == "post_tool"
+            and hook.get("tool") == "patch_file" and "pending_tool_hook" in extra
+            and extra["pending_tool_hook"] is None):
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(40)
+
+DarwinEffectCheckpoint.settle = stop_after_write
+DarwinRecording.checkpoint = stop_after_post_hook
+main()
+"""]
+    provider = Script()
+    proposals = []
+    reflections = []
+    arguments = {"path": ("checkout/" if corrected else "") + file.name}
+    if native_tool == "write_file":
+        arguments["content"] = "AFTER\n"
+    elif partial_edit:
+        arguments["edits"] = [{"old": "BEFORE", "new": "AFTER"}, {"old": "MISSING", "new": "UNUSED"}]
+    else:
+        arguments.update(old_string="BEFORE", new_string="AFTER")
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        assert "NEW_SCOPE_AFTER_RESTART" not in messages
+        if "You are a reflective AI agent" in messages:
+            if partial_edit and proposals == ["read", "edit"]:
+                reflections.append("\n".join(row["content"] for row in body["messages"] if isinstance(row["content"], str)))
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        assert "LITERAL_ORIGINAL_SCOPE" in messages
+        if "strategic planning agent" in messages:
+            return "1. Inspect the candidate.\n2. Repair it.\n3. Report."
+        if not proposals:
+            proposals.append("read")
+            return "before-read", "read_file_lines", {"path": file.name, "offset": 1, "limit": 1}
+        if len(proposals) == 1:
+            proposals.append("edit")
+            return "approved-edit", native_tool, arguments
+        if observe_edit:
+            assert "saved_file_edit" in messages and "candidate.txt" in messages
+            if corrected:
+                assert "edit_path_resolution" in messages and "checkout/candidate.txt" in messages
+            proposals.append("answer")
+            return "Final Answer: The earlier edit has been recovered."
+        assert "approved post-image observed" in messages
+        if len(proposals) == 2:
+            assert "before-read" in messages or "BEFORE" in messages
+            proposals.append("duplicate")
+            return "repeated-patch", native_tool, arguments
+        proposals.append("answer")
+        assert "covered by Darwin recovery" in messages
+        return "Final Answer: The earlier edit has been recovered."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        observation = "false" if boundary == "post-image" else "true"
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+                           + f"repl_observe_file_edits = {observation}\n"
+                           + ("reflect_initial_context = true\n" if partial_edit else "")
+                           + "\n[wairu.hooks]\nrequire_pre_tool = true\n"
+                           + "pre_tool = " + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
+                           + (f"post_tool = {json.dumps([sys.executable, '-B', str(post)])}\n"
+                              if boundary == "observe-after-post-hook" else "")
+                           + "\n[wairu.project]\nscoped_instructions = true\n")
+        traces = tmp_path / "traces"
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "edit-recovery",
+                   "--tui-backend", "avui", "--trace-dir", str(traces)]
+        with Peer([*launcher, *options, "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py"],
+                  env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Repair and verify the candidate.\r")
+            if boundary != "pre-tool-hook":
+                peer.terminal(b"/allow 1")
+                assert file.read_text() == "BEFORE\n" and not ledger.exists()
+                peer.send(b"/allow 1\r")
+            while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                if select.select([peer.output], [], [], 0.025)[0] and peer.process.poll() is None:
+                    peer.read("Darwin native edit crash barrier")
+            assert barrier.is_file() and not ledger.exists()
+            assert file.read_text() == ("BEFORE\n" if boundary == "pre-tool-hook" else "AFTER\n")
+            peer.kill()
+        before = len(provider.requests)
+        turns = invoke(workspace, env, profile, "turn", "list")
+        assert turns.returncode == 0, turns.stderr
+        [turn] = [row["id"] for row in json.loads(turns.stdout) if row.get("engine") == "darwin"]
+        shown = invoke(workspace, env, profile, "turn", "show", turn)
+        assert shown.returncode == 0, shown.stderr
+        status = json.loads(shown.stdout)
+        assert status["state"] == "open" and status["iterations"] == 1
+        if boundary == "pre-tool-hook":
+            assert status["pending_tool_hook"] == {"phase": "pre_tool", "tool": "patch_file"}
+            assert status["effect"] is None
+        else:
+            assert status["effect"]["tool"] == native_tool
+            expected_state = ("failed" if partial_edit else "succeeded") if native_settled else "started"
+            assert status["effect"]["state"] == expected_state
+            effect_id = status["effect"]["id"]
+            if observe_edit or boundary == "changed-after-write":
+                assert status["pending_file_observation"] == {"effect": effect_id, "tool": native_tool, "iteration": 2}
+
+        instructions.write_text("NEW_SCOPE_AFTER_RESTART\n")
+        if partial_edit:
+            text = profile.read_text()
+            assert text.count("reflect_initial_context = true") == 1
+            profile.write_text(text.replace("reflect_initial_context = true", "reflect_initial_context = false"))
+        if boundary == "changed-after-write":
+            file.write_text("ANOTHER EDIT\n")
+        with Peer([str(entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            if boundary == "pre-tool-hook":
+                peer.terminal(b"The pre_tool hook for patch_file")
+            else:
+                peer.terminal(f"Last native effect {native_tool}".encode())
+                peer.terminal(b"/resume-turn")
+            peer.send(b"/resume-turn\r")
+            if boundary in {"changed-after-write", "pre-tool-hook"}:
+                peer.terminal(b"Darwin's pre_tool hook for patch_file" if boundary == "pre-tool-hook"
+                              else b"has an unknown outcome")
+                assert len(provider.requests) == before and not ledger.exists()
+            else:
+                # The only approval after recovery is the saved terminal verifier.
+                peer.terminal(b"/allow 1")
+                assert file.read_text() == "AFTER\n" and not ledger.exists()
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"Required shell check passed")
+                peer.terminal(b"The earlier edit has been recovered")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        shown = invoke(workspace, env, profile, "turn", "show", turn)
+        assert shown.returncode == 0, shown.stderr
+        status = json.loads(shown.stdout)
+        if boundary in {"changed-after-write", "pre-tool-hook"}:
+            assert status["state"] == "open"
+            assert file.read_text() == ("BEFORE\n" if boundary == "pre-tool-hook" else "ANOTHER EDIT\n")
+            assert not ledger.exists()
+            assert guard_ledger.read_text().splitlines() == ["read_file_lines", "patch_file"]
+            return
+        assert status["state"] == "completed" and status["required_check"]["status"] == "passed"
+        assert status["usage"]["model_attempts"] == len(provider.requests)
+        assert not provider.failures
+        assert proposals == (["read", "edit", "answer"] if observe_edit else ["read", "edit", "duplicate", "answer"])
+        if partial_edit:
+            [reflection] = reflections
+            assert reflection.count("LITERAL_ORIGINAL_SCOPE") == 1
+            assert "NEW_SCOPE_AFTER_RESTART" not in reflection
+            start = reflection.find('{"source": "saved_file_edit"')
+            assert start >= 0, reflection
+            feedback, _ = json.JSONDecoder().raw_decode(reflection[start:])
+            assert feedback["applied"] == feedback["failed"] == 1
+            assert "Only part of the approved edit applied" in feedback["error"]
+        trace = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn)
+        assert trace.returncode == 0, trace.stderr
+        timeline = json.loads(trace.stdout)
+        assert len(timeline["captures"]) == 2 and all(segment["registered"] for segment in timeline["captures"])
+        attempts = [row for row in timeline["events"] if row["kind"] == "attempt.started"]
+        assert len(attempts) == len(provider.requests)
+        assert all(row["outcome"] == "completed" for row in attempts)
+        assert [row for row in timeline["darwin"]["native_effects"] if row["tool"] == native_tool] == [
+            {"id": effect_id, "tool": native_tool, "state": "failed" if partial_edit else "succeeded", "recovered": True},
+        ]
+        if observe_edit:
+            watch = invoke(workspace, env, profile, "turn", "watch", turn, "--json", "--once")
+            assert watch.returncode == 0, watch.stderr
+            frames = [json.loads(line) for line in watch.stdout.splitlines()]
+            [recorded] = [event for row in frames for event in row.get("events", ())
+                          if event["type"] == "darwin.observation_committed"]
+            assert recorded["effect"] == effect_id and recorded["iteration"] == 2 and recorded["tool"] == native_tool
+    assert ledger.read_text().splitlines() == ["verified"]
+    assert guard_ledger.read_text().splitlines() == ["read_file_lines", native_tool, "run_command"]
+    if boundary == "observe-after-post-hook":
+        assert post_ledger.read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    captures = [inspect_trace(path) for path in traces.glob("*.jsonl")]
+    assert len(captures) == 2 and all(report["turn_id"] == turn for report in captures)
+    [finished] = [report for report in captures if report["closed"]]
+    resumed_patches = [call for call in finished["tool_calls"] if call["tool"] == native_tool]
+    if observe_edit:
+        assert resumed_patches == []
+    else:
+        [duplicate] = resumed_patches
+        assert duplicate["last_observation"] == "call.blocked" and duplicate["approval_wait_ns"] is None
+
+
+def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    started, release = Event(), Event()
+    provider = Script()
+
+    def hold_response():
+        started.set()
+        release.wait(35)
+        return None
+
+    def answer(body):
+        if len(provider.requests) == 1:
+            return hold_response
+        assert "strategic planning agent" in json.dumps(body["messages"])
+        return "1. Read the fixture.\n2. Answer."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_model_attempts = 2\n")
+        command = [str(entry), "--config", str(profile), "run", "--engine", "darwin",
+                   "--session", "retry-fixture", "--tui-backend", "avui"]
+        try:
+            with Peer(command, env, workspace, 45, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Read the fixture and report.\r")
+                assert started.wait(20)
+                peer.kill()
+        finally:
+            release.set()
+
+        with Peer(command, env, workspace, 45, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Darwin model attempt 1 is unconfirmed")
+            assert len(provider.requests) == 1
+            peer.send(b"/resume-turn --retry-provider-at 1\r")
+            peer.terminal(b"Darwin reached its model attempt limit")
+            assert len(provider.requests) == 2
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        turns = invoke(workspace, env, profile, "turn", "list")
+        [turn] = [row["id"] for row in json.loads(turns.stdout) if row.get("engine") == "darwin"]
+        shown = invoke(workspace, env, profile, "turn", "show", turn)
+        assert shown.returncode == 0, shown.stderr
+        saved = json.loads(shown.stdout)
+        assert saved["state"] == "open" and saved["pending_provider_at"] is None
+        assert saved["usage"]["model_attempts"] == 2 and not provider.failures
+
+
+@pytest.mark.parametrize("boundary", [
+    "waiting", "changed", "denied", "provider-response", "stream-response", "guard-allowed", "guard-denied",
+    "corrected-before-guard", "corrected-waiting", "corrected-competing-path", "corrected-denied",
+])
+def test_avui_restores_exact_native_edit_before_dispatch(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    file = workspace / "candidate.txt"
+    file.write_text("BEFORE\n")
+    barrier, guard_log = tmp_path / "denial", tmp_path / "guards"
+    guard = tmp_path / "guard.py"
+    corrected = boundary.startswith("corrected-")
+    proposed_path = f"{workspace.name}/{file.name}" if corrected else file.name
+    denied_by_guard = boundary == "guard-denied"
+    denied_at_review = boundary in {"denied", "corrected-denied"}
+    before_guard = boundary in {"provider-response", "stream-response", "corrected-before-guard"}
+    before_review = before_guard or boundary in {"guard-allowed", "guard-denied"}
+    guard.write_text(
+        "import json, os, sys\nfrom pathlib import Path\n"
+        f"with Path({str(guard_log)!r}).open('a') as out: print(os.environ['WAIRU_TOOL_NAME'], file=out)\n"
+        + (f"assert json.load(sys.stdin)['path'] == {file.name!r}\n" if corrected else "")
+        + f"raise SystemExit({int(denied_by_guard)})\n"
+    )
+    first = [str(entry)]
+    if denied_at_review:
+        first = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_approval import DarwinApprovalRecorder
+deny = DarwinApprovalRecorder.deny
+async def pause(self, *args):
+    await deny(self, *args)
+    Path({str(barrier)!r}).touch()
+    await asyncio.sleep(35)
+DarwinApprovalRecorder.deny = pause
+main()
+"""]
+    elif before_review:
+        condition = "'pre_tool' not in decision" if before_guard else "'pre_tool' in decision"
+        if corrected:
+            condition += " and 'path_correction' in decision"
+        first = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+checkpoint = DarwinRecording.checkpoint
+async def pause(self, *, extra, **kwargs):
+    await checkpoint(self, extra=extra, **kwargs)
+    if (decision := extra.get("pending_native_decision")) and {condition}:
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(35)
+DarwinRecording.checkpoint = pause
+main()
+"""]
+    provider = Script()
+    decisions = []
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            decisions.append("plan")
+            return "1. Apply the proposed correction.\n2. Report the outcome."
+        if len(decisions) == 1:
+            decisions.append("patch")
+            return "original-native-proposal", "patch_file", {
+                "path": proposed_path, "old_string": "BEFORE", "new_string": "AFTER-EXACT",
+            }
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        decisions.append("answer")
+        if denied_at_review:
+            assert "denied" in messages and file.read_text() == "BEFORE\n"
+        elif denied_by_guard:
+            assert "blocked by pre_tool hook" in messages and file.read_text() == "BEFORE\n"
+        else:
+            assert "AFTER-EXACT" in messages and file.read_text() == "AFTER-EXACT\n"
+        return "Final Answer: The resumed proposal was settled."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        streams = boundary in {"stream-response", "corrected-before-guard"}
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+                           + f"repl_stream_native_decisions = {str(streams).lower()}\n"
+                           + "repl_correct_edit_prefixes = true\n"
+                           + ("tool_argument_feedback = false\n" if boundary == "corrected-before-guard" else "")
+                           + "\n[wairu.hooks]\npre_tool = "
+                           + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "approval-recovery"]
+        if corrected:
+            captures = tmp_path / "captures"
+            captures.mkdir()
+            options += ["--trace-dir", str(captures)]
+        with Peer([*first, *options], env, workspace, 45, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Make the exact candidate edit and report it.\r")
+            if not before_review:
+                peer.terminal(b"/allow 1")
+                peer.terminal(b"+AFTER-EXACT")
+                if boundary == "corrected-waiting":
+                    peer.send(b"\x1br")
+                    peer.terminal(b"Review approval 1")
+                    peer.terminal(proposed_path.encode())
+                if denied_at_review:
+                    peer.send(b"/deny 1\r")
+            if denied_at_review or before_review:
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert barrier.is_file()
+            assert file.read_text() == "BEFORE\n"
+            assert guard_log.exists() == (not before_guard)
+            peer.kill()
+        before = len(provider.requests)
+        assert decisions == ["plan", "patch"]
+        assert [request["body"].get("stream", False) for request in provider.requests] == [False, streams]
+        if streams:
+            [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            saved = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
+            assert saved["usage"]["total_tokens"] == 50
+            # A saved turn keeps its transport setting across profile edits.
+            profile.write_text(profile.read_text().replace("repl_stream_native_decisions = true",
+                                                            "repl_stream_native_decisions = false"))
+        if corrected:
+            profile.write_text(profile.read_text().replace("repl_correct_edit_prefixes = true",
+                                                            "repl_correct_edit_prefixes = false"))
+        if boundary == "changed":
+            file.write_text("BEFORE\nUNRELATED CHANGE\n")
+        if boundary == "corrected-competing-path":
+            competing = workspace / proposed_path
+            competing.parent.mkdir()
+            competing.write_text("BEFORE\n")
+        with Peer([str(entry), *options], env, workspace, 45, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            peer.terminal(b"Saved decision patch_file from model attempt 2" if before_review else b"Saved proposal patch_file")
+            peer.send(b"/resume-turn\r")
+            if boundary in {"waiting", "provider-response", "stream-response", "guard-allowed",
+                            "corrected-before-guard", "corrected-waiting"}:
+                peer.terminal(b"/allow 1")
+                peer.terminal(b"+AFTER-EXACT")
+                assert len(provider.requests) == before
+                assert file.read_text() == "BEFORE\n"
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"The resumed proposal was settled.")
+            elif boundary == "changed":
+                peer.terminal(b"The saved patch preview is stale")
+                assert len(provider.requests) == before
+                assert file.read_text() == "BEFORE\nUNRELATED CHANGE\n"
+            elif boundary == "corrected-competing-path":
+                peer.terminal(b"The saved patch path correction is stale")
+                assert len(provider.requests) == before
+                assert file.read_text() == competing.read_text() == "BEFORE\n"
+            else:
+                marker = peer.terminal(b"The resumed proposal was settled.", b"/allow 1")
+                assert marker == b"The resumed proposal was settled."
+                assert file.read_text() == "BEFORE\n"
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        if streams:
+            assert provider.requests[-1]["body"]["stream"] is True
+        if corrected:
+            [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            result = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
+            if boundary == "corrected-competing-path" or denied_at_review:
+                assert result["native_effects_count"] == 0
+            else:
+                assert result["native_effects_count"] == 1 and result["state"] == "completed"
+                timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", row["id"])
+                assert timeline.returncode == 0, timeline.stderr
+                report = json.loads(timeline.stdout)
+                [effect] = [call["journal"] for capture in report["captures"] for call in capture["tool_calls"]
+                            if call["tool"] == "patch_file" and "effect_at" in call.get("journal", {})]
+                assert effect["model_call"] == 2 and effect["effect_at"] > effect["review_at"]
+        assert not provider.failures
+    assert guard_log.read_text().splitlines() == ["patch_file"]
+
+
+@pytest.mark.parametrize("failure", ["truncated", "byte-limit"])
+def test_avui_fences_unconfirmed_darwin_native_stream(tmp_path, monkeypatch, failure):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    file = workspace / "candidate.txt"
+    file.write_text("BEFORE\n")
+    provider = Script()
+    completion = replacement.completion
+    truncated_once = False
+
+    def break_stream(body, answer):
+        nonlocal truncated_once
+        content_type, payload = completion(body, answer)
+        if failure == "truncated" and body.get("stream") and not truncated_once:
+            truncated_once = True
+            first = json.loads(payload.split("\n\n", 1)[0].removeprefix("data: "))
+            call = first["choices"][0]["delta"]["tool_calls"][0]
+            call["function"]["arguments"] = '{"path":'
+            return content_type, "data: " + json.dumps(first) + "\n\n"
+        return content_type, payload
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Correct the candidate.\n2. Report the result."
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        if file.read_text() == "AFTER\n":
+            return "Final Answer: The recovered stream was applied."
+        return "incomplete-edit", "patch_file", {"path": file.name, "old_string": "BEFORE", "new_string": "AFTER"}
+
+    monkeypatch.setattr(replacement, "completion", break_stream)
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_stream_native_decisions = true\n"
+                           + ("repl_stream_decision_bytes = 8\n" if failure == "byte-limit" else ""))
+        command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "unconfirmed-stream"]
+        with Peer(command, env, workspace, 45, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Edit the candidate and report it.\r")
+            assert peer.terminal(b"verified decision", b"/allow 1") == b"verified decision"
+            peer.kill()
+        with Peer(command, env, workspace, 45, tmp_path / "restored.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Darwin model attempt 2 is unconfirmed")
+            assert [request["body"].get("stream", False) for request in provider.requests] == [False, True]
+            [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            saved = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
+            assert saved["pending_provider_at"] == 2 and saved["native_effects_count"] == 0
+            assert "pending_native_decision" not in saved and "pending_approval" not in saved
+            assert file.read_text() == "BEFORE\n"
+            if failure == "truncated":
+                peer.send(b"/resume-turn --retry-provider-at 2\r")
+                peer.terminal(b"/allow 1")
+                assert any(request["body"].get("stream") for request in provider.requests[2:])
+                assert file.read_text() == "BEFORE\n"
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"The recovered stream was applied.")
+                assert file.read_text() == "AFTER\n"
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert not provider.failures
+
+
+@pytest.mark.parametrize("boundary", ["live-file", "cold-file", "cold-shell", "cold-denial", "stale-file"])
+def test_darwin_shared_review_is_exact_after_owner_cut(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_text("BEFORE\n")
+    shell_script = workspace / "fixture.py"
+    shell_script.write_text("from pathlib import Path\nwith Path('invocations').open('a') as out: print('run', file=out)\n")
+    ledger = workspace / "invocations"
+    socket_path = tmp_path / "host.sock"
+    provider = Script()
+    shell = boundary == "cold-shell"
+    approved = boundary != "cold-denial"
+    issued = False
+
+    def answer(body):
+        nonlocal issued
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Apply the requested fixture action.\n2. Report the verified outcome."
+        if not issued:
+            issued = True
+            if shell:
+                return "single-action", "run_command", {"command": f"{sys.executable} -B {shell_script.name}"}
+            return "single-action", "patch_file", {"path": source.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        return "Final Answer: The fixture review settled."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
+            monkeypatch.setenv(key, env[key])
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n")
+        command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "shared-review"]
+
+        async def socket_ready(host, path):
+            async with ready_socket(host, path, workspace):
+                pass
+
+        def request(path, *options):
+            return invoke(workspace, env, profile, "turn", "review", turn_id, "--socket", str(path), *options)
+
+        with local_host(workspace, env["HOME"], socket_path, command=(str(entry), "host")) as host:
+            asyncio.run(socket_ready(host, socket_path))
+            with Peer(command, env, workspace, 55, tmp_path / "owner.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Apply the exact fixture action and report the result.\r")
+                peer.terminal(b"/allow 1")
+                [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+                turn_id = row["id"]
+                reply = request(socket_path)
+                assert reply.returncode == 0, reply.stderr
+                view = json.loads(reply.stdout)["review"]
+                assert view["decision"] == "waiting"
+                assert len(provider.requests) == 2 and source.read_text() == "BEFORE\n" and not ledger.exists()
+                if shell:
+                    assert view["shell"]["working_directory"] == str(workspace)
+                    assert view["shell"]["command"].endswith(" -B fixture.py")
+                else:
+                    assert view["file"]["path"] == source.name and "+AFTER" in view["file"]["diff"]
+                review_id = view["review_id"]
+                if boundary == "live-file":
+                    readonly = tmp_path / "observer.sock"
+                    with local_host(workspace, env["HOME"], readonly, "--read-only",
+                                    command=(str(entry), "host")) as observer:
+                        asyncio.run(socket_ready(observer, readonly))
+                        assert json.loads(request(readonly).stdout)["review"] == view
+                        assert request(readonly, "--approve", review_id).returncode != 0
+                    assert request(socket_path, "--approve", "0" * 64).returncode != 0
+                    decided = request(socket_path, "--approve", review_id)
+                    assert decided.returncode == 0, decided.stderr
+                    receipt = json.loads(decided.stdout)
+                    peer.terminal(b"The fixture review settled.")
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=10) == 0
+                else:
+                    peer.kill()
+            if boundary != "live-file":
+                decided = request(socket_path, "--approve" if approved else "--deny", review_id)
+                assert decided.returncode == 0, decided.stderr
+                receipt = json.loads(decided.stdout)
+                assert source.read_text() == "BEFORE\n" and not ledger.exists() and len(provider.requests) == 2
+
+        if boundary != "live-file":
+            if boundary == "stale-file":
+                source.write_text("BEFORE\nEXTERNAL CHANGE\n")
+            with Peer(command, env, workspace, 45, tmp_path / "resumed.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                marker = b"The saved patch preview is stale" if boundary == "stale-file" else b"The fixture review settled."
+                assert peer.terminal(marker, b"/allow 1") == marker
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        with local_host(workspace, env["HOME"], socket_path, command=(str(entry), "host")) as replacement_host:
+            asyncio.run(socket_ready(replacement_host, socket_path))
+            replay = request(socket_path, "--approve" if approved else "--deny", review_id)
+            assert replay.returncode == 0 and json.loads(replay.stdout) == receipt
+            assert request(socket_path, "--deny" if approved else "--approve", review_id).returncode != 0
+        assert receipt["approved"] is approved
+        if shell:
+            assert ledger.read_text().splitlines() == ["run"]
+        elif boundary == "stale-file":
+            assert source.read_text() == "BEFORE\nEXTERNAL CHANGE\n" and len(provider.requests) == 2
+        else:
+            assert source.read_text() == ("AFTER\n" if approved else "BEFORE\n")
+        assert not provider.failures
+
+
+@pytest.mark.parametrize("cut_listener", [False, True], ids=["live", "lost-decision-reply"])
+def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_listener):
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_text("BEFORE\n")
+    provider = Script()
+    socket_path, readonly = tmp_path / "host.sock", tmp_path / "readonly.sock"
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Apply the approved fixture edit.\n2. Report its outcome."
+        if len(provider.requests) == 2:
+            return "native-edit", "patch_file", {"path": source.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        return "Final Answer: The attached review settled."
+
+    provider.answer = answer
+    launcher = (str(entry), "host")
+    if cut_listener:
+        launcher = (sys.executable, "-B", "-c", """
+import json
+import os
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+reply = HostConnection.reply
+def cut_after_commit(self, frame):
+    result = reply(self, frame)
+    if json.loads(frame).get("method") == "darwin.review.decide" and "result" in json.loads(result):
+        os._exit(0)
+    return result
+HostConnection.reply = cut_after_commit
+main()
+""", "host")
+
+    async def page(process, path, turn, **options):
+        async with ready_socket(process, path, workspace) as client:
+            return await client.call("darwin.turn.follow", turn_id=turn, **options)
+
+    with replacement.serve(provider) as endpoint, ExitStack() as resources:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
+            monkeypatch.setenv(key, env[key])
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n")
+        owner_command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                         "--session", "shared-darwin-avui"]
+        host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=launcher))
+        owner = resources.enter_context(Peer(owner_command, env, workspace, 60, tmp_path / "owner.log"))
+        owner.terminal(b"Enter sends")
+        owner.send(b"Apply the exact fixture edit and report its outcome.\r")
+        owner.terminal(b"/allow 1")
+        [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        turn_id = row["id"]
+        first = asyncio.run(page(host, socket_path, turn_id, after=0, limit=2))
+        assert first["has_more"] and first["review"] is None
+        following = asyncio.run(page(host, socket_path, turn_id, after=first["next_after"]))
+        review_at = following["review"]["seq"]
+        assert following["owner_active"] and "+AFTER" not in json.dumps(following)
+
+        attach = [str(entry), "turn", "attach", turn_id, "--socket"]
+        companion_env = {**env, "XDG_DATA_HOME": str(tmp_path / "companion-data")}
+        if cut_listener:
+            owner.kill()
+        else:
+            with local_host(workspace, env["HOME"], readonly, "--read-only",
+                            command=(str(entry), "host")) as listener:
+                asyncio.run(page(listener, readonly, turn_id))
+                with Peer([*attach, str(readonly)], companion_env, workspace, 40, tmp_path / "readonly.log") as viewer:
+                    viewer.terminal(b"Approval waiting")
+                    viewer.send(b"\x1br")
+                    viewer.terminal(b"+AFTER")
+                    viewer.terminal(b"Read-only")
+                    viewer.send(b"\x1ba")
+                    assert source.read_text() == "BEFORE\n"
+                    viewer.kill()
+
+        attachment = tmp_path / "attachment.log"
+        with Peer([*attach, str(socket_path)], companion_env, workspace, 85, attachment) as viewer:
+            viewer.terminal(b"Approval waiting")
+            if b"Apply the exact fixture edit" not in attachment.read_bytes():
+                viewer.terminal(b"Apply the exact fixture edit")
+            viewer.send(b"\x1br")
+            viewer.terminal(b"+AFTER")
+            viewer.terminal(b"Alt+A allow")
+            viewer.send(b"\x1ba")
+            if cut_listener:
+                assert host.wait(timeout=10) == 0
+                viewer.terminal(b"Decision reply unavailable")
+                with local_host(workspace, env["HOME"], socket_path, "--read-only",
+                                command=(str(entry), "host")) as replacement_host:
+                    resumed = asyncio.run(page(replacement_host, socket_path, turn_id, after=following["next_after"]))
+                    assert all(event["seq"] > following["next_after"] for event in resumed["records"])
+                    assert any(event.get("state") == "approved" and event.get("review_at") == review_at
+                               for record in resumed["records"] for event in record["events"])
+                    viewer.send(b"\x1ba")
+                    viewer.terminal(b"Approval confirmed")
+                assert source.read_text() == "BEFORE\n" and len(provider.requests) == 2
+            else:
+                viewer.terminal(b"Decision recorded")
+                owner.terminal(b"The attached review settled.")
+                viewer.terminal(b"The attached review settled.")
+                closing = asyncio.run(page(host, socket_path, turn_id))["through_seq"]
+                viewer.send(f"/text {closing}\r".encode())
+                viewer.terminal(f"sequence {closing}".encode())
+                viewer.terminal(b"The attached review settled.")
+                viewer.send(b"\x1b")
+                viewer.terminal(b"/text SEQUENCE")
+                viewer.send(b"/history\r")
+                viewer.terminal(b"Open text at top")
+                viewer.send(b"\x1b")
+                viewer.terminal(b"/text SEQUENCE")
+                owner.send(b"/quit\r")
+                assert owner.process.wait(timeout=10) == 0
+            viewer.send(b"/quit\r")
+            assert viewer.process.wait(timeout=10) == 0
+
+        if cut_listener:
+            with Peer(owner_command, env, workspace, 40, tmp_path / "resumed.log") as successor:
+                successor.terminal(b"Enter sends")
+                successor.send(b"/resume-turn\r")
+                marker = b"The attached review settled."
+                assert successor.terminal(marker, b"/allow 1") == marker
+                successor.send(b"/quit\r")
+                assert successor.process.wait(timeout=10) == 0
+        shown = invoke(workspace, env, profile, "turn", "show", turn_id, "--events")
+        [decision] = [event for event in json.loads(shown.stdout) if event["kind"] == "darwin.review.decided"]
+        assert decision["body"]["approved"] is True
+        assert source.read_text() == "AFTER\n" and not provider.failures
+        assert not (Path(companion_env["XDG_DATA_HOME"]) / "wairu" / "journal").exists()
+
+
+@pytest.mark.parametrize("boundary", ["opening", "model"])
+def test_avui_preserves_a_darwin_turn_on_operator_interrupt(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    entry = str(Path(sys.executable).with_name("wairu"))
+    admission_barrier = tmp_path / "opening-saved"
+    paused_opening = f"""\
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+original = DarwinRecording.open
+async def park_after_open(self, *args, **kwargs):
+    await original(self, *args, **kwargs)
+    Path({str(admission_barrier)!r}).touch()
+    await asyncio.Event().wait()
+DarwinRecording.open = park_after_open
+main()
+"""
+    provider = Script()
+    dispatched, release = Event(), Event()
+    decisions = []
+
+    def drop_reply():
+        dispatched.set()
+        release.wait(COORDINATION_TERMINAL_TIMEOUT)
+        return None
+
+    def answer(body):
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Examine the saved task.\n2. Report its result."
+        decisions.append(body)
+        if boundary == "model" and len(decisions) == 1:
+            return drop_reply
+        return "Final Answer: The interrupted Darwin turn recovered."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(profile.read_text() + "repl_record_turns = true\n")
+        args = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                "--session", "interrupt-owner"]
+        opening = [sys.executable, "-B", "-c", paused_opening] if boundary == "opening" else [entry]
+        try:
+            with Peer([*opening, *args], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "opening.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Examine the saved task and report its result.\r")
+                if boundary == "opening":
+                    while not admission_barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                        time.sleep(0.025)
+                    assert admission_barrier.exists(), "The admission checkpoint was not reached"
+                else:
+                    assert dispatched.wait(COORDINATION_TERMINAL_TIMEOUT)
+                peer.send(b"\x03")
+                saved = b"The turn is saved. Use /recovery"
+                assert peer.terminal(saved, b"Turn cancelled") == saved
+                stopped = _recorded_darwin_status(workspace, env, profile)
+                assert stopped["state"] == "open" and stopped["last_operator_interrupt"] == stopped["through_seq"]
+                assert stopped["pending_provider_at"] == (2 if boundary == "model" else None)
+                assert len(provider.requests) == (2 if boundary == "model" else 0)
+                peer.send(b"/quit\r")
+                peer.terminal(b"\x1b[?1049l")
+                assert peer.process.wait(timeout=12) == 0
+        finally:
+            release.set()
+
+        turn = stopped["turn_id"]
+        watch = invoke(workspace, env, profile, "turn", "watch", turn, "--once", "--json")
+        receipts = [json.loads(line) for line in watch.stdout.splitlines()]
+        [interrupted] = [row for row in receipts if {"type": "darwin.operator_interrupted"} in row.get("events", [])]
+        assert interrupted["sequence"] == stopped["last_operator_interrupt"]
+        timeline = json.loads(invoke(workspace, env, profile, "trace", "timeline", "--turn", turn).stdout)
+        assert {"kind": "darwin.operator_interrupted", "sequence": interrupted["sequence"]} in timeline["events"]
+        with Peer([entry, *args], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            peer.terminal(b"Last operator interruption recorded")
+            peer.send(b"/resume-turn\r")
+            if boundary == "model":
+                peer.terminal(b"Darwin model attempt 2 is unconfirmed")
+                assert len(provider.requests) == 2
+                peer.send(b"/resume-turn --retry-provider-at 2\r")
+            peer.terminal(b"The interrupted Darwin turn recovered.")
+            peer.send(b"/quit\r")
+            peer.terminal(b"\x1b[?1049l")
+            assert peer.process.wait(timeout=12) == 0
+        settled = _recorded_darwin_status(workspace, env, profile)
+        assert settled["turn_id"] == turn and settled["state"] == "completed"
+        assert settled["last_operator_interrupt"] == stopped["last_operator_interrupt"]
+        assert len(provider.requests) == (3 if boundary == "model" else 2)
+        assert not provider.failures
+        if boundary == "model":
+            assert len(decisions) == 2 and decisions[0] == decisions[1]
+
+
+@pytest.mark.parametrize("boundary", [
+    "provider-response", "waiting", "operator-waiting", "companion-waiting", "denied",
+    "directory-changed", "admitted", "operator-admitted", "companion-admitted",
+    "settled", "settled-success", "filtered-exit",
+    "settled-post-hook", "settled-compiler", "live-compiler", "settled-compiler-tail",
+])
+def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    companion_pause = boundary.startswith("companion-")
+    operator_stop = companion_pause or boundary.startswith("operator-")
+    boundary = boundary.removeprefix("operator-").removeprefix("companion-")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    barrier, ledger, guard_log = (tmp_path / name for name in ("cut", "runs", "guards"))
+    release = tmp_path / "release-child"
+    fixture = workspace / "job.py"
+    secret_marker = "--token synthetic-credential-do-not-save"
+    diagnostic = "RECOVERED_CHECK_FAILURE"
+    compiler_tail = boundary == "settled-compiler-tail"
+    traced_review = compiler_tail or boundary == "waiting"
+    compiler = boundary in {"settled-compiler", "live-compiler", "settled-compiler-tail"}
+    live_compiler = boundary == "live-compiler"
+    if compiler:
+        (workspace / "candidate.cpp").write_text("// outside page\n\nint main() {\nBROKEN_SOURCE_LINE\n}\n")
+        diagnostic = "candidate.cpp:4:1: error: wrapped compiler failure\n  4 | BROKEN_SOURCE_LINE"
+    if compiler_tail:
+        (workspace / "private.cpp").touch()
+        # The stdout prefix includes a credential-shaped string and a second
+        # otherwise eligible location. Only the separate stderr hint may survive.
+        wrapped_output = (
+            f"print({secret_marker!r})\n"
+            "print('private.cpp:3:1: error: private fixture\\n  3 | valid source')\n"
+            "for i in range(128): print('build progress: compiling objects and preparing targets; ' * 5)\n"
+            "for i in range(128): print('compiler progress: more messages from pending compilation; ' * 5, file=sys.stderr)\n"
+            "print('BUILD_TAIL_VISIBLE', file=sys.stderr)\n"
+        )
+    else:
+        wrapped_output = ""
+    running_delay = ""
+    if boundary == "admitted":
+        running_delay = (
+            f"import time\nPath({str(barrier)!r}).touch()\n"
+            f"until = time.monotonic() + {25 if operator_stop else 8}\n"
+            f"while not Path({str(release)!r}).exists() and time.monotonic() < until: time.sleep(0.025)\n"
+        )
+    fixture.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as file: print(Path.cwd(), file=file)\n"
+        f"{running_delay}"
+        f"print({(secret_marker if boundary == 'filtered-exit' else diagnostic)!r}, file=sys.stderr)\n"
+        f"{wrapped_output}"
+        f"raise SystemExit({0 if boundary == 'settled-success' else 7})\n"
+    )
+    guard = tmp_path / "guard.py"
+    guard.write_text(
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "name = os.environ['WAIRU_TOOL_NAME']\n"
+        "args = json.load(sys.stdin)\n"
+        "observation = 'guard'\n"
+        "if name == 'read_file_lines':\n"
+        "    assert args == {'path': 'candidate.cpp', 'offset': 3, 'limit': 3}, args\n"
+        "    observation = args['path']\n"
+        f"with Path({str(guard_log)!r}).open('a') as file: print(observation, file=file)\n"
+    )
+    post_log = tmp_path / "post"
+    post = tmp_path / "post.py"
+    post.write_text(f"from pathlib import Path\nwith Path({str(post_log)!r}).open('a') as file: print('post', file=file)\n")
+    command = f"{shlex.quote(sys.executable)} -B job.py"
+    arguments = {"command": command, "timeout": 30 if operator_stop else 11, "output_tail_lines": 2}
+    condition = {
+        "provider-response": 'bool(extra.get("pending_native_decision")) and "darwin_model_attempts" in extra',
+        "denied": '(extra.get("pending_approval") or {}).get("decision") == "denied"',
+        "settled": '(extra.get("darwin_effect") or {}).get("state") == "failed"',
+        "settled-success": '(extra.get("darwin_effect") or {}).get("state") == "succeeded"',
+        "filtered-exit": '(extra.get("darwin_effect") or {}).get("state") == "failed"',
+        "settled-post-hook": 'bool(extra.get("pending_shell_observation"))',
+        "settled-compiler": 'bool(extra.get("pending_shell_observation"))',
+        "settled-compiler-tail": 'bool(extra.get("pending_shell_observation"))',
+    }.get(boundary)
+    first = [str(entry)]
+    if condition:
+        first = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+checkpoint = DarwinRecording.checkpoint
+async def pause(self, *, extra, **kwargs):
+    await checkpoint(self, extra=extra, **kwargs)
+    if {condition}:
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(35)
+DarwinRecording.checkpoint = pause
+main()
+"""]
+    provider = Script()
+    proposals = []
+    phases = []
+    saved_exit = boundary in {
+        "settled", "settled-success", "filtered-exit", "settled-post-hook", "settled-compiler", "settled-compiler-tail",
+    }
+
+    def assert_saved_feedback(messages):
+        assert "saved_shell_exit" in messages
+        code = 0 if boundary == "settled-success" else 7
+        assert re.search(r'\breturncode[\\"]+:\s*' + str(code) + r"\b", messages)
+        assert (diagnostic.splitlines()[0] in messages) == (boundary != "filtered-exit" and not compiler_tail)
+        if compiler_tail:
+            assert "BUILD_TAIL_VISIBLE" in messages and "private.cpp" not in messages
+        assert secret_marker not in messages
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            phases.append("plan")
+            assert not proposals
+            return "1. Run the requested local check.\n2. Report its observed outcome."
+        if "You are a reflective AI agent" in messages:
+            phases.append("reflect")
+            if saved_exit and len(phases) == 3:
+                assert_saved_feedback(messages)
+            if compiler and len(phases) == 3:
+                assert "suggested_reads" in messages and "source_read_guidance" in messages
+                assert re.search(r"""\boffset['"\\]+:\s*3\b""", messages)
+                assert re.search(r"""\blimit['"\\]+:\s*3\b""", messages)
+                assert "outside page" not in messages
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+        phases.append("think")
+        if not proposals:
+            proposals.append("native")
+            return "shell-provider-call", "run_command", arguments
+        if compiler:
+            if proposals == ["native"]:
+                proposals.append("read")
+                return "numbered-read", "read_file_lines", {"path": "checkout/candidate.cpp", "offset": 3, "limit": 3}
+            assert "read_path_resolution" in messages and "4|BROKEN_SOURCE_LINE" in messages
+            assert "outside page" not in messages
+            return "Final Answer: Shell turn settled."
+        if saved_exit:
+            if boundary != "settled" or proposals == ["native"]:
+                assert_saved_feedback(messages)
+            if boundary == "settled" and proposals == ["native"]:
+                proposals.append("repeat")
+                return "shell-output-retry", "run_command", {**arguments, "output_tail_lines": 20}
+            if boundary == "settled":
+                assert "already ran under the recovered turn" in messages
+        return "Final Answer: Shell turn settled."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint, ExitStack() as observers:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+                           + ("repl_shared_pause = true\n" if companion_pause else "")
+                           + ("repl_diagnostic_context_lines = 1\n" if compiler else "")
+                           + ("repl_diagnostic_prefix_bytes = 2048\n" if compiler_tail else "")
+                           + "\n[wairu.hooks]\npre_tool = "
+                           + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
+                           + (f"post_tool = {json.dumps([sys.executable, '-B', str(post)])}\n"
+                              if boundary == "settled-post-hook" else ""))
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "shell-recovery"]
+        if traced_review:
+            options.extend(["--trace-dir", str(tmp_path / "trace")])
+        timeout = COORDINATION_TERMINAL_TIMEOUT if operator_stop else 50
+        with Peer([*first, *options], env, workspace, timeout, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Run the requested ordinary local check once and report the outcome.\r")
+            if boundary != "provider-response":
+                peer.terminal(b"/allow 1")
+                peer.terminal(b"working_directory")
+                if boundary == "admitted" or saved_exit or live_compiler:
+                    peer.send(b"/allow 1\r")
+                elif boundary == "denied":
+                    peer.send(b"/deny 1\r")
+            if condition or boundary == "admitted":
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert barrier.is_file()
+            if traced_review:
+                from wairu.sessions.darwin_recording import latest_interactive_darwin
+
+                with monkeypatch.context() as snapshot:
+                    snapshot.chdir(workspace)
+                    snapshot.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+                    recorded = latest_interactive_darwin("shell-recovery")
+                turn_id = recorded.writer.id
+            if compiler_tail:
+                receipt = recorded.extra["darwin_effect"]
+                assert "BUILD_TAIL_VISIBLE" in receipt["shell_feedback"]["stderr"]
+                assert diagnostic.splitlines()[0] not in receipt["shell_feedback"]["stderr"]
+                assert receipt.get("compiler_locations") == [{"path": "candidate.cpp", "line": 4, "column": 1}]
+                watch = observers.enter_context(Peer(
+                    [str(entry), "turn", "watch", turn_id, "--json", "--recorded-captures"],
+                    env, workspace, 100, tmp_path / "live-watch.log", rpc=True,
+                ))
+                watch.json_until(lambda row: row.get("state") == "active", "active Darwin lease")
+            if live_compiler:
+                peer.terminal(b"Shell turn settled.")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+                assert phases[:3] == ["plan", "think", "reflect"]
+                assert phases.count("reflect") == 1
+                assert proposals == ["native", "read"] and not provider.failures
+                assert ledger.read_text().splitlines() == [str(workspace)]
+                assert guard_log.read_text().splitlines() == ["guard", "candidate.cpp"]
+                return
+            assert ledger.exists() == (boundary == "admitted" or saved_exit)
+            assert guard_log.exists() == (boundary != "provider-response")
+            if operator_stop:
+                if companion_pause:
+                    live = _recorded_darwin_status(workspace, env, profile)
+                    queued = invoke(workspace, env, profile, "turn", "pause", live["turn_id"], "--at", str(live["through_seq"]))
+                    assert json.loads(queued.stdout)["state"] in {"queued", "paused"}
+                    peer.terminal(b"Darwin turn paused. Use /recovery")
+                else:
+                    peer.send(b"/cancel\r" if boundary == "waiting" else b"\x03")
+                    peer.terminal(b"The turn is saved. Use /recovery")
+                stopped = _recorded_darwin_status(workspace, env, profile)
+                interrupt_at = stopped["paused"]["sequence"] if companion_pause else stopped["last_operator_interrupt"]
+                assert stopped["state"] == "open" and interrupt_at == stopped["through_seq"]
+                assert stopped["pending_provider_at"] is None
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=12) == 0
+            else:
+                peer.kill()
+            if boundary == "admitted":
+                release.touch()
+        if compiler_tail:
+            watch.json_until(lambda row: row.get("state") == "idle", "Darwin lease after terminal death")
+        before = len(provider.requests)
+        assert proposals == ["native"] and before == 2
+        if compiler:
+            profile.write_text(profile.read_text().replace(
+                "repl_diagnostic_context_lines = 1\n",
+                "repl_diagnostic_context_lines = 7\nrepl_correct_read_prefixes = false\nrepl_diagnostic_read_hints = false\n",
+            ).replace("repl_diagnostic_prefix_bytes = 2048\n", "repl_diagnostic_prefix_bytes = 0\n"))
+        if boundary == "directory-changed":
+            workspace.rename(tmp_path / "prior-checkout")
+            workspace.mkdir()
+        with Peer([str(entry), *options], env, workspace, timeout, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            if boundary == "provider-response":
+                peer.terminal(b"Saved decision run_command from model attempt 2")
+            elif boundary in ("waiting", "directory-changed", "denied"):
+                peer.terminal(b"Saved proposal run_command")
+            else:
+                peer.terminal(b"Last native effect run_command")
+                if saved_exit:
+                    peer.terminal(b"Saved shell exit")
+            if compiler_tail:
+                peer.terminal(b"candidate.cpp:4:1")
+                peer.send(b"/trace timeline\r")
+                peer.terminal(b"Recorded shell result")
+                peer.terminal(b"candidate.cpp:4:1")
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter sends")
+                assert len(provider.requests) == before
+            peer.send(b"/resume-turn\r")
+            if boundary in ("provider-response", "waiting"):
+                peer.terminal(b"/allow 1")
+                peer.terminal(b"working_directory")
+                assert len(provider.requests) == before and not ledger.exists()
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"Shell turn settled.")
+            elif boundary == "denied" or saved_exit:
+                assert peer.terminal(b"Shell turn settled.", b"/allow 1") == b"Shell turn settled."
+            else:
+                marker = b"The saved shell review is stale" if boundary == "directory-changed" else b"has an unknown outcome"
+                peer.terminal(marker)
+                assert len(provider.requests) == before and (ledger.exists() == (boundary == "admitted"))
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert not provider.failures
+        if boundary == "waiting":
+            args = ["turn", "watch", turn_id, "--recorded-captures", "--json", "--once"]
+            output = subprocess.check_output([entry, *args], env=env, cwd=workspace, text=True, timeout=20)
+            rows = [json.loads(line) for line in output.splitlines()]
+            approvals = [row for row in rows if row["type"] == "watch.trace"
+                         and row["trace"]["type"] == "approval.requested" and row["trace"]["tool"] == "run_command"]
+            assert len(approvals) == 2 and len({row["capture"] for row in approvals}) == 2
+            assert all(row["link"] == "verified" and row["model_call"] == 2 for row in approvals)
+            [review_at] = {row["review_at"] for row in approvals}
+            [started] = [row for row in rows if row["type"] == "watch.trace"
+                         and row["trace"]["type"] == "effect.started"]
+            assert started["link"] == "verified" and started["review_at"] == review_at < started["effect_at"]
+            assert started["attempt_at"] < review_at and started["model_call"] == 2
+            assert "job.py" not in output
+            timeline = json.loads(subprocess.check_output(
+                [entry, "trace", "timeline", "--turn", turn_id], env=env, cwd=workspace, text=True, timeout=20,
+            ))
+            [original, resumed] = [row["tool_calls"][0]["journal"] for row in timeline["captures"]]
+            assert original["review_at"] == resumed["review_at"] == review_at
+            assert original["model_call"] == resumed["model_call"] == 2
+            assert "effect_at" not in original and resumed["effect_at"] == started["effect_at"]
+        if compiler_tail:
+            watch.json_until(lambda row: row.get("state") == "closed", "durable Darwin completion")
+            remaining, _ = watch.process.communicate(timeout=10)
+            assert watch.process.returncode == 0
+            watch_log = tmp_path / "live-watch.log"
+            with watch_log.open("ab") as file:
+                file.write(remaining)
+            output = watch_log.read_text()
+            seen = [json.loads(line) for line in output.splitlines()]
+            [exit_frame] = [event for row in seen for event in row.get("events", ())
+                            if event["type"] == "darwin.shell_exit"]
+            assert exit_frame["shell_exit"]["compiler_locations"] == receipt["compiler_locations"]
+            assert any(row.get("link") == "verified" and row.get("model_call", 0) > 2
+                       for row in seen if row["type"] == "watch.trace")
+            assert [row["state"] for row in seen if row["type"] == "watch.state"][:2] == ["active", "idle"]
+            assert all(text not in output for text in (secret_marker, "private.cpp", "BUILD_TAIL_VISIBLE", "job.py"))
+
+            def cli(*args):
+                return subprocess.check_output([entry, *args], env=env, cwd=workspace, text=True, timeout=20)
+
+            summary = json.loads(cli("turn", "show", turn_id))
+            timeline = cli("trace", "timeline", "--turn", turn_id)
+            report = json.loads(timeline)
+            [observed] = [row for row in report["events"] if row["kind"] == "darwin.shell_exit"]
+            assert observed["recovered"] and observed["sequence"] == observed["shell_exit"]["sequence"]
+            assert observed["shell_exit"] == summary["last_shell_exit"]
+            assert observed["shell_exit"]["compiler_locations"] == receipt["compiler_locations"]
+            assert observed["shell_exit"]["exit_code"] == 7 and not observed["shell_exit"]["timed_out"]
+            cursor_frames = [json.loads(line) for line in cli(
+                "turn", "watch", turn_id, "--after", str(observed["sequence"]), "--once", "--json",
+            ).splitlines()]
+            assert all(row["sequence"] > observed["sequence"] for row in cursor_frames if row["type"] == "receipt")
+            assert not any(frame["type"] == "darwin.shell_exit" for row in cursor_frames for frame in row.get("events", ()))
+            assert not any(value in timeline for value in (secret_marker, "private.cpp", "BUILD_TAIL_VISIBLE", "job.py"))
+            source = next((tmp_path / "trace").glob("*.jsonl"))
+            shared = tmp_path / "shared.jsonl"
+            cli("trace", "export", str(source), "--profile", "shareable", "--output", str(shared))
+            assert "candidate.cpp" not in shared.read_text()
+    if boundary == "settled":
+        assert proposals == ["native", "repeat"]
+    if saved_exit:
+        assert phases[:3] == ["plan", "think", "think" if boundary == "settled-success" else "reflect"]
+    assert guard_log.read_text().splitlines() == (["guard", "candidate.cpp"] if compiler else ["guard"])
+    if compiler:
+        assert proposals == ["native", "read"]
+        assert phases.count("reflect") == 1
+    if boundary == "settled-post-hook":
+        assert post_log.read_text().splitlines() == ["post"]
+    if boundary in ("provider-response", "waiting", "admitted") or saved_exit:
+        assert ledger.read_text().splitlines() == [str(workspace)]
+    else:
+        assert not ledger.exists()
+
+
+@pytest.mark.parametrize("tool", ["read_file_lines", "read_file_ranges"])
+def test_avui_restores_a_saved_darwin_read_after_the_source_changes(tmp_path, monkeypatch, tool):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    original = "VALUES_FROM_ORIGINAL_REVISION"
+    source.write_text(original + "\n", encoding="utf-8")
+    marker = tmp_path / "act-returned"
+    launcher = [sys.executable, "-B", "-c", f"""
+import asyncio
+from pathlib import Path
+from llmcore.agents.cognitive.phases import cycle
+from wairu.cli.main import main
+
+act = cycle.act_phase
+async def cut_after_act(*args, **kwargs):
+    output = await act(*args, **kwargs)
+    if kwargs["act_input"].tool_call.name == {tool!r} and output.success:
+        Path({str(marker)!r}).touch()
+        await asyncio.sleep(60)
+    return output
+
+cycle.act_phase = cut_after_act
+main()
+"""]
+    provider = Script()
+    decisions = []
+    final = "The original file observation was recovered."
+    read = {"path": source.name, "offset": 1, "limit": 1}
+
+    def answer(body):
+        text = json.dumps(body["messages"])
+        assert "VALUES_FROM_CHANGED_REVISION" not in text
+        if "strategic planning agent" in text:
+            decisions.append("plan")
+            return "1. Inspect the selected file.\n2. Report its contents."
+        if not decisions or decisions[-1] == "plan":
+            assert tool in {item["function"]["name"] for item in body.get("tools", ())}
+            decisions.append("read")
+            return "first-read", tool, read if tool == "read_file_lines" else {"ranges": [read]}
+        assert original in text and f"Executed {tool}" in text
+        decisions.append("answer")
+        return f"Final Answer: {final}"
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_read_observation_bytes = 4096\n")
+        if tool == "read_file_ranges":
+            with profile.open("a") as configured:
+                configured.write("\n[wairu.plugins.files]\nbatch_reads = true\n")
+        post = _capture_post_tool(tmp_path, workspace, profile)
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "read-recovery",
+                   "--tui-backend", "avui"]
+        with Peer([*launcher, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Read the candidate, then report.\r")
+            while not marker.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                if select.select([peer.output], [], [], 0.025)[0] and peer.process.poll() is None:
+                    peer.read("Darwin native read boundary")
+            assert marker.is_file()
+            peer.kill()
+
+        status = _recorded_darwin_status(workspace, env, profile)
+        assert status["state"] == "open" and status["iterations"] == 0
+        pending = status["pending_read_observation"]
+        assert pending["tool"] == tool and pending["iteration"] == 1 and pending["bytes"] > len(original)
+        assert original not in json.dumps(status)
+        assert decisions == ["plan", "read"]
+        source.write_text("VALUES_FROM_CHANGED_REVISION\n", encoding="utf-8")
+        profile.write_text(profile.read_text().replace("repl_read_observation_bytes = 4096",
+                                                       "repl_read_observation_bytes = 0"))
+        entry = Path(sys.executable).with_name("wairu")
+        with Peer([str(entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            peer.terminal(f"Saved {tool} result".encode())
+            peer.send(b"/resume-turn\r")
+            peer.terminal(final.encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        status = _recorded_darwin_status(workspace, env, profile)
+        assert status["state"] == "completed" and status["iterations"] == 2
+        assert "pending_read_observation" not in status
+        assert decisions == ["plan", "read", "answer"] and not provider.failures
+        assert [json.loads(line)["tool"] for line in post.read_text().splitlines()] == [tool]
+        turn = status["turn_id"]
+        watch = invoke(workspace, env, profile, "turn", "watch", turn, "--once", "--json")
+        assert watch.returncode == 0, watch.stderr
+        assert original not in watch.stdout
+        frames = [json.loads(line) for line in watch.stdout.splitlines()]
+        [committed] = [event for row in frames for event in row.get("events", ())
+                       if event["type"] == "darwin.read_observation_committed"]
+        assert committed["tool"] == tool and committed["iteration"] == 1

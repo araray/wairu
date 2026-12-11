@@ -1,19 +1,28 @@
 # tests/unit/test_research_ingest.py
 """Tests for F9 part B — per-run document ingestion + grounded synthesis.
 
-Hermetic: no real semantiscan / network. A ``FakeCorpus`` stands in for the
-run-scoped vector backend so the plugin's gating, isolation, round-trip,
-size-bound and cleanup behaviour can be exercised deterministically.
+Hermetic: most tests use a fake corpus. The provenance fixtures exercise
+Semantiscan with an in-memory vector store and an offline embedder.
 """
 
 from __future__ import annotations
 
+import json
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from wairu.plugins.builtin.research import ResearchPlugin
 from wairu.sessions.research_corpus import (
     RESEARCH_COLLECTION_PREFIX,
     research_collection_name,
+)
+from wairu.sessions.research_receipt import (
+    ResearchEvidence,
+    observation_digest,
+    verify_research_receipt,
 )
 from wairu.sessions.research_state import make_source
 
@@ -188,6 +197,175 @@ class TestRoundTrip:
         # source id matches part-A make_source() so citations align.
         assert item["source_id"] == make_source(url)["id"]
         assert item["url"] == make_source(url)["url"]
+
+
+@pytest.fixture
+def document_backend(monkeypatch):
+    adapters = pytest.importorskip("semantiscan.adapters.standalone")
+    from semantiscan.adapters import llmcore_adapter
+
+    store = adapters.InMemoryVectorStore()
+    embedder = adapters.SimpleEmbedder(dim=32)
+    monkeypatch.setattr(llmcore_adapter, "create_adapters_from_llmcore", lambda _: {
+        "storage": store, "embedder": embedder,
+    })
+    return store
+
+
+async def test_pdf_provenance_binds_identical_filenames_to_distinct_revisions(tmp_path, document_backend):
+    fitz = pytest.importorskip("fitz")
+    paths = []
+    for name, subject in (("alpha", "Alpha monitors marine turtles"), ("beta", "Beta monitors river dolphins")):
+        folder = tmp_path / name
+        folder.mkdir()
+        path = folder / "field-notes.pdf"
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            page.insert_textbox(fitz.Rect(40, 40, 550, 650), (
+                f"{subject}. The field observations took place over twenty weeks. "
+                "Researchers recorded the date and location of every observation."
+            ))
+            pdf.save(path)
+        paths.append(path)
+
+    plugin = await _make_plugin()
+    plugin.set_llmcore(object())
+    for path in paths:
+        output = await plugin.research_ingest(str(path))
+        assert output["status"] == "success", output
+        assert output["document"]["source_sha256"] == sha256(path.read_bytes()).hexdigest()
+
+    initial = await plugin.research_search("observations in the field", top_k=15)
+    assert initial["status"] == "success" and not initial["withheld"]
+    by_source = {hit["url"]: hit for hit in initial["results"]}
+    assert set(by_source) == set(map(str, paths))
+    for path in paths:
+        hit = by_source[str(path)]
+        assert hit["source_file"] == str(path) and hit["start_line"] is None
+        provenance = hit["provenance"]
+        assert provenance["status"] == "current" and provenance["pages"] == [1, 1]
+        assert provenance["source_sha256"] == sha256(path.read_bytes()).hexdigest()
+        assert provenance["excerpt_sha256"] == sha256(hit["content"].encode()).hexdigest()
+    assert "turtles" in by_source[str(paths[0])]["content"]
+    assert "dolphins" in by_source[str(paths[1])]["content"]
+
+    paths[0].write_bytes(b"changed after ingestion")
+    searched = await plugin.research_search("observations in the field", top_k=15)
+    assert [hit["url"] for hit in searched["results"]] == [str(paths[1])]
+    assert searched["withheld"] == {"stale": 1}
+
+    # A store can retain the same IDs and source metadata while its text changes.
+    document, = [doc for doc, _, _ in plugin._documents.values() if doc.original == paths[1]]
+    assert not Path(document.indexed_path).exists()  # noqa: ASYNC240
+    hit = by_source[str(paths[1])]
+    await document_backend.add(
+        initial["collection"], [hit["chunk_id"]], [[0.2] * 32], ["Altered passage"],
+        [{"file_path": document.indexed_path}],
+    )
+    searched = await plugin.research_search("observations in the field", top_k=15)
+    assert searched["results"] == []
+    assert searched["withheld"] == {"stale": 1, "passage_mismatch": 1}
+
+
+async def test_downloaded_document_keeps_capture_provenance_after_cleanup(tmp_path, monkeypatch, document_backend):
+    pytest.importorskip("bs4")
+    download = tmp_path / "source.html"
+    download.write_text(
+        "<html><body><article><h1>Field observations</h1>"
+        "<p>Researchers recorded volcanic activity in three valleys. "
+        "These observations covered historical events and present-day monitoring.</p></article></body></html>"
+    )
+    digest = sha256(download.read_bytes()).hexdigest()
+    original_copy = tmp_path / "retained-copy.html"
+    original_copy.write_bytes(download.read_bytes())
+
+    async def materialize(self, url, cap):
+        return str(download), None, True
+
+    monkeypatch.setattr(ResearchPlugin, "_download_url", materialize)
+    plugin = await _make_plugin()
+    plugin.set_llmcore(object())
+    evidence = ResearchEvidence()
+    plugin.set_evidence_observer(evidence.observe)
+    url = "https://user:private@example.com/observations?token=private"
+    result = await plugin.research_ingest(url)
+    assert result["status"] == "success", result
+    assert not download.exists()
+
+    report = await plugin.research_search("volcanic activity")
+    assert not report["withheld"]
+    assert report["results"]
+    for hit in report["results"]:
+        assert hit["url"] == url
+        assert hit["provenance"]["status"] == "captured"
+        assert hit["provenance"]["source_sha256"] == digest
+
+    claim = "Researchers recorded volcanic activity in three valleys."
+
+    async def judge(prompt):
+        entry, = json.loads(prompt)["claims"]
+        passage = next(row for row in entry["passages"] if claim in row["text"])
+        return json.dumps({"claims": [{"claim_id": entry["claim_id"], "evidence": [
+            {"passage_id": passage["passage_id"], "relation": "supports", "quote": claim},
+        ]}]})
+
+    plugin.set_claim_judge(judge)
+    verdict, = (await plugin.research_verify([claim]))["verifications"]
+    assert verdict["status"] == "supported"
+    citation, = verdict["evidence"]
+    assert citation["source_sha256"] == digest and citation["quote"] == claim
+    await plugin.on_session_end(RUN_ID)
+    assert result["collection"] not in await document_backend.list_collections()
+    receipt = tmp_path / "research.json"
+    saved = evidence.save(receipt, RUN_ID)
+    assert "private" not in receipt.read_text() and str(tmp_path) not in receipt.read_text()
+    assert saved["claim_digests"] == [observation_digest(claim)]
+    checked = verify_research_receipt(receipt, expect=saved["sha256"], sources={digest: original_copy})
+    assert checked["source_verified"] and checked["expected_digest_matched"]
+    assert {item["observation_kind"] for item in checked["passages"]} == {"claim", "search"}
+    assert all(row["source_kind"] == "download_capture" for row in checked["passages"])
+    supporting = next(row for row in checked["passages"]
+                      if row["chunk_id"] == citation["chunk_id"] and row["observation_kind"] == "claim")
+    start, end = citation["char_span"]
+    assert supporting["excerpt"][start:end] == citation["quote"]
+
+
+async def test_research_reopen_requires_the_saved_collection(tmp_path, document_backend):
+    pytest.importorskip("bs4")
+    source = tmp_path / "field-notes.html"
+    source.write_text(
+        "<html><body><article><h1>Field observations</h1>"
+        "<p>Crews recorded the deposit at three distinct shoreline stations over twenty weeks.</p>"
+        "</article></body></html>"
+    )
+    first = await _make_plugin()
+    first.set_llmcore(object())
+    checkpoints = []
+
+    async def save(value):
+        checkpoints.append(value)
+
+    first.set_corpus_checkpoint(save)
+    ingested = await first.research_ingest(str(source))
+    assert ingested["status"] == "success", ingested
+    [saved] = checkpoints
+    await first.shutdown()
+    assert ingested["collection"] in await document_backend.list_collections()
+
+    resumed = await _make_plugin()
+    resumed.set_llmcore(object())
+    resumed.set_corpus_checkpoint(save, saved)
+    result = await resumed.research_search("shoreline stations")
+    assert result["status"] == "success" and result["results"] and not result["withheld"]
+    await resumed.finish_corpus()
+    assert ingested["collection"] not in await document_backend.list_collections()
+
+    missing = await _make_plugin()
+    missing.set_llmcore(object())
+    missing.set_corpus_checkpoint(save, saved)
+    result = await missing.research_search("shoreline stations")
+    assert result["status"] == "error" and "saved research collection is unavailable" in result["error"]
+    assert ingested["collection"] not in await document_backend.list_collections()
 
 
 class TestSizeBound:

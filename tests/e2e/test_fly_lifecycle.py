@@ -18,6 +18,14 @@ import pytest
 from wairu.cli.commands.fly import _run_autonomous
 
 
+@pytest.fixture(autouse=True)
+def isolated_fly_state(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for area in ("CONFIG", "DATA", "STATE", "CACHE"):
+        monkeypatch.setenv(f"XDG_{area}_HOME", str(tmp_path / area.lower()))
+
+
 @pytest.fixture
 def mock_session():
     """Create a mock AutonomousSession with AsyncMock methods."""
@@ -25,7 +33,14 @@ def mock_session():
     session.session_id = "test-fly-session"
     session.goal = "Test goal"
     session.execution_engine = "lite"
+    session.provider = None
+    session.model = None
+    session._llmcore.config = {"providers": {"fixture": {"type": "openai"}}}
+    session._llmcore.get_provider.return_value = SimpleNamespace(default_model="fixture-model")
+    session._llmcore._provider_manager.configured_name.return_value = "fixture"
+    session._darwin_model_checkpoint_available = True
     session.close = AsyncMock()
+    session.finish_research_corpus = AsyncMock()
     session.get_plan = AsyncMock(return_value=[{"description": "Step 1"}])
     session.run_iteration = AsyncMock(
         return_value={
@@ -43,7 +58,15 @@ def mock_session():
 def mock_session_manager(mock_session):
     """Create a mock SessionManager that returns mock_session."""
     manager = MagicMock()
-    manager.create_autonomous_session = AsyncMock(return_value=mock_session)
+
+    async def create_session(*, before_work=None, **kwargs):
+        if kwargs.get("session_id") is not None:
+            mock_session.session_id = kwargs["session_id"]
+        if before_work is not None:
+            await before_work(mock_session)
+        return mock_session
+
+    manager.create_autonomous_session = AsyncMock(side_effect=create_session)
     manager.close = AsyncMock()
     return manager
 
@@ -66,6 +89,59 @@ class TestSessionCleanup:
                 dry_run=False,
             )
 
+        mock_session.close.assert_awaited_once()
+        mock_session_manager.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_failed_admission_closes_the_partial_session_before_planning(self, tmp_path):
+        from wairu.sessions.manager import AutonomousSession, SessionManager
+
+        manager = SessionManager(data_dir=tmp_path)
+        admit = AsyncMock(side_effect=PermissionError("Checkpoint is not writable"))
+        with (
+            patch.object(AutonomousSession, "_init_grimoire", new_callable=AsyncMock),
+            patch.object(AutonomousSession, "_init_llmcore", new_callable=AsyncMock),
+            patch.object(AutonomousSession, "_init_goal_manager", new_callable=AsyncMock) as plan,
+            patch.object(AutonomousSession, "close", new_callable=AsyncMock) as close,
+            pytest.raises(PermissionError, match="Checkpoint is not writable"),
+        ):
+            await manager.create_autonomous_session("Research the fixture", before_work=admit)
+
+        admit.assert_awaited_once()
+        plan.assert_not_awaited()
+        close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_research_receipt_is_linked_before_the_session_closes(
+        self, mock_session, mock_session_manager, tmp_path,
+    ):
+        from wairu.sessions.research_receipt import verify_research_receipt
+
+        receipt = tmp_path / "evidence.json"
+        report = tmp_path / "report.md"
+        mock_session.get_research_state.return_value = {"goal": "Research topic"}
+
+        async def close():
+            checked = verify_research_receipt(receipt)
+            assert checked["receipt_verified"]
+            assert checked["sha256"] in report.read_text()
+
+        mock_session.close.side_effect = close
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=1,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+                research=True,
+                final_output_path=report,
+                evidence_output=receipt,
+            )
+        mock_session.set_research_evidence_observer.assert_called_once()
         mock_session.close.assert_awaited_once()
         mock_session_manager.close.assert_awaited_once()
 
@@ -215,11 +291,16 @@ class TestSessionCleanup:
         assert mock_session._iteration == 2
         assert mock_session._total_cost == 0.25
         assert mock_session._agent_state.session_id == "fly-resume-session"
+        assert state_mgr.checkpoint.await_args_list[0].kwargs["extra"]["darwin_route"]["model"] == "fixture-model"
         checkpoint_phases = [
             call.kwargs["phase"] for call in state_mgr.checkpoint.await_args_list
+            if "phase" in call.kwargs
         ]
-        assert checkpoint_phases == ["resumed", "iteration_start", "darwin"]
-        assert state_mgr.checkpoint.await_args.kwargs["iteration"] == 3
+        assert checkpoint_phases == ["resumed", "iteration_start", "completion_ready"]
+        completion = state_mgr.checkpoint.await_args.kwargs
+        assert completion["iteration"] == 3
+        assert completion["extra"]["darwin_completion"]["answer"] == "done"
+        state_mgr.reset.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_session_closed_on_dry_run(self, mock_session, mock_session_manager):

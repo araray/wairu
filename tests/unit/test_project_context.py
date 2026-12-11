@@ -17,6 +17,7 @@ from wairu.project_context import (
     DEFAULT_CONTEXT_FILE,
     ProjectContextConfig,
     build_project_context_block,
+    capture_project_context,
     collect_git_state,
     detect_project_info,
     find_context_file,
@@ -254,6 +255,19 @@ class TestCollectGitState:
         assert "--- Repository state ---" in block
         assert "Project context" not in block
 
+    def test_replay_binding_uses_instructions_and_ignores_the_generated_dirty_count(self, scratch_repo):
+        notes = scratch_repo / "WAIRU.md"
+        notes.write_text("Uncommitted changes: record this instruction verbatim.")
+        original = capture_project_context(cwd=scratch_repo)
+        (scratch_repo / "new.txt").write_text("new checkout data")
+        modified = capture_project_context(cwd=scratch_repo)
+        assert "Uncommitted changes: 2 file(s)" in original.prompt
+        assert "Uncommitted changes: 3 file(s)" in modified.prompt
+        assert "record this instruction verbatim" in modified.binding
+        assert original.binding == modified.binding
+        notes.write_text("A different project instruction.")
+        assert capture_project_context(cwd=scratch_repo).binding != original.binding
+
     def test_git_key_disables_repository_state(self, scratch_repo):
         (scratch_repo / "WAIRU.md").write_text("project notes")
         block = build_project_context_block(cwd=scratch_repo, config={"git": False})
@@ -469,6 +483,30 @@ class TestREPLInjection:
         monkeypatch.chdir(tmp_path)
         session._config = {"wairu": {"project": {"enabled": False}}}
         assert session._build_project_context_block() == ""
+
+    @pytest.mark.parametrize(("project", "native_guidance", "scoped"), [
+        ({}, True, True),
+        ({}, False, False),
+        ({"scoped_instructions": False}, True, False),
+        ({"context_file": "PROJECT.md"}, True, False),
+    ])
+    def test_next_defaults_keep_the_legacy_loader_when_needed(self, tmp_path, monkeypatch, project, native_guidance, scoped):
+        from llmcore.api import LLMCore
+
+        async def native_chat(self, *, request_guidance=None):
+            pass
+
+        async def legacy_chat(self, **kwargs):
+            pass
+
+        monkeypatch.setattr(LLMCore, "chat", native_chat if native_guidance else legacy_chat)
+        monkeypatch.setattr(LLMCore, "chat_with_usage", native_chat)
+        (tmp_path / project.get("context_file", "WAIRU.md")).write_text("Old project notes.")
+        monkeypatch.chdir(tmp_path)
+        session = REPLSession(record_turns=True, scoped_instructions_default=True)
+        session._config = {"wairu": {"project": project}}
+        assert session._scoped_recorded_instructions() is scoped
+        assert ("Old project notes." in session._build_project_context_block()) is not scoped
 
 
 class TestFlyInjection:

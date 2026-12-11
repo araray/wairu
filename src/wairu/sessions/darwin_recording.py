@@ -1,0 +1,686 @@
+"""SQLite checkpoints for recorded Darwin turns."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from pathlib import Path
+from uuid import UUID
+
+from wairu.sessions.compiler_feedback import valid_compiler_locations
+from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pending_interactive_darwin_in
+from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
+from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
+from wairu.sessions.darwin_attempts import read_fly_attempts
+from wairu.sessions.darwin_retry import REQUEST_PIN, RESEND_OF, RETRY_AUTHORIZATION, SHARED_PROVIDER_RETRY
+from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
+from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
+from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
+from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest, default_journal
+from wairu.sessions.turn_pausing import DARWIN_PAUSED, DARWIN_PAUSED_EVENT, DARWIN_RESUMED, DARWIN_RESUMED_EVENT, SHARED_DARWIN_PAUSE
+
+DARWIN_RECORDING = "darwin-headless"
+DARWIN_COORDINATION_RECORDING_VERSION = 2
+DARWIN_COORDINATION_OBSERVATION_VERSION = 3
+DARWIN_COORDINATION_HOOK_VERSION = 4
+DARWIN_EDITOR_VERSION = 6
+DARWIN_EDITOR_READER_VERSION = 7
+DARWIN_EDITOR_PATCH_VERSION = 8
+DARWIN_EDITOR_HANDOFF_VERSION = 9
+DARWIN_EDITOR_IMAGES_VERSION = 10
+_EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
+                    DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
+DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
+DARWIN_OPERATOR_INTERRUPTED = "darwin.operator_interrupted"
+SKIPPED_COORDINATION_HOOK_GUIDANCE = (
+    "The operator skipped an interrupted coordination post-tool hook. Its outcome remains unknown. "
+    "Continue from the saved child result and check any work that depends on the hook."
+)
+
+
+def snapshot_limits(config: dict) -> dict[str, int]:
+    limits = {"max_iterations": 5, "max_string_chars": 4000, "max_observation_chars": 4000, "max_items": 50}
+    overrides = config.get("headless_resume_snapshot", {})
+    if not isinstance(overrides, dict) or overrides.keys() - limits.keys():
+        raise ValueError("[wairu.darwin].headless_resume_snapshot must contain recognized snapshot limits.")
+    for name, limit in overrides.items():
+        if type(limit) is not int or limit <= 0:
+            raise ValueError(f"[wairu.darwin].headless_resume_snapshot.{name} must be a positive integer.")
+        limits[name] = limit
+    return limits
+
+
+def find_darwin_recording(turn_id: str | None, *, include_interactive: bool = False, journal=None, workspace=None):
+    if turn_id is None:
+        return None
+    try:
+        turn_id = UUID(turn_id).hex
+        journal = default_journal() if journal is None else journal
+        with journal.transaction() as db:
+            row = db.execute(
+                "SELECT workspace, parent, category FROM streams WHERE id=? AND category IN (?, ?)",
+                (turn_id, DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING if include_interactive else DARWIN_RECORDING),
+            ).fetchone()
+    except (FileNotFoundError, UninitializedJournal, ValueError):
+        return None
+    if row is None:
+        return None
+    workspace = str(Path.cwd().resolve()) if workspace is None else workspace
+    if row["workspace"] != workspace:
+        raise ValueError("Resume this Darwin turn in its original workspace.")
+    return DarwinRecording(JournalWriter(journal, workspace, row["parent"], row["category"], turn_id))
+
+
+def latest_interactive_darwin(parent: str, *, prefer_pending: bool = False):
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    try:
+        with journal.transaction() as db:
+            turn_id = pending_interactive_darwin_in(db, workspace, parent) if prefer_pending else None
+            if turn_id is None:
+                row = db.execute(
+                    "SELECT id FROM streams WHERE workspace=? AND parent=? AND category=? ORDER BY rowid DESC LIMIT 1",
+                    (workspace, parent, INTERACTIVE_DARWIN_RECORDING),
+                ).fetchone()
+                turn_id = row["id"] if row else None
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    if turn_id is None:
+        return None
+    turn = DarwinRecording(JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING, turn_id))
+    turn.load()
+    return turn
+
+
+class DarwinRecording:
+    def __init__(self, writer: JournalWriter):
+        self.writer = writer
+        self.commit_event: asyncio.Event | None = None
+        self.session_id = (f"repl-darwin-{writer.id}" if writer.category == INTERACTIVE_DARWIN_RECORDING
+                           else f"headless-{writer.id}")
+        self._reset()
+
+    def _reset(self):
+        self.opening: dict = {}
+        self.opened_at = ""
+        self.extra: dict = {}
+        self.attempts: dict[int, dict] = {}
+        self.attempt_sequences: dict[int, int] = {}
+        self.provider_request_pins: dict[int, str] = {}
+        self.provider_resends: dict[int, int] = {}
+        self.provider_retry_authorizations: dict[int, dict] = {}
+        self.native_effects: dict[str, dict] = {}
+        self.shell_exits: dict[str, dict] = {}
+        self.tool_lineage = DarwinToolLineage()
+        self.file_edit_receipts: dict[str, tuple[dict, str]] = {}
+        self.reviewed_shell_commands: dict[str, str] = {}
+        self.shared_review_decisions: dict[str, dict] = {}
+        self.skipped_coordination_hooks: dict[int, dict] = {}
+        self.operator_interrupts: list[int] = []
+        self.paused: dict | None = None
+        self.pause_events: dict[int, str] = {}
+        self.questions: dict[str, dict] = {}
+        self.question_resolutions: dict[str, dict] = {}
+        self.completed: dict | None = None
+        self.abandoned = False
+        self.retry_provider_at: int | None = None
+        self.response_contract: DarwinResponse | None = None
+
+    @classmethod
+    def create(cls, *, interactive_parent: str | None = None, turn_id: str | None = None):
+        category = INTERACTIVE_DARWIN_RECORDING if interactive_parent is not None else DARWIN_RECORDING
+        return cls(JournalWriter(default_journal(), str(Path.cwd().resolve()), interactive_parent or "", category, turn_id))
+
+    @property
+    def pending(self) -> bool:
+        return self.completed is None and not self.abandoned
+
+    @property
+    def cursor(self) -> str:
+        return f"{self.writer.id[:8]}/{self.writer.tail}"
+
+    @property
+    def binds_coordination_at_dispatch(self) -> bool:
+        version = self.opening.get("version")
+        return version == DARWIN_COORDINATION_HOOK_VERSION or (
+            version in (INTERACTIVE_DARWIN_RESPONSE_VERSION, *_EDITOR_VERSIONS)
+            and bool(self.opening.get("private_council_scope") or self.opening.get("swarm_scope"))
+        )
+
+    def load(self):
+        with self.writer.journal.transaction() as db:
+            db.execute("BEGIN")
+            self.load_in(db)
+
+    def load_in(self, db):
+        self._reset()
+        self.writer.tail = 0
+        while page := self.writer.journal.events_in(db, self.writer.workspace, self.writer.category,
+                                                    self.writer.id, after=self.writer.tail):
+            for event in page:
+                self.apply_receipt(event)
+        if not self.opening:
+            raise ValueError("Darwin turn has no admission record.")
+        if provenance := self.opening.get("background_reply"):
+            from wairu.sessions.background_questions import darwin_background_source, verify_background_followup
+
+            writer = self.writer
+            if self.opening["prompt"] != self.opening["display_prompt"]:
+                raise ValueError("The Darwin follow-up prompt differs from the recorded answer.")
+            verify_background_followup(db, writer.workspace, writer.parent, writer.id,
+                                       self.opening["display_prompt"], provenance, engine="darwin")
+            source = darwin_background_source(db, writer.workspace, writer.parent, provenance["origin"])
+            if any(self.opening.get(key) != value for key, value in source.items()):
+                raise ValueError("The Darwin follow-up differs from its original route or authority.")
+
+    def apply_receipt(self, event: dict) -> None:
+        """Advance a read-only projection by one committed journal sequence."""
+        sequence = event["seq"]
+        if sequence != self.writer.tail + 1:
+            raise ValueError("The recorded Darwin turn has a missing journal sequence.")
+        self._apply(sequence, event["kind"], event["body"])
+        if sequence == 1:
+            self.opened_at = event["at"]
+        self.writer.tail = sequence
+
+    def _apply(self, sequence: int, kind: str, body: dict):
+        if kind == "darwin.opened" and not self.opening:
+            interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
+            schema_version = INTERACTIVE_DARWIN_RESPONSE_VERSION if interactive else DARWIN_RESPONSE_VERSION
+            supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
+                          DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS)
+                         if interactive else (1, schema_version))
+            if body.get("version") not in supported:
+                raise ValueError("This Darwin turn uses an unsupported recording version.")
+            if FlyDarwinRoute.from_extra(body) is None:
+                raise ValueError("The Darwin turn has no saved route.")
+            editor = interactive and body["version"] in _EDITOR_VERSIONS
+            if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
+                raise ValueError("Invalid recorded Darwin editor authority.")
+            if SHARED_PROVIDER_RETRY in body and (not interactive or body[SHARED_PROVIDER_RETRY] is not True):
+                raise ValueError("Invalid recorded Darwin provider recovery authority.")
+            if SHARED_DARWIN_PAUSE in body and (not interactive or body[SHARED_DARWIN_PAUSE] is not True):
+                raise ValueError("Invalid recorded Darwin pause authority.")
+            if "darwin_questions" in body:
+                from wairu.sessions.darwin_questions import validate_question_policy
+
+                if not interactive:
+                    raise ValueError("Blocking questions require recorded interactive Darwin.")
+                validate_question_policy(body["darwin_questions"])
+            terminal_steering = {key for key in ("darwin_owner_steering", "darwin_attached_steering") if key in body}
+            steering = body.get("darwin_steering")
+            if "darwin_steering" in body and (
+                not interactive or not (editor or terminal_steering) or type(steering) is not int or steering != 1
+            ):
+                raise ValueError("Invalid recorded Darwin steering authority.")
+            if terminal_steering and (editor or steering != 1 or any(body[key] is not True for key in terminal_steering)):
+                raise ValueError("Invalid recorded Darwin steering authority.")
+            if body["version"] == DARWIN_EDITOR_READER_VERSION or (
+                body["version"] in (DARWIN_EDITOR_PATCH_VERSION, DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
+                and "editor_reader" in body
+            ):
+                from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
+
+                if type(body.get("editor_reader")) is not int or body["editor_reader"] != EDITOR_READER_VERSION:
+                    raise ValueError("Invalid recorded Darwin editor reader.")
+            elif "editor_reader" in body:
+                raise ValueError("Unexpected editor reader in a Darwin recording.")
+            if body["version"] == DARWIN_EDITOR_PATCH_VERSION:
+                if body.get("editor_patch") != "buffer":
+                    raise ValueError("Invalid recorded Darwin grouped patch authority.")
+            elif body["version"] in (DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION):
+                handoff = body["version"] == DARWIN_EDITOR_HANDOFF_VERSION or "editor_handoff" in body
+                if (handoff and body.get("editor_handoff") not in ("manual", "versioned")) or (
+                    "editor_patch" in body and body["editor_patch"] != ("handoff" if handoff else "buffer")
+                ):
+                    raise ValueError("Invalid recorded Darwin editor handoff authority.")
+            elif "editor_patch" in body:
+                raise ValueError("Unexpected grouped patch in a Darwin recording.")
+            if body["version"] not in (DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION) and "editor_handoff" in body:
+                raise ValueError("Unexpected editor handoff in a Darwin recording.")
+            if body["version"] == DARWIN_EDITOR_IMAGES_VERSION:
+                from wairu.sessions.darwin_editor_images import validate_editor_images
+
+                validate_editor_images(body.get("editor_images"))
+            elif "editor_images" in body:
+                raise ValueError("Unexpected editor images in a Darwin recording.")
+            if body["version"] == schema_version or (editor and "response_contract" in body):
+                self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
+            elif "response_contract" in body:
+                raise ValueError("Unexpected response contract in a Darwin recording.")
+            if "dialogue_lookup" in body:
+                from wairu.sessions.dialogue_lookup import DialogueLookupPolicy
+
+                if self.writer.category != INTERACTIVE_DARWIN_RECORDING:
+                    raise ValueError("Dialogue lookup requires a recorded interactive Darwin turn.")
+                DialogueLookupPolicy.from_record(body["dialogue_lookup"])
+            self.opening = body
+        elif self.opening and self.pending:
+            if kind == "darwin.checkpoint":
+                if ("pending_native_decision" in body and body["pending_native_decision"] is None
+                        and self.pending_question):
+                    raise ValueError("Settle the recorded question before advancing Darwin.")
+                if DARWIN_PAUSED in body or DARWIN_RESUMED in body:
+                    self._apply_pause(sequence, body)
+                    return
+                if RETRY_AUTHORIZATION in body:
+                    attempt = self.unconfirmed_provider_attempt
+                    expected = {"at": sequence - 1, "attempt": attempt, "attempt_at": self.attempt_sequences.get(attempt)}
+                    if (body != {RETRY_AUTHORIZATION: expected} or not self.opening.get(SHARED_PROVIDER_RETRY)
+                            or attempt not in self.provider_request_pins or self.pending_shared_provider_retry):
+                        raise ValueError("Invalid recorded Darwin resend authorization.")
+                    self.provider_retry_authorizations[sequence - 1] = {
+                        "engine": "darwin", "turn_id": self.writer.id, "sequence": sequence, **expected,
+                    }
+                    return
+                if "operator_interrupted" in body:
+                    if (self.writer.category != INTERACTIVE_DARWIN_RECORDING
+                            or body.keys() != {"operator_interrupted"} or body["operator_interrupted"] is not True):
+                        raise ValueError("Invalid recorded Darwin operator interruption.")
+                    self.operator_interrupts.append(sequence)
+                    return
+                if "response_repair" in body or "structured_outcome" in body:
+                    if self.response_contract is None or not self.extra.get("final_ready") or self.extra.get("structured_outcome"):
+                        raise ValueError("Unexpected Darwin response settlement.")
+                    if "response_repair" in body:
+                        if self.extra.get("response_repair"):
+                            raise ValueError("Darwin response correction was already admitted.")
+                        self.response_contract.check_repair(body["response_repair"])
+                    if "structured_outcome" in body:
+                        self.response_contract.check_outcome(body["structured_outcome"])
+                saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
+                if RESEND_OF in body:
+                    original = body[RESEND_OF]
+                    if (type(original) is not int or original != self.unconfirmed_provider_attempt
+                            or original not in self.provider_request_pins or body.get(REQUEST_PIN) != self.provider_request_pins[original]):
+                        raise ValueError("Invalid recorded Darwin resend input fingerprint.")
+                if REQUEST_PIN in body:
+                    pin = body[REQUEST_PIN]
+                    recent = saved["recent"][-1] if saved and saved["recent"] else {}
+                    if (not self.opening.get(SHARED_PROVIDER_RETRY) or recent.get("outcome") != "started"
+                            or not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)
+                            or recent["number"] in self.attempts):
+                        raise ValueError("Invalid recorded Darwin provider input fingerprint.")
+                    self.provider_request_pins[recent["number"]] = pin
+                    if RESEND_OF in body:
+                        self.provider_resends[recent["number"]] = body[RESEND_OF]
+                if saved:
+                    for row in saved["recent"]:
+                        number = row["number"]
+                        self.attempt_sequences.setdefault(number, sequence)
+                        self.attempts[number] = row
+                if effect := body.get("darwin_effect"):
+                    self._project_effect(effect, recovered=False)
+                    self._project_shell_exit(effect, sequence)
+                for effect in body.get("darwin_recovered_effects", ()):
+                    self._project_effect(effect, recovered=True)
+                self.tool_lineage.observe(sequence, body, self)
+                self.extra.update(body)
+            elif kind == DARWIN_REVIEW_DECIDED and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
+                pending = self.extra.get("pending_approval") or {}
+                review_id = body.get("review_id")
+                if (body.keys() != {"review_id", "approved"} or type(body["approved"]) is not bool
+                        or not isinstance(review_id, str) or pending.get("decision") != "waiting"
+                        or (pending.get("shared_review") or {}).get("review_id") != review_id
+                        or review_id in self.shared_review_decisions):
+                    raise ValueError("The Darwin approval decision does not match its pending review")
+                self.extra["pending_approval"] = {**pending, "decision": "approved" if body["approved"] else "denied"}
+                self.shared_review_decisions[review_id] = {"turn_id": self.writer.id, "sequence": sequence, **body}
+            elif kind == DARWIN_HOOK_SKIPPED:
+                target = self.coordination_hook_to_skip
+                if target is None or body != {**target, "reviewed_at": sequence - 1}:
+                    raise ValueError("The Darwin hook skip does not match its interrupted invocation.")
+                self.skipped_coordination_hooks[body["reviewed_at"]] = {
+                    **body, "turn_id": self.writer.id, "sequence": sequence,
+                    "state": "skipped", "outcome": "unknown",
+                }
+                self.extra.update(pending_tool_hook=None, pending_coordination_post_hook=None)
+            elif kind in ("question.requested", "question.resolved", "question.form.requested", "question.form.resolved",
+                          "question.background.requested", "question.background.resolved"):
+                from wairu.sessions.darwin_questions import apply_question_receipt
+
+                apply_question_receipt(self, sequence, kind, body)
+            elif kind == "darwin.completed":
+                if self.pending_question:
+                    raise ValueError("Settle the recorded question before closing Darwin.")
+                if self.response_contract is not None and (
+                    not (settled := self.extra.get("structured_outcome"))
+                    or contract_digest({key: body.get(key) for key in settled}) != contract_digest(settled)
+                    or ("structured_response" in body) != ("structured_response" in settled)
+                ):
+                    raise ValueError("Darwin completion differs from the recorded schema outcome.")
+                self.completed = body
+            elif kind == "darwin.abandoned" and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
+                self.abandoned = True
+            else:
+                raise ValueError("Unknown Darwin turn receipt.")
+        else:
+            raise ValueError("Invalid Darwin turn receipt ordering.")
+
+    def _apply_pause(self, sequence, body):
+        if self.opening.get(SHARED_DARWIN_PAUSE) is not True or len(body) != 1:
+            raise ValueError("Invalid recorded Darwin pause boundary.")
+        if DARWIN_PAUSED in body:
+            pause = body[DARWIN_PAUSED]
+            if (self.paused or not isinstance(pause, dict) or pause.keys() != {"command_id", "at"}
+                    or not isinstance(pause["command_id"], str) or not re.fullmatch("[0-9a-f]{32}", pause["command_id"])
+                    or type(pause["at"]) is not int or not 0 < pause["at"] < sequence):
+                raise ValueError("Invalid recorded Darwin pause.")
+            self.paused = {**pause, "sequence": sequence}
+            self.pause_events[sequence] = DARWIN_PAUSED_EVENT
+        else:
+            if self.paused is None or body[DARWIN_RESUMED] != {
+                "command_id": self.paused["command_id"], "pause_seq": self.paused["sequence"],
+            }:
+                raise ValueError("The Darwin resume does not match its saved pause.")
+            self.paused = None
+            self.pause_events[sequence] = DARWIN_RESUMED_EVENT
+
+    def _project_effect(self, effect: dict, *, recovered: bool) -> None:
+        if effect.get("reviewed_shell") and effect["state"] == "started" and "shell_command" not in effect:
+            approval = self.extra.get("pending_approval") or {}
+            action = approval.get("act", {}).get("action", {})
+            if (approval.get("kind") == "shell" and action.get("name") == "run_command"
+                    and isinstance(arguments := action.get("arguments"), dict)
+                    and isinstance(command := arguments.get("command"), str)
+                    and effect.get("signature") == contract_digest({"tool": "run_command", "arguments": arguments})):
+                self.reviewed_shell_commands[effect["id"]] = contract_digest({"command": command})
+        if ((image := effect.get("file_edit")) and effect["state"] in ("succeeded", "failed")
+                and effect.get("evidence", {}).get("revision") == image["after"]):
+            self.file_edit_receipts[effect["id"]] = (image, effect["state"])
+        self.native_effects[effect["id"]] = {
+            **{key: effect[key] for key in ("id", "tool", "state")},
+            **({"council_id": council["child"]} if (council := effect.get("private_council")) else {}),
+            **({"swarm_id": swarm["batch"]} if (swarm := effect.get("swarm")) else {}),
+            "recovered": recovered,
+        }
+
+    def _project_shell_exit(self, effect: dict, sequence: int) -> None:
+        if (effect["id"] in self.shell_exits or effect.get("reviewed_shell") is not True
+                or effect["tool"] != "run_command" or effect["state"] not in {"succeeded", "failed"}):
+            return
+        evidence = effect.get("evidence", {})
+        if not isinstance(evidence, dict):
+            return
+        exit_code = evidence.get("exit_code")
+        timed_out = evidence.get("timed_out", False)
+        if type(exit_code) is not int or type(timed_out) is not bool:
+            return
+        shell_exit = {"effect": effect["id"], "sequence": sequence, "exit_code": exit_code, "timed_out": timed_out}
+        if (effect["state"] == "failed" and exit_code > 0 and not timed_out
+                and valid_compiler_locations(locations := effect.get("compiler_locations"))):
+            shell_exit["compiler_locations"] = locations
+        self.shell_exits[effect["id"]] = shell_exit
+
+    async def _append(self, kind: str, body: dict, *, before_insert=None):
+        sequence = await self.writer.record(str(self.writer.tail + 1), kind, body, before_insert=before_insert)
+        self._apply(sequence, kind, body)
+        if self.commit_event is not None:
+            self.commit_event.set()
+
+    async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1,
+                   dialogue_scope: tuple[str, str] | None = None, inline_images=(), background_reply=None):
+        blobs = ()
+        if inline_images:
+            from wairu.sessions.darwin_editor_images import prepare_editor_images
+
+            if version != DARWIN_EDITOR_IMAGES_VERSION or self.writer.category != INTERACTIVE_DARWIN_RECORDING:
+                raise ValueError("Editor images require a recorded Darwin ACP session.")
+            manifest, blobs = await asyncio.to_thread(prepare_editor_images, inline_images)
+            body = {**body, "editor_images": manifest}
+
+        def require_idle(db):
+            from wairu.sessions.coding_receipts import require_current_dialogue, require_idle_recorded_conversation
+
+            require_idle_recorded_conversation(db, self.writer.workspace, self.writer.parent)
+            if dialogue_scope is not None:
+                require_current_dialogue(db, self.writer.workspace, self.writer.parent, *dialogue_scope)
+            if blobs:
+                from wairu.sessions.darwin_editor_images import insert_editor_images
+
+                insert_editor_images(db, self.writer.id, blobs)
+            if body.get("darwin_questions", {}).get("background"):
+                from wairu.sessions.background_questions import install_background_questions
+
+                install_background_questions(db)
+            if background_reply is not None:
+                from wairu.sessions.background_questions import bind_background_followup, darwin_background_source
+
+                writer = self.writer
+                source = darwin_background_source(db, writer.workspace, writer.parent, background_reply.origin)
+                if (route.to_dict() != source.pop("darwin_route")
+                        or any(body.get(key) != value for key, value in source.items())):
+                    raise JournalConflict("The Darwin follow-up needs its original model, effort and tool authority.")
+                bind_background_followup(db, writer.workspace, writer.parent, writer.id,
+                                         body["display_prompt"], background_reply, engine="darwin")
+
+        await self._append("darwin.opened", {
+            **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
+            "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,
+        }, before_insert=require_idle if self.writer.category == INTERACTIVE_DARWIN_RECORDING else None)
+
+    async def checkpoint(self, *, session_id: str, extra: dict, tokens_used=0, cost_usd=0.0, before_insert=None):
+        if session_id != self.session_id:
+            raise ValueError("Darwin checkpoint belongs to another turn.")
+        if "pending_native_decision" in extra and extra["pending_native_decision"] is None and self.pending_question:
+            from wairu.sessions.darwin_stream import DarwinStop
+
+            raise DarwinStop("awaiting_question", "Settle the recorded question before advancing Darwin.")
+        await self._append("darwin.checkpoint", extra, before_insert=before_insert)
+
+    async def open_question(self, kind: str, request: dict):
+        from wairu.sessions.turn_pausing import require_no_pause
+
+        await self._append(kind, request, before_insert=lambda db: require_no_pause(db, self.writer.workspace, self.writer.id))
+
+    @property
+    def pending_question(self) -> dict | None:
+        if not self.pending or not self.questions:
+            return None
+        key = next(reversed(self.questions))
+        return None if key in self.question_resolutions else self.questions[key]
+
+    async def complete(self, result: dict):
+        if self.pending_question:
+            raise ValueError("Settle the recorded question before closing Darwin.")
+        if self.opening.get("darwin_steering") == 1:
+            result = {**result, "darwin_steering": 1}
+        await self._append("darwin.completed", result)
+
+    async def record_operator_interrupt(self):
+        # Reload after draining cancelled writes. A companion may have settled
+        # the one outstanding review while the local owner was stopping.
+        await asyncio.to_thread(self.load)
+        if self.pending:
+            try:
+                await self._append("darwin.checkpoint", {"operator_interrupted": True})
+            except JournalConflict:
+                await asyncio.to_thread(self.load)
+                if self.pending:
+                    await self._append("darwin.checkpoint", {"operator_interrupted": True})
+
+    async def abandon(self, cursor: str):
+        if (self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending or self.cursor != cursor):
+            raise ValueError("Recorded turn changed. Use /recovery to review the current cursor.")
+        await self._append("darwin.abandoned", {})
+
+    @property
+    def coordination_hook_to_skip(self) -> dict | None:
+        if (self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending
+                or not self.binds_coordination_at_dispatch):
+            return None
+        post_hook = self.extra.get("pending_coordination_post_hook")
+        observation = self.extra.get("pending_coordination_observation")
+        if not post_hook or not observation or post_hook["effect"] != observation["effect"]:
+            return None
+        name = observation["act"]["action"]["name"]
+        effect = self.native_effects.get(observation["effect"], {})
+        child_field = {"agent_council": "council_id", "agent_swarm": "swarm_id"}.get(name)
+        if (self.extra.get("pending_tool_hook") != {"phase": "post_tool", "tool": name}
+                or effect.get("tool") != name or effect.get("state") not in ("succeeded", "failed")
+                or child_field is None or not effect.get(child_field)):
+            return None
+        return {"effect": observation["effect"], "tool": name, "phase": "post_tool"}
+
+    async def skip_coordination_hook(self, at: int) -> dict:
+        """Keep the child effect and allow observation after an explicit owner decision."""
+        from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+
+        if type(at) is not int or at < 1:
+            raise ValueError("Use the reviewed Darwin journal sequence.")
+        writer = self.writer
+        coordinator = DarwinVerifierReceipts(writer.parent, journal=writer.journal, workspace=writer.workspace).writer
+        with coordinator.claim():
+            await asyncio.to_thread(self.load)
+            if saved := self.skipped_coordination_hooks.get(at):
+                return saved
+            if writer.tail != at:
+                raise ValueError("Recorded turn changed. Refresh recovery before skipping the hook.")
+            if (target := self.coordination_hook_to_skip) is None:
+                raise ValueError("This turn has no interrupted coordination post-tool hook to skip.")
+            await self._append(DARWIN_HOOK_SKIPPED, {**target, "reviewed_at": at})
+            return self.skipped_coordination_hooks[at]
+
+    def recover_completion(self) -> dict | None:
+        from wairu.repl.session import clean_assistant_text
+        from wairu.sessions.darwin_stream import terminal_mode_from_termination_reason
+
+        if not self.extra.get("final_ready") or (self.opening.get("verifier_arguments")
+                                                  and not self.extra.get("terminal_verified")):
+            return None
+        snapshot = self.extra["state"]
+        outcome = self.extra.get("structured_outcome") if self.response_contract is not None else {
+            "response": clean_assistant_text(snapshot.get("final_answer") or ""),
+        }
+        if not outcome or (not outcome["response"] and "response_validation" not in outcome):
+            return None
+        reason = snapshot.get("termination_reason")
+        usage = self.usage_summary()
+        check = self.extra.get("check_report")
+        return {
+            "turn_id": self.writer.id, "session_id": self.session_id, "engine": "darwin", "turns": 1,
+            **outcome, "iterations": self.extra["iteration"], "termination_reason": reason,
+            "terminal_mode": "forced" if terminal_mode_from_termination_reason(reason) == "forced" else "converged",
+            "usage": usage, "tokens_used": usage["total_tokens"], "tool_calls": self.extra.get("tool_calls", []),
+            "native_effects": list(self.native_effects.values()),
+            **({"required_check": check} if check else {}),
+        }
+
+    def status(self):
+        from wairu.sessions.darwin_dialogue import dialogue_metadata
+
+        route = FlyDarwinRoute.from_extra(self.opening)
+        effect = self.extra.get("darwin_effect")
+        last_shell_exit = next(reversed(self.shell_exits.values()), None)
+        verifier = self.extra.get("edit_verdict") or {}
+        return {
+            "turn_id": self.writer.id, "engine": "darwin",
+            "state": "abandoned" if self.abandoned else "open" if self.pending else "completed",
+            **({"last_operator_interrupt": self.operator_interrupts[-1]} if self.operator_interrupts else {}),
+            **({"paused": self.paused} if self.paused and self.pending else {}),
+            "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
+            "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
+            "pending_provider_at": self.unconfirmed_provider_attempt,
+            **({"shared_provider_retry": receipt} if (receipt := self.pending_shared_provider_retry) else {}),
+            "pending_verifier": self.extra.get("pending_verifier", False),
+            **({"editor_images": {"count": len(images), "bytes": sum(item["bytes"] for item in images)}}
+               if (images := self.opening.get("editor_images")) else {}),
+            **({"response_schema_sha256": self.response_contract.schema.digest} if self.response_contract is not None else {}),
+            **({"response_repair_reason": repair["reason"]} if (repair := self.extra.get("response_repair")) else {}),
+            **({"response_repair_format": "json_schema"}
+               if self.extra.get("response_repair", {}).get("response_format") else {}),
+            **({"response_validation": outcome["response_validation"]}
+               if (outcome := self.extra.get("structured_outcome")) is not None else {}),
+            **({"prior_dialogue": dialogue_metadata(dialogue)} if (dialogue := self.opening.get("prior_dialogue")) else {}),
+            **({"dialogue_lookup": {key: lookup[key] for key in ("candidates", "limit", "bytes")}}
+               if (lookup := self.opening.get("dialogue_lookup")) else {}),
+            **({"pending_approval": {"tool": approval["act"]["action"]["name"],
+                                    "decision": approval["decision"]}}
+               if (approval := self.extra.get("pending_approval")) else {}),
+            **({"pending_native_decision": {"tool": decision["proposal"]["action"]["name"],
+                                           "attempt": decision["attempt"]}}
+               if (decision := self.extra.get("pending_native_decision")) else {}),
+            **({"pending_question": {key: question[key] for key in ("question_id", "sequence", "deadline_ms")}}
+               if (question := self.pending_question) else {}),
+            **({"pending_shell_observation": observed["effect"]}
+               if (observed := self.extra.get("pending_shell_observation")) else {}),
+            **({"pending_file_observation": {
+                "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
+                "iteration": observation["act"]["iteration"],
+            }} if (observation := self.extra.get("pending_file_observation")) else {}),
+            **({"pending_editor_handoff": {
+                "request_id": effect["editor_handoff"]["request_id"], "tool": effect["tool"],
+                "mode": "versioned" if "versioned" in effect["editor_handoff"] else "manual",
+            }} if (effect := self.extra.get("darwin_effect")) and effect["state"] == "started"
+            and effect.get("editor_handoff") else {}),
+            **({READ_OBSERVATION: read_observation_metadata(read)}
+               if (read := self.extra.get(READ_OBSERVATION)) else {}),
+            **({"pending_coordination_observation": {
+                "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
+                "iteration": observation["act"]["iteration"],
+                **({"post_tool_pending": True} if self.extra.get("pending_coordination_post_hook") else {}),
+            }} if (observation := self.extra.get("pending_coordination_observation")) else {}),
+            **({"last_shell_exit": last_shell_exit} if last_shell_exit else {}),
+            **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
+            **({"skippable_post_tool_hook": target} if (target := self.coordination_hook_to_skip) else {}),
+            **({"last_skipped_post_tool_hook": next(reversed(self.skipped_coordination_hooks.values()))}
+               if self.skipped_coordination_hooks else {}),
+            "required_check": self.extra.get("check_report"),
+            **({"edit_gate": {"paths": paths, "status": verifier.get("report", {}).get("status", "waiting"),
+                             "candidate_sha256": verifier.get("candidate_sha256")}}
+               if (paths := self.opening.get("verify_after_edits")) else {}),
+            "effect": ({
+                **{key: effect[key] for key in ("id", "tool", "state")},
+                **({"council_id": council["child"]} if (council := effect.get("private_council")) else {}),
+                **({"swarm_id": swarm["batch"]} if (swarm := effect.get("swarm")) else {}),
+            } if effect else None),
+            "native_effects_count": len(self.native_effects),
+        }
+
+    @property
+    def unconfirmed_provider_attempt(self) -> int | None:
+        latest = self.attempts.get(len(self.attempts))
+        return latest["number"] if latest and latest["outcome"] in ("started", "interrupted", "unconfirmed") else None
+
+    @property
+    def pending_shared_provider_retry(self) -> dict | None:
+        if self.pending and self.provider_retry_authorizations:
+            latest = next(reversed(self.provider_retry_authorizations.values()))
+            if latest["attempt"] == self.unconfirmed_provider_attempt:
+                return latest
+        return None
+
+    def check_resume_boundary(self):
+        if self.extra.get("session_start") == "started":
+            raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
+        if self.extra.get("pending_verifier"):
+            raise ValueError("The recorded Darwin verifier has an unknown outcome. Inspect its effects before a new turn.")
+        if hook := self.extra.get("pending_tool_hook"):
+            raise ValueError(f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects.")
+        latest = self.attempts.get(len(self.attempts))
+        if (latest and latest.get("phase") == "response_repair" and latest.get("outcome") == "failed"
+                and self.extra.get("response_repair") and not self.extra.get("structured_outcome")):
+            raise ValueError("The recorded Darwin response correction failed. Inspect its provider attempt before starting a new turn.")
+    def assert_can_resume(self, retry_provider_at: int | None):
+        self.check_resume_boundary()
+        pending = self.unconfirmed_provider_attempt
+        if pending is not None and retry_provider_at != pending:
+            resume = ("/resume-turn" if self.writer.category == INTERACTIVE_DARWIN_RECORDING
+                      else f"--resume-turn {self.writer.id}")
+            raise ValueError(f"Darwin model attempt {pending} is unconfirmed. "
+                             f"Use {resume} --retry-provider-at {pending} to continue.")
+        if retry_provider_at is not None and pending is None:
+            raise ValueError("No unconfirmed Darwin model attempt matches --retry-provider-at.")
+        self.retry_provider_at = retry_provider_at
+
+    def model_attempts(self):
+        from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+
+        return FlyDarwinAttempts(self, Path(self.writer.workspace), self.session_id, self.extra)
+
+    def usage_summary(self):
+        from wairu.sessions.darwin_stream import DarwinUsage
+
+        usage = DarwinUsage()
+        usage.records = list(self.attempts.values())
+        return usage.summary()

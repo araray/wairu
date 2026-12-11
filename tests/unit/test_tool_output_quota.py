@@ -1,0 +1,247 @@
+"""Exercise shared shell retention against real coordinator leases."""
+
+import asyncio
+import hashlib
+import json
+import multiprocessing
+import os
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from typer.testing import CliRunner
+
+from wairu.sessions import tool_artifacts as artifacts
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, default_journal
+
+
+def open_turn(journal, workspace):
+    turn = CodingReceipts(journal, str(workspace))
+    asyncio.run(turn.add("turn.opened", "", version=2))
+    return turn
+
+
+def spill_for(turn):
+    quota = artifacts.WorkspaceOutputQuota(turn.journal, turn.workspace)
+    return artifacts.ShellOutputSpill(turn.output_directory, quota=quota)
+
+
+def test_literal_search_verifies_the_stream_and_crosses_block_boundaries(tmp_path):
+    directory = tmp_path / "private" / "output"
+    directory.parent.mkdir(mode=0o700)
+    directory.mkdir(mode=0o700)
+    literal = "Ω:error"
+    needle = literal.encode()
+    first = 65_535
+    payload = b"x" * first + needle + b" next " + needle + b"z" * 65_536
+    identifier = uuid4().hex
+    record = {"artifact_id": identifier, "retained_bytes": len(payload),
+              "sha256": hashlib.sha256(payload).hexdigest(), "expires_at": int(time.time()) + 60}
+    path = directory / f"{identifier}.bin"
+    path.touch(mode=0o600)
+    path.write_bytes(payload)
+
+    match, start, data = artifacts.find_artifact(directory, record, 0, 32, literal)
+    assert match == (first, first + len(needle)) and start == first - 8
+    assert data == payload[start:start + 32]
+    match, start, _ = artifacts.find_artifact(directory, record, match[1], 32, literal)
+    second = first + len(needle) + len(b" next ")
+    assert match == (second, second + len(needle)) and start == first + len(needle)
+    assert artifacts.find_artifact(directory, record, match[1], 32, literal) == (None, match[1], b"")
+    path.write_bytes(payload[:-1] + b"!")
+    with pytest.raises(ValueError, match="bytes differ"):
+        artifacts.find_artifact(directory, record, 0, 32, literal)
+
+
+def hold_staged_capture(journal_directory, workspace, turn_id, ready):
+    artifacts.TURN_LIMIT = 8
+    artifacts.WORKSPACE_LIMIT = 12
+    artifacts.ensure_output_reaper = lambda _root: None
+    turn = CodingReceipts(SessionJournal(journal_directory), workspace, turn_id)
+    with turn.claim(), spill_for(turn) as spill:
+        assert spill.remaining == 8
+        spill.append(1, b"abcdefgh")
+        spill.streams[1].file.flush()
+        ready.set()
+        time.sleep(30)
+
+
+def test_workspace_quota_counts_live_reservations_and_recovers_abandoned_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(artifacts, "TURN_LIMIT", 8)
+    monkeypatch.setattr(artifacts, "WORKSPACE_LIMIT", 12)
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    journal = SessionJournal(tmp_path / "journal")
+    first = open_turn(journal, tmp_path / "workspace")
+    second = open_turn(journal, first.workspace)
+    independent = open_turn(journal, tmp_path / "other")
+    quota = artifacts.WorkspaceOutputQuota(journal, first.workspace)
+    mp = multiprocessing.get_context("spawn")
+    ready = mp.Event()
+    writer = mp.Process(
+        target=hold_staged_capture, args=(journal.path.parent, first.workspace, first.id, ready),
+    )
+    writer.start()
+    try:
+        assert ready.wait(10), f"capture did not start (exit code {writer.exitcode})"
+        with second.claim(), spill_for(second) as spill:
+            assert spill.remaining == 4
+            spill.append(2, b"123456789")
+            retained = spill.publish((False, True))["stderr"]
+        assert retained["retained_bytes"] == 4 and retained["gap"] == "quota"
+        assert quota.reclaim()["used_or_reserved_bytes"] == 12
+        assert any(path.stat().st_size == 8 for path in first.output_directory.glob("*.part"))
+        with independent.claim(), spill_for(independent) as spill:
+            assert spill.remaining == 8
+
+        writer.kill()
+        writer.join(10)
+        assert writer.exitcode is not None and writer.exitcode != 0
+        reclaimed = quota.reclaim()
+        assert reclaimed == {"workspace_limit_bytes": 12, "used_or_reserved_bytes": 4,
+                             "removed_files": 2, "removed_bytes": 8}
+        assert not first.output_directory.exists()
+        with first.claim(), spill_for(first) as spill:
+            assert spill.remaining == 8
+        assert artifacts.read_artifact(second.output_directory, retained, 0, 4) == b"1234"
+    finally:
+        if writer.is_alive():
+            writer.kill()
+        writer.join(5)
+
+
+def test_quota_maintenance_lease_is_shared_not_exclusive(tmp_path, monkeypatch):
+    monkeypatch.setattr(artifacts, "TURN_LIMIT", 8)
+    monkeypatch.setattr(artifacts, "WORKSPACE_LIMIT", 12)
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = tmp_path / "workspace"
+    turn = open_turn(journal, workspace)
+    with turn.claim(), spill_for(turn) as spill:
+        spill.append(1, b"abcdefgh")
+        spill.streams[1].file.flush()
+        spill.publish((True, False))
+    for path in turn.output_directory.iterdir():
+        os.utime(path, (1, 1))
+
+    original = artifacts.WorkspaceOutputQuota._reclaim_turn
+
+    def probe(db, directory, now, **kwargs):
+        lease = JournalWriter(
+            journal, turn.workspace, "", "coding", directory.name,
+        )
+        # The maintenance holder must not look like an exclusive owner.
+        assert not lease.claimed()
+        # An exclusive claim still raises CoordinatorBusy.
+        with pytest.raises(CoordinatorBusy):
+            with lease.claim():
+                pass
+        return original(db, directory, now, **kwargs)
+
+    monkeypatch.setattr(artifacts.WorkspaceOutputQuota, "_reclaim_turn", staticmethod(probe))
+    quota = artifacts.WorkspaceOutputQuota(journal, turn.workspace).reclaim()
+    assert quota["removed_files"] == 1
+
+
+def test_cleanup_command_only_reclaims_expired_artifacts_in_current_workspace(tmp_path, monkeypatch):
+    from wairu.cli.main import app
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    workspace = tmp_path / "first"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    owner = open_turn(default_journal(), Path.cwd())
+    other = open_turn(default_journal(), tmp_path / "second")
+    records = []
+    for turn in (owner, other):
+        with turn.claim(), spill_for(turn) as spill:
+            spill.append(1, b"private stdout")
+            records.append(spill.publish((True, False))["stdout"])
+    monkeypatch.setattr(artifacts.time, "time", lambda: max(record["expires_at"] for record in records))
+    result = CliRunner().invoke(app, ["turn", "clean-output"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["removed_bytes"] == len(b"private stdout")
+    assert not owner.output_directory.exists()
+    assert len(list(other.output_directory.glob("*.bin"))) == 1
+    with pytest.raises(ValueError, match="expired"):
+        artifacts.read_artifact(other.output_directory, records[1], 0, 4)
+
+
+def test_workflow_snapshots_and_shell_share_the_workspace_quota(tmp_path, monkeypatch):
+    monkeypatch.setattr(artifacts, "TURN_LIMIT", 8)
+    monkeypatch.setattr(artifacts, "WORKSPACE_LIMIT", 12)
+    journal = SessionJournal(tmp_path / "journal")
+    turn = open_turn(journal, tmp_path / "workspace")
+    workflow = JournalWriter(journal, turn.workspace, "local-operator", "workflow")
+    asyncio.run(workflow.record("open", "workflow.opened", {}))
+    quota = artifacts.WorkspaceOutputQuota(journal, turn.workspace)
+    directory = artifacts.artifact_directory(journal.path, workflow.id)
+    record = {
+        "artifact_id": uuid4().hex,
+        "retained_bytes": 6,
+        "sha256": hashlib.sha256(b"sample").hexdigest(),
+        "expires_at": int(time.time()) + artifacts.RETENTION_SECONDS,
+    }
+    with workflow.claim():
+        artifacts.publish_snapshot(directory, record, b"sample", quota)
+        with pytest.raises(ValueError, match="output quota"):
+            artifacts.publish_snapshot(directory, {**record, "artifact_id": uuid4().hex}, b"sample", quota)
+    assert artifacts.read_artifact(directory, record, 0, 6) == b"sample"
+    with turn.claim(), spill_for(turn) as spill:
+        assert spill.remaining == 6
+        spill.append(1, b"123456789")
+        assert spill.publish((True, False))["stdout"]["retained_bytes"] == 6
+    assert quota.reclaim()["used_or_reserved_bytes"] == 12
+
+
+@pytest.mark.parametrize("cause", ["size_limit", "storage_unavailable"])
+def test_oversized_mcp_error_settles_a_bounded_result_when_it_cannot_be_retained(tmp_path, monkeypatch, cause):
+    from wairu.sessions import mcp_output
+    from wairu.sessions.tool_outcomes import tool_outcome_ok
+
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    if cause == "size_limit":
+        monkeypatch.setattr(mcp_output, "MCP_ARTIFACT_BYTES", 9000)
+    else:
+        monkeypatch.setattr(artifacts, "TURN_LIMIT", 9000)
+    turn = open_turn(SessionJournal(tmp_path / "journal"), tmp_path)
+    tool = "notes__find"
+    result = {"success": True, "result": {"error": "OPEN " + "☃" * 3500 + " END"}}
+    with turn.claim():
+        saved = mcp_output.retain_mcp_output(turn, tool, "a" * 64, result)
+
+    summary = saved["result"]
+    assert saved["success"] and not tool_outcome_ok(tool, saved)
+    assert summary["gap"] == cause and summary["truncated"] is True and summary["retained_bytes"] == 0
+    assert "OPEN" in summary["head"] and "END" in summary["tail"]
+    original = json.dumps(result["result"], ensure_ascii=False, separators=(",", ":")).encode()
+    assert summary["sha256"] == hashlib.sha256(original).hexdigest()
+    assert "artifact_id" not in summary and not list(turn.output_directory.glob("*.bin"))
+
+
+@pytest.mark.parametrize("enough_quota", [True, False])
+def test_mcp_inline_snapshot_preserves_the_first_feedback(tmp_path, monkeypatch, enough_quota):
+    from wairu.sessions import mcp_output
+
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    if not enough_quota:
+        monkeypatch.setattr(artifacts, "TURN_LIMIT", 4096)
+    turn = open_turn(SessionJournal(tmp_path / "journal"), tmp_path)
+    payload = {"document": "Original é " + "x" * 4300}
+    result = {"success": True, "tool_name": "notes__find", "result": payload}
+    with turn.claim():
+        saved = mcp_output.retain_mcp_output(turn, "notes__find", "a" * 64, result, retain_inline=True)
+
+    assert saved["result"] == payload
+    if not enough_quota:
+        assert saved == result and mcp_output.compact_mcp_feedback(saved) is None
+        return
+    record = saved["mcp_inline_output"]
+    assert mcp_output.valid_mcp_inline_output(record, payload)
+    assert not mcp_output.valid_mcp_inline_output(record, {"document": payload["document"].replace("Original", "Modified")})
+    preview = json.loads(mcp_output.compact_mcp_feedback(saved))
+    assert preview["next_read"]["artifact_id"] == record["artifact_id"]
+    assert len(preview["excerpt"]) <= 128 and preview["context_compacted"] is True
+    data = artifacts.read_artifact(turn.output_directory, record, 0, record["retained_bytes"])
+    assert json.loads(data) == payload and data.decode().startswith(preview["excerpt"])

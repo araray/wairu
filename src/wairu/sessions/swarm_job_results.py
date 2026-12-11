@@ -1,0 +1,150 @@
+"""Observe selected, operator-enrolled background reviewers from their parent chat."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+
+from wairu.plugins.swarm import MAX_MEMBERS
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter
+from wairu.sessions.process_jobs import (
+    ACTIVE_JOB_STATES,
+    MAX_JOB_WAIT_SECONDS,
+    JobError,
+    valid_job_wait_seconds,
+)
+from wairu.sessions.swarm_receipts import (
+    operator_settlement_offer,
+    read_swarm,
+    settle_operator_swarm,
+)
+from wairu.sessions.swarm_submissions import operator_manifest
+from wairu.sessions.swarm_view import (
+    clip_swarm_text,
+    select_worker_attempt,
+    worker_result_page,
+    worker_result_ref,
+)
+
+_PENDING = {"queued", "started", "stop_requested"}
+_MAX_SELECTED = 4
+
+
+def _admitted_roster(journal, workspace, binding):
+    batch = binding["batch"]
+    opening = operator_manifest(journal, workspace, batch)
+    if opening is None:
+        return None
+    marker = opening["operator_submission"]
+    if marker["version"] == 2 or marker["sha256"] != binding["sha256"]:
+        raise JobError("The admitted batch differs from this background job")
+    return read_swarm(journal, workspace, batch, include_result_sequences=True)
+
+
+def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, receipt=None):
+    """Read a completed finding by its original worker generation."""
+    if type(member) is not int or not 1 <= member <= MAX_MEMBERS:
+        raise JobError("Select a positive swarm member number")
+    if type(generation) is not int or not 0 < generation < 2**63:
+        raise JobError("Select the worker generation reported in the completion or wait result")
+    if (type(page) is not int or page < 1
+            or (receipt is not None and (type(receipt) is not int or not 0 < receipt < 2**63))):
+        raise JobError("Select a positive result page and receipt")
+
+    binding = jobs.swarm_review(job_id)
+    roster = _admitted_roster(journal, jobs.workspace, binding)
+    if roster is None:
+        raise JobError("The background review has not been admitted")
+    worker, attempt = select_worker_attempt(roster, member, generation)
+    if worker.get("results_audience") == "owner":
+        raise JobError("This worker's finding is reserved for the owner. Inspect it with wairu swarm result.")
+    ref = worker_result_ref(binding["batch"], member, attempt)
+    if ref is None or attempt["state"] != "completed":
+        raise JobError("This worker generation has no completed finding")
+    if receipt is not None and receipt != ref.receipt:
+        raise JobError("The worker result receipt does not match the requested receipt")
+    # The model sees the finding only. Internal errors and the worker's
+    # transcript stay in their operator inspection surfaces.
+    summary = attempt["result"].get("summary")
+    view = worker_result_page(ref, {**attempt, "result": {"summary": summary}}, page)
+    return {**view.record(), "job_id": job_id, "next_page": page + 1 if page < view.count else None}
+
+
+def _selected_status(journal, jobs, job_id, binding, generation, members):
+    job = jobs.inspect(job_id)
+    batch = binding["batch"]
+    workspace = jobs.workspace
+    report = {"job_id": job_id, "job_state": job["state"], "batch_id": batch, "members": []}
+    roster = _admitted_roster(journal, workspace, binding)
+    if roster is None:
+        return {**report, "batch_state": "awaiting_admission" if job["state"] in ACTIVE_JOB_STATES else "not_admitted"}
+
+    if generation != roster["generation"]:
+        return {**report, "batch_state": "generation_changed", "generation": roster["generation"]}
+    if any(ordinal > len(roster["members"]) for ordinal in members):
+        raise JobError("A selected member is outside the admitted swarm roster")
+    for ordinal in members:
+        member = roster["members"][ordinal - 1]
+        private = member.get("results_audience") == "owner"
+        result = {} if private else member.get("result") or {}
+        report["members"].append({
+            "ordinal": ordinal, "generation": member.get("generation", 1), "state": member["state"],
+            "agent_id": member["agent_id"],
+            **({"receipt": member["result_sequence"]} if "result_sequence" in member else {}),
+            **({"results_audience": "owner"} if private else {}),
+            **{key: clip_swarm_text(result[key], cap) for key, cap in (("summary", 1536), ("recovery_state", 128))
+               if isinstance(result.get(key), str) and result[key]},
+        })
+    batch_state = roster["state"]
+    if batch_state == "open" and job["state"] not in ACTIVE_JOB_STATES and not JournalWriter(
+        journal, workspace, roster["session_id"], "swarm", batch,
+    ).claimed():
+        if offer := operator_settlement_offer(roster):
+            report["settlement"] = offer
+            batch_state = "ready_to_settle"
+        else:
+            batch_state = "coordinator_unavailable"
+    return {**report, "batch_state": batch_state, "generation": generation}
+
+
+async def wait_for_swarm(journal, jobs, job_id, members, wait_seconds, *, generation=1, mode="any",
+                         steering_pending=None, settle_ready=False):
+    """Wait for named member receipts and optionally settle an abandoned, fully recorded batch."""
+    if (not isinstance(members, list) or not 1 <= len(members) <= _MAX_SELECTED
+            or any(type(ordinal) is not int or not 1 <= ordinal <= MAX_MEMBERS for ordinal in members)
+            or len(set(members)) != len(members)):
+        raise JobError(f"Supply one to {_MAX_SELECTED} distinct swarm member numbers")
+    if type(generation) is not int or generation < 1:
+        raise JobError("Select a positive batch generation")
+    if not valid_job_wait_seconds(wait_seconds):
+        raise JobError(f"Wait must be between 0 and {MAX_JOB_WAIT_SECONDS} seconds")
+    if mode not in ("any", "all"):
+        raise JobError("Wait for any or all selected swarm members")
+    if type(settle_ready) is not bool:
+        raise JobError("settle_ready must be true or false")
+
+    settled = all if mode == "all" else any
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_seconds
+    binding = await asyncio.to_thread(jobs.swarm_review, job_id)
+    while True:
+        report = await asyncio.to_thread(_selected_status, journal, jobs, job_id, binding, generation, members)
+        if settle_ready and (offer := report.get("settlement")):
+            if steering_pending is not None and await asyncio.to_thread(steering_pending):
+                return {**report, "timed_out": False, "interrupted": "steering"}
+            # A concurrent settlement or retry leaves a fresh scoped snapshot for the caller.
+            with suppress(CoordinatorBusy, JournalConflict):
+                await settle_operator_swarm(
+                    journal, jobs.workspace, binding["batch"], offer["generation"], offer["through_seq"],
+                )
+            current = await asyncio.to_thread(_selected_status, journal, jobs, job_id, binding, generation, members)
+            return {**current, "timed_out": False}
+        if report["batch_state"] not in {"awaiting_admission", "open"} or (
+            report["members"] and settled(row["state"] not in _PENDING for row in report["members"])
+        ):
+            return {**report, "timed_out": False}
+        if (remaining := deadline - loop.time()) <= 0:
+            return {**report, "timed_out": True}
+        if steering_pending is not None and await asyncio.to_thread(steering_pending):
+            return {**report, "timed_out": False, "interrupted": "steering"}
+        await asyncio.sleep(min(0.2, remaining))

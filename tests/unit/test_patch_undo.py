@@ -1,0 +1,188 @@
+"""Check grouped undo persistence, creation modes and retry after a hard cut."""
+
+import os
+import subprocess
+import sys
+from threading import Event
+from uuid import uuid4
+
+import pytest
+
+from wairu.plugins.patch_files import observe_write_images, prepare_files, write_revision
+from wairu.plugins.text_edits import byte_revision
+from wairu.plugins.workspace import resolve_workspace_path
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.patch_undo import PatchUndo
+from wairu.sessions.undo import UndoManager
+
+
+@pytest.fixture
+def history(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    journal = SessionJournal(tmp_path / "journal")
+
+    def resolve(path, *, write):
+        return resolve_workspace_path(path, [str(root)])
+
+    return PatchUndo(journal, root), UndoManager(root, journal=journal), resolve
+
+
+def replacement(target, old, new):
+    return {"path": str(target), "expected_revision": byte_revision(target.read_bytes()),
+            "edits": [{"old": old, "new": new}]}
+
+
+def test_conflicting_creation_mode_blocks_group_and_preserves_mixed_undo_order(history):
+    store, undo, resolve = history
+    old, created, other = (undo.workspace / name for name in ("old", "new", "other"))
+    old.write_bytes(b"old\r\n")
+    old.chmod(0o750)
+    other.write_text("zero")
+    undo.record("write_file", str(other))
+    other.write_text("one")
+    plan = prepare_files([replacement(old, "old", "patched"),
+                          {"path": str(created), "expected_revision": "absent", "content": ""}], resolve)
+    assert store.apply(plan, uuid4().hex, resolve, Event())["status"] == "applied"
+    undo.record("write_file", str(other))
+    other.write_text("two")
+    assert undo.undo_last(resolve_patch=resolve).path == str(other)
+    assert other.read_text() == "one"
+
+    original_mode = created.stat().st_mode & 0o777
+    created.chmod(original_mode ^ 0o100)
+    conflict = undo.undo_last(resolve_patch=resolve)
+    assert not conflict.ok and "Remove empty file new" in conflict.diff
+    assert created.exists() and old.read_bytes() == b"patched\r\n"
+    created.chmod(original_mode)
+
+    assert undo.undo_last(resolve_patch=resolve).ok
+    assert not created.exists() and old.read_bytes() == b"old\r\n" and old.stat().st_mode & 0o777 == 0o750
+    assert undo.undo_last(resolve_patch=resolve).path == str(other)
+    assert other.read_text() == "zero"
+
+
+def test_patch_without_durable_images_changes_no_files(history, monkeypatch):
+    store, undo, resolve = history
+    path = undo.workspace / "one"
+    path.write_text("old")
+    plan = prepare_files([replacement(path, "old", "patched")], resolve)
+
+    def unavailable(*args):
+        raise OSError("undo storage unavailable")
+
+    monkeypatch.setattr(store, "record", unavailable)
+    payload = store.apply(plan, uuid4().hex, resolve, Event())
+    assert payload["status"] == "stopped" and "undo storage unavailable" in payload["error"]
+    assert path.read_text() == "old" and not store.latest()
+
+
+def test_native_write_undo_checks_the_installed_creation_mode(history):
+    store, undo, resolve = history
+    path = undo.workspace / "new"
+    token = uuid4().hex
+    with observe_write_images(lambda image: store.record(token, (image,), tool="write_file")):
+        write_revision(path, b"new\r\n", "absent")
+
+    original_mode = path.stat().st_mode & 0o777
+    path.chmod(original_mode ^ 0o100)
+    assert not undo.undo_last(resolve_patch=resolve).ok
+
+    def resolve_single(tool):
+        assert tool == "write_file"
+        return resolve
+
+    assert not undo.undo_last(resolve_single=resolve_single).ok
+    assert path.read_bytes() == b"new\r\n"
+    path.chmod(original_mode)
+    result = undo.undo_last(resolve_single=resolve_single)
+    assert result.ok and result.tool == "write_file" and result.action == "deleted"
+    assert not path.exists()
+
+
+def test_reverses_previous_group_image_format(history):
+    store, undo, resolve = history
+    old = undo.workspace / "old"
+    new = undo.workspace / "new"
+    old.write_bytes(b"edited\r\n")
+    old.chmod(0o751)
+    new.write_bytes(b"")
+    new.chmod(0o600)
+    token = uuid4().hex
+    with store.journal.transaction(write=True) as db:
+        db.execute("CREATE TABLE patch_undo_groups(token TEXT PRIMARY KEY, workspace TEXT, recorded_ns INTEGER)")
+        db.execute("""CREATE TABLE patch_undo_files(
+            token TEXT REFERENCES patch_undo_groups(token) ON DELETE CASCADE, ordinal INTEGER,
+            path TEXT, pre_image BLOB, post_image BLOB NOT NULL, post_mode INTEGER NOT NULL
+        )""")
+        db.execute("INSERT INTO patch_undo_groups VALUES (?, ?, 1)", (token, str(undo.workspace)))
+        db.executemany("INSERT INTO patch_undo_files VALUES (?, ?, ?, ?, ?, ?)", [
+            (token, 0, str(old), b"old\r\n", b"edited\r\n", 0o751),
+            (token, 1, str(new), None, b"", 0o600),
+        ])
+    assert undo.undo_last(resolve_patch=resolve).ok and not store.latest()
+    assert old.read_bytes() == b"old\r\n" and old.stat().st_mode & 0o777 == 0o751
+    assert not new.exists()
+
+
+def test_reverse_move_rechecks_restored_source_before_removing_destination(history, monkeypatch):
+    from wairu.plugins.patch_files import _Target
+
+    store, undo, resolve = history
+    source, destination = undo.workspace / "source", undo.workspace / "dest"
+    source.write_bytes(b"original\r\n")
+    plan = prepare_files([{"path": str(source), "move_to": str(destination),
+                          "expected_revision": byte_revision(source.read_bytes())}], resolve)
+    assert store.apply(plan, uuid4().hex, resolve, Event())["status"] == "applied"
+
+    install = _Target.install
+
+    def edit_restored_source(self, staged, edit):
+        install(self, staged, edit)
+        if self.path == source:
+            source.write_bytes(b"operator edit\r\n")
+
+    monkeypatch.setattr(_Target, "install", edit_restored_source)
+    result = undo.undo_last(resolve_patch=resolve)
+    assert not result.ok and "Move dest to source" in result.diff
+    assert source.read_bytes() == b"operator edit\r\n"
+    assert destination.read_bytes() == b"original\r\n"
+    source.write_bytes(b"original\r\n")
+    assert undo.undo_last(resolve_patch=resolve).ok and not destination.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercise a hard stop on a POSIX workspace")
+def test_repeat_after_process_exits_during_reverse_install(history):
+    store, undo, resolve = history
+    first, second = (undo.workspace / name for name in ("first", "second"))
+    for path in (first, second):
+        path.write_text("original")
+    plan = prepare_files([replacement(path, "original", "patched") for path in (first, second)], resolve)
+    assert store.apply(plan, uuid4().hex, resolve, Event())["status"] == "applied"
+
+    cut = """
+import os
+import sys
+from pathlib import Path
+from wairu.plugins.patch_files import _Target
+from wairu.plugins.workspace import resolve_workspace_path
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.undo import UndoManager
+
+root, journal = map(Path, sys.argv[1:])
+install = _Target.install
+def exit_after_install(self, staged, edit):
+    install(self, staged, edit)
+    os._exit(47)
+_Target.install = exit_after_install
+UndoManager(root, journal=SessionJournal(journal)).undo_last(
+    resolve_patch=lambda path, *, write: resolve_workspace_path(path, [str(root)]))
+"""
+    proc = subprocess.run([sys.executable, "-c", cut, str(undo.workspace), str(store.journal.path.parent)],
+                          capture_output=True, timeout=15)
+    assert proc.returncode == 47, proc.stderr.decode()
+    assert first.read_text() == "original" and second.read_text() == "patched"
+    assert len(list(undo.workspace.glob(".wairu-patch-*"))) == 1
+    assert undo.undo_last(resolve_patch=resolve).ok
+    assert first.read_text() == second.read_text() == "original"
+    assert not list(undo.workspace.glob(".wairu-patch-*")) and not store.latest()

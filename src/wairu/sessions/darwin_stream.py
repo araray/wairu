@@ -13,8 +13,8 @@ llmcore exposes two streaming entry points:
   it accepts a caller-owned ``agent_state``.
 
 This module drives the cycle directly, replicating the thin setup that
-``EnhancedSingleAgent.run()``/``run_streaming()`` perform (tool preload,
-default persona, goal/session/context stamping) via
+``EnhancedSingleAgent.run()``/``run_streaming()`` perform (default persona
+and goal/session/context stamping) via
 :func:`prepare_streaming_state`, and converts each yielded update object
 (``IterationUpdate`` or ``StreamingIterationResult`` — both attribute
 spellings are handled) into one plain dict via
@@ -40,10 +40,79 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
-from contextlib import aclosing
-from typing import Any, Optional
+from contextlib import aclosing, contextmanager, nullcontext
+from contextvars import ContextVar
+from copy import copy, deepcopy
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import partial
+from inspect import isawaitable
+from math import fsum
+from time import monotonic_ns
+from typing import TYPE_CHECKING, Any, Optional
+
+from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, attempt_budget_cost, attempt_total_tokens
+from wairu.sessions.darwin_response import reply_choice
+from wairu.sessions.hooks import check_pre_tool_hook, observe_post_tool_hook
+from wairu.sessions.tool_outcomes import (
+    format_nested_tool_argument_contract,
+    format_tool_argument_contract,
+    format_tool_proposal_issue,
+    shell_detached,
+    shell_exit_label,
+    shell_result_summary,
+    tool_error_summary,
+    tool_outcome_ok,
+)
+from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
+
+if TYPE_CHECKING:
+    from llmcore.agents.cognitive.models import ActResumeCheckpoint, NativeDecisionCheckpoint, ObserveResumeCheckpoint
+
+    from wairu.sessions.darwin_approval import DarwinApprovalRecorder
+    from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+    from wairu.sessions.darwin_check import DarwinCompletionCheck
+    from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+    from wairu.sessions.darwin_read_observation import DarwinReadObservation
+    from wairu.sessions.darwin_steering import DarwinSteering
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.mutation_preview import MutationPreview
+    from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
+
+_usage_observer: ContextVar["DarwinUsage | None"] = ContextVar("darwin_usage_observer", default=None)
+_workspace_state: ContextVar[Any | None] = ContextVar("darwin_workspace_state", default=None)
+
+
+@dataclass
+class _HostToolCall:
+    name: str
+    trace: TraceRecorder | None
+    succeeded: bool = False
+    effect_started: bool = False
+    settled: bool = False
+    ref: int | None = None
+    source_read: bool = False
+
+    def event(self, kind: str, *, hook=None, argument_issue=None) -> None:
+        if self.trace is not None and self.ref is not None:
+            fields = {"hook": hook} if hook is not None else {}
+            if argument_issue is not None:
+                fields["argument_issue"] = argument_issue
+            self.trace.tool_event(kind, self.ref, **fields)
+
+
+# The installed ToolManager stringifies results. Carry the host outcome
+# beside its transport result for the duration of this invocation.
+_host_tool_outcome: ContextVar[_HostToolCall | None] = ContextVar("darwin_host_tool_outcome", default=None)
+
+
+def current_darwin_tool_link(turn_id: str) -> dict | None:
+    if (call := _host_tool_outcome.get()) and call.trace is not None and call.ref is not None:
+        return call.trace.darwin_tool_link(turn_id, call.ref)
+    return None
+
 
 #: W4 — the approval strategy contract of :func:`build_darwin_tool_handler`.
 #: Invoked ONLY for ``requires_approval`` tools, with the exact call about
@@ -51,13 +120,18 @@ logger = logging.getLogger(__name__)
 #: path's own message) to deny — the three hosts preserve their historical
 #: behaviors through it:
 #:
-#: * fly: pre-approved names pass; otherwise queue the pending approval for
-#:   the escalation UI and raise ("requires Wairu approval before execution").
+#: * fly: an exact one-use grant or programmatic pre-approval passes. Other
+#:   proposals go to the escalation UI ("requires Wairu approval before execution").
 #: * REPL: interactive prompt (with the F3 diff-preview ApprovalContext);
 #:   a "no" raises ("denied by user").
 #: * headless: the declarative approval policy decides; a denial raises
 #:   ("denied by approval policy").
-ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable[None]]
+ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable["MutationPreview | None"]]
+
+DARWIN_INTERRUPTED_MESSAGE = (
+    "Darwin stopped before returning an answer. Check for effects from this turn before retrying."
+)
+DEFAULT_NATIVE_DECISION_STREAM_BYTES = 2 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +151,340 @@ def streaming_available(manager: Any) -> bool:
     """Whether ``manager`` exposes the cognitive-cycle streaming surface."""
     cycle = cognitive_cycle_of(manager)
     return cycle is not None and callable(getattr(cycle, "run_streaming", None))
+
+
+def reflection_context_enabled(config, *, supported: bool, scope: str = "wairu.darwin") -> bool:
+    enabled = config.get("reflect_initial_context", supported)
+    if type(enabled) is not bool:
+        raise ValueError(f"[{scope}].reflect_initial_context must be a boolean.")
+    if enabled and not supported:
+        raise ValueError("The installed llmcore cannot include admitted run context in Darwin reflection.")
+    return enabled
+
+
+class _DarwinDirectRoute:
+    """Bind the cycle's model phases to one validated provider and model."""
+
+    def __init__(self, provider_manager: Any, provider: str, model: str, effort: str | None, listed_effort: bool):
+        self._manager = provider_manager
+        self._provider = provider_manager.get_provider(provider)
+        self._model = model
+        self._options: dict[str, Any] = {}
+        self._sampling = True
+        if effort is not None:
+            from wairu.repl.route_picker import provider_effort_options
+
+            self._options = provider_effort_options(self._provider, model, effort, listed_effort=listed_effort)
+            supported = self._provider.get_supported_parameters(model)
+            if not self._options.keys() <= supported.keys():
+                raise ValueError("The selected Darwin route cannot send this reasoning effort.")
+            self._sampling = "temperature" in supported
+
+    def get_provider(self, name: str | None = None) -> Any:
+        if name is not None and self._manager.get_provider(name) is not self._provider:
+            raise ValueError("Darwin attempted to change the selected provider.")
+        return self._provider
+
+    async def chat_completion_with_retry(self, provider: Any, *, model: str | None = None, **kwargs: Any) -> Any:
+        if provider is not self._provider or model != self._model:
+            raise ValueError("Darwin attempted to change the selected model route.")
+        if not self._sampling:
+            kwargs.pop("temperature", None)
+        return await self._manager.chat_completion_with_retry(provider, model=model, **{**kwargs, **self._options})
+
+
+class DarwinStop(BaseException):
+    """Unwind to Wairu without being treated as a failed model call by llmcore."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(detail or reason)
+        self.reason = reason
+        self.detail = detail
+
+
+def supports_native_decision_stream(client: Any, provider: Any, model: str) -> bool:
+    # Use llmcore's adapter/endpoint check, including provider-specific aliases.
+    can_seal = getattr(client, "_can_seal_native_stream", None)
+    return callable(can_seal) and can_seal(provider, model)
+
+
+async def _collect_native_decision(provider: Any, stream: AsyncIterator, observation: Any, byte_limit: int) -> dict:
+    """Drain and verify a native stream before exposing a decision to Darwin."""
+    from llmcore.routing.reservations import reported_token_counts
+    from llmcore.sessions.completion import NativeStreamEvidence, StreamCompletionUnconfirmed
+
+    evidence = NativeStreamEvidence(
+        allow_tools=True, allow_usage_trailer=getattr(provider, "supports_usage_trailer_replay", False) is True,
+    )
+    content: list[str] = []
+    usage = None
+    size = 0
+    with observation.consume_stream() if observation is not None else nullcontext():
+        try:
+            async with aclosing(stream):
+                async for chunk in stream:
+                    if observation is not None:
+                        observation.observe_chunk(chunk)
+                    text = provider.extract_delta_content(chunk) or ""
+                    counts = reported_token_counts(chunk)
+                    evidence.observe(chunk, text, reported_usage=counts is not None)
+                    if evidence.invalid:
+                        raise StreamCompletionUnconfirmed("Invalid stream frame")
+                    if choices := chunk.get("choices"):
+                        delta = choices[0].get("delta") or {}
+                        if fragments := delta.get("tool_calls"):
+                            size += len(json.dumps(fragments, ensure_ascii=False).encode("utf-8"))
+                    size += len(text.encode("utf-8"))
+                    if size > byte_limit:
+                        raise StreamCompletionUnconfirmed("Native decision exceeds its byte limit")
+                    if text:
+                        content.append(text)
+                    if counts is not None:
+                        usage = chunk["usage"]
+            reason, calls = evidence.require_terminal()
+            if reason == "length" or evidence.tool_rejection is not None:
+                raise StreamCompletionUnconfirmed("Incomplete native decision")
+        except Exception as exc:
+            # An opened stream may have been billed. Unwind past the SDK's
+            # normal model retries and require an explicit journal-bound resend.
+            raise DarwinStop("native_stream_unconfirmed") from exc
+    message = {"role": "assistant", "content": "".join(content)}
+    if calls is not None:
+        message["tool_calls"] = calls
+    return {
+        "id": evidence.response_id, "model": evidence.reported_model,
+        "choices": [{"index": 0, "finish_reason": reason, "message": message}],
+        **({"usage": usage} if usage is not None else {}),
+    }
+
+
+class _MeteredDarwinProvider:
+    def __init__(self, provider: Any, usage: DarwinUsage, instance: str | None, request: Any, phase: str,
+                 *, checkpoint_result: Callable[[Any], dict | Awaitable[dict]] | None = None):
+        self._provider = provider
+        self._usage = usage
+        self._instance = instance
+        self._request = request
+        self._phase = phase
+        self._checkpoint_result = checkpoint_result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._provider, name)
+
+    async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
+        steering = self._usage.steering
+        if steering is not None and self._phase == "plan":
+            replay = steering.replay_plan(self._provider, model, kwargs, _workspace_state.get())
+            if replay is not None:
+                return replay
+        native_budget = self._usage.native_decision_stream_bytes if (
+            self._phase == "think" and kwargs.get("stream", False) is False and kwargs.get("tools")
+        ) else None
+        wire_kwargs = kwargs
+        if native_budget is not None:
+            options = getattr(self._provider, "stream_receipt_options", None)
+            wire_kwargs = {**kwargs, **(options() if callable(options) else {}), "stream": True}
+        self._usage.admit_model_attempt()
+        checkpoint = self._usage.fly_attempts
+        exact_resend = steering is not None and steering.matching_resend_pending
+        number = None
+        if checkpoint is not None:
+            trace = self._usage.trace
+            link = trace.darwin_request_link(self._request) if trace is not None and self._request is not None else None
+            if steering is not None:
+                number, wire_kwargs = await steering.begin(
+                    checkpoint, self._provider.get_name(), model, instance=self._instance,
+                    phase=self._phase, trace=link, wire=wire_kwargs,
+                )
+            else:
+                number = await checkpoint.begin(self._provider.get_name(), model, instance=self._instance,
+                                                phase=self._phase, **({"trace": link} if link is not None else {}))
+        started = monotonic_ns()
+        response = None
+        failure = None
+        try:
+            if self._request is None:
+                reply = await self._provider.chat_completion(model=model, **wire_kwargs)
+            else:
+                from llmcore.routing.scheduling import call_provider
+
+                reply = await call_provider(
+                    self._provider, schedule=None, model=model, instance=self._instance,
+                    observations=self._request, **wire_kwargs,
+                )
+            response = reply if native_budget is None else await _collect_native_decision(
+                self._provider, reply, self._request.latest if self._request is not None else None, native_budget,
+            )
+            if self._phase in {"think", "think.activity", "finalize"} and isinstance(response, dict):
+                self._usage.answer_truncated = reply_choice(response).get("finish_reason") == "length"
+            return response
+        except BaseException as exc:
+            failure = exc
+            if exact_resend and isinstance(exc, Exception):
+                raise DarwinStop("provider_resend_failed") from exc
+            raise
+        finally:
+            try:
+                record = self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
+                                             phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure,
+                                             usage_currency=getattr(self._provider, "usage_cost_currency", None))
+                if checkpoint is not None:
+                    extra = None
+                    if response is not None and failure is None:
+                        if self._checkpoint_result is not None:
+                            extra = self._checkpoint_result(response)
+                            if isawaitable(extra):
+                                extra = await extra
+                        elif (self._phase == "think" and kwargs.get("stream", False) is False
+                              and kwargs.get("tools") and self._usage.approvals is not None):
+                            extra = self._usage.approvals.stage_response(_workspace_state.get(), response, number)
+                        elif steering is not None and self._phase == "plan":
+                            extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get())
+                    await checkpoint.finish(number, record, extra=extra)
+                    self._usage.checkpointed = len(self._usage.records)
+                await self._usage.save_attempts()
+            except Exception as exc:
+                if checkpoint is not None:
+                    raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the Darwin model attempt.") from exc
+                logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
+
+
+async def repair_darwin_answer(adapter, instance, model, usage, request, checkpoint):
+    from llmcore.models import Message
+
+    options = dict(request["provider_options"])
+    if "response_format" in request:
+        options["response_format"] = request["response_format"]
+    trace = usage.trace
+    with trace.attempt(0, 0, 0, darwin_phase="response_repair") if trace else nullcontext():
+        observed = None
+        if trace is not None:
+            from llmcore.routing.observations import ObservationRequest
+
+            fields = trace.darwin_provider_options(tool_catalog=())
+            if (observer := fields.get("attempt_observer")) is not None:
+                observed = ObservationRequest(observer, None, fields.get("attempt_context"))
+        transport = _MeteredDarwinProvider(adapter, usage, instance, observed, "response_repair", checkpoint_result=checkpoint)
+        return await transport.chat_completion(model=model, context=[Message(**row) for row in request["messages"]],
+                                               stream=False, **options)
+
+
+class _MeteredDarwinProviderManager:
+    def __init__(self, provider_manager: Any):
+        self._manager = provider_manager
+
+    def get_provider(self, name: str | None = None) -> Any:
+        return self._manager.get_provider(name)
+
+    async def chat_completion_with_retry(self, provider: Any, **kwargs: Any) -> Any:
+        usage = _usage_observer.get()
+        if usage is None:
+            return await self._manager.chat_completion_with_retry(provider, **kwargs)
+        remaining = usage.admit()
+        usage.require_model_capacity()
+        trace = usage.trace
+        phase = kwargs.get("operation", "").removeprefix("cognitive.")
+        if usage.inline_images and phase in {"plan", "think", "think.activity", "finalize"}:
+            messages = list(kwargs["context"])
+            for index in range(len(messages) - 1, -1, -1):
+                message = messages[index]
+                if message.role == "user":
+                    if "content_parts" in message.metadata or message.metadata.get("inline_images"):
+                        raise DarwinStop("image_unavailable")
+                    messages[index] = message.model_copy(update={"metadata": {
+                        **message.metadata, "inline_images": [dict(image) for image in usage.inline_images],
+                    }})
+                    break
+            else:
+                raise DarwinStop("image_unavailable")
+            kwargs["context"] = messages
+        with trace.attempt(len(kwargs.get("tools") or ()), 0, 0, darwin_phase=phase) if trace else nullcontext():
+            options = trace.darwin_provider_options(tool_catalog=kwargs.get("tools") or ()) if trace else {}
+            observer = options.get("attempt_observer")
+            if usage.observer_factory is not None:
+                observer = usage.observer_factory(observer)
+            request = None
+            configured_name = getattr(self._manager, "configured_name", None)
+            instance = configured_name(provider) if callable(configured_name) else None
+            if instance is None and callable(list_providers := getattr(self._manager, "get_available_providers", None)):
+                instance = next((name for name in list_providers() if self._manager.get_provider(name) is provider), None)
+            if observer is not None:
+                from llmcore.routing.observations import ObservationRequest
+
+                request = ObservationRequest(observer, None, options.get("attempt_context"))
+            wrapped = _MeteredDarwinProvider(provider, usage, instance, request, phase)
+            # Cover retry delays as well as the adapter await. A provider's
+            # own TimeoutError retains its meaning unless our deadline fired.
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    return await self._manager.chat_completion_with_retry(wrapped, **kwargs)
+            except TimeoutError:
+                if deadline.expired():
+                    raise DarwinStop("deadline") from None
+                raise
+
+
+def darwin_model_calls_metered(manager: Any) -> bool:
+    cycle = cognitive_cycle_of(manager)
+    return isinstance(getattr(cycle, "provider_manager", None), _MeteredDarwinProviderManager)
+
+
+def keep_wairu_tool_catalog(manager: Any) -> bool:
+    """Use Wairu's tool catalog and report whether model calls are wrapped."""
+    from llmcore.agents.tools import ToolManager
+
+    registry = getattr(manager, "_tool_manager", None)
+    if not isinstance(registry, ToolManager):
+        return False
+    if registry.get_tool_definitions() or registry.get_tool_names():
+        raise RuntimeError("Wairu needs a fresh Darwin tool registry before registering its tools")
+
+    def retain_host_tools() -> None:
+        # SingleAgentMode.run() calls this on an empty catalog. Empty is valid
+        # when Wairu has no tools to expose. This override is per manager.
+        return None
+
+    execute_tool = registry.execute_tool
+
+    async def execute_host_tool(tool_call: Any, session_id: str | None = None) -> Any:
+        usage = _usage_observer.get()
+        call = _HostToolCall(tool_call.name, usage.trace if usage is not None else None)
+        if call.trace is not None:
+            call.ref = call.trace.propose(call.name)
+        registered = registry.get_implementation_key(call.name) is not None
+        token = _host_tool_outcome.set(call)
+        try:
+            result = await execute_tool(tool_call=tool_call, session_id=session_id)
+            # Absent a host outcome, the call failed before a guarded handler
+            # completed (for example, a tool name missing from the catalog).
+            if not call.succeeded and not result.is_error:
+                return result.model_copy(update={"is_error": True})
+            if call.source_read and usage is not None and usage.read_observation is not None:
+                await usage.read_observation.save(_workspace_state.get(), tool_call, result)
+            return result
+        finally:
+            _host_tool_outcome.reset(token)
+            if not call.settled and not call.effect_started:
+                call.event("call.blocked" if registered else "call.unknown")
+
+    registry.load_default_tools = retain_host_tools
+    registry.execute_tool = execute_host_tool
+    if callable(getattr(type(registry), "restrict_tool_catalog", None)):
+        registry.registered_activities_only = True
+    cycle = cognitive_cycle_of(manager)
+    provider_manager = getattr(cycle, "provider_manager", None)
+    if callable(getattr(type(provider_manager), "chat_completion_with_retry", None)):
+        cycle.provider_manager = _MeteredDarwinProviderManager(provider_manager)
+        return True
+    return False
+
+
+def darwin_tool_catalog_scope(manager: Any, tool_allow: Iterable[str] | None):
+    """Apply the admitted persona to the engine's currently visible tools."""
+    registry = getattr(manager, "_tool_manager", None)
+    restrict = getattr(registry, "restrict_tool_catalog", None)
+    return restrict(tool_allow) if tool_allow is not None and callable(restrict) else nullcontext()
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +573,7 @@ _TERMINAL_MODE_BY_REASON: dict[str, str] = {
     # The cycle forced an answer at the budget edge — an answer EXISTS.
     "forced_finalize": "forced",
     "synthesis_fallback": "forced",
+    "progress_stall_finalized": "forced",
     "max_iterations": "forced",
     # Hard error aborted the run.
     "error": "error",
@@ -205,14 +614,167 @@ _USAGE_PHASE_OUTPUTS: tuple[str, ...] = (
 )
 
 
+class DarwinUsage:
+    """Settled provider attempts from one turn or streaming segment."""
+
+    def __init__(
+        self, tally: UsageTally | None = None, *, trace: TraceRecorder | None = None,
+        observer_factory: Callable[..., Any] | None = None,
+        admission: Callable[[], float | None] | None = None,
+        effects: DarwinEffectCheckpoint | None = None,
+        read_observation: DarwinReadObservation | None = None,
+        attempt_writer: JournalWriter | None = None,
+        max_model_attempts: int | None = None,
+        fly_attempts: FlyDarwinAttempts | None = None,
+        inline_images: Sequence[dict[str, Any]] = (),
+        required_check: DarwinCompletionCheck | None = None,
+        on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
+        approvals: DarwinApprovalRecorder | None = None,
+        correct_read_prefixes: bool = False,
+        correct_edit_prefixes: bool = False,
+        native_decision_stream_bytes: int | None = None,
+        steering: DarwinSteering | None = None,
+    ) -> None:
+        self.records: list[dict[str, Any]] = []
+        self._tally = tally
+        self.trace = trace
+        self.observer_factory = observer_factory
+        self.failure: dict[str, Any] | None = None
+        self.answer_truncated = False
+        self._admission = admission
+        self.effects = effects
+        self.read_observation = read_observation
+        self.attempt_writer = attempt_writer
+        self.fly_attempts = fly_attempts
+        self.inline_images = tuple(dict(image) for image in inline_images)
+        self.required_check = required_check
+        self.on_tool_outcome = on_tool_outcome
+        self.approvals = approvals
+        self.correct_read_prefixes = correct_read_prefixes
+        self.correct_edit_prefixes = correct_edit_prefixes
+        self.native_decision_stream_bytes = native_decision_stream_bytes
+        self.steering = steering
+        self.checkpointed = 0
+        self._max_model_attempts = max_model_attempts
+        self._started_model_attempts = 0
+
+    def admit(self) -> float | None:
+        if self.effects is not None:
+            self.effects.ensure_resolved()
+        return self._admission() if self._admission is not None else None
+
+    def require_model_capacity(self) -> None:
+        if not self.has_model_capacity():
+            raise DarwinStop("model_attempt_limit")
+
+    def has_model_capacity(self, count: int = 1) -> bool:
+        return self._max_model_attempts is None or self._started_model_attempts + count <= self._max_model_attempts
+
+    def admit_model_attempt(self) -> None:
+        self.admit()
+        self.require_model_capacity()
+        self._started_model_attempts += 1
+
+    @contextmanager
+    def track(self, agent_state: Any | None = None):
+        token = _usage_observer.set(self)
+        workspace_token = _workspace_state.set(agent_state)
+        try:
+            yield
+        finally:
+            _workspace_state.reset(workspace_token)
+            _usage_observer.reset(token)
+
+    def observe(self, provider: str, model: str, response: Any, *, instance: str | None = None,
+                phase: str = "", elapsed_ns: int = 0, failure: BaseException | None = None,
+                usage_currency: str | None = None) -> dict[str, Any]:
+        # An exhausted retry or a cancelled request can lack usage evidence.
+        from wairu.sessions.provider_failure import provider_failure_metadata
+
+        self.failure = provider_failure_metadata(failure, observed_failure=True) if isinstance(failure, Exception) else None
+        outcome = "failed" if self.failure else "interrupted" if failure is not None else "completed"
+        record = {
+            "provider": provider, "model": model, "timestamp": datetime.now(timezone.utc).isoformat(),
+            "configured_instance": instance, "phase": phase, "elapsed_ns": elapsed_ns,
+            "outcome": outcome, "failure": self.failure,
+        }
+        try:
+            from llmcore.agents.cognitive.phases.usage import extract_usage
+
+            if usage := extract_usage(response, provider, model):
+                record.update(usage.model_dump())
+        except Exception as exc:
+            logger.debug("Could not read Darwin provider usage (%s)", type(exc).__name__)
+        try:
+            from llmcore.sessions.usage_observation import observed_provider_usage
+
+            observed = observed_provider_usage(response, provider, default_currency=usage_currency)
+            if observed is not None and (fee := nonnegative_usd(observed.get("reported_cost_usd"))) is not None:
+                record["reported_cost_usd"] = fee
+        except ImportError:
+            pass  # Older llmcore builds only expose phase estimates.
+        self.add(record)
+        return record
+
+    async def save_attempts(self) -> None:
+        writer = self.attempt_writer
+        if writer is None:
+            return
+        from wairu.sessions.darwin_attempts import save_darwin_attempt
+
+        try:
+            for number, record in enumerate(self.records[writer.tail:], writer.tail + 1):
+                await save_darwin_attempt(writer, number, record)
+        except Exception as exc:
+            logger.debug("Could not save Darwin attempts (%s)", type(exc).__name__)
+
+    def add(self, record: dict[str, Any]) -> None:
+        self.records.append(record)
+        if self._tally is None:
+            return
+        route = UsageRoute.observed(record["provider"], record["model"], record.get("configured_instance"))
+        self._tally.record_reported_fee(record.get("reported_cost_usd"), route=route)
+        if "prompt_tokens" not in record or "completion_tokens" not in record:
+            self._tally.record_unmetered(route=route)
+            return
+        self._tally.record_call(
+            record["prompt_tokens"], record["completion_tokens"],
+            route=route, cost_usd=nonnegative_usd(record["cost"]),
+        )
+        self._tally.record_token_details(record, route=route)
+
+    def summary(self, start: int = 0) -> dict[str, int | float | None]:
+        records = self.records[start:]
+        costs = [cost for row in records if (cost := nonnegative_usd(row.get("cost"))) is not None]
+        fees = [fee for row in records if (fee := nonnegative_usd(row.get("reported_cost_usd"))) is not None]
+        budget_costs = [cost for row in records if (cost := attempt_budget_cost(row)) is not None]
+        checkpointed = self.records[start:self.checkpointed]
+        return {
+            "model_attempts": len(records),
+            "unmetered_attempts": sum(
+                not (row.get("total_tokens") or row.get("prompt_tokens") or row.get("completion_tokens"))
+                for row in records
+            ),
+            "input_tokens": sum(row.get("prompt_tokens", 0) for row in records),
+            "output_tokens": sum(row.get("completion_tokens", 0) for row in records),
+            "total_tokens": sum(map(attempt_total_tokens, records)),
+            "priced_attempts": len(costs),
+            "estimated_cost_usd": fsum(costs) if costs else None,
+            "budget_cost_usd": fsum(budget_costs) if budget_costs else None,
+            **({"reported_fees_usd": fsum(fees), "fee_calls": len(fees)} if fees else {}),
+            **({"checkpointed_tokens": sum(map(attempt_total_tokens, checkpointed)),
+                "checkpointed_cost_usd": fsum(attempt_budget_cost(row) or 0.0 for row in checkpointed)}
+               if checkpointed else {}),
+        }
+
+
 def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
     """Build ``record_agent_usage`` records from cycle iterations.
 
     llmcore's enhanced cognitive cycle stamps per-phase token/cost usage
     (``PhaseUsage``, plan 2.7) onto the PLAN/THINK/VALIDATE/REFLECT outputs
-    of each ``CycleIteration``.  Agent runs bypass the chat path that
-    normally records ``session.metadata["interactions"]``, so wairu flushes
-    these records through ``LLMCore.record_agent_usage`` at run/segment end
+    of each ``CycleIteration``. Wairu flushes these phase records through
+    ``LLMCore.record_agent_usage`` at run/segment end
     — which makes ``get_session_token_stats`` (and headless ``tokens_used``)
     non-zero for Darwin turns.
 
@@ -222,10 +784,11 @@ def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
     Returns:
         One record per phase usage with any non-zero token count:
         ``{provider, model, prompt_tokens, completion_tokens, total_tokens,
-        cost}``.
+        cost}``, with cache counts and iteration timestamp when available.
     """
     records: list[dict[str, Any]] = []
     for iteration in iterations or []:
+        timestamp = getattr(iteration, "completed_at", None) or getattr(iteration, "started_at", None)
         for attr in _USAGE_PHASE_OUTPUTS:
             usage = getattr(getattr(iteration, attr, None), "usage", None)
             if usage is None:
@@ -242,23 +805,32 @@ def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
             total = _tokens(getattr(usage, "total_tokens", 0))
             if not (prompt or completion or total):
                 continue
-            records.append(
-                {
-                    "provider": getattr(usage, "provider", None) or "unknown",
-                    "model": getattr(usage, "model", None) or "unknown",
-                    "prompt_tokens": prompt,
-                    "completion_tokens": completion,
-                    "total_tokens": total,
-                    "cost": getattr(usage, "cost", None),
-                }
-            )
+            record = {
+                "provider": getattr(usage, "provider", None) or "unknown",
+                "model": getattr(usage, "model", None) or "unknown",
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": total,
+                "cost": getattr(usage, "cost", None),
+            }
+            for key in ("cached_tokens", "cache_write_tokens"):
+                if count := _tokens(getattr(usage, key, None)):
+                    record[key] = count
+            write_scope = getattr(usage, "cache_write_in_prompt", False)
+            if write_scope is not False and record.get("cache_write_tokens"):
+                record["cache_write_in_prompt"] = write_scope
+            if (retention := getattr(usage, "cache_write_12h_tokens", None)) is not None:
+                record["cache_write_12h_tokens"] = retention
+            if isinstance(timestamp, datetime):
+                record["timestamp"] = timestamp.isoformat()
+            records.append(record)
     return records
 
 
 async def record_darwin_usage(
-    llmcore: Any, session_id: str, iterations: Any
+    llmcore: Any, session_id: str, iterations: Any, *, observed: DarwinUsage | None = None, after_iteration: int = 0,
 ) -> int:
-    """Best-effort flush of Darwin iteration usage into the llmcore session.
+    """Persist provider attempts or fall back to usage on completed phases.
 
     Never raises — usage telemetry must not break a turn.  Older llmcore
     builds without ``record_agent_usage`` are silently skipped.
@@ -269,16 +841,27 @@ async def record_darwin_usage(
         session_id: llmcore session id the run wrote its episodes under.
         iterations: ``EnhancedAgentState.iterations`` (or a new-since-cursor
             slice for segmented streams).
+        observed: Attempt collector scoped to this turn or streaming segment.
+        after_iteration: Earlier phase records already belong to other runs.
 
     Returns:
         Number of records flushed (0 on no usage, missing API, or failure).
     """
     try:
+        if observed is not None and observed.records:
+            records = observed.records
+        else:
+            records = usage_records_from_iterations(
+                iteration for iteration in iterations or ()
+                if getattr(iteration, "iteration_number", after_iteration + 1) > after_iteration
+            )
+            if observed is not None:
+                for record in records:
+                    observed.add(record)
+        if observed is not None:
+            await observed.save_attempts()
         recorder = getattr(llmcore, "record_agent_usage", None)
-        if recorder is None:
-            return 0
-        records = usage_records_from_iterations(iterations)
-        if not records:
+        if recorder is None or not records:
             return 0
         await recorder(session_id, records)
         return len(records)
@@ -329,14 +912,6 @@ def prepare_streaming_state(
     except Exception as e:
         logger.debug("Darwin streaming state prepare skipped: %s", e)
 
-    # Parity with run()/run_streaming(): load default tools when none exist.
-    try:
-        tool_manager = getattr(single_agent, "tool_manager", None)
-        if tool_manager is not None and not tool_manager.get_tool_definitions():
-            tool_manager.load_default_tools()
-    except Exception as e:
-        logger.debug("Darwin streaming tool preload skipped: %s", e)
-
     # Parity with run(persona=...): resolve + apply the requested persona
     # (None = default). F7 passes an llmcore builtin id here.
     try:
@@ -359,9 +934,20 @@ async def stream_cognitive_updates(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     context: str = "",
-    approval_callback: Optional[Callable[[str], bool]] = None,
     persona: Optional[str] = None,
     skip_validation: bool = True,
+    effort: str | None = None,
+    listed_effort: bool = False,
+    pin_route: bool = False,
+    usage: DarwinUsage | None = None,
+    before_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    synthesis_on_progress_stall: bool | None = None,
+    tool_allow: Iterable[str] | None = None,
+    native_decision_prompt: bool | None = None,
+    act_resume: ActResumeCheckpoint | None = None,
+    decision_resume: NativeDecisionCheckpoint | None = None,
+    observe_resume: ObserveResumeCheckpoint | None = None,
+    reflect_initial_context: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -375,18 +961,30 @@ async def stream_cognitive_updates(
         provider: Optional provider override.
         model: Optional model override.
         context: Optional prompt augmentation stamped onto the state.
-        approval_callback: Optional ``(prompt) -> bool`` HITL callback —
-            llmcore consults it on its activity-fallback execution path.
         persona: Optional llmcore persona id (F7) applied to the agent_state
             (``None`` = default persona).
         skip_validation: Bypass llmcore's internal VALIDATE safety phase
-            (default True).  wairu already governs every tool call at its
-            bridged handler — HITL approval, SF-1 moderation, the F7 persona
+            (default True). Wairu governs plugin tools at its bridged
+            handler — HITL approval, SF-1 moderation, the F7 persona
             allowlist, and F3 pre/post-tool hooks — so llmcore's separate
             LLM safety-validator is redundant and, worse, non-deterministically
             REJECTS legitimate tool calls (registry + safety judge), which
             starves the cycle of observations so it never converges.  wairu's
             handler remains the real gate.
+        effort: Validated reasoning effort for the direct provider and model.
+        listed_effort: Use the effort parameter from the provider's live catalog.
+        pin_route: Require the selected provider and model even with default effort.
+        usage: Optional collector for provider attempts made in this stream.
+        before_publish: Optional host work to run at the completed update boundary.
+        synthesis_on_progress_stall: Optional per-run override of the engine's
+            terminal synthesis policy for progress stalls.
+        tool_allow: Admitted persona tool names. An empty iterable admits
+            no tools, and `None` leaves the catalog unrestricted.
+        native_decision_prompt: Preferred prompt for native schema requests on this run.
+        act_resume: The saved native proposal to continue in the first iteration.
+        decision_resume: The saved buffered decision to pass through validation.
+        observe_resume: The settled native result to observe in the saved iteration.
+        reflect_initial_context: Include admitted run context in reflection requests.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -397,6 +995,22 @@ async def stream_cognitive_updates(
     cycle = cognitive_cycle_of(manager)
     if cycle is None or not callable(getattr(cycle, "run_streaming", None)):
         raise RuntimeError("Darwin streaming surface unavailable on this llmcore")
+    cycle_config = getattr(cycle, "agents_config", None)
+    inventory = getattr(cycle_config, "tool_inventory", None)
+    native_override = native_decision_prompt is not None and type(getattr(inventory, "native_decision_prompt", None)) is bool
+    direct_route = pin_route or effort is not None
+    if native_override or direct_route:
+        # Keep per-turn provider and prompt choices on a copy of the shared cycle.
+        cycle = copy(cycle)
+    if native_override:
+        cycle.agents_config = cycle_config.model_copy(update={
+            "tool_inventory": inventory.model_copy(update={"native_decision_prompt": native_decision_prompt}),
+        })
+    if direct_route:
+        provider_manager = getattr(cycle, "provider_manager", None)
+        if not provider or not model or not callable(getattr(provider_manager, "chat_completion_with_retry", None)):
+            raise ValueError("Darwin requires a direct provider and model for this launch.")
+        cycle.provider_manager = _DarwinDirectRoute(provider_manager, provider, model, effort, listed_effort)
 
     single_agent = getattr(manager, "single_agent", None)
     prepare_streaming_state(
@@ -414,16 +1028,62 @@ async def stream_cognitive_updates(
         "max_iterations": max_iterations,
         "provider_name": provider,
         "model_name": model,
-        "approval_callback": approval_callback,
         "skip_validation": skip_validation,
     }
     agents_config = getattr(single_agent, "_agents_config", None)
+    if (synthesis_on_progress_stall is not None
+            and getattr(cycle, "supports_progress_stall_finalization", False) is True):
+        from llmcore.config.agents_config import AgentsConfig
+
+        base = agents_config or getattr(cycle, "agents_config", None)
+        base = base if isinstance(base, AgentsConfig) else AgentsConfig()
+        convergence = base.convergence.model_copy(update={"synthesis_on_progress_stall": synthesis_on_progress_stall})
+        agents_config = base.model_copy(update={"convergence": convergence})
     if agents_config is not None:
         kwargs["agents_config"] = agents_config
+    if act_resume is not None:
+        if getattr(cycle, "supports_act_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot reopen the saved native proposal.")
+        kwargs["act_resume"] = act_resume
+    if decision_resume is not None:
+        if getattr(cycle, "supports_native_decision_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot reopen the saved Darwin decision.")
+        kwargs["decision_resume"] = decision_resume
+    if observe_resume is not None:
+        if getattr(cycle, "supports_observe_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot observe the saved Darwin result.")
+        kwargs["observe_resume"] = observe_resume
+    if reflect_initial_context:
+        if getattr(cycle, "supports_initial_context_in_reflection", False) is not True:
+            raise ValueError("The installed llmcore cannot include saved run context in Darwin reflection.")
+        kwargs["reflect_initial_context"] = True
 
+    iterations = getattr(agent_state, "iterations", ())
+    last_iteration = iterations[-1] if iterations else None
+    trace = usage.trace if usage is not None else None
+    admitted_tools = None if tool_allow is None else frozenset(tool_allow)
     async with aclosing(cycle.run_streaming(**kwargs)) as updates:
-        async for update in updates:
-            yield normalize_streaming_update(update)
+        while True:
+            mark = trace.mark_darwin_iteration() if trace is not None else None
+            with usage.track(agent_state) if usage is not None else nullcontext():
+                try:
+                    with darwin_tool_catalog_scope(manager, admitted_tools):
+                        update = await anext(updates)
+                except StopAsyncIteration:
+                    return
+                normalized = normalize_streaming_update(update)
+                if before_publish is not None:
+                    await before_publish(normalized)
+            if mark is not None:
+                trace.darwin_update(mark, normalized)
+            iterations = getattr(agent_state, "iterations", ())
+            if iterations and (iteration := iterations[-1]) is not last_iteration:
+                last_iteration = iteration
+                proposed = getattr(getattr(iteration, "think_output", None), "proposed_action", None)
+                result = getattr(getattr(iteration, "act_output", None), "tool_result", None)
+                if result is not None and proposed is not None and proposed.name == normalized["action"]:
+                    normalized["tool_failed"] = result.is_error
+            yield normalized
 
 
 # ---------------------------------------------------------------------------
@@ -432,18 +1092,151 @@ async def stream_cognitive_updates(
 
 
 def _emit_outcome(
-    on_outcome: Optional[Callable[[str, bool, bool], None]],
+    on_outcome: Optional[Callable[[dict[str, Any]], None]],
     name: str,
     approved: bool,
     ok: bool,
+    execution: Optional[dict[str, Any]] = None,
+    *,
+    denied: bool = False,
+    unconfirmed: bool = False,
+    hook=None,
+    argument_issue: dict | None = None,
 ) -> None:
-    """Best-effort per-call outcome telemetry (headless diagnostics)."""
-    if on_outcome is None:
+    """Publish one outcome per invocation without tool arguments or output."""
+    active = _host_tool_outcome.get()
+    if active is not None and active.name == name:
+        detached = execution is not None and shell_detached(name, execution)
+        active.succeeded = ok or detached
+        active.settled = True
+        if not approved:
+            active.event("call.denied" if denied else "call.blocked", hook=hook, argument_issue=argument_issue)
+        elif detached:
+            active.event("effect.detached", hook=hook)
+        elif unconfirmed or (execution is not None and (
+            shell_result_summary(name, execution).get("state") == "unconfirmed"
+            or execution.get("error_code") == "outcome_unknown"
+        )):
+            active.event("effect.unconfirmed", hook=hook)
+        else:
+            active.event("effect.succeeded" if ok else "effect.failed", hook=hook)
+    usage = _usage_observer.get()
+    check = usage.required_check if usage is not None else None
+    observer = usage.on_tool_outcome if usage is not None else None
+    if on_outcome is None and check is None and observer is None:
         return
+
     try:
-        on_outcome(name, approved, ok)
+        outcome = {"name": name, "approved": approved, "ok": ok}
+        if execution is not None:
+            outcome.update(tool_error_summary({**execution, "tool_name": name}))
+            outcome.update(shell_result_summary(name, execution))
+            if corrections := execution.get("read_path_corrections"):
+                outcome["read_path_corrections"] = corrections
+            if execution.get("edit_path_corrected"):
+                outcome["edit_path_corrected"] = True
+        if argument_issue is not None:
+            outcome.update(error_code="invalid_args", argument_issue=argument_issue)
+        if unconfirmed:
+            outcome["state"] = "unconfirmed"
+        if check is not None:
+            check.observe_outcome(outcome, denied=denied)
+        if observer is not None:
+            observer(outcome)
+        if on_outcome is not None:
+            on_outcome(outcome)
     except Exception as exc:  # pragma: no cover - telemetry must not kill tools
         logger.debug("Darwin tool outcome callback failed: %s", exc)
+
+
+def tool_argument_feedback_enabled(config: dict) -> bool:
+    enabled = config.get("tool_argument_feedback", True)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.darwin].tool_argument_feedback must be a boolean.")
+    return enabled
+
+
+async def prepare_darwin_file_approval(name, arguments, preview) -> str | None:
+    """Save the exact native review before publication to an interactive client."""
+    usage = _usage_observer.get()
+    if usage is None or usage.approvals is None:
+        return None
+    state = _workspace_state.get()
+    if preview is None:
+        if usage.approvals.matches(state, name, arguments, effective=True) or usage.approvals.path_correction:
+            raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree before continuing.")
+        return None
+    return await usage.approvals.prepare(state, name, arguments, preview)
+
+
+def darwin_review_path_correction() -> str | None:
+    usage = _usage_observer.get()
+    if usage is not None and usage.approvals is not None:
+        approval = usage.approvals.pending
+        if approval and approval.get("path_correction"):
+            return approval["act"]["action"]["arguments"]["path"]
+    return None
+
+
+async def prepare_darwin_shell_approval(tool, arguments):
+    usage = _usage_observer.get()
+    if (usage is None or usage.approvals is None or tool.name != "run_command"
+            or (usage.required_check is not None and usage.required_check.active)):
+        return None, None
+    return await usage.approvals.prepare_shell(_workspace_state.get(), tool, arguments)
+
+
+async def deny_darwin_tool_approval(name, arguments) -> None:
+    usage = _usage_observer.get()
+    if usage is not None and usage.approvals is not None:
+        await usage.approvals.deny(_workspace_state.get(), name, arguments)
+
+
+async def decide_darwin_tool_approval(prompt, *, recorded):
+    usage = _usage_observer.get()
+    if recorded and usage is not None and usage.approvals is not None:
+        return await usage.approvals.decide(prompt)
+    return await prompt()
+
+
+def _argument_retry_message(error: ValueError, issue: dict, schema: dict) -> str:
+    violations = issue.get("violations", ())
+    details = (
+        f"{error}.",
+        format_tool_proposal_issue(issue, include_position=False) if violations else None,
+        format_tool_argument_contract(schema),
+        format_nested_tool_argument_contract(schema, violations),
+    )
+    return " ".join(part for part in details if part)
+
+
+def _rejected_arguments(message: str) -> Any:
+    if _host_tool_outcome.get() is not None:
+        try:
+            from llmcore.models import ToolFailure
+        except ImportError:
+            pass
+        else:
+            return ToolFailure(message, kind="invalid_arguments")
+    raise ValueError(message) from None
+
+
+async def _bind_reviewed_edit(
+    tool: Any, arguments: dict[str, Any], preview: MutationPreview,
+) -> dict[str, Any]:
+    from wairu.sessions.coding_receipts import local_edit
+    from wairu.sessions.mutation_preview import MutationPreview, bind_mutation_revision, mutation_preview_is_current
+
+    if not isinstance(preview, MutationPreview) or not local_edit(tool):
+        raise PermissionError(f"Tool '{tool.name}' received an invalid approval result")
+    if preview.error or preview.proposed_revision is None:
+        raise PermissionError(f"Tool '{tool.name}' received an incomplete file preview")
+    if not await asyncio.to_thread(mutation_preview_is_current, tool.name, arguments, tool, preview):
+        raise PermissionError("Stale file revision: re-read the file and propose a new edit for review")
+    try:
+        return bind_mutation_revision(arguments, preview)
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from exc
 
 
 def build_darwin_tool_handler(
@@ -453,15 +1246,19 @@ def build_darwin_tool_handler(
     hooks: Optional[Callable[[], Any]] = None,
     moderation: Optional[Callable[[], Any]] = None,
     approval: Optional[ApprovalStrategy] = None,
+    private_council=None,
+    swarm=None,
+    coordination_replay=None,
     recorder: Optional[Callable[[str, Any], None]] = None,
-    on_outcome: Optional[Callable[[str, bool, bool], None]] = None,
+    on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
+    tool_argument_feedback: bool = True,
 ) -> Callable[..., Awaitable[Any]]:
     """Build THE llmcore implementation for one bridged Wairu tool (W4).
 
     Replaces the three divergent per-surface closures (fly manager, REPL,
     headless) with one pipeline in a FIXED enforcement order:
 
-        persona → pre_tool → moderation → approval → execute →
+        authority → argument schema → pre_tool → moderation → approval → authority → execute →
         record-result → post_tool
 
     Rationale (plan §3.4): the persona allowlist is the cheapest security
@@ -478,7 +1275,7 @@ def build_darwin_tool_handler(
     Args:
         tool_def: The wairu :class:`~wairu.plugins.base.ToolDefinition`.
         persona_allow: Zero-arg supplier of the ACTIVE persona's tool
-            allowlist, evaluated per call (personas can change mid-session);
+            allowlist, evaluated at admission and again before execution;
             ``None``/returning ``None`` = no restriction.  A forbidden tool
             raises ``PermissionError`` before anything else runs.
         hooks: Zero-arg supplier of the F3
@@ -492,25 +1289,49 @@ def build_darwin_tool_handler(
             ``RuntimeError('blocked by moderation: ...')``.
         approval: The per-surface :data:`ApprovalStrategy`; consulted only
             when ``tool_def.requires_approval`` and expected to RAISE
-            ``PermissionError`` to deny.  ``None`` skips the gate (caller
-            guarantees the surface has no approval concept).
+            ``PermissionError`` to deny. It can return the reviewed file
+            preview to bind the writer to its pre-image. A tool that requires
+            approval is denied when the host has no approval strategy.
         recorder: Optional F9 raw-result sink ``(tool_name, structured)`` —
-            called on success BEFORE ``post_tool`` so records carry the dict
-            shape source-extraction needs (fly passes
-            ``_record_darwin_tool_result``; REPL/headless may pass ``None``).
-        on_outcome: Optional per-call telemetry ``(tool_name, approved, ok)``
-            — the headless runner keeps its ``tool_calls`` JSON diagnostics
-            through it.
+            called when the handler returns a payload, before ``post_tool``.
+        on_outcome: Optional sink for the redacted outcome of each call.
 
     Returns:
         The async handler registered into llmcore's ToolManager.
     """
 
-    async def handler(**arguments: Any) -> Any:
-        name = str(getattr(tool_def, "name", ""))
-        risk = str(getattr(tool_def, "risk_level", "unknown"))
+    from wairu.plugins.patch_files import PATCH_FILES
+    from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope, repeated_workspace_path
+    from wairu.sessions.batch_patch import bound_patch
+    from wairu.sessions.coding_receipts import local_edit
+    from wairu.sessions.darwin_read_observation import is_observation_reader
+    from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
+    from wairu.sessions.tool_dispatch import (
+        TOOL_NOT_ALLOWED_ERROR,
+        _is_builtin_shell,
+        _run_tool_invocation,
+        argument_schema_issue,
+        execute_source_tool,
+        execute_tool,
+        tool_failure,
+        tool_argument_schema,
+        validate_tool_arguments,
+    )
 
-        # 1. Persona allowlist — the cheapest security boundary, first.
+    name = tool_def.name
+    implementation = tool_def.handler
+    idempotent = getattr(tool_def, "idempotent", False) is True
+    schema = deepcopy(tool_argument_schema(tool_def))
+    metadata = darwin_tool_metadata(tool_def)
+    native_edit = local_edit(tool_def)
+    source_read = is_observation_reader(tool_def)
+    batch = bound_patch(tool_def) if name == PATCH_FILES and tool_def.execution_target != "remote" else None
+    resolve_edit_path = None
+    if native_edit and name in ("patch_file", "edit_file"):
+        resolve_edit_path = partial(implementation.__self__._resolve, write=True)
+    correctable_edit = resolve_edit_path is not None and getattr(implementation.__self__, "worker_checkout", None) is None
+
+    def require_authority() -> None:
         allow = persona_allow() if persona_allow is not None else None
         if allow is not None and name not in allow:
             logger.warning(
@@ -518,81 +1339,383 @@ def build_darwin_tool_handler(
                 name,
             )
             _emit_outcome(on_outcome, name, False, False)
-            from wairu.sessions.tool_dispatch import TOOL_NOT_ALLOWED_ERROR
-
             raise PermissionError(TOOL_NOT_ALLOWED_ERROR.format(name=name))
+        if (
+            tool_def.name != name
+            or tool_def.handler is not implementation
+            or (getattr(tool_def, "idempotent", False) is True) != idempotent
+            or darwin_tool_metadata(tool_def) != metadata
+            or tool_argument_schema(tool_def) != schema
+        ):
+            _emit_outcome(on_outcome, name, False, False)
+            raise PermissionError(f"Tool '{name}' changed after registration. Use the current tool catalog.")
 
-        # 2. pre_tool — the operator's deterministic veto, before paying for
-        # remote moderation.  Only a deliberate block (falsy return) stops
-        # the tool; hook infrastructure failures allow it.
-        runner = hooks() if hooks is not None else None
-        if runner is not None and getattr(runner, "has_pre_tool", False):
-            try:
-                allowed = await asyncio.to_thread(
-                    runner.run_pre_tool, name, risk, arguments
-                )
-            except Exception as exc:
-                logger.warning("pre_tool hook invocation failed: %s — tool allowed", exc)
-                allowed = True
-            if not allowed:
-                from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
-
+    async def handler(**arguments: Any) -> Any:
+        usage = _usage_observer.get()
+        if usage is not None:
+            usage.admit()
+        risk = metadata["risk_level"]
+        require_authority()
+        approvals = usage.approvals if usage is not None else None
+        state = _workspace_state.get()
+        restored_review = approvals is not None and approvals.matches(state, name, arguments)
+        pending_decision = approvals is not None and approvals.matches_decision(state, name, arguments)
+        if coordination_replay is not None:
+            iteration = getattr(state, "current_iteration", None)
+            proposed = getattr(getattr(iteration, "think_output", None), "proposed_action", None)
+            if (not (restored_review or pending_decision) or proposed is None
+                    or (iteration.iteration_number, proposed.model_dump(mode="json")) != coordination_replay):
+                raise PermissionError(f"Tool '{name}' is available only for the saved proposal.")
+        try:
+            validate_tool_arguments(arguments, schema, label=f"Tool '{name}'",
+                                    schema_limits=tool_argument_feedback, schema_fields=tool_argument_feedback)
+        except ValueError as error:
+            if not tool_argument_feedback:
                 _emit_outcome(on_outcome, name, False, False)
-                raise RuntimeError(f"Tool '{name}' {PRE_TOOL_BLOCKED_ERROR}")
+                raise
+            issue = argument_schema_issue(error, name)
+            _emit_outcome(on_outcome, name, False, False, argument_issue=issue)
+            return _rejected_arguments(_argument_retry_message(error, issue, schema))
+        edit_path = None
+        saved_correction = approvals.path_correction if approvals is not None else None
+        path = arguments.get("path")
+        may_correct = (correctable_edit and pending_decision and usage.correct_edit_prefixes
+                       and (name != "patch_file" or arguments.get("old_string")))
+        if saved_correction is not None and (not correctable_edit or not isinstance(path, str)):
+            raise DarwinStop("approval_changed", "The saved patch path correction is unavailable.")
+        if (resolve_edit_path is not None and isinstance(path, str) and (
+                saved_correction is not None or (not restored_review and (may_correct or tool_argument_feedback)))):
+            suggested = await asyncio.to_thread(repeated_workspace_path, path, resolve_edit_path, kind="file")
+            if saved_correction is not None or (suggested is not None and may_correct):
+                effective = await approvals.correct_edit_path(tool_def, arguments, suggested)
+                if effective is not None:
+                    arguments = effective
+                    edit_path = suggested
+            if suggested is not None and edit_path is None and tool_argument_feedback:
+                _emit_outcome(on_outcome, name, False, False, {"success": False, "error_code": WORKSPACE_PATH_PREFIX})
+                return _rejected_arguments(
+                    f"The path repeats the workspace folder name. Retry {name} with path {json.dumps(suggested)}. "
+                    "Keep the intended edit arguments and submit the corrected call for review."
+                )
+        arguments = deepcopy(arguments)
+        read_paths = []
+        if usage is not None and usage.correct_read_prefixes and (resolver := workspace_read_resolver(tool_def)):
+            arguments, read_paths = await asyncio.to_thread(correct_workspace_reads, name, arguments, resolver)
+        check = usage.required_check if usage is not None else None
+        if check is not None:
+            try:
+                check.guard_invocation(tool_def, arguments)
+            except PermissionError:
+                _emit_outcome(on_outcome, name, False, False, denied=True)
+                raise
+        active_check = check if check is not None and check.active and name == "run_command" else None
+        checkpoint = usage.effects if usage is not None and active_check is None else None
+        effects = checkpoint if not idempotent else None
+        source = swarm.source if swarm is not None else private_council
+        coordination_review = coordination_scope = swarm_routes = None
+        if source is not None:
+            if effects is None:
+                raise PermissionError("Coordination requires a recorded Darwin turn.")
+            coordination_scope = source.recorded_scope()
+        if private_council is not None:
+            coordination_review = private_council.review_arguments(arguments)
+        if swarm is not None:
+            if any(key.startswith("_") for key in arguments):
+                raise PermissionError("Internal Swarm arguments are unavailable to the model.")
+            coordination_review, swarm_routes = await swarm.review(arguments)
+        hook_checkpoint = checkpoint if checkpoint is not None and checkpoint.record_tool_hooks else None
+        if effects is not None:
+            effects.check(name, arguments)
+
+        # Run the local guard before remote moderation or an approval.
+        runner = hooks() if hooks is not None else None
+        handoff = effects.editor_handoff if effects is not None and (native_edit or batch is not None) else None
+        if handoff and (getattr(runner, "has_pre_tool", False) or getattr(runner, "has_post_tool", False)):
+            raise PermissionError("Editor-applied edits require a profile without pre-tool or post-tool hooks.")
+        if active_check is not None and getattr(runner, "has_pre_tool", False):
+            # A configured pre-tool hook can have effects before shell review.
+            await active_check.admit_effect()
+        if restored_review:
+            pre_tool = None
+        elif hook_checkpoint is not None and getattr(runner, "has_pre_tool", False):
+            pre_tool = approvals.saved_pre_tool() if pending_decision else None
+            if pre_tool is None:
+                pre_tool = await hook_checkpoint.run_tool_hook(
+                    "pre_tool", name, check_pre_tool_hook, runner, name, risk, deepcopy(arguments),
+                    settlement=approvals.pre_tool_fields if pending_decision else None,
+                )
+        else:
+            pre_tool = await check_pre_tool_hook(runner, name, risk, deepcopy(arguments)) if runner is not None else None
+        if pre_tool is not None and not pre_tool.allowed:
+            _emit_outcome(on_outcome, name, False, False, hook=pre_tool.trace_fields("pre_tool"))
+            raise RuntimeError(f"Tool '{name}' {pre_tool.denial}")
 
         # 3. Moderation — never ask a human/policy to approve a call
         # moderation would block anyway.  Fail-safe (enabled + gateway error
         # ⇒ BLOCK) is preserved by the guard's moderate() delegate.
         guard = moderation() if moderation is not None else None
-        if guard is not None:
+        if guard is not None and not restored_review:
             text = f"{name}({json.dumps(arguments, default=str, sort_keys=True)})"
             decision = await guard.check(text, context="output")
             if not decision.allowed:
-                _emit_outcome(on_outcome, name, True, False)
+                _emit_outcome(on_outcome, name, False, False)
                 raise RuntimeError(f"blocked by moderation: {decision.reason}")
 
         # 4. Approval — the final gate on the EXACT call about to execute.
-        if getattr(tool_def, "requires_approval", False) and approval is not None:
+        execution_arguments = arguments
+        preview = None
+        patch_plan = None
+        editor_offer = None
+        active = _host_tool_outcome.get()
+        if active is not None and active.name != name:
+            active = None
+        if metadata["requires_approval"]:
+            if active is not None:
+                active.event("approval.requested")
             try:
-                await approval(tool_def, arguments)
+                if approval is None:
+                    raise PermissionError(f"Tool '{name}' requires a host approval strategy")
+                reviewed = deepcopy(arguments)
+                review_options = {}
+                if coordination_review is not None:
+                    if approvals is None or coordination_scope is None:
+                        raise PermissionError("An open recorded coordination scope is required to save approval.")
+                    saved = await approvals.prepare_coordination(
+                        state, name, arguments, coordination_review, coordination_scope, swarm_routes,
+                    )
+                    review_options = {"coordination_review": coordination_review, "coordination_decision": saved}
+                preview = await approval(tool_def, reviewed, **review_options)
+                if reviewed != arguments:
+                    raise PermissionError(f"Tool '{name}' arguments changed during approval")
+                if preview is not None:
+                    if batch is not None and effects is not None and effects.editor_patch is batch:
+                        if not approvals or (approvals.pending or {}).get("decision") != "approved":
+                            raise PermissionError("The grouped patch requires an exact recorded editor approval.")
+                        try:
+                            patch_plan, current = await asyncio.to_thread(batch.prepare, arguments)
+                        except (OSError, ValueError) as exc:
+                            raise DarwinStop("approval_changed", "The approved patch targets changed.") from exc
+                        if (preview.files, preview.diff) != (current.files, current.diff):
+                            raise DarwinStop("approval_changed", "The approved patch targets changed.")
+                    else:
+                        execution_arguments = await _bind_reviewed_edit(tool_def, arguments, preview)
+                    if handoff is not None:
+                        editor_offer = await asyncio.to_thread(
+                            handoff.prepare, name, arguments, preview, patch_plan, approvals.pending if approvals else None,
+                        )
+                elif handoff is not None:
+                    raise PermissionError("Editor handoff requires a complete reviewed file preview.")
             except PermissionError:
-                _emit_outcome(on_outcome, name, False, False)
+                if active is not None:
+                    active.event("approval.denied")
+                _emit_outcome(on_outcome, name, False, False, denied=True)
                 raise
+            if active is not None:
+                active.event("approval.granted")
 
-        # 5. Execute.
-        from wairu.sessions.tool_dispatch import execute_tool
+        require_authority()
+        if usage is not None:
+            usage.admit()
+        if edit_path is not None and await asyncio.to_thread(
+                repeated_workspace_path, path, resolve_edit_path, kind="file",
+        ) != edit_path:
+            raise DarwinStop("approval_changed", "The saved patch path correction is stale. Inspect the worktree.")
+        if active_check is not None:
+            await active_check.admit_effect()
+        receipt = None
+        shell_cwd = None
+        shell_approval = None
+        file_approval = None
+        coordination_action = coordination_snapshot = None
+        coordination_post_hook = None
+        if source is not None and (coordination_scope is None or source.recorded_scope() != coordination_scope):
+            _emit_outcome(on_outcome, name, False, False, denied=True)
+            raise PermissionError("The coordination grant closed or changed before dispatch.")
+        has_post_hook = getattr(runner, "has_post_tool", False)
+        if effects is not None:
+            tool_hooks = getattr(runner, "has_pre_tool", False) or has_post_hook
+            # Recorded hooks establish the order: the pre-hook settled before
+            # the preview and the post-hook starts after the native receipt.
+            if approvals is not None:
+                shell_cwd = approvals.shell_dispatch_cwd(tool_def, arguments)
+                pending = approvals.pending or {}
+                if ((native_edit or patch_plan is not None) and (effects.observe_file_edits or editor_offer is not None)
+                        and preview is not None
+                        and pending.get("kind") == "file" and pending.get("decision") in ("waiting", "approved")):
+                    file_approval = pending
+                if source is not None and effects.observe_coordination_results:
+                    if (approvals.pending or {}).get("kind") == "coordination":
+                        coordination_action = approvals.saved_action()
+                    elif effects.bind_coordination_at_dispatch and private_council is not None and coordination_scope["automatic"]:
+                        coordination_action, coordination_snapshot = approvals.capture_automatic_coordination(state, name, arguments)
+                    if coordination_action is not None and has_post_hook and effects.bind_coordination_at_dispatch:
+                        coordination_post_hook = risk
+            if shell_cwd is not None and effects.observe_shell_results:
+                shell_approval = approvals.saved_action()
+            closes_approval = approvals is not None and approvals.pending is not None
+            link = current_darwin_tool_link(effects.turn_id) if closes_approval and effects.turn_id else None
+            receipt = await effects.begin(
+                name, arguments, None if editor_offer is not None or (tool_hooks and hook_checkpoint is None) else preview,
+                **({"closes_approval": True} if closes_approval else {}),
+                **({"reviewed_shell": True} if shell_cwd is not None else {}),
+                **({"trace_call": link} if link is not None else {}),
+                **({"file_approval": file_approval} if file_approval is not None and not has_post_hook else {}),
+                **({"patch_files": preview.files} if patch_plan is not None and editor_offer is None else {}),
+                **({"editor_offer": editor_offer} if editor_offer is not None else {}),
+                **({"council_scope": coordination_scope} if private_council is not None else {}),
+                **({"swarm_scope": coordination_scope, "swarm_routes": swarm_routes} if swarm is not None else {}),
+                **({"coordination_action": coordination_action, "coordination_snapshot": coordination_snapshot,
+                    "coordination_post_hook": coordination_post_hook}
+                   if coordination_action is not None and (not has_post_hook or coordination_post_hook is not None) else {}),
+            )
+        if active is not None:
+            active.effect_started = True
+            active.event("effect.started", hook=pre_tool.trace_fields("pre_tool") if pre_tool is not None else None)
+        idempotent_activity = checkpoint.editor_idempotent_activity(name) if checkpoint is not None and idempotent else None
+        if idempotent_activity is not None:
+            await idempotent_activity("started")
+        try:
+            with read_path_hint_scope(tool_argument_feedback):
+                if private_council is not None:
+                    result = await execute_source_tool(
+                        private_council, name, execution_arguments, private_council_effect=receipt["private_council"],
+                    )
+                    state, payload = await effects.council_result(receipt)
+                    if state == "delivered":
+                        result = {"success": True, "result": payload}
+                    elif state == "withheld":
+                        from wairu.sessions.private_council import COUNCIL_DELIVERY_WITHHELD_MESSAGE
 
-        result = await execute_tool(tool_def, arguments)
-        ok = bool(result.get("success"))
+                        result = tool_failure("council_delivery_withheld", COUNCIL_DELIVERY_WITHHELD_MESSAGE)
+                    elif result["success"]:
+                        raise DarwinStop("effect_outcome_unknown", effects.review_message(receipt, turn_id=effects.turn_id))
+                elif swarm is not None:
+                    result = await _run_tool_invocation(
+                        lambda: swarm.execute(execution_arguments, receipt["swarm"]), name,
+                    )
+                    admitted, payload = await effects.swarm_result(receipt)
+                    if payload is not None:
+                        result = {"success": True, "result": payload}
+                    elif admitted:
+                        raise DarwinStop("effect_outcome_unknown", effects.review_message(receipt, turn_id=effects.turn_id))
+                    else:
+                        reason = result.get("error") or (result.get("result") or {}).get("error")
+                        result = tool_failure("swarm_not_admitted", reason or "The Swarm did not open a batch.")
+                elif receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
+                    from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt, shell_output_sink
+
+                    compiler_prefix = (effects.compiler_prefix_capture()
+                                       if shell_cwd is not None and shell_output_sink.get() is None else None)
+
+                    async def record_exit(payload: dict) -> None:
+                        approval = shell_approval if not has_post_hook else None
+                        await effects.observe_shell_exit(
+                            receipt, payload, **({"approval": approval} if approval is not None else {}),
+                            **({"command": arguments["command"]} if shell_cwd is not None else {}),
+                            **({"compiler_prefix": compiler_prefix} if compiler_prefix is not None else {}),
+                        )
+
+                    token = shell_exit_receipt.set(record_exit)
+                    cwd_token = shell_execution_cwd.set(shell_cwd) if shell_cwd is not None else None
+                    output_token = shell_output_sink.set(compiler_prefix) if compiler_prefix is not None else None
+                    try:
+                        result = await execute_tool(tool_def, execution_arguments)
+                    finally:
+                        if output_token is not None:
+                            shell_output_sink.reset(output_token)
+                        if cwd_token is not None:
+                            shell_execution_cwd.reset(cwd_token)
+                        shell_exit_receipt.reset(token)
+                elif editor_offer is not None:
+                    result = await effects.acknowledge_editor_handoff(receipt)
+                elif patch_plan is not None:
+                    payload = await effects.commit_editor_patch(receipt, patch_plan)
+                    result = {"success": True, "result": payload}
+                else:
+                    result = await execute_tool(tool_def, execution_arguments)
+            if receipt is not None and editor_offer is None:
+                await effects.settle(receipt, result)
+        except asyncio.CancelledError:
+            _emit_outcome(on_outcome, name, True, False, unconfirmed=True)
+            raise
+        returned = bool(result.get("success"))
+        ok = tool_outcome_ok(name, result)
+        if idempotent_activity is not None:
+            await idempotent_activity("succeeded" if ok else "failed")
         structured = result.get("result")
+        if read_paths:
+            result["read_path_corrections"] = len(read_paths)
+            if isinstance(structured, dict):
+                structured["read_path_resolution"] = read_paths
+        if edit_path is not None:
+            result["edit_path_corrected"] = True
+            if isinstance(structured, dict):
+                structured["edit_path_resolution"] = {"requested_path": path, "path": edit_path}
+        if returned and isinstance(structured, dict) and (
+            (native_edit and isinstance(structured.get("revision"), str)) or batch is not None
+        ):
+            invalidate_reads = getattr(_workspace_state.get(), "invalidate_workspace_reads", None)
+            if callable(invalidate_reads):
+                invalidate_reads()
 
         # 6. Record the raw structured result (F9) BEFORE the observational
         # post_tool hook — llmcore stringifies/truncates the return value,
         # so this is the one place the dict shape still exists.
-        if ok and recorder is not None:
+        if returned and recorder is not None:
             try:
                 recorder(name, structured)
             except Exception as exc:  # pragma: no cover - telemetry only
                 logger.debug("Darwin tool result recorder failed: %s", exc)
 
         # 7. post_tool — observational; exit code and failures ignored.
-        if runner is not None and getattr(runner, "has_post_tool", False):
-            try:
-                from wairu.sessions.hooks import build_post_tool_summary
-
-                await asyncio.to_thread(
-                    runner.run_post_tool,
-                    name,
-                    risk,
-                    build_post_tool_summary(name, result),
+        post_tool = None
+        try:
+            payload = {**result, "success": ok}
+            if hook_checkpoint is not None and has_post_hook:
+                settlement = None
+                settled_fields = None
+                if shell_approval is not None:
+                    def settlement(_):
+                        return effects.observed_shell_fields(receipt, shell_approval)
+                elif file_approval is not None:
+                    def settlement(_):
+                        return effects.observed_file_fields(receipt, file_approval)
+                elif coordination_post_hook is not None:
+                    settled_fields = {"pending_coordination_post_hook": None}
+                elif coordination_action is not None:
+                    def settlement(_):
+                        return effects.observed_coordination_fields(receipt, coordination_action, result)
+                post_tool = await hook_checkpoint.run_tool_hook(
+                    "post_tool", name, observe_post_tool_hook, runner, name, risk, payload,
+                    settlement=settlement, settled_fields=settled_fields,
                 )
-            except Exception as exc:
-                logger.warning("post_tool hook invocation failed: %s — ignored", exc)
+            else:
+                post_tool = await observe_post_tool_hook(runner, name, risk, payload)
+        finally:
+            _emit_outcome(on_outcome, name, True, ok, result,
+                          hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
+        if active is not None and ok and source_read:
+            active.source_read = True
+        if swarm is not None and returned:
+            from wairu.sessions.swarm_parent import darwin_swarm_tool_return
 
-        _emit_outcome(on_outcome, name, True, ok)
-        if ok:
+            return darwin_swarm_tool_return(structured)
+        if ok or shell_detached(name, result):
             return structured
-        raise RuntimeError(result.get("error") or f"Tool {name} failed")
+        if not returned:
+            raise RuntimeError(result.get("error") or f"Tool {name} failed")
+        if isinstance(structured, dict) and structured.get("error"):
+            return structured
+
+        # Include shell and structured diagnostics in OBSERVE's failure text.
+        details = shell_result_summary(name, result)
+        error = f"Tool '{name}' reported failure"
+        if "exit_code" in details:
+            error = f"Command {shell_exit_label(details)}"
+        elif "state" in details:
+            error = f"Command {details['state']}"
+        guidance = effects.shell_source_read_feedback(receipt) if shell_cwd is not None else {}
+        return {"error": error, "ok": False, **details, **guidance, "result": structured}
 
     return handler
 

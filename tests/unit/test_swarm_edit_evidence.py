@@ -1,0 +1,176 @@
+"""Keep the latest receipt-backed observation per managed path."""
+
+from types import SimpleNamespace
+
+from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
+from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
+from wairu.sessions.swarm_read_redirect import NUMBERED_MATCHING, find_read_redirect, redirect_pages
+from wairu.sessions.swarm_worktrees import WorkerCheckout
+
+
+def test_post_edit_evidence_roots_ranges_and_supersession(tmp_path):
+    checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["app"]})
+    turn = SimpleNamespace(
+        worker=SimpleNamespace(checkout=checkout), steps={}, effects={}, results={}, result_sequences={},
+        call_key=lambda step, call: (step, call),
+    )
+
+    def record(tool, payload, *, proof=None, success=True):
+        step = len(turn.steps)
+        turn.steps[step] = {"calls": [{"name": tool, "id": "call"}]}
+        key = turn.call_key(step, "call")
+        turn.results[key] = {"result": {"success": success, "result": payload}}
+        turn.result_sequences[key] = step + 10
+        if proof:
+            turn.effects[key] = {"proof": proof}
+
+    def page(path, revision, whole=True):
+        return {
+            "path": str(tmp_path / path), "revision": revision, "offset": 1,
+            "lines": ["1|internal text", "2|second row"] if whole else ["1|internal text"],
+            "total_lines": 2, "truncated": not whole,
+        }
+
+    def at(step, limit=8):
+        policy = {"max_paths": limit, "guidance": {"text": guidance}} if limit else None
+        return post_edit_evidence(turn, step, "cognitive.think", policy)
+
+    guidance = "Test evidence guidance"
+    old, new, newer = (byte_revision(data) for data in (b"old", b"new", b"newer"))
+    images = [
+        {"path": path, "before": old, "after": new, "mode": 0o644}
+        for path in ("app/edit.py", "app/other.py", "outside.py")
+    ]
+    record("patch_files", {"files": [{**image, "state": "after"} for image in images]},
+           proof={"patch_files": {"files": images}})
+    record("read_file_ranges", {"results": [
+        page("app/edit.py", new), page("app/other.py", new, whole=False), page("outside.py", new),
+    ]})
+    record("read_file_lines", page("app/edit.py", new, whole=False))
+    [edit, other] = at(3)["files"]
+    assert [edit["path"], other["path"]] == ["app/edit.py", "app/other.py"]
+    assert edit["read"]["whole_file"] and edit["read"]["phase"] == 2
+    assert other["read"]["truncated"] and not other["read"]["whole_file"]
+    assert [value["path"] for value in at(3, 1)["files"]] == ["app/other.py"]
+    assert at(3, 0) is None
+    assert "internal text" not in render_edit_evidence(guidance, at(3)["files"])
+    assert at(3)["content_sha256"] == contract_digest(render_edit_evidence(guidance, at(3)["files"]))
+
+    record("patch_file", {}, success=False)
+    assert at(4) == at(3)
+    record("read_file_lines", page("app/edit.py", newer))
+    assert at(5)["files"] == [other]
+    path = str(tmp_path / "app/other.py")
+    record("edit_file", {"path": path, "revision": newer}, proof={"path": path, "before": new, "after": newer})
+    [latest] = at(6)["files"]
+    assert latest["write_phase"] == 6 and latest["revision"] == newer and "read" not in latest
+    record("patch_file", {"error": "effect unknown"}, success=False, proof={"path": path, "before": newer, "after": old})
+    assert at(7) is None
+    assert at(3)["files"] == [edit, other]
+
+
+def test_revision_context_reuses_exact_range_receipts_and_discards_stale_revisions(tmp_path):
+    checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["src"]})
+    turn = SimpleNamespace(
+        worker=SimpleNamespace(checkout=checkout, draft_check=None), steps={}, effects={}, results={}, result_sequences={},
+        call_key=lambda step, call: (step, call),
+    )
+    old, new = byte_revision(b"old"), byte_revision(b"new")
+
+    def record(tool, path, payload, *, proof=None, error=None):
+        offset = len(turn.steps)
+        call = {"id": "call", "name": tool, "arguments": {"path": path}}
+        turn.steps[offset] = {"calls": [call]}
+        key = turn.call_key(offset, call["id"])
+        flags = {"file_page": True} if tool == "read_file_lines" else {}
+        turn.results[key] = {"executed": error is None, "result": {
+            "tool_name": tool, "success": error is None, "result": payload, **flags,
+            **({"error_code": error} if error else {}),
+        }}
+        turn.result_sequences[key] = offset + 20
+        if proof:
+            turn.effects[key] = {"proof": proof}
+
+    def page(path, payload, *, first=1, revision=old):
+        return {
+            "path": str(tmp_path / path), "revision": revision, "offset": first,
+            "lines": [f"{first}|{payload}"], "truncated": True,
+        }
+
+    policy = {"max_paths": 2, "max_ranges": 2}
+
+    def at(offset, **overrides):
+        return revision_context(turn, offset, "cognitive.think", {**policy, **overrides})
+
+    path = "src/edit.py"
+    record("read_file_lines", path, page(path, "first line"))
+    record("read_file_lines", path, page(path, "second line", first=2))
+    record("read_file_lines", path, page(path, "first line"))
+    assert "repeated_read" not in at(3)
+    duplicate = at(3, repeated_read_excerpt_chars=4)["repeated_read"]
+    assert (duplicate["previous_receipt"], duplicate["receipt"], duplicate["revision"]) == (20, 22, old)
+    assert duplicate["excerpt"] == "1|fi" and duplicate["excerpt_clipped"]
+    record("read_file_lines", "README.md", page("README.md", "read only"))
+    record("read_file_lines", "../foreign", page("../foreign", "out of scope"))
+    first = at(5)
+    assert [row["path"] for row in first["files"]] == ["README.md", path]
+    public, editable = first["files"]
+    assert not public["editable"] and editable["editable"]
+    assert [row["receipt"] for row in editable["reads"]] == [21, 22]
+    assert [row["first_line"] for row in editable["reads"]] == [2, 1]
+    assert editable["reads"][1]["excerpt_sha256"] == contract_digest({"lines": ["1|first line"]})
+    assert "first line" not in render_revision_context(first)
+    [bounded] = at(5, max_paths=1, max_ranges=1)["files"]
+    assert bounded["path"] == path and [row["receipt"] for row in bounded["reads"]] == [22]
+
+    record("patch_file", path, {"path": str(tmp_path / path), "revision": new},
+           proof={"path": str(tmp_path / path), "before": old, "after": new})
+    changed = at(6)["files"][-1]
+    assert changed["revision"] == new and changed["edit_receipt"] == 25 and changed["reads"] == []
+    record("read_file_lines", path, page(path, "new source", revision=new))
+    assert "repeated_read" not in at(7, repeated_read_excerpt_chars=4)
+    record("patch_file", path, None, error="stale_target")
+    assert [row["path"] for row in at(8)["files"]] == ["README.md"]
+    assert at(5) == first
+
+
+def test_redirect_leaves_changed_files_and_mixed_native_groups_for_execution(tmp_path):
+    path = tmp_path / "edit.py"
+    path.write_bytes(b"a=1\n")
+    read = {"name": "read_file_lines", "id": "call", "arguments": {"path": "edit.py", "limit": 1}}
+    key = 0, "call"
+    checkout = WorkerCheckout(SimpleNamespace(check_worker_checkout=lambda _: None), {
+        "path": str(tmp_path), "owned_paths": ["edit.py"],
+    })
+    turn = SimpleNamespace(
+        worker=SimpleNamespace(checkout=checkout, engine={"read_redirect": {"matching": NUMBERED_MATCHING}}),
+        steps={0: {"calls": [read]}},
+        results={key: {"executed": True, "result": {"success": True, "file_page": True, "result": {
+            "path": str(path), "revision": byte_revision(b"a=1\n"), "lines": ["1|a=1"], "offset": 1, "truncated": False,
+        }}}}, result_sequences={key: 4}, call_key=lambda step, call: (step, call),
+    )
+    readers = {tool: [str(tmp_path)] for tool in ("read_file_lines", "read_file_ranges")}
+    refs = find_read_redirect(turn, 1, [read], readers, 64)
+    assert refs == [[4, 0]]
+    [page] = redirect_pages(turn, 1, refs, 4)
+    assert page["excerpt"] == "1|a=" and page["excerpt_clipped"]
+    assert find_read_redirect(turn, 1, [read], readers, 3) is None
+    assert find_read_redirect(turn, 1, [read, {"name": "patch_file"}], readers, 64) is None
+    wider = {**read, "arguments": {"path": "edit.py", "limit": 2}}
+    assert find_read_redirect(turn, 1, [read, wider], readers, 64) is None
+    pinned = {**read, "arguments": {**read["arguments"], "expected_revision": byte_revision(b"a=1\n")}}
+    assert find_read_redirect(turn, 1, [pinned], readers, 64) == refs
+    cross = {"name": "read_file_ranges", "arguments": {"ranges": [{
+        "path": str(path), "limit": 1, "offset": 1, "expected_revision": byte_revision(b"a=1\n"),
+    }]}}
+    assert find_read_redirect(turn, 1, [cross], readers, 64) == refs
+    turn.results[key]["result"]["result"]["truncated"] = True
+    assert find_read_redirect(turn, 1, [cross], readers, 64) is None
+    turn.results[key]["result"]["result"]["truncated"] = False
+    stale = {**read, "arguments": {**read["arguments"], "expected_revision": byte_revision(b"a=0\n")}}
+    assert find_read_redirect(turn, 1, [stale], readers, 64) is None
+    path.write_bytes(b"a=2\n")
+    assert find_read_redirect(turn, 1, [read], readers, 64) is None
+    assert redirect_pages(turn, 1, refs, 4) == [page]

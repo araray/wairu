@@ -30,6 +30,7 @@ would bloat the prompt if notes were ever serialised into context.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, ClassVar
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
@@ -102,8 +103,10 @@ class MemoryPlugin(WairuPlugin):
 
         try:
             if "long_term" in self.config:
-                return LongTermMemoryConfig.from_section(self.config)
-            return load_long_term_memory_config()
+                config = LongTermMemoryConfig.from_section(self.config)
+            else:
+                config = load_long_term_memory_config()
+            return config.bind_project(Path.cwd())
         except Exception as e:
             logger.debug("Long-term memory config unavailable (disabled): %s", e)
             return LongTermMemoryConfig()
@@ -149,6 +152,11 @@ class MemoryPlugin(WairuPlugin):
         if self._long_term is None:
             self._long_term_failed = True
         return self._long_term
+
+    async def preview_long_term_memory(self, query: str):
+        from wairu.long_term_memory import preview_local_memory
+
+        return await preview_local_memory(self._llmcore, self._lt_config, query)
 
     async def shutdown(self) -> None:
         """Release the long-term memory backend (if it was built)."""

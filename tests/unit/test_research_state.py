@@ -5,9 +5,6 @@ and citation rendering. All hermetic (no network / LLM)."""
 from __future__ import annotations
 
 from wairu.sessions.research_state import (
-    CLAIM_STATUS_SUPPORTED,
-    CLAIM_STATUS_UNCERTAIN,
-    CLAIM_STATUS_UNSUPPORTED,
     extract_claims,
     make_source,
     merge_sources,
@@ -16,7 +13,6 @@ from wairu.sessions.research_state import (
     render_research_report,
     sources_from_tool_result,
     verifications_from_tool_result,
-    verify_claim,
 )
 
 # --------------------------------------------------------------------------
@@ -247,78 +243,6 @@ class TestExtractClaims:
     def test_empty_inputs_yield_no_claims(self):
         assert extract_claims("", findings=[]) == []
         assert extract_claims("   ") == []
-
-
-# --------------------------------------------------------------------------
-# verify_claim
-# --------------------------------------------------------------------------
-
-
-class TestVerifyClaim:
-    def _sources(self):
-        return [
-            make_source(
-                "http://a.com/rlhf",
-                title="RLHF overview",
-                snippet="RLHF aligns language models using human preference reward",
-            ),
-            make_source(
-                "http://b.com/misc",
-                title="Cooking recipes",
-                snippet="how to bake sourdough bread at home",
-            ),
-        ]
-
-    def test_supported_by_matching_source(self):
-        sources = self._sources()
-        out = verify_claim(
-            "RLHF aligns language models using human preference reward signals", sources
-        )
-        assert out["status"] == CLAIM_STATUS_SUPPORTED
-        assert out["source_ids"] == [sources[0]["id"]]
-
-    def test_uncertain_without_corpus_and_no_match(self):
-        out = verify_claim("Quantum teleportation trains large models", self._sources())
-        assert out["status"] == CLAIM_STATUS_UNCERTAIN
-        assert out["source_ids"] == []
-
-    def test_unsupported_when_corpus_searched_but_empty(self):
-        out = verify_claim(
-            "Quantum teleportation trains large models",
-            self._sources(),
-            corpus_hits=[],
-            corpus_searched=True,
-        )
-        assert out["status"] == CLAIM_STATUS_UNSUPPORTED
-        assert out["source_ids"] == []
-
-    def test_supported_by_high_score_corpus_hit(self):
-        hits = [{"source_id": "src-corpus1", "content": "unrelated tokens", "score": 0.92}]
-        out = verify_claim(
-            "some entirely different assertion here",
-            sources=[],
-            corpus_hits=hits,
-            corpus_searched=True,
-        )
-        assert out["status"] == CLAIM_STATUS_SUPPORTED
-        assert out["source_ids"] == ["src-corpus1"]
-
-    def test_supported_by_corpus_content_overlap(self):
-        hits = [
-            {
-                "url": "http://c.com/doc",
-                "content": "transformers scale attention across many tokens efficiently",
-                "score": 0.1,
-            }
-        ]
-        out = verify_claim(
-            "transformers scale attention across tokens efficiently",
-            sources=[],
-            corpus_hits=hits,
-            corpus_searched=True,
-        )
-        assert out["status"] == CLAIM_STATUS_SUPPORTED
-        assert out["source_ids"] == ["http://c.com/doc"]
 
 
 class TestVerificationsFromToolResult:

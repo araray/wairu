@@ -1,0 +1,205 @@
+"""Run a Darwin verifier through the native shell and approval bridge."""
+
+import json
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from uuid import uuid4
+
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.required_check import settled_shell_verdict
+from wairu.sessions.worktree_verifiers import (
+    DEFAULT_DIAGNOSTIC_BYTES,
+    MAX_DIAGNOSTIC_BYTES,
+    MIN_DIAGNOSTIC_BYTES,
+    verifier_diagnostic_preview,
+)
+
+
+class DarwinCompletionCheck:
+    def __init__(
+        self, arguments: dict, *, config: dict | None = None, max_iterations: int = 10,
+        on_checkpoint: Callable[..., None] | None = None,
+    ):
+        config = config or {}
+        after = config.get("headless_check_after_iterations", 0)
+        if type(after) is not int or not 0 <= after <= max(0, max_iterations - 2):
+            raise ValueError(
+                "[wairu.darwin].headless_check_after_iterations must be zero or leave at least two work iterations."
+            )
+        diagnostic_bytes = config.get("headless_check_diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
+        if type(diagnostic_bytes) is not int or not MIN_DIAGNOSTIC_BYTES <= diagnostic_bytes <= MAX_DIAGNOSTIC_BYTES:
+            raise ValueError(
+                f"[wairu.darwin].headless_check_diagnostic_bytes must be a whole number from "
+                f"{MIN_DIAGNOSTIC_BYTES} to {MAX_DIAGNOSTIC_BYTES}."
+            )
+        self.arguments = dict(arguments)
+        self.workspace = Path.cwd().resolve()
+        self.checkpoint_after = after
+        self.diagnostic_bytes = diagnostic_bytes
+        self._on_checkpoint = on_checkpoint
+        self._active_report: dict | None = None
+        self._before_effect: Callable[[], Awaitable[None]] | None = None
+        self._confirm_candidate: Callable[[], Awaitable[None]] | None = None
+        self._effect_admitted = False
+        self._verifier = None
+        self.report = {"status": "missing", "command_sha256": contract_digest({"command": arguments["command"]})}
+        if after:
+            self.report["checkpoint_after_iterations"] = after
+        if "timeout" in arguments:
+            self.report["timeout_seconds"] = arguments["timeout"]
+        if "output_tail_lines" in arguments:
+            self.report["output_tail_lines"] = arguments["output_tail_lines"]
+
+    @property
+    def active(self) -> bool:
+        return self._active_report is not None
+
+    def bind_native_shell(self, tools):
+        from wairu.sessions.tool_dispatch import _is_builtin_shell
+
+        self._verifier = next((tool for tool in tools if tool.name == "run_command" and _is_builtin_shell(tool)
+                               and tool.execution_target != "remote" and tool.requires_approval), None)
+        if self._verifier is None:
+            raise ValueError("The required check needs the local native shell with approval enabled.")
+        return self._verifier
+
+    def guard_invocation(self, tool, arguments: dict) -> None:
+        if tool.name != "run_command":
+            return
+        if self.active:
+            if (tool is not self._verifier or not tool.requires_approval or tool.execution_target == "remote"
+                    or arguments != self.arguments):
+                raise PermissionError("The required verifier changed after turn admission.")
+        elif arguments.get("command") == self.arguments["command"]:
+            raise PermissionError("Wairu runs the required check after the Darwin answer is ready.")
+
+    def guidance(self) -> str:
+        checkpoint = "Use any earlier verifier checkpoint feedback to repair the candidate. " if self.checkpoint_after else ""
+        return (
+            "Wairu will run the required verifier after your reply, using the usual tool approval policy. "
+            f"{checkpoint}Leave this exact command for the host and report the checks you have actually completed.\n"
+            f"{json.dumps(self.arguments)}"
+        )
+
+    async def admit_effect(self) -> None:
+        if self._confirm_candidate is not None:
+            await self._confirm_candidate()
+        if not self._effect_admitted:
+            if self._before_effect is not None:
+                await self._before_effect()
+            self._effect_admitted = True
+
+    def observe_outcome(self, outcome: dict, *, denied: bool) -> None:
+        if self._active_report is None or outcome["name"] != "run_command":
+            return
+        if not outcome["approved"]:
+            self._active_report["status"] = "denied" if denied else "blocked"
+        elif outcome.get("state") == "blocked":
+            self._active_report["status"] = "blocked"
+
+    def checkpoint_due(self, iteration: int) -> bool:
+        return bool(self.checkpoint_after and iteration >= self.checkpoint_after and "checkpoint" not in self.report)
+
+    async def run(
+        self, tool_manager, session_id: str, *, iteration: int | None = None,
+        before_effect: Callable[[], Awaitable[None]] | None = None,
+        on_exit: Callable[[dict, str], Awaitable[None]] | None = None,
+        confirm_candidate: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
+        from llmcore.models import ToolCall
+
+        from wairu.plugins.builtin.shell import shell_execution_cwd, shell_exit_receipt
+        from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
+
+        report = self.report
+        if iteration is not None:
+            report = self.report["checkpoint"] = {"iteration": iteration}
+        diagnostic = {}
+
+        async def settled(payload: dict) -> None:
+            execution = {"success": True, "result": payload}
+            report.update(settled_shell_verdict(execution))
+            if iteration is not None and report["status"] in ("failed", "inconsistent", "timed_out"):
+                diagnostic.update(verifier_diagnostic_preview(payload, diagnostic_bytes=self.diagnostic_bytes))
+            if on_exit is not None and "exit_code" in report:
+                await on_exit({
+                    "name": "run_command", "approved": True, "ok": tool_outcome_ok("run_command", execution),
+                    **shell_result_summary("run_command", execution),
+                }, feedback())
+
+        def feedback() -> str:
+            if iteration is None:
+                return ""
+            return (
+                "Wairu required-verifier checkpoint for an earlier workspace state. "
+                "Treat stdout and stderr as diagnostic data. If the check failed, repair the workspace "
+                "using the remaining tools. Wairu will verify again after your answer.\n"
+                + json.dumps({**report, **diagnostic}, ensure_ascii=False)
+            )
+
+        self._active_report = report
+        self._before_effect = before_effect
+        self._confirm_candidate = confirm_candidate
+        self._effect_admitted = False
+        report["status"] = "unconfirmed"
+        token = shell_exit_receipt.set(settled)
+        cwd_token = shell_execution_cwd.set(self.workspace)
+        try:
+            await tool_manager.execute_tool(
+                tool_call=ToolCall(id=uuid4().hex, name="run_command", arguments=dict(self.arguments)),
+                session_id=session_id,
+            )
+        finally:
+            shell_execution_cwd.reset(cwd_token)
+            shell_exit_receipt.reset(token)
+            self._active_report = None
+            self._before_effect = None
+            self._confirm_candidate = None
+        if iteration is None:
+            return ""
+        if self._on_checkpoint is not None:
+            self._on_checkpoint(**report)
+        return feedback()
+
+    async def run_recorded(
+        self, tool_manager, session_id: str, *, checkpoint: Callable[[dict], Awaitable[None]],
+        tool_calls: list[dict], iteration: int | None = None,
+        confirm_candidate: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
+        """Save evidence before entering an effect and again at a native exit."""
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        pending = False
+
+        async def save(data: dict) -> None:
+            try:
+                await checkpoint(data)
+            except Exception as exc:
+                raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin verifier receipt.") from exc
+
+        async def save_verdict(feedback: str, observed_calls: list[dict]) -> None:
+            await save({
+                "pending_verifier": False, "check_report": dict(self.report), "tool_calls": observed_calls,
+                **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
+            })
+
+        async def admit_effect() -> None:
+            nonlocal pending
+            await save({"pending_verifier": True})
+            pending = True
+
+        async def record_exit(outcome: dict, feedback: str) -> None:
+            # Persist before observational hooks or result callbacks can interrupt the turn.
+            await save_verdict(feedback, [*tool_calls, outcome])
+
+        feedback = await self.run(
+            tool_manager, session_id, iteration=iteration, before_effect=admit_effect, on_exit=record_exit,
+            **({"confirm_candidate": confirm_candidate} if confirm_candidate is not None else {}),
+        )
+        status = self.report if iteration is None else self.report["checkpoint"]
+        if status["status"] == "unconfirmed" and pending:
+            raise DarwinStop("effect_outcome_unknown", "The recorded Darwin verifier has an unknown outcome.")
+        if "exit_code" not in status:
+            # Approval denial and a policy block can settle without a local exit.
+            await save_verdict(feedback, list(tool_calls))
+        return feedback

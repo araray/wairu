@@ -39,12 +39,15 @@ class TestCreateStateManager:
         except ImportError:
             pytest.skip("typer not available in test environment")
 
-    def test_creates_manager_with_defaults(self):
+    def test_creates_manager_with_defaults(self, tmp_path, monkeypatch):
         """_create_state_manager returns a StateManager when available."""
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
         fn = self._import_helper()
         mgr = fn(config_path=None)
         assert mgr is not None
         assert isinstance(mgr, StateManager)
+        assert mgr.path.parent == tmp_path / "wairu" / "state" / "fly"
+        assert mgr.path.suffix == ".json"
 
     def test_creates_manager_with_config_path(self, tmp_path):
         """_create_state_manager reads state path from config."""
@@ -92,7 +95,7 @@ class TestFlyCheckpointHelpers:
     def test_checkpoint_tokens_estimates_response_when_usage_missing(self):
         from wairu.cli.commands.fly import _checkpoint_tokens
 
-        with patch("wairu.cli.commands.fly.count_tokens", return_value=7) as mock_count:
+        with patch("llmcore.tokens.count_tokens", return_value=7) as mock_count:
             result = _checkpoint_tokens({"response": "visible answer", "model": "gpt-4o"})
 
         assert result == 7
@@ -189,6 +192,58 @@ class TestFlyCheckpointHelpers:
         assert kwargs["extra"]["stop_reason"] == "max_iterations"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("goal", "engine", "error"),
+    [("Write a different report", None, "original goal"), ("Finish the report", "darwin", "original engine")],
+)
+async def test_fly_resume_validates_a_legacy_checkpoint_before_runtime(tmp_path, monkeypatch, goal, engine, error):
+    from wairu.cli.commands.fly import _create_state_manager, _run_autonomous
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    manager = _create_state_manager()
+    await manager.checkpoint(
+        session_id="legacy-fly", iteration=2, phase="stopped",
+        goal_snapshot={"description": "Finish the report"},
+        extra={"execution_engine": "lite"},
+    )
+    before = manager.path.read_bytes()
+    with patch("wairu.sessions.manager.SessionManager") as sessions, pytest.raises(ValueError, match=error):
+        await _run_autonomous(
+            goal=goal, config=None, provider=None, model=None, engine=engine, resume=True,
+            max_iterations=3, max_hours=1, max_cost=1, dry_run=False,
+        )
+    sessions.assert_not_called()
+    assert manager.path.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt", [False, True], ids=["foreign", "corrupt"])
+async def test_fly_preserves_an_unusable_checkpoint_at_an_explicit_path(tmp_path, monkeypatch, corrupt):
+    import json
+
+    from wairu.cli.commands.fly import _run_autonomous
+
+    monkeypatch.chdir(tmp_path)
+    profile = tmp_path / "profile.toml"
+    profile.write_text('[autonomous.state]\npath = "fly.json"\n')
+    checkpoint = tmp_path / "fly.json"
+    content = b"incomplete JSON" if corrupt else json.dumps({
+        "session_id": "prior-fly", "iteration": 2, "phase": "stopped",
+        "extra": {"checkpoint_workspace": str(tmp_path / "foreign")},
+    }).encode()
+    checkpoint.write_bytes(content)
+    message = "Could not read Fly checkpoint" if corrupt else "original workspace"
+    with patch("wairu.sessions.manager.SessionManager") as sessions, pytest.raises(ValueError, match=message):
+        await _run_autonomous(
+            goal="Finish the report", config=profile, provider=None, model=None,
+            max_iterations=3, max_hours=1, max_cost=1, dry_run=False,
+        )
+    sessions.assert_not_called()
+    assert checkpoint.read_bytes() == content
+
+
 class TestSessionStateRestore:
     """Tests shared autonomous state restoration used by fly and daemon."""
 
@@ -209,7 +264,8 @@ class TestSessionStateRestore:
             total_cost_usd=0.42,
             extra={
                 "approved_tools": ["run_command"],
-                "pending_tool_approval": [{"tool_name": "write_file"}],
+                "approved_tools_explicit": True,
+                "pending_tool_approval": [{"tool_name": "write_file", "request_id": "previous-process"}],
                 "darwin_state": {
                     "resume_snapshot": {
                         "schema_version": "llmcore.enhanced_agent_state.v1",
@@ -241,7 +297,7 @@ class TestSessionStateRestore:
         assert session._approved_tools == {"run_command"}
         assert session._darwin_pending_tool_approval == [{"tool_name": "write_file"}]
 
-    def test_restores_wairu_counters_without_darwin_snapshot(self):
+    def test_restores_wairu_counters_without_inheriting_legacy_tool_grants(self):
         from wairu.sessions.state_restore import restore_session_from_state
 
         session = SimpleNamespace(
@@ -263,7 +319,7 @@ class TestSessionStateRestore:
         assert session.session_id == "resume-session"
         assert session._iteration == 3
         assert session._total_cost == 0.11
-        assert session._approved_tools == {"run_command"}
+        assert session._approved_tools == set()
 
 
 __all__ = []

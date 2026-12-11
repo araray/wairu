@@ -1,0 +1,499 @@
+"""Qualify workflow review batches through the installed CLI and native SDK."""
+
+import importlib.util
+import inspect
+import json
+import os
+import signal
+import socket
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import wairu
+from wairu.sessions.journal import SessionJournal, contract_digest
+from wairu.sessions.schedule_rules import format_due
+from wairu.sessions.trace_export import read_trace_report
+
+RITUAL = """\
+id: team/review
+steps:
+  - id: review
+    wairu:
+      tool: swarm.review
+      arguments:
+        description: Independent review
+        prompt_template: Read your assigned file {{item}} and summarize.
+        items: [left.txt, right.txt]
+      exports: [batch, count, text]
+  - id: save
+    wairu:
+      tool: files.patch_file
+      arguments:
+        path: report.txt
+        old_string: Pending
+        new_string: {step: review, output: text}
+"""
+
+CLI = """\
+import asyncio
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+async def cut_after_left(self, workspace, batch):
+    async with asyncio.timeout(10):
+        while read_swarm(self.journal, workspace, batch)["members"][0]["state"] != "completed":
+            await asyncio.sleep(0.01)
+    os.killpg(os.getpid(), signal.SIGKILL)
+
+record = JournalWriter.record
+async def interrupt(self, command, kind, body, **kwargs):
+    cut = os.getenv("SWARM_CUT")
+    if cut == "in_flight" and kind == "member.result" and body["ordinal"] == 2:
+        await cut_after_left(self, self.workspace, self.id)
+    if cut == "after_seal" and kind == "step.finished" and body.get("step") == "review":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    if cut == "after_discovery" and kind == "step.approval_requested" and body.get("step") == "review":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return await record(self, command, kind, body, **kwargs)
+
+JournalWriter.record = interrupt
+add = RecordedWorkerTurn.add
+async def saved_reply(self, kind, key, **body):
+    if (os.getenv("SWARM_CUT") == "saved_reply" and self.worker.member == 2
+        and kind == "attempt.settled" and body.get("step") == 1):
+        await cut_after_left(self, self.worker.workspace, self.worker.batch)
+    await add(self, kind, key, **body)
+
+RecordedWorkerTurn.add = saved_reply
+main()
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+@pytest.mark.parametrize(("cut", "scheduled"), [
+    ("in_flight", False), ("saved_reply", False), ("saved_reply", True),
+], ids=["member-return", "saved-reply", "scheduled-saved-reply"])
+def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, monkeypatch, cut, scheduled):
+    pytest.importorskip("openai")
+    if cut == "saved_reply" and not scheduled:
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+            self.started = set()
+            self.parallel = threading.Event()
+
+        def answer(self, body):
+            messages = body["messages"]
+            assignment = next(row["content"] for row in messages if row["role"] == "user")
+            own, other = ("left", "right") if "left.txt" in assignment else ("right", "left")
+            if (
+                f"{own}.txt" not in assignment
+                or not body.get("stream")
+                or not body.get("stream_options", {}).get("include_usage")
+                or body.get("model") != fixture.MODEL
+                or body.get("thinking") != {"type": "disabled"}
+                or "reasoning_effort" in body
+                or body.get("max_tokens") != 50
+                or [tool["function"]["name"] for tool in body.get("tools", [])]
+                != ["read_file_lines"]
+            ):
+                raise ValueError("The reviewer did not use its approved route and reader")
+            feedback = {
+                row["tool_call_id"]: row["content"] for row in messages if row["role"] == "tool"
+            }
+            if feedback:
+                if (
+                    own.upper() + "_SCOPE" not in feedback.get("own", "")
+                    or other.upper() + "_SCOPE" in str(feedback)
+                    or "only its assigned" not in feedback.get("cross", "")
+                ):
+                    raise ValueError(f"The native tool feedback crossed its assignment: {feedback}")
+                return f"{own.capitalize()} finding. GOAL_COMPLETE"
+            self.started.add(own)
+            if len(self.started) == 2:
+                self.parallel.set()
+
+            def calls():
+                if not self.parallel.wait(10):
+                    raise ValueError("The other reviewer failed to start concurrently")
+                return [
+                    ("cross", "read_file_lines", {"path": f"{other}.txt"}),
+                    ("own", "read_file_lines", {"path": f"{own}.txt"}),
+                ]
+
+            return calls
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    left = root / "left.txt"
+    left.write_text("LEFT_SCOPE\n")
+    (root / "right.txt").write_text("RIGHT_SCOPE\n")
+    report = root / "report.txt"
+    report.write_text("Pending\n")
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (overlay / "rituals" / "review.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    trace_dir = tmp_path / "workflow captures"
+    trace_dir.mkdir()
+    tracing = ("--worker-trace-dir", str(trace_dir), "--trace-http", "--trace-context")
+    retain_worker_bodies = scheduled and cut == "saved_reply"
+    if retain_worker_bodies:
+        tracing += ("--trace-worker-http-bodies", "10")
+
+    script = Script()
+    with fixture.serve(script) as endpoint, tempfile.TemporaryDirectory(prefix="wf-review-") as ipc:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = tmp_path / "wairu.toml"
+        config.write_text(config.read_text().replace('thinking="disabled"', 'thinking="enabled"'))
+        with config.open("a") as stream:
+            stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+            if scheduled:
+                stream.write(
+                    f"\n[wairu.daemon]\nsocket_path={json.dumps(str(Path(ipc) / 'wairu.sock'))}\n"
+                    f"pid_file={json.dumps(str(Path(ipc) / 'wairu.pid'))}\nworkflow_poll_seconds=1\n"
+                )
+        enrolled_config = config.read_text()
+
+        def cli(*args, status=0, cut=None, json_lines=False):
+            child = {**env, **({"SWARM_CUT": cut} if cut else {})}
+            code, expired, stdout, stderr = fixture.invoke(
+                harness, ["--config", str(config), *args], child, root, 45
+            )
+            assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            if json_lines:
+                return [json.loads(line) for line in stdout.splitlines()]
+            return json.loads(stdout) if stdout and status >= 0 else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        cli("workflow", "plan", "team/review", status=2)
+        cli("workflow", "run", "invalid", "--trace-http", status=2)
+
+        def drive(run, *, fault=None, status=0):
+            if scheduled:
+                command = ("workflow", "schedule", "worker", "--once")
+                return cli(*command, *tracing, cut=fault, status=0 if status == 1 else status)
+            return cli("workflow", "run", run, *tracing, cut=fault, status=status)
+
+        def offer_review():
+            authority = (
+                "team/review",
+                "--model-route",
+                f"deepseek:{fixture.MODEL}?effort=none",
+                "--budget",
+                budget,
+                "--model-tokens",
+                "50",
+            )
+            if scheduled:
+                cli("workflow", "schedule", "create", *authority, "--at", format_due(int(time.time()) - 1))
+                offered = drive(None)
+                run = offered["id"]
+            else:
+                run = cli("workflow", "open", *authority)["id"]
+                offered = drive(run)
+            record = offered["steps"]["review"]
+            assert record["state"] == "awaiting_approval"
+            assert record["request"]["review"]["route"]["grant"] == f"deepseek/{fixture.MODEL}?effort=none"
+            assert [row["path"] for row in record["request"]["review"]["files"]] == [
+                str(left),
+                str(root / "right.txt"),
+            ]
+            cli("workflow", "decide", run, record["approval"], "approve")
+            return run, record["call_id"]
+
+        run, batch = offer_review()
+        assert not script.requests and not list(trace_dir.iterdir()) and report.read_text() == "Pending\n"
+        if scheduled:
+            cli("daemon", "start", "--workflow-schedules", *tracing, cut=cut, status=-signal.SIGKILL)
+        else:
+            drive(run, fault=cut, status=-signal.SIGKILL)
+        first = cli("swarm", "status", batch)
+        assert first["workflow"] == {"run": run, "step": "review"}
+        assert "steering" not in first
+        assert first["generation"] == 1 and [m["state"] for m in first["members"]] == [
+            "completed",
+            "started",
+        ]
+        [watch, *activity] = cli("workflow", "watch", run, "--step", "review", "--once", "--recorded-captures",
+                                 "--json", json_lines=True)
+        [review] = watch["steps"]
+        assert not watch["coordinator_active"] and review["state"] == "running"
+        assert review["child"]["id"] == batch and review["child"]["kind"] == "swarm"
+        assert [member["state"] for member in review["child"]["activity"]["members"]] == ["completed", "started"]
+        assert {row["member"] for row in activity if row["type"] == "watch.trace"} == {1, 2}
+        assert all(row["workflow_step"] == "review" and row["child_id"] == batch for row in activity)
+        assert any(row.get("link") == "verified" and row.get("step") == 0 for row in activity)
+        assert "LEFT_SCOPE" not in json.dumps([watch, *activity])
+        if cut == "saved_reply" and not scheduled and hasattr(socket, "SO_PEERCRED"):
+            from tests.integration.test_shared_workflow import companion_child
+
+            running, remote = companion_child(root, Path(env["HOME"]), run, "review", batch, sibling="save")
+            assert running["state"] == "running"
+            assert [member["state"] for member in running["live_roster"]["members"]] == ["completed", "started"]
+            assert remote["kind"] == "review"
+            assert not remote["report"]["captures"]
+            assert remote["report"]["parent"]["run_id"] == run
+            assert any(entry["kind"] == "tool.result" for entry in remote["report"]["worker_events"])
+        assert len(script.requests) == 4 and not script.failures
+        attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(attempts) == 4 and all(row["state"] == "settled" for row in attempts)
+        assert all(row["owner"].startswith(f"swarm/{batch}/generation/1/") for row in attempts)
+
+        originals = sorted(trace_dir.glob(f"swarm-{batch}-*-g1-*.jsonl"))
+        assert len(originals) == 2
+        assert all(path.stat().st_mode & 0o777 == 0o600 for path in originals)
+        drive(run, fault="after_seal", status=-signal.SIGKILL)
+        second = cli("swarm", "status", batch)
+        assert second["generation"] == 2
+        assert [m.get("generation", 1) for m in second["members"]] == [1, 2]
+        config.write_text(enrolled_config.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+        paths = sorted(trace_dir.glob(f"swarm-{batch}-2-*.jsonl"))
+        assert len(paths) == (2 if cut == "saved_reply" else 1)
+        recovered = drive(run)
+        assert sorted(trace_dir.glob(f"swarm-{batch}-2-*.jsonl")) == paths
+        result = recovered["steps"]["review"]
+        assert result["state"] == "succeeded" and result["recovery"] == "sealed_swarm"
+        assert result["outputs"]["batch"] == batch and result["outputs"]["count"] == 2
+        members = json.loads(result["outputs"]["text"])
+        assert [row["item"] for row in members] == ["left.txt", "right.txt"]
+        assert [row["summary"] for row in members] == ["Left finding.", "Right finding."]
+        assert all(len(row["read_receipts"]) == 1 and row["ok"] for row in members)
+        assert len(script.requests) == 4 and not script.failures
+        assert cli("budget", "show", budget, "--attempts")["attempts"] == attempts
+        flags = [arg for path in paths for arg in ("--capture", str(path))]
+        joined = cli("swarm", "timeline", batch, "--member", "2", *flags)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        receipts = {row["kind"]: row["seq"] for row in journal.replay(str(root), "workflow", run)
+                    if row["body"].get("step") == "review"}
+        assert joined["parent"] == {"kind": "workflow", "run_id": run, "step": "review",
+                                    "approval_sequence": receipts["step.decided"],
+                                    "start_sequence": receipts["step.started"]}
+        owned = cli("workflow", "timeline", run, "review")
+        assert owned["kind"] == "review" and owned["report"]["parent"] == joined["parent"]
+        assert {Path(source["path"]) for source in owned["report"]["captures"]} == set(originals) | set(paths)
+        assert all(not source["unavailable_links"] for source in owned["report"]["captures"])
+        assert not any(source["unavailable_links"] or source["unlinked_routes"] for source in joined["captures"])
+        from wairu.sessions.trace_explain import explain_trace_call
+
+        scope = {"journal": journal, "workspace": str(root)}
+        indexed_calls = [(capture, item) for capture in paths
+                         for item in explain_trace_call(capture, **scope)["calls"] if item["tool"] == "read_file_lines"]
+        assert indexed_calls
+        outcomes = []
+        for capture, item in indexed_calls:
+            explained = explain_trace_call(capture, str(item["call"]), **scope)
+            assert explained["journal"]["state"] == "verified"
+            outcomes.append(explained["journal"]["disposition"])
+        assert "succeeded" in outcomes and set(outcomes) <= {"succeeded", "failed", "skipped"}
+        if cut == "in_flight":
+            assert "failed" in outcomes
+        assert all(("http_bodies" in read_trace_report(path)) == retain_worker_bodies for path in paths)
+        if retain_worker_bodies:
+            assert all(source["http_bodies"]["version"] == 1 for source in joined["captures"])
+            body_path = tmp_path / "workflow-worker-request.json"
+            body = cli("trace", "body", str(paths[0]), "1", "1", "--direction", "request", "--output", str(body_path))
+            assert body["state"] == "complete"
+            assert json.loads(body_path.read_bytes()) in [entry["body"] for entry in script.requests]
+        requests = [entry for entry in joined["worker_events"] if entry["kind"] == "attempt.started"]
+        assert len(requests) == 2 and all(entry["generation"] == 1 for entry in requests)
+        from llmcore.routing.context_manifest import AttemptContextPolicy
+
+        for entry in requests:
+            [observation] = entry["observed_in"]
+            [route] = observation["routes"]
+            assert observation["capture"] == 1
+            assert [exchange["status_code"] for exchange in route["http"]["exchanges"]] == [200]
+            assert observation["input_basis"]["system_source"] == "approved_workflow_review"
+            prepared = route["prepared_inputs"]
+            assert prepared["system"] == {"status": "matched", "position": 1}
+            if entry["step"] == 0:
+                assert prepared["query"] == {"status": "matched", "position": 2}
+                assert prepared["feedback"] == []
+            else:
+                assert prepared["query"] == {"status": "matched", "position": 6}
+                feedback = prepared["feedback"]
+                if "feedback_probes" in inspect.signature(AttemptContextPolicy).parameters:
+                    assert [row["status"] for row in feedback] == ["matched", "matched"]
+                    assert [row["position"] for row in feedback] == [4, 5]
+                    assert [row["request_position"] for row in feedback] == [3, 3]
+                    assert [row["result_sequence"] for row in feedback] == [
+                        event["sequence"] for event in joined["worker_events"] if event["kind"] == "tool.result"
+                    ]
+                else:
+                    assert feedback is None
+        if cut == "saved_reply":
+            assert [capture["closed"] for capture in joined["captures"]] == [False, True]
+            [adopted] = [entry for entry in joined["worker_events"] if entry["kind"] == "attempt.reconciled"]
+            assert adopted["original_attempt_sequence"] == requests[-1]["sequence"]
+            assert adopted["observed_in"][0]["capture"] == 2
+            assert "routes" not in adopted["observed_in"][0]
+
+        config.write_text(enrolled_config)
+        patch = recovered["steps"]["save"]
+        assert patch["state"] == "awaiting_approval" and report.read_text() == "Pending\n"
+        if cut == "saved_reply" and importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            actions = [(b"Awaiting approval", b"l"), ((b"Workflow step review", b"F4 Trace"), b"\x1bOS")]
+            if retain_worker_bodies:
+                actions.extend([
+                    ((b"Saved trace", b"F9 request text"), b"\x1b[20~"),
+                    (b"Private request text", b"\x1b"),
+                    (b"request text", b"\x1b"),
+                ])
+            else:
+                actions.append((b"Saved trace", b"\x1b"))
+            actions.extend([(b"Workflow step review", b"\x1b"),
+                            (b"Awaiting approval", b"\x11")])
+            run_terminal_case(
+                [str(harness), "--config", str(config), "workflow", "attach", run],
+                {**env, "TERM": "xterm-256color"}, actions,
+                cwd=root, dimensions=(28, 80), line_input=False,
+            )
+            assert cli("workflow", "show", run)["steps"]["save"] == patch
+        cli("workflow", "decide", run, patch["approval"], "approve")
+        assert drive(run)["state"] == "completed"
+        assert json.loads(report.read_text()) == members
+
+        if cut == "in_flight":
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE events SET body=json_set(body,'$.approval',?) WHERE stream=? AND seq=?",
+                           ("0" * 64, run, receipts["step.decided"]))
+            cli("swarm", "timeline", batch, "--member", "2", *flags, status=2)
+
+        stale, batch = offer_review()
+        left.write_text("Changed after approval.\n")
+        refused = drive(stale, status=1)
+        assert refused["steps"]["review"]["reason"] == "approved_request_changed"
+        assert refused["steps"]["save"]["reason"] == "dependency_unsatisfied"
+        cli("swarm", "status", batch, status=2)
+        assert not list(trace_dir.glob(f"swarm-{batch}-*.jsonl"))
+        assert len(script.requests) == 4
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+def test_workflow_discovery_freezes_roster_before_approval(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            assignment = next(row["content"] for row in messages if row["role"] == "user")
+            assert "src/first.txt" in assignment and "late.txt" not in assignment
+            assert [tool["function"]["name"] for tool in body["tools"]] == ["read_file_lines"]
+            feedback = [row["content"] for row in messages if row["role"] == "tool"]
+            if feedback:
+                assert "FIRST_FILE" in feedback[0]
+                return "First finding. GOAL_COMPLETE"
+            return [("read", "read_file_lines", {"path": "src/first.txt"})]
+
+    root = tmp_path / "workspace"
+    source = root / "src"
+    source.mkdir(parents=True)
+    first = source / "first.txt"
+    first.write_text("FIRST_FILE\n")
+    (root / "report.txt").write_text("Pending\n")
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    ritual = RITUAL.replace(
+        "steps:\n",
+        "steps:\n  - id: roster\n    wairu:\n      tool: files.glob\n"
+        "      arguments: {path: src, pattern: '**/*.txt'}\n      exports: [files, count]\n",
+    ).replace("items: [left.txt, right.txt]", "items: {step: roster, output: files}")
+    (overlay / "rituals" / "review.ritual.yaml").write_text(ritual)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+
+        def cli(*args, status=0, cut=None):
+            child = {**env, **({"SWARM_CUT": cut} if cut else {})}
+            code, expired, stdout, stderr = fixture.invoke(
+                harness, ["--config", str(config), *args], child, root, 45
+            )
+            assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            return json.loads(stdout) if stdout else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        authority = (
+            "--model-route",
+            f"deepseek/{fixture.MODEL}",
+            "--budget",
+            budget,
+            "--jobs",
+            "2",
+        )
+        plan = cli("workflow", "plan", "team/review", *authority)
+        assert plan["version"] == 7 and plan["steps"][1]["needs"] == ["roster"]
+        run = cli("workflow", "open", "team/review", *authority, "--expect", plan["sha256"])["id"]
+        cli("workflow", "run", run, cut="after_discovery", status=-signal.SIGKILL)
+        roster = cli("workflow", "show", run)["steps"]["roster"]
+        assert roster["outputs"] == {"files": ["src/first.txt"], "count": 1}
+
+        late = source / "late.txt"
+        late.write_text("LATE_FILE\n")
+        offer = cli("workflow", "run", run)["steps"]["review"]
+        assert offer["state"] == "awaiting_approval"
+        assert offer["request"]["review"]["discovery"] == {
+            "step": "roster",
+            "call_id": roster["call_id"],
+            "roster_sha256": contract_digest(["src/first.txt"]),
+        }
+        assert [row["path"] for row in offer["request"]["review"]["files"]] == [str(first)]
+        assert script.requests == []
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli("workflow", "run", run, cut="after_seal", status=-signal.SIGKILL)
+        recovered = cli("workflow", "run", run)["steps"]
+        review = recovered["review"]
+        assert review["state"] == "succeeded" and review["recovery"] == "sealed_swarm"
+        assert review["outputs"]["count"] == 1 and recovered["roster"] == roster
+        (member,) = json.loads(review["outputs"]["text"])
+        assert member["summary"] == "First finding." and len(member["read_receipts"]) == 1
+        assert len(script.requests) == 2 and not script.failures
+        assert recovered["save"]["state"] == "awaiting_approval"
+
+        stale = cli("workflow", "open", "team/review", *authority)["id"]
+        stale_offer = cli("workflow", "run", stale)["steps"]["review"]
+        assert stale_offer["request"]["arguments"]["items"] == ["src/first.txt", "src/late.txt"]
+        cli("workflow", "decide", stale, stale_offer["approval"], "approve")
+        first.write_text("CHANGED\n")
+        refused = cli("workflow", "run", stale, status=1)["steps"]["review"]
+        assert refused["state"] == "failed" and refused["reason"] == "approved_request_changed"
+        assert len(script.requests) == 2 and not script.failures
+        attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(attempts) == 2 and all(row["state"] == "settled" for row in attempts)

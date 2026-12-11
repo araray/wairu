@@ -1,0 +1,556 @@
+"""Join a recorded coding call or workflow step to its one admitted swarm batch."""
+
+from __future__ import annotations
+
+import json
+from uuid import uuid4
+
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_index import parse_review_index, reviewed_index
+from wairu.sessions.swarm_member_limits import check_member_timeout
+from wairu.sessions.swarm_nested import (
+    NESTED_COMPACTION_VERSION,
+    NESTED_PEER_VERSION,
+    NESTED_WAKE_VERSION,
+    nested_parent_start,
+    validate_nested_depth,
+    validate_nested_limit,
+)
+from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
+from wairu.sessions.swarm_continuations import continuation_records
+from wairu.sessions.swarm_routes import (
+    MemberRoute, manifest_routes, pinned_route, read_member_route, swarm_route_digest, worker_grant,
+)
+from wairu.sessions.swarm_worktrees import (
+    ASSIGNMENT_ID, member_worktrees, required_worktree_positions, validate_required_edit_worktrees,
+)
+from wairu.sessions.workflow_parent import (
+    require_workflow_effect,
+    workflow_effect,
+    workflow_effect_receipts,
+)
+
+
+def headless_swarm_scope(budget, route=None, *, compaction=None):
+    return {
+        "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
+        "routes": [route] if route else [], "roles": [], "guarded_streams": budget is not None, "history": None,
+        **({"worker_compaction": compaction} if compaction else {}),
+    }
+
+
+def validate_headless_swarm_scope(scope, budget, pool):
+    validate_swarm_scope(scope, None)
+    routes = scope["routes"]
+    route = routes[0] if len(routes) == 1 else None
+    if ((budget is not None) != (route is not None) or (pool and route != f"pool:{pool}")
+            or (not pool and route and route.startswith("pool:"))
+            or scope != headless_swarm_scope(budget, route, compaction=scope.get("worker_compaction"))):
+        raise ValueError("Invalid headless swarm reader or spending scope")
+
+
+def validate_swarm_scope(scope, session):
+    flags = {"allow_fork", "allow_peers", "guarded_streams"}
+    grants = {"routes", "roles"}
+    selectors = {"peer_group", "budget_id"}
+    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
+                "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
+                "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
+                "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees"}
+    if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
+        raise ValueError("Invalid recorded swarm scope")
+    if "member_timeout_seconds" in scope:
+        check_member_timeout(scope["member_timeout_seconds"])
+    if "worker_compaction" in scope:
+        from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
+
+        validate_worker_compaction_policy(scope["worker_compaction"])
+    if "worktree_grants" in scope:
+        assignments = scope["worktree_grants"]
+        if (
+            not isinstance(assignments, list) or not assignments
+            or any(not isinstance(a, str) or not ASSIGNMENT_ID.fullmatch(a) for a in assignments)
+            or len(set(assignments)) != len(assignments)
+        ):
+            raise ValueError("Invalid recorded worktree grants")
+    if "required_edit_worktrees" in scope:
+        validate_required_edit_worktrees(scope["required_edit_worktrees"], scope.get("worktree_grants", ()))
+    if any(type(scope[key]) is not bool for key in flags):
+        raise ValueError("Invalid recorded swarm switches")
+    if "code_index" in scope:
+        parse_review_index(scope["code_index"])
+        if "worktree_grants" in scope or "nested_reviewers" in scope:
+            raise ValueError("Recorded swarm code search requires independent read-only reviewers")
+    if "task_board" in scope:
+        from wairu.sessions.swarm_tasks import validate_binding
+
+        validate_binding(scope["task_board"])
+        if not scope["guarded_streams"] or not scope["budget_id"]:
+            raise ValueError("Task boards require a guarded workspace budget")
+    if "task_proposals" in scope:
+        from wairu.sessions.swarm_task_proposals import SUPPORTED_PROTOCOLS
+
+        if ("task_board" not in scope or type(scope["task_proposals"]) is not int
+            or scope["task_proposals"] not in SUPPORTED_PROTOCOLS):
+            raise ValueError("Task proposals require the recorded guarded board grant")
+    if "board_draft_checks" in scope:
+        validate_board_draft_grants(scope["board_draft_checks"], scope.get("worktree_grants"), scope.get("task_proposals"))
+    if "foreground_draft_checks" in scope:
+        validate_foreground_draft_grants(scope["foreground_draft_checks"], scope.get("worktree_grants"))
+        if {"board_draft_checks", "task_board"} & scope.keys():
+            raise ValueError("Choose foreground or board draft check grants")
+    if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
+           for key in grants):
+        raise ValueError("Invalid recorded swarm grants")
+    if "worker_preset" in scope:
+        profiles = worker_profiles(scope["worker_preset"])
+        preset_route_bindings(profiles, scope.get("worker_preset_routes"))
+        if (scope["allow_fork"] or "worktree_grants" in scope
+                or preset_grants(profiles) != (scope["routes"], scope["roles"])):
+            raise ValueError("Recorded swarm grants differ from the admitted preset")
+    elif "worker_preset_routes" in scope:
+        raise ValueError("Recorded worker routes have no swarm preset")
+    if "worker_default" in scope:
+        default = read_member_route(scope["worker_default"])
+        if (not isinstance(default, MemberRoute) or not pinned_route(default) or "worker_preset" in scope
+                or (scope["routes"] and default.grant not in scope["routes"])
+                or bool(default.destination_revision) != scope["guarded_streams"]):
+            raise ValueError("Invalid recorded default worker route")
+    if any(scope[key] is not None and (not isinstance(scope[key], str) or not scope[key]) for key in selectors):
+        raise ValueError("Invalid recorded swarm group or budget")
+    if "nested_reviewers" in scope:
+        validate_nested_limit(scope["nested_reviewers"])
+        if not scope["guarded_streams"] or not scope["budget_id"] or "worktree_grants" in scope:
+            raise ValueError("Nested review grants require guarded read-only workers and a workspace budget")
+    if "nested_depth" in scope:
+        validate_nested_depth(scope["nested_depth"])
+        if "nested_reviewers" not in scope:
+            raise ValueError("Nested depth requires --nested-reviewers")
+    if "nested_compaction" in scope and (
+        type(scope["nested_compaction"]) is not int or scope["nested_compaction"] != NESTED_COMPACTION_VERSION
+        or not {"nested_reviewers", "worker_compaction"} <= scope.keys()
+    ):
+        raise ValueError("Nested compaction requires a recorded nested review and compaction grant")
+    if "nested_peers" in scope and (
+        type(scope["nested_peers"]) is not int or scope["nested_peers"] != NESTED_PEER_VERSION
+        or "nested_reviewers" not in scope or not scope["allow_peers"]
+    ):
+        raise ValueError("Nested peer messaging requires a recorded nested review and peer grant")
+    if "nested_peer_group" in scope and (
+        "nested_reviewers" not in scope or not scope["peer_group"] or scope["nested_peer_group"] != scope["peer_group"]
+    ):
+        raise ValueError("Nested peer groups require a recorded nested review and matching group grant")
+    if "nested_peer_wakes" in scope and (
+        "nested_peer_group" not in scope or type(scope["nested_peer_wakes"]) is not int
+        or scope["nested_peer_wakes"] != NESTED_WAKE_VERSION
+    ):
+        raise ValueError("Nested peer wakes require a recorded review tree and peer group")
+    if (history := scope["history"]) is not None:
+        if (not scope["allow_fork"] or not isinstance(history, dict)
+            or set(history) != {"session", "message_ids", "digest", "provider", "model"}
+            or history["session"] != session or not isinstance(history["message_ids"], list)
+            or any(not isinstance(item, str) or not item for item in history["message_ids"])
+            or any(not isinstance(history[key], str) or not history[key] for key in ("digest", "provider", "model"))):
+            raise ValueError("Invalid recorded swarm fork prefix")
+
+
+def validate_board_draft_grants(pins, grants, protocol):
+    from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
+    from wairu.sessions.worktree_verifiers import valid_profile_draft_pin
+
+    if (protocol != SPEC_BOARD_TASKS or not isinstance(pins, dict) or not pins or not grants
+            or pins.keys() - set(grants) or any(not valid_profile_draft_pin(pin) or pin["assignment"] != assignment
+                or pin["head"] != pin["base"] or "check_base" in pin for assignment, pin in pins.items())):
+        raise ValueError("Board draft checks require named profile checks on explicitly granted worktrees.")
+
+
+def board_draft_bindings(bindings, grants):
+    return {str(i): grants[row["assignment"]] for i, row in enumerate(bindings, 1)
+            if row and row["assignment"] in grants}
+
+
+def validate_foreground_draft_grants(pins, grants):
+    from wairu.sessions.worktree_verifiers import valid_profile_draft_pin
+
+    if (not isinstance(pins, dict) or not pins or not grants or pins.keys() - set(grants)
+            or any(not valid_profile_draft_pin(pin) or pin["assignment"] != assignment
+                   or pin["head"] != pin["base"] for assignment, pin in pins.items())):
+        raise ValueError("Foreground draft checks require named profile checks on explicitly granted worktrees.")
+
+
+def foreground_draft_bindings(bindings, grants):
+    from wairu.sessions.worktree_verifiers import continue_profile_draft_pin
+
+    fresh, continued = {}, {}
+    for ordinal, binding in enumerate(bindings, 1):
+        if binding and (pin := grants.get(binding["assignment"])):
+            if binding["base"] != pin["base"]:
+                raise ValueError("The selected writer's original draft check base changed")
+            if "checkpoint" in binding:
+                continued[str(ordinal)] = continue_profile_draft_pin(pin, binding)
+            else:
+                fresh[str(ordinal)] = pin
+    return fresh, continued
+
+
+def swarm_effect(turn, step, call, batch=None, *, reviewed_routes=None):
+    return {
+        "batch": batch or uuid4().hex,
+        "turn": turn.id,
+        "step": step,
+        "call_id": call["id"],
+        "arguments_sha256": contract_digest(call["arguments"]),
+        "scope_sha256": contract_digest(turn.opened["swarm_scope"]),
+        **({"reviewed_routes": reviewed_routes} if reviewed_routes is not None else {}),
+        **({"board_tasks": call["arguments"]["board_tasks"]} if "board_tasks" in call["arguments"] else {}),
+    }
+
+
+def darwin_swarm_effect(recording, invocation: str, arguments: dict, reviewed_routes: str | None):
+    identity = {
+        "darwin_invocation": invocation,
+        "turn": recording.writer.id,
+        "arguments_sha256": contract_digest(arguments),
+        "scope_sha256": contract_digest(recording.opening["swarm_scope"]),
+        **({"reviewed_routes": reviewed_routes} if reviewed_routes is not None else {}),
+    }
+    return {**identity, "batch": contract_digest(identity)[:32]}
+
+
+def coding_swarm_effects(turn, *, pending=False):
+    """Original swarm calls bound to this recorded coding turn."""
+    return [
+        swarm for key, effect in turn.effects.copy().items()
+        if (not pending or key not in turn.results) and (swarm := (effect.get("proof") or {}).get("swarm"))
+    ]
+
+
+def workflow_swarm_effect(run, step, call_id, request):
+    return {**workflow_effect(run, step, call_id, request), "batch": call_id, "review": request["review"]}
+
+
+def _require_workflow_effect(db, receipt, effect, opened):
+    request = require_workflow_effect(db, receipt, effect, tool="swarm.review")
+    _check_workflow_batch(effect, opened, request)
+
+
+def workflow_parent_start(db, receipt, effect, opened):
+    request, start, approval = workflow_effect_receipts(db, receipt, effect, tool="swarm.review")
+    _check_workflow_batch(effect, opened, request)
+    return {"kind": "workflow", "run_id": effect["workflow"], "step": effect["step"],
+            "start_sequence": start, "approval_sequence": approval}
+
+
+def _check_workflow_batch(effect, opened, request):
+    run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
+    if effect != workflow_swarm_effect(run, step, call_id, request):
+        raise ValueError("Swarm batch differs from the approved workflow request")
+    if opened is not None and (
+        any(opened.get(key) != value for key, value in request["arguments"].items())
+        or opened.get("budget_id") != request["review"]["budget"]
+        or opened.get("member_routes") != [request["review"]["route"]] * len(opened["items"])
+        or any(
+            key in opened for key in (
+                "steering", "peer_messages", "peer_group", "worktree_binding", "fork", "continuations", "worker_compaction",
+                "task_board",
+            )
+        )
+    ):
+        raise ValueError("Swarm admission differs from the approved roster or route")
+
+
+def require_parent_effect(db, receipt, effect, *, opened=None):
+    """Verify the live parent admission inside the batch-opening transaction."""
+    if "goal" in effect:
+        from wairu.sessions.goal_rounds import require_goal_effect
+
+        require_goal_effect(db, receipt, effect, opened=opened, current=opened is not None)
+        return
+    if "workflow" in effect:
+        _require_workflow_effect(db, receipt, effect, opened)
+        return
+    if "root_batch" in effect:
+        nested_parent_start(db, receipt, effect, opened, current=True)
+        return
+    if "darwin_invocation" in effect:
+        darwin_parent_start(db, receipt, effect, opened=opened, current=True)
+        return
+    coding_parent_start(db, receipt, effect, opened=opened)
+    call_key = f"{effect['step']}/{effect['call_id']}"
+    if db.execute(
+        "SELECT 1 FROM events WHERE stream=? AND (kind IN ('archive.requested','turn.closed') OR command=?)",
+        (effect["turn"], f"tool.result/{call_key}"),
+    ).fetchone():
+        raise ValueError("Swarm batch is outside the recorded parent call")
+
+
+def require_foreground_swarm(db, owner, manifest, conversation):
+    """Resolve a private review input to its original recorded chat call."""
+    from wairu.sessions.conversation_index import conversation_parent
+
+    effect = manifest.get("parent_effect")
+    if (not conversation or owner.parent != conversation or not isinstance(effect, dict)
+            or not isinstance(effect.get("turn"), str) or {"goal", "workflow", "root_batch"} & effect.keys()
+            or conversation_parent(db, owner.workspace, effect["turn"]) != conversation):
+        raise ValueError("Select a recorded Swarm launched by this conversation.")
+    coding_parent_start(db, owner, effect, opened=manifest)
+
+
+def coding_parent_start(db, receipt, effect, *, opened=None):
+    """Verify the original scoped invocation even after the parent settles."""
+    if "darwin_invocation" in effect:
+        return darwin_parent_start(db, receipt, effect, opened=opened)
+    parent = db.execute(
+        "SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='coding'",
+        (effect["turn"], receipt.workspace),
+    ).fetchone()
+    if parent is None or effect["batch"] != receipt.id:
+        raise ValueError("Swarm batch has no matching recorded parent")
+    opening = db.execute(
+        "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='turn.opened'", (effect["turn"],),
+    ).fetchone()
+    parent_scope = json.loads(opening["body"]) if opening else {}
+    call_key = f"{effect['step']}/{effect['call_id']}"
+    started = db.execute(
+        "SELECT seq, body FROM events WHERE stream=? AND command=? AND kind='effect.started'",
+        (effect["turn"], f"effect.started/{call_key}"),
+    ).fetchone()
+    if (started is None or parent_scope.get("llmcore_session_id") != receipt.parent
+        or contract_digest(parent_scope.get("swarm_scope")) != effect["scope_sha256"]
+        or json.loads(started["body"]).get("proof") != {"swarm": effect}):
+        raise ValueError("Swarm batch is outside the recorded parent call")
+    if opened is not None:
+        scope = parent_scope["swarm_scope"]
+        if history := opened.get("fork"):
+            from wairu.sessions.swarm_history import parent_fork_dialogue
+
+            if history.get("dialogue") != parent_fork_dialogue(parent_scope):
+                raise ValueError("The Swarm fork dialogue differs from the recorded parent")
+        if reviewed := effect.get("reviewed_routes"):
+            request = db.execute(
+                "SELECT body FROM events WHERE stream=? AND command=? AND seq<?",
+                (effect["turn"], f"approval.requested/{call_key}", started["seq"]),
+            ).fetchone()
+            if ((request and json.loads(request["body"]).get("swarm_routes_sha256") != reviewed)
+                    or swarm_route_digest(manifest_routes(opened), continuation_records(opened)) != reviewed):
+                raise ValueError("Swarm routes differ from the approved routing")
+        if inherited := opened.get("inherited_worker_route"):
+            step = effect["step"]
+            settled = db.execute(
+                "SELECT body FROM events WHERE stream=? AND seq<? AND command IN (?,?)",
+                (effect["turn"], started["seq"], f"attempt.settled/{step}", f"attempt.reconciled/{step}"),
+            ).fetchone()
+            attempt = json.loads(settled["body"]) if settled else {}
+            call = next((c for c in attempt.get("calls", ()) if (c["name"], c["id"]) == (
+                "agent_swarm", effect["call_id"],
+            )), None)
+            route = worker_grant(inherited["instance"], inherited["model"], None)
+            if (attempt.get("tool_route") != inherited or call is None
+                    or {"model", "member_models"} & call["arguments"].keys() or call["arguments"].get("fork")
+                    or parent_scope.get("budget_id") or (scope["routes"] and route not in scope["routes"])
+                    or "worker_default" in scope or "worker_preset" in scope or scope["guarded_streams"]):
+                raise ValueError("Inherited worker route differs from the recorded parent request or grant")
+        _require_scope_manifest(scope, receipt, effect, opened)
+    return started["seq"]
+
+
+def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+
+    rows = db.execute(
+        """SELECT e.seq, e.kind, e.body FROM streams AS s JOIN events AS e ON e.stream=s.id
+           WHERE s.id=? AND s.workspace=? AND s.category=? AND (
+               e.seq=1 OR (e.kind='darwin.checkpoint' AND json_extract(e.body, '$.darwin_effect.id')=?
+                   AND json_extract(e.body, '$.darwin_effect.state')='started'))
+           ORDER BY e.seq LIMIT 2""",
+        (effect["turn"], receipt.workspace, INTERACTIVE_DARWIN_RECORDING, effect["darwin_invocation"]),
+    ).fetchall()
+    if len(rows) != 2 or rows[0]["kind"] != "darwin.opened" or effect["batch"] != receipt.id:
+        raise ValueError("Swarm batch has no matching recorded Darwin parent")
+    opening, started = (json.loads(row["body"]) for row in rows)
+    invocation = started["darwin_effect"]
+    scope = opening.get("swarm_scope")
+    arguments = invocation.get("swarm_arguments")
+    if (opening.get("swarm_session_id") != receipt.parent or not isinstance(scope, dict)
+            or invocation["tool"] != "agent_swarm" or invocation.get("swarm") != effect
+            or not isinstance(arguments, dict) or effect["arguments_sha256"] != contract_digest(arguments)
+            or effect["scope_sha256"] != contract_digest(scope)):
+        raise ValueError("Swarm batch is outside the recorded Darwin parent call")
+    if current:
+        event = db.execute(
+            """SELECT kind, body FROM events WHERE stream=? AND (
+                 kind IN ('darwin.completed', 'darwin.abandoned')
+                 OR (kind='darwin.checkpoint' AND json_type(body, '$.darwin_effect') IS NOT NULL))
+               ORDER BY seq DESC LIMIT 1""",
+            (effect["turn"],),
+        ).fetchone()
+        active = json.loads(event["body"]).get("darwin_effect") if event["kind"] == "darwin.checkpoint" else None
+        if active != invocation:
+            raise ValueError("The recorded Darwin parent is no longer waiting for the swarm")
+    if opened is not None:
+        if opened.get("budget_id") != scope["budget_id"] or opened.get("fork"):
+            raise ValueError("Swarm budget or history differs from the recorded Darwin grant")
+        if (reviewed := effect.get("reviewed_routes")) and (
+                swarm_route_digest(manifest_routes(opened), continuation_records(opened)) != reviewed):
+            raise ValueError("Swarm routes differ from the approved Darwin routing")
+        if inherited := opened.get("inherited_worker_route"):
+            route = FlyDarwinRoute.from_extra(opening)
+            if (inherited != {"instance": route.provider, "model": route.model}
+                    or {"model", "member_models"} & arguments.keys() or arguments.get("fork")
+                    or "worker_default" in scope or "worker_preset" in scope or scope["guarded_streams"]):
+                raise ValueError("Inherited worker route differs from the recorded Darwin grant")
+        _require_scope_manifest(scope, receipt, effect, opened)
+    return rows[1]["seq"]
+
+
+def _require_scope_manifest(scope, receipt, effect, opened):
+    if opened.get("member_timeout_seconds") != scope.get("member_timeout_seconds"):
+        raise ValueError("Reviewer time limit differs from the recorded parent grant")
+    if "required_edit_worktrees" in scope or "foreground_required_edits" in opened:
+        positions = required_worktree_positions(
+            (binding["assignment"] if binding else None for binding in member_worktrees(opened)),
+            scope.get("required_edit_worktrees", ()),
+        )
+        if list(positions) != opened.get("foreground_required_edits", []):
+            raise ValueError("Required writer positions differ from the recorded parent grant")
+    if "foreground_draft_checks" in scope or "foreground_draft_checks" in opened:
+        fresh, continued = foreground_draft_bindings(
+            member_worktrees(opened), scope.get("foreground_draft_checks", {}),
+        )
+        if bool(fresh or continued) != opened.get("foreground_draft_checks", False) or (
+            fresh != opened.get("fresh_draft_checks", {}) or continued != opened.get("continued_draft_checks", {})
+        ):
+            raise ValueError("Draft checks differ from the recorded foreground grant")
+    index = reviewed_index(opened)
+    selection = scope.get("code_index")
+    collection, generation = parse_review_index(selection) if selection is not None else (None, None)
+    if (index and index["collection"]) != collection or (
+        generation is not None and (index and index["generation"]) != generation
+    ):
+        raise ValueError("Worker code index differs from the recorded parent grant")
+    admitted_compaction = (opened.get("worker_compaction") or {}).get("policy")
+    granted_compaction = scope.get("worker_compaction")
+    if admitted_compaction and granted_compaction and "context_reserves" not in granted_compaction:
+        # Route defaults may supply reserves when the batch pins provider measurement.
+        admitted_compaction = {key: value for key, value in admitted_compaction.items() if key != "context_reserves"}
+    if admitted_compaction != granted_compaction:
+        raise ValueError("Worker compaction differs from the recorded parent grant")
+    if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth")):
+        raise ValueError("Nested capacity or depth differs from the recorded parent grant")
+    if opened.get("nested_compaction") != scope.get("nested_compaction"):
+        raise ValueError("Nested compaction differs from the recorded parent grant")
+    if opened.get("nested_peers") != scope.get("nested_peers"):
+        raise ValueError("Nested peer messaging differs from the recorded parent grant")
+    if opened.get("nested_peer_group") != scope.get("nested_peer_group"):
+        raise ValueError("Nested peer group differs from the recorded parent grant")
+    if opened.get("nested_peer_wakes") != scope.get("nested_peer_wakes"):
+        raise ValueError("Nested peer wakes differ from the recorded parent grant")
+    if scope.get("nested_peers"):
+        from wairu.sessions.swarm_peers import peer_grant
+
+        count = len(opened["items"])
+        if opened.get("peer_messages") != (peer_grant(range(1, count + 1)) if count > 1 else None):
+            raise ValueError("The nested peer root differs from its approved roster")
+    if opened.get("task_board") != scope.get("task_board"):
+        raise ValueError("Task board differs from the recorded parent grant")
+    if "board_tasks" in effect or "spec_board" in opened:
+        from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
+        from wairu.spec_board import board_task_selection, validate_board_launch
+
+        binding = opened.get("spec_board")
+        validate_board_launch(binding, len(opened["items"]))
+        if (scope.get("task_proposals") != SPEC_BOARD_TASKS or not scope.get("task_board")
+                or (binding["id"], binding["parent"]) != (scope["task_board"]["id"], receipt.parent)
+                or board_task_selection(binding) != effect.get("board_tasks")):
+            raise ValueError("The spec roster differs from the parent-approved board task revisions")
+        checks = board_draft_bindings(member_worktrees(opened), scope.get("board_draft_checks", {}))
+        if opened.get("fresh_draft_checks", {}) != checks:
+            raise ValueError("The board writer checks differ from the operator's recorded grant")
+    if any(opened.get(field) != scope.get(field) for field in ("worker_preset", "worker_preset_routes")):
+        raise ValueError("Worker preset differs from the recorded parent grant")
+
+
+def _recorded_swarm_tail(db, workspace, parent, effect, after=None):
+    batch = effect["batch"]
+    stream = db.execute("SELECT workspace,parent,category,tail FROM streams WHERE id=?", (batch,)).fetchone()
+    if stream is None:
+        return None
+    if (stream["workspace"], stream["parent"], stream["category"]) != (workspace, parent, "swarm"):
+        raise ValueError("Recorded swarm points outside the parent workspace or session")
+    if stream["tail"] == after:
+        return None
+    record = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (batch,)).fetchone()
+    if record is None or json.loads(record["body"]).get("parent_effect") != effect:
+        raise ValueError("Recorded swarm belongs to a different parent invocation")
+    return stream["tail"]
+
+
+def recorded_swarm_tail(journal, workspace, parent, effect, *, after=None):
+    """Read the admitted batch cursor if it has advanced since the prior observation."""
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        return _recorded_swarm_tail(db, workspace, parent, effect, after)
+
+
+def recorded_swarm_result(journal, workspace, parent, effect):
+    """Return an exact sealed result, an open batch, or an unused admission slot."""
+    batch = effect["batch"]
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        if _recorded_swarm_tail(db, workspace, parent, effect) is None:
+            return False, None
+        close = db.execute(
+            """SELECT body FROM events WHERE stream=? AND kind='batch.closed'
+               AND json_type(body,'$.coding_result') IS NOT NULL ORDER BY seq LIMIT 1""", (batch,),
+        ).fetchone()
+        if close is None:
+            return True, None
+        body = json.loads(close["body"])
+        result = body["coding_result"]
+        if (not isinstance(result, dict) or result.get("batch_id") != batch
+            or result.get("generation") != body["generation"] or type(result.get("ok")) is not bool):
+            raise ValueError("Invalid sealed recorded swarm result")
+        opened = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (batch,)).fetchone()
+        if json.loads(opened["body"]).get("member_memory"):
+            from wairu.sessions.swarm_memory import owner_swarm_feedback
+
+            if result != owner_swarm_feedback(result):
+                raise ValueError("The saved parent result exposes an owner-only Swarm.")
+        return True, result
+
+
+def darwin_swarm_result(recording, receipt):
+    effect = receipt["swarm"]
+    if effect != darwin_swarm_effect(recording, receipt["id"], receipt["swarm_arguments"], effect.get("reviewed_routes")):
+        raise ValueError("The saved Darwin swarm invocation changed")
+    return recorded_swarm_result(
+        recording.writer.journal, recording.writer.workspace, recording.opening["swarm_session_id"], effect,
+    )
+
+
+def darwin_swarm_tool_return(report: dict) -> dict:
+    if report["ok"]:
+        return report
+    return {"error": "Tool 'agent_swarm' reported failure", "ok": False, "result": report}
+
+
+def darwin_swarm_feedback(result, max_chars):
+    """Keep the roster address and useful sibling findings in the parent context."""
+    if result.get("status") == "owner_review":
+        return result
+    feedback = {key: result[key] for key in ("batch_id", "generation", "ok", "count") if key in result}
+    members = result.get("members", ())
+    feedback["members"] = []
+    feedback["omitted_members"] = len(members)
+    for member in members:
+        entry = {key: member[key] for key in ("ordinal", "ok", "state", "summary") if key in member}
+        if isinstance(summary := entry.get("summary"), str):
+            share = max(0, (max_chars - len(json.dumps(feedback))) // max(1, feedback["omitted_members"]) - 64)
+            entry["summary"] = summary if len(summary) <= share else summary[:share] + "…"
+        feedback["members"].append(entry)
+        if len(json.dumps(feedback, ensure_ascii=False)) > max_chars:
+            feedback["members"].pop()
+            break
+        feedback["omitted_members"] -= 1
+    return feedback

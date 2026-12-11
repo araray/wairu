@@ -11,6 +11,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from wairu.plugins.builtin.files import FilesPlugin
+from wairu.plugins.builtin.jobs import ProcessJobsPlugin
+from wairu.plugins.builtin.lsp import LanguageNavigationPlugin
+from wairu.plugins.builtin.managed_jobs import ManagedJobsPlugin
 from wairu.plugins.builtin.media import MediaPlugin
 from wairu.plugins.builtin.memory import MemoryPlugin
 from wairu.plugins.builtin.research import ResearchPlugin
@@ -32,6 +35,9 @@ BUILTIN_PLUGINS: list[type[WairuPlugin]] = [
     FilesPlugin,
     WebPlugin,
     SemantiscanPlugin,
+    LanguageNavigationPlugin,
+    ProcessJobsPlugin,
+    ManagedJobsPlugin,
     TodosPlugin,
     MemoryPlugin,
     MediaPlugin,
@@ -43,9 +49,11 @@ BUILTIN_PLUGINS: list[type[WairuPlugin]] = [
 __all__ = [
     "BUILTIN_PLUGINS",
     "FilesPlugin",
+    "LanguageNavigationPlugin",
     "LLMCoreSandboxPlugin",
     "MediaPlugin",
     "MemoryPlugin",
+    "ProcessJobsPlugin",
     "ResearchPlugin",
     "SemantiscanPlugin",
     "ShellPlugin",

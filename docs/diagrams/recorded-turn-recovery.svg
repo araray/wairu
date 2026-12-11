@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 920" width="1000" height="920" role="img" aria-labelledby="rec-title rec-desc">
+  <title id="rec-title">Recorded turn recovery in Wairu NEXT</title>
+  <desc id="rec-desc">A prompt opens a recorded Lite turn. A model attempt can propose tools, which are approved as needed, then settled and recorded; the loop either continues with another model attempt or closes with a final result. A pause or interruption keeps the last settled boundary. Turn recovery inspects that boundary and offers three paths: replay saved results, explicitly authorize a provider resend when eligible, or archive the turn and preserve the pre-turn conversation history. An archived turn stays on a separate branch from the continued conversation. Unknown shell effects are reviewed separately.</desc>
+  <rect x="0" y="0" width="1000" height="920" fill="#FAF7F0"/>
+
+  <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, 'DejaVu Sans', sans-serif">
+    <!-- Title -->
+    <text x="40" y="58" font-size="32" font-weight="700" fill="#1F3A5F">Recorded turn recovery</text>
+    <text x="40" y="92" font-size="20" fill="#4A5363">Work survives up to the last settled boundary</text>
+
+    <text x="40" y="140" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">RECORDED LITE TURN</text>
+
+    <!-- Continue loop -->
+    <path d="M840 190 V166 H325 V178" fill="none" stroke="#1D6F6B" stroke-width="2.5"/>
+    <polygon points="325,188 318,176 332,176" fill="#1D6F6B"/>
+    <text x="582" y="154" font-size="19" fill="#7A500A" text-anchor="middle">continue loop</text>
+
+    <!-- Row A -->
+    <rect x="40" y="190" width="140" height="90" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
+    <text x="110" y="228" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Prompt</text>
+    <text x="110" y="258" font-size="19" fill="#4A5363" text-anchor="middle">opens turn</text>
+
+    <rect x="220" y="190" width="210" height="90" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
+    <text x="325" y="228" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Model attempt</text>
+    <text x="325" y="258" font-size="19" fill="#4A5363" text-anchor="middle">may propose tools</text>
+
+    <rect x="470" y="190" width="210" height="90" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
+    <text x="575" y="228" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Approve tools</text>
+    <text x="575" y="258" font-size="19" fill="#4A5363" text-anchor="middle">as needed</text>
+
+    <rect x="720" y="190" width="240" height="90" rx="12" fill="#1F3A5F"/>
+    <text x="840" y="228" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="middle">Settle and record</text>
+    <text x="840" y="258" font-size="19" fill="#F2C66D" text-anchor="middle">settled boundary</text>
+
+    <g stroke="#1F3A5F" stroke-width="2.5">
+      <line x1="180" y1="235" x2="208" y2="235"/>
+      <line x1="430" y1="235" x2="458" y2="235"/>
+      <line x1="680" y1="235" x2="708" y2="235"/>
+    </g>
+    <g fill="#1F3A5F">
+      <polygon points="218,235 206,228 206,242"/>
+      <polygon points="468,235 456,228 456,242"/>
+      <polygon points="718,235 706,228 706,242"/>
+    </g>
+
+    <!-- Close -->
+    <line x1="840" y1="280" x2="840" y2="320" stroke="#1D6F6B" stroke-width="2.5"/>
+    <polygon points="840,330 833,318 847,318" fill="#1D6F6B"/>
+    <text x="854" y="312" font-size="19" fill="#7A500A">close</text>
+    <rect x="720" y="332" width="240" height="70" rx="12" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="2"/>
+    <text x="840" y="374" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Final result</text>
+
+    <!-- Pause -->
+    <g stroke="#C98A1B" stroke-width="2" stroke-dasharray="6 5">
+      <line x1="325" y1="280" x2="325" y2="322"/>
+      <line x1="575" y1="280" x2="575" y2="322"/>
+    </g>
+    <g fill="#C98A1B">
+      <polygon points="325,332 319,321 331,321"/>
+      <polygon points="575,332 569,321 581,321"/>
+    </g>
+    <rect x="220" y="332" width="460" height="70" rx="12" fill="#F8ECD2" stroke="#C98A1B" stroke-width="2"/>
+    <text x="450" y="361" font-size="20" font-weight="700" fill="#1C2533" text-anchor="middle">Pause or interruption</text>
+    <text x="450" y="389" font-size="19" fill="#7A500A" text-anchor="middle">keeps the last settled boundary</text>
+
+    <!-- Divider -->
+    <line x1="40" y1="440" x2="960" y2="440" stroke="#D8D0BF" stroke-width="1.5"/>
+    <text x="40" y="485" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">TURN RECOVERY</text>
+
+    <line x1="450" y1="402" x2="450" y2="498" stroke="#C98A1B" stroke-width="2.5"/>
+    <polygon points="450,508 443,496 457,496" fill="#C98A1B"/>
+
+    <!-- Inspect -->
+    <rect x="250" y="510" width="400" height="64" rx="12" fill="#1F3A5F"/>
+    <text x="450" y="549" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="middle">Inspect with turn recovery</text>
+
+    <!-- Unknown shell effects -->
+    <line x1="650" y1="542" x2="688" y2="542" stroke="#C98A1B" stroke-width="2" stroke-dasharray="5 5"/>
+    <rect x="690" y="504" width="270" height="76" rx="12" fill="#FBF4E4" stroke="#C98A1B" stroke-width="2" stroke-dasharray="8 6"/>
+    <text x="825" y="535" font-size="20" font-weight="700" fill="#1C2533" text-anchor="middle">Unknown shell effects</text>
+    <text x="825" y="563" font-size="19" fill="#7A500A" text-anchor="middle">reviewed separately</text>
+
+    <!-- Fan out -->
+    <g stroke="#1D6F6B" stroke-width="2.5" fill="none">
+      <line x1="450" y1="574" x2="450" y2="604"/>
+      <line x1="185" y1="604" x2="815" y2="604"/>
+      <line x1="185" y1="604" x2="185" y2="630"/>
+      <line x1="500" y1="604" x2="500" y2="630"/>
+      <line x1="815" y1="604" x2="815" y2="630"/>
+    </g>
+    <g fill="#1D6F6B">
+      <polygon points="185,640 178,628 192,628"/>
+      <polygon points="500,640 493,628 507,628"/>
+      <polygon points="815,640 808,628 822,628"/>
+    </g>
+
+    <!-- Options -->
+    <rect x="40" y="642" width="290" height="112" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
+    <text x="185" y="682" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Replay saved results</text>
+    <text x="185" y="716" font-size="19" fill="#4A5363" text-anchor="middle">reuse what the turn</text>
+    <text x="185" y="742" font-size="19" fill="#4A5363" text-anchor="middle">already recorded</text>
+
+    <rect x="355" y="642" width="290" height="112" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
+    <text x="500" y="682" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Provider resend</text>
+    <text x="500" y="716" font-size="19" fill="#4A5363" text-anchor="middle">explicitly authorized,</text>
+    <text x="500" y="742" font-size="19" fill="#4A5363" text-anchor="middle">only when eligible</text>
+
+    <rect x="670" y="642" width="290" height="112" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
+    <text x="815" y="682" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Archive the turn</text>
+    <text x="815" y="716" font-size="19" fill="#4A5363" text-anchor="middle">preserve pre-turn</text>
+    <text x="815" y="742" font-size="19" fill="#4A5363" text-anchor="middle">conversation history</text>
+
+    <!-- Branch separation -->
+    <text x="40" y="806" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">BRANCH SEPARATION</text>
+    <line x1="70" y1="856" x2="320" y2="856" stroke="#1F3A5F" stroke-width="3"/>
+    <path d="M320 856 C360 856 360 830 400 830 H600" fill="none" stroke="#C98A1B" stroke-width="3" stroke-dasharray="9 6"/>
+    <path d="M320 856 C360 856 360 882 400 882 H600" fill="none" stroke="#1F3A5F" stroke-width="3"/>
+    <g fill="#1F3A5F">
+      <circle cx="80" cy="856" r="8"/>
+      <circle cx="160" cy="856" r="8"/>
+      <circle cx="240" cy="856" r="8"/>
+      <circle cx="600" cy="882" r="8"/>
+    </g>
+    <circle cx="320" cy="856" r="10" fill="#FAF7F0" stroke="#1F3A5F" stroke-width="3"/>
+    <circle cx="600" cy="830" r="8" fill="#FAF7F0" stroke="#C98A1B" stroke-width="3"/>
+    <text x="160" y="894" font-size="19" fill="#4A5363" text-anchor="middle">pre-turn history</text>
+    <text x="622" y="837" font-size="19" fill="#7A500A">archived turn, kept apart</text>
+    <text x="622" y="889" font-size="19" fill="#1C2533">continued conversation</text>
+  </g>
+</svg>

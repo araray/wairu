@@ -1,0 +1,194 @@
+"""Read-only terminal view of a conversation's recorded context decisions."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from uuid import UUID
+
+from wairu.sessions.coding_handoff import _event
+from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
+from wairu.sessions.context_retry_evidence import native_context_api, native_context_api_label
+from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.journal import UninitializedJournal, contract_digest
+
+RECOVERY_OPTION = "--recovery"
+_PRESSURE = {
+    "compacted": "compacted",
+    "below_watermark": "below watermark",
+    "budget_unavailable": "usable window unavailable",
+    "compaction_unavailable": "compaction unavailable",
+    "no_closed_source": "no settled source",
+    "no_eligible_cut": "no eligible history cut",
+    "projection_limit_exceeded": "required history exceeds the handoff byte limit",
+    "no_reduction": "candidate would not reduce input",
+    "still_over_budget": "candidate still exceeds budget",
+}
+_SOURCES = {
+    "history_handoff": "required history handoff",
+    "request_guidance": "required instructions",
+    "inline_images": "required images",
+}
+_TURN_SCOPE = f"""
+    FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+    WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
+"""
+_RECOVERY_EVENTS = """
+    (e.kind IN ('attempt.not_sent', 'attempt.context_rejected', 'context.retry.prepared',
+                'context.retry.stopped', 'feedback.compacted', 'context.interactive_compacted',
+                'context.interactive_compaction_skipped')
+     OR (e.kind='context.pressure' AND json_extract(e.body,'$.outcome')='compacted'))
+"""
+
+
+def _select_turn(db, workspace, parent, turn_id):
+    scope = {"workspace": workspace, "parent": parent}
+    if turn_id is not None:
+        row = db.execute(f"SELECT s.id {_TURN_SCOPE} AND s.id=:turn", {**scope, "turn": turn_id}).fetchone()
+        if row is None:
+            raise ValueError("Unknown recorded turn in this conversation.")
+        return row["id"]
+    if pending := pending_interactive_in(db, workspace, parent):
+        return pending
+    row = db.execute(
+        f"""SELECT s.id {_TURN_SCOPE} AND EXISTS (
+                SELECT 1 FROM events e WHERE e.stream=s.id AND {_RECOVERY_EVENTS}
+            ) ORDER BY opening.rowid DESC LIMIT 1""", scope,
+    ).fetchone()
+    if row is None:
+        row = db.execute(f"SELECT s.id {_TURN_SCOPE} ORDER BY opening.rowid DESC LIMIT 1", scope).fetchone()
+    return row["id"] if row else None
+
+
+def inspect_context_recovery(journal, workspace: str, parent: str, session_id: str, reference: str = "") -> str:
+    """Select and replay one scoped turn and read its handoff in the same snapshot."""
+    turn_id = None
+    if reference:
+        try:
+            turn_id = UUID(reference).hex
+        except ValueError:
+            raise ValueError("Use /context --recovery [TURN_ID] with a complete recorded turn ID.") from None
+    turn = None
+    sequence, handoff = 0, None
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            if stream := _select_turn(db, workspace, parent, turn_id):
+                turn = CodingReceipts(journal, workspace, stream, parent=parent)
+                turn.load_in(db)
+                session_id = turn.opened["llmcore_session_id"]
+            sequence, handoff = _event(db, workspace, parent, session_id)
+    except (FileNotFoundError, UninitializedJournal):
+        if turn_id is not None:
+            raise ValueError("Unknown recorded turn in this conversation.") from None
+    return _format_recovery(turn, sequence, handoff)
+
+
+def _text(value, fallback="unavailable") -> str:
+    if not isinstance(value, str) or not value:
+        return fallback
+    return "".join(char if char.isprintable() else " " for char in value[:240])
+
+
+def _counts(values, *fields):
+    if not isinstance(values, Mapping):
+        return ""
+    return " · ".join(
+        f"{label} {value:,}" for key, label in fields
+        if type(value := values.get(key)) is int and value >= 0
+    )
+
+
+def _estimate(values):
+    return _counts(values, ("source_tokens", "source tokens"), ("handoff_tokens", "handoff tokens"))
+
+
+def _turn_rows(turn):
+    state = "archived" if turn.archived else "settled" if turn.closed else "pending"
+    yield f"Turn {turn.id} · {state} · receipt {turn.tail}"
+    if pin := turn.active_handoff:
+        yield f"Bound history handoff · revision {pin['sequence']}"
+    if pressure := turn.context_pressure:
+        outcome = _PRESSURE.get(pressure["outcome"], "decision recorded")
+        yield f"Automatic compaction · {outcome} · receipt {pressure['sequence']}"
+        counts = _counts(pressure, ("before_tokens", "before"), ("after_tokens", "candidate"),
+                         ("watermark_tokens", "watermark"))
+        ceiling = _counts(pressure.get("budget", {}), ("prompt_tokens_available", "usable"))
+        if counts or ceiling:
+            yield "Local token estimates · " + " · ".join(part for part in (counts, ceiling) if part)
+        if counts := _counts(pressure, ("before_bytes", "before"), ("after_bytes", "candidate"),
+                            ("watermark_bytes", "watermark")):
+            yield f"Local byte estimates · {counts}"
+    if turn.opened.get("interactive_compaction"):
+        from wairu.sessions.headless_compaction import describe_rolling_compaction
+
+        yield from (f"Active-turn compaction · {describe_rolling_compaction(decision)}"
+                    for decision in (turn.rolling_cut, turn.rolling_skip) if decision)
+    if preflight := turn.last_preflight:
+        source = _SOURCES.get(preflight.get("context_source"), "required native tool feedback")
+        yield (f"Local preflight · step {preflight['step'] + 1} · {source} · request not sent"
+               f" · receipt {turn.last_preflight_sequence}")
+        yield (f"Required {preflight['required_input_tokens']:,} tokens · "
+               f"available {preflight['available_input_tokens']:,} tokens")
+        if sequence := turn.compact_sequences.get(preflight["step"]):
+            yield f"Shortened tool feedback recorded · receipt {sequence}"
+    if rejected := turn.last_context_rejection:
+        proof = rejected["rejection"]
+        label = "Local image limit · request not sent" if rejected.get("request_not_sent") else "Provider rejected context"
+        route = f"{_text(proof.get('instance'))}:{_text(proof.get('model'))}"
+        api_label = native_context_api_label(native_context_api(proof))
+        api = f" · {api_label}" if api_label else ""
+        yield f"{label} · {route}{api} · step {rejected['step'] + 1} · receipt {rejected['sequence']}"
+        counts = _counts(proof, ("input_tokens", "estimated input tokens"), ("context_window", "window"),
+                         ("input_bytes", "input bytes"), ("image_count", "images"), ("image_encoded_bytes", "image bytes"))
+        if counts:
+            yield "Prepared input · " + counts
+    if retry := turn.context_retry:
+        settled = "settled" if retry["step"] in turn.steps else "prepared"
+        if "target" in retry:
+            change = _text(retry["target"])
+        elif "feedback" in retry:
+            count = len(retry["feedback"])
+            change = f"shortened tool feedback · {count:,} {'result' if count == 1 else 'results'}"
+        elif "active_handoff" in retry:
+            counts = _counts(retry["active_handoff"], ("after_bytes", "projected bytes"), ("after_tokens", "estimated tokens"))
+            change = f"shorter active history · {counts}"
+        else:
+            change = "shorter history · " + _estimate(retry["handoff"].get("estimate", {}))
+        yield (f"Context retry · {settled} · {change} · receipt {retry['sequence']}"
+               f" · from rejection {retry['rejection_sequence']}")
+    if stop := turn.context_retry_stop:
+        boundary = " · retry request not sent" if stop.get("not_sent") else ""
+        yield f"Context retry stopped · receipt {stop['sequence']}{boundary}"
+        yield _text(stop["reason"], "Stop reason unavailable")
+    if turn.inflight is not None and state == "pending":
+        yield f"Step {turn.inflight + 1} is awaiting a verified model result."
+    if (state == "pending" and turn.inflight is None and not turn.context_retry_stop
+            and not turn.archive_request and not turn.cancelled and any(
+                event and event["step"] not in turn.steps for event in (turn.last_preflight, turn.last_context_rejection)
+            )):
+        yield f"If the original host exited, use /resume-turn or wairu run --resume-turn {turn.id}."
+    yield f"Full receipt status · wairu turn show {turn.id}"
+
+
+def _format_recovery(turn, sequence, handoff):
+    rows = ["Context recovery"]
+    if turn:
+        rows.extend(_turn_rows(turn))
+    if handoff:
+        parts = [f"Published history handoff · revision {sequence}"]
+        if isinstance(handoff.get("source_ids"), list):
+            parts.append(f"{len(handoff['source_ids']):,} source messages")
+        if estimate := _estimate(handoff.get("estimate", {})):
+            parts.append("local estimate · " + estimate)
+        pin = turn.active_handoff if turn else None
+        if turn and (turn.context_retry or {}).get("handoff") == handoff:
+            parts.append("published from this retry")
+        elif pin and pin["proposal"] == contract_digest(handoff):
+            parts.append("bound to this turn")
+        rows.append(" · ".join(parts))
+    elif not turn:
+        rows.append("No recorded context decisions or published handoff for this conversation.")
+    if turn and not any((turn.context_pressure, turn.rolling_cut, turn.rolling_skip, turn.last_preflight, turn.last_context_rejection,
+                         turn.context_retry_stop, turn.active_handoff)):
+        rows.append("This turn has no recorded context decision.")
+    return "\n".join(rows)

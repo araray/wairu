@@ -1,0 +1,612 @@
+"""Qualify the installed Lite loop against the OpenAI Responses wire format."""
+
+import json
+import os
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
+from threading import Lock
+from time import monotonic, sleep
+from types import SimpleNamespace
+
+import pytest
+
+from benchmarks import replacement
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.patch_undo import PatchUndo
+from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_export import export_shareable_trace
+from wairu.sessions.trace_http import format_http, inspect_http
+
+MODEL = "gpt-6-luna"
+
+
+def reasoning_item(call_id):
+    return {"type": "reasoning", "id": f"rs_{call_id}", "summary": [],
+            "encrypted_content": f"fixture-opaque-{call_id}"}
+
+
+def function_arguments(arguments):
+    return json.dumps(arguments, sort_keys=True, separators=(", ", " : "))
+
+
+def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None, partial_arguments=False):
+    truncated = False
+    if isinstance(answer, str):
+        output = [{"type": "message", "id": "msg_answer", "role": "assistant", "status": "completed",
+                   "content": [{"type": "output_text", "text": answer, "annotations": []}]}]
+    else:
+        call_id, name, arguments = answer
+        truncated = truncate_edit and name == "edit_file"
+        arguments_json = function_arguments(arguments)
+        output = [reasoning_item(call_id), {
+            "type": "function_call", "id": f"fc_{call_id}", "status": "incomplete" if truncated else "completed",
+            "call_id": call_id, "name": name,
+            "arguments": arguments_json[:-3] if truncated and partial_arguments else arguments_json,
+        }]
+    output_tokens = body.get("max_output_tokens", 5) if truncated and partial_arguments else 5
+    response = {
+        "id": "resp_fixture", "object": "response", "created_at": 1, "model": body["model"], "status": "completed",
+        "output": output, "usage": {"input_tokens": 20, "output_tokens": output_tokens, "total_tokens": 20 + output_tokens},
+        **({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}} if truncated else {}),
+    }
+    if not body.get("stream"):
+        return "application/json", json.dumps(response)
+    events = [{"type": "response.created", "response": {**response, "status": "in_progress", "output": []}}]
+    fault = None
+    if isinstance(answer, str):
+        events.extend({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+                       "item_id": "msg_answer", "delta": piece} for piece in (answer[:8], answer[8:]))
+    else:
+        function = output[1]
+        events.append({"type": "response.output_item.added", "output_index": 0, "item": output[0]})
+        events.append({"type": "response.output_item.added", "output_index": 1, "item": {
+            **function, "arguments": "", "status": "in_progress",
+        }})
+        arguments = function["arguments"]
+        events.extend({"type": "response.function_call_arguments.delta", "output_index": 1,
+                       "item_id": function["id"], "delta": piece} for piece in (arguments[:5], arguments[5:]))
+        if function["name"] == "edit_file":
+            fault = stream_fault
+    if fault == "conflict":
+        response["output"][1]["arguments"] += " "
+    if fault != "disconnect":
+        events.append({"type": f"response.{response['status']}", "response": response})
+    return "text/event-stream", "".join(
+        f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': i})}\n\n"
+        for i, event in enumerate(events)
+    )
+
+
+class ResponsesCodingScript(replacement.CodingScript):
+    def __init__(self, workspace, *, stream=False, effort=None, reject_effort=False):
+        super().__init__("wairu", workspace)
+        self.stream = stream
+        self.effort = effort
+        self.reject_effort = reject_effort
+
+    def answer(self, body):
+        if bool(body.get("stream")) is not self.stream or body.get("store") is not False or body.get("previous_response_id"):
+            raise ValueError("Unexpected transport or server storage in the Responses request")
+        if (body.get("reasoning") or {}).get("effort") != self.effort:
+            raise ValueError("The request did not use the selected reasoning effort")
+        items = body["input"]
+        for call_id, (name, arguments) in zip(self.call_ids[:len(self.checks)], self.steps):
+            positions = [index for index, row in enumerate(items)
+                         if row.get("call_id") == call_id and row["type"] == "function_call"]
+            if len(positions) != 1:
+                raise ValueError(f"Missing exact Responses function-call occurrence for {call_id}")
+            [position] = positions
+            call = items[position]
+            if (
+                position == 0 or position + 1 == len(items) or items[position - 1] != reasoning_item(call_id)
+                or call["name"] != name or call["arguments"] != function_arguments(arguments)
+                or items[position + 1]["type"] != "function_call_output" or items[position + 1]["call_id"] != call_id
+            ):
+                raise ValueError(f"Lost Responses reasoning or native pairing for {call_id}")
+
+        messages = []
+        for item in items:
+            if item.get("type") == "function_call":
+                messages.append({"role": "assistant", "tool_calls": [
+                    {"id": item["call_id"], "function": {"name": item["name"]}},
+                ]})
+            elif item.get("type") == "function_call_output":
+                messages.append({"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]})
+            elif "role" in item:
+                messages.append(item)
+        answer = super().answer({**body, "messages": messages})
+        if self.reject_effort and len(self.checks) == 2:
+            return replacement.HttpFailure(400, {
+                "type": "invalid_request_error", "code": "unsupported_value",
+                "message": f"Unsupported value: 'high' is not supported with the '{MODEL}' model. Supported values are: 'low'.",
+            })
+        return answer
+
+
+def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
+    env, _ = replacement.configure("wairu", root, endpoint)
+    env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", OPENAI_API_KEY=replacement.KEY,
+               TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+    profile = root / "wairu.toml"
+    profile.write_text(profile.read_text().replace(
+        'default_provider="deepseek"', 'default_provider="unavailable-startup"',
+    ).replace('[providers.deepseek]', '[providers.openai]').replace(
+        f'api_key="{replacement.KEY}"\n', "",
+    ).replace('thinking="disabled"', f'responses_api="auto"\ntransport="{transport}"\nparam_policy="adapt"').replace(
+        "[wairu.protocol]\n", f"[wairu.protocol]\nstream_tools={str(stream).lower()}\n",
+    ) + (
+        '\n[wairu.interactive]\nrecord_turns=true\ntui=true\ntui_backend="avui"\n'
+    ))
+    return env, profile
+
+
+@pytest.mark.parametrize("scenario", ["ordinary", "resume", "second-rejection"])
+def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path, scenario):
+    from llmcore.context.native_input import RESPONSES_API, measure_native_input
+
+    pytest.importorskip("openai")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "archive.txt").write_text("Older evidence. " * 750 + "\n")
+    (workspace / "current.txt").write_text("Current verified evidence.\n")
+    assignment = "Check the archived evidence and give the current result."
+    refusal = replacement.HttpFailure(400, {
+        "type": "invalid_request_error", "code": "context_length_exceeded", "message": "Input context limit exceeded.",
+    })
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+
+    def exchange(body, call_id):
+        return [row for row in body["input"] if row.get("call_id") == call_id or row == reasoning_item(call_id)]
+
+    def answer(body):
+        step = len(script.requests)
+        assert body["model"] == MODEL and body["stream"] is True and body["store"] is False
+        assert not body.get("previous_response_id") and assignment in json.dumps(body["input"])
+        if step == 1:
+            return "call_archive", "read_file_lines", {"path": "archive.txt", "limit": 1}
+        if step == 2:
+            assert len(exchange(body, "call_archive")) == 3
+            return "call_current", "read_file_lines", {"path": "current.txt", "limit": 1}
+        current = exchange(body, "call_current")
+        assert [item["type"] for item in current] == ["reasoning", "function_call", "function_call_output"]
+        if step == 3:
+            assert len(exchange(body, "call_archive")) == 3
+            return "Current verified evidence. GOAL_COMPLETE" if scenario == "ordinary" else refusal
+        assert step == 4 and not exchange(body, "call_archive")
+        previous = script.requests[2]["body"]
+        assert current == exchange(previous, "call_current")
+        assert measure_native_input(body, api=RESPONSES_API)[1] < measure_native_input(previous, api=RESPONSES_API)[1]
+        return refusal if scenario == "second-rejection" else "Current verified evidence. GOAL_COMPLETE"
+
+    script.answer = answer
+    bootstrap = """
+import os
+import sys
+from openai import _base_client
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+transport = getattr(_base_client, 'httpx2', None) or _base_client.httpx
+forward = transport.AsyncHTTPTransport.handle_async_request
+fixture_endpoint = sys.argv[1]
+async def local_fixture(self, request):
+    assert request.url.host == 'api.openai.com' and request.method == 'POST' and request.url.path == '/v1/responses'
+    forwarded = transport.Request(request.method, fixture_endpoint + request.url.path, content=await request.aread(),
+                                  headers={'content-type': 'application/json'})
+    return await forward(self, forwarded)
+
+transport.AsyncHTTPTransport.handle_async_request = local_fixture
+if sys.argv[2] == 'cut':
+    record = RecordedWorkerTurn.add
+    async def exit_after_retry(self, kind, *args, **kwargs):
+        await record(self, kind, *args, **kwargs)
+        if kind == 'context.retry.prepared':
+            os._exit(74)
+    RecordedWorkerTurn.add = exit_after_retry
+del sys.argv[1:3]
+main()
+"""
+    entrypoint = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script, responses=responses_completion) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n', "") + (
+            '\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\nthreshold=0.99\n'
+            if scenario != "ordinary" else ""
+        ))
+
+        def cli(*args, mode=None, expected=0):
+            flags = ["--config", str(profile), "swarm", *args]
+            if mode:
+                flags = ["-B", "-c", bootstrap, endpoint, mode, *flags]
+            code, expired, output, error = replacement.invoke(sys.executable if mode else entrypoint, flags, env, workspace, 55)
+            assert code == expected and not expired and not script.failures, (
+                output.decode(errors="replace"), error.decode(errors="replace"), script.failures,
+            )
+            return json.loads(output) if output else None
+
+        outcome = cli("run", "--task", assignment, "--model", f"openai:{MODEL}", "--stream",
+                      "--require-workspace-read", "current.txt:1-1",
+                      mode="run" if scenario == "ordinary" else "cut", expected=0 if scenario == "ordinary" else 74)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        assert len(script.requests) == 3
+        before = None
+        if scenario != "ordinary":
+            member, = cli("watch", batch["id"], "--once", "--json")["members"]
+            before = member["activity"]
+            assert before["phase"] == "context_recovery" and before["context_api"] == RESPONSES_API
+            assert before["context_retry_sequence"] > before["at"] and before["input_bytes"] > 0
+            assert member["read_coverage"]["confirmed"] == 0
+            profile.write_text(profile.read_text().replace("reactive=true", "reactive=false"))
+            outcome = cli("resume", batch["id"], "--generation", "1", "--member", "1", mode="resume",
+                          expected=1 if scenario == "second-rejection" else 0)
+            assert len(script.requests) == 4
+        rows = journal.events(str(workspace), "swarm-turn", turn["id"])
+        assert sum(row["kind"] == "tool.result" for row in rows) == 2
+        assert not [row for row in rows if row["kind"] == "attempt.owner_retry"]
+        if before is not None:
+            [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+            assert retry["seq"] == before["context_retry_sequence"]
+            assert any(row["kind"] == "attempt.started" and row["body"].get("context_retry_sequence") == retry["seq"]
+                       for row in rows)
+        after, = cli("watch", batch["id"], "--once", "--json")["members"]
+        if scenario == "second-rejection":
+            assert outcome["members"][0]["state"] == "failed"
+            assert after["activity"]["context_retry_stop"]["code"] == "retry_exhausted"
+        else:
+            assert outcome["members"][0]["state"] == "completed"
+            assert after["read_coverage"] == {"confirmed": 1, "awaiting_confirmation": 0, "sealed": True, "total": 1}
+            if before is not None:
+                [handoff] = journal.streams(str(workspace), "coding-context")
+                [published] = journal.events(str(workspace), "coding-context", handoff["id"])
+                assert published["body"] == retry["body"]["handoff"]
+        (tmp_path / "scheduled-responses-grade.json").write_text(json.dumps({
+            "scenario": scenario, "native_api": RESPONSES_API, "completion_requests": len(script.requests),
+            "original_input_bytes": before["input_bytes"] if before else None,
+            "final_input_bytes": measure_native_input(script.requests[-1]["body"], api=RESPONSES_API)[1],
+            "tool_results": 2, "final_state": outcome["members"][0]["state"],
+        }, indent=2) + "\n")
+
+
+@pytest.mark.parametrize("crossed_item", [False, True])
+def test_responses_stream_binds_interleaved_arguments_to_their_output_items(crossed_item):
+    from llmcore.providers.openai_responses import ResponsesFailed, ResponsesStreamNormalizer
+    from llmcore.sessions.completion import NativeStreamEvidence
+
+    envelope = {"id": "resp_interleaved", "model": MODEL}
+    calls = [
+        {"type": "function_call", "id": "fc_a", "call_id": "a", "name": "read_file_lines", "arguments": '{"path":"a"}'},
+        {"type": "function_call", "id": "fc_b", "call_id": "b", "name": "read_file_lines", "arguments": '{"path":"b"}'},
+    ]
+    normalizer = ResponsesStreamNormalizer(verify_terminal=True)
+    evidence = NativeStreamEvidence(allow_tools=True)
+
+    def feed(event):
+        for chunk in normalizer.feed(event):
+            evidence.observe(chunk, "")
+
+    feed({"type": "response.created", "response": envelope})
+    for index, call in zip((1, 3), calls, strict=True):
+        feed({"type": "response.output_item.added", "output_index": index, "item": {**call, "arguments": ""}})
+    first = {"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_a", "delta": '{"path":'}
+    if crossed_item:
+        with pytest.raises(ResponsesFailed, match="unmatched function argument delta"):
+            feed({**first, "item_id": "fc_b"})
+        return
+
+    feed(first)
+    feed({**first, "output_index": 3, "item_id": "fc_b"})
+    feed({**first, "delta": '"a"}'})
+    feed({**first, "output_index": 3, "item_id": "fc_b", "delta": '"b"}'})
+    feed({"type": "response.completed", "response": {**envelope, "status": "completed", "output": [
+        reasoning_item("a"), calls[0], reasoning_item("b"), calls[1],
+    ]}})
+    finish, group = evidence.require_terminal()
+    assert finish == "tool_calls"
+    assert [(call["id"], call["function"]["arguments"]) for call in group] == [
+        ("a", '{"path":"a"}'), ("b", '{"path":"b"}'),
+    ]
+
+
+@pytest.mark.parametrize(("transport", "stream", "effort"), [
+    ("sdk", False, None), ("sdk", True, None), ("sdk", True, "high"),
+    ("httpx", False, None), ("httpx", True, "low"),
+])
+def test_installed_responses_replays_native_feedback_after_a_pending_approval_restart(
+    tmp_path, monkeypatch, transport, stream, effort,
+):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    workspace = tmp_path / "checkout"
+    executions = workspace / "verifier-count"
+    replacement.seed(workspace, verifier_counter=executions)
+    baseline = replacement.snapshot(workspace)
+    script = ResponsesCodingScript(workspace, stream=stream, effort=effort)
+    captures = tmp_path / "traces"
+    captures.mkdir()
+    previous = None
+    with replacement.serve(script, responses=responses_completion) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=stream, transport=transport)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        if effort == "high":
+            from tests.integration.test_interactive_handoff import _closed_turn, conversation
+
+            with profile.open("a") as config:
+                config.write('\n[routing]\nenabled=true\ndefault_pool="other"\n'
+                             '[routing.classifier]\nchain=["magic_string"]\n'
+                             '[routing.pools.other]\ntargets=["openai:gpt-4.1-mini#openai"]\n'
+                             '[wairu.compaction]\nauto="literal"\nthreshold=0.001\nkeep_recent=2\n')
+            history = conversation()
+            (tmp_path / "sessions").mkdir()
+            (tmp_path / "sessions/owner.json").write_text(history.model_dump_json())
+            with monkeypatch.context() as seeded:
+                seeded.setenv("HOME", env["HOME"])
+                seeded.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+                previous = _closed_turn(workspace, history.messages, provider="openai", model=MODEL)
+        command = [str(entry), "--config", str(profile)]
+        with Peer([*command, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"],
+                  env, workspace, 90, tmp_path / "before.log") as peer:
+            peer.terminal(b"Enter sends")
+            selection = f"/model openai:{MODEL}" + (f" --effort {effort}" if effort else "")
+            peer.send((selection + "\r").encode())
+            peer.terminal(b"Route selected")
+            peer.send(replacement.PROMPT.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+            peer.kill()
+
+        [turn] = [row for row in journal.streams(str(workspace), "coding") if previous is None or row["id"] != previous.id]
+        with Peer([*command, "--resume", "owner"], env, workspace, 90, tmp_path / "resume.log") as peer:
+            peer.terminal(b"/allow 1")
+            assert len(script.requests) == 2 and not executions.exists()
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"/allow 2")
+            assert (workspace / "quote.py").read_text() == replacement.EXPECTED and not executions.exists()
+            peer.send(b"/allow 2\r")
+            peer.terminal(replacement.FINAL.encode())
+            while not any(event["kind"] == "turn.closed" for event in journal.events(str(workspace), "coding", turn["id"])):
+                assert peer.process.poll() is None and monotonic() < peer.deadline
+                sleep(0.02)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not script.failures and script.checks == list(replacement.MAIN_STEPS)
+    assert [request["path"] for request in script.requests] == ["/v1/responses"] * 4
+    assert executions.read_text().splitlines() == ["verified"]
+    result = replacement.grade(workspace, baseline, expected_artifacts=["verifier-count"])
+    assert result["scoped_exact_edit"] and result["held_out_pass"], result["changed"]
+    assert all(b"fixture-opaque-" not in log.read_bytes() for log in tmp_path.glob("*.log"))
+    [capture] = captures.glob("*.jsonl")
+    private = capture.read_bytes()
+    assert all(value not in private for value in (b"fixture-opaque-", replacement.KEY.encode(), b"/v1/responses"))
+    report = inspect_trace(capture)
+    assert len(report["provider_attempts"]) == 2
+    for number in ("1", "2"):
+        observed = inspect_http(report, number)
+        assert observed["status"] == "observed"
+        [exchange] = observed["exchanges"]
+        assert exchange["request"]["endpoint"] == "responses"
+        assert exchange["request"]["byte_count"] > 0
+        assert exchange["response"]["status_code"] == 200
+        assert exchange["response"]["state"] == "eof"
+        assert exchange["response"]["byte_count"] > 0
+        assert "HTTP 200 · Responses" in format_http(observed)
+    portable = tmp_path / "shareable.json"
+    export_shareable_trace(capture, portable)
+    assert all(value not in portable.read_bytes() for value in (b'"endpoint"', b'"byte_count"', b'"fingerprint"'))
+    events = journal.events(str(workspace), "coding", turn["id"])
+    if previous:
+        [measurement] = [event["body"] for event in events if event["kind"] == "context.pressure"]
+        [route] = measurement["routes"]
+        assert (route["instance"], route["model"]) == ("openai", MODEL)
+        assert measurement["outcome"] == "compacted" and measurement["after_tokens"] < measurement["before_tokens"]
+        assert all("Keep this recent question." in json.dumps(request["body"]) for request in script.requests)
+    assert events[0]["body"]["options"].get("effort") == effort
+    assert sum(event["kind"] == "effect.started" for event in events) == 3
+    [proof] = [
+        event["body"]["proof"] for event in events if event["kind"] == "effect.started"
+        and "undo_token" in (event["body"].get("proof") or {})
+    ]
+    store = PatchUndo(journal, workspace)
+    [undo] = store.inverse_plan(proof["undo_token"], lambda path, *, write: Path(path).resolve(), approved=[proof])
+    assert undo.path == workspace / "quote.py"
+    assert undo.before == replacement.EXPECTED.encode() and undo.after == replacement.ORIGINAL.encode()
+    attempts = [event["body"]["completion"] for event in events if event["kind"] == "attempt.started"]
+    assert len(attempts) == 4
+    assert all(bool(attempt.get("tool_stream")) is stream and bool(attempt.get("stream")) is stream for attempt in attempts)
+    if stream:
+        settled = [event["body"] for event in events if event["kind"] == "attempt.settled"]
+        assert [step["stream_finish_reason"] for step in settled] == ["tool_calls"] * 3 + ["stop"]
+
+
+def test_incomplete_responses_edit_is_rejected_before_repair(tmp_path, monkeypatch):
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = ResponsesCodingScript(workspace)
+    original_answer = script.answer
+    final = "The edit was not completed."
+
+    def answer(body):
+        if len(script.requests) <= 2:
+            return original_answer(body)
+        assert len(script.requests) == 3
+        items = body["input"]
+        rejected = script.call_ids[1]
+        assert not any(item.get("call_id") == rejected or item == reasoning_item(rejected) for item in items)
+        assert any(item.get("type") == "function_call_output" and item.get("call_id") == script.call_ids[0]
+                   for item in items)
+        assert "output limit" in json.dumps(items)
+        return final
+
+    script.answer = answer
+    responder = partial(responses_completion, truncate_edit=True)
+    with replacement.serve(script, responses=responder) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint)
+        command = [str(entry), "--config", str(profile), "--engine", "lite", "--provider", "openai", "--model", MODEL,
+                   "--allowed-tools", "edit_file"]
+        first = subprocess.run([*command, "--record-turn", "-p", replacement.PROMPT], cwd=workspace, env=env,
+                               capture_output=True, text=True, timeout=30)
+        assert first.returncode == 0 and final in first.stdout, (first.stdout, first.stderr)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        resumed = subprocess.run([*command, "--resume-turn", turn["id"]], cwd=workspace, env=env,
+                                 capture_output=True, text=True, timeout=30)
+        assert resumed.returncode == 0 and final in resumed.stdout, (resumed.stdout, resumed.stderr)
+
+    assert not script.failures and script.checks == list(replacement.MAIN_STEPS[:2])
+    assert len(script.requests) == 3 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    events = journal.events(str(workspace), "coding", turn["id"])
+    assert not any(event["kind"] == "approval.requested" for event in events)
+    settled = [event["body"] for event in events if event["kind"] in ("attempt.settled", "attempt.reconciled")]
+    assert [step["step"] for step in settled] == [0, 1, 2]
+    assert settled[1]["calls"] == []
+    assert settled[1]["tool_rejection"] == {"issue": {"call": 1, "code": "output_limit"},
+                                               "reason": "rejected", "repair": True}
+    assert sum(event["kind"] == "effect.started" for event in events) == 1
+
+
+@pytest.mark.parametrize("fault", ["disconnect", "conflict", "output-cap", "reject-effort"])
+def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatch, fault):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    reject_effort = fault == "reject-effort"
+    script = ResponsesCodingScript(workspace, stream=True, effort="high" if reject_effort else None,
+                                   reject_effort=reject_effort)
+    responder = partial(responses_completion, truncate_edit=fault == "output-cap", stream_fault=fault)
+    captures = tmp_path / "traces"
+    captures.mkdir()
+    with replacement.serve(script, responses=responder) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+        command = [str(entry), "--config", str(profile)]
+        with Peer([*command, "run", "--session", "owner", "--provider", "openai", "--model", MODEL,
+                   "--trace-dir", str(captures), "--trace-http"],
+                  env, workspace, 60, tmp_path / "first.log") as peer:
+            peer.terminal(b"Enter sends")
+            if reject_effort:
+                peer.send(f"/model openai:{MODEL} --effort high\r".encode())
+                peer.terminal(b"Route selected")
+            peer.send(replacement.PROMPT.encode() + b"\r")
+            peer.terminal(b"HTTP 400" if reject_effort else b"provider_outcome_unknown")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        with Peer([*command, "--resume", "owner"], env, workspace, 60, tmp_path / "resume.log") as peer:
+            peer.terminal(b"provider_outcome_unknown")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not script.failures and script.checks == list(replacement.MAIN_STEPS[:2])
+    assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    [capture] = captures.glob("*.jsonl")
+    [exchange] = inspect_http(inspect_trace(capture), "2")["exchanges"]
+    assert exchange["request"]["endpoint"] == "responses"
+    assert exchange["response"]["status_code"] == (400 if reject_effort else 200)
+    assert exchange["response"]["byte_count"] > 0
+    if reject_effort:
+        assert exchange["response"]["state"] == "eof"
+        assert b"Unsupported value" not in (tmp_path / "first.log").read_bytes()
+    journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+    [turn] = journal.streams(str(workspace), "coding")
+    events = journal.events(str(workspace), "coding", turn["id"])
+    assert not any(event["kind"] == "approval.requested" for event in events)
+    settled = [event["body"] for event in events if event["kind"] in ("attempt.settled", "attempt.reconciled")]
+    assert [step["step"] for step in settled] == [0]
+
+
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+def test_recorded_responses_output_cutoff_recovers_without_running_partial_edit(tmp_path, transport):
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+
+    def answer(body):
+        assert body["max_output_tokens"] == 8192 and body["stream"] is True
+        if len(script.requests) == 1:
+            return "prior-read", "read_file_lines", {"path": "quote.py"}
+        feedback = [item for item in body["input"] if item.get("type") == "function_call_output"]
+        assert len(feedback) == 1 and feedback[0]["call_id"] == "prior-read"
+        if len(script.requests) == 2:
+            return "cutoff-edit", "edit_file", {"path": "quote.py", "edits": [
+                {"old": replacement.ORIGINAL, "new": replacement.EXPECTED},
+            ]}
+        assert len(script.requests) == 3
+        previous = script.requests[1]["body"]["input"]
+        assert feedback == [item for item in previous if item.get("type") == "function_call_output"]
+        assert reasoning_item("prior-read") in body["input"]
+        assert not body.get("tools") and "cutoff-edit" not in json.dumps(body["input"])
+        assert "Do not repeat any action" in json.dumps(body["input"])
+        return "The source was read. The edit remains unfinished."
+
+    script.answer = answer
+    bootstrap = """
+import os
+import runpy
+import sys
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add = CodingReceipts.add
+async def cut_after_provider_save(self, kind, key, **body):
+    if kind == 'attempt.settled' and body.get('truncated_tool_stream') is True:
+        os._exit(73)
+    return await add(self, kind, key, **body)
+CodingReceipts.add = cut_after_provider_save
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+    respond = partial(responses_completion, truncate_edit=True, partial_arguments=True)
+    with replacement.serve(script, responses=respond) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True, transport=transport)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+        ))
+        options = ["--config", str(profile), "--model", f"openai:{MODEL}", "--engine", "lite",
+                   "--allowed-tools", "edit_file", "--output-format", "jsonl"]
+
+        def cli(argv, expected):
+            result = subprocess.run(argv, cwd=workspace, env=env, text=True, capture_output=True, timeout=45)
+            assert result.returncode == expected and not script.failures, (result.stdout, result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        cli([sys.executable, "-B", "-c", bootstrap, str(entry), *options, "--pin-task", "-p", replacement.PROMPT], 73)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+        profile.write_text(profile.read_text().replace("max_output_tokens=8192", "max_output_tokens=256"))
+        frames = cli([str(entry), *options, "--resume-turn", turn["id"]], 8)
+        [cutoff] = [event for event in frames if event["type"] == "model.settled" and event.get("truncated_tool_stream")]
+        assert cutoff["recovered"] is True and cutoff["finish_reason"] == "length" and cutoff["step"] == 1
+        assert not any(event["type"] == "tool.proposed" and event["step"] >= 1 for event in frames)
+        assert frames[-1]["status"] == "incomplete" and frames[-1]["result"]["truncated_tool_stream"] is True
+        assert "The source was read." in frames[-1]["result"]["response"]
+        [usage] = cli([str(entry), "--config", str(profile), "turn", "usage", turn["id"], "--attempts", "--json"], 0)
+        [meter] = [row for row in usage["requests"] if row.get("truncated_tool_stream")]
+        assert meter["request_sequence"] == cutoff["attempt_at"] and meter["usage"]["source"] == "provider-reported"
+        assert meter["usage"]["fields"]["completion_tokens"] == 8192
+    assert len(script.requests) == 3 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    events = journal.events(str(workspace), "coding", turn["id"])
+    assert sum(event["kind"] == "effect.started" for event in events) == 1

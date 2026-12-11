@@ -210,7 +210,6 @@ class WairuTuiApp(App):
         # rendered token-by-token (``None`` between/at the start of turns).
         self._assistant_widget: Optional[Static] = None
         self._assistant_parts: list[str] = []
-        self._streamed_any = False
         # Plain-text mirror of everything rendered into the conversation log,
         # plus the plan/status side panels — inspected by the pilot tests.
         self._log_lines: list[str] = []
@@ -249,6 +248,20 @@ class WairuTuiApp(App):
         # Reflect any pre-existing plan/todo state up front (best-effort).
         self.run_worker(self.refresh_plan(), exclusive=False)
         self.query_one("#prompt", Input).focus()
+        if getattr(self._session, "has_turn_to_resume", False):
+            prompt = self.query_one("#prompt", Input)
+            prompt.disabled = True
+            self.run_worker(self._resume_turn(prompt), group="turn", exclusive=True)
+
+    async def _resume_turn(self, prompt: Input) -> None:
+        try:
+            self._begin_assistant_turn()
+            await self._session.resume_recorded_turn()
+            self._flush_captured()
+            self.refresh_status()
+        finally:
+            prompt.disabled = False
+            prompt.focus()
 
     def on_unmount(self) -> None:
         # Detach the bridge and restore the rich consoles the app borrowed.
@@ -273,21 +286,30 @@ class WairuTuiApp(App):
 
     async def _process_turn(self, text: str) -> None:
         """Drive one submitted line (chat or slash command) off the UI thread."""
+        from wairu.repl.command_input import is_credential_command
+
         inp = self.query_one("#prompt", Input)
         inp.disabled = True
         self._drain_capture()  # discard any residue from before this turn
-        self.push_user(text)
+        sensitive = is_credential_command(text)
+        if not sensitive:
+            self.push_user(text)
         try:
             if text.startswith("/"):
                 await self._run_command(text)
             else:
-                self._begin_assistant_turn()
-                await self._session._chat(text)
-                self._flush_captured()
+                from wairu.repl.participants import participant_mention
+
+                if mention := await participant_mention(self._session, text):
+                    await self._run_command(mention)
+                else:
+                    self._begin_assistant_turn()
+                    await self._session._chat(text)
+                    self._flush_captured()
             self.refresh_status()
             await self.refresh_plan()
         except Exception as e:  # never let a turn wedge the UI
-            self.system_error(f"Error: {e}")
+            self.system_error("Credential command failed." if sensitive else f"Error: {e}")
         finally:
             inp.disabled = False
             inp.focus()
@@ -336,7 +358,6 @@ class WairuTuiApp(App):
         """Reset the per-turn streaming state before a chat turn."""
         self._assistant_widget = None
         self._assistant_parts = []
-        self._streamed_any = False
 
     def stream_token(self, delta: str) -> None:
         """Append a streamed assistant delta to the live message widget."""
@@ -346,7 +367,6 @@ class WairuTuiApp(App):
             self._log().mount(self._assistant_widget)
         self._assistant_parts.append(delta)
         self._assistant_widget.update(Text("".join(self._assistant_parts)))
-        self._streamed_any = True
         self._scroll_end()
 
     def _close_assistant_segment(self) -> None:
@@ -373,9 +393,9 @@ class WairuTuiApp(App):
         just freeze it.  Otherwise (plain-chat fallback / Darwin path) render
         the returned text fresh (as markdown when it contains code fences).
         """
-        if self._streamed_any:
-            self._close_assistant_segment()
-        elif text:
+        streamed = "".join(self._assistant_parts)
+        self._close_assistant_segment()
+        if text and streamed.strip() != text.strip():
             self._mount_line(Static(self._render_message(text), classes="assistant"), text)
         self._begin_assistant_turn()
 
@@ -395,6 +415,7 @@ class WairuTuiApp(App):
         self._mount_line(Static(renderable, classes="system"), renderable.plain)
 
     def system_error(self, text: str) -> None:
+        self._close_assistant_segment()
         self._mount_line(Static(Text(str(text), style="bold red"), classes="system"), str(text))
 
     def system_ansi(self, ansi: str) -> None:
@@ -447,19 +468,11 @@ class WairuTuiApp(App):
             pass
 
     async def refresh_plan(self) -> None:
-        """Reflect the todos-plugin state into the plan panel (best-effort)."""
-        registry = getattr(self._session, "_plugin_registry", None)
-        if registry is None:
-            return
+        """Refresh the session's task panel (best-effort)."""
         try:
-            if not registry.is_enabled("todos"):
-                return
-            plugin = registry.get("todos")
-            if plugin is None:
-                return
-            data = await plugin.todo_read()
-            todos = data.get("todos") if isinstance(data, dict) else None
-            if todos:
+            data = await self._session.task_view()
+            todos = data["todos"]
+            if todos or data.get("at"):
                 self.set_todos(todos)
         except Exception:
             pass
@@ -469,10 +482,11 @@ class WairuTuiApp(App):
     # ------------------------------------------------------------------
 
     async def request_approval(self, tool_def: Any, arguments: dict, context: Any = None) -> bool:
+        self._close_assistant_segment()
         name = getattr(tool_def, "name", "?")
         risk = getattr(tool_def, "risk_level", "unknown")
         title = f"Tool '{name}' (risk={risk}) requests to run"
-        body = str(arguments)
+        body = str(getattr(context, "review_arguments", None) or arguments)
         diff_panel = None
         preview = getattr(context, "preview", None)
         if preview is not None and getattr(preview, "diff", ""):

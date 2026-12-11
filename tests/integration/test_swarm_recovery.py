@@ -1,0 +1,677 @@
+"""Kill a coordinator between real child turns and recover from its committed roster."""
+
+import asyncio
+import json
+import multiprocessing
+import os
+import signal
+import sys
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from wairu.plugins.builtin.files import FilesPlugin
+from wairu.plugins.builtin.subagents import SubagentsPlugin
+from wairu.plugins.swarm import LocalSwarm
+from wairu.repl.commands import REPLCommandHandler
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, SessionJournal
+from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+from wairu.sessions.swarm_retry import read_retry, request_retry
+from wairu.sessions.tool_dispatch import ToolDispatcher
+
+
+@pytest.mark.parametrize("pool", [False, True], ids=["buffered", "guarded-pool"])
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed"])
+def test_saved_directory_and_whole_file_feedback_obeys_current_readers(tmp_path, pool, changed):
+    from llmcore import LLMCore
+
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+
+    if pool and not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("Requires llmcore guarded worker pools")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed NEXT entry point")
+
+    workspace = tmp_path / "workspace"
+    evidence = workspace / "evidence"
+    evidence.mkdir(parents=True)
+    source = workspace / "readme.txt"
+    source.write_text("Original reader evidence.\n")
+    (evidence / "doc.txt").write_text("Listed result.\n")
+    proposals = [
+        ("list", "list_dir", {"path": "evidence"}),
+        ("text", "read_file", {"path": "readme.txt"}),
+    ]
+
+    class Reads(Script):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                advertised = {entry["function"]["name"] for entry in body["tools"]}
+                assert {tool for _, tool, _ in proposals} <= advertised
+                assert body["stream"] is pool
+                return proposals
+            replies = [row for row in body["messages"] if row["role"] == "tool"]
+            assert [row["tool_call_id"] for row in replies] == ["list", "text"]
+            listed = json.loads(replies[0]["content"])
+            assert [entry["name"] for entry in listed["entries"]] == ["doc.txt"]
+            assert replies[1]["content"] == f"File size: {source.stat().st_size} bytes\n--- content ---\nOriginal reader evidence."
+            return "Original reader evidence confirmed. GOAL_COMPLETE"
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add = CodingReceipts.add
+
+async def cut(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if self.category == "swarm-turn" and kind == "tool.result" and len(self.results) == 2:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = cut
+next_main()
+"""
+    with fixture.serve(script := Reads()) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        profile = tmp_path / "wairu.toml"
+        original = profile.read_text()
+        if pool:
+            original += ('\n[routing.pools.review]\nstrategy="priority"\n'
+                         f'targets=["deepseek:{fixture.MODEL}"]\n')
+            profile.write_text(original)
+        config = ["--config", str(profile)]
+
+        def invoke(*args, fault=False):
+            command, prefix = (sys.executable, ["-c", cut]) if fault else (entry, [])
+            status, expired, stdout, stderr = fixture.invoke(command, [*prefix, *config, *args], env, workspace, 25)
+            assert not expired, stderr
+            return status, stdout, stderr
+
+        budget_args = []
+        if pool:
+            status, stdout, stderr = invoke("budget", "create", "--usd", "1", "--max-output-tokens", "100")
+            assert status == 0, stderr
+            budget_args = ["--budget", json.loads(stdout)["budget_id"]]
+        route = "pool:review" if pool else f"deepseek:{fixture.MODEL}"
+        killed, _, stderr = invoke("swarm", "run", "--task", "Check the evidence and file.", "--model", route,
+                                   *budget_args, fault=True)
+        assert killed == -signal.SIGKILL and len(script.requests) == 1, stderr
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        command = ["swarm", "resume", batch["id"], "--generation", "1", "--member", "1"]
+
+        profile.write_text(original + '\n[wairu.subagents]\nallow_tools=["list_dir"]\n')
+        refused, out, err = invoke(*command, "--retry-unknown")
+        assert refused != 0 and b"reader" in out + err
+        assert len(script.requests) == 1
+        state = read_swarm(journal, str(workspace), batch["id"])
+        assert state["generation"] == 1
+        profile.write_text(original)
+
+        if changed:
+            if pool:
+                source.write_text("Changed reader evidence.\n")
+            else:
+                (evidence / "added.txt").write_text("Changes the saved listing.\n")
+        status, out, err = invoke(*command, "--retry-unknown")
+        state = read_swarm(journal, str(workspace), batch["id"])
+        assert state["generation"] == 2 and not script.failures
+        [member] = state["members"]
+        if changed:
+            assert status != 0 and len(script.requests) == 1, (out, err)
+            assert member["result"]["error"].startswith("worker_source_changed:")
+        else:
+            assert status == 0 and len(script.requests) == 2, (out, err)
+            assert member["result"]["summary"] == "Original reader evidence confirmed."
+        [worker] = journal.streams(str(workspace), "swarm-turn")
+        events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
+        assert [row["body"]["proof"] for row in events if row["kind"] == "effect.started"] == [
+            {"local_read": True},
+            {"local_read": True},
+        ]
+        assert len([row for row in events if row["kind"] == "tool.result"]) == 2
+        expected_refusals = ["worker_source_changed"] if changed else []
+        assert [row["body"]["state"] for row in events if row["kind"] == "recovery.blocked"] == expected_refusals
+
+
+async def make_swarm(root, parent="parent", *, started=None, roots=None):
+    class Provider:
+        async def chat(self, message, **kwargs):
+            item = message.split()[-1]
+            with (root / "invocations").open("a") as calls:
+                calls.write(item + "\n")
+            if started is not None and item == "beta":
+                started.set()
+                await asyncio.Event().wait()
+            return f"reviewed {item} GOAL_COMPLETE"
+
+    provider = Provider()
+    files = FilesPlugin({"allowed_dirs": [str(root)] if roots is None else roots})
+    await files.initialize()
+    dispatcher = ToolDispatcher(provider, parent, tools=files.get_tools())
+    plugin = SubagentsPlugin({"max_parallel": 1})
+    await plugin.initialize()
+    plugin.set_llmcore(provider)
+    plugin.configure_parent(dispatcher=dispatcher)
+    swarm = LocalSwarm(dispatcher, plugin, journal=SessionJournal(root / "journal"))
+    swarm.set_enabled(True)
+    return swarm
+
+
+async def test_deadline_while_dispatch_is_paused_keeps_the_parent_result_open(tmp_path, monkeypatch):
+    from wairu.sessions.swarm_control import set_dispatch_hold
+
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    workspace = str(tmp_path)
+    receipt = SwarmReceipts(swarm.journal, workspace, "parent")
+    with receipt.claim():
+        await receipt.record("open", "batch.opened", {
+            "version": 1, "session_id": "parent", "generation": 1, "description": "Review",
+            "items": ["parser"], "route_schedule": 1,
+        })
+
+        async def pause_before_deadline(*_args, **_kwargs):
+            await asyncio.to_thread(set_dispatch_hold, swarm.journal, workspace, receipt.id, 1, pause=True)
+            raise TimeoutError
+
+        monkeypatch.setattr(swarm.plugin, "review_items", pause_before_deadline)
+        result = await swarm._launch(
+            receipt, "Review", ["parser"], ["Review parser"], [], [1],
+            deadline=time.time() + 30, controls=False, schedule=True, recorded_parent=True,
+        )
+
+    assert "deadline while dispatch was paused" in result["error"]
+    closing = swarm.journal.events(workspace, "swarm", receipt.id)[-1]
+    assert closing["kind"] == "batch.closed" and closing["body"] == {"state": "timed_out", "generation": 1}
+    assert "Dispatch is paused" in (await swarm.resume(receipt.id, generation=1))["error"]
+    continued = set_dispatch_hold(swarm.journal, workspace, receipt.id, 1, pause=False)
+    assert continued["paused_at"] is None
+
+
+def start_coordinator(root, started):
+    async def run():
+        os.chdir(root)
+        swarm = await make_swarm(root, started=started)
+        await swarm.run("review", "Review {{item}}", ["alpha", "beta", "gamma"])
+
+    asyncio.run(run())
+
+
+def retry_coordinator(root, phase, request_id, interrupted):
+    async def run():
+        os.chdir(root)
+        swarm = await make_swarm(root, started=interrupted if phase == "after" else None)
+        if phase == "before":
+            # Keep the process alive with the lease until the caller kills it.
+            def hold_scope():
+                pause_marker = multiprocessing.Event()
+                interrupted.set()
+                pause_marker.wait()
+
+            swarm.plugin.review_scope = hold_scope
+        await swarm.accept_retry(request_id)
+
+    asyncio.run(run())
+
+
+async def test_retry_handoff_survives_death_on_both_sides_of_admission(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    context = multiprocessing.get_context("spawn")
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    interrupted = context.Event()
+    process = context.Process(target=start_coordinator, args=(tmp_path, interrupted))
+    process.start()
+    try:
+        assert await asyncio.to_thread(interrupted.wait, 30)
+        batch = journal.streams(workspace, "swarm")[0]["id"]
+        roster = read_swarm(journal, workspace, batch)
+        with pytest.raises(CoordinatorBusy):
+            request_retry(journal, workspace, "parent", batch, 1, roster["through_seq"],
+                          [3], False, uuid.uuid4().hex)
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(10)
+
+    def request(position, *, unknown=False, parent="parent", cursor=None, identifier=None):
+        return request_retry(
+            journal, workspace, parent, batch, roster["generation"],
+            roster["through_seq"] if cursor is None else cursor,
+            [position], unknown, uuid.uuid4().hex if identifier is None else identifier,
+        )
+
+    with pytest.raises(JournalConflict, match="Stale"):
+        request(3, cursor=1)
+    with pytest.raises(ValueError, match="different parent"):
+        request(3, parent="other")
+    with pytest.raises(ValueError, match="Ineligible"):
+        request(2)
+    def request_concurrently():
+        try:
+            return request(3)
+        except (CoordinatorBusy, JournalConflict):
+            return None
+
+    outcomes = await asyncio.gather(*(asyncio.to_thread(request_concurrently) for _ in range(2)))
+    [queued] = [receipt for receipt in outcomes if receipt]
+    assert request(3, identifier=queued["id"]) == queued
+    with pytest.raises(JournalConflict, match="already has a queued"):
+        request(2, unknown=True)
+    with pytest.raises(JournalConflict, match="different meaning"):
+        request(2, unknown=True, identifier=queued["id"])
+
+    async def kill_owner(phase, identifier):
+        cut = context.Event()
+        owner = context.Process(target=retry_coordinator, args=(tmp_path, phase, identifier, cut))
+        owner.start()
+        try:
+            assert await asyncio.to_thread(cut.wait, 30)
+        finally:
+            if owner.is_alive():
+                owner.kill()
+            owner.join(10)
+
+    await kill_owner("before", queued["id"])
+    assert read_retry(journal, workspace, "parent", queued["id"])["state"] == "queued"
+    parent = await make_swarm(tmp_path)
+    accepted = await parent.accept_retry(queued["id"])
+    assert accepted["request"]["admitted_generation"] == 2
+    assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "gamma"]
+
+    roster = read_swarm(journal, workspace, batch)
+    unknown = request(2, unknown=True)
+    await kill_owner("after", unknown["id"])
+    prior = read_retry(journal, workspace, "parent", unknown["id"])
+    assert prior["state"] == "admitted" and prior["admitted_generation"] == 3
+    assert (await parent.accept_retry(unknown["id"]))["request"] == prior
+    roster = read_swarm(journal, workspace, batch)
+    assert [m["state"] for m in roster["members"]] == ["completed", "started", "completed"]
+    assert [m.get("generation", 1) for m in roster["members"]] == [1, 3, 2]
+    assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "gamma", "beta"]
+
+
+async def test_recover_queued_then_explicitly_retry_unknown_after_process_death(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    ctx = multiprocessing.get_context("spawn")
+    started = ctx.Event()
+    process = ctx.Process(target=start_coordinator, args=(tmp_path, started))
+    process.start()
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(Path.cwd().resolve())
+    try:
+        assert await asyncio.to_thread(started.wait, 30)
+        batch = journal.streams(workspace, "swarm")[0]["id"]
+        roster = read_swarm(journal, workspace, batch)
+        assert [m["state"] for m in roster["members"]] == ["completed", "started", "queued"]
+        recovering = await make_swarm(tmp_path)
+        assert "coordinator" in (await recovering.resume(batch))["error"]
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(10)
+    assert not process.is_alive()
+    assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta"]
+
+    other_session = await make_swarm(tmp_path, parent="other")
+    assert "original parent" in (await other_session.resume(batch))["error"]
+    wider_roots = await make_swarm(tmp_path, roots=[])
+    assert "policy differs" in (await wider_roots.resume(batch))["error"]
+
+    commands = REPLCommandHandler(SimpleNamespace(_swarm=recovering, active_engine="lite"))
+    await commands.handle(f"/swarm resume {batch}")
+    roster = read_swarm(journal, workspace, batch)
+    assert roster["state"] == "partial" and roster["generation"] == 2
+    assert [m["state"] for m in roster["members"]] == ["completed", "started", "completed"]
+    assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "gamma"]
+
+    await commands.handle(f"/swarm resume {batch} --retry-unknown")
+    roster = read_swarm(journal, workspace, batch)
+    assert roster["state"] == "completed" and roster["generation"] == 3
+    assert all(m["state"] == "completed" for m in roster["members"])
+    assert roster["members"][1]["history"] == [{"generation": 1, "state": "started"}]
+    assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "gamma", "beta"]
+    assert not (await recovering.resume(batch))["ok"]
+
+
+def run_controlled_batch(root, started):
+    from wairu.sessions.journal import default_journal
+
+    async def run():
+        os.chdir(root)
+        swarm = await make_swarm(root, started=started)
+        swarm.journal = default_journal()
+        result = await swarm.run("review", "Review {{item}}", ["alpha", "beta", "gamma", "delta"])
+        assert [m["ordinal"] for m in result["members"]] == [1, 2, 3, 4]
+        assert not result["ok"]
+
+    asyncio.run(run())
+
+
+async def test_second_process_stops_active_and_queued_members_while_siblings_finish(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_control import member_stops
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ctx = multiprocessing.get_context("spawn")
+    started = ctx.Event()
+    host = ctx.Process(target=run_controlled_batch, args=(tmp_path, started))
+    host.start()
+    journal = default_journal()
+    try:
+        assert await asyncio.to_thread(started.wait, 30)
+        stream = journal.streams(str(tmp_path), "swarm")[0]
+        batch = stream["id"]
+        cli = CliRunner()
+
+        def stop(member, generation=1):
+            return cli.invoke(
+                app,
+                ["swarm", "stop", batch, "--member", str(member), "--generation", str(generation)],
+            )
+
+        def stop_selected(*selection, generation=1):
+            return cli.invoke(app, ["swarm", "stop", batch, "--generation", str(generation), *selection])
+
+        assert stop(2, generation=2).exit_code != 0
+        assert stop(1).exit_code != 0
+        assert stop(5).exit_code != 0
+        assert stop_selected("--member", "2", "--member", "5").exit_code != 0
+        assert stop_selected("--all", generation=2).exit_code != 0
+        assert not member_stops(journal, str(tmp_path), batch)
+        first = stop(3)
+        assert first.exit_code == 0, first.output
+        assert json.loads(first.stdout) == json.loads(stop(3).stdout)
+        selected = stop_selected("--member", "1", "--member", "2", "--member", "3")
+        assert selected.exit_code == 0, selected.output
+        selection = json.loads(selected.stdout)
+        assert selection["finished"] == [1]
+        assert [row["member"] for row in selection["requested"]] == [2, 3]
+        assert selection["requested"][1] == json.loads(first.stdout)
+        active = f"{batch}/2"
+        stopped = cli.invoke(app, [
+            "swarm", "stop-worker", active, "--parent", stream["parent"],
+            "--target", active, "--generation", "1",
+        ])
+        assert stopped.exit_code == 0, stopped.output
+        assert json.loads(stopped.stdout)["worker_id"] == active
+        await asyncio.to_thread(host.join, 10)
+        assert host.exitcode == 0
+        status = cli.invoke(app, ["swarm", "status", batch])
+        roster = json.loads(status.stdout)
+        assert [m["state"] for m in roster["members"]] == [
+            "completed",
+            "cancelled",
+            "cancelled",
+            "completed",
+        ]
+        assert all(m["result"]["usage"]["partial"] for m in roster["members"][1:3])
+        assert roster["members"][1]["result"]["session_id"]
+        assert roster["state"] == "partial"
+        assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "delta"]
+        assert stop(4).exit_code != 0
+        assert json.loads(stop(3).stdout) == json.loads(first.stdout)
+        stopped_all = stop_selected("--all")
+        assert stopped_all.exit_code == 0, stopped_all.output
+        assert json.loads(stopped_all.stdout) == {**selection, "finished": [1, 4]}
+        timeline = cli.invoke(app, ["swarm", "timeline", batch])
+        assert timeline.exit_code == 0, timeline.output
+        report = json.loads(timeline.stdout)
+        active, queued = report["stop_requests"]
+        assert active["member"] == 2 and queued["member"] == 3
+        assert "start_sequence" in active and "start_sequence" not in queued
+        for request, original in zip((active, queued), selection["requested"], strict=True):
+            assert request["requested_at"] == original["requested_at"]
+            assert request["state"] == "acknowledged" and request["result_outcome"] == "cancelled"
+            assert any(row["sequence"] == request["result_sequence"] and row.get("member") == request["member"]
+                       and row["kind"] == "member.result" for row in report["batch_events"])
+        recovered = await make_swarm(tmp_path)
+        recovered.journal = journal
+        assert "No eligible members" in (await recovered.resume(batch, retry_unknown=True))["error"]
+        sibling = tmp_path / "other"
+        sibling.mkdir()
+        monkeypatch.chdir(sibling)
+        assert stop(2).exit_code != 0
+    finally:
+        if host.is_alive():
+            host.kill()
+        host.join(10)
+
+
+async def test_durable_stop_before_coordinator_death_fences_retry_unknown(tmp_path, monkeypatch):
+    import signal
+
+    import pytest
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_control import request_member_stop
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+    from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
+
+    if not hasattr(signal, "SIGSTOP"):
+        pytest.skip("requires suspending the coordinator before it can observe the stop")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ctx = multiprocessing.get_context("spawn")
+    started = ctx.Event()
+    host = ctx.Process(target=run_controlled_batch, args=(tmp_path, started))
+    host.start()
+    journal = default_journal()
+    try:
+        assert await asyncio.to_thread(started.wait, 30)
+        os.kill(host.pid, signal.SIGSTOP)
+        await asyncio.to_thread(os.waitpid, host.pid, os.WUNTRACED)
+        batch = journal.streams(str(tmp_path), "swarm")[0]["id"]
+        stop = request_member_stop(journal, str(tmp_path), batch, 2, 1)
+        assert read_swarm(journal, str(tmp_path), batch)["members"][1]["state"] == "stop_requested"
+        active = swarm_watch_snapshot(journal, str(tmp_path), batch, [2])
+        assert active["members"] == [{"member": 2, "generation": 1, "state": "stop_requested",
+                                      "stop_requested_at": stop["requested_at"]}]
+        assert "stop requested at " in format_swarm_watch(active)
+        [pending] = inspect_swarm_timeline(journal, str(tmp_path), batch, 2)["stop_requests"]
+        assert pending["state"] == "requested" and "start_sequence" in pending
+    finally:
+        if host.is_alive():
+            host.kill()
+        host.join(10)
+    recovered = await make_swarm(tmp_path)
+    recovered.journal = journal
+    result = await recovered.resume(batch, retry_unknown=True)
+    assert result["prior_member_stops"] and not result["ok"]
+    assert [m["ordinal"] for m in result["members"]] == [3, 4]
+    roster = read_swarm(journal, str(tmp_path), batch)
+    assert roster["generation"] == 2 and roster["state"] == "partial"
+    assert roster["members"][1]["state"] == "stop_unconfirmed"
+    report = inspect_swarm_timeline(journal, str(tmp_path), batch, 2)
+    [unconfirmed] = report["stop_requests"]
+    [resumed] = [entry for entry in report["batch_events"] if entry["kind"] == "batch.resumed"]
+    assert unconfirmed == {**pending, "state": "unconfirmed", "successor_sequence": resumed["sequence"]}
+    assert 2 not in resumed["selected_members"]
+    assert (tmp_path / "invocations").read_text().splitlines() == [
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+    ]
+
+
+@pytest.mark.parametrize("recovery_state", [None, "provider_outcome_unknown"])
+async def test_stop_committed_before_a_worker_failure_remains_in_force(tmp_path, monkeypatch, recovery_state):
+    from wairu.sessions.swarm_control import request_member_stop
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.sessions.swarm_retry import select_retry_members
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+    from wairu.subagents import SubagentResult
+
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    receipt = SwarmReceipts(swarm.journal, str(tmp_path), "parent")
+    _, policy = swarm.plugin.review_scope()
+    await receipt.record("open", "batch.opened", {
+        "version": 1, "member_control": 1, "items": ["alpha", "beta"], "policy": policy,
+        "description": "Test an admitted stop racing a result", "session_id": "parent",
+    })
+    await receipt.member_event(1, None)
+    request_member_stop(swarm.journal, receipt.workspace, receipt.id, 1, generation=1)
+    await receipt.member_event(1, SubagentResult(error="saved failure", recovery_state=recovery_state))
+    await receipt.member_event(2, None)
+    await receipt.member_event(2, SubagentResult(ok=True, summary="saved sibling"))
+    roster = read_swarm(swarm.journal, receipt.workspace, receipt.id)
+    assert roster["members"][0]["result"]["error"] == "saved failure"
+    with pytest.raises(ValueError, match="Ineligible swarm members"):
+        select_retry_members(roster, [1], retry_unknown=True)
+    report = swarm._parent_report(roster, {"generation": 1})
+    assert report["members"][1]["summary"] == "saved sibling" and not report["ok"]
+    timeline = inspect_swarm_timeline(swarm.journal, receipt.workspace, receipt.id)
+    [stop] = timeline["stop_requests"]
+    assert stop["result_outcome"] == "failed" and stop["result_sequence"] == 3
+    if recovery_state:
+        assert report["members"][0]["state"] == "stop_unconfirmed"
+        assert stop["state"] == "unconfirmed"
+    else:
+        assert report["members"][0]["error"] == "saved failure"
+        assert stop["state"] == "result_recorded"
+
+
+async def test_old_generation_stop_committed_during_resume_fences_first_send(tmp_path, monkeypatch):
+    from wairu.sessions.swarm_control import request_member_stop
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    workspace = str(tmp_path)
+    receipt = SwarmReceipts(swarm.journal, workspace, "parent")
+    _, policy = swarm.plugin.review_scope()
+    await receipt.record(
+        "open",
+        "batch.opened",
+        {
+            "version": 1,
+            "member_control": 1,
+            "items": ["alpha", "beta"],
+            "prompt_template": "Review {{item}}",
+            "description": "review",
+            "session_id": "parent",
+            "policy": policy,
+        },
+    )
+    with monkeypatch.context() as old_client:
+        old_client.setattr(swarm.plugin, "review_items", lambda *args: None)
+        assert "requires selected-member stop support" in (await swarm.resume(receipt.id))["error"]
+
+    record = SwarmReceipts.record
+
+    async def stop_after_roster_read(self, command, kind, body):
+        if kind == "batch.resumed":
+            request_member_stop(self.journal, workspace, self.id, 1, generation=1)
+        await record(self, command, kind, body)
+
+    monkeypatch.setattr(SwarmReceipts, "record", stop_after_roster_read)
+    result = await swarm.resume(receipt.id)
+    assert not result["ok"] and result["members"][0]["cancelled"]
+    assert (tmp_path / "invocations").read_text().splitlines() == ["beta"]
+    roster = read_swarm(swarm.journal, workspace, receipt.id)
+    assert roster["members"][0]["history"][0]["stop_requested_at"] > 0
+    assert roster["members"][1]["state"] == "completed"
+    [stop] = inspect_swarm_timeline(swarm.journal, workspace, receipt.id, 1)["stop_requests"]
+    assert stop["generation"] == 1 and stop["admission_sequence"] == 1
+    assert stop["state"] == "no_start_recorded" and stop["successor_sequence"] == 2
+    assert "start_sequence" not in stop and "result_sequence" not in stop
+
+
+async def test_selected_retry_is_atomic_generation_fenced_and_preserves_skipped_work(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from typer.testing import CliRunner
+
+    from wairu.cli.commands import swarm as swarm_cli
+    from wairu.cli.main import app
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.subagents import SubagentResult
+
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    receipt = SwarmReceipts(swarm.journal, str(tmp_path), "parent")
+    _, policy = swarm.plugin.review_scope()
+    await receipt.record(
+        "open",
+        "batch.opened",
+        {
+            "version": 1,
+            "items": ["alpha", "beta", "gamma", "delta", "epsilon"],
+            "prompt_template": "Review {{item}}",
+            "description": "recover",
+            "session_id": "parent",
+            "policy": policy,
+            "member_control": 1,
+        },
+    )
+    await receipt.member_event(1, SubagentResult(ok=True))
+    await receipt.member_event(2, SubagentResult(error="failed"))
+    await receipt.member_event(3, None)
+    await receipt.member_event(5, SubagentResult(cancelled=True))
+    await receipt.record("close", "batch.closed", {"state": "partial"})
+    commands = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
+    for args in (
+        "--member 4 --member 1",
+        "--member 4 --member 6",
+        "--member 3",
+        "--member 5 --retry-unknown",
+        "--member 4 --member 4",
+        "--member 4 --generation 2",
+        "--member",
+        "--generation -1",
+    ):
+        await commands.handle(f"/swarm resume {receipt.id} {args}")
+        assert read_swarm(swarm.journal, str(tmp_path), receipt.id)["generation"] == 1
+        assert not (tmp_path / "invocations").exists()
+    reviewed = read_swarm(swarm.journal, str(tmp_path), receipt.id)
+    monkeypatch.setattr(swarm_cli, "default_journal", lambda: swarm.journal)
+    cli = CliRunner().invoke(app, [
+        "swarm", "request-retry", receipt.id, "--parent", "parent", "--generation", "1",
+        "--at", str(reviewed["through_seq"]), "--member", "2",
+    ])
+    assert cli.exit_code == 0, cli.output
+    queued = json.loads(cli.stdout)
+    assert queued["state"] == "queued" and queued["members"] == [2]
+    await commands.handle(f"/swarm resume {receipt.id} --member 4 --generation 1 --member 2")
+    roster = read_swarm(swarm.journal, str(tmp_path), receipt.id)
+    assert read_retry(swarm.journal, str(tmp_path), "parent", queued["id"])["state"] == "superseded"
+    status = CliRunner().invoke(app, ["swarm", "retry-status", queued["id"], "--parent", "parent"])
+    assert status.exit_code == 0 and json.loads(status.stdout)["state"] == "superseded"
+    assert roster["state"] == "partial" and roster["generation"] == 2
+    assert [m["state"] for m in roster["members"]] == [
+        "completed",
+        "completed",
+        "started",
+        "completed",
+        "cancelled",
+    ]
+    assert (tmp_path / "invocations").read_text().splitlines() == ["beta", "delta"]
+    assert (
+        "Stale"
+        in (await swarm.resume(receipt.id, members=[3], generation=1, retry_unknown=True))["error"]
+    )
+    recovered = await swarm.resume(receipt.id, members=[3], generation=2, retry_unknown=True)
+    assert recovered["prior_member_stops"] and [m["ordinal"] for m in recovered["members"]] == [3]
+    assert (tmp_path / "invocations").read_text().splitlines() == ["beta", "delta", "gamma"]

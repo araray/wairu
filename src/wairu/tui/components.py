@@ -24,6 +24,9 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
+from wairu.sessions.tool_outcomes import ObservedToolArguments
+from wairu.tui.tool_activity import tool_activity_label
+
 console = Console()
 
 
@@ -83,29 +86,13 @@ def format_tool_activity_line(
     status: str = "start",
     max_args_width: int = 80,
 ) -> Optional[str]:
-    """Format a one-line tool-activity entry (F2), e.g. ``⚒ read_file(path=...)``.
-
-    Args:
-        tool_name: Name of the tool being executed.
-        arguments: The tool-call arguments (may be ``None``).
-        status: One of ``"start"``, ``"success"``, ``"error"``, ``"denied"``.
-        max_args_width: Truncation width for the rendered argument list.
-
-    Returns:
-        A rich-markup string, or ``None`` for statuses that render nothing
-        (``"success"`` — the start line already showed the call).
-    """
-    if status == "success":
+    """Render a safe one-line Rich entry for tool activity."""
+    observed_exit = tool_name == "run_command" and type((arguments or {}).get("exit_code")) is int
+    if status == "success" and not (observed_exit or isinstance(arguments, ObservedToolArguments)):
         return None
-    name = escape(str(tool_name))
-    if status == "error":
-        return f"[red]⚒ {name} — failed[/red]"
-    if status == "denied":
-        return f"[yellow]⚒ {name} — denied (awaiting approval)[/yellow]"
-    args_str = ", ".join(f"{k}={v!r}" for k, v in (arguments or {}).items())
-    if len(args_str) > max_args_width:
-        args_str = args_str[: max_args_width - 3] + "..."
-    return f"[dim]⚒ {name}({escape(args_str)})[/dim]"
+    style = {"error": "red", "denied": "yellow"}.get(status, "dim")
+    label = tool_activity_label(tool_name, arguments, status, width=max_args_width)
+    return f"[{style}]⚒ {escape(label)}[/{style}]"
 
 
 def format_darwin_stream_line(update: dict, max_args_width: int = 60) -> Optional[str]:
@@ -153,6 +140,8 @@ def format_darwin_stream_line(update: dict, max_args_width: int = 60) -> Optiona
     text = escape(" ".join(parts))
     if error:
         return f"[red]{text} ✗ {escape(str(error)[:120])}[/red]"
+    if update.get("tool_failed"):
+        return f"[red]{text} ✗ tool failed[/red]"
     return f"[dim]{text}[/dim]"
 
 
@@ -280,7 +269,7 @@ Provider: [cyan]{provider}[/cyan] | Model: [cyan]{model}[/cyan]"""
     )
 
 
-def display_assistant_message(message: str) -> None:
+def display_assistant_message(message: str, *, literal: bool = False) -> None:
     """
     Display an assistant message with markdown rendering.
 
@@ -289,8 +278,9 @@ def display_assistant_message(message: str) -> None:
     """
     console.print()
 
-    # Check if message contains code blocks
-    if "```" in message:
+    if literal:
+        console.print(Text.assemble(("Wairu: ", "bold cyan"), message))
+    elif "```" in message:
         # Render as markdown for proper code highlighting
         console.print(Markdown(message))
     else:
@@ -477,6 +467,8 @@ def create_todo_panel(todos: list) -> Panel:
     Returns:
         Rich Panel with one checklist line per item.
     """
+    from wairu.sessions.session_tasks import task_evidence_label
+
     body = Text()
     done = 0
     for index, item in enumerate(todos):
@@ -487,6 +479,8 @@ def create_todo_panel(todos: list) -> Panel:
         glyph = _TODO_GLYPHS.get(status, "☐")
         if index:
             body.append("\n")
+        if isinstance(item, dict):
+            content += task_evidence_label(item)
         body.append(f"{glyph} {content}", style=_TODO_STYLES.get(status, ""))
 
     return Panel(

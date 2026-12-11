@@ -17,6 +17,7 @@ Three test classes:
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -43,7 +44,7 @@ RETIRED_LITERAL_FRAGMENTS: tuple[str, ...] = (
     # the direct-answer continuation (print_cmd + repl duplicates)
     "Use the tool results above to answer the user's request",
     # fly.py retry augmentation (both duplicated sites)
-    "IMPORTANT: The following tools have been approved",
+    "The operator approved one retry of each call below.",
     # research goal template
     "Research the following topic and produce a structured report",
     # subagent worker system prompt
@@ -224,9 +225,15 @@ class TestSurfaceRenders:
     def test_fly_retry_augmentation_helper(self):
         from wairu.cli.commands.fly import _tools_approved_augmentation
 
-        text = _tools_approved_augmentation(None, ["run_command", "web_fetch"])
-        assert text.startswith("IMPORTANT: The following tools have been approved")
-        assert "run_command, web_fetch" in text
+        approved = [
+            {"tool_name": "run_command", "arguments": {"command": "git status --short"}},
+            {"tool_name": "web_fetch", "arguments": {"url": "https://example.test/approved"}},
+        ]
+        text = _tools_approved_augmentation(None, approved)
+        assert text.startswith("The operator approved one retry of each call below.")
+        assert json.loads(text.split("```json\n", 1)[1].split("\n```", 1)[0]) == [
+            {"name": offer["tool_name"], "arguments": offer["arguments"]} for offer in approved
+        ]
 
     def test_research_goal_from_pack(self):
         from wairu.cli.commands.research import _render_research_goal

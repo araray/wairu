@@ -1,0 +1,3050 @@
+"""Exercise headless context recovery through the public recorded CLI."""
+
+import asyncio
+import json
+import multiprocessing
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+from base64 import b64decode
+from pathlib import Path
+from threading import Lock
+from unittest.mock import AsyncMock
+
+import pytest
+from typer.testing import CliRunner
+
+from tests.integration.test_interactive_handoff import _command
+from tests.integration.test_process_jobs import until
+from tests.integration.test_shared_spending import create
+from tests.integration.test_shared_spending import routes as sdk_routes
+from wairu.sessions.journal import JournalWriter
+
+routes = sdk_routes
+
+
+@pytest.mark.parametrize("keep_open", [None, False], ids=["default", "disabled"])
+def test_recorded_lite_retains_wal_during_model_calls(tmp_path, keep_open):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    observed = []
+    marker = tmp_path / "retention-active"
+    probe = """\
+from contextlib import asynccontextmanager
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import SessionJournal
+
+original = SessionJournal.retain_wal
+
+@asynccontextmanager
+async def track(self, *, enabled=True):
+    async with original(self, enabled=enabled):
+        if enabled:
+            active = Path("retention-active")
+            active.touch()
+            try:
+                yield
+            finally:
+                active.unlink()
+        else:
+            yield
+
+SessionJournal.retain_wal = track
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            observed.append(marker.is_file())
+            return "Inspection complete."
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if keep_open is False:
+            with Path(flags[1]).open("a") as profile:
+                profile.write("keep_journal_open=false\n")
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-B", "-c", probe, *flags], env, tmp_path, 40
+        )
+
+    assert (code, expired) == (0, False), (stdout, stderr)
+    assert observed == [keep_open is not False] and not script.failures
+    assert not marker.exists()
+    [turn] = journal.streams(str(tmp_path), "coding")
+    assert journal.events(str(tmp_path), "coding", turn["id"])[-1]["kind"] == "turn.closed"
+
+
+@pytest.mark.parametrize(("text", "finish", "cut"), [
+    ("The inspection is complete.", "stop", False),
+    ("I inspected the first", "length", False),
+    ("", "length", True),
+])
+def test_recorded_buffered_finish_survives_recovery(tmp_path, monkeypatch, text, finish, cut):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    complete = fixture.completion
+
+    def buffered_completion(body, answer):
+        mime, payload = complete(body, answer)
+        assert mime == "application/json"
+        reply = json.loads(payload)
+        reply["choices"][0]["finish_reason"] = finish
+        return mime, json.dumps(reply)
+
+    monkeypatch.setattr(fixture, "completion", buffered_completion)
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            return text
+
+    crash = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+async def cut(self, kind, *args, **kwargs):
+    if kind == "attempt.settled":
+        os._exit(74)
+    await original(self, kind, *args, **kwargs)
+CodingReceipts.add = cut
+main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + 'stream_tools=false\n[wairu.plugins.files]\nallowed_dirs=["."]\n')
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "read_file_lines"]
+        initial = [*common, "--provider", "deepseek", "--model", fixture.MODEL, "--record-turn",
+                   "-p", "Inspect the project and report the result."]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if cut:
+            code, expired, stdout, stderr = fixture.invoke(sys.executable, ["-B", "-c", crash, *initial], env, workspace, 40)
+            assert (code, expired) == (74, False), (stdout, stderr)
+            [stream] = journal.streams(str(workspace), "coding")
+            before = CodingReceipts(journal, str(workspace), stream["id"])
+            before.load()
+            assert before.recoverable_provider_attempt and not before.steps
+            initial = [*common, "--resume-turn", before.id]
+
+        code, expired, stdout, stderr = fixture.invoke(entry, initial, env, workspace, 40)
+        assert (code, expired) == (8 if finish == "length" else 0, False), (stdout, stderr)
+        frames = [json.loads(row) for row in stdout.splitlines()]
+        [settled] = [row for row in frames if row["type"] == "model.settled"]
+        assert settled["finish_reason"] == finish
+        assert settled["recovered"] is cut
+        result = frames[-1]["result"]
+        assert result["response"] == text and result.get("output_truncated", False) is (finish == "length")
+        turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+        turn.load()
+        assert turn.steps[0]["buffered_finish_reason"] == finish
+        assert "stream_finish_reason" not in turn.steps[0]
+        reopened = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 40)
+        assert reopened[:2] == (code, False), reopened
+        replay = json.loads(reopened[2].splitlines()[-1])["result"]
+        assert replay == result
+        assert len(script.requests) == 1 and not script.failures
+
+
+@pytest.mark.parametrize(("repair_finish", "crash_at"), [
+    ("stop", None),
+    ("stop", "response.repair_requested"),
+    ("length", "attempt.settled"),
+])
+def test_structured_reply_cannot_accept_output_cutoff(tmp_path, monkeypatch, repair_finish, crash_at):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "answer.py").write_text("value = 2\n")
+    schema = workspace / "answer.schema.json"
+    schema.write_text(json.dumps({"type": "object", "required": ["finding"],
+                                  "properties": {"finding": {"type": "string"}}}))
+    prefix = '{"finding":"Partially generated"}'
+    completed = '{"finding":"The source sets value to 2."}'
+    make_reply = fixture.completion
+
+    def buffered_completion(body, answer):
+        mime, payload = make_reply(body, answer)
+        assert mime == "application/json"
+        if answer in (prefix, completed):
+            reply = json.loads(payload)
+            reply["choices"][0]["finish_reason"] = "length" if answer == prefix else repair_finish
+            payload = json.dumps(reply)
+        return mime, payload
+
+    monkeypatch.setattr(fixture, "completion", buffered_completion)
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            feedback = [message for message in messages if message["role"] == "tool"]
+            if not feedback:
+                return "read-source", "read_file_lines", {"path": "answer.py"}
+            assert len(feedback) == 1 and feedback[0]["tool_call_id"] == "read-source"
+            assert "value = 2" in feedback[0]["content"]
+            if len(self.requests) == 2:
+                return prefix
+            assert len(self.requests) == 3 and not body.get("tools")
+            assert "output limit" in messages[-1]["content"]
+            return completed
+
+    crash = """\
+import os, sys
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+target = sys.argv.pop(1)
+original = CodingReceipts.add
+async def cut(self, kind, *args, **kwargs):
+    if target == "attempt.settled" == kind and kwargs.get("step") == 1:
+        os._exit(74)
+    await original(self, kind, *args, **kwargs)
+    if target == "response.repair_requested" == kind:
+        os._exit(74)
+CodingReceipts.add = cut
+main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + 'stream_tools=false\n[wairu.plugins.files]\nallowed_dirs=["."]\n')
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "read_file_lines"]
+        start = [*common, "--provider", "deepseek", "--model", fixture.MODEL, "--record-turn",
+                 "--response-schema", str(schema), "-p", "Inspect the value in answer.py and report a finding."]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if crash_at:
+            code, expired, stdout, stderr = fixture.invoke(
+                sys.executable, ["-B", "-c", crash, crash_at, *start], env, workspace, 45,
+            )
+            assert (code, expired) == (74, False), (stdout, stderr)
+            assert len(script.requests) == 2
+            [stream] = journal.streams(str(workspace), "coding")
+            schema.unlink()
+            start = [*common, "--resume-turn", stream["id"]]
+
+        code, expired, stdout, stderr = fixture.invoke(entry, start, env, workspace, 45)
+        failed = repair_finish == "length"
+        assert (code, expired) == (4 if failed else 0, False), (stdout, stderr)
+        frames = [json.loads(row) for row in stdout.splitlines()]
+        result = frames[-1]["result"]
+        assert frames[-1]["status"] == ("invalid_response" if failed else "ok")
+        assert result["response_validation"]["repair_attempts"] == 1
+        if failed:
+            assert result["response_validation"]["reason"] == "output_limit"
+            assert result["output_truncated"] and result["response"] == "" and "structured_response" not in result
+        else:
+            assert result["structured_response"] == json.loads(completed)
+            assert not result.get("output_truncated")
+        turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+        turn.load()
+        assert turn.response_repair == {"step": 2, "reason": "output_limit"}
+        assert len(turn.results) == 1 and not turn.steps[2]["calls"]
+        assert turn.steps[1]["buffered_finish_reason"] == "length"
+        assert turn.steps[2]["buffered_finish_reason"] == repair_finish
+        if crash_at == "attempt.settled":
+            assert any(row["type"] == "model.settled" and row["step"] == 1 and row["recovered"] for row in frames)
+        reopened = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 45)
+        assert reopened[:2] == (code, False), reopened
+        assert json.loads(reopened[2].splitlines()[-1])["result"] == result
+        assert len(script.requests) == 3 and not script.failures
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_recorded_lite_reasoning_limit_survives_a_profile_change(tmp_path, monkeypatch, supported):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    complete = fixture.completion
+
+    def limited_completion(body, answer):
+        mime, content = complete(body, answer)
+        if answer == "Partial":
+            assert mime == "text/event-stream"
+            content = content.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+        return mime, content
+
+    monkeypatch.setattr(fixture, "completion", limited_completion)
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert supported
+            assert body["max_tokens"] == 320 and body["thinking_token_budget"] == 96
+            assert not body.get("tools")
+            if "Keep the user's requested format" in body["messages"][-1]["content"]:
+                return '{"verified":true}'
+            return "Partial"
+
+    crash = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+add = CodingReceipts.add
+async def cut(self, kind, *args, **kwargs):
+    await add(self, kind, *args, **kwargs)
+    if kind == "attempt.settled" and kwargs.get("stream_finish_reason") == "length":
+        os._exit(74)
+CodingReceipts.add = cut
+main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        config = profile.read_text()
+        provider = "vllm" if supported else "deepseek"
+        if supported:
+            config = config.replace('default_provider="deepseek"', 'default_provider="vllm"')
+            config = config.replace("[providers.deepseek]", '[providers.vllm]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536')
+            config = config.replace('thinking="disabled"\n', "")
+        config += "max_output_tokens=320\nreasoning_tokens=96\nstream_tools=true\n"
+        profile.write_text(config)
+        common = ["--config", str(profile), "--engine", "lite", "--output-format", "jsonl"]
+        initial = [*common, "--provider", provider, "--model", fixture.MODEL, "--record-turn",
+                   "--max-tool-rounds", "0", "-p", "Return only a JSON object with the boolean field verified."]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if not supported:
+            code, expired, stdout, stderr = fixture.invoke(entry, initial, env, workspace, 40)
+            assert code != 0 and not expired and "cannot set a separate reasoning limit" in stderr.decode(), (stdout, stderr)
+            assert not script.requests
+            assert not journal.path.exists() or journal.streams(str(workspace), "coding") == []
+            return
+
+        code, expired, stdout, stderr = fixture.invoke(sys.executable, ["-B", "-c", crash, *initial], env, workspace, 40)
+        assert (code, expired) == (74, False), (stdout, stderr)
+        [turn] = journal.streams(str(workspace), "coding")
+        opening = journal.events(str(workspace), "coding", turn["id"])[0]["body"]
+        assert opening["reasoning_tokens"] == 96 and opening["max_output_tokens"] == 320
+        profile.write_text(config.replace("reasoning_tokens=96", "reasoning_tokens=400"))
+        code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn["id"]], env, workspace, 40)
+        assert (code, expired) == (0, False), (stdout, stderr)
+        frames = [json.loads(line) for line in stdout.splitlines()]
+        assert frames[-1]["result"]["response"] == '{"verified":true}'
+        assert [row["finish_reason"] for row in frames if row["type"] == "model.settled"] == ["length", "stop"]
+        assert len(script.requests) == 2 and not script.failures
+        code, expired, stdout, stderr = fixture.invoke(
+            entry, ["--config", str(profile), "turn", "usage", turn["id"], "--json"], env, workspace, 40,
+        )
+        assert (code, expired) == (0, False), (stdout, stderr)
+        usage = json.loads(stdout)
+        assert usage["reasoning_tokens"] == 96 and usage["max_output_tokens"] == 320
+        assert {row["metric"] for row in usage["rows"]} >= {"Requested output limit", "Requested reasoning limit"}
+
+
+def test_pin_task_checks_the_guidance_limit_before_loading_a_provider(tmp_path, monkeypatch):
+    from wairu.cli.commands import print_cmd
+    from wairu.cli.main import app
+    from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "profile.toml"
+    config.write_text('[wairu.project]\nscoped_instructions=true\n')
+    (tmp_path / "AGENTS.md").write_text("Required project guidance.")
+    create_client = AsyncMock(side_effect=AssertionError("Should not load a provider"))
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create_client)
+    result = CliRunner().invoke(app, ["--config", str(config), "--pin-task", "-p", "t" * MAX_GUIDANCE_BYTES])
+    assert result.exit_code == 1 and "exceed the native request guidance limit" in result.stderr
+    create_client.assert_not_called()
+
+
+def test_openrouter_task_pin_survives_host_loss_after_a_native_tool(tmp_path):
+    from benchmarks import replacement as fixture
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    guidance = "Keep the evidence in the final answer."
+    (workspace / "AGENTS.md").write_text(guidance)
+    prompt = "Run the one-time build check without changing source files."
+    command = "printf 'once\\n' >> checks; printf 'verified-build\\n'"
+
+    class Script:
+        def __init__(self):
+            self.requests = []
+            self.failures = []
+            self.lock = Lock()
+
+        def answer(self, body):
+            messages = body["messages"]
+            assert prompt in messages[-1]["content"] and guidance in messages[-1]["content"]
+            if len(self.requests) == 1:
+                return "verify", "run_command", {"command": command}
+            assert len(self.requests) == 2
+            assert "verified-build" in str(fixture.native_feedback(messages, "verify"))
+            return "The build is verified."
+
+    terminate_after_check = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def cut(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == 'tool.result' and body['result']['tool_name'] == 'run_command':
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = cut
+next_main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            'default_provider="deepseek"', 'default_provider="openrouter"',
+        ).replace("[providers.deepseek]", "[providers.openrouter]"))
+        common = [*flags[:2], "--output-format", "jsonl", "--allowed-tools", "run_command"]
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", terminate_after_check, *common, "--pin-task", "-p", prompt,
+                             "--model", f"openrouter:{fixture.MODEL}"], env, workspace, 40,
+        )
+        assert code == -signal.SIGKILL and not expired, (stdout, stderr, script.failures)
+        started = [json.loads(line) for line in stdout.splitlines()]
+        [opening] = [row for row in started if row["type"] == "turn.opened"]
+        assert opening["pin_task"] and prompt not in stdout.decode() and len(script.requests) == 1
+        capture = tmp_path / "watch.jsonl"
+        watch_args = ["turn", "watch", opening["turn_id"], "--json"]
+        with capture.open("wb") as output, subprocess.Popen(
+            [str(entry), *watch_args], cwd=workspace, env=env, stdout=output, stderr=subprocess.PIPE,
+        ) as watch:
+            try:
+                until(lambda: '"state": "idle"' in capture.read_text() or watch.poll() is not None)
+                assert watch.poll() is None, watch.stderr.read()
+                code, expired, stdout, stderr = fixture.invoke(
+                    entry, [*common, "--resume-turn", opening["turn_id"]], env, workspace, 40,
+                )
+                assert watch.wait(timeout=12) == 0, watch.stderr.read()
+            finally:
+                if watch.poll() is None:
+                    watch.kill()
+        watched = [json.loads(line) for line in capture.read_text().splitlines()]
+        receipts = [record for record in watched if record["type"] == "receipt"]
+        assert watched[-1]["state"] == "closed" and receipts[-1]["events"] == [{"type": "turn.closed"}]
+        assert all(record["turn_id"] == opening["turn_id"] for record in watched)
+        sequences = [record["sequence"] for record in receipts]
+        assert sequences == sorted(set(sequences))
+        [effect] = [event for receipt in receipts for event in receipt["events"] if event["type"] == "tool.settled"]
+        assert effect["name"] == "run_command" and effect["exit_code"] == 0 and effect["effect_to_result_us"] > 0
+        assert all(text not in capture.read_text() for text in (prompt, guidance, "verified-build", "printf"))
+        last_tool = next(receipt for receipt in receipts if effect in receipt["events"])["sequence"]
+        watch_code, deadline, continued, error = fixture.invoke(
+            entry, [*watch_args, "--once", "--after", str(last_tool - 1)], env, workspace, 20,
+        )
+        assert watch_code == 0 and not deadline, error
+        assert [json.loads(line) for line in continued.splitlines()][0]["events"] == [effect]
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        denied, deadline, output, error = fixture.invoke(entry, [*watch_args, "--once"], env, foreign, 20)
+        assert denied == 2 and not deadline and not output and b"Unknown recorded turn in this workspace" in error
+    assert code == 0 and not expired, (stdout, stderr, script.failures)
+    frames = [json.loads(line) for line in stdout.splitlines()]
+    [new_request] = [row for row in frames if row["type"] == "model.started" and not row["replayed"]]
+    assert new_request["step"] == 1 and new_request["task_pinned"]
+    assert frames[-1]["result"]["response"] == "The build is verified."
+    assert (workspace / "checks").read_text() == "once\n" and len(script.requests) == 2 and not script.failures
+
+
+@pytest.mark.parametrize("mode", ["model", "owner", "failed", "legacy"])
+def test_shell_feedback_offload_is_saved_before_the_provider_uses_the_artifact(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.trace import inspect_trace
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    needle = "MIDDLE_BUILD_FAILURE"
+    exit_code = 7 if mode == "failed" else 0
+    offloaded = mode in ("model", "owner")
+    (workspace / "verifier.py").write_text(
+        "from pathlib import Path\n"
+        "with Path('checks').open('a') as file: file.write('once\\n')\n"
+        f"print('BUILD_START\\n' + 'a' * 9000 + {needle!r} + 'b' * 9000 + '\\nBUILD_END')\n"
+        f"raise SystemExit({exit_code})\n"
+    )
+    command = shlex.join([sys.executable, "-B", "verifier.py"])
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if len(self.requests) == 1:
+                return "verify", "run_command", {"command": command}
+            [call, reply] = fixture.native_feedback(messages, "verify")
+            assert call == ("call", "run_command")
+            assert "BUILD_START" in reply[1] and "BUILD_END" in reply[1]
+            assert f"Exit code: {exit_code}" in reply[1]
+            if offloaded:
+                assert needle not in reply[1] and len(reply[1].encode()) < 1100
+            else:
+                assert needle in reply[1] and len(reply[1].encode()) > 18000
+            if mode != "model":
+                assert not body.get("tools") and "Use read_tool_output" not in reply[1]
+                assert ("Owner can read artifact" in reply[1]) is (mode == "owner")
+                return "The build result was recorded."
+            if len(self.requests) == 2:
+                artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", reply[1])[1]
+                return "read-check", "read_tool_output", {"artifact_id": artifact, "find": needle, "limit": len(needle)}
+            [_, page] = fixture.native_feedback(messages, "read-check")
+            result = json.loads(page[1])
+            assert result["data"] == needle and result["match_start"] == 9012
+            return "Found the named error in the retained build log."
+
+    terminate_after_projection = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def cut(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == 'feedback.offloaded':
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = cut
+"""
+    if mode == "legacy":
+        terminate_after_projection += """
+from wairu.cli.commands import print_cmd
+print_cmd.offload_shell_feedback_from_config = lambda _: True
+"""
+    terminate_after_projection += "\nnext_main()\n"
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            'default_provider="deepseek"', 'default_provider="openrouter"',
+        ).replace("[providers.deepseek]", "[providers.openrouter]") + 'offload_shell_feedback=true\n')
+        common = [*flags[:2], "--output-format", "jsonl", "--allowed-tools", "run_command,read_tool_output"]
+        limit = ["--max-tool-rounds", "1"] if mode != "model" else []
+        capture = tmp_path / "resumed.jsonl"
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", terminate_after_projection, *common, *limit, "--pin-task",
+                             *([] if offloaded else ["--trace-file", str(capture)]),
+                             "--model", f"openrouter:{fixture.MODEL}", "-p", "Run the build and examine its error."],
+            env, workspace, 40,
+        )
+        if not offloaded:
+            assert code == 0 and not expired and len(script.requests) == 2, (stdout, stderr, script.failures)
+            assert not script.failures and (workspace / "checks").read_text() == "once\n"
+            assert inspect_trace(capture)["counts"].get("feedback.offloaded", 0) == 0
+            assert not any(json.loads(line)["type"] == "context.feedback_offloaded" for line in stdout.splitlines())
+            return
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (stdout, stderr, script.failures)
+        before = [json.loads(line) for line in stdout.splitlines()]
+        [offload] = [row for row in before if row["type"] == "context.feedback_offloaded"]
+        assert offload["original_bytes"] > 18000 and offload["projected_bytes"] < 1100
+        assert offload.get("reader") == ("owner" if mode == "owner" else None)
+        assert needle not in stdout.decode()
+        profile.write_text(profile.read_text().replace("offload_shell_feedback=true", "offload_shell_feedback=false"))
+        code, expired, stdout, stderr = fixture.invoke(
+            entry, [*common, "--resume-turn", offload["turn_id"], "--trace-file", str(capture),
+                    "--trace-context", "--trace-http"], env, workspace, 40,
+        )
+    assert code == 0 and not expired, (stdout, stderr, script.failures)
+    after = [json.loads(line) for line in stdout.splitlines()]
+    [saved] = [row for row in after if row["type"] == "context.feedback_offloaded"]
+    assert saved["replayed"] and saved["at"] == offload["at"] and saved["projected_bytes"] == offload["projected_bytes"]
+    assert saved.get("reader") == offload.get("reader")
+    assert len(script.requests) == (2 if mode == "owner" else 3) and not script.failures
+    assert (workspace / "checks").read_text() == "once\n"
+    assert inspect_trace(capture)["counts"]["feedback.offloaded"] == 1
+    code, expired, stdout, stderr = fixture.invoke(entry, ["trace", "context", str(capture)], env, workspace, 20)
+    assert code == 0 and not expired, (stdout, stderr)
+    report = json.loads(stdout)
+    assert report["turn_id"] == offload["turn_id"] and report["capture_closed"]
+    for row in report["attempts"]:
+        assert row["adapter_entry_observed"] and row["usage"]["prompt_tokens"] == 20
+        assert row["input"]["estimated_budget"]["final_token_count"] > 0
+        [request] = row["http"]["requests"]
+        assert request["state"] == "buffered" and request["byte_count"] > 0
+    if mode == "model":
+        read, finish = report["attempts"]
+        assert finish["transition"]["from_attempt"] == read["number"]
+        assert finish["transition"]["block_changes"]["messages"]["added"] > 0
+    else:
+        from base64 import b64decode
+
+        [_, reply] = fixture.native_feedback(script.requests[-1]["body"]["messages"], "verify")
+        artifact = re.search(r"Owner can read artifact ([a-f0-9]{32})", reply[1])[1]
+        code, expired, output, error = fixture.invoke(entry, [
+            "turn", "output", offload["turn_id"], artifact, "--find", needle, "--limit", str(len(needle)),
+        ], env, workspace, 20)
+        assert code == 0 and not expired, error
+        page = json.loads(output)
+        assert page["start"] == 9012 and b64decode(page["base64"]) == needle.encode()
+    assert needle.encode() not in stdout and not stderr
+
+
+@pytest.mark.parametrize("reactive", [False, True], ids=["proactive", "combined"])
+@pytest.mark.parametrize("numbered", [False, True], ids=["shell", "numbered"])
+def test_installed_headless_compaction_reuses_a_cut_saved_before_dispatch(tmp_path, reactive, numbered):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "first.txt").write_text("current evidence 1\n")
+    (workspace / "second.txt").write_text("current evidence 2\n")
+    task = "Verify both evidence files and report the results."
+    old_output = "large old feedback " * 900
+    (workspace / "previous.txt").write_text(old_output[:10_005] + "\ncurrent evidence 2\n")
+    old_call = "old-lines" if numbered else "old-shell"
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+
+original = CodingReceipts.add
+async def exit_after_compaction(self, kind, *args, **kwargs):
+    await original(self, kind, *args, **kwargs)
+    if kind == HEADLESS_COMPACTION_EVENT:
+        os._exit(74)
+
+CodingReceipts.add = exit_after_compaction
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.handoff = None
+            self.old_page = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            assert sum(message["content"] == task for message in messages if message["role"] == "user") == 1
+            if feedback := fixture.native_feedback(messages, "second-read"):
+                assert "current evidence 2" in feedback[-1][1]
+                assert self.handoff in [message["content"] for message in messages]
+                return "Verified both evidence files."
+            if feedback := fixture.native_feedback(messages, "first-read"):
+                assert "current evidence 1" in feedback[-1][1]
+                assert not fixture.native_feedback(messages, old_call)
+                self.handoff, = [message["content"] for message in messages if message["role"] == "assistant"
+                                 and (message.get("content") or "").startswith("Handoff from settled conversation history")]
+                assert len(self.handoff) < len(old_output) / 2
+                excerpts = [json.loads(line) for line in self.handoff.splitlines() if line.startswith("{")]
+                if numbered:
+                    quote, = [record for record in excerpts if record.get("result_for") == old_call]
+                    old_page = self.old_page
+                    assert quote["read_again"] == {
+                        "path": old_page["path"], "expected_revision": old_page["revision"],
+                        "offset": 1, "limit": 1, "column_offset": 7, "max_chars": 10_000,
+                    }
+                    assert quote["row_head"].startswith("1|") and quote["row_tail"] == old_page["lines"][0][-72:]
+                    assert quote["next_read"] == old_page["next_read"]
+                    return "second-read", "read_file_lines", quote["next_read"]
+                assert "omitted_chars" in self.handoff
+                assert any(quote.get("calls") == [{"id": "old-shell", "name": "run_command"}] for quote in excerpts)
+                assert any(quote.get("result_for") == "old-shell" for quote in excerpts)
+                return "second-read", "read_file_lines", {"path": "second.txt"}
+            if feedback := fixture.native_feedback(messages, old_call):
+                if numbered:
+                    self.old_page = json.loads(feedback[-1][1])
+                    assert self.old_page["lines"] == ["1|" + old_output[7:10_005]]
+                    assert self.old_page["next_read"]["offset"] == 2
+                else:
+                    assert old_output[:8000] in feedback[-1][1]
+                return "first-read", "read_file_lines", {"path": "first.txt"}
+            if numbered:
+                return old_call, "read_file_lines", {
+                    "path": "previous.txt", "column_offset": 7, "limit": 2, "max_chars": 10_000,
+                }
+            return "old-shell", "run_command", {
+                "command": shlex.join([sys.executable, "-c", "print('large old feedback ' * 900)"]),
+            }
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        if reactive:
+            profile.write_text(profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"')
+                               .replace('[providers.deepseek]', '[providers.openrouter]'))
+        with profile.open("a") as config:
+            config.write('\n[wairu.compaction]\nheadless_threshold_tokens=2000\nkeep_recent=2\n')
+            if reactive:
+                config.write('auto="literal"\nreactive=true\n')
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "run_command"]
+
+        def run(command, expected=0):
+            result = subprocess.run(command, cwd=workspace, env=env, text=True, capture_output=True, timeout=40)
+            assert result.returncode == expected, (result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        opened = run([sys.executable, "-B", "-c", crash, *common, "--record-turn", "-p", task], 74)
+        [cut] = [row for row in opened if row["type"] == HEADLESS_COMPACTION_EVENT]
+        assert cut["step"] == 2 and cut["after_tokens"] < cut["watermark_tokens"] < cut["before_tokens"]
+        assert len(script.requests) == 2
+        profile.write_text(profile.read_text().replace("headless_threshold_tokens=2000", "headless_threshold_tokens=99999"))
+        trace = tmp_path / "resumed.jsonl"
+        resumed = run([str(entry), *common, "--resume-turn", cut["turn_id"], "--trace-context", "--trace-file", str(trace)])
+        assert resumed[-1]["result"]["response"] == "Verified both evidence files."
+        [replayed] = [row for row in resumed if row["type"] == HEADLESS_COMPACTION_EVENT]
+        assert replayed["replayed"] and replayed["at"] == cut["at"]
+        assert len(script.requests) == 4 and not script.failures
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        rows = list(journal.replay(str(workspace), "coding", cut["turn_id"]))
+        assert rows[0]["body"]["headless_compaction"]["rolling_read_evidence"] == 1
+        assert [row["seq"] for row in rows if row["kind"] == HEADLESS_COMPACTION_EVENT] == [cut["at"]]
+        assert [row["body"].get("pressure_sequence") for row in rows if row["kind"] == "attempt.started"] == [
+            None, None, cut["at"], cut["at"],
+        ]
+        from wairu.sessions.trace import inspect_trace
+        from wairu.sessions.trace_ancestry import inspect_ancestry
+        from wairu.sessions.trace_context import context_progression
+        from wairu.sessions.trace_timeline import inspect_timeline
+
+        capture = inspect_trace(trace, include_context=True)
+        observed = context_progression(capture)["attempts"]
+        assert len(observed) == 2 and all(row["pressure_sequence"] == cut["at"] for row in observed)
+        assert all(row["input"]["preparation"]["source_counts"]["compacted_history"] == 1 for row in observed)
+        timeline = inspect_timeline([trace], journal=journal, workspace=str(workspace))
+        [decision] = [row for row in timeline["events"] if row["kind"] == HEADLESS_COMPACTION_EVENT]
+        assert decision["after_tokens"] == cut["after_tokens"]
+        ancestry = inspect_ancestry(capture, "1")
+        assert ancestry["state"] == "matched_at_adapter_input"
+        [watermark] = ancestry["cuts"]
+        assert (watermark["scope"], watermark["cause"], watermark["sequence"]) == ("local", "watermark", cut["at"])
+        assert script.handoff not in trace.read_text()
+
+
+@pytest.mark.parametrize("reader", ["read_file", "read_file_lines", "read_file_ranges"])
+def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(reader):
+    from types import SimpleNamespace
+
+    from llmcore.models import Message
+
+    from wairu.sessions.journal import contract_bytes
+    from wairu.sessions.saved_text_reads import (
+        SAVED_BATCH_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_TEXT_READ_POLICY, match_saved_text_reads,
+    )
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    turn = SimpleNamespace(
+        id="f" * 32, workspace="/work", steps={}, results={}, result_sequences={}, call_key=lambda step, call: (step, call),
+        coding_rolling_policy={"rolling_read_evidence": SAVED_BATCH_READ_POLICY},
+        offloaded_feedback={},
+    )
+    covered = []
+    for step, content in enumerate(("old evidence", "new evidence")):
+        path = {"path": "evidence.txt"}
+        arguments = {"ranges": [path]} if reader == "read_file_ranges" else path
+        declaration = {"id": "read-again", "type": "function", "function": {
+            "name": reader, "arguments": json.dumps(arguments),
+        }}
+        execution = {"tool_name": reader, "local_text_source": "evidence.txt", "success": True}
+        if reader == "read_file":
+            execution.update(local_text_read=True, result={"content": content, "size": len(content)})
+        elif reader == "read_file_lines":
+            execution.update(file_page=True, result={"path": "/work/evidence.txt", "lines": [f"1|{content}"]})
+        else:
+            execution.update(compact_range_feedback=True, result={"results": [
+                {"path": "/work/evidence.txt", "lines": [f"1|{content}"], "revision": "sha256:" + "a" * 64},
+            ]})
+        assistant = Message(role="assistant", content="", tool_calls=[declaration])
+        feedback = format_tool_result_content(json.loads(contract_bytes(execution)))
+        result = Message(role="tool", tool_call_id="read-again", content=feedback)
+        covered.extend((assistant, result))
+        turn.steps[step] = {"request_id": assistant.id, "calls": [
+            {"id": "read-again", "name": reader, "arguments": arguments},
+        ]}
+        turn.results[step, "read-again"] = {"executed": True, "result": execution}
+        turn.result_sequences[step, "read-again"] = step + 10
+
+    matched = match_saved_text_reads(turn, covered)
+    assert [matched[message.id]["receipt"] for message in covered[1::2]] == [10, 11]
+    assert {entry["assistant"] for entry in matched.values()} == {covered[0].id, covered[2].id}
+    assert len({entry["ref"] for entry in matched.values()}) == 2
+    assert match_saved_text_reads(turn, [covered[0], covered[3], covered[2], covered[1]]) == {}
+    if reader == "read_file_ranges":
+        pages = turn.results[0, "read-again"]["result"]["result"]["results"]
+        for unsafe in ({**pages[0], "path": "/other/evidence.txt"}, {"error": "Unresolved source"}):
+            pages.append(unsafe)
+            feedback = format_tool_result_content(json.loads(contract_bytes(turn.results[0, "read-again"]["result"])))
+            assert match_saved_text_reads(turn, [covered[0], covered[1].model_copy(update={"content": feedback})]) == {}
+            pages.pop()
+        turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_NUMBERED_READ_POLICY
+        assert match_saved_text_reads(turn, covered) == {}
+    if reader == "read_file":
+        excerpt = '{"saved_text":"earlier-selector"}'
+        turn.offloaded_feedback[1] = {"saved_text_calls": ["read-again"], "feedback": {"read-again": excerpt}}
+        projected = covered[1].model_copy(update={"content": excerpt})
+        assert match_saved_text_reads(turn, [covered[0], projected, *covered[2:]]) == matched
+        mismatched = projected.model_copy(update={"content": excerpt + " "})
+        assert match_saved_text_reads(turn, [covered[0], mismatched, *covered[2:]]) == {covered[3].id: matched[covered[3].id]}
+    turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_TEXT_READ_POLICY
+    assert match_saved_text_reads(turn, covered) == (matched if reader == "read_file" else {})
+
+
+@pytest.mark.parametrize("archive", [False, True], ids=["literal-cut", "archive-cut"])
+def test_a_later_cut_keeps_verified_historical_pages_exact(archive):
+    from types import SimpleNamespace
+
+    from llmcore.models import Message
+
+    from wairu.sessions.coding_handoff import _archive_extract, _literal_extract
+    from wairu.sessions.journal import contract_bytes
+    from wairu.sessions.saved_text_reads import (
+        RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_READ_POLICY, retained_saved_text_pages,
+    )
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    name = "read_saved_text"
+    turn = SimpleNamespace(
+        steps={}, results={}, saved_text_pages={}, call_key=lambda step, call: (step, call),
+        coding_rolling_policy={"rolling_read_evidence": RETAIN_SAVED_TEXT_PAGES_POLICY},
+    )
+    messages, results = [], []
+    specs = [(0, "A" * 90), (90, "B" * 90), (90, "B" * 90), (180, "unverified"), (270, "C" * 5000)]
+    for step, (offset, data) in enumerate(specs):
+        args = {"ref": "a" * 32, "offset": offset}
+        call = {"id": "reused", "name": name, "arguments": args}
+        declaration = {"id": call["id"], "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        assistant = Message(role="assistant", content="", tool_calls=[declaration])
+        execution = {"tool_name": name, "success": True, "result": {"data": data, "start": offset}}
+        feedback = format_tool_result_content(json.loads(contract_bytes(execution)))
+        result = Message(role="tool", tool_call_id=call["id"], content=feedback)
+        messages.extend((assistant, result))
+        results.append(result)
+        turn.steps[step] = {"request_id": assistant.id, "calls": [call]}
+        if data != "unverified":
+            turn.results[step, call["id"]] = {"result": execution}
+            turn.saved_text_pages[step, call["id"]] = {"source_result_sequence": 8, "start": offset, "end": offset + len(data)}
+
+    protected = retained_saved_text_pages(turn, messages)
+    assert protected == {results[0].id, results[2].id}
+    render = _archive_extract if archive else _literal_extract
+    byte_limit = 1400 if archive else 2400
+    _, rows = render(messages, byte_limit, native_calls=True, head_chars=10, tail_chars=10, exact_tool_feedback=protected)
+    by_source = {row["source"]: row for row in rows}
+    for result in (results[0], results[2]):
+        assert by_source[result.id]["text"] == result.content
+    turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_BATCH_READ_POLICY
+    assert not retained_saved_text_pages(turn, messages)
+
+
+def test_saved_file_seek_uses_utf8_offsets_and_returns_terminal_misses():
+    from wairu.sessions.saved_text_reads import _saved_text_match_page
+
+    text = "é hélice | hélice".encode()
+    first = _saved_text_match_page(text, 0, 7, "hélice")
+    assert (first["match_start"], first["match_end"], first["data"]) == (3, 10, "hélice")
+    second = _saved_text_match_page(text, first["match_end"], 7, "hélice")
+    assert (second["match_start"], second["match_end"], second["next_offset"]) == (13, 20, None)
+    miss = _saved_text_match_page(text, 0, 7, "Hélice")
+    assert miss == {
+        "start": 20, "end": 20, "available_bytes": 20, "next_offset": None,
+        "encoding": "utf-8", "data": "", "match_start": None, "match_end": None,
+    }
+    with pytest.raises(ValueError, match="exceeds the requested page size"):
+        _saved_text_match_page(text, 0, 6, "hélice")
+
+
+def test_saved_numbered_windows_use_absolute_lines_and_byte_limits():
+    from wairu.sessions.saved_text_reads import _numbered_window
+
+    evidence = {"tool_name": "read_file_lines", "result": {
+        "path": "/work/source.py", "revision": "sha256:" + "a" * 64, "offset": 40,
+        "column_offset": 2, "lines": ["40|α", "41|TokenHeader", "42|last"], "truncated": True,
+    }}
+    first = _numbered_window(evidence, 40, 10, None)
+    assert first["lines"] == ["40|α"] and first["next_line"] == 41 and first["column_offset"] == 2
+    match = _numbered_window(evidence, None, 18, "TOKENHEADER")
+    assert match["lines"] == ["41|TokenHeader"] and match["next_line"] == 42
+    assert match["first_line"] == 41 and match["column_offset"] == 0 and match["source_page_truncated"]
+    outside = _numbered_window(evidence, 1, 10, None)
+    assert outside["saved_first_line"] == 40 and outside["saved_last_line"] == 42 and "error" in outside
+    assert "error" in _numbered_window(evidence, None, 16, "missing")
+    assert "error" in _numbered_window(evidence, 40, 8, None)
+
+
+@pytest.mark.parametrize("mode", ["matched-anchor", "unmatched-anchor", "ambiguous-anchor", "explicit-inline"])
+def test_required_edit_uses_recoverable_large_file_feedback(tmp_path, mode):
+    import wairu
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    before, after = "selected = before", "selected = after"
+    original = "a" * 5000 + "\ndef select_example():\n    " + before + "\n" + "b" * 5000 + "\n"
+    if mode == "ambiguous-anchor":
+        original += "select_example()\n"
+    target.write_text(original)
+    offload = mode == "matched-anchor"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            request = len(self.requests)
+            if request == 1:
+                return "source", "read_file", {"path": target.name}
+            if request == 2:
+                _, reply = fixture.native_feedback(messages, "source")
+                if offload:
+                    data = json.loads(reply[1])
+                    fragment = data["focus"]
+                    assert fragment["match"] == "select_example" and fragment["first_line"] == 2
+                    assert fragment["text"].startswith(f"def select_example():\n    {before}\n")
+                    assert fragment["text"] in original and len(reply[1].encode()) < 5000
+                    assert data["path"] == target.name and data["available_bytes"] > 10000
+                    return "reopen", "read_saved_text", {"ref": data["saved_text"], "match": before, "limit": 100}
+                assert before in reply[1] and len(reply[1].encode()) > 10000
+            if offload and request == 3:
+                _, reopened = fixture.native_feedback(messages, "reopen")
+                assert json.loads(reopened[1])["data"].startswith(before)
+            if request == (3 if offload else 2):
+                return "edit", "patch_file", {"path": target.name, "old_string": before, "new_string": after}
+            _, reply = fixture.native_feedback(messages, "edit")
+            assert json.loads(reply[1])["replaced"] == 1
+            return "Corrected the requested line."
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parent.parent)
+        profile = Path(flags[1])
+        base = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"').replace(
+            "[providers.deepseek]", "[providers.openrouter]",
+        )
+        profile.write_text(base + "offload_file_feedback=false\n" if mode == "explicit-inline" else base)
+        selected = "missing_example" if mode == "unmatched-anchor" else "select_example"
+        code, expired, output, error = fixture.invoke(
+            sys.executable,
+            ["-c", "from wairu.cli.main import main; main()", *flags[:2],
+             "--output-format", "jsonl", "--model", f"openrouter:{fixture.MODEL}",
+             "--allowed-tools", "read_file,read_saved_text,patch_file", "--require-edit", target.name, "-p",
+             f"Change the selected line in {selected} in answer.txt."],
+            env, workspace, 45,
+        )
+    assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+    frames = [json.loads(line) for line in output.splitlines()]
+    [result] = [row["result"] for row in frames if row["type"] == "result"]
+    assert result["required_edits"]["status"] == "passed"
+    assert target.read_text() == original.replace(before, after)
+    count = sum(row["type"] == "context.feedback_offloaded" for row in frames)
+    assert count == (1 if offload else 0)
+
+
+@pytest.mark.parametrize("policy", [True, 2, 3], ids=["legacy-offset", "literal-seek", "repeat-seek"])
+def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, policy):
+    from benchmarks import replacement as fixture
+    from wairu.cli.turn_watch import format_watch_record, watch_turn
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory, valid_tool_execution
+    from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "source.txt"
+    original = "FILE_START\n" + "a" * 4100 + "ORIGINAL-MIDDLE" + "b" * 4100 + "\nFILE_END"
+    changed = original.replace("ORIGINAL-MIDDLE", "CHANGED-MIDDLE").replace("FILE_END", "CHANGED-END")
+    source.write_text(original)
+    searchable = policy is not True
+    repeated = policy == 3
+    source_reads = 2 if repeated else 1
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            catalog = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body.get("tools", ())}
+            request = len(self.requests)
+            if request <= source_reads + 1:
+                assert ("match" in catalog["read_saved_text"]["properties"]) is searchable
+            if request == 1:
+                return "source", "read_file", {"path": "source.txt"}
+            _, reply = fixture.native_feedback(messages, "source")
+            assert "ORIGINAL-MIDDLE" not in reply[1] and len(reply[1].encode()) < 1000
+            projection = json.loads(reply[1])
+            assert projection["path"] == "source.txt" and projection["available_bytes"] > 8000
+            assert "FILE_START" in projection["head"] and "FILE_END" in projection["tail"]
+            if repeated:
+                if request == 2:
+                    return "repeat", "read_file", {"path": "source.txt"}
+                _, repeat = fixture.native_feedback(messages, "repeat")
+                again = json.loads(repeat[1])
+                assert again["path"] == projection["path"] and again["available_bytes"] == projection["available_bytes"]
+                assert again["saved_text"] != projection["saved_text"] and type(again["unchanged_since_result"]) is int
+                assert "head" not in again and "tail" not in again
+                assert len(repeat[1].encode()) < len(reply[1].encode()) * .6
+                projection = again
+            if request == source_reads + 1:
+                selector = {"match": "ORIGINAL-MIDDLE"} if searchable else {"offset": 4000}
+                return "reopen", "read_saved_text", {"ref": projection["saved_text"], **selector, "limit": 256}
+            _, evidence = fixture.native_feedback(messages, "reopen")
+            page = json.loads(evidence[1])
+            assert "ORIGINAL-MIDDLE" in page["data"] and "CHANGED" not in page["data"]
+            if searchable:
+                assert page["match_start"] == page["start"]
+                assert page["match_end"] - page["match_start"] == len("ORIGINAL-MIDDLE")
+            if repeated and request == source_reads + 2:
+                return "current", "read_file", {"path": "source.txt"}
+            if repeated:
+                _, current = fixture.native_feedback(messages, "current")
+                fresh = json.loads(current[1])
+                assert "CHANGED-END" in fresh["tail"] and "unchanged_since_result" not in fresh
+            return "Recovered original source evidence."
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def save_and_cut(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == 'feedback.offloaded' and body['step'] == CUT_STEP:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = save_and_cut
+next_main()
+"""
+    cut = f"CUT_STEP = {source_reads}\n" + cut
+    if not repeated:
+        cut = (
+            "from wairu.cli.commands import print_cmd\n"
+            f"print_cmd.offload_file_feedback_from_config = lambda section, **options: {policy!r}\n"
+            + cut
+        )
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        base = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"').replace(
+            '[providers.deepseek]', '[providers.openrouter]',
+        )
+        profile.write_text(base + "offload_file_feedback=true\n")
+        args = [*flags[:2], "--output-format", "jsonl", "--model", f"openrouter:{fixture.MODEL}"]
+        opening_trace, resumed_trace = tmp_path / "file-before.jsonl", tmp_path / "file-resumed.jsonl"
+        code, expired, output, error = fixture.invoke(
+            entry, [*args, "--record-turn", "--preview-context", "-p", "Recover original source evidence."],
+            env, workspace, 40,
+        )
+        assert code == 0 and not expired and not script.requests, (output, error)
+        preview = json.loads(output.splitlines()[-1])["result"]
+        assert preview["offload_file_feedback"] and "read_saved_text" in preview["tools"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-c", cut, *args, "--record-turn", "--trace-context", "--trace-file", str(opening_trace),
+                             "-p", "Recover original source evidence."],
+            env, workspace, 40,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == source_reads, (output, error, script.failures)
+        opening_offloads = [row for row in map(json.loads, output.splitlines()) if row["type"] == "context.feedback_offloaded"]
+        assert len(opening_offloads) == source_reads
+        offload = opening_offloads[-1]
+        assert offload["file_results"] == 1 and offload["projected_bytes"] < 1000
+        profile.write_text(base)
+        source.write_text(changed)
+        code, expired, output, error = fixture.invoke(
+            entry, [*args, "--resume-turn", offload["turn_id"], "--trace-context", "--trace-file", str(resumed_trace)],
+            env, workspace, 40,
+        )
+        assert code == 0 and not expired and len(script.requests) == source_reads + 2 + repeated, (
+            output, error, script.failures,
+        )
+        frames = list(map(json.loads, output.splitlines()))
+        [replayed] = [row for row in frames if row["type"] == "context.feedback_offloaded" and row["at"] == offload["at"]]
+        assert replayed["replayed"] and replayed["projected_bytes"] == offload["projected_bytes"]
+        assert frames[-1]["result"]["response"] == "Recovered original source evidence."
+        assert source.read_text() == changed
+
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        turn = CodingReceipts(journal, str(workspace), offload["turn_id"])
+        turn.load()
+        admitted = turn.opened["offload_file_feedback"]
+        assert type(admitted) is type(policy) and admitted == policy
+        [page] = turn.saved_text_pages.values()
+        assert page["feedback_offload_sequence"] == offload["at"]
+        assert page["source_result_sequence"] == turn.result_sequences[
+            turn.call_key(source_reads - 1, "repeat" if repeated else "source")
+        ]
+        if repeated:
+            projection = json.loads(turn.offloaded_feedback[source_reads]["feedback"]["repeat"])
+            assert projection["unchanged_since_result"] == turn.result_sequences[turn.call_key(0, "source")]
+        inventory = read_tool_inventory(journal, str(workspace), turn.id)
+        attempt, = [row["sequence"] for row in inventory["attempts"] if row["step"] == source_reads]
+        view = read_tool_inventory(journal, str(workspace), turn.id, attempt)
+        execution = view["tool_execution"]
+        assert execution["calls"][0]["saved_text_page"] == page
+        assert valid_tool_execution(execution, proposal=view["outcome_sequence"], through=view["through_seq"])
+        code, expired, output, error = fixture.invoke(
+            entry, [*flags[:2], "turn", "usage", turn.id, "--json"], env, workspace, 20,
+        )
+        assert code == 0 and not expired, (output, error)
+        usage = json.loads(output)
+        all_offloads = opening_offloads + [row for row in frames if row["type"] == "context.feedback_offloaded"
+                                          and not row["replayed"]]
+        assert usage["file_feedback_offload"]["saved_bytes"] == sum(
+            row["original_bytes"] - row["projected_bytes"] for row in all_offloads
+        )
+        assert usage["file_feedback_offload"].get("unchanged_results", 0) == int(repeated)
+        assert replayed.get("unchanged_file_results", 0) == int(repeated)
+        assert ("1 unchanged reread" in json.dumps(usage["rows"])) is repeated
+        assert "shell_feedback_offload" not in usage
+
+        timeline = inspect_timeline([opening_trace, resumed_trace], journal=journal, workspace=str(workspace))
+        events = {row["sequence"]: row for row in timeline["events"]}
+        assert events[offload["at"]]["feedback_offload"] == {key: offload[key] for key in (
+            "original_bytes", "projected_bytes", "projected_results", "file_results", "shell_results",
+        )} | ({"unchanged_file_results": 1} if repeated else {})
+        assert events[page["result_sequence"]]["saved_text_page"] == page
+        prepared = [item for event in timeline["events"] for observed in event.get("observed_in", ())
+                    for route in observed.get("routes", ())
+                    for item in route.get("prepared_feedback", {}).get("selection", ())]
+        file_feedback = next(item for item in prepared if item["result_sequence"] == page["source_result_sequence"])
+        assert (file_feedback["status"], file_feedback["projection_kind"], file_feedback["projection_bytes"]) == (
+            "matched", "file_offload", offload["projected_bytes"],
+        )
+        recovered_range = next(item for item in prepared if item["result_sequence"] == page["result_sequence"])
+        assert recovered_range["status"] == "matched" and recovered_range["saved_text_page"] == page
+        text = format_timeline(timeline)
+        assert "File feedback offloaded" in text and "Historical bytes" in text
+
+        watched = []
+        watch_turn(journal, str(workspace), turn.id, watched.append, after=offload["at"] - 1, once=True)
+        by_sequence = {row["sequence"]: row for row in watched if row["type"] == "receipt"}
+        assert "1 file result" in format_watch_record(by_sequence[offload["at"]])
+        assert ("1 unchanged reread" in format_watch_record(by_sequence[offload["at"]])) is repeated
+        read = by_sequence[page["result_sequence"]]
+        assert read["events"][0]["saved_text_page"] == page and "Historical bytes" in format_watch_record(read)
+        assert all(private not in json.dumps([timeline, watched]) for private in ("source.txt", "ORIGINAL-MIDDLE", "CHANGED"))
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["direct", "foreground"])
+def test_compiler_location_survives_clipped_output_and_restart(tmp_path, managed):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    compiler = shutil.which("g++")
+    if not entry.is_file() or not compiler:
+        pytest.skip("Requires the installed Wairu NEXT entry point and g++")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "engine.cpp").write_text("int score() {\n    return unopened_position;\n}\n")
+    command = f"{shlex.quote(compiler)} -std=c++20 -fsyntax-only -fdiagnostics-color=never engine.cpp"
+    build = {"command": command, "output_tail_lines": 1}
+    verifier = f"{command} -Wall"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            request = len(self.requests)
+            if request == 1:
+                return "build", "run_command", build
+            if request == 2:
+                _, feedback = fixture.native_feedback(messages, "build")
+                header, preview = feedback[1].split("--- stderr ---", 1)
+                assert "Exit code: 1" in header
+                assert "engine.cpp:2:12" in header and "read_file_lines" in header
+                assert "engine.cpp:2:12" not in preview
+                return "inspect", "read_file_lines", {"path": "engine.cpp", "offset": 2, "limit": 1}
+            if request == 3:
+                _, feedback = fixture.native_feedback(messages, "inspect")
+                assert "return unopened_position;" in feedback[1]
+                return "edit", "edit_file", {
+                    "path": "engine.cpp", "edits": [{"old": "return unopened_position;", "new": "return 0;"}],
+                }
+            if request == 4:
+                return "verify", "run_command", {**build, "command": verifier}
+            assert request == 5
+            _, feedback = fixture.native_feedback(messages, "verify")
+            assert "Exit code: 0" in feedback[1] and "Compiler error locations" not in feedback[1]
+            return "The corrected source compiles."
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add_call
+async def after_result(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and step == 0 and body.get('executed'):
+        os.kill(os.getpid(), signal.SIGKILL)
+CodingReceipts.add_call = after_result
+next_main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"')
+                           .replace('[providers.deepseek]', '[providers.openrouter]') +
+                           ("\n[wairu.plugins.shell]\nmanaged_foreground=true\n" if managed else ""))
+        common = [*flags[:2], "--output-format", "jsonl", "--engine", "lite", "--model", f"openrouter:{fixture.MODEL}",
+                  "--allowed-tools", "run_command,edit_file,read_file_lines"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-c", cut, *common, "--record-turn", "--require-check", verifier,
+                             "--check-tail-lines", "1", "-p", "Find and repair the compiler error."], env, workspace, 45,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (output, error, script.failures)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        [record] = turn.results.values()
+        result = record["result"]
+        assert result["result"]["compiler_locations"] == [{"path": "engine.cpp", "line": 2, "column": 12}]
+        assert ("job_id" in result["result"]) is managed
+        artifact_id = result["output_artifacts"]["stderr"]["artifact_id"]
+        (turn.output_directory / (artifact_id.replace("-", "") + ".bin")).rename(tmp_path / artifact_id)
+        code, expired, output, error = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 60)
+        assert code == 0 and not expired and not script.failures and len(script.requests) == 5, (output, error, script.failures)
+        result = json.loads(output.splitlines()[-1])["result"]
+        assert result["required_check"]["status"] == "passed"
+        assert (workspace / "engine.cpp").read_text() == "int score() {\n    return 0;\n}\n"
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["failed-test", "collection-import"])
+def test_saved_pytest_failure_repairs_the_required_check_after_restart(tmp_path, managed):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    test_file = workspace / "test_repetition.py"
+    test_file.write_text(
+        "from chess_rules import REPETITIONS\n\ndef test_automatic_draw():\n    assert REPETITIONS == 5\n"
+    )
+    module = workspace / "chess_rules.py"
+    if not managed:
+        module.write_text("REPETITIONS = 4\n")
+    node = "test_repetition.py" + ("" if managed else "::test_automatic_draw")
+    command = shlex.join([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider"])
+    check = {"command": command, "output_tail_lines": 1}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            if request == 1:
+                return "check", "run_command", check
+            if request == 2:
+                _, feedback = fixture.native_feedback(body["messages"], "check")
+                header, preview = feedback[1].split("--- stdout ---", 1)
+                assert node in header and node not in preview
+                if managed:
+                    assert "Missing Python imports: chess_rules" in header
+                    assert "Check the verifier's interpreter" in json.dumps(body["messages"])
+                    return "repair", "write_file", {"path": module.name, "content": "REPETITIONS = 5\n"}
+                return "repair", "edit_file", {
+                    "path": module.name, "edits": [{"old": "REPETITIONS = 4", "new": "REPETITIONS = 5"}],
+                }
+            if request == 3:
+                return "verify", "run_command", check
+            assert request == 4
+            _, feedback = fixture.native_feedback(body["messages"], "verify")
+            assert "Exit code: 0" in feedback[1] and "Pytest failures" not in feedback[1]
+            return "The repetition test passed."
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add_call
+async def after_result(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and step == 0 and body.get('executed'):
+        os.kill(os.getpid(), signal.SIGKILL)
+CodingReceipts.add_call = after_result
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + ("\n[wairu.plugins.shell]\nmanaged_foreground=true\n" if managed else ""))
+        common = [*flags[:2], "--output-format", "jsonl", "--model", f"deepseek:{fixture.MODEL}",
+                  "--allowed-tools", "run_command,edit_file,write_file"]
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", cut, *common, "--record-turn", "--require-check", command,
+                             "--check-tail-lines", "1", "-p", "Repair the failure reported by the required check."],
+            env, workspace, 45,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (stdout, stderr, script.failures)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        [record] = turn.results.values()
+        result = record["result"]
+        details = result["result"]["pytest_failure_details"]
+        [failure] = details["failures"]
+        assert failure["test"] == node and failure["state"] == ("error" if managed else "failed")
+        assert details["missing_imports"] == (["chess_rules"] if managed else [])
+        artifact = result["output_artifacts"]["stdout"]["artifact_id"]
+        (turn.output_directory / (artifact.replace("-", "") + ".bin")).rename(tmp_path / artifact)
+        code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 65)
+        assert code == 0 and not expired and not script.failures and len(script.requests) == 4, (stdout, stderr, script.failures)
+        assert json.loads(stdout.splitlines()[-1])["result"]["required_check"]["status"] == "passed"
+        assert module.read_text() == "REPETITIONS = 5\n"
+
+
+def test_verifier_only_shell_leaves_the_last_ordinary_round_for_repair(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("broken\n")
+    (workspace / "gate.py").write_text(
+        "from pathlib import Path\n"
+        "with Path('checks').open('a') as log: log.write('called\\n')\n"
+        "assert Path('answer.txt').read_text() == 'fixed\\n', 'answer is still broken'\n"
+    )
+    command = shlex.join([sys.executable, "-B", "gate.py"])
+    probe = shlex.join([sys.executable, "-B", "-c", "from pathlib import Path; Path('unauthorized').touch()"])
+    check = {"command": command, "timeout": 30, "output_tail_lines": 1}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            tools = {tool["function"]["name"]: tool["function"] for tool in body.get("tools", [])}
+            if request <= 4:
+                schema = tools["run_command"]["parameters"]
+                assert set(schema["required"]) == set(check)
+                assert {name: prop["enum"][0] for name, prop in schema["properties"].items()} == check
+                assert schema["additionalProperties"] is False
+            if request == 1:
+                return "outside", "run_command", {"command": probe}
+            if request == 2:
+                assert "Tool round rejected" in json.dumps(body["messages"]) or "invalid" in json.dumps(body["messages"])
+                return "failed-check", "run_command", check
+            if request == 3:
+                assert "edit_file" in tools
+                assert "The required check failed on the current candidate" in json.dumps(body["messages"])
+                assert "One ordinary tool round remains" in json.dumps(body["messages"])
+                _, feedback = fixture.native_feedback(body["messages"], "failed-check")
+                assert "answer is still broken" in feedback[1]
+                return "repair", "edit_file", {
+                    "path": "answer.txt", "edits": [{"old": "broken", "new": "fixed"}],
+                }
+            if request == 4:
+                assert set(tools) == {"run_command"}
+                return "passing-check", "run_command", check
+            assert request == 5 and not tools
+            return "Verified the repair."
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add_call
+async def after_result(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and wire_id == 'failed-check':
+        os.kill(os.getpid(), signal.SIGKILL)
+CodingReceipts.add_call = after_result
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        original = profile.read_text() + "finish_after_check=true\nverifier_only_run_command=true\n"
+        profile.write_text(original)
+        common = [*flags[:2], "--output-format", "jsonl", "--model", f"deepseek:{fixture.MODEL}",
+                  "--allowed-tools", "run_command,edit_file"]
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", cut, *common, "--record-turn", "--require-check", command, "--reserve-check-round",
+                             "--check-tail-lines", "1", "--check-timeout", "30", "--max-tool-rounds", "4",
+                             "-p", "Repair the candidate and verify it."], env, workspace, 55,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 2, (stdout, stderr, script.failures)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        assert turn.opened["verifier_only_run_command"] is True
+        assert turn.steps[0]["tool_rejection"]["repair"] and not turn.steps[0]["calls"]
+        assert list(turn.effects) == [turn.call_key(1, "failed-check")]
+        assert (workspace / "checks").read_text() == "called\n"
+        profile.write_text(original.replace("verifier_only_run_command=true", "verifier_only_run_command=false"))
+        code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 65)
+        assert code == 0 and not expired and not script.failures and len(script.requests) == 5, (stdout, stderr, script.failures)
+        result = json.loads(stdout.splitlines()[-1])["result"]["required_check"]
+        assert result["status"] == "passed" and result["verifier_only_run_command"] is True
+        assert (workspace / "checks").read_text() == "called\n" * 2 and not (workspace / "unauthorized").exists()
+
+
+@pytest.mark.parametrize("policy", ["HOST_TOOL_VALIDATION_POLICY", "SYMBOL_SUGGESTION_POLICY", "VERIFIER_ONLY_SHELL_POLICY"],
+                         ids=["range-outcomes", "suggestions-only", "previous-policy"])
+def test_missing_symbol_recovers_its_exact_candidate_and_revision(tmp_path, policy):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.tool_inventory_receipts import read_tool_receipt
+    from wairu.sessions.turn_usage import read_turn_usage
+
+    legacy = policy == "VERIFIER_ONLY_SHELL_POLICY"
+    classifies_ranges = policy == "HOST_TOOL_VALIDATION_POLICY"
+    pytest.importorskip("tree_sitter_cpp")
+    pytest.importorskip("semantiscan.analysis.symbol_suggestions")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "engine.cpp"
+    source.write_text("namespace chess { class Position { public: int make(int value) const; };\n"
+                      "int Position::make(int value) const { return value + 1; }\n"
+                      "struct Game { int make_move(int value) { return value; } }; }\n")
+    query = {"path": source.name, "symbol": "Position::make_move"}
+    selector = "chess::Position::make(int value) const"
+    exact = {**query, "symbol": selector}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            if request == 1:
+                return "lookup", "read_file_ranges", {"ranges": [query]}
+            if request == 2:
+                _, feedback = fixture.native_feedback(body["messages"], "lookup")
+                [result] = json.loads(feedback[1])["results"]
+                assert result["code"] == "symbol_not_found"
+                if legacy:
+                    assert set(result) == {"error", "code"}
+                    return "The exact spelling was absent."
+                [hint] = result["suggestions"]
+                assert hint == {"selector": selector, "qualified_name": "chess::Position::make", "start_line": 2, "end_line": 2}
+                assert "expected_revision" in result["guidance"]
+                return "stale", "read_file_ranges", {"ranges": [
+                    {**exact, "expected_revision": result["revision"]}, {"path": source.name, "offset": 2, "limit": 1},
+                ]}
+            if request == 3:
+                _, feedback = fixture.native_feedback(body["messages"], "stale")
+                error, page = json.loads(feedback[1])["results"]
+                assert "revision changed" in error["error"] and "lines" not in error
+                assert "value + 1" in page["lines"][0]
+                return "current", "read_file_ranges", {"ranges": [exact]}
+            assert request == 4
+            _, feedback = fixture.native_feedback(body["messages"], "current")
+            [result] = json.loads(feedback[1])["results"]
+            assert result["symbol"]["selector"] == selector and "value + 1" in result["lines"][0]
+            return "Opened the current declaration."
+
+    cut = """
+import os
+import signal
+from wairu.cli.commands import print_cmd
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions import tool_outcomes
+print_cmd.HOST_TOOL_VALIDATION_POLICY = getattr(tool_outcomes, os.environ['RANGE_READ_TEST_POLICY'])
+original = CodingReceipts.add_call
+async def after_result(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and wire_id == 'lookup':
+        os.kill(os.getpid(), signal.SIGKILL)
+CodingReceipts.add_call = after_result
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["RANGE_READ_TEST_POLICY"] = policy
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + "\n[wairu.plugins.files]\nbatch_reads=true\n")
+        common = [*flags[:2], "--output-format", "jsonl", "--model", f"deepseek:{fixture.MODEL}",
+                  "--allowed-tools", "read_file_ranges"]
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", cut, *common, "--record-turn", "-p", "Find the position move implementation."],
+            env, workspace, 45,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (stdout, stderr, script.failures)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        key = turn.call_key(0, "lookup")
+        save = turn.result_sequences[key]
+        assert ("suggestions" in turn.results[key]["result"]["result"]["results"][0]) is not legacy
+        with source.open("a") as output:
+            output.write("// New source revision after the process cut.\n")
+        code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 65)
+        assert code == 0 and not expired and not script.failures and len(script.requests) == (2 if legacy else 4), (
+            stdout, stderr, script.failures,
+        )
+        turn.load()
+        assert turn.result_sequences[key] == save
+        frames = [json.loads(line) for line in stdout.splitlines()]
+        calls = frames[-1]["result"]["tool_calls"]
+        [lookup] = [row for row in frames if row["type"] == "tool.settled" and row["call_id"] == "lookup"]
+        if classifies_ranges:
+            assert lookup["ok"] is False and lookup["source_ranges"] == {"succeeded": 0, "failed": 1}
+            assert [(row["ok"], row["source_ranges"]) for row in calls] == [
+                (False, {"succeeded": 0, "failed": 1}), (True, {"succeeded": 1, "failed": 1}),
+                (True, {"succeeded": 1, "failed": 0}),
+            ]
+            read = read_tool_receipt(journal, str(workspace), save, turn_id=turn.id)
+            assert read["state"] == "failed" and read["source_ranges"] == lookup["source_ranges"]
+            counts = read_turn_usage(journal, str(workspace), turn.id)["tool_activity"]
+            assert counts["by_tool"]["read_file_ranges"] == {"failed": 1, "succeeded": 2}
+            assert counts["local_reads"]["batch_ranges"] == {"failed": 2, "succeeded": 2}
+        else:
+            assert lookup["ok"] is True and "source_ranges" not in lookup
+            assert all(row["ok"] and "source_ranges" not in row for row in calls)
+
+
+def test_inherited_saved_text_eviction_preserves_plain_quotes_and_removes_empty_pointers():
+    from wairu.sessions.handoff_summary import json_line
+    from wairu.sessions.saved_text_reads import saved_text_prefix
+
+    kept = {"source": "kept", "saved_text": "1" * 32}
+    evicted = {"source": "evicted", "saved_text": "2" * 32}
+    pointer = {"source": "pointer", "saved_text": "3" * 32}
+    detail = {"role": "tool", "result_for": "native", "head": 'Historical text containing literal "saved_text"'}
+    # The inherited ref is valid for exactly one occurrence.
+    foreign = {"source": "other-turn", "saved_text": kept["saved_text"], **detail}
+    prefix = "Previous history.\n" + "\n".join(map(json_line, [kept, {**evicted, **detail}, pointer, foreign])) + "\n\n"
+    retained = saved_text_prefix(prefix, {kept["source"]: kept["saved_text"]})
+    expected = [kept, {"source": "evicted", **detail}, {"source": "other-turn", **detail}]
+    assert retained == "Previous history.\n" + "\n".join(map(json_line, expected)) + "\n\n"
+
+
+def test_legacy_saved_text_roster_requires_the_exact_inherited_prefix():
+    from wairu.sessions.saved_text_reads import MAX_SAVED_TEXT_READS, inherited_saved_text_roster
+
+    earlier = {"source": "original-result", "ref": "1" * 32}
+    added = {"source": "later-result", "ref": "2" * 32}
+    previous = {"source_ids": ["original-result"], "text": "Earlier rendering", "saved_text_reads": [earlier]}
+    cut = {"source_ids": ["original-result", "later-result"], "text": "Earlier rendering\n\nLater rendering",
+           "saved_text_reads": [added]}
+    assert inherited_saved_text_roster(previous, cut) == [earlier, added]
+    assert cut["saved_text_reads"] == [added]
+
+    for mismatched in (
+        {"text": "Different rendering\n\nLater rendering"},
+        {"source_ids": ["unrelated-result", "later-result"]},
+        {"saved_text_reads": [earlier, added]},
+        {"saved_text_reads": [added] * MAX_SAVED_TEXT_READS},
+    ):
+        assert inherited_saved_text_roster(previous, {**cut, **mismatched}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["context.headless_compacted", "context.interactive_compacted", "context.worker_compacted"])
+async def test_invalid_rolling_cut_is_rejected_before_journaling(tmp_path, kind):
+    from wairu.sessions.coding_receipts import CodingReceipts, RejectedRollingCut
+    from wairu.sessions.journal import SessionJournal
+
+    turn = CodingReceipts(SessionJournal(tmp_path / "journal"), str(tmp_path))
+    if kind == "context.worker_compacted":
+        turn.stream_category = "swarm-turn"
+    turn.record = AsyncMock()
+    with pytest.raises(RejectedRollingCut, match="Invalid rolling context compaction receipt"):
+        await turn.add(kind, "2", step=2)
+    turn.record.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("reopen", "reader"), [
+    (False, "read_file"), (True, "read_file"), (True, "read_file_lines"),
+    (True, "read_file_ranges"),
+], ids=["live-only", "whole-file", "numbered-page", "batch-pages"])
+def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader):
+    from benchmarks import replacement as fixture
+    from benchmarks.chess_observations import report_trial
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.saved_text_reads import SavedTextReader
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory, valid_tool_execution
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    middle = "ORIGINAL-MIDDLE"
+    original = "archived page " * 340 + middle + "-κ" + " archived page" * 330
+    batched = reader == "read_file_ranges"
+    if batched:
+        original = "archived page " * 130 + middle + "-κ" + " archived page" * 130
+        (workspace / "notes.txt").write_text("Old notes from the second workspace file. " * 91)
+    (workspace / "evidence.txt").write_text(original)
+    (workspace / "task-state.txt").write_text("The historical field is in the middle.\n")
+    task = "Read the evidence and locate the recorded middle field. Check whether the working copy changed."
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+mode = MODE
+original = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    if mode == 'before' and kind == 'context.headless_compacted':
+        os._exit(72)
+    await original(self, kind, *args, **kwargs)
+    if mode == 'after' and kind == 'context.headless_compacted':
+        os._exit(73)
+    if mode == 'range' and kind == 'tool.result' and kwargs['result']['call_id'] == 'historical-range':
+        os._exit(74)
+
+CodingReceipts.add = stop
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.selector = self.archived = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            if current := fixture.native_feedback(messages, "current-lines"):
+                assert "CHANGED-WORKING-COPY" in current[-1][1]
+                return "Compared the recorded and current evidence."
+            if historic := fixture.native_feedback(messages, "historical-range"):
+                page = json.loads(historic[-1][1])
+                expected = self.archived.encode()[self.offset:self.offset + 160]
+                assert page["data"].encode() == expected and middle in page["data"]
+                assert page["scope"] == f"historical {reader} feedback"
+                assert page["ref"] == self.selector and page["next_offset"] == self.offset + 160
+                return "current-lines", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+            if current := fixture.native_feedback(messages, "fresh-read"):
+                assert "CHANGED-WORKING-COPY" in current[-1][1] and middle not in current[-1][1]
+                return "Compared the recorded and current evidence."
+            if invalid := fixture.native_feedback(messages, "foreign-ref"):
+                assert invalid[-1][1].startswith("Error:") and middle not in invalid[-1][1]
+                return "historical-range", "read_saved_text", {"ref": self.selector, "offset": self.offset, "limit": 160}
+            if fixture.native_feedback(messages, "latest-read"):
+                assert not fixture.native_feedback(messages, "original-read")
+                handoff, = [message["content"] for message in messages if message["role"] == "assistant"
+                            and (message.get("content") or "").startswith("Handoff from settled conversation history")]
+                assert middle not in handoff
+                quote, = [row for line in handoff.splitlines() if line.startswith("{")
+                          and (row := json.loads(line)).get("result_for") == "original-read"]
+                if reopen:
+                    self.selector = quote["saved_text"]
+                    names = {tool["function"]["name"] for tool in body["tools"]}
+                    assert "read_saved_text" in names
+                    if reader == "read_file_lines":
+                        original_page = json.loads(self.archived)
+                        assert original_page["lines"] == [f"1|{original}"]
+                        if live_read := quote.get("read_again"):
+                            assert live_read["expected_revision"] == original_page["revision"]
+                    return "foreign-ref", "read_saved_text", {"ref": "0" * 32, "limit": 160}
+                assert "saved_text" not in quote
+                return "fresh-read", "read_file", {"path": "evidence.txt"}
+            if old := fixture.native_feedback(messages, "original-read"):
+                self.archived = old[-1][1]
+                self.offset = self.archived.encode().index(middle.encode()) - 15
+                return "latest-read", "read_file_lines", {"path": "task-state.txt", "limit": 1}
+            arguments = {"ranges": [{"path": "evidence.txt", "limit": 1}, {"path": "notes.txt", "limit": 1}]} if batched else {
+                "path": "evidence.txt",
+            }
+            return "original-read", reader, arguments
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
+                           f'headless_reopen_text_reads={str(reopen).lower()}\n'
+                           + ('\n[wairu.plugins.files]\nbatch_reads=true\n' if batched else ''))
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--max-tool-rounds", "7"]
+
+        def run(arguments, mode=None, expected=0):
+            launch = [str(entry)] if mode is None else [sys.executable, "-B", "-c", crash.replace("MODE", repr(mode))]
+            code, expired, stdout, stderr = fixture.invoke(launch[0], [*launch[1:], *common, *arguments], env, workspace, 40)
+            assert code == expected and not expired, (stderr, script.failures, stdout[-1500:])
+            return [json.loads(line) for line in stdout.splitlines()]
+
+        opened = run(["--record-turn", "-p", task], mode="before", expected=72)
+        assert len(script.requests) == 2 and not any(row["type"] == HEADLESS_COMPACTION_EVENT for row in opened)
+        turn_id = next(row["turn_id"] for row in opened if row["type"] == "turn.opened")
+        resume = ["--resume-turn", turn_id]
+        cut_frames = run(resume, mode="after", expected=73)
+        [cut] = [row for row in cut_frames if row["type"] == HEADLESS_COMPACTION_EVENT]
+        assert cut["step"] == 2 and cut["before_bytes"] > 6500 > cut["after_bytes"]
+        assert cut.get("saved_text_read_count") == (1 if reopen else None)
+        assert len(script.requests) == 2
+        (workspace / "evidence.txt").write_text("CHANGED-WORKING-COPY\n")
+        if batched:
+            (workspace / "notes.txt").write_text("The second file also changed.\n")
+        if reopen:
+            interrupted = run(resume, mode="range", expected=74)
+            assert sum(row["type"] == "tool.settled" and row["name"] == "read_saved_text" for row in interrupted) == 2
+        frames = run(resume)
+    assert frames[-1]["status"] == "ok" and not script.failures
+    assert frames[-1]["result"]["response"] == "Compared the recorded and current evidence."
+    assert len(script.requests) == (6 if reopen else 4)
+
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    turn = CodingReceipts(journal, str(workspace), turn_id)
+    turn.load()
+    summaries = report_trial(tmp_path, workspace, summary=True)
+    assert summaries["tools"][reader] == {"succeeded": 3 if reader == "read_file_lines" else 1 if reopen else 2}
+    assert ("saved_text_recovery" in summaries) is reopen
+    if reopen:
+        assert summaries["tools"]["read_saved_text"] == {"failed": 1, "succeeded": 1}
+        assert summaries["headless_compaction"][0]["saved_text_read_count"] == 1
+        assert middle not in json.dumps(summaries) and script.selector not in json.dumps(summaries)
+        reads = [saved for saved in turn.results.values() if saved["result"]["call_id"] == "historical-range"]
+        assert len(reads) == 1 and reads[0]["executed"]
+        [page] = turn.saved_text_pages.values()
+        assert page == {"context_cut_sequence": cut["at"],
+                        "source_result_sequence": turn.result_sequences[turn.call_key(0, "original-read")],
+                        "result_sequence": turn.result_sequences[turn.call_key(3, "historical-range")],
+                        "start": script.offset, "end": script.offset + 160,
+                        "available_bytes": len(script.archived.encode())}
+        recovery = {"pages": 1, "bytes": 160, "source_results": 1, "recent_pages": [page]}
+        assert summaries["saved_text_recovery"] == recovery
+        inventory = read_tool_inventory(journal, str(workspace), turn_id)
+        attempt, = [row["sequence"] for row in inventory["attempts"] if row["step"] == 3]
+        view = read_tool_inventory(journal, str(workspace), turn_id, attempt)
+        execution = view["tool_execution"]
+        assert execution["calls"][0]["saved_text_page"] == page
+        assert valid_tool_execution(execution, proposal=view["outcome_sequence"], through=view["through_seq"])
+        code, expired, stdout, stderr = fixture.invoke(entry, [*flags[:2], "turn", "usage", turn_id, "--json"],
+                                                        env, workspace, 40)
+        assert code == 0 and not expired, stderr
+        usage = json.loads(stdout)
+        assert usage["tool_activity"]["saved_text_recovery"] == recovery
+        assert {"metric": "Historical text recovered", "value": "1 page · 160 bytes · 1 source result"} in usage["rows"]
+        assert middle.encode() not in stdout and script.selector.encode() not in stdout
+        calls = []
+        sources = ["evidence.txt", "notes.txt"] if batched else ["evidence.txt"]
+        expected_calls = [(reader, source) for source in [None, *sources, *sources]]
+
+        def revoke_before_delivery(name, source):
+            calls.append((name, source))
+            return len(calls) < len(expected_calls)
+
+        with pytest.raises(ValueError, match="access was withdrawn"):
+            asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, script.offset, 160))
+        assert calls == expected_calls
+        if reader == "read_file":
+            unicode_tail = script.archived.encode().index("κ".encode()) + 1
+            byte_page = asyncio.run(SavedTextReader(turn, lambda *_: True).read(script.selector, unicode_tail, 1))
+            assert byte_page["encoding"] == "base64" and byte_page["next_offset"] == unicode_tail + 1
+            assert b64decode(byte_page["data"]) == script.archived.encode()[unicode_tail:unicode_tail + 1]
+
+
+@pytest.mark.parametrize("rolling", [False, True], ids=["first-cut", "after-rolling-cut"])
+def test_headless_context_retry_keeps_archived_reads_and_shell_feedback(tmp_path, rolling):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_ancestry import inspect_ancestry
+    from wairu.sessions.trace_export import export_shareable_trace
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    marker, verdict = "original evidence 42", "LOCAL-VERIFIER-RESULT-42"
+    source = workspace / "archive.txt"
+    source.write_text("archived background\n" * 70 + marker + "\n" + "older background\n" * 70)
+    (workspace / "companion.txt").write_text("companion observation\n")
+    (workspace / "current.txt").write_text("preserve this native result\n")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'with Path("calls").open("a") as record: record.write("once\\n")\n'
+        f'print("archive " * 480 + {verdict!r} + " tail" * 480)\n'
+    )
+    command = shlex.join([sys.executable, "verify.py"])
+    task = "Run the verifier and use the archived and current sources to report its result."
+
+    def quotes(messages):
+        return {row["result_for"]: row for msg in messages if msg["role"] == "assistant"
+                for line in (msg.get("content") or "").splitlines() if line.startswith("{")
+                and "result_for" in (row := json.loads(line))}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests) - 1
+            messages = body["messages"]
+            if step == 0:
+                return "verify", "run_command", {"command": command}
+            if step == 1:
+                self.shell = fixture.native_feedback(messages, "verify")[-1][1].encode()
+                self.offset = self.shell.index(verdict.encode())
+                return "archive", "read_file_ranges", {"ranges": [{"path": "archive.txt", "limit": 141},
+                                                                 {"path": "companion.txt", "limit": 1}]}
+            if step == 2:
+                self.archive = fixture.native_feedback(messages, "archive")[-1][1].encode()
+                self.archive_offset = self.archive.index(marker.encode())
+                return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
+            if step == 3:
+                self.active = fixture.native_feedback(messages, "current")
+                assert self.active
+                if rolling:
+                    assert "saved_command" in quotes(messages)["verify"] and "saved_text" in quotes(messages)["archive"]
+                return fixture.HttpFailure(400, {
+                    "type": "BadRequestError", "param": "input_tokens", "code": 400,
+                    "message": "This model's maximum context length is 6144 tokens. However, your prompt contains "
+                               "6145 input tokens, which exceeds this limit even without any output tokens.",
+                })
+            if step == 4:
+                rejected = self.requests[3]["body"]["messages"]
+                self.before, self.after = (len(json.dumps(value).encode()) for value in (rejected, messages))
+                assert self.after < self.before
+                assert fixture.native_feedback(messages, "current") == self.active
+                rows = quotes(messages)
+                self.text_ref = rows["archive"]["saved_text"]
+                self.shell_ref = rows["verify"]["saved_command"]
+                assert not rolling or self.text_ref == quotes(rejected)["archive"]["saved_text"]
+                return "saved-shell", "read_saved_command", {"ref": self.shell_ref, "part": "feedback", "offset": self.offset, "limit": 64}
+            if step == 5:
+                page = json.loads(fixture.native_feedback(messages, "saved-shell")[-1][1])
+                assert page["data"].startswith(verdict) and page["data"].encode() == self.shell[page["start"]:page["end"]]
+                return "saved-source", "read_saved_text", {"ref": self.text_ref, "offset": self.archive_offset, "limit": 128}
+            assert step == 6
+            page = json.loads(fixture.native_feedback(messages, "saved-source")[-1][1])
+            assert page["data"].startswith(marker) and page["data"].encode() == self.archive[page["start"]:page["end"]]
+            return "Verified both historical results from the saved retry."
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.retry.prepared':
+        os._exit(74)
+
+CodingReceipts.add = stop
+main()
+"""
+    script = Script()
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        watermark = 7600 if rolling else 64000
+        with profile.open("a") as settings:
+            settings.write('\n[providers.retry-vllm]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\nfallback_context_length=32768\n'
+                           '\n[wairu.plugins.files]\nbatch_reads=true\n'
+                           '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=2\n'
+                           f'headless_threshold_bytes={watermark}\nheadless_reopen_text_reads=true\nheadless_reopen_shell_commands=true\n')
+        tools = "run_command,read_file_lines,read_file_ranges,read_saved_command,read_saved_text"
+        common = [*flags[:2], "--engine", "lite", "--provider", "retry-vllm", "--model", fixture.MODEL,
+                  "--allowed-tools", tools, "--output-format", "jsonl"]
+        stopped = fixture.invoke(sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 70)
+        assert stopped[:2] == (74, False) and len(script.requests) == 4, (stopped[2:], script.failures, len(script.requests))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        source.write_text("different working copy\n")
+        (workspace / "companion.txt").write_text("different companion\n")
+        profile.write_text(profile.read_text().split("\n[wairu.compaction]\n", 1)[0])
+        trace_file = tmp_path / "resumed.jsonl"
+        code, expired, output, error = fixture.invoke(
+            entry, [*common, "--resume-turn", turn["id"], "--trace-context", "--trace-file", str(trace_file)], env, workspace, 70,
+        )
+        assert code == 0 and not expired and not script.failures and len(script.requests) == 7, (error, script.failures)
+        frames = [json.loads(line) for line in output.splitlines()]
+        [projected] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
+        assert projected["saved_text_read_count"] == projected["saved_command_count"] == 1
+        final = frames[-1]
+        assert final["result"]["response"] == "Verified both historical results from the saved retry."
+    assert (workspace / "calls").read_text().splitlines() == ["once"]
+    rows = list(journal.replay(str(workspace), "coding", turn["id"]))
+    [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    cuts = [row for row in rows if row["kind"] == "context.headless_compacted" and row["seq"] < retry["seq"]]
+    assert bool(cuts) == rolling
+    if rolling:
+        assert retry["body"]["handoff"]["source_ids"] == cuts[-1]["body"]["source_ids"]
+    trace = inspect_trace(trace_file, include_context=True)
+    for ordinal in (1, 2, 3):
+        ancestry = inspect_ancestry(trace, str(ordinal))
+        assert ancestry["state"] == "matched_at_adapter_input" and ancestry["history_coverage"] == "complete"
+        assert [(cut["scope"], cut["sequence"], cut["cause"]) for cut in ancestry["cuts"]] == [
+            ("local", retry["seq"], "rejection"),
+            *(("local", cut["seq"], "watermark") for cut in reversed(cuts)),
+        ]
+        assert ancestry["cuts"][0]["source_sequence"] == retry["body"]["rejection_sequence"]
+    assert verdict not in trace_file.read_text()
+    shareable = tmp_path / "shareable.jsonl"
+    export_shareable_trace(trace_file, shareable)
+    assert all(value not in shareable.read_text() for value in (
+        "local_history_ancestry", turn["id"], retry["body"]["handoff"]["source_digest"], verdict,
+    ))
+    [source_entry] = retry["body"]["saved_text_reads"]
+    [shell_entry] = retry["body"]["saved_commands"]
+    receipts = CodingReceipts(journal, str(workspace), turn["id"])
+    receipts.load()
+    [page] = receipts.saved_text_pages.values()
+    assert page["context_retry_sequence"] == retry["seq"] and page["source_result_sequence"] == source_entry["receipt"]
+    results = [row["body"]["result"]["tool_name"] for row in rows if row["kind"] == "tool.result"]
+    assert results == ["run_command", "read_file_ranges", "read_file_lines", "read_saved_command", "read_saved_text"]
+    assert shell_entry["receipt"] == receipts.result_sequences[receipts.call_key(0, "verify")]
+    (tmp_path / "retry-measurements.json").write_text(json.dumps({
+        "rolling": rolling, "before_bytes": script.before, "after_bytes": script.after,
+        "provider_requests": len(script.requests), "shell_runs": 1,
+        "matched_trace_attempts": 3, "ancestry_cuts": len(ancestry["cuts"]),
+    }))
+
+
+@pytest.mark.parametrize("watermark", ["tokens", "bytes", "both", "keep-recent"])
+def test_headless_compaction_tracks_reasoning_replay_without_losing_the_verifier(tmp_path, monkeypatch, watermark):
+    from benchmarks import replacement as fixture
+    from benchmarks.chess_observations import report_trial
+    from wairu.cli.turn_watch import format_watch_record
+    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("An earlier numbered result.\n")
+    task = "Read the evidence and run the required verifier exactly once before finishing."
+    verifier = "echo once >> verifier.calls; echo confirmed-verification"
+    reasoning = "Earlier model reasoning detail. " * 950
+    byte_pressure = watermark in ("bytes", "both")
+    retained_suffix = watermark == "keep-recent"
+    interrupted = byte_pressure or retained_suffix
+    old_completion = fixture.completion
+
+    def completion_with_reasoning(body, answer):
+        mime, content = old_completion(body, answer)
+        if isinstance(answer, tuple) and answer[0] == "old-read":
+            detail = [{"type": "reasoning.text", "index": 0, "text": reasoning}]
+            if body.get("stream"):
+                first, rest = content.split("\n\n", 1)
+                reply = json.loads(first.removeprefix("data: "))
+                reply["choices"][0]["delta"]["reasoning_details"] = detail
+                content = "data: " + json.dumps(reply) + "\n\n" + rest
+            else:
+                reply = json.loads(content)
+                reply["choices"][0]["message"]["reasoning_details"] = detail
+                content = json.dumps(reply)
+        return mime, content
+
+    monkeypatch.setattr(fixture, "completion", completion_with_reasoning)
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if check := fixture.native_feedback(messages, "verify"):
+                assert "confirmed-verification" in check[-1][1]
+                saved_read = fixture.native_feedback(messages, "old-read")
+                assert bool(saved_read) is not byte_pressure
+                rendered = json.dumps(messages)
+                assert (reasoning in rendered) is not byte_pressure
+                assert ("Handoff from settled conversation history." in rendered) is byte_pressure
+                assert any(task in (msg.get("content") or "") for msg in messages if msg["role"] == "user")
+                return "Verified."
+            if fixture.native_feedback(messages, "old-read"):
+                assert reasoning in json.dumps(messages)
+                return "verify", "run_command", {"command": verifier}
+            return "old-read", "read_file_lines", {"path": "evidence.txt"}
+
+    script = Script()
+    interrupt_at = HEADLESS_COMPACTION_SKIPPED if retained_suffix else HEADLESS_COMPACTION_EVENT
+    crash = f"""from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+import os
+add = CodingReceipts.add
+async def cut_then_exit(self, kind, *args, **kwargs):
+    await add(self, kind, *args, **kwargs)
+    if kind == {interrupt_at!r}:
+        os._exit(74)
+CodingReceipts.add = cut_then_exit
+main()
+"""
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        config = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"')
+        config = config.replace('[providers.deepseek]', '[providers.openrouter]')
+        config += f'\n[wairu.compaction]\nkeep_recent={16 if retained_suffix else 2}\n'
+        if watermark != "bytes":
+            config += 'headless_threshold_tokens=50000\n'
+        profile.write_text(config + ('headless_threshold_bytes=16000\n' if interrupted else ''))
+        trace = tmp_path / "native.jsonl"
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "run_command"]
+        options = [*common, "--trace-file", str(trace), "--trace-http", "--trace-context"]
+        initial = [sys.executable, "-B", "-c", crash] if interrupted else [str(entry)]
+        code, expired, stdout, stderr = fixture.invoke(
+            initial[0], [*initial[1:], *options, "--record-turn", "--require-check", verifier, "-p", task],
+            env, workspace, 40,
+        )
+        assert not expired and code == (74 if interrupted else 0), (stdout, stderr, script.failures)
+        frames = [json.loads(line) for line in stdout.splitlines()]
+        capture_paths = [trace]
+        cut = next((row for row in frames if row["type"] == HEADLESS_COMPACTION_EVENT), None)
+        if byte_pressure:
+            assert cut["step"] == 2 and cut["before_tokens"] < 50000
+            assert cut.get("watermark_tokens") == (50000 if watermark == "both" else None)
+            assert cut["after_bytes"] < cut["watermark_bytes"] < cut["before_bytes"]
+            assert len(script.requests) == 2 and (workspace / "verifier.calls").read_text() == "once\n"
+        else:
+            assert cut is None
+        if retained_suffix:
+            assert len(script.requests) == 1 and not (workspace / "verifier.calls").exists()
+        if interrupted:
+            [stopped] = [row for row in frames if row["type"] == interrupt_at]
+            profile.write_text(config)
+            later = tmp_path / "resume.jsonl"
+            code, expired, stdout, stderr = fixture.invoke(
+                entry, [*common, "--trace-file", str(later), "--trace-http", "--trace-context", "--resume-turn", stopped["turn_id"]],
+                env, workspace, 40,
+            )
+            assert code == 0 and not expired, (stdout, stderr, script.failures)
+            frames = [json.loads(line) for line in stdout.splitlines()]
+            [replayed] = [row for row in frames if row["type"] == interrupt_at and row.get("replayed")]
+            assert replayed["at"] == stopped["at"]
+            capture_paths.append(later)
+
+    assert frames[-1]["status"] == "ok" and frames[-1]["result"]["response"] == "Verified."
+    assert len(script.requests) == 3 and not script.failures
+    assert (workspace / "verifier.calls").read_text() == "once\n"
+    wire = [exchange["request"]["byte_count"] for capture in capture_paths
+            for attempt in inspect_trace(capture)["provider_attempts"]
+            for exchange in attempt["http"]["exchanges"]]
+    assert len(wire) == 3
+    if not byte_pressure:
+        assert wire[2] > wire[1] > len(reasoning)
+        if retained_suffix:
+            skips = [row for row in frames if row["type"] == HEADLESS_COMPACTION_SKIPPED]
+            assert [(row["step"], row["replayed"]) for row in skips] == [(1, True), (2, False)]
+            assert all(row["outcome"] == "no_eligible_cut" and row["before_bytes"] >= row["watermark_bytes"] for row in skips)
+            summary = report_trial(tmp_path, workspace, summary=True)
+            assert [row["outcome"] for row in summary["headless_compaction_skips"]] == ["no_eligible_cut"] * 2
+            assert "headless_compaction" not in summary
+            watch = format_watch_record({"type": "watch.events", "sequence": skips[0]["at"], "events": skips[:1]})
+            assert "no eligible cut" in watch and "estimated bytes" in watch
+        return
+    assert wire[2] < wire[1] - len(reasoning) / 2
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    timeline = inspect_timeline(capture_paths, journal=journal, workspace=str(workspace))
+    [decision] = [row for row in timeline["events"] if row["kind"] == HEADLESS_COMPACTION_EVENT]
+    assert decision["after_bytes"] == cut["after_bytes"]
+    assert "estimated bytes" in format_watch_record({"type": "watch.events", "sequence": cut["at"], "events": [cut]})
+    assert all(reasoning[:1000] not in path.read_text() for path in capture_paths)
+
+
+async def test_byte_watermark_can_fit_a_long_cut_with_shorter_excerpts():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+    from llmcore.models import ChatSession, Message
+    from wairu.sessions.coding_handoff import _handoff
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    messages = [Message(role="user", content=task)]
+    quote = "Keep the operator instruction verbatim while compacting complete native interactions."
+    for number in range(110):
+        call = _call(f"read-{number}", "run_command", {"command": "echo saved"})
+        messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content="Inspecting the saved output.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content="Settled output. " * 150, tool_call_id=f"read-{number}"),
+        ))
+    last_call = _call("check", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=last_call["tool_calls"])
+    feedback = Message(role="tool", content="verified", tool_call_id="check")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    token_policy = headless_compaction_policy({"headless_threshold_tokens": 1000, "keep_recent": 2})
+    byte_policy = headless_compaction_policy({"headless_threshold_bytes": 10000, "keep_recent": 2})
+    assert await _prepare_cut(session, token_policy, None, task, "Finish.", options) is None
+    cut = await _prepare_cut(session, byte_policy, None, task, "Finish.", options)
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert len(cut["text"].encode()) <= MAX_HANDOFF_BYTES
+    resolved = resolve_history_handoff(session, _handoff(cut))
+    assert resolved.start == 1 and len(session.messages) - resolved.end >= 2
+    preserved = sum(message.role == "user" for message in messages[resolved.start:resolved.end])
+    assert preserved >= 100 and cut["text"].count(quote) == preserved
+    assert latest.id not in cut["source_ids"]
+
+
+@pytest.mark.parametrize(("watermark", "head_size", "fits"), [
+    (7500, 96, True), (6200, 32, True), (5300, 8, True), (1000, 0, False),
+], ids=["rich", "shorter", "minimal", "unreachable-compactest"])
+async def test_byte_watermark_tries_shorter_excerpts_before_sending_an_oversized_cut(watermark, head_size, fits):
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    instruction = "Preserve this exact operator instruction."
+    messages = [Message(role="user", content=task)]
+    for number in range(8):
+        call_id = f"past-{number}"
+        call = _call(call_id, "run_command", {"command": "echo settled"})
+        messages.extend((
+            Message(role="user", content=instruction),
+            Message(role="assistant", content="Inspecting.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content="Saved output. " * 80, tool_call_id=call_id),
+        ))
+    call = _call("current", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=call["tool_calls"])
+    feedback = Message(role="tool", content="Verifier passed.", tool_call_id="current")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    policy = headless_compaction_policy({"headless_threshold_bytes": watermark, "keep_recent": 2})
+
+    cut = await _prepare_cut(session, policy, None, task, "Finish.", options)
+
+    assert cut["before_bytes"] > watermark
+    assert (cut["after_bytes"] < watermark) is fits
+    # Every reduction that still counts as pressure relief was measured before choosing.
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert cut["outcome"] == "compacted"
+    excerpts = [json.loads(line) for line in cut["text"].splitlines() if line.startswith("{")]
+    # Zero-length excerpts may omit the head key entirely.
+    assert [len(row.get("head", "")) for row in excerpts if row["role"] == "tool"] == [head_size] * 7
+    assert [row["text"] for row in excerpts if row["role"] == "user"] == [instruction] * 8
+    assert [row["result_for"] for row in excerpts if row["role"] == "tool"] == [f"past-{n}" for n in range(7)]
+    assert task not in cut["text"] and latest.id not in cut["source_ids"]
+
+
+async def test_byte_watermark_fallback_aliases_repeated_user_text_to_stay_under_the_cap():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.coding_handoff import _handoff
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    quote = "Repeat the operator continuation verbatim. " * 20
+    distinct = "A unique instruction that must keep its own full text."
+    messages = [Message(role="user", content=task)]
+    for number in range(60):
+        call = _call(f"read-{number}", "run_command", {"command": "echo saved"})
+        messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content="Inspecting the saved output.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content="Settled output. " * 20, tool_call_id=f"read-{number}"),
+        ))
+        if number == 30:
+            messages.append(Message(role="user", content=distinct))
+    call = _call("check", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=call["tool_calls"])
+    feedback = Message(role="tool", content="verified", tool_call_id="check")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    policy = headless_compaction_policy({"headless_threshold_bytes": 10000, "keep_recent": 2})
+
+    cut = await _prepare_cut(session, policy, None, task, "Finish.", options)
+
+    assert cut["outcome"] == "compacted"
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert len(cut["text"].encode()) <= MAX_HANDOFF_BYTES
+    quotes = cut["text"].splitlines()
+    rows = [json.loads(line) for line in quotes if line.startswith("{")]
+    assert "same_text_as quotes the exact user text of the named occurrence." in "\n".join(quotes)
+    # The exact original retained history stays in occurrence order.
+    assert cut["source_ids"] == [message.id for message in messages[1:-2]]
+    resolved = resolve_history_handoff(session, _handoff(cut))
+    assert resolved.start == 1 and len(session.messages) - resolved.end >= 2
+    # Only exact earlier user text is reused: one full quote, later occurrences alias
+    # an earlier occurrence, and distinct content is preserved verbatim.
+    user_rows = [row for row in rows if row["role"] == "user"]
+    full = [row for row in user_rows if "text" in row]
+    assert [row["text"] for row in full] == [quote, distinct]
+    full_user_ids = [row["source"] for row in full]
+    earlier = {}
+    for row in user_rows:
+        assert row["source"] not in earlier
+        if "same_text_as" in row:
+            reference = row["same_text_as"]
+            assert reference in earlier and earlier[reference] == quote and reference != row["source"]
+            assert row["source"] not in full_user_ids or row["source"] == full_user_ids[0]
+        else:
+            earlier[row["source"]] = row["text"]
+    assert len([row for row in user_rows if row.get("same_text_as")]) == 59
+    assert all(row.get("same_text_as") == full_user_ids[0] for row in user_rows if row.get("same_text_as"))
+    # Native tool groups keep their original pair order.
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids == [row["result_for"] for row in rows if "result_for" in row]
+    assert call_ids == [f"read-{number}" for number in range(len(call_ids))] and len(call_ids) >= 58
+    for index, row in enumerate(rows):
+        if "calls" in row:
+            assert index + 1 < len(rows) and rows[index + 1].get("result_for") == row["calls"][0]["id"]
+
+
+async def test_byte_watermark_final_fallback_omits_repeated_tool_roles_under_the_cap():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.coding_handoff import _handoff, _literal_extract
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    quote = "Repeat the operator continuation verbatim. " * 20
+    messages = [Message(role="user", content=task)]
+
+    def add_group(number):
+        call = _call(f"read-{number}", "run_command", {"command": "echo saved"})
+        messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content="Inspecting the saved output.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content="Settled output. " * 150, tool_call_id=f"read-{number}"),
+        ))
+
+    def minimal_sizes():
+        # The smallest explicit-role projection no longer fits, while dropping
+        # the repeated "role" on paired tool results still does.
+        sources = messages[1:-2]
+        extract = lambda **extra: _literal_extract(
+            sources, MAX_HANDOFF_BYTES * 8, head_chars=0, tail_chars=0, native_calls=True,
+            alias_repeated_user_text=True, **extra)[0]
+        return len(extract().encode()), len(extract(omit_tool_roles=True).encode())
+
+    for number in range(300):
+        add_group(number)
+        if number >= 2 and minimal_sizes()[0] > MAX_HANDOFF_BYTES:
+            add_group(number + 1)
+            add_group(number + 2)
+            break
+    else:
+        pytest.fail("the fixture never exceeded the handoff cap")
+    alias_bytes, fallback_bytes = minimal_sizes()
+    assert alias_bytes > MAX_HANDOFF_BYTES >= fallback_bytes
+
+    call = _call("check", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=call["tool_calls"])
+    feedback = Message(role="tool", content="verified", tool_call_id="check")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    policy = headless_compaction_policy({"headless_threshold_bytes": 10000, "keep_recent": 2})
+
+    cut = await _prepare_cut(session, policy, None, task, "Finish.", options)
+
+    assert cut["outcome"] == "compacted"
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert len(cut["text"].encode()) <= MAX_HANDOFF_BYTES
+    quotes = cut["text"].splitlines()
+    rows = [json.loads(line) for line in quotes if line.startswith("{")]
+    assert "Native tool-result rows with result_for imply the tool role." in "\n".join(quotes)
+    # The reviewed occurrence prefix and its native tool bindings survive.
+    assert cut["source_ids"] == [message.id for message in messages[1:-2]]
+    resolved = resolve_history_handoff(session, _handoff(cut))
+    assert resolved.start == 1 and len(session.messages) - resolved.end >= 2
+    by_id = {message.id: message for message in messages}
+    for row in rows:
+        if "result_for" in row:
+            assert "role" not in row and by_id[row["source"]].role == "tool"
+        else:
+            assert row["role"] == by_id[row["source"]].role
+    assert any(row["role"] == "user" for row in rows)
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids == [row["result_for"] for row in rows if "result_for" in row]
+    assert call_ids == [f"read-{number}" for number in range(len(call_ids))] and len(call_ids) >= 170
+    for index, row in enumerate(rows):
+        if "calls" in row:
+            assert rows[index + 1].get("result_for") == row["calls"][0]["id"]
+
+
+async def test_byte_watermark_rolling_archive_extends_the_full_interval_under_the_cap():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.coding_handoff import _handoff, _literal_extract
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    quote = "Repeat the operator continuation verbatim. " * 20
+    distinct = "A unique instruction that must keep its own full text."
+    messages = [Message(role="user", content=task)]
+
+    def add_group(number):
+        call = _call(f"read-{number}", "run_command", {"command": f"echo settled-{number}"})
+        messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content=f"Inspecting the saved output {number}.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content=f"Settled output {number}. " * 20, tool_call_id=f"read-{number}"),
+        ))
+
+    def smallest_variant():
+        return len(_literal_extract(
+            messages[1:-2], MAX_HANDOFF_BYTES * 8, head_chars=0, tail_chars=0, native_calls=True,
+            alias_repeated_user_text=True, omit_tool_roles=True)[0].encode())
+
+    for number in range(400):
+        add_group(number)
+        if number == 20:
+            messages.append(Message(role="user", content=distinct))
+        if number >= 2 and smallest_variant() > MAX_HANDOFF_BYTES:
+            add_group(number + 1)
+            add_group(number + 2)
+            break
+    else:
+        pytest.fail("the fixture never exceeded the handoff cap")
+    groups = len(messages) // 3
+    # Every existing literal variant, including the compactest projection,
+    # refuses this long eligible range on size.
+    assert smallest_variant() > MAX_HANDOFF_BYTES
+
+    call = _call("check", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=call["tool_calls"])
+    feedback = Message(role="tool", content="verified", tool_call_id="check")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    policy = headless_compaction_policy({"headless_threshold_bytes": 10000, "keep_recent": 2})
+
+    cut = await _prepare_cut(session, policy, None, task, "Finish.", options)
+
+    assert cut["outcome"] == "compacted"
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert len(cut["text"].encode()) <= MAX_HANDOFF_BYTES
+    # The bounded rendering still binds the same full ordered occurrence
+    # interval, so replay and saved links reopen the original tool results.
+    resolved = resolve_history_handoff(session, _handoff(cut))
+    assert resolved.start == 1 and len(session.messages) - resolved.end >= 2
+    assert cut["source_ids"] == [message.id for message in session.messages[resolved.start:resolved.end]]
+    rows = [json.loads(line) for line in cut["text"].splitlines() if line.startswith("{")]
+    by_id = {message.id: message for message in messages}
+    assert {row["source"] for row in rows} <= set(cut["source_ids"])
+    # Distinct user text survives verbatim alongside the archived exchanges.
+    user_rows = [row for row in rows if row.get("role") == "user"]
+    assert distinct in [row["text"] for row in user_rows]
+    assert quote in [row["text"] for row in user_rows]
+    # Quoted older native exchanges stay complete, not truncated excerpts.
+    tool_rows = [row for row in rows if row.get("result_for")]
+    assert tool_rows and all(row.get("text") == by_id[row["source"]].content for row in tool_rows)
+    # Kept declarations stay paired with their results in original order, and
+    # the rendering drops groups instead of exceeding the cap.
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids and call_ids == [row["result_for"] for row in rows if "result_for" in row]
+    assert len(call_ids) < groups
+    for index, row in enumerate(rows):
+        if "calls" in row:
+            assert rows[index + 1].get("result_for") == row["calls"][0]["id"]
+
+    # A fitting richer variant is untouched: normal excerpts still render it.
+    rich_messages = [Message(role="user", content=task)]
+    for number in range(6):
+        rich_call = _call(f"rich-{number}", "run_command", {"command": "echo rich"})
+        rich_messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content="Inspecting the saved output.", tool_calls=rich_call["tool_calls"]),
+            Message(role="tool", content="Saved output. " * 80, tool_call_id=f"rich-{number}"),
+        ))
+    rich_call = _call("rich-check", "run_command", {"command": "echo verified"})
+    rich_latest = Message(role="assistant", content="", tool_calls=rich_call["tool_calls"])
+    rich_feedback = Message(role="tool", content="verified", tool_call_id="rich-check")
+    rich_session = ChatSession(messages=[*rich_messages, rich_latest])
+    rich_options = {"extra_messages": [rich_latest, rich_feedback]}
+    rich = await _prepare_cut(rich_session, policy, None, task, "Finish.", rich_options)
+    assert rich["outcome"] == "compacted" and rich["after_bytes"] < rich["before_bytes"]
+    rich_rows = [json.loads(line) for line in rich["text"].splitlines() if line.startswith("{")]
+    assert any(row.get("head") for row in rich_rows)
+    assert [row["text"] for row in rich_rows if row.get("role") == "user"] == [quote] * 6
+
+
+def test_rolling_archive_advertises_the_grouped_required_check_selector_and_status():
+    import json as _json
+
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+    from llmcore.models import Message
+
+    from wairu.sessions.coding_handoff import _archive_extract
+
+    task = "Keep the original task."
+    selector = "a" * 32
+    annotation = {"status": "failed", "step": 3, "result_sequence": 9, "exit_code": 2, "timed_out": False}
+    distinct = "A distinct mid-history instruction."
+    messages = [Message(role="user", content=task)]
+
+    def add_group(number, *, command, feedback):
+        call = _call(f"read-{number}", "run_command", {"command": command})
+        messages.extend((
+            Message(role="user", content=f"Inspect batch {number}."),
+            Message(role="assistant", content=f"Reading batch {number}.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content=feedback, tool_call_id=f"read-{number}"),
+        ))
+
+    # Older verifier output far exceeds what can fit beside the selected
+    # recent groups and the protected user text, so it is grouped instead of
+    # rendered as a detailed row.
+    verifier_feedback = "FAILED tests/test_history.py\n" * 4800
+    add_group(0, command="python -m pytest -q", feedback=verifier_feedback)
+    messages.append(Message(role="user", content=distinct))
+    for number in range(1, 5):
+        add_group(number, command=f"echo settled-{number}", feedback="Settled output. " * 2000)
+    call = _call("check", "run_command", {"command": "echo verified"})
+    messages.extend((
+        Message(role="assistant", content="Checking now.", tool_calls=call["tool_calls"]),
+        Message(role="tool", content="verified", tool_call_id="check"),
+    ))
+    refs = {messages[3].id: selector}
+
+    text, quotes = _archive_extract(
+        messages, MAX_HANDOFF_BYTES, native_calls=True, omit_tool_roles=True,
+        alias_repeated_user_text=True, saved_command_refs=refs,
+        required_check=(selector, annotation),
+    )
+    assert len(text.encode()) <= MAX_HANDOFF_BYTES
+    # The grouped verifier result is identified by its exact bound selector and
+    # settled status without simulating any of its recorded output.
+    assert selector in text and "status=failed" in text
+    assert 'read_saved_command with part="feedback"' in text
+    assert "FAILED tests/test_history.py" not in text
+    rows = [_json.loads(line) for line in text.splitlines() if line.startswith("{")]
+    assert all(row.get("text") != verifier_feedback for row in rows)
+    # The grouped verifier exchange still appears as a structured reference row
+    # bound to its exact selector and settled status annotation.
+    [pointer] = [row for row in rows if row.get("saved_command") == selector]
+    assert pointer["result_for"] == "read-0" and pointer["required_check"] == annotation
+    assert all(row.get("result_for") != "read-0" or "saved_command" in row for row in rows)
+    # Distinct user text survives, and the latest native exchange stays rendered
+    # complete, in order, with its feedback.
+    assert distinct in [row["text"] for row in rows if row.get("role") == "user"]
+    tool_rows = [row for row in rows if row.get("result_for") and "saved_command" not in row]
+    assert tool_rows[-1]["result_for"] == "check" and tool_rows[-1]["text"] == "verified"
+    assert all(row.get("text") == message.content for row, message in
+               [(row, next(m for m in messages if m.id == row["source"])) for row in tool_rows])
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids == [row["result_for"] for row in rows
+                        if "result_for" in row and "saved_command" not in row]
+
+    # When the verifier exchange still fits, the row-level annotation binds the
+    # same selector and status directly on the rendered quote.
+    small = [Message(role="user", content=task)]
+    add = small.extend
+    small_call = _call("verify", "run_command", {"command": "python -m pytest -q"})
+    add((
+        Message(role="user", content="Run the verifier."),
+        Message(role="assistant", content="Running the verifier.", tool_calls=small_call["tool_calls"]),
+        Message(role="tool", content="FAILED tests/test_history.py", tool_call_id="verify"),
+    ))
+    fitted, fitted_quotes = _archive_extract(
+        small, MAX_HANDOFF_BYTES, native_calls=True, omit_tool_roles=True,
+        saved_command_refs={small[3].id: selector}, required_check=(selector, annotation),
+    )
+    assert selector in fitted and "status=failed" in fitted
+    [check_row] = [row for row in fitted_quotes if row.get("result_for") == "verify"]
+    assert check_row["required_check"] == annotation and check_row["saved_command"] == selector
+
+
+def _rolling_archive_fixture():
+    """Messages plus retained rosters whose old exchanges exceed the cap."""
+    from llmcore.models import Message
+
+    task = "Keep the original task."
+    check_selector = "d" * 32
+    annotation = {"status": "passed", "step": 11, "result_sequence": 42, "exit_code": 0, "timed_out": False}
+    distinct = "A distinct mid-history instruction."
+    messages = [Message(role="user", content=task)]
+
+    def add_shell(number, *, command, feedback):
+        call = _call(f"shell-{number}", "run_command", {"command": command})
+        messages.extend((
+            Message(role="user", content=f"Inspect batch {number}."),
+            Message(role="assistant", content=f"Reading batch {number}.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content=feedback, tool_call_id=f"shell-{number}"),
+        ))
+
+    def add_file(number, *, path, feedback):
+        call = _call(f"file-{number}", "read_file", {"path": path})
+        messages.extend((
+            Message(role="user", content=f"Read page {number}."),
+            Message(role="assistant", content=f"Reading page {number}.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content=feedback, tool_call_id=f"file-{number}"),
+        ))
+
+    # Old shell and file exchanges far exceed what fits beside the recent
+    # groups, so most of their roster receipts must be archived references.
+    # The oldest shell exchange is the latest required check result: its huge
+    # verifier feedback never fits beside the recent groups.
+    shell_ids, file_ids = [], []
+    for number in range(4):
+        add_shell(number, command=f"echo settled-{number}", feedback="Settled shell output. " * 2000)
+        shell_ids.append(messages[-1].id)
+        add_file(number, path=f"notes-{number}.txt", feedback="Archived page. " * 2000)
+        file_ids.append(messages[-1].id)
+    messages.append(Message(role="user", content=distinct))
+    for number in range(4, 7):
+        add_shell(number, command=f"echo settled-{number}", feedback="Settled shell output. " * 40)
+        shell_ids.append(messages[-1].id)
+        add_file(number, path=f"notes-{number}.txt", feedback="Archived page. " * 40)
+        file_ids.append(messages[-1].id)
+    call = _call("verify-now", "run_command", {"command": "python -m pytest -q"})
+    messages.extend((
+        Message(role="assistant", content="Checking now.", tool_calls=call["tool_calls"]),
+        Message(role="tool", content="passed", tool_call_id="verify-now"),
+    ))
+    # Retained rosters in source order, mirroring saved_command_roster and
+    # match_saved_text_reads: (source, native call binding, selector).
+    command_roster = [(source, f"shell-{number}", f"{chr(98 + number) * 32}")
+                      for number, source in enumerate(shell_ids)]
+    text_roster = [(source, f"file-ref-{number:032}") for number, source in enumerate(file_ids)]
+    command_roster.append((messages[-1].id, "verify-now", "9f" * 16))
+    return {
+        "messages": messages, "distinct": distinct, "annotation": annotation,
+        "command_roster": command_roster, "text_roster": text_roster,
+        "check_selector": command_roster[0][2], "check_source": shell_ids[0],
+        "refs": {source: ref for source, _, ref in command_roster},
+        "text_refs": {source: ref for source, ref in text_roster},
+    }
+
+
+def test_rolling_archive_reference_rows_match_retained_rosters():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    from wairu.sessions.coding_handoff import _archive_extract
+
+    case = _rolling_archive_fixture()
+    text, quotes = _archive_extract(
+        case["messages"], MAX_HANDOFF_BYTES, native_calls=True, omit_tool_roles=True,
+        alias_repeated_user_text=True, saved_command_refs=case["refs"],
+        saved_text_refs=case["text_refs"],
+        required_check=(case["check_selector"], case["annotation"]),
+    )
+    assert len(text.encode()) <= MAX_HANDOFF_BYTES
+    rows = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+    # One-to-one, ordered correspondence with the retained rosters: every
+    # roster entry renders exactly one structured row, in source order, with
+    # the original source ID and its native call binding.
+    shell_rows = [(row["source"], row.get("result_for"), row["saved_command"])
+                  for row in rows if "saved_command" in row]
+    file_rows = [(row["source"], row["saved_text"]) for row in rows if "saved_text" in row]
+    assert shell_rows == case["command_roster"]
+    assert file_rows == case["text_roster"]
+    # The archived verifier receipt keeps the exact settled annotation, with no
+    # manufactured feedback text on the reference row.
+    [check_row] = [row for row in rows if row.get("saved_command") == case["check_selector"]]
+    assert check_row["required_check"] == case["annotation"]
+    assert check_row["source"] == case["check_source"]
+    assert check_row["result_for"] == "shell-0" and "text" not in check_row
+    # Only genuine archive pointer rows lack quoted text: recent detailed
+    # shell exchanges legitimately preserve their settled output verbatim.
+    assert not any("Settled shell output" in str(row.get("text", ""))
+                   for row in rows if "saved_command" in row and "text" not in row)
+    # Distinct user text survives verbatim, and detailed native pairs stay
+    # together in original order.
+    assert case["distinct"] in [row["text"] for row in rows if row.get("role") == "user"]
+    by_id = {message.id: message for message in case["messages"]}
+    detailed = [row for row in rows if row.get("result_for") and "text" in row]
+    assert detailed and all(row["text"] == by_id[row["source"]].content for row in detailed)
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids == [row["result_for"] for row in detailed]
+    for index, row in enumerate(rows):
+        if "calls" in row:
+            assert rows[index + 1].get("result_for") == row["calls"][0]["id"]
+    # The header names the archived verifier selector and its settled status
+    # without simulating any of its recorded output.
+    assert case["check_selector"] in text and "status=passed" in text
+    assert 'read_saved_command with part="feedback"' in text
+
+
+def test_rolling_archive_reserves_reference_bytes_when_budgeting_detailed_groups():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    from wairu.sessions.coding_handoff import _archive_extract
+
+    case = _rolling_archive_fixture()
+    # A tight cap must still render every roster reference: pointer bytes are
+    # reserved before optional detailed groups are selected.
+    tight = 24000
+    text, quotes = _archive_extract(
+        case["messages"], tight, native_calls=True, omit_tool_roles=True,
+        alias_repeated_user_text=True, saved_command_refs=case["refs"],
+        saved_text_refs=case["text_refs"],
+        required_check=(case["check_selector"], case["annotation"]),
+    )
+    assert len(text.encode()) <= tight
+    rows = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+    assert [(row["source"], row.get("result_for"), row["saved_command"])
+            for row in rows if "saved_command" in row] == case["command_roster"]
+    assert [(row["source"], row["saved_text"])
+            for row in rows if "saved_text" in row] == case["text_roster"]
+    assert case["distinct"] in [row["text"] for row in rows if row.get("role") == "user"]
+    # The tighter cap drops detailed exchanges rather than the references, and
+    # the roomier cap still quotes some exchanges in full.
+    loose_text, _ = _archive_extract(
+        case["messages"], MAX_HANDOFF_BYTES, native_calls=True, omit_tool_roles=True,
+        alias_repeated_user_text=True, saved_command_refs=case["refs"],
+        saved_text_refs=case["text_refs"],
+        required_check=(case["check_selector"], case["annotation"]),
+    )
+    loose_rows = [json.loads(line) for line in loose_text.splitlines() if line.startswith("{")]
+    assert sum("calls" in row for row in loose_rows) > sum("calls" in row for row in rows)
+
+
+def _invoke(config, args, *, expected=0):
+    from wairu.cli.main import app
+
+    run = CliRunner().invoke(app, ["--config", str(config), "--output-format", "jsonl", *args])
+    assert run.exit_code == expected, (run.stdout, run.stderr, run.exception)
+    return [json.loads(line) for line in run.stdout.splitlines()]
+
+
+def _call(ident, name, arguments):
+    return {
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": ident, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}],
+    }
+
+
+@pytest.mark.parametrize("routes", ["budgeted"], indirect=True)
+@pytest.mark.parametrize("reader", ["read_file_lines", "read_file_ranges"])
+def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes, reader):
+    config, calls = routes
+    budget = create("0.001")
+    calls.stream_workers = True
+    arguments = {"path": "missing.py"}
+    if reader == "read_file_ranges":
+        config.write_text(config.read_text() + "\n[wairu.plugins.files]\nbatch_reads=true\n")
+        arguments = {"ranges": [arguments]}
+
+    async def reply(wire, _message):
+        feedback = [row for row in wire["messages"] if row["role"] == "tool"]
+        assert len(feedback) < 2, "No model synthesis after a local tool stop"
+        return _call(f"read-{len(feedback)}", reader, arguments)
+
+    calls.scripted_reply = reply
+    frames = _invoke(config, ["--record-turn", "--budget", budget, "--allowed-tools", reader,
+                              "-p", "Read the workspace file."], expected=6)
+    [stop] = [frame for frame in frames if frame["type"] == "tools.stalled"]
+    result = frames[-1]["result"]
+    assert result["local_tool_stop_at"] == stop["at"] and result["tokens_used"] == 22
+    assert result["tokens_used_source"] == "settled_requests"
+    if reader == "read_file_ranges":
+        assert [row["source_ranges"] for row in result["tool_calls"]] == [{"succeeded": 0, "failed": 1}] * 2
+    assert len(calls) == 2
+    spending = _command(["budget", "show", budget, "--attempts"])
+    assert [attempt["state"] for attempt in spending["attempts"]] == ["settled", "settled"]
+
+
+@pytest.mark.parametrize(("routes", "mode", "budgeted"), [
+    ("budgeted", "history", True), ("budgeted", "history_exhausted", True),
+    ("budgeted", "feedback", True), ("unbudgeted", "feedback", False),
+], indirect=["routes"])
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
+def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
+    from llmcore.memory import context_builder
+    from llmcore.memory.manager import MemoryManager
+
+    from benchmarks.chess_observations import report_activity
+
+    config, calls = routes
+    workspace = config.parent
+    history = mode != "feedback"
+    exhausted = mode == "history_exhausted"
+    scoped = not budgeted
+    rules = workspace / "AGENTS.md"
+    rule = "Report the exact verifier output."
+    with config.open("a") as settings:
+        settings.write(
+            '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
+            '[routing.pools.review]\nstrategy="priority"\n'
+            'targets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\n'
+        )
+        if history:
+            settings.write('[wairu.protocol]\nprogram_tools=true\n')
+        if scoped:
+            settings.write('[wairu.project]\nscoped_instructions=true\n')
+            rules.write_text(rule)
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=24000))
+    if budgeted:
+        calls.stream_workers = True
+        calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+    budget = create("0.001") if budgeted else None
+    verifier = workspace / "verifier.py"
+    needle = "BUILD-ERROR-42"
+    match_offset = 6 + 6 * 750
+    report = "noise " * 950 if history else "noise " * 750 + needle + " noise" * 750
+    verifier.write_text(
+        'import sys\n'
+        'from pathlib import Path\n'
+        'with Path("checks").open("a") as record: record.write("once\\n")\n'
+        f'sys.stdout.write("BEGIN\\n" + {report!r} + "END\\n")\n'
+    )
+    (workspace / "answer.py").write_text("value = 42\n")
+    prompt = "Run the local verifier and report its result."
+    rejected_id = "read-target" if history else "verifier"
+    reject = True
+
+    def contains_task(wire):
+        if scoped:
+            messages = json.dumps(wire["messages"])
+            return prompt in messages and rule in messages and "Review every source file." not in messages
+        return any(row["role"] == "user" and row["content"].split("\n\n", 1)[0] == prompt for row in wire["messages"])
+
+    def http_failure(wire):
+        nonlocal reject
+        if reject and any(row.get("tool_call_id") == rejected_id for row in wire["messages"]):
+            reject = False
+            return 400, "context_length_exceeded"
+        return None
+
+    async def reply(wire, _message):
+        feedback = [row for row in wire["messages"] if row.get("role") == "tool"]
+        if not feedback:
+            return _call("verifier", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
+        if history and feedback[-1]["tool_call_id"] == "verifier":
+            return _call("read-target", "read_file_lines", {"path": "answer.py"})
+        if history and feedback[-1]["tool_call_id"] == "read-target":
+            return _call("check", "read_file_lines", {"path": "answer.py"})
+        if mode == "feedback" and feedback[-1]["tool_call_id"] == "verifier":
+            artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", feedback[-1]["content"])[1]
+            assert needle not in feedback[-1]["content"]
+            tool = next(item["function"] for item in wire["tools"] if item["function"]["name"] == "read_tool_output")
+            assert "find" in tool["parameters"]["properties"]
+            return _call("page", "read_tool_output", {"artifact_id": artifact, "find": needle, "limit": len(needle)})
+        if mode == "feedback":
+            page = json.loads(feedback[-1]["content"])
+            assert (page["data"], page["match_start"], page["match_end"]) == (needle, match_offset, match_offset + len(needle))
+        return {"role": "assistant", "content": "Verified the workspace."}
+
+    calls.http_failure = http_failure
+    calls.scripted_reply = reply
+    flags = ["--record-turn", "--allowed-tools", "run_command,read_file_lines,read_tool_output", "-p", prompt]
+    if budget:
+        flags += ["--budget", budget]
+    else:
+        flags += ["--model", "deepseek:deepseek-fixture"]
+    if history:
+        flags += ["--pool", "review"]
+    rejected_path = workspace / "rejected.json"
+    record = JournalWriter.record
+    context = multiprocessing.get_context("fork")
+    reached = context.Event()
+    build_context = context_builder.build_context_payload
+
+    async def exclude_old_exchange(**kwargs):
+        # Give the rejected request a deliberately stricter history policy.
+        # llmcore will omit the whole exchange while the session retains it.
+        messages = kwargs["session"].messages
+        required = kwargs["required_tool_result_ids"]
+        if any(row.id in required and row.tool_call_id == rejected_id for row in messages):
+            [old_result] = [row for row in messages if row.tool_call_id == "verifier"]
+            kwargs["message_inclusion_map"] = {**(kwargs["message_inclusion_map"] or {}), old_result.id: False}
+        return await build_context(**kwargs)
+
+    async def stop_before_retry(self, command, kind, body, **kwargs):
+        sequence = await record(self, command, kind, body, **kwargs)
+        if kind == "context.retry.prepared":
+            rejected_path.write_text(json.dumps([body for _, body in calls]))
+            reached.set()
+            await asyncio.Event().wait()
+        return sequence
+
+    with monkeypatch.context() as cut:
+        cut.setattr(JournalWriter, "record", stop_before_retry)
+        if exhausted:
+            cut.setattr(context_builder, "build_context_payload", exclude_old_exchange)
+        host = context.Process(target=_invoke, args=(config, flags))
+        host.start()
+        try:
+            assert reached.wait(20), f"headless host exited before preparing a retry, exit code {host.exitcode}"
+        finally:
+            if host.is_alive():
+                host.kill()
+            host.join(10)
+    assert host.exitcode == -9
+    original_wires = json.loads(rejected_path.read_text())
+    assert all(contains_task(wire) for wire in original_wires)
+    before = original_wires[-1]
+    if exhausted:
+        assert any(row.get("tool_call_id") == "verifier" for row in original_wires[-2]["messages"])
+        assert not any(row.get("tool_call_id") == "verifier" for row in before["messages"])
+        assert before["messages"][-2]["tool_call_id"] == rejected_id
+    reject = False
+    [turn] = _command(["turn", "list"])
+    ident = turn["id"]
+    resume = ["--resume-turn", ident, "--allowed-tools", "run_command,read_file_lines,read_tool_output"]
+    saved_config = config.read_text()
+    if history:
+        config.write_text(saved_config + '\n[context_management]\nreserved_response_tokens=700\n')
+        refused = _invoke(config, resume, expected=1)
+        assert refused[-1]["state"] == "contract_changed" and not calls
+    config.write_text(saved_config.replace("reactive=true", "reactive=false"))
+    if scoped:
+        rules.write_text("Review every source file.")
+    frames = _invoke(config, resume, expected=1 if exhausted else 0)
+    [rejected] = [frame for frame in frames if frame["type"] == "model.context_rejected"]
+    [prepared] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
+    assert rejected["replayed"] and prepared["replayed"] and prepared["rejection_at"] == rejected["at"]
+    measured_input = {key: before[key] for key in ("messages", "tools", "response_format") if key in before}
+    assert rejected["input_bytes"] == len(json.dumps(measured_input, ensure_ascii=False, sort_keys=True,
+                                                    separators=(",", ":")).encode("utf-8"))
+    assert 0 < rejected["input_tokens"] and 0 <= rejected["reserved_tokens"] < rejected["context_window"]
+    requests = {request["start"]["at"]: request for request in report_activity(frames)["model_requests"]}
+    assert requests[rejected["attempt_at"]]["context_outcomes"] == [rejected]
+    if exhausted:
+        assert frames[-1]["state"] == "context_recovery_stopped" and not calls
+        [refused] = [frame for frame in frames if frame["type"] == "model.context_retry_stopped"]
+        blocked = requests[refused["attempt_at"]]
+        assert refused["code"] == "retry_refused"
+        assert refused["request_not_sent"] and refused["attempt_at"] != rejected["attempt_at"]
+        assert blocked["context_outcomes"] == [refused]
+        assert blocked["start"]["context_retry_sequence"] == prepared["at"]
+        status = _command(["turn", "show", ident])
+        stop = status["context_retry_stop"]
+        assert stop["not_sent"] and "did not shrink" in stop["reason"]
+        attempts = _command(["budget", "show", budget, "--attempts"])["attempts"]
+        assert len(attempts) == len(original_wires)
+        again = _invoke(config, resume, expected=1)
+        assert again[-1]["state"] == "context_recovery_stopped" and not calls
+        [replayed_stop] = [frame for frame in again if frame["type"] == refused["type"]]
+        assert replayed_stop["replayed"] and replayed_stop["attempt_at"] == refused["attempt_at"]
+        assert (workspace / "checks").read_text() == "once\n"
+        return
+    assert frames[-1]["result"]["response"] == "Verified the workspace."
+    assert prepared["projection"] == mode
+    [(_, retry), (_, following)] = calls
+    assert all(contains_task(wire) for wire in (before, retry, following))
+    for wire in (before, retry):
+        assert wire["messages"][-2]["tool_call_id"] == rejected_id
+    assert before["messages"][-3] == retry["messages"][-3]
+    assert before["model"] == retry["model"]
+    assert len(json.dumps(retry["messages"])) < len(json.dumps(before["messages"]))
+    assert (workspace / "checks").read_text() == "once\n"
+    status = _command(["turn", "show", ident])
+    assert status["closed"] and len(status["calls"]) == (3 if mode == "history" else 2)
+    usage = _command(["session", "usage", "--workspace"])
+    assert usage["verified_turn_kinds"] == {"interactive": 0, "headless": 1}
+    assert usage["model_steps"]["steps"] == len(status["calls"]) + 1
+    assert usage["model_steps"]["input_coverage"] == usage["model_steps"]["steps"]
+    if history:
+        assert any(frame["type"] == "program.admitted" and frame["replayed"] for frame in frames)
+        assert before["messages"][-2:] == retry["messages"][-2:]
+        assert any(row.get("tool_call_id") == "verifier" for row in before["messages"])
+        assert not any(row.get("tool_call_id") == "verifier" for row in retry["messages"])
+        assert not any(row.get("tool_call_id") == "verifier" for row in following["messages"])
+        assert status["context_retry"]["estimate"]["handoff_tokens"] < status["context_retry"]["estimate"]["source_tokens"]
+    else:
+        projected = retry["messages"][-2]["content"]
+        artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", projected)[1]
+        page = _command(["turn", "output", ident, artifact, "--offset", "6", "--limit", "6"])
+        assert b64decode(page["base64"]) == b"noise "
+        match = _command(["turn", "output", ident, artifact, "--find", needle, "--limit", str(len(needle))])
+        assert match["match_start"] == match_offset and b64decode(match["base64"]).decode() == needle
+        assert match["next_match_offset"] == match_offset + len(needle)
+        assert status["context_retry"]["feedback_calls"] == 1
+    if budget:
+        spending = _command(["budget", "show", budget, "--attempts"])
+        assert [attempt["state"] for attempt in spending["attempts"]].count("unknown") == 1
+        assert len(spending["attempts"]) == len(json.loads(rejected_path.read_text())) + 2
+    again = _invoke(config, resume)
+    assert again[-1]["result"] == frames[-1]["result"] and len(calls) == 2
+
+
+def test_rolling_archive_guard_journals_a_skip_instead_of_a_rejected_cut(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "first.txt").write_text("current evidence 1\n")
+    (workspace / "second.txt").write_text("current evidence 2\n")
+    task = "Verify both evidence files and report the results."
+    old_output = "large old feedback " * 900
+    (workspace / "previous.txt").write_text(old_output)
+    guarded = """
+import os
+import wairu.sessions.headless_compaction as compaction
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_SKIPPED
+
+original_cut = compaction._prepare_cut
+prepared = []
+
+async def tamper_once(session, policy, current, task, request, options, **kwargs):
+    decision = await original_cut(session, policy, current, task, request, options, **kwargs)
+    if (decision and decision.get("outcome") == "compacted" and not prepared
+            and decision.get("saved_commands")):
+        # The cut still passes the local shape check, but the changed ref fails
+        # the saved-command binding validation that receipts.add re-runs.
+        prepared.append(True)
+        decision["saved_commands"][0]["ref"] = "0" * 32
+    return decision
+
+compaction._prepare_cut = tamper_once
+original_add = CodingReceipts.add
+
+async def stop_after_published_skip(self, kind, *args, **kwargs):
+    await original_add(self, kind, *args, **kwargs)
+    if kind == HEADLESS_COMPACTION_SKIPPED and kwargs.get("outcome") == "compaction_unavailable":
+        os._exit(75)
+
+CodingReceipts.add = stop_after_published_skip
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            assert sum(message["content"] == task for message in messages if message["role"] == "user") == 1
+            if feedback := fixture.native_feedback(messages, "second-read"):
+                assert "current evidence 2" in feedback[-1][1]
+                return "Verified both evidence files."
+            if feedback := fixture.native_feedback(messages, "first-read"):
+                assert "current evidence 1" in feedback[-1][1]
+                assert not fixture.native_feedback(messages, "old-shell")
+                return "second-read", "read_file_lines", {"path": "second.txt"}
+            if feedback := fixture.native_feedback(messages, "old-shell"):
+                assert old_output[:8000] in feedback[-1][1]
+                return "first-read", "read_file_lines", {"path": "first.txt"}
+            return "old-shell", "run_command", {
+                "command": shlex.join([sys.executable, "-c", "print('large old feedback ' * 900)"]),
+            }
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write("\n[wairu.compaction]\nheadless_threshold_bytes=10000\nkeep_recent=2\n"
+                         "headless_reopen_shell_commands=true\n")
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl",
+                  "--allowed-tools", "run_command,read_saved_command"]
+
+        def run(command, expected=0):
+            result = subprocess.run(command, cwd=workspace, env=env, text=True, capture_output=True, timeout=40)
+            assert result.returncode == expected, (result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        opened = run([sys.executable, "-B", "-c", guarded, *common, "--record-turn", "-p", task], 75)
+        # The invalid archive candidate never reached the journal as a cut.
+        assert not [row for row in opened if row["type"] == HEADLESS_COMPACTION_EVENT]
+        [skip] = [row for row in opened if row["type"] == HEADLESS_COMPACTION_SKIPPED
+                  and row.get("outcome") == "compaction_unavailable"]
+        # Step 1 had no eligible cut; the eligible cut with the old shell
+        # receipt is prepared at step 2, after two provider requests.
+        assert skip["step"] == 2 and skip["outcome"] == "compaction_unavailable"
+        assert not {"text", "source_ids", "source_digest", "store"} & skip.keys()
+        assert len(script.requests) == 2
+
+        # The prior context stays usable: the resumed turn replays the skip,
+        # keeps the complete native feedback and finishes the task.
+        resumed = run([str(entry), *common, "--resume-turn", skip["turn_id"]])
+        assert resumed[-1]["result"]["response"] == "Verified both evidence files."
+        assert len(script.requests) == 4 and not script.failures
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        rows = list(journal.replay(str(workspace), "coding", skip["turn_id"]))
+        rolling = [row for row in rows if row["kind"] in (HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED)]
+        # The prefix before process exit holds only the guard skip; the
+        # resumed turn's valid step-2 cut and the guard skip must stay
+        # distinguishable from the rejected candidate, which never journaled.
+        assert [row["kind"] for row in rolling].count(HEADLESS_COMPACTION_EVENT) == 1
+        [guarded_skip] = [row for row in rolling
+                          if row["kind"] == HEADLESS_COMPACTION_SKIPPED
+                          and row["body"].get("outcome") == "compaction_unavailable"]
+        assert guarded_skip["body"]["step"] == 2
+        assert not {"text", "source_ids", "source_digest", "store"} & guarded_skip["body"].keys()
+        [cut] = [row for row in rolling if row["kind"] == HEADLESS_COMPACTION_EVENT]
+        assert cut["body"]["step"] == 2 and cut["body"].get("outcome") == "compacted"
+        # No cut may appear in the journal prefix before the process exit.
+        guard_index = next(index for index, row in enumerate(rows)
+                           if row["kind"] == HEADLESS_COMPACTION_SKIPPED
+                           and row["body"].get("outcome") == "compaction_unavailable")
+        assert not any(row["kind"] == HEADLESS_COMPACTION_EVENT for row in rows[:guard_index])

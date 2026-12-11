@@ -51,15 +51,15 @@ class LongTermMemoryContextSource:
         from llmcore.context.synthesis import ContextChunk
 
         content = ""
+        observation = None
         try:
             memory = await self._get_memory()
             if memory is not None:
                 query = str(task) if task else str(self._get_query() or "")
                 if query.strip():
-                    from wairu.long_term_memory import format_recall_block
+                    from wairu.long_term_memory import prepare_turn_recall
 
-                    results = await memory.recall(query, top_k=memory.recall_top_k)
-                    content = format_recall_block(results)
+                    content, observation = await prepare_turn_recall(memory, query)
         except Exception as e:  # never break synthesis
             logger.debug("LongTermMemoryContextSource recall failed: %s", e)
 
@@ -70,6 +70,7 @@ class LongTermMemoryContextSource:
             priority=self._priority,
             relevance=0.8,
             recency=0.5,
+            metadata={"memory_recall": observation} if observation is not None else {},
         )
 
 

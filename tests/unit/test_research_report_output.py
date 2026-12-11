@@ -14,7 +14,8 @@ from wairu.cli.commands.fly import (
     _write_final_output,
     _write_output,
 )
-from wairu.sessions.research_state import make_source, verify_claim
+from wairu.sessions.research_receipt import observation_digest
+from wairu.sessions.research_state import make_source
 
 
 class _FakeSession:
@@ -36,7 +37,7 @@ def _research_state() -> dict:
         "synthesis_draft": "Widgets spin.",
         "findings": ["[iter 1] observed spin"],
         "sources": sources,
-        "verifications": [verify_claim(claim, sources)],
+        "verifications": [{"claim": claim, "status": "supported", "source_ids": [sources[0]["id"]]}],
     }
 
 
@@ -49,6 +50,13 @@ class TestResearchTopicExtraction:
 
 
 class TestWriteOutputResearch:
+    def test_renders_research_report_without_requesting_a_file_export(self):
+        report = _write_output(
+            None, research=True, session=_FakeSession(_research_state()), last_response="", iteration_results=[],
+        )
+        assert report is not None
+        assert report.startswith(b"# Research Report") and b"Widget spin dynamics" in report
+
     def test_research_preset_writes_cited_report(self, tmp_path):
         out = tmp_path / "report.md"
         session = _FakeSession(_research_state())
@@ -64,6 +72,37 @@ class TestWriteOutputResearch:
         assert "**Goal:** Widget spin dynamics" in text  # title from Topic: marker
         assert "## Claim Verification" in text
         assert "[1] Alpha — http://a.com/1" in text
+
+    def test_report_binds_document_evidence_to_the_receipt_and_claim(self, tmp_path):
+        out = tmp_path / "report.md"
+        state = _research_state()
+        claim = state["verifications"][0]["claim"]
+        digest = observation_digest(claim)
+        sha = "sha256:" + "a" * 64
+        _write_output(
+            out, research=True, session=_FakeSession(state), last_response="",
+            iteration_results=[],
+            evidence_receipt={"count": 2, "omitted": 1, "sha256": sha, "claim_digests": [digest]},
+        )
+        report = out.read_text()
+        assert f"Receipt SHA-256 `{sha}`." in report
+        assert f"`{digest}` |" in report
+        assert "Saved 2 passage observations. Omitted 1." in report
+
+    def test_report_includes_escaped_exact_quote_and_source_span(self, tmp_path):
+        out = tmp_path / "report.md"
+        state = _research_state()
+        quote = "Observed <rate> A | B."
+        digest = observation_digest(quote)
+        state["verifications"][0]["evidence"] = [{
+            "source_id": state["sources"][0]["id"], "source_kind": "web_capture", "relation": "supports",
+            "quote": quote, "char_span": [8, 8 + len(quote)], "revision_sha256": digest,
+        }]
+        _write_output(out, research=True, session=_FakeSession(state), last_response="", iteration_results=[])
+        report = out.read_text()
+        assert "### Quoted Evidence" in report
+        assert f"captured text characters [8, {8 + len(quote)})" in report
+        assert digest in report and "Observed &lt;rate&gt; A \\| B." in report
 
     def test_summary_falls_back_to_final_response(self, tmp_path):
         out = tmp_path / "report.md"

@@ -58,9 +58,10 @@ class TestConfigureLogging:
         file_handlers = [h for h in root.handlers if isinstance(h, logging.FileHandler)]
         assert len(file_handlers) == 1
 
-    def test_log_file_created(self, tmp_path):
+    def test_log_file_created(self, tmp_path, monkeypatch):
         """Log file is created at ~/.local/share/wairu/logs/wairu.log."""
         configure_logging = self._import_configure()
+        monkeypatch.setenv("XDG_DATA_HOME", "relative/data")
 
         with patch("wairu.cli.main.Path.home", return_value=tmp_path):
             configure_logging(verbose=False, debug=False, config_path=None)
@@ -71,6 +72,16 @@ class TestConfigureLogging:
         assert log_file.exists()
         content = log_file.read_text()
         assert "test message" in content
+
+    def test_log_file_uses_absolute_xdg_data_home(self, tmp_path, monkeypatch):
+        configure_logging = self._import_configure()
+        data = tmp_path / "scoped data"
+        monkeypatch.setenv("XDG_DATA_HOME", str(data))
+        with patch("wairu.cli.main.Path.home", return_value=tmp_path / "home"):
+            configure_logging(verbose=False, debug=False, effective_config={})
+        logging.getLogger("wairu.test").warning("isolated fixture")
+        assert "isolated fixture" in (data / "wairu/logs/wairu.log").read_text()
+        assert not (tmp_path / "home").exists()
 
     def test_verbose_adds_stream_handler(self, tmp_path):
         """--verbose adds a StreamHandler alongside the FileHandler."""

@@ -1,6 +1,53 @@
 # Wairu Deployment
 
-This directory contains deployment artifacts for running Wairu as a system service.
+This directory contains the local preview installer and deployment files for
+running Wairu as a system service.
+
+## Install the pinned preview
+
+Build from the Wairu checkout with the six source repositories available
+under `/av/repos`. The builder uses the Python that will run Wairu. It needs
+`uv`, Git, `tar` and a C compiler for AVUI's pinned Unicode dependency.
+
+```sh
+(
+    preview_root=$(mktemp -d /av/venvs/wairu/.preview.XXXXXXXX)
+    export TMPDIR="$preview_root" XDG_CACHE_HOME="$preview_root/cache"
+    /av/venvs/wairu/bin/python deploy/preview.py build "$preview_root/bundle" \
+        --python /av/venvs/wairu/bin/python
+    /av/venvs/wairu/bin/python deploy/preview.py install-existing "$preview_root/bundle"
+)
+/av/venvs/wairu/bin/wairu-next
+```
+
+The bundle contains the installer, source commit manifest, SHA-256 lock,
+runtime wheels and the clean-install check report. The builder archives
+committed sources, including Wairu `HEAD` by default. Use `--wairu-ref` to
+select a specific committed Wairu revision. Copy the whole bundle to install
+on a compatible host with `uv` and the matching Python version. To check the wheel
+bytes before installing, run `python BUNDLE/preview.py verify BUNDLE`.
+
+`install-existing BUNDLE` installs and checks the bundle in `/av/venvs/wairu`.
+An explicit destination can select another existing virtual environment.
+`install BUNDLE ENV` creates a new environment at the selected path.
+`use BUNDLE PROFILE` selects an offline release under an explicit profile path.
+
+The preview checks the bundled council verifier role, guarded llmcore APIs,
+saved tool stream cutoffs, OpenRouter usage trailers, request observers, the
+AVUI workflow client, indexed evidence and MCP. It also negotiates an ACP v1
+handshake with editor file-read support. The llmcore wheel comes from the
+recorded producer commit.
+Use `/av/venvs/wairu/bin/wairu acp` as the editor’s stdio command.
+
+The pinned llmcore build enables `ContextRecovery` for saved streams on Kimi
+and DeepSeek destinations. A guarded pool checks
+every member's capability and destination revision. The native adapter
+measures the serialized messages and tool schemas before spending admission.
+It recognizes SDK HTTP 400 `context_length_exceeded` before a stream opens.
+That receipt permits a smaller request on the same member. The retry uses the
+member's pool parameters, normal routing eligibility and transforms, and a
+fresh reservation. The original spending attempt stays unknown. A partial
+stream or other error follows ordinary guarded recovery.
 
 ## Quick Start
 
@@ -25,6 +72,7 @@ sudo systemctl enable --now wairu
 |------|-------------|
 | `wairu.service` | systemd unit file (production-hardened) |
 | `install.sh` | Automated installation script |
+| `preview.py` | Local preview bundle builder, verifier, offline installer and profile selector |
 
 ## Service Management
 

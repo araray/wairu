@@ -42,7 +42,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from wairu.plugins.base import ToolDefinition
@@ -194,6 +194,7 @@ class RuneCatalog:
         self._entries: dict[str, CatalogEntry] = {}
         # rune_id → handler (execution stays host-side; never leaves wairu).
         self._handlers: dict[str, Any] = {}
+        self._mcp_bindings: dict[str, Any] = {}
         # Source of record for reload replay: (label, prefix, version, defs).
         self._registrations: list[tuple[str, str, str, list[ToolDefinition]]] = []
         # Serializes registration/sync vs. reload replay (risk register #5).
@@ -271,6 +272,16 @@ class RuneCatalog:
                 tool_def.risk_level = record.risk_level
                 tool_def.owasp = list(record.owasp)
         return out
+
+    def inspect_policy(self, definition: ToolDefinition) -> ToolDefinition:
+        """Apply the catalog's effective rules to a copy without registering a rune."""
+        observed = replace(definition)
+        with self._lock:
+            if str(observed.name) in self._entries:
+                self.apply_catalog_policy([observed])
+            else:
+                self._apply_policy_override(observed)
+        return observed
 
     # ------------------------------------------------------------------
     # Registration
@@ -367,9 +378,18 @@ class RuneCatalog:
         version: str,
     ) -> list[Optional[str]]:
         """Create runtime runes on the shared instance; returns aligned ids."""
-        from grimoire.bind.wairu import register_wairu_plugin_tools
+        from grimoire.bind import wairu as adapter
 
-        runes = register_wairu_plugin_tools(
+        replace = getattr(adapter, "replace_wairu_runtime_runes", None)
+        if label.startswith("mcp:") and replace is not None:
+            runes = adapter.wairu_tools_to_runes(
+                defs, plugin_name=label, rune_id_prefix=prefix, version=version, tags=list(self._tool_tags),
+            )
+            bindings = replace(self._runtime.grimoire, retire=(), install=runes, overwrite=self._overwrite)
+            self._mcp_bindings.update((binding.rune.id, binding) for binding in bindings)
+            return [binding.rune.id for binding in bindings]
+
+        runes = adapter.register_wairu_plugin_tools(
             self._runtime.grimoire,
             defs,
             plugin_name=label,
@@ -379,6 +399,62 @@ class RuneCatalog:
             overwrite=self._overwrite,
         )
         return [str(rune.id) for rune in runes]
+
+    def replace_mcp_sources(self, retired: set[str], additions: list[tuple[str, list[ToolDefinition]]]) -> None:
+        """Replace the retired sources' policy, handlers and Grimoire mirrors in one commit."""
+        from grimoire.bind import wairu as adapter
+
+        with self._lock:
+            removed = [entry for entry in self._entries.values() if entry.source_label in retired]
+            entries = {name: entry for name, entry in self._entries.items() if entry.source_label not in retired}
+            names = set(entries)
+            occupied_ids = {entry.rune_id for entry in entries.values() if entry.rune_id is not None}
+            runes = []
+            prepared = []
+            registrations = [row for row in self._registrations if row[0] not in retired]
+            for label, definitions in additions:
+                for definition in definitions:
+                    if definition.name in names:
+                        raise ValueError("A reloaded MCP tool conflicts with another source")
+                    names.add(definition.name)
+                    self._apply_policy_override(definition)
+                ids = [None] * len(definitions)
+                if self._register_runes:
+                    converted = adapter.wairu_tools_to_runes(
+                        definitions, plugin_name=label, rune_id_prefix=self._mcp_prefix, tags=list(self._tool_tags),
+                    )
+                    runes.extend(converted)
+                    ids = [rune.id for rune in converted]
+                    if definitions:
+                        registrations.append((label, self._mcp_prefix, "1.0.0", definitions))
+                prepared.extend((label, definition, rune_id) for definition, rune_id in zip(definitions, ids, strict=True))
+
+            retired_ids = {entry.rune_id for entry in removed if entry.rune_id is not None}
+            if occupied_ids.intersection(retired_ids) or any(rune.id in occupied_ids for rune in runes):
+                raise ValueError("A reloaded MCP rune conflicts with another source")
+            bindings = ()
+            if retired_ids or runes:
+                replace = getattr(adapter, "replace_wairu_runtime_runes", None)
+                if replace is None:
+                    raise ValueError("Reloading registered MCP tools requires Grimoire 0.4.1 or later")
+                if not retired_ids.issubset(self._mcp_bindings):
+                    raise ValueError("Could not verify ownership of the MCP runes being replaced")
+                bindings = replace(
+                    self._runtime.grimoire,
+                    retire=[self._mcp_bindings[rune_id] for rune_id in retired_ids],
+                    install=runes, overwrite=self._overwrite,
+                )
+            for rune_id in retired_ids:
+                self._handlers.pop(rune_id, None)
+                self._mcp_bindings.pop(rune_id, None)
+            for label, definition, rune_id in prepared:
+                definition.rune_id = rune_id
+                entries[definition.name] = CatalogEntry(rune_id, definition, label)
+                if rune_id is not None:
+                    self._handlers[rune_id] = definition.handler
+            self._mcp_bindings.update((binding.rune.id, binding) for binding in bindings)
+            self._entries = entries
+            self._registrations = registrations
 
     # ------------------------------------------------------------------
     # Reload replay (risk register #5)
@@ -392,6 +468,7 @@ class RuneCatalog:
         them (policy was already applied at first registration).
         """
         with self._lock:
+            self._mcp_bindings.clear()
             replayed = 0
             for label, prefix, version, defs in self._registrations:
                 try:

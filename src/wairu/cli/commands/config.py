@@ -4,6 +4,8 @@ Wairu Config Command
 
 Configuration management:
 - show: Display current effective configuration with source annotations
+- explain: Show the effective value and file contributions for a key
+- snapshot: Print the safe effective-configuration snapshot as JSON
 - edit: Open user config file in $EDITOR
 - validate: Check syntax and values of config files
 - path: Print config file paths
@@ -12,16 +14,31 @@ Usage:
     wairu config [ACTION]
 """
 
+import json
 import logging
 import os
+import re
 import subprocess
+import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 from rich.tree import Tree
 
+from wairu.config.resolver import (
+    ConfigScope,
+    EffectiveConfig,
+    display_value,
+    is_sensitive_key,
+    parse_key,
+    read_toml,
+    resolve_config,
+)
 from wairu.exceptions import ConfigurationError
 
 logger = logging.getLogger(__name__)
@@ -30,12 +47,14 @@ console = Console()
 # Known top-level sections and their expected types for basic validation.
 # Maps dotted-key → expected Python type (or tuple of types).
 _EXPECTED_TYPES: dict[str, type | tuple[type, ...]] = {
+    "wairu": dict,
     "wairu.default_provider": str,
     "wairu.default_model": str,
     "wairu.tui_enabled": bool,
     "wairu.log_level": str,
     "wairu.data_dir": str,
     "wairu.interactive.show_banner": bool,
+    "wairu.project.workspace_settings": bool,
     "wairu.interactive.auto_save": bool,
     "wairu.interactive.max_history": int,
     "wairu.interactive.prompt_style": str,
@@ -45,6 +64,7 @@ _EXPECTED_TYPES: dict[str, type | tuple[type, ...]] = {
     "wairu.autonomous.confirm_destructive": bool,
     "wairu.autonomous.checkpoint_interval": int,
     "wairu.autonomous.escalation_mode": str,
+    "llmcore": dict,
     "llmcore.default_provider": str,
     "llmcore.default_model": str,
     "llmcore.timeout": int,
@@ -54,34 +74,18 @@ _EXPECTED_TYPES: dict[str, type | tuple[type, ...]] = {
     "llmcore.rag.similarity_threshold": (int, float),
     "llmcore.agents.enabled": bool,
     "llmcore.agents.sandbox_mode": str,
+    "logging": dict,
     "logging.level": str,
+    "logging.components": dict,
     "logging.file.enabled": bool,
     "telemetry.enabled": bool,
 }
 
 # Enum-like constraints for specific keys.
 _ALLOWED_VALUES: dict[str, list[str]] = {
-    "wairu.default_provider": [
-        "anthropic",
-        "openai",
-        "google",
-        "ollama",
-        "mistral",
-        "xai",
-        "deepseek",
-    ],
     "wairu.log_level": ["DEBUG", "INFO", "WARNING", "ERROR"],
     "wairu.interactive.prompt_style": ["simple", "full"],
     "wairu.autonomous.escalation_mode": ["prompt", "auto_skip", "auto_abort"],
-    "llmcore.default_provider": [
-        "anthropic",
-        "openai",
-        "google",
-        "ollama",
-        "mistral",
-        "xai",
-        "deepseek",
-    ],
     "llmcore.storage.session.backend": ["sqlite", "postgresql"],
     "llmcore.storage.vector.backend": ["chromadb", "pgvector"],
     "llmcore.agents.sandbox_mode": ["none", "docker", "vm"],
@@ -97,27 +101,39 @@ _ALLOWED_VALUES: dict[str, list[str]] = {
 def config_command(
     action: str = "show",
     config: Optional[Path] = None,
-) -> None:
+    *,
+    key: str | None = None,
+    scope: ConfigScope = "cli",
+) -> int:
     """
     Manage configuration.
 
     Args:
-        action: Action to perform (show, edit, validate, path).
+        action: Action to perform (show, explain, edit, validate, path).
         config: Path to configuration file (CLI override).
     """
     action = action.lower()
+    if key is not None and action not in ("explain", "snapshot"):
+        raise ValueError("Only explain and snapshot take a configuration key")
 
     if action == "show":
-        _show_config(config)
+        _show_config(config, scope)
+    elif action == "explain":
+        if key is None:
+            raise ValueError("Supply a dotted key to explain")
+        _explain_config(config, key, scope)
+    elif action == "snapshot":
+        _snapshot_config(config, key, scope)
     elif action == "edit":
         _edit_config(config)
     elif action == "validate":
-        _validate_config(config)
+        return _validate_config(config)
     elif action == "path":
         _show_paths(config)
     else:
         console.print(f"[red]Unknown action: {action}[/red]")
-        console.print("[dim]Valid actions: show, edit, validate, path[/dim]")
+        console.print("[dim]Valid actions: show, explain, snapshot, edit, validate, path[/dim]")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -125,45 +141,17 @@ def config_command(
 # ---------------------------------------------------------------------------
 
 
-def _show_config(cli_config: Optional[Path]) -> None:
+def _show_config(cli_config: Optional[Path], scope: ConfigScope) -> None:
     """Display the effective configuration with source annotations."""
-    from wairu.config import get_default_config_path, get_user_config_path
-
-    default_path = get_default_config_path()
-    user_path = get_user_config_path()
-    explicit_path = cli_config
-
-    # Load each layer
-    default_cfg = _load_toml(default_path)
-    user_cfg = _load_toml(user_path)
-    explicit_cfg = _load_toml(explicit_path) if explicit_path else {}
-
-    # Build effective config: default ← user ← explicit
-    effective = _deep_merge(default_cfg, user_cfg)
-    effective = _deep_merge(effective, explicit_cfg)
-
-    # Source tracking
-    sources: dict[str, str] = {}
-    _tag_sources(default_cfg, "default", sources)
-    _tag_sources(user_cfg, "user", sources)
-    if explicit_cfg:
-        _tag_sources(explicit_cfg, "cli", sources)
+    snapshot = resolve_config(cli_config, scope=scope, track_provenance=True)
+    effective = snapshot.values
 
     console.print("\n[bold blue]Effective Configuration[/bold blue]\n")
 
-    # Show which files are active
-    file_table = Table(box=None, show_header=False, padding=(0, 2))
-    file_table.add_column("Label", style="dim")
-    file_table.add_column("Path")
-    file_table.add_row(
-        "Default:", str(default_path) if default_path.exists() else "[dim]not found[/dim]"
-    )
-    file_table.add_row("User:", str(user_path) if user_path.exists() else "[dim]not created[/dim]")
-    if explicit_path:
-        file_table.add_row(
-            "CLI:", str(explicit_path) if explicit_path.exists() else "[red]not found[/red]"
-        )
-    console.print(file_table)
+    files = Table(box=None, show_header=False, padding=(0, 2))
+    for layer in snapshot.layers:
+        files.add_row(layer.source.capitalize(), Text(str(layer.path)), layer.state)
+    console.print(files)
     console.print()
 
     # Render as a tree
@@ -172,53 +160,93 @@ def _show_config(cli_config: Optional[Path]) -> None:
         return
 
     tree = Tree("[bold]config[/bold]")
-    _build_tree(tree, effective, sources, prefix="")
+    _build_tree(tree, effective, snapshot)
     console.print(tree)
+    _show_workspace_rejections(snapshot)
     console.print()
 
 
-def _build_tree(
-    node: Tree,
-    data: dict[str, Any],
-    sources: dict[str, str],
-    prefix: str,
-) -> None:
-    """Recursively build a Rich Tree from nested config dict."""
+def _build_tree(node: Tree, data: dict[str, Any], snapshot: EffectiveConfig, prefix: tuple[str, ...] = ()) -> None:
     for key, value in sorted(data.items()):
-        full_key = f"{prefix}.{key}" if prefix else key
-
-        if isinstance(value, dict):
-            branch = node.add(f"[bold cyan]{key}[/bold cyan]")
-            _build_tree(branch, value, sources, full_key)
+        keys = (*prefix, key)
+        if isinstance(value, dict) and not is_sensitive_key(keys):
+            _build_tree(node.add(Text(key, style="bold cyan")), value, snapshot, keys)
         else:
-            source = sources.get(full_key, "default")
-            source_tag = _source_style(source)
+            history = snapshot.history(keys)
+            source = history[-1].source if history else "default"
+            safe = display_value(value, keys)
+            node.add(f"{escape(key)} = {escape(_format_value(safe))}  {_source_style(source)}")
 
-            # Format the value
-            if isinstance(value, str) and not value:
-                val_str = '[dim]""[/dim]'
-            elif isinstance(value, str):
-                val_str = f'[green]"{value}"[/green]'
-            elif isinstance(value, bool):
-                val_str = f"[yellow]{str(value).lower()}[/yellow]"
-            elif isinstance(value, (int, float)):
-                val_str = f"[magenta]{value}[/magenta]"
-            elif isinstance(value, list):
-                val_str = f"[magenta]{value}[/magenta]"
-            else:
-                val_str = str(value)
 
-            node.add(f"{key} = {val_str}  {source_tag}")
+def _format_value(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _explain_config(cli_config: Optional[Path], key: str, scope: ConfigScope) -> None:
+    keys = parse_key(key)
+    snapshot = resolve_config(cli_config, scope=scope, track_provenance=True)
+    present, value = snapshot.lookup(keys)
+    if not present:
+        _show_workspace_rejections(snapshot, keys)
+        raise ValueError(f"No effective value for {key!r} in {scope} scope")
+    console.print(Text(f"{key} = {_format_value(display_value(value, keys))}"))
+    table = Table(box=None)
+    table.add_column("File layer")
+    table.add_column("Contribution")
+    history = {entry.source: entry.value for entry in snapshot.history(keys)}
+    for layer in snapshot.layers:
+        if layer.source in history:
+            table.add_row(layer.source, Text(_format_value(history[layer.source])))
+        elif layer.state != "loaded":
+            table.add_row(layer.source, layer.state)
+    if table.row_count:
+        console.print(table)
+    _show_workspace_rejections(snapshot, keys)
+
+
+def _show_workspace_rejections(snapshot: EffectiveConfig, keys: tuple[str, ...] = ()) -> None:
+    rejected = [
+        entry for entry in snapshot.workspace_rejections
+        if entry.keys[:len(keys)] == keys or keys[:len(entry.keys)] == entry.keys
+    ]
+    if not rejected:
+        return
+    table = Table(title="Rejected workspace settings", box=None)
+    table.add_column("Key")
+    table.add_column("Reason")
+    for entry in rejected[:12]:
+        label = ".".join(part[:64] if part.isidentifier() else json.dumps(part[:64]) for part in entry.keys)
+        table.add_row(Text(label), entry.reason)
+    if len(rejected) > 12:
+        table.caption = f"Showing 12 of {len(rejected)}. Use config explain to inspect a key."
+    console.print(table)
 
 
 def _source_style(source: str) -> str:
     """Return a styled source badge."""
     if source == "user":
         return "[bold green](user)[/bold green]"
+    elif source == "workspace":
+        return "[cyan](workspace)[/cyan]"
     elif source == "cli":
         return "[bold blue](cli)[/bold blue]"
     else:
         return "[dim](default)[/dim]"
+
+
+# ---------------------------------------------------------------------------
+# snapshot
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_config(cli_config: Optional[Path], key: Optional[str], scope: ConfigScope) -> None:
+    """Print only the safe JSON snapshot of the resolved file configuration."""
+    from wairu.config.snapshot import snapshot_payload
+
+    selector = parse_key(key) if key else ()
+    snapshot = resolve_config(cli_config, scope=scope, track_provenance=True)
+    payload = snapshot_payload(snapshot, selector, scope)
+    print(json.dumps(payload, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +303,7 @@ def _find_editor() -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
-def _validate_config(cli_config: Optional[Path]) -> None:
+def _validate_config(cli_config: Optional[Path]) -> int:
     """Validate config file syntax and known value constraints."""
     from wairu.config import get_default_config_path, get_user_config_path
 
@@ -286,24 +314,32 @@ def _validate_config(cli_config: Optional[Path]) -> None:
     if default_path.exists():
         paths_to_check.append(("default", default_path))
 
+    llmcore_path = Path.home() / ".config" / "llmcore" / "config.toml"
+    if llmcore_path.exists():
+        paths_to_check.append(("llmcore user", llmcore_path))
+
     # User config
     user_path = get_user_config_path()
     if user_path.exists():
         paths_to_check.append(("user", user_path))
 
     # CLI override
-    if cli_config and cli_config.exists():
+    if cli_config is not None:
+        if not cli_config.is_file():
+            console.print(Text(f"Configuration file unavailable: {cli_config}", style="red"))
+            return 1
         paths_to_check.append(("cli", cli_config))
 
     if not paths_to_check:
         console.print("[yellow]No config files found to validate.[/yellow]")
         console.print("[dim]Run 'wairu init' to create a config file.[/dim]")
-        return
+        return 0
 
     console.print("\n[bold blue]Configuration Validation[/bold blue]\n")
 
     total_errors = 0
     total_warnings = 0
+    readable = True
 
     for label, path in paths_to_check:
         errors: list[str] = []
@@ -314,25 +350,29 @@ def _validate_config(cli_config: Optional[Path]) -> None:
             data = _load_toml(path)
         except ConfigurationError as e:
             console.print(f"  [red]✗ {label}[/red] ({path})")
-            console.print(f"    [red]Syntax error: {e}[/red]\n")
+            console.print(Text(f"    Syntax error: {e}\n", style="red"))
+            readable = False
             total_errors += 1
             continue
 
         # Step 2: Type checks on known keys
-        flat = _flatten(data)
-        for dotted_key, value in flat.items():
+        layer = EffectiveConfig(data, ())
+        for dotted_key in sorted(_EXPECTED_TYPES.keys() | _ALLOWED_VALUES.keys()):
+            present, value = layer.lookup(tuple(dotted_key.split(".")))
+            if not present:
+                continue
             expected = _EXPECTED_TYPES.get(dotted_key)
             if expected is not None and not isinstance(value, expected):
                 errors.append(
                     f"{dotted_key}: expected {_type_name(expected)}, "
-                    f"got {type(value).__name__} ({value!r})"
+                    f"got {type(value).__name__}"
                 )
 
             allowed = _ALLOWED_VALUES.get(dotted_key)
             if allowed is not None and isinstance(value, str) and value:
                 # Case-insensitive check for enum values
                 if value.upper() not in [a.upper() for a in allowed]:
-                    warnings.append(f"{dotted_key}: '{value}' not in recommended values {allowed}")
+                    warnings.append(f"{dotted_key}: choose one of {', '.join(allowed)}")
 
         # Step 3: Report
         status = "[green]✓[/green]" if not errors else "[red]✗[/red]"
@@ -350,6 +390,20 @@ def _validate_config(cli_config: Optional[Path]) -> None:
         total_errors += len(errors)
         total_warnings += len(warnings)
 
+    if readable:
+        from wairu.credentials import configured_providers, provider_instance_name
+
+        snapshot = resolve_config(cli_config)
+        providers = configured_providers(SimpleNamespace(config_path=cli_config))
+        for section in ("wairu", "llmcore"):
+            _, provider = snapshot.lookup((section, "default_provider"))
+            if isinstance(provider, str) and provider and provider_instance_name(provider) not in providers:
+                console.print(Text(
+                    f"    WARN: {section}.default_provider does not name a configured provider instance. "
+                    "Check [providers.INSTANCE] and its adapter type.", style="yellow",
+                ))
+                total_warnings += 1
+
     # Summary
     if total_errors == 0 and total_warnings == 0:
         console.print("[green]✓ All configuration files are valid.[/green]\n")
@@ -357,6 +411,7 @@ def _validate_config(cli_config: Optional[Path]) -> None:
         console.print(f"[yellow]⚠ {total_warnings} warning(s), 0 errors.[/yellow]\n")
     else:
         console.print(f"[red]✗ {total_errors} error(s), {total_warnings} warning(s).[/red]\n")
+    return int(total_errors > 0)
 
 
 # ---------------------------------------------------------------------------
@@ -401,58 +456,13 @@ def _load_toml(path: Optional[Path]) -> dict[str, Any]:
         return {}
 
     try:
-        import tomllib
-    except ImportError:
-        try:
-            import tomli as tomllib  # type: ignore[import-not-found]
-        except ImportError as e:
-            raise ConfigurationError(
-                "No TOML parser available (need Python 3.11+ or tomli)"
-            ) from e
-
-    try:
-        with open(path, "rb") as f:
-            return tomllib.load(f)
-    except Exception as e:
-        raise ConfigurationError(f"Failed to parse {path}: {e}") from e
-
-
-def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Recursively merge override into base (override wins)."""
-    result = dict(base)
-    for key, value in override.items():
-        if key in result and isinstance(result[key], dict) and isinstance(value, dict):
-            result[key] = _deep_merge(result[key], value)
-        else:
-            result[key] = value
-    return result
-
-
-def _tag_sources(
-    data: dict[str, Any],
-    source: str,
-    out: dict[str, str],
-    prefix: str = "",
-) -> None:
-    """Flatten a config dict and record source for each leaf key."""
-    for key, value in data.items():
-        full_key = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict):
-            _tag_sources(value, source, out, full_key)
-        else:
-            out[full_key] = source
-
-
-def _flatten(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
-    """Flatten a nested dict into dotted keys."""
-    result: dict[str, Any] = {}
-    for key, value in data.items():
-        full_key = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict):
-            result.update(_flatten(value, full_key))
-        else:
-            result[full_key] = value
-    return result
+        return read_toml(path)
+    except tomllib.TOMLDecodeError as exc:
+        location = re.search(r"\(at (?:line \d+, column \d+|end of document)\)$", str(exc))
+        suffix = f" {location[0]}" if location else ""
+        raise ConfigurationError(f"Failed to parse {path}{suffix}") from None
+    except (OSError, UnicodeError) as exc:
+        raise ConfigurationError(f"Could not read {path} ({type(exc).__name__})") from None
 
 
 def _type_name(t: type | tuple[type, ...]) -> str:

@@ -1,0 +1,938 @@
+"""FIFO admission and adaptive concurrency for model calls."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import random
+import time
+import uuid
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import Context, ContextVar, copy_context
+from dataclasses import dataclass, field, replace
+from sqlite3 import Connection, Error as SQLiteError, OperationalError
+from threading import Lock
+from typing import Callable
+
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, _is_contention, drain_write
+from wairu.sessions.provider_failure import service_retry_after
+from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
+from wairu.sessions.swarm_capacity import (
+    ACCOUNT_SCOPE,
+    account_cooldown,
+    account_for_slot,
+    capacity_blockers,
+    capacity_limits,
+    cool_account,
+    enable_capacity,
+    list_capacity,
+    remove_capacity,
+    replace_capacity,
+)
+from wairu.sessions.swarm_control import (
+    MEMBER_STOP,
+    StopBeforeDispatch,
+    dispatch_hold_in,
+    ensure_dispatch_control,
+    ensure_stop_table,
+)
+
+MAX_ROUTE_CALLS = 3
+RECOVERY_SECONDS = 180
+SHRINK_INTERVAL = 2
+POLL_SECONDS = 0.15
+logger = logging.getLogger(__name__)
+_wait_observer: ContextVar[Callable[[str, str, str], None] | None] = ContextVar("route_wait_observer", default=None)
+
+
+@contextmanager
+def observe_schedule_wait(observer: Callable[[str, str, str], None] | None):
+    token = _wait_observer.set(observer)
+    try:
+        yield
+    finally:
+        _wait_observer.reset(token)
+
+
+class ScheduleDeadline(ValueError):
+    """A provider attempt cannot start within this generation's wall deadline."""
+
+
+class SchedulePaused(ValueError):
+    """The coordinator fenced this request before dispatch."""
+
+
+def _ensure_scheduling(db: Connection) -> None:
+    ensure_dispatch_control(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_routes (
+        workspace TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+        capacity INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 0,
+        blocked_until REAL NOT NULL DEFAULT 0, last_shrink REAL,
+        probe_after REAL NOT NULL DEFAULT 0, PRIMARY KEY(workspace,provider,model))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_route_limits (
+        workspace TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, ceiling INTEGER NOT NULL,
+        PRIMARY KEY(workspace,provider,model))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_slots (
+        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL,
+        provider TEXT NOT NULL, model TEXT NOT NULL, batch TEXT NOT NULL, generation INTEGER NOT NULL,
+        member INTEGER NOT NULL, state TEXT NOT NULL, queued_at REAL NOT NULL,
+        started_at REAL, ended_at REAL, request_start_seq INTEGER, request_stream TEXT)""")
+    columns = _slot_columns(db)
+    if "request_start_seq" not in columns:
+        db.execute("ALTER TABLE swarm_slots ADD COLUMN request_start_seq INTEGER")
+    if "request_stream" not in columns:
+        db.execute("ALTER TABLE swarm_slots ADD COLUMN request_stream TEXT")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_route
+        ON swarm_slots(workspace,provider,model,state,seq)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_batch
+        ON swarm_slots(workspace,batch,generation)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_request
+        ON swarm_slots(workspace,batch,request_start_seq) WHERE request_start_seq IS NOT NULL""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_worker_request
+        ON swarm_slots(request_stream,request_start_seq) WHERE request_stream IS NOT NULL""")
+    enable_capacity(db)
+
+
+def _configured_route_ceiling(db: Connection, key: tuple[str, str, str]) -> int | None:
+    row = db.execute("SELECT ceiling FROM swarm_route_limits WHERE workspace=? AND provider=? AND model=?", key).fetchone()
+    return row["ceiling"] if row is not None else None
+
+
+def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: int) -> bool:
+    """Prove that this recorded attempt waited and never obtained any admission."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
+        return False
+    row = db.execute(
+        """SELECT count(started_at) AS admitted,
+        SUM(state IN ('queued','held','abandoned','cancelled')) AS waited FROM swarm_slots
+        WHERE workspace=? AND batch=? AND generation=?""",
+        (workspace, turn, attempt),
+    ).fetchone()
+    return bool(row["waited"]) and row["admitted"] == 0
+
+
+def _slot_columns(db: Connection) -> set[str]:
+    return {row["name"] for row in db.execute("PRAGMA table_info('swarm_slots')")}
+
+
+def queued_requests_before_dispatch_in(db: Connection, workspace: str, batch: str, members: dict[int, int]) -> set[int]:
+    """Prove exact request starts enrolled at least one ticket and received no grant."""
+    if not members or "request_start_seq" not in _slot_columns(db):
+        return set()
+    return {row["request_start_seq"] for row in db.execute("""
+        SELECT request_start_seq,min(member) AS first,max(member) AS last
+        FROM swarm_slots WHERE workspace=? AND batch=? AND request_start_seq IS NOT NULL
+        AND request_start_seq IN (SELECT value FROM json_each(?))
+        GROUP BY request_start_seq HAVING count(started_at)=0
+        AND sum(state IN ('queued','held','abandoned','cancelled','expired'))>0
+    """, (workspace, batch, json.dumps(list(members))))
+        if row["first"] == row["last"] == members[row["request_start_seq"]]}
+
+
+def worker_request_waited_without_dispatch(db: Connection, workspace: str, batch: str, generation: int,
+                                           member: int, turn: str, sequence: int) -> bool:
+    if "request_stream" not in _slot_columns(db):
+        return False
+    row = db.execute("""SELECT count(started_at) AS admitted,
+        sum(state IN ('queued','held','abandoned','cancelled','expired')) AS waited
+        FROM swarm_slots WHERE workspace=? AND batch=? AND generation=? AND member=?
+        AND request_stream=? AND request_start_seq=?""", (workspace, batch, generation, member, turn, sequence)).fetchone()
+    return bool(row["waited"]) and row["admitted"] == 0
+
+
+def live_route_slots_in(db: Connection, workspace: str, batch: str) -> dict[int, dict]:
+    """Project the latest outstanding scheduler ticket for each member."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
+        return {}
+    rows = db.execute(
+        """SELECT s.member,s.provider,s.model,s.state,s.queued_at,s.started_at,r.capacity
+        FROM swarm_slots s JOIN swarm_routes r USING(workspace,provider,model)
+        WHERE s.workspace=? AND s.batch=? AND s.state IN ('queued','active') ORDER BY s.seq""",
+        (workspace, batch),
+    )
+    return {row["member"]: {
+        "state": row["state"], "instance": row["provider"], "model": row["model"],
+        "route_capacity": row["capacity"], "queued_at_ms": round(row["queued_at"] * 1000),
+        **({"admitted_at_ms": round(row["started_at"] * 1000)} if row["started_at"] is not None else {}),
+    } for row in rows}
+
+
+def retire_cancelled_turn_slots(db: Connection, workspace: str, turn: str) -> None:
+    """Retire the stopped turn's capacity tickets in its cancellation transaction."""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
+        db.execute(
+            """UPDATE swarm_slots SET state='cancelled', ended_at=?
+            WHERE workspace=? AND batch=? AND state IN ('queued','held','active')""",
+            (time.time(), workspace, turn),
+        )
+
+
+@dataclass(frozen=True)
+class _Admission:
+    token: str
+    owner: MemberSchedule
+    provider: str
+    model: str
+    context: Context
+    ready: asyncio.Future[float | None]
+
+
+@dataclass(frozen=True)
+class _WaitCheck:
+    token: str
+    owner: MemberSchedule
+    provider: str
+    model: str
+    context: Context
+
+
+class RouteScheduler:
+    def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time,
+                 admission_batch_size: int = 1, wait_batch_size: int = 1):
+        self.journal = journal
+        self.workspace = workspace
+        self.clock = clock
+        self._release_lock = Lock()
+        self._pending_releases: dict[str, tuple[str, float | None, bool]] = {}
+        self.admission_batch_size = admission_batch_size
+        self._admission_lock = Lock()
+        self._admissions: list[_Admission] = []
+        self._admission_drain: asyncio.Task[None] | None = None
+        self.wait_batch_size = wait_batch_size
+        self._wait_checks: list[tuple[_WaitCheck, asyncio.Future[bool]]] = []
+        self._wait_drain: asyncio.Task[None] | None = None
+
+    async def admit(self, token: str, owner: MemberSchedule, provider: str, model: str) -> float | None:
+        if self.admission_batch_size <= 1:
+            return await _write(self.journal, self.poll, token, owner, provider, model)
+        ready = asyncio.get_running_loop().create_future()
+        request = _Admission(token, owner, provider, model, copy_context(), ready)
+        with self._admission_lock:
+            self._admissions.append(request)
+        if self._admission_drain is None:
+            self._admission_drain = asyncio.create_task(self._drain_admissions())
+        # A cancelled waiter must observe its durable ticket before retiring it.
+        result, cancelled = await drain_write(ready)
+        if cancelled:
+            raise cancelled
+        return result
+
+    async def _drain_admissions(self) -> None:
+        batch: list[_Admission] = []
+
+        def flush():
+            if not batch:
+                # Collect when the writer is available. Requests arriving
+                # during another journal write can share the same commit.
+                with self._admission_lock:
+                    batch.extend(self._admissions[:self.admission_batch_size])
+                    del self._admissions[:self.admission_batch_size]
+            return self._poll_group(batch)
+
+        try:
+            while True:
+                with self._admission_lock:
+                    if not self._admissions:
+                        return
+                batch = []
+                try:
+                    outcomes = await _write(self.journal, flush)
+                except Exception as exc:
+                    if not batch:
+                        with self._admission_lock:
+                            batch, self._admissions = self._admissions, []
+                    outcomes = [exc] * len(batch)
+                for request, outcome in zip(batch, outcomes, strict=True):
+                    if isinstance(outcome, Exception):
+                        request.ready.set_exception(outcome)
+                    else:
+                        request.ready.set_result(outcome)
+        except BaseException:
+            with self._admission_lock:
+                cancelled, self._admissions = self._admissions, []
+            for request in (*batch, *cancelled):
+                if not request.ready.done():
+                    request.ready.cancel()
+            raise
+        finally:
+            self._admission_drain = None
+
+    def _poll_group(self, requests: list[_Admission]) -> list[float | None | Exception]:
+        self.reconcile_releases()
+        outcomes: list[float | None | Exception] = []
+        with self.journal.transaction(write=True) as db:
+            for request in requests:
+                db.execute("SAVEPOINT route_admission")
+                try:
+                    outcome = request.context.run(
+                        self._poll_in, db, request.token, request.owner, request.provider, request.model,
+                    )
+                except SQLiteError:
+                    raise  # The group must settle as one transaction before any dispatch.
+                except Exception as exc:
+                    db.execute("ROLLBACK TO route_admission")
+                    outcome = exc
+                db.execute("RELEASE route_admission")
+                outcomes.append(outcome)
+        return outcomes
+
+    def defer_release(self, token: str, state: str, hint: float | None, *, share_cooldown: bool) -> None:
+        """Keep the active ticket counted until its terminal state is written."""
+        with self._release_lock:
+            self._pending_releases[token] = (state, hint, share_cooldown)
+        logger.warning("Swarm route ticket release deferred after journal contention")
+
+    def reconcile_releases(self) -> None:
+        """Resolve outstanding releases without re-entering any provider call."""
+        with self._release_lock:
+            pending = tuple(self._pending_releases.items())
+        for token, (state, hint, share_cooldown) in pending:
+            self.finish(token, state, hint, share_cooldown=share_cooldown)
+            with self._release_lock:
+                self._pending_releases.pop(token, None)
+
+    def start_generation(
+        self, batch: str, generation: int, *, recover_existing: bool = False, dispatch_control: bool = False,
+    ) -> None:
+        """Retire abandoned tickets under the batch lease before enqueue."""
+        with self.journal.transaction(write=True) as db:
+            ensure_stop_table(db)
+            _ensure_scheduling(db)
+            if dispatch_control:
+                db.execute(
+                    """INSERT INTO swarm_dispatch_control(batch,generation) VALUES(?,?)
+                    ON CONFLICT(batch) DO UPDATE SET generation=excluded.generation""",
+                    (batch, generation),
+                )
+            db.execute(
+                """UPDATE swarm_slots SET state='abandoned', ended_at=?
+                WHERE workspace=? AND batch=? AND generation<=? AND state IN ('queued','held','active')""",
+                (self.clock(), self.workspace, batch, generation if recover_existing else generation - 1),
+            )
+
+    def set_capacity(self, name: str, limit: int, instances: list[str], *, account: bool = False) -> dict:
+        with self.journal.transaction(write=True) as db:
+            _ensure_scheduling(db)
+            return replace_capacity(db, ACCOUNT_SCOPE if account else self.workspace, name, limit, instances)
+
+    def set_route_limit(self, provider: str, model: str, limit: int | None) -> dict:
+        """Set the workspace's route ceiling, preserving active calls and cooldowns."""
+        from wairu.sessions.swarm_routes import split_route
+
+        if split_route(f"{provider}/{model}") != (provider, model):
+            raise ValueError("Choose a configured INSTANCE:MODEL for the route limit")
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 2**31 - 1):
+            raise ValueError("Route capacity requires a positive concurrency limit")
+        key = (self.workspace, provider, model)
+        ceiling = MAX_ROUTE_CALLS if limit is None else limit
+        with self.journal.transaction(write=True) as db:
+            _ensure_scheduling(db)
+            if limit is None:
+                db.execute("DELETE FROM swarm_route_limits WHERE workspace=? AND provider=? AND model=?", key)
+            else:
+                db.execute(
+                    """INSERT INTO swarm_route_limits VALUES(?,?,?,?)
+                    ON CONFLICT(workspace,provider,model) DO UPDATE SET ceiling=excluded.ceiling""",
+                    (*key, limit),
+                )
+            db.execute(
+                """UPDATE swarm_routes SET capacity=CASE WHEN strikes=0 THEN ? ELSE min(capacity,?) END
+                WHERE workspace=? AND provider=? AND model=?""",
+                (ceiling, ceiling, *key),
+            )
+        return {"instance": provider, "model": model, "limit": ceiling, "explicit": limit is not None}
+
+    def route_limits(self) -> list[dict]:
+        with self.journal.transaction() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='swarm_route_limits'").fetchone():
+                return []
+            return [dict(row) for row in db.execute(
+                """SELECT l.provider AS instance,l.model,l.ceiling AS 'limit',
+                coalesce(r.capacity,l.ceiling) AS capacity
+                FROM swarm_route_limits l LEFT JOIN swarm_routes r USING(workspace,provider,model)
+                WHERE l.workspace=? ORDER BY l.provider,l.model""",
+                (self.workspace,),
+            )]
+
+    def capacities(self, *, account_only: bool = False) -> list[dict]:
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                local = [] if account_only else list_capacity(db, self.workspace)
+                return local + list_capacity(db, ACCOUNT_SCOPE)
+        except FileNotFoundError:
+            return []
+
+    def has_configured_limits(self, route: tuple[str, str] | None = None) -> bool:
+        """Check current route ceilings and capacity groups in one snapshot."""
+        instance, model = route if route is not None else (None, None)
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                tables = {row["name"] for row in db.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table' "
+                    "AND name IN ('swarm_capacity_instances','swarm_route_limits')"
+                )}
+                if "swarm_route_limits" in tables and db.execute(
+                    "SELECT 1 FROM swarm_route_limits WHERE workspace=? "
+                    "AND (? IS NULL OR (provider=? AND model=?)) LIMIT 1",
+                    (self.workspace, instance, instance, model),
+                ).fetchone():
+                    return True
+                return "swarm_capacity_instances" in tables and db.execute(
+                    "SELECT 1 FROM swarm_capacity_instances WHERE workspace IN (?,'') "
+                    "AND (? IS NULL OR provider=?) LIMIT 1",
+                    (self.workspace, instance, instance),
+                ).fetchone() is not None
+        except FileNotFoundError:
+            return False
+
+    def remove_capacity(self, name: str, *, account: bool = False) -> bool:
+        if not self.journal.path.is_file():
+            return False
+        with self.journal.transaction(write=True) as db:
+            return remove_capacity(db, ACCOUNT_SCOPE if account else self.workspace, name)
+
+    def live_turn_capacity(self, db: Connection, turn: str) -> dict | None:
+        """Read a recorded turn's current slot and counts from one journal snapshot."""
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
+            return None
+        ticket = db.execute(
+            """SELECT s.provider,s.model,s.state,s.queued_at,s.started_at,r.capacity,r.blocked_until
+            FROM swarm_slots s JOIN swarm_routes r USING(workspace,provider,model)
+            WHERE s.workspace=? AND s.batch=? AND s.state IN ('queued','active') ORDER BY s.seq DESC LIMIT 1""",
+            (self.workspace, turn),
+        ).fetchone()
+        if ticket is None:
+            return None
+        provider, model, state = ticket["provider"], ticket["model"], ticket["state"]
+        counts = dict(db.execute(
+            """SELECT state,count(*) FROM swarm_slots WHERE workspace=? AND provider=? AND model=?
+            AND state IN ('queued','active') GROUP BY state""",
+            (self.workspace, provider, model),
+        ))
+        now = self.clock()
+        shared_until = account_cooldown(db, provider)
+        return {
+            "provider": provider, "model": model, "state": state,
+            "seconds": max(0.0, now - ticket["started_at" if state == "active" else "queued_at"]),
+            "cooldown": max(0.0, max(ticket["blocked_until"], shared_until) - now) if state == "queued" else 0.0,
+            **({"cooldown_scope": "account"} if state == "queued" and shared_until > max(now, ticket["blocked_until"]) else {}),
+            "limit": ticket["capacity"], "active": counts.get("active", 0), "queued": counts.get("queued", 0),
+            "groups": [
+                {key: value for key, value in group.items() if key != "instances"}
+                for scope in (self.workspace, ACCOUNT_SCOPE) for group in list_capacity(db, scope)
+                if provider in group["instances"]
+            ],
+        }
+
+    def bind(
+        self, batch: str, generation: int, member: int, deadline: float, *,
+        check_admission: Callable[[Connection], None] | None = None,
+        check_waiting: Callable[[Connection], None] | None = None,
+        cancel_retires_ticket: Callable[[], bool] | None = None,
+        shared_only: bool = False,
+    ) -> MemberSchedule:
+        return MemberSchedule(
+            self, batch, generation, member, deadline, check_admission=check_admission,
+            check_waiting=check_waiting, cancel_retires_ticket=cancel_retires_ticket, shared_only=shared_only,
+        )
+
+    def _reap_dead(self, db, batches, now):
+        """Probe the same OS-released lease as resume, never infer death from elapsed time."""
+        for workspace, batch in batches:
+            writer = JournalWriter(self.journal, workspace, "", "swarm", batch)
+            try:
+                with writer.claim():
+                    db.execute(
+                        """UPDATE swarm_slots SET state='abandoned', ended_at=?
+                        WHERE workspace=? AND batch=? AND state IN ('queued','held','active')""",
+                        (now, workspace, batch),
+                    )
+            except CoordinatorBusy:
+                continue
+
+    def _capacity_blockers(self, db, key, seq, route_capacity, limits, now):
+        rows = db.execute(
+            """SELECT batch,state FROM swarm_slots
+            WHERE workspace=? AND provider=? AND model=? AND
+                (state='active' OR (state='queued' AND seq<?))""",
+            (*key, seq),
+        ).fetchall()
+        if len(rows) >= route_capacity or any(row["state"] == "queued" for row in rows):
+            return {(key[0], row["batch"]) for row in rows}
+        for limit in limits:
+            if blockers := capacity_blockers(db, *limit, seq, now):
+                return blockers
+        return set()
+
+    def waits_on_capacity(self, token, owner, provider, model) -> bool:
+        """Defer a queued ticket while a read snapshot proves it cannot be granted."""
+        [outcome] = self._check_wait_group([_WaitCheck(token, owner, provider, model, copy_context())])
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def check_capacity_wait(self, token: str, owner: MemberSchedule, provider: str, model: str) -> bool:
+        if self.wait_batch_size <= 1:
+            return await asyncio.to_thread(self.waits_on_capacity, token, owner, provider, model)
+        ready = asyncio.get_running_loop().create_future()
+        self._wait_checks.append((_WaitCheck(token, owner, provider, model, copy_context()), ready))
+        if self._wait_drain is None:
+            self._wait_drain = asyncio.create_task(self._drain_wait_checks())
+        return await ready
+
+    async def _drain_wait_checks(self) -> None:
+        pending: list[tuple[_WaitCheck, asyncio.Future[bool]]] = []
+        try:
+            while self._wait_checks:
+                pending = self._wait_checks[:self.wait_batch_size]
+                del self._wait_checks[:self.wait_batch_size]
+                pending = [(check, future) for check, future in pending if not future.cancelled()]
+                if not pending:
+                    continue
+                try:
+                    outcomes = await asyncio.to_thread(self._check_wait_group, [check for check, _ in pending])
+                except Exception as exc:
+                    outcomes = [exc] * len(pending)
+                for (_, future), outcome in zip(pending, outcomes, strict=True):
+                    if future.done():
+                        continue
+                    if isinstance(outcome, Exception):
+                        future.set_exception(outcome)
+                    else:
+                        future.set_result(outcome)
+        finally:
+            for _, future in (*pending, *self._wait_checks):
+                future.cancel()
+            self._wait_checks.clear()
+            self._wait_drain = None
+
+    def _check_wait_group(self, checks: list[_WaitCheck]) -> list[bool | Exception]:
+        now = self.clock()
+        deadlines = [check.owner.deadline for check in checks if check.owner.deadline > now]
+        if not deadlines:
+            return [False] * len(checks)
+        with self._release_lock:
+            if self._pending_releases:
+                return [False] * len(checks)
+        try:
+            with self.journal.transaction(timeout=min(POLL_SECONDS, min(deadlines) - now)) as db:
+                db.execute("BEGIN")
+                blockers_by_check = [self._wait_blockers_in(db, check) for check in checks]
+        except OperationalError as exc:
+            if not _is_contention(exc):
+                raise
+            return [False] * len(checks)
+        # Probe foreign leases only after releasing the read snapshot.
+        return [
+            self._still_waiting(check, blockers)
+            for check, blockers in zip(checks, blockers_by_check, strict=True)
+        ]
+
+    def _wait_blockers_in(self, db: Connection, check: _WaitCheck) -> set[tuple[str, str]] | None | Exception:
+        """An empty blocker set proves a cooldown. None requires a write-path recheck."""
+        owner = check.owner
+        now = self.clock()
+        if now >= owner.deadline:
+            return None
+        key = (self.workspace, check.provider, check.model)
+        ticket = db.execute(
+            """SELECT t.seq,r.capacity,r.blocked_until
+            FROM swarm_slots t JOIN swarm_routes r USING(workspace,provider,model)
+            WHERE t.id=? AND t.workspace=? AND t.provider=? AND t.model=?
+            AND t.batch=? AND t.generation=? AND t.state='queued'
+            AND NOT EXISTS (SELECT 1 FROM swarm_member_stops
+            WHERE batch=t.batch AND member=t.member AND generation<=t.generation)""",
+            (check.token, *key, owner.batch, owner.generation),
+        ).fetchone()
+        if ticket is None or dispatch_hold_in(db, owner.batch) is not None:
+            return None
+        limits = capacity_limits(db, self.workspace, check.provider)
+        if owner.shared_only and not limits and _configured_route_ceiling(db, key) is None:
+            return None
+        blocked_until = max(ticket["blocked_until"], account_cooldown(db, check.provider))
+        if blocked_until >= owner.deadline:
+            return None
+        cooling = blocked_until > now
+        blockers = set() if cooling else self._capacity_blockers(db, key, ticket["seq"], ticket["capacity"], limits, now)
+        if not cooling and not blockers:
+            return None
+        if owner.check_waiting is not None:
+            try:
+                check.context.run(owner.check_waiting, db)
+            except SQLiteError:
+                raise
+            except Exception as exc:
+                return exc
+        return blockers
+
+    def _still_waiting(self, check: _WaitCheck, blockers: set[tuple[str, str]] | None | Exception) -> bool | Exception:
+        if isinstance(blockers, Exception):
+            return blockers
+        if blockers is None or self.clock() >= check.owner.deadline:
+            return False
+        try:
+            return all(
+                (workspace, batch) == (self.workspace, check.owner.batch)
+                or JournalWriter(self.journal, workspace, "", "swarm", batch).claimed()
+                for workspace, batch in blockers
+            )
+        except Exception as exc:
+            return False if _is_contention(exc) else exc
+
+    def poll(self, token, owner, provider, model) -> float | None:
+        """Return the wait in seconds or zero after atomically claiming a slot."""
+        self.reconcile_releases()
+        with self.journal.transaction(write=True) as db:
+            return self._poll_in(db, token, owner, provider, model)
+
+    def _poll_in(self, db, token, owner, provider, model) -> float | None:
+        key = (self.workspace, provider, model)
+        now = self.clock()
+        if now >= owner.deadline:
+            raise ScheduleDeadline("Request reached its scheduling deadline")
+        if owner.check_admission is not None:
+            # Check the owner's fence in the same transaction as the grant.
+            owner.check_admission(db)
+        if db.execute(
+            """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=?
+            AND generation<=? LIMIT 1""",
+            (owner.batch, owner.member, owner.generation),
+        ).fetchone():
+            raise StopBeforeDispatch
+        held = dispatch_hold_in(db, owner.batch) is not None
+        limits = capacity_limits(db, self.workspace, provider)
+        ceiling = _configured_route_ceiling(db, key)
+        if owner.shared_only and not limits and ceiling is None and not held:
+            # A route without configured limits can skip capacity after the dispatch fences pass.
+            if owner.track_dispatch:
+                # A request admitted without a limit still invalidates no-send proof.
+                db.execute(
+                    """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
+                    state,queued_at,started_at,ended_at,request_start_seq,request_stream)
+                    VALUES(?,?,?,?,?,?,?,'released',?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET state=excluded.state,
+                    started_at=excluded.started_at,ended_at=excluded.ended_at
+                    WHERE swarm_slots.state='queued'""",
+                    (token, *key, owner.batch, owner.generation, owner.member, now, now, now,
+                     owner.request_start_seq, owner.request_stream),
+                )
+            else:
+                db.execute(
+                    "UPDATE swarm_slots SET state='released',ended_at=? WHERE id=? AND state='queued'",
+                    (now, token),
+                )
+            return 0.0
+        db.execute(
+            """INSERT INTO swarm_routes(workspace,provider,model,capacity)
+            VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
+            (*key, ceiling if ceiling is not None else MAX_ROUTE_CALLS),
+        )
+        db.execute(
+            """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at,
+            request_start_seq,request_stream) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+            (token, *key, owner.batch, owner.generation, owner.member, "held" if held else "queued", now,
+             owner.request_start_seq, owner.request_stream),
+        )
+        ticket = db.execute("SELECT seq,state FROM swarm_slots WHERE id=?", (token,)).fetchone()
+        if held and ticket["state"] == "held":
+            return min(1.0, owner.deadline - now)
+        if ticket["state"] != "queued":
+            raise ValueError("Swarm request is no longer queued")
+        route = db.execute(
+            """SELECT * FROM swarm_routes
+            WHERE workspace=? AND provider=? AND model=?""",
+            key,
+        ).fetchone()
+        blocked_until = max(route["blocked_until"], account_cooldown(db, provider))
+        if blocked_until > now:
+            if blocked_until >= owner.deadline:
+                # Commit the queued record so the caller can record its expiry.
+                return None
+            return min(blocked_until - now, POLL_SECONDS)
+        if blockers := self._capacity_blockers(db, key, ticket["seq"], route["capacity"], limits, now):
+            self._reap_dead(db, blockers - {(self.workspace, owner.batch)}, now)
+            return min(POLL_SECONDS, owner.deadline - now)
+        # Compare the stop with the grant in the same write transaction.
+        # A busy coordinator's polling interval cannot let a stopped waiter send.
+        db.execute(
+            "UPDATE swarm_slots SET state='active', started_at=? WHERE id=?", (now, token)
+        )
+        return 0.0
+
+    def finish(self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True) -> bool:
+        """Retire a slot and report whether its ticket ended before admission."""
+        with self.journal.transaction(write=True) as db:
+            now = self.clock()
+            ticket = db.execute(
+                "SELECT * FROM swarm_slots WHERE id=? AND workspace=?", (token, self.workspace)
+            ).fetchone()
+            if not ticket or ticket["state"] not in {"active", "queued", "held"}:
+                return False
+            account = account_for_slot(db, token) if (
+                share_cooldown and state == "throttled" and ticket["state"] == "active"
+            ) else None
+            db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
+            if ticket["state"] == "active" and state == "unavailable" and hint is not None:
+                db.execute("""UPDATE swarm_routes SET blocked_until=max(blocked_until,?)
+                    WHERE workspace=? AND provider=? AND model=?""",
+                    (now + hint, self.workspace, ticket["provider"], ticket["model"]),
+                )
+            if ticket["state"] != "active" or state not in {"throttled", "completed"}:
+                return ticket["started_at"] is None
+            key = (self.workspace, ticket["provider"], ticket["model"])
+            route = db.execute(
+                """SELECT * FROM swarm_routes
+                WHERE workspace=? AND provider=? AND model=?""",
+                key,
+            ).fetchone()
+            if state == "throttled":
+                shrink = (
+                    route["last_shrink"] is None or now - route["last_shrink"] >= SHRINK_INTERVAL
+                )
+                strikes = min(6, route["strikes"] + int(shrink))
+                if not route["strikes"] and hint is not None and hint > 0:
+                    delay = hint
+                else:
+                    backoff = min(60, 3 * 2 ** max(0, strikes - 1))
+                    delay = max(hint or 0.0, random.uniform(backoff / 2, backoff))
+                until = max(route["blocked_until"], now + delay)
+                if account:
+                    cool_account(db, account, now + delay)
+                db.execute(
+                    """UPDATE swarm_routes SET capacity=?,strikes=?,blocked_until=?,
+                    last_shrink=?,probe_after=? WHERE workspace=? AND provider=? AND model=?""",
+                    (
+                        max(1, route["capacity"] // 2) if shrink else route["capacity"],
+                        strikes,
+                        until,
+                        now if shrink else route["last_shrink"],
+                        until + RECOVERY_SECONDS,
+                        *key,
+                    ),
+                )
+            elif (
+                route["strikes"]
+                and now >= route["probe_after"]
+                and ticket["started_at"] >= route["blocked_until"]
+            ):
+                ceiling = _configured_route_ceiling(db, key) or MAX_ROUTE_CALLS
+                capacity = min(ceiling, route["capacity"] + 1)
+                db.execute(
+                    """UPDATE swarm_routes SET capacity=?,strikes=?,probe_after=?
+                    WHERE workspace=? AND provider=? AND model=?""",
+                    (
+                        capacity,
+                        0 if capacity == ceiling else route["strikes"],
+                        now + RECOVERY_SECONDS,
+                        *key,
+                    ),
+                )
+        return False
+
+    def snapshot(self, batch: str, generation: int) -> list[dict]:
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='swarm_slots' AND type='table'"
+            ).fetchone():
+                return []
+            rows = db.execute(
+                """SELECT s.provider,s.model,r.capacity,r.blocked_until,
+                SUM(s.state='active') AS active,SUM(s.state='queued') AS queued,
+                SUM(s.state='held') AS held,
+                SUM(s.state='throttled') AS throttled,SUM(s.state='abandoned') AS abandoned,
+                COUNT(*) AS requests,
+                GROUP_CONCAT(CASE WHEN s.state='active' THEN s.member END) AS active_members,
+                GROUP_CONCAT(CASE WHEN s.state='queued' THEN s.member END) AS queued_members,
+                GROUP_CONCAT(CASE WHEN s.state='held' THEN s.member END) AS held_members
+                FROM swarm_slots s JOIN swarm_routes r USING(workspace,provider,model)
+                WHERE s.workspace=? AND s.batch=? AND s.generation=?
+                GROUP BY s.provider,s.model ORDER BY s.provider,s.model""",
+                (self.workspace, batch, generation),
+            ).fetchall()
+            result = [dict(row) for row in rows]
+            for scope, field in ((self.workspace, "shared_capacity"), (ACCOUNT_SCOPE, "account_capacity")):
+                capacity_by_instance = {
+                    instance: {key: value for key, value in group.items() if key not in ("instances", "scope")}
+                    for group in list_capacity(db, scope) for instance in group["instances"]
+                }
+                for route in result:
+                    if capacity := capacity_by_instance.get(route["provider"]):
+                        route[field] = capacity
+            for route in result:
+                for field in ("active_members", "queued_members", "held_members"):
+                    csv = route[field]
+                    route[field] = sorted(map(int, csv.split(","))) if csv else []
+            return result
+
+
+async def _write(journal: SessionJournal, operation, *args, **kwargs):
+    for retry in (True, False):
+        # A cancelled enqueue must finish before its cleanup can retire the ticket.
+        task = asyncio.create_task(journal.run_write(operation, *args, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await drain_write(task)
+            raise
+        except OperationalError as exc:
+            # The failed journal transaction is closed before we retry it.
+            # The caller keeps the same ticket, and no provider work runs here.
+            if not retry or not _is_contention(exc):
+                raise
+            await asyncio.sleep(POLL_SECONDS)
+
+
+async def shared_model_schedule(
+    writer: JournalWriter, instance: str, model: str, wait_seconds: float, *, recovering: bool = False,
+    workspace: str | None = None,
+) -> MemberSchedule | None:
+    """Bind a single model request under its existing coordinator lease."""
+    scheduler = RouteScheduler(writer.journal, workspace if workspace is not None else writer.workspace)
+    configured = await asyncio.to_thread(scheduler.has_configured_limits, (instance, model))
+    if recovering or configured:
+        await _write(writer.journal, scheduler.start_generation, writer.id, writer.tail, recover_existing=True)
+    if configured:
+        return scheduler.bind(writer.id, writer.tail, 1, scheduler.clock() + wait_seconds, shared_only=True)
+    return None
+
+
+async def bind_turn_schedule(scheduler: RouteScheduler, receipts, *, scheduled: bool) -> MemberSchedule | None:
+    from wairu.sessions.turn_cancellation import cancellation_requested_in
+
+    generation = receipts.tail
+    if scheduled or receipts.provider_attempt:
+        # Reap the original turn's tickets under its lease, including when a group was removed.
+        await _write(scheduler.journal, scheduler.start_generation, receipts.id, generation, recover_existing=True)
+    if not scheduled:
+        return None
+
+    def check_admission(db):
+        if cancellation_requested_in(db, receipts.workspace, receipts.id):
+            raise SchedulePaused("Cancellation is queued for this turn")
+
+    def cancelled_turn_retires_slot():
+        try:
+            with scheduler.journal.transaction(timeout=POLL_SECONDS) as db:
+                return cancellation_requested_in(db, receipts.workspace, receipts.id)
+        except OperationalError as exc:
+            if not _is_contention(exc):
+                raise
+            return False
+
+    return scheduler.bind(
+        receipts.id, generation, 1, float("inf"), check_admission=check_admission, check_waiting=check_admission,
+        cancel_retires_ticket=cancelled_turn_retires_slot if receipts.opened.get("headless_cancellation") else None,
+        shared_only=True,
+    )
+
+
+async def recorded_capacity_schedule(client, receipts) -> MemberSchedule | None:
+    """Enroll ordinary recorded Lite attempts in the resolved provider's quota."""
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
+    scheduler = RouteScheduler(receipts.journal, receipts.workspace)
+    scheduled = await asyncio.to_thread(scheduler.has_configured_limits)
+    if scheduled and getattr(client, "supports_scheduled_recorded_streams", False) is not True:
+        raise UnsettledTurn("contract_changed", "Recorded provider capacity requires llmcore scheduled native streams")
+    return await bind_turn_schedule(scheduler, receipts, scheduled=scheduled)
+
+
+@dataclass
+class MemberSchedule:
+    scheduler: RouteScheduler
+    batch: str
+    generation: int
+    member: int
+    deadline: float
+    check_admission: Callable[[Connection], None] | None = None
+    check_waiting: Callable[[Connection], None] | None = None
+    cancel_retires_ticket: Callable[[], bool] | None = None
+    shared_only: bool = False
+    track_dispatch: bool = False
+    request_start_seq: int | None = None
+    request_stream: str | None = None
+    ended_before_admission: bool = field(default=False, init=False)
+
+    _delay_managed_error: Exception | None = None
+
+    def for_request(self, stream: str, sequence: int) -> MemberSchedule:
+        return replace(self, request_start_seq=sequence, request_stream=stream, track_dispatch=True)
+
+    def handles_retry_delay(self, exc: BaseException) -> bool:
+        return exc is self._delay_managed_error
+
+    @asynccontextmanager
+    async def slot(self, provider: str, model: str):
+        token = uuid.uuid4().hex
+        state, hint = "failed", None
+        share_cooldown = True
+        observer = _wait_observer.get()
+        waiting = False
+        self.ended_before_admission = False
+        try:
+            while True:
+                delay = await self.scheduler.admit(token, self, provider, model)
+                if delay is None:
+                    raise ScheduleDeadline(
+                        "Route cannot admit another call before the swarm deadline"
+                    )
+                if delay == 0:
+                    if self.scheduler.admission_batch_size > 1 and self.scheduler.clock() >= self.deadline:
+                        raise ScheduleDeadline("Swarm deadline passed before provider dispatch")
+                    if waiting:
+                        waiting = False
+                        observer(provider, model, "admitted")
+                    break
+                if observer is not None and not waiting:
+                    observer(provider, model, "queued")
+                    waiting = True
+                await asyncio.sleep(delay)
+                if delay <= POLL_SECONDS:
+                    while await self.scheduler.check_capacity_wait(token, self, provider, model):
+                        await asyncio.sleep(POLL_SECONDS)
+            self._delay_managed_error = None
+            yield
+            state = "completed"
+        except StopBeforeDispatch:
+            state = "cancelled"
+            raise asyncio.CancelledError(MEMBER_STOP) from None
+        except (asyncio.CancelledError, GeneratorExit, SchedulePaused):
+            state = "cancelled"
+            raise
+        except ScheduleDeadline:
+            state = "expired"
+            raise
+        except Exception as exc:
+            provider_error = getattr(exc, "provider_error", None) or exc
+            if getattr(provider_error, "status_code", None) == 503:
+                if (hint := service_retry_after(provider_error)) is not None:
+                    self._delay_managed_error = exc
+                    state = "unavailable"
+            elif classify(provider_error) == ErrorClass.RATE_LIMIT:
+                self._delay_managed_error = exc
+                state, hint = "throttled", retry_after_hint(provider_error)
+                share_cooldown = getattr(provider_error, "rate_limit_scope", None) != "route"
+            raise
+        finally:
+            if waiting:
+                observer(provider, model, "ended")
+            try:
+                cancelled_with_turn = (
+                    state == "cancelled" and self.cancel_retires_ticket is not None
+                    and await asyncio.to_thread(self.cancel_retires_ticket)
+                )
+                if not cancelled_with_turn:
+                    self.ended_before_admission = await _write(
+                        self.scheduler.journal, self.scheduler.finish, token, state, hint,
+                        share_cooldown=share_cooldown,
+                    )
+            except OperationalError as exc:
+                if not _is_contention(exc):
+                    raise
+                # Preserve the provider's reply or error. The lease still consumes
+                # capacity and a later poll can commit its release without resending.
+                self.scheduler.defer_release(token, state, hint, share_cooldown=share_cooldown)

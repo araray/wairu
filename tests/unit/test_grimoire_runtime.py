@@ -97,7 +97,12 @@ class TestBundledComposition:
     def test_required_spells_cover_the_wairu_surface(self):
         ids = {required.spell_id for required in REQUIRED_SPELLS}
         assert ids == {
+            "wairu/council/independent_review",
+            "wairu/council/facilitate",
             "wairu/headless/system",
+            "wairu/headless/response_schema",
+            "wairu/headless/response_repair",
+            "wairu/tools/native_guidance",
             "wairu/repl/system",
             "wairu/fly/system",
             "wairu/fly/iteration",
@@ -105,7 +110,13 @@ class TestBundledComposition:
             "wairu/fly/retry_tools_approved",
             "wairu/turn/continuation_direct_answer",
             "wairu/subagents/worker_system",
+            "wairu/subagents/post_edit_evidence",
             "wairu/subagents/continuation",
+            "wairu/subagents/continue_after_tool_limit",
+            "wairu/subagents/peer_assignment",
+            "wairu/subagents/guarded_peer_assignment",
+            "wairu/subagents/peer_observation",
+            "wairu/subagents/cross_peer_assignment",
             "wairu/solvers/premature_complete",
             "wairu/solvers/plan_exhausted",
             "research/goal",
@@ -177,6 +188,12 @@ class TestUserOverlay:
         runtime = build_grimoire_runtime({"user_repo_path": str(root)})
         assert root.exists()
         assert runtime.grimoire.layers == [LLMCORE_LAYER, WAIRU_LAYER, USER_LAYER]
+
+    def test_read_only_inspection_does_not_scaffold_missing_overlay(self, tmp_path):
+        root = tmp_path / "missing-overlay"
+        with pytest.raises(ConfigurationError):
+            build_grimoire_runtime({"user_repo_path": str(root)}, validate=False, overlay_writable=False)
+        assert not root.exists()
 
     def test_unparseable_overlay_spell_fails_startup(self, tmp_path):
         root = _scaffold_user_repo(tmp_path)

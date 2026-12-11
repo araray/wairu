@@ -278,6 +278,26 @@ class TestCollisionFirstWins:
         assert entry.rune_id == f"{PLUGIN_RUNE_PREFIX}/builtin/shared_name"
         assert catalog.registered_rune_count == 1
 
+    def test_mcp_replacement_retires_handlers_and_keeps_updated_policy(self, runtime):
+        from grimoire.bind import wairu as adapter
+
+        if not hasattr(adapter, "replace_wairu_runtime_runes"):
+            pytest.skip("runtime rune ownership requires Grimoire 0.4.1")
+        catalog = RuneCatalog(runtime)
+        (old,) = catalog.sync("mcp:sample", [_tool("sample__tool", requires_approval=False)])
+        fresh = _tool("sample__tool", requires_approval=True)
+        catalog.replace_mcp_sources({"mcp:sample"}, [("mcp:sample", [fresh])])
+        assert fresh.rune_id == old.rune_id
+        assert catalog.entry_for(fresh.name).definition.requires_approval is True
+        assert catalog.handler_for(fresh.rune_id) is fresh.handler
+        assert runtime.grimoire.get_rune(fresh.rune_id).requires_approval is True
+        runtime.reload()
+        assert runtime.grimoire.get_rune(fresh.rune_id).requires_approval is True
+        catalog.replace_mcp_sources({"mcp:sample"}, [])
+        assert catalog.handler_for(fresh.rune_id) is None
+        assert catalog.entry_for(fresh.name) is None
+        assert fresh.rune_id not in {rune.id for rune in runtime.grimoire.list_runes()}
+
     def test_register_plugin_idempotent_per_name(self, runtime):
         catalog = RuneCatalog(runtime)
         first = _tool("dup")

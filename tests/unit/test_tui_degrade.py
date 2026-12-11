@@ -89,6 +89,7 @@ async def test_tui_launch_degrades_to_repl_with_message(capsys):
         fake_session.initialize = AsyncMock()
         fake_session.run = AsyncMock()
         fake_session.cleanup = AsyncMock()
+        fake_session.startup_route_notice = ""
 
         # Replace the session class so no real llmcore/config work happens.
         original = run_mod.REPLSession

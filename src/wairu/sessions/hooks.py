@@ -10,6 +10,7 @@ Configured under ``[wairu.hooks]``; every key is a shell command string
     pre_tool = ["/usr/local/bin/wairu-guard"]
     post_tool = "logger -t wairu-tool"
     timeout = 10          # seconds per hook run (default 10)
+    require_pre_tool = true
 
 Semantics:
 
@@ -23,17 +24,18 @@ Semantics:
   variables and a JSON result summary on stdin; its exit code is ignored.
 
 Hooks are disabled by default (no ``[wairu.hooks]`` section → no runner).
-Hook failures — spawn errors, timeouts — are logged and never fatal: only
-the deliberate non-zero exit of ``pre_tool`` has an effect (the block).
+With ``require_pre_tool``, the configured guard must exit zero. Otherwise,
+missing or failed hook invocations preserve the existing allow policy.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import os
-import subprocess
+import math
 from dataclasses import dataclass
+from time import monotonic_ns
 from typing import Any, Optional, Union
 
 logger = logging.getLogger(__name__)
@@ -66,11 +68,12 @@ class HookSettings:
     pre_tool: Optional[HookCommand] = None
     post_tool: Optional[HookCommand] = None
     timeout: float = DEFAULT_HOOK_TIMEOUT
+    require_pre_tool: bool = False
 
     @property
     def any_configured(self) -> bool:
         """Whether at least one hook command is configured."""
-        return any((self.session_start, self.pre_tool, self.post_tool))
+        return any((self.session_start, self.pre_tool, self.post_tool, self.require_pre_tool))
 
 
 def _parse_command(section: dict[str, Any], key: str) -> Optional[HookCommand]:
@@ -86,11 +89,12 @@ def _parse_command(section: dict[str, Any], key: str) -> Optional[HookCommand]:
     return None
 
 
-def build_hook_runner(section: Any) -> Optional["HookRunner"]:
+def build_hook_runner(section: Any, *, provider_config: Any = None) -> Optional["HookRunner"]:
     """Build a :class:`HookRunner` from a ``[wairu.hooks]`` section.
 
     Args:
         section: The raw config section (any type is tolerated).
+        provider_config: Effective provider config used to identify custom key variables.
 
     Returns:
         A runner when at least one hook is configured, else ``None``
@@ -98,15 +102,23 @@ def build_hook_runner(section: Any) -> Optional["HookRunner"]:
     """
     if not isinstance(section, dict) or not section:
         return None
+    required = section.get("require_pre_tool", False)
+    if type(required) is not bool:
+        logger.warning("[wairu.hooks] require_pre_tool must be a boolean. Pre-tool guard is unavailable.")
+        section = {**section, "pre_tool": None}
+        required = True
     settings = HookSettings(
         session_start=_parse_command(section, "session_start"),
         pre_tool=_parse_command(section, "pre_tool"),
         post_tool=_parse_command(section, "post_tool"),
         timeout=_parse_timeout(section),
+        require_pre_tool=required,
     )
     if not settings.any_configured:
         return None
-    return HookRunner(settings)
+    runner = HookRunner(settings)
+    runner.protect_provider_keys(provider_config)
+    return runner
 
 
 def _parse_timeout(section: dict[str, Any]) -> float:
@@ -116,20 +128,58 @@ def _parse_timeout(section: dict[str, Any]) -> float:
     except (TypeError, ValueError):
         logger.warning("[wairu.hooks] timeout must be a number — using default")
         return DEFAULT_HOOK_TIMEOUT
-    return timeout if timeout > 0 else DEFAULT_HOOK_TIMEOUT
+    return timeout if math.isfinite(timeout) and timeout > 0 else DEFAULT_HOOK_TIMEOUT
+
+
+@dataclass(frozen=True)
+class HookOutcome:
+    state: str
+    allowed: bool
+    elapsed_ns: int
+    exit_code: int | None = None
+
+    @property
+    def denial(self):
+        reason = {"timeout": "required pre_tool hook timed out", "unavailable": "required pre_tool hook unavailable"}
+        return reason.get(self.state, PRE_TOOL_BLOCKED_ERROR)
+
+    def trace_fields(self, phase):
+        return {"phase": phase, **self.receipt_fields()}
+
+    def receipt_fields(self) -> dict[str, Any]:
+        return {"state": self.state, "allowed": self.allowed, "elapsed_ns": self.elapsed_ns, "exit_code": self.exit_code}
+
+
+def valid_hook_outcome(phase: str, outcome: Any) -> bool:
+    if not isinstance(outcome, dict) or outcome.keys() != {"state", "allowed", "elapsed_ns", "exit_code"}:
+        return False
+    state, allowed, elapsed, code = (outcome[field] for field in ("state", "allowed", "elapsed_ns", "exit_code"))
+    if type(allowed) is not bool or type(elapsed) is not int or elapsed < 0:
+        return False
+    if phase == "post_tool" and not allowed:
+        return False
+    if state == "passed":
+        return type(code) is int and code == 0 and allowed
+    if state == "nonzero":
+        return type(code) is int and code != 0 and allowed == (phase == "post_tool")
+    return state in ("timeout", "unavailable") and code is None
 
 
 class HookRunner:
     """Executes the configured lifecycle hooks.
 
-    All methods are synchronous (async callers run them via
-    ``asyncio.to_thread``) and never raise — the only observable failure is
-    :meth:`run_pre_tool` returning ``False`` on a hook's deliberate
-    non-zero exit.
+    Async dispatch owns the hook process for cancellation. The synchronous
+    entry points are retained for callers outside the event loop.
     """
 
     def __init__(self, settings: HookSettings) -> None:
         self._settings = settings
+        self._provider_key_names: set[str] = set()
+
+    def protect_provider_keys(self, config: Any) -> None:
+        from wairu.credentials import provider_command_key_names
+
+        self._provider_key_names.update(provider_command_key_names(config))
 
     @property
     def settings(self) -> HookSettings:
@@ -139,7 +189,7 @@ class HookRunner:
     @property
     def has_pre_tool(self) -> bool:
         """Whether a ``pre_tool`` hook is configured."""
-        return self._settings.pre_tool is not None
+        return self._settings.require_pre_tool or self._settings.pre_tool is not None
 
     @property
     def has_post_tool(self) -> bool:
@@ -155,12 +205,12 @@ class HookRunner:
         command = self._settings.session_start
         if command is None:
             return
-        self._run(
+        asyncio.run(self._run(
             "session_start",
             command,
             env={"WAIRU_SESSION_ID": str(session_id)},
             stdin_payload={"session_id": str(session_id)},
-        )
+        ))
 
     def run_pre_tool(
         self,
@@ -168,38 +218,16 @@ class HookRunner:
         risk_level: str,
         arguments: dict[str, Any],
     ) -> bool:
-        """Fire the ``pre_tool`` hook for one tool execution.
+        """Return the pre-tool decision for synchronous callers."""
+        return not self.has_pre_tool or asyncio.run(self.check_pre_tool(tool_name, risk_level, arguments)).allowed
 
-        Args:
-            tool_name: Tool about to execute (→ ``WAIRU_TOOL_NAME``).
-            risk_level: The tool's risk level (→ ``WAIRU_TOOL_RISK``).
-            arguments: Tool arguments, sent as JSON on stdin.
-
-        Returns:
-            ``False`` only when the hook ran and exited non-zero (block the
-            tool); ``True`` otherwise — including when the hook itself
-            failed to run or timed out (logged, non-fatal).
-        """
-        command = self._settings.pre_tool
-        if command is None:
-            return True
-        completed = self._run(
+    async def check_pre_tool(self, tool_name, risk_level, arguments):
+        return await self._run(
             "pre_tool",
-            command,
+            self._settings.pre_tool,
             env={"WAIRU_TOOL_NAME": str(tool_name), "WAIRU_TOOL_RISK": str(risk_level)},
             stdin_payload=arguments,
         )
-        if completed is None:
-            return True  # hook failure is non-fatal — only a real exit blocks
-        if completed.returncode != 0:
-            logger.info(
-                "pre_tool hook blocked %s (exit %d)%s",
-                tool_name,
-                completed.returncode,
-                self._stderr_note(completed),
-            )
-            return False
-        return True
 
     def run_post_tool(
         self,
@@ -208,12 +236,13 @@ class HookRunner:
         summary: dict[str, Any],
     ) -> None:
         """Fire the ``post_tool`` hook (exit code ignored)."""
-        command = self._settings.post_tool
-        if command is None:
-            return
-        self._run(
+        if self.has_post_tool:
+            asyncio.run(self.observe_post_tool(tool_name, risk_level, summary))
+
+    async def observe_post_tool(self, tool_name, risk_level, summary):
+        return await self._run(
             "post_tool",
-            command,
+            self._settings.post_tool,
             env={"WAIRU_TOOL_NAME": str(tool_name), "WAIRU_TOOL_RISK": str(risk_level)},
             stdin_payload=summary,
         )
@@ -222,42 +251,71 @@ class HookRunner:
     # Internals
     # ------------------------------------------------------------------
 
-    def _run(
+    async def _run(
         self,
         label: str,
-        command: HookCommand,
+        command: HookCommand | None,
         *,
         env: dict[str, str],
         stdin_payload: Any,
-    ) -> Optional[subprocess.CompletedProcess[bytes]]:
-        """Run one hook command; ``None`` on spawn failure/timeout."""
-        try:
-            payload = json.dumps(stdin_payload, default=str).encode("utf-8")
-        except (TypeError, ValueError):
-            payload = b"{}"
-        try:
-            # Deliberate shell execution: commands come from the user's own
-            # config file (same trust domain as the shell they run wairu in).
-            return subprocess.run(
-                command,
-                shell=isinstance(command, str),
-                input=payload,
-                env={**os.environ, **env},
-                capture_output=True,
-                timeout=self._settings.timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            logger.warning("%s hook timed out after %.1fs — ignored", label, self._settings.timeout)
-            return None
-        except Exception as e:
-            logger.warning("%s hook failed to run: %s — ignored", label, e)
-            return None
+    ) -> HookOutcome:
+        from wairu.credentials import provider_command_environment
+        from wairu.sessions.local_process import run_local_command, shell_output_sink
 
-    @staticmethod
-    def _stderr_note(completed: subprocess.CompletedProcess[bytes]) -> str:
-        stderr = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
-        return f": {stderr[:500]}" if stderr else ""
+        started = monotonic_ns()
+        outcome, exit_code = "unavailable", None
+        scope = shell_output_sink.set(None)
+        try:
+            if command is not None:
+                payload = json.dumps(stdin_payload, default=str).encode("utf-8")
+                result = await run_local_command(
+                    command, timeout_seconds=self._settings.timeout, output_limit=0,
+                    env={**provider_command_environment(key_names=self._provider_key_names), **env}, stdin_data=payload,
+                )
+                if result["timed_out"]:
+                    outcome = "timeout"
+                else:
+                    exit_code = result["returncode"]
+                    outcome = "passed" if exit_code == 0 else "nonzero"
+        except Exception:
+            pass
+        finally:
+            shell_output_sink.reset(scope)
+        allowed = label != "pre_tool" or (outcome == "passed" or (
+            outcome in {"timeout", "unavailable"} and not self._settings.require_pre_tool
+        ))
+        if outcome != "passed":
+            logger.warning("%s hook %s%s", label, outcome, " · tool denied" if not allowed else "")
+        return HookOutcome(outcome, allowed, monotonic_ns() - started, exit_code)
+
+
+async def check_pre_tool_hook(runner, name, risk, arguments):
+    if runner is None or not getattr(runner, "has_pre_tool", False):
+        return None
+    if isinstance(runner, HookRunner):
+        return await runner.check_pre_tool(name, risk, arguments)
+    started = monotonic_ns()
+    try:
+        allowed = bool(await asyncio.to_thread(runner.run_pre_tool, name, risk, arguments))
+    except Exception:
+        logger.warning("pre_tool hook invocation unavailable")
+        return HookOutcome("unavailable", True, monotonic_ns() - started)
+    return HookOutcome("passed" if allowed else "nonzero", allowed, monotonic_ns() - started)
+
+
+async def observe_post_tool_hook(runner, name, risk, result):
+    if runner is None or not getattr(runner, "has_post_tool", False):
+        return None
+    started = monotonic_ns()
+    try:
+        summary = build_post_tool_summary(name, result)
+        if isinstance(runner, HookRunner):
+            return await runner.observe_post_tool(name, risk, summary)
+        await asyncio.to_thread(runner.run_post_tool, name, risk, summary)
+    except Exception:
+        logger.warning("post_tool hook invocation unavailable")
+        return HookOutcome("unavailable", True, monotonic_ns() - started)
+    return None
 
 
 def build_post_tool_summary(tool_name: str, exec_result: dict[str, Any]) -> dict[str, Any]:

@@ -1,0 +1,92 @@
+"""Launch or restore a recorded headless Darwin turn."""
+
+import asyncio
+import sys
+
+from wairu.sessions.darwin_headless import DarwinHeadlessLimits
+from wairu.sessions.darwin_recording import DarwinRecording, snapshot_limits
+from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+from wairu.sessions.journal import CoordinatorBusy
+from wairu.sessions.trace import TraceRecorder
+
+
+def run_recorded_darwin(
+    recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
+    policy, authority, route_hint, retry_provider_at, options,
+):
+    from wairu.cli.commands.print_cmd import _emit_headless, _run_headless
+    from wairu.repl.route_picker import RouteChoice
+    from wairu.repl.startup_route import StartupRoute
+    from wairu.sessions.approval_policy import build_approval_callback
+
+    resume = recording is not None
+    recording = recording or DarwinRecording.create()
+    recorder = None
+    exit_code = 1
+    if stream is not None and resume:
+        stream.turn_id = recording.writer.id
+    try:
+        with recording.writer.claim():
+            if resume:
+                recording.load()
+                supplied_schema = options.pop("response_schema", None)
+                if supplied_schema is not None and (recording.response_contract is None
+                        or supplied_schema.digest != recording.response_contract.schema.digest):
+                    raise ValueError("Resume with the originally recorded Darwin response schema.")
+                if recording.completed is not None:
+                    if stream is not None:
+                        stream.replayed = True
+                    return _emit_headless(recording.completed, output_format, stream)
+                if (ready := recording.recover_completion()) is not None:
+                    asyncio.run(recording.complete(ready))
+                    if stream is not None:
+                        stream.replayed = True
+                    return _emit_headless(ready, output_format, stream)
+                opening = recording.opening
+                recording.assert_can_resume(retry_provider_at)
+                if opening["authority"] != authority:
+                    raise ValueError("The recorded Darwin tool authority changed. Restore the original profile to resume.")
+                mode, tools = policy
+                if ((mode != "default" and mode != opening["policy"][0])
+                        or (tools is not None and tools != opening["policy"][1])):
+                    raise ValueError("Resume with the recorded Darwin tool approval policy.")
+                saved_check = opening.get("verifier_arguments") or {}
+                if any(saved_check.get(key) != value for key, value in (options.get("darwin_verifier") or {}).items()):
+                    raise ValueError("Resume with the recorded Darwin verifier.")
+                route = FlyDarwinRoute.from_extra(opening)
+                route.assert_selection(*route_hint, engine="darwin", research=False)
+                effort = opening.get("effort")
+                if options.get("effort") is not None and options["effort"] != effort:
+                    raise ValueError("Resume with the recorded Darwin reasoning effort.")
+                if (options.get("key_from_dotenv") is not None) != opening["isolated_key"]:
+                    raise ValueError("Resume with the recorded Darwin credential loading mode.")
+                saved_mode, saved_tools = opening["policy"]
+                options.update(
+                    prompt=opening["prompt"], provider=route.provider, model=route.model, effort=effort,
+                    attachments=opening["attachments"], request_guidance=opening["request_guidance"],
+                    darwin_config=opening["darwin_config"], darwin_verifier=saved_check or None,
+                    darwin_limits=DarwinHeadlessLimits.from_config(opening["darwin_config"]),
+                    approval_callback=build_approval_callback(saved_mode, saved_tools), permission_mode=saved_mode,
+                    saved_route=StartupRoute(RouteChoice(route.provider, route.model, effort), route.scope,
+                                             opening["listed_effort"]),
+                    validate_config=route.verify_config,
+                )
+            snapshot_limits(options.get("darwin_config") or {})
+            if trace_file is not None:
+                recorder = TraceRecorder(
+                    trace_file, provider_attempts=True, trace_context=trace_context, trace_http=trace_http,
+                    trace_http_bodies=trace_http_bodies, agent_turn=True, darwin_timeline=True, turn_id=recording.writer.id,
+                )
+            exit_code = asyncio.run(_run_headless(
+                **options, output_format=output_format, stream=stream, engine="darwin", recorder=recorder,
+                darwin_recording=recording, darwin_opening={"policy": list(policy), "authority": authority},
+            ))
+            return exit_code
+    except (ValueError, CoordinatorBusy) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        if stream is not None:
+            stream.state, stream.detail = "darwin_recovery_refused", str(exc)
+        return exit_code
+    finally:
+        if recorder is not None:
+            recorder.close(exit_code)

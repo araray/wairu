@@ -6,6 +6,7 @@ Manage MCP (Model Context Protocol) servers:
 - list:    Show configured servers and their status
 - add:     Add a server to the user config (~/.config/wairu/config.toml)
 - remove:  Remove a server from the user config
+- enable/disable: Set a declared server's enabled flag in the active profile
 - test:    Connect to a server, list its tools, and disconnect
 
 Usage:
@@ -13,6 +14,7 @@ Usage:
     wairu mcp add <name> <command> [args...] [--env K=V] [--allow tool]
     wairu mcp add <name> --transport sse|http --url <url> [--header K=V]
     wairu mcp remove <name>
+    wairu mcp enable|disable <name>
     wairu mcp test <name>
     wairu mcp resources <name> [--read <uri>]
     wairu mcp prompts <name>
@@ -36,6 +38,7 @@ from typing import Any, Optional
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -65,8 +68,8 @@ def mcp_command(
     """Manage MCP servers.
 
     Args:
-        action: Action to perform (list, add, remove, test, resources,
-            prompts, serve).
+        action: Action to perform (list, add, remove, enable, disable, test, resources,
+            templates, prompts, serve).
         name: Server name (for add/remove/test/resources/prompts).
         command_args: Launch command followed by its arguments (stdio add).
         env: ``KEY=VALUE`` environment entries (stdio add).
@@ -120,18 +123,30 @@ def mcp_command(
             console.print("[dim]Usage: wairu mcp remove <name>[/dim]")
             raise typer.Exit(1)
         _remove_server(name)
+    elif action in {"enable", "disable"}:
+        from wairu.config.mcp_write import set_mcp_profile_enabled
+
+        if not name or command_args:
+            raise typer.BadParameter(f"Use wairu mcp {action} SERVER.")
+        try:
+            profile = set_mcp_profile_enabled(config, name, action == "enable")
+        except (OSError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        console.print(Text(f"{action.capitalize()}d MCP server {name} in {profile}."))
     elif action == "test":
         if not name:
             console.print("[red]Error: server name required for 'test'[/red]")
             console.print("[dim]Usage: wairu mcp test <name>[/dim]")
             raise typer.Exit(1)
         asyncio.run(_test_server(name, config))
-    elif action == "resources":
+    elif action in {"resources", "templates"}:
         if not name:
-            console.print("[red]Error: server name required for 'resources'[/red]")
-            console.print("[dim]Usage: wairu mcp resources <name> \\[--read <uri>][/dim]")
+            console.print(f"[red]Error: server name required for '{action}'[/red]")
             raise typer.Exit(1)
-        asyncio.run(_show_resources(name, config, read))
+        if action == "templates" and read:
+            console.print("[red]Use 'mcp resources --read' with the expanded URI to read a resource.[/red]")
+            raise typer.Exit(1)
+        asyncio.run(_show_resources(name, config, read, templates=action == "templates"))
     elif action == "prompts":
         if not name:
             console.print("[red]Error: server name required for 'prompts'[/red]")
@@ -143,8 +158,8 @@ def mcp_command(
     else:
         console.print(f"[red]Unknown action: {action}[/red]")
         console.print(
-            "[dim]Available actions: list, add, remove, test, resources, "
-            "prompts, serve[/dim]"
+            "[dim]Available actions: list, add, remove, enable, disable, test, resources, "
+            "templates, prompts, serve[/dim]"
         )
         raise typer.Exit(1)
 
@@ -438,8 +453,16 @@ async def _test_server(name: str, config: Optional[Path]) -> None:
             console.print(table)
 
         # Additive: note any resources/prompts the server also offers.
-        resources = await source.list_resources()
-        prompts = await source.list_prompts()
+        try:
+            resources = await source.list_resources()
+        except (LookupError, ValueError) as exc:
+            console.print(str(exc), markup=False)
+            resources = []
+        try:
+            prompts = await source.list_prompts()
+        except (LookupError, ValueError) as exc:
+            console.print(str(exc), markup=False)
+            prompts = []
         if resources or prompts:
             console.print(
                 f"[dim]Also offers {len(resources)} resource(s) and "
@@ -451,7 +474,7 @@ async def _test_server(name: str, config: Optional[Path]) -> None:
     console.print("[dim]Disconnected.[/dim]")
 
 
-async def _show_resources(name: str, config: Optional[Path], read: Optional[str]) -> None:
+async def _show_resources(name: str, config: Optional[Path], read: Optional[str], *, templates=False) -> None:
     """List a server's MCP resources, or read one with ``--read <uri>``."""
     from wairu.plugins.mcp_bridge import MCPToolSource
 
@@ -464,31 +487,34 @@ async def _show_resources(name: str, config: Optional[Path], read: Optional[str]
                 console.print(f"[red]✗ Could not connect to MCP server '{name}'[/red]")
                 raise typer.Exit(1)
             text = value.get("text", "") if isinstance(value, dict) else str(value)
-            console.print(f"[green]✓ Read resource[/green] [cyan]{read}[/cyan]")
-            console.print(text or "[dim](empty)[/dim]")
+            console.print(f"Read resource {read}", markup=False)
+            console.print(text or "(empty)", markup=False)
+            if isinstance(value, dict) and value.get("truncated"):
+                console.print("Resource output truncated.")
             return
 
-        resources = await source.list_resources()
+        resources = await (source.list_resource_templates() if templates else source.list_resources())
         if source.state != "connected":
             console.print(f"[red]✗ Could not connect to MCP server '{name}'[/red]")
             raise typer.Exit(1)
+        label = "Resource templates" if templates else "Resources"
         if not resources:
-            console.print(f"[dim]Server '{name}' offers no MCP resources.[/dim]")
+            console.print(f"Server '{name}' offers no MCP {label.lower()}.", markup=False)
             return
-        table = Table(title=f"Resources on '{name}'")
-        table.add_column("URI", style="cyan", no_wrap=True)
+        table = Table(title=Text(f"{label} on '{name}'"))
+        table.add_column("URI template" if templates else "URI", style="cyan", no_wrap=True)
         table.add_column("Name")
         table.add_column("Type", no_wrap=True)
         table.add_column("Description")
+        locator = "uriTemplate" if templates else "uri"
         for res in resources:
-            table.add_row(
-                res.get("uri", ""),
-                res.get("name", ""),
-                res.get("mimeType", ""),
-                res.get("description", ""),
-            )
+            table.add_row(*(Text(res.get(key, "")) for key in (locator, "name", "mimeType", "description")))
         console.print(table)
-        console.print(f"[dim]Read one with: wairu mcp resources {name} --read <uri>[/dim]")
+        if not templates:
+            console.print(f"Read one with: wairu mcp resources {name} --read <uri>", markup=False)
+    except (LookupError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
     finally:
         await source.close()
 
@@ -516,9 +542,12 @@ async def _show_prompts(name: str, config: Optional[Path]) -> None:
                 a.get("name", "") + ("*" if a.get("required") else "")
                 for a in prompt.get("arguments", [])
             )
-            table.add_row(prompt.get("name", ""), args or "[dim]none[/dim]", prompt.get("description", ""))
+            table.add_row(Text(prompt.get("name", "")), Text(args or "none"), Text(prompt.get("description", "")))
         console.print(table)
         console.print("[dim]Arguments marked * are required.[/dim]")
+    except (LookupError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
     finally:
         await source.close()
 

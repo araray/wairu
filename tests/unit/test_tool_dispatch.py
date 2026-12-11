@@ -55,8 +55,14 @@ class _FakeModels:
     Tool = StubTool
 
 
-sys.modules.setdefault("llmcore", type(sys)("llmcore"))
-sys.modules.setdefault("llmcore.models", _FakeModels)
+@pytest.fixture(autouse=True)
+def standalone_llmcore(monkeypatch):
+    """Keep the protocol stub local to this module's tests."""
+    if "llmcore" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "llmcore", type(sys)("llmcore"))
+    if "llmcore.models" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "llmcore.models", _FakeModels)
+
 
 # Now safe to import
 from wairu.sessions.tool_dispatch import (  # noqa: E402
@@ -511,14 +517,22 @@ class TestExecuteTool:
     async def test_type_error_on_wrong_arguments(self):
         """LLM provides wrong argument names → TypeError."""
 
+        called = False
+
         async def strict_handler(command: str, timeout: int = 30) -> str:  # noqa: ASYNC109
+            nonlocal called
+            called = True
             return f"ran {command}"
 
         td = _make_tool(handler=strict_handler)
         result = await execute_tool(td, {"wrong_arg": "oops"})
 
         assert result["success"] is False
-        assert "Invalid arguments" in result["error"]
+        assert result["error_code"] == "invalid_args"
+        assert "Missing required fields: command." in result["error"]
+        assert "Accepted fields: command, timeout." in result["error"]
+        assert "wrong_arg" not in result["error"] and "oops" not in result["error"]
+        assert not called
 
     @pytest.mark.asyncio
     async def test_general_exception(self):
@@ -527,7 +541,21 @@ class TestExecuteTool:
         result = await execute_tool(td, {"arg1": "x"})
 
         assert result["success"] is False
-        assert "disk full" in result["error"]
+        assert result["error_code"] == "execution_failed"
+        assert "disk full" not in result["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("failure", "code"), [(TypeError("inner error"), "execution_failed"), (TimeoutError(), "timeout")])
+    async def test_handler_exception_is_classified_after_invocation(self, failure, code):
+        attempts = []
+
+        async def handler(path):
+            attempts.append(path)
+            raise failure
+
+        result = await execute_tool(_make_tool(handler=handler), {"path": "fixture"})
+        assert result["success"] is False and result["error_code"] == code
+        assert attempts == ["fixture"]
 
     @pytest.mark.asyncio
     async def test_empty_arguments(self):
@@ -702,6 +730,48 @@ class TestToolDispatcher:
         assert len(result.tools_executed) == 1
         assert result.pending_approvals == []
 
+    @pytest.mark.parametrize("change", [
+        {"permissions": ["network"]},
+        {"execution_target": "remote"},
+        {"requires_approval": False},
+        {"risk_level": "high"},
+        {"parameters": {"mode": {"type": "string"}}},
+    ])
+    async def test_recorded_approval_blocks_a_changed_native_policy(self, change, tmp_path):
+        from types import SimpleNamespace
+
+        from wairu.sessions.coding_receipts import UnsettledTurn
+        from wairu.sessions.tool_outcomes import TOOL_POLICY_BINDING_POLICY
+
+        handler = AsyncMock()
+        tool = _make_tool(handler=handler, requires_approval=True)
+
+        async def approve(definition, arguments):
+            assert definition is tool and arguments == {}
+            for name, value in change.items():
+                setattr(definition, name, value)
+            return True
+
+        receipts = SimpleNamespace(
+            opened={"host_tool_validation": TOOL_POLICY_BINDING_POLICY},
+            workspace=str(tmp_path),
+            approval=AsyncMock(),
+            interactive=False,
+            step_scoped=False,
+            budget_id=None,
+        )
+        dispatcher = ToolDispatcher(None, "fixture", tools=[tool], approval_callback=approve)
+        with pytest.raises(UnsettledTurn) as failure:
+            await dispatcher._execute_tool_round(
+                [{"name": tool.name, "id": "approved-call", "arguments": {}}],
+                [(tool, None)],
+                receipts=receipts,
+                tools_executed=[],
+                pending_approvals=[],
+            )
+        assert failure.value.state == "contract_changed"
+        handler.assert_not_awaited()
+
     async def test_approval_denied_defer_skips_feedback(self):
         handler = AsyncMock(return_value="done")
         tool = _make_tool(name="run_command", handler=handler,
@@ -746,6 +816,52 @@ class TestToolDispatcher:
         result = await d.run_turn("do it", "SYS")
         assert result.tools_executed == []
         assert result.response_text == "recovered"
+
+    @pytest.mark.parametrize("forbidden", [False, True])
+    async def test_coding_validates_boolean_json_subschemas_before_any_effect(self, forbidden):
+        reader = AsyncMock(return_value="file evidence")
+        approve = AsyncMock(return_value=True)
+        inspect = AsyncMock(return_value="model evidence")
+        schema = {
+            "type": "object",
+            "properties": {"value": True, "forbidden": False},
+            "required": ["value"],
+            "additionalProperties": False,
+        }
+        arguments = {"value": "text"} if forbidden else {"value": {"items": [7, None]}}
+        proposed = {**arguments, "forbidden": "must be rejected"} if forbidden else arguments
+        first = _tool_call_raw("read_evidence", {})["message"]["tool_calls"][0]
+        second = _tool_call_raw("inspect_value", proposed)["message"]["tool_calls"][0]
+        llm = FakeLLMCore(
+            chat_texts=["", "The argument schema rejected the request." if forbidden else "Verified."],
+            raw_seq=[{"message": {"tool_calls": [first, second]}}, None],
+        )
+        dispatcher = ToolDispatcher(
+            llm, "sid", coding_loop=True, approval_callback=approve,
+            tools=[
+                _make_tool(name="read_evidence", handler=reader, parameters={}),
+                _make_tool(name="inspect_value", handler=inspect, parameters=schema, requires_approval=True),
+            ],
+        )
+
+        result = await dispatcher.run_turn("Inspect the evidence", "SYS")
+        advertised = {tool.name: tool.parameters for tool in llm.chat_calls[0]["tools"]}
+        assert advertised["inspect_value"] == schema
+        if forbidden:
+            assert result.response_text == "The argument schema rejected the request."
+            correction = llm.chat_calls[1]
+            assert "Tool round rejected: call 2" in correction["message"]
+            assert "must be rejected" not in correction["message"]
+            assert correction["tools"] == llm.chat_calls[0]["tools"]
+            assert not result.tools_executed
+            approve.assert_not_awaited()
+            reader.assert_not_awaited()
+            inspect.assert_not_awaited()
+        else:
+            assert result.response_text == "Verified."
+            reader.assert_awaited_once_with()
+            approve.assert_awaited_once()
+            inspect.assert_awaited_once_with(**arguments)
 
     async def test_system_message_sent_only_once(self):
         tool = _make_tool(name="list_dir", handler=AsyncMock(return_value="x"))
@@ -865,7 +981,8 @@ class TestToolDispatcherRetry:
         result = await d.run_turn("post it", "SYS")
         assert handler.await_count == 1
         assert result.tools_executed[0]["success"] is False
-        assert "timed out" in result.tools_executed[0]["error"]
+        assert result.tools_executed[0]["error_code"] == "execution_failed"
+        assert "timed out after side effect" not in result.tools_executed[0]["error"]
 
     async def test_approved_non_idempotent_tool_executes_once_per_approval(self):
         """One HITL approval authorizes exactly one handler execution."""
@@ -906,7 +1023,8 @@ class TestToolDispatcherRetry:
         result = await d.run_turn("write it", "SYS")
         assert handler.await_count == 1
         assert result.tools_executed[0]["success"] is False
-        assert "disk full" in result.tools_executed[0]["error"]
+        assert result.tools_executed[0]["error_code"] == "execution_failed"
+        assert "disk full" not in result.tools_executed[0]["error"]
 
     async def test_tool_returning_error_dict_is_not_retried(self):
         """A tool RETURNING an {"error": ...} payload is a success — no retry."""
@@ -1011,7 +1129,8 @@ class TestExecuteSourceTool:
         )
         result = await execute_source_tool(src, "t", {}, retry_policy=_FAST_RETRY)
         assert result["success"] is False
-        assert "boom" in result["error"]
+        assert result["error"] == "Tool t failed while executing."
+        assert result["error_code"] == "execution_failed"
 
     async def test_unknown_tool_becomes_error_dict(self):
         src = FakeToolSource([])
@@ -1301,6 +1420,29 @@ class TestDispatcherStreaming:
         assert result.tools_executed == []
         assert len(llm.chat_calls) == 1
 
+    async def test_recorded_text_needs_a_saved_completion_even_after_all_tokens_arrive(self):
+        from wairu.sessions.coding_receipts import UnsettledTurn
+
+        async def prose():
+            yield "Complete visible answer."
+
+        class UnsealedStream:
+            chat = AsyncMock(return_value=prose())
+            get_saved_chat_completion = AsyncMock(return_value=None)
+
+        tokens = []
+        dispatcher = ToolDispatcher(UnsealedStream(), "sid", tools=[], on_token=tokens.append)
+        with pytest.raises(UnsettledTurn, match="no verified completed reply") as stopped:
+            await dispatcher._send_chat_request(
+                {"tools": None, "session_input_pin": "input", "completion_key": "reply"},
+                recorded_transport="text",
+            )
+
+        assert stopped.value.state == "provider_outcome_unknown"
+        assert tokens == ["Complete visible answer."]
+        UnsealedStream.chat.assert_awaited_once()
+        UnsealedStream.get_saved_chat_completion.assert_awaited_once_with("input", "reply")
+
     async def test_tool_turn_streams_only_the_feedback_chat(self):
         """The tool-carrying chat stays non-streaming; the follow-up streams."""
         tokens: list[str] = []
@@ -1335,7 +1477,7 @@ class TestDispatcherStreaming:
         assert "".join(tokens) == "async ok"
 
     async def test_backend_without_stream_kwarg_falls_back(self):
-        """A backend whose chat() rejects stream= disables streaming for good."""
+        """A legacy signature selects buffered chat before dispatch."""
         tokens: list[str] = []
         # FakeLLMCore.chat has no stream parameter → TypeError on first try.
         llm = FakeLLMCore(chat_texts=["plain one", "plain two"], raw_seq=[None, None])
@@ -1345,8 +1487,26 @@ class TestDispatcherStreaming:
         assert r1.response_text == "plain one"
         assert r2.response_text == "plain two"
         assert tokens == []  # nothing ever streamed
-        assert d._stream_unsupported is True
         assert len(llm.chat_calls) == 2  # failed stream attempts never bound
+
+    async def test_stream_error_does_not_resend_or_disable_the_next_route(self):
+        calls = []
+        tokens = []
+
+        class Backend(StreamingFakeLLMCore):
+            async def chat(self, *, provider_name=None, stream=False, **kwargs):
+                calls.append((provider_name, stream))
+                if provider_name == "broken":
+                    raise TypeError("could not decode the rate limit header after dispatch")
+                return await super().chat(provider_name=provider_name, stream=stream, **kwargs)
+
+        dispatcher = ToolDispatcher(Backend(["streamed on the new route"], [None]), "sid", on_token=tokens.append)
+        with pytest.raises(TypeError, match="after dispatch"):
+            await dispatcher.run_turn("hi", "SYS", provider="broken")
+        assert calls == [("broken", True)] and not tokens
+        result = await dispatcher.run_turn("hi again", "SYS", provider="healthy")
+        assert calls == [("broken", True), ("healthy", True)]
+        assert "".join(tokens) == result.response_text == "streamed on the new route"
 
     async def test_backend_ignoring_stream_treated_as_non_streamed(self):
         tokens: list[str] = []

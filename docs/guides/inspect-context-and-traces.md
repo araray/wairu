@@ -1,0 +1,102 @@
+# Inspect context, usage and traces
+
+Answer "what did the model see, what did it cost, and where did the time go?"
+Wairu has three evidence layers; reach for the cheapest one that answers the
+question.
+
+| Layer | Always on? | Contains | Commands |
+|---|---|---|---|
+| **Preview** | On demand, nothing sent | Local estimate of the next request | `/context DRAFT`, `--preview-context` |
+| **Journal** | Yes, for recorded turns | Receipts: requests, usage, tool calls, approvals, results | `wairu turn …`, `wairu session …`, `/status`, `/usage`, `/trace` |
+| **Private trace capture** | Opt-in per run | Metadata timelines; optionally prepared context, HTTP metadata, HTTP bodies | `--trace-file` / `--trace-dir`, `wairu trace …` |
+
+## Before sending: preview the context
+
+In the terminal (Lite, classic or AVUI):
+
+```text
+/context Explain the retry logic in src/parser.py
+/context --text Explain the retry logic in src/parser.py
+/context --route INSTANCE:MODEL --route INSTANCE2:MODEL2 Explain the retry logic
+```
+
+Headless:
+
+```sh
+wairu-next --record-turn --model INSTANCE:MODEL --preview-context --output-format json \
+  -p "Verify the project and report the results."
+```
+
+Both show the resolved route, context budget, message sources, tool schema
+size, and active tools, using local estimates and no provider call.
+
+## After a turn: read the journal
+
+```sh
+wairu-next turn show TURN_ID                    # call states; add --events for private prompt/tool content
+wairu-next turn usage TURN_ID --json            # model, tool, timing and worker usage
+wairu-next turn usage TURN_ID --attempts        # per-request usage and transport observations
+wairu-next turn tools TURN_ID                   # tool inventory offered to one model attempt
+wairu-next turn attempts TURN_ID --help         # every recorded model request
+wairu-next turn output TURN_ID --help           # read retained tool output bytes
+wairu-next session usage --help                 # per conversation or whole checkout
+wairu-next session tool-profile --help          # tool outcomes and timing
+```
+
+In the terminal, `/status` shows the live route, phase, and context packing of
+an active request; `/usage last` and `/usage turn TURN_ID` show usage;
+`/trace` opens the journal timeline for the current conversation.
+
+`turn show --events` and `turn approval` print **private** prompt and tool
+content. Do not paste their output into public places.
+
+## Deep dive: capture a private trace
+
+Headless (one file per run):
+
+```sh
+wairu-next -p "Fix the test and verify it" --record-turn \
+  --trace-file run.jsonl --trace-context --trace-http
+```
+
+Interactive or ACP (one file per recorded turn, directory must exist):
+
+```sh
+mkdir -p ~/wairu-traces && chmod 700 ~/wairu-traces
+wairu-next run --trace-dir ~/wairu-traces --trace-context
+```
+
+| Flag | Adds |
+|---|---|
+| (base) | Metadata: attempts, routes, token counts, tool decisions and outcomes. No prompts, arguments, file contents or bodies. |
+| `--trace-context` | Prepared context and tool comparison evidence (private). |
+| `--trace-http` | HTTP exchange metadata from supported providers. |
+| `--trace-http-bodies MINUTES` | Exact request/response bodies, retained for 1–1440 minutes (private). |
+| `--trace-workers` / `--trace-worker-http-bodies MINUTES` | Same for swarm workers. |
+| `--trace-draft` (headless) | Compare the local opening draft with what the adapter received. |
+
+Read a capture:
+
+```sh
+wairu-next trace show run.jsonl --tree           # summary
+wairu-next trace timing run.jsonl --tree         # where the time went
+wairu-next trace context run.jsonl --tree        # context progression
+wairu-next trace loops --turn TURN_ID --tree     # why tools stalled (exit 6)
+wairu-next trace timeline first.jsonl resumed.jsonl --tree   # join a restart
+wairu-next trace follow run.jsonl                # stream frames as they are written
+wairu-next trace metrics --session SESSION_ID --limit 8 --tree
+```
+
+Omit `--tree` for JSON. Share a capture only after exporting it:
+
+```sh
+wairu-next trace export run.jsonl --profile shareable --output run.shareable.json
+wairu-next trace prune-bodies                    # drop expired retained bodies in this workspace
+```
+
+## Related
+
+- [USAGE: Inspect a lite run offline](../../USAGE.md#inspect-a-lite-run-offline)
+  and the following trace sections.
+- [USAGE: Inspect context before sending](../../USAGE.md#inspect-context-before-sending)
+- HTTP observation design: [docs/LLMCORE_HTTP_OBSERVATION.md](../LLMCORE_HTTP_OBSERVATION.md)

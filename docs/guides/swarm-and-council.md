@@ -1,0 +1,364 @@
+# Review with a Swarm, decide with a Council
+
+> **Status: experimental.** Swarm and Council are large, fast-moving
+> surfaces on the NEXT branch. Command names below are checked against the
+> current `--help`; option sets change. Run `wairu-next swarm run --help` and
+> `wairu-next council run --help` before scripting them.
+
+- A **swarm** runs independent reviewer workers in parallel. Each worker
+  gets one assignment, reads the workspace with built-in readers (read-only
+  unless you give it a managed worktree), and saves a report plus receipts of
+  exactly what it read.
+- A **council** sends one decision brief to several named seats (model
+  routes), collects independent ballots, and seals a decision memo that keeps
+  dissent. It can consume swarm findings and cited source passages as
+  evidence.
+
+![Swarm to Council evidence handoff: a swarm run produces worker reports and numbered read receipts in the journal; council run --preview-roster turns a selection of those findings and reads into an evidence packet with a digest; council run with --expect-evidence sends the pinned packet to independent seats; ballots are sealed into a decision memo that keeps dissent.](../diagrams/swarm-council-evidence.svg)
+
+*In words:* run a swarm, inspect its results, preview a council with the
+selected findings and reads, check the evidence digest, then run the council
+pinned to that digest. Workers never vote, and seats only see what you granted.
+
+## 1. Run a review swarm
+
+```sh
+wairu-next swarm run \
+  --template 'Review {{item}} for regressions. Cite file and line ranges.' \
+  --item src/parser.py --item src/formatter.py \
+  --model INSTANCE:MODEL
+```
+
+Other ways to assign work: repeat `--task TEXT`, give a JSON `--manifest`, or
+review Git changes with `--changes BASE..HEAD` / `--staged` / `--unstaged`.
+Useful options: one `--model` per assignment, `--role ROLE_ID` or
+`--member-role N=ROLE_ID`, `--budget ID`, `--stream`, `--member-timeout
+SECONDS`, `--require-read SIDE:PATH:FIRST-LAST`.
+
+For a fresh inline assignment, repeat `--require-workspace-read PATH:FIRST-LAST`
+to require exact inclusive ranges of live workspace files. For
+`--changes BASE..HEAD`, use `--require-read SIDE:PATH:FIRST-LAST` with
+`base` or `head`. Read receipts confirm the source a worker inspected.
+Check the worker's conclusions against that evidence before adopting them.
+
+In a profile that uses literal Swarm compaction, set
+`[wairu.swarm_compaction] required_read_excerpt_bytes` to keep verified
+required lines in the worker's context under an explicit byte budget. The
+host pins those lines to the source revision and read receipt, so a later
+file edit leaves the saved evidence intact.
+
+Use `--trace-dir DIR` to retain private worker context and HTTP metadata.
+Give Wairu a new directory name under an existing parent and it creates
+the directory with owner-only access. An existing directory must belong
+to you and have mode `0700` on POSIX.
+
+### Use different engines in one swarm
+
+Create or choose a managed worktree, then assign it to a writer. Other
+members can keep the default Lite engine.
+
+```sh
+wairu swarm run --model INSTANCE:MODEL \
+  --task "Review the original parser and report any edge cases." \
+  --task "Fix the parser in your assigned worktree and verify the change." \
+  --worktree 2=ASSIGNMENT --member-engine 2=darwin
+```
+
+This launch uses a direct provider route with persistent session storage.
+Set the phase limits in `[wairu.swarm_darwin]`. Use `swarm timeline BATCH
+--member 2` to inspect model phases, approvals and edits. To reopen that
+writer after an interruption, select its ordinal and the inspected
+generation in `swarm resume`. The existing phase and edit receipts decide
+which operations can continue. Shared workspace budgets currently use Lite.
+
+### Give a writer source at admission
+
+Use `--opening-source` to supply the numbered lines a managed writer
+needs for its first edit.
+
+```sh
+wairu swarm run --model INSTANCE:MODEL \
+  --task "Fix the parser and run the regression check." \
+  --worktree 1=ASSIGNMENT --require-edit 1 --draft-check 1=@all \
+  --opening-source '1=src/parser.py:34-62' \
+  --opening-source '1=tests/test_parser.py:8-20'
+```
+
+Use one-based inclusive lines and repository-relative paths. Wairu
+reads the original Git base of the assigned worktree and sends those
+excerpts to the specified writer. Use `swarm assignment BATCH 1` to
+inspect its saved evidence. If the worktree has a matching owned file,
+its opening excerpt includes the full-file `expected_revision` for a
+first edit. After a write or stale-revision rejection, read the current
+revision. `swarm assignment BATCH 1 --json` lists all opening ranges and
+their verified revisions in `opening_sources`. A resumed worker receives
+the same evidence.
+Select only source that may go to the writer's provider.
+
+The same flag works with `/swarm launch`. Manifests use the
+`member_opening_sources` array, with one selector string per range.
+
+When you know the symbols or concepts, let the local keyword index
+find their lines. Build an index for the repository or pin the
+generation you already use.
+
+```sh
+wairu index build . --keyword-only --collection repository --foreground
+wairu swarm run --model INSTANCE:MODEL \
+  --task "Fix the parser and run the regression check." \
+  --worktree 1=ASSIGNMENT --require-edit 1 --draft-check 1=@all \
+  --code-index repository --opening-query '1=parse_record input format'
+```
+
+Use one opening query per writer. Wairu searches the pinned index
+locally and checks each selected excerpt against the writer's Git base.
+`swarm assignment` shows the generation and lines delivered. A query
+with no current matches fails admission. Rebuild the index for the
+assigned revision, change the query or pass an explicit range.
+The same flag works with `/swarm launch`. Use
+`member_opening_queries` in a JSON manifest.
+
+### Require an evidence-backed answer
+
+Use `--findings FILE` with exact required read ranges. For example, save
+this contract as `findings.json` for a review of a pagination limit.
+
+```json
+{
+  "correction_excerpt_bytes": 2048,
+  "checks": [
+    {
+      "id": "page-limit",
+      "question": "What is the default page limit? Return its decimal value.",
+      "ranges": [1],
+      "literal": "100"
+    }
+  ]
+}
+```
+
+```sh
+wairu-next swarm run --task "Review the pagination default." \
+  --model INSTANCE:MODEL --require-workspace-read src/api.py:40-45 \
+  --findings findings.json
+```
+
+Range numbers are one-based in the order you passed the required reads.
+Use `--require-read` for base or head ranges in a committed Git review.
+The worker cites an exact quotation on an absolute source line within a
+permitted range. For a repeated quotation it can supply the zero-based
+UTF-8 `byte_offset` on that line. Use `literal` when the answer must
+appear verbatim in the quote. Use `expected_value` for an independently
+computed answer such as the result of a function. For example, a question
+asking for the default limit plus eight can use `"expected_value": 108`
+in place of `literal`. Supported types are a JSON Boolean, a safe integer
+or a nonblank single-line string of up to 512 characters. Wairu gives the
+worker the answer type and keeps the expected answer in the recorded
+contract. A check with neither field verifies the citation and records the
+claim as advisory.
+
+Wairu checks the answer using the same Semantiscan passage verifier as
+Council. The worker can send a JSON object or a final JSON code block.
+Wairu publishes the checked findings as its summary. When a check fails,
+the next eligible iteration receives the failed checks and approved
+excerpts from recorded reads. `correction_excerpt_bytes` controls those
+excerpts. The worker keeps its original iteration limit, deadline and
+budget. Read `finding_evidence` in the member result or inspect the counts
+with `wairu-next swarm timeline BATCH_ID --member 1`. An exact quote
+with a wrong value counts as cited and leaves the check unverified. A
+passing computed answer appears as `checked_value` in the report.
+
+The command prints a JSON report including `batch_id`. Follow and read it:
+
+```sh
+wairu-next swarm list                         # recent batches (JSON)
+wairu-next swarm status BATCH_ID              # every member's last committed state
+wairu-next swarm watch BATCH_ID --json        # one JSON line per changed snapshot
+wairu-next swarm result BATCH_ID 1            # worker 1's saved report, paged
+wairu-next swarm reads BATCH_ID --help        # numbered file-read receipts
+wairu-next swarm brief BATCH_ID               # synthesis prompt with exact receipts
+wairu-next swarm usage BATCH_ID --text        # tokens, charges, worker tool activity
+```
+
+Usage shows recorded tool results and any rejected native tool proposals.
+An inline repair admission means the worker opened a correction in the
+same turn. Read the worker timeline to see how that correction ended.
+
+From inside a conversation, `/swarm launch ...` takes the same arguments and
+runs as a background job; `--swarm` gives a headless Lite turn the
+`agent_swarm` tool.
+
+### Recover a swarm
+
+```sh
+wairu-next swarm recovery BATCH_ID --text     # what can be resumed, without starting workers
+wairu-next swarm resume BATCH_ID --generation 1 --member 2
+wairu-next swarm resume BATCH_ID --generation 1 --failed
+wairu-next swarm stop BATCH_ID --member 2     # or --all
+```
+
+Add `--retry-unknown` only when you accept that an earlier request may
+already have run (and been billed).
+
+If a worker finished with a rejected tool proposal, use `swarm recovery`
+for its timeline and continuation command. Follow an available saved
+conversation with a new instruction. A read-only worker can restart
+under its original review grant when the report offers that option.
+
+Run extra tests in a separate snapshot or with `worktree verify` after
+committing the worker's draft. Test plugins can create files or empty
+directories that change the managed checkout's seal. If the checkout
+has changed, use `swarm recover-draft BATCH_ID MEMBER --worktree DIR` to
+continue from the retained checked draft in a fresh assignment.
+
+When a verifier times out, recover the saved revision and run its checks
+without another model request. Use `--run` to select the exact check
+shown by `swarm recovery`. If the original deadline was too short, pin
+a replacement profile in the new assignment.
+
+```sh
+wairu-next swarm recover-draft BATCH_ID MEMBER --run RUN_ID --worktree DIR --verifier-profile PROFILE.toml
+wairu-next worktree verify-profile ASSIGNMENT --base TARGET_HEAD --head HEAD
+```
+
+Use `assignment`, `target_head` and `head` from the recovered worktree.
+Omit `--verifier-profile` to keep the original profile. Review uses the
+new verifier receipt and retains the original timeout as provenance.
+
+To require particular files from a writer, repeat `--require-edit-path`.
+In `swarm run`, prefix each path with the writer's position. In `swarm
+follow`, give paths relative to the saved worktree. Every listed file must
+have a settled native edit whose contents are still present at delivery.
+
+```sh
+wairu-next swarm run --task 'Fix the feed and add its regression' \
+  --worktree 1=ASSIGNMENT --require-edit-path 1=feed.py \
+  --require-edit-path 1=tests/test_feed.py
+```
+
+If the worker is missing a file, `swarm recovery` can supply a follow-up
+command carrying the missing file requirement, such as
+`--require-edit-path tests/test_feed.py`.
+
+Use `swarm run --draft-check 1=@all` to require every command from
+position 1's pinned verifier profile. Each runs in a fresh snapshot of
+the same draft. The worker sees every outcome and the first failing
+command's detailed diagnostic. Add `--check-base` to check the starting
+commit as well. A named `--draft-check 1=NAME` selects just that command.
+
+## 2. Consult a council
+
+A council needs a question, two or more options, and at least two
+uniquely-named seats (or a configured `--preset`):
+
+```sh
+wairu-next council run \
+  --question-file decision.md \
+  --option expand-first --option cutover \
+  --seat analyst=INSTANCE_A:MODEL_A --seat 'reviewer=INSTANCE_B:MODEL_B?effort=low' \
+  --record
+```
+
+The memo records every seat's vote, rationale, objections and token counts. A
+recommendation needs a majority of the whole roster *and* support from at
+least two distinct routes and model identities; ties stay unresolved.
+
+Useful options: `--max-rounds N` (later rounds see sealed ballots),
+`--facilitator ROUTE`, `--method single|self-critique|paired|facilitated`,
+`--seat-role NAME=ROLE_ID`, `--budget ID`, `--seat-timeout SECONDS` (default
+120), `--structured-ballots`, `--require-citations`.
+
+Set Council and provider deadlines separately. A provider transport can
+expire while the seat still has time. For a vLLM endpoint, adjust
+`timeout` in the provider instance's profile along with `--seat-timeout`.
+
+When a ballot is rejected for exceeding an output, explanation or
+citation limit, the next scheduled round tells that seat privately what
+to correct. It asks for a fresh, complete ballot under the original
+limits. Use
+`--no-prior-output-feedback` to turn off the guidance for a run, or set
+`include_prior_output_feedback = false` under `[wairu.council]`.
+
+For an unguarded Council, Wairu excludes a reply when the provider
+reports more tokens than the effective generation limit. It retains
+the reply's usage and records the reason in the Council timeline.
+For a route with measurable separate allowances, the check applies
+to the answer and reasoning allowances individually. Use
+`--no-enforce-output-budget` or `[wairu.council] enforce_output_budget = false`
+if you need to accept replies from a provider with different token
+accounting.
+
+```sh
+wairu-next council list
+wairu-next council show COUNCIL_ID            # memo or partial seat receipts, no model call
+wairu-next council memo COUNCIL_ID --help     # export Markdown or JSON
+wairu-next council usage COUNCIL_ID
+wairu-next council resume COUNCIL_ID          # finish an interrupted owner-reviewed round
+```
+
+## 3. Hand swarm evidence to the council
+
+Preview first. Nothing is sent to a model:
+
+```sh
+wairu-next council run --preview-roster \
+  --question 'Does the evidence support the regression finding?' \
+  --option supported --option needs-verification \
+  --seat reader=INSTANCE_A:MODEL_A --seat skeptic=INSTANCE_B:MODEL_B \
+  --swarm-evidence BATCH_ID --member 1 --member 2
+```
+
+The preview shows seats, prices, and an `evidence_preview` whose `sha256`
+pins the exact packet. Run with the same flags plus both digests:
+
+```sh
+wairu-next council run ...same flags... \
+  --expect-roster ROSTER_SHA256 --expect-evidence EVIDENCE_SHA256 --record
+```
+
+If the selection, a cited source, or the roster changed since the preview,
+admission stops before any vote.
+
+Evidence options:
+
+| Option | Sends |
+|---|---|
+| `--swarm-evidence BATCH [--member N ...]` | Selected worker summaries and states to every seat. |
+| `--blind-swarm --finding BATCH:MEMBER@GENERATION` | Selected findings under anonymous IDs, in a per-seat order. |
+| `--cite SEAT=PATH:FIRST-LAST` | A line range from the selected Git commit (`--source-ref`) or, with `--source-workspace`, current bytes. |
+| `--cite-read SEAT=BATCH/READ_ID` | A worker's confirmed file read, verified against Git or the workspace. |
+| `--cite-required-reads SEAT=BATCH:MEMBER@GENERATION` | Only the checked ranges behind a required-read finding. |
+| `--cite-finding SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID` | The exact source quotation and its verified check, including a matching typed answer when present. |
+| `--cite-index`, `--cite-search`, `--cite-receipt`, `--cite-json` | Indexed chunks, ranked search hits, code search receipts, JSON pointers. |
+
+For a completed review with a required finding named `pagination-default`,
+preview the quotation grant to the `reader` seat.
+
+```sh
+wairu-next council run --preview-roster --blind-swarm \
+  --question 'Does the saved source establish the default page size?' \
+  --option supported --option needs-verification \
+  --seat reader=INSTANCE_A:MODEL_A --seat skeptic=INSTANCE_B:MODEL_B \
+  --finding BATCH_ID:1@1 \
+  --cite-finding reader=BATCH_ID:1@1/pagination-default \
+  --source-workspace
+```
+
+Both seats receive the anonymous worker summary. The reader alone receives
+the exact quotation and check details. A literal check verifies the quoted
+text. An expected-value check verifies that the worker's typed answer
+matches the value supplied by the operator. Use `--source-workspace` from the
+same workspace at the recorded revision, or `--source-ref COMMIT` to check
+the archived Git source. A citation in a returned ballot identifies the
+granted passage by entry ID. The memo keeps the source provenance with
+path, revision, byte range and digest.
+
+## Related
+
+- [USAGE: Consult a model council](../../USAGE.md#consult-a-model-council)
+  and the swarm sections starting at
+  [Run exact swarm assignments](../../USAGE.md#run-exact-swarm-assignments).
+- Council design notes: [decision methods](../COUNCIL_DECISION_METHODS.md),
+  [polls](../COUNCIL_POLLS.md), [workgroups](../COUNCIL_WORKGROUPS.md),
+  [evidence requests](../COUNCIL_EVIDENCE_REQUESTS.md),
+  [usage and spending](../COUNCIL_USAGE.md).

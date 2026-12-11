@@ -21,6 +21,7 @@ Lifecycle::
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -64,6 +65,7 @@ class PluginRegistry:
         self._plugin_classes: dict[str, Type[WairuPlugin]] = {}
         # set of enabled plugin names
         self._enabled: set[str] = set()
+        self._unavailable: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Discovery & loading
@@ -95,12 +97,29 @@ class PluginRegistry:
     async def _load_builtin_plugins(self) -> None:
         """Load built-in plugins from ``wairu.plugins.builtin``."""
         try:
-            from wairu.plugins.builtin import BUILTIN_PLUGINS
+            from wairu.plugins.builtin import (
+                BUILTIN_PLUGINS,
+                LanguageNavigationPlugin,
+                SemantiscanPlugin,
+            )
 
             for plugin_class in BUILTIN_PLUGINS:
-                await self._load_plugin_class(plugin_class, source="builtin")
+                config = None
+                if plugin_class.name == "semantiscan":
+                    config = workspace_semantiscan_config(self._plugin_config)
+                if plugin_class.name == "jobs" and self._plugin_config.get("jobs", {}).get("enabled") is True:
+                    config = {
+                        **self._plugin_config["jobs"],
+                        "_index_settings": workspace_semantiscan_config(self._plugin_config),
+                    }
+                await self._load_plugin_class(plugin_class, source="builtin", config=config)
                 if self.auto_enable_builtin:
-                    self._enabled.add(plugin_class.name)
+                    self.enable(plugin_class.name)
+
+            search = self._plugins.get("semantiscan")
+            navigation = self._plugins.get("lsp")
+            if isinstance(search, SemantiscanPlugin) and isinstance(navigation, LanguageNavigationPlugin):
+                search.set_navigator(lambda: navigation.navigator if self.is_enabled("lsp") else None)
         except ImportError:
             logger.debug("No built-in plugins found (wairu.plugins.builtin import failed)")
         except Exception as e:
@@ -244,21 +263,29 @@ class PluginRegistry:
         Returns:
             ``True`` if the plugin was found and enabled.
         """
-        if name in self._plugins:
+        if name in self._plugins and name not in self._unavailable:
             self._enabled.add(name)
             return True
         return False
 
-    def disable(self, name: str) -> bool:
+    def disable(self, name: str, *, unavailable_reason: str | None = None) -> bool:
         """Disable a loaded plugin.
+
+        A runtime failure reason keeps the plugin unavailable for this registry's lifetime.
 
         Returns:
             ``True`` if the plugin was previously enabled and is now disabled.
         """
         if name in self._enabled:
             self._enabled.discard(name)
+            if unavailable_reason is not None:
+                self._unavailable[name] = unavailable_reason
             return True
         return False
+
+    def unavailable_reason(self, name: str) -> str | None:
+        """Return a public reason when a runtime failure disabled a plugin."""
+        return self._unavailable.get(name)
 
     def is_enabled(self, name: str) -> bool:
         """Check whether a plugin is currently enabled."""
@@ -313,6 +340,7 @@ class PluginRegistry:
         self._plugins.clear()
         self._plugin_classes.clear()
         self._enabled.clear()
+        self._unavailable.clear()
 
     # ------------------------------------------------------------------
     # Dunder
@@ -328,7 +356,80 @@ class PluginRegistry:
         return f"<PluginRegistry loaded={len(self._plugins)} enabled={len(self._enabled)}>"
 
 
-def inject_llmcore_into_plugins(registry: "PluginRegistry", llmcore: Any) -> int:
+def workspace_plugin_config(
+    section: Any, *, managed_execution=None, batch_reads_default: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Read filesystem and code-search settings from the effective plugins section."""
+    if not isinstance(section, dict):
+        section = {}
+    config = {
+        name: dict(section[name])
+        for name in ("files", "shell", "semantiscan", "lsp", "jobs")
+        if isinstance(section.get(name), dict)
+    }
+    if "lsp" in config:
+        config["lsp"]["files_allowed_dirs"] = config.get("files", {}).get("allowed_dirs", ())
+    if "jobs" in config and "blocked_commands" in config.get("shell", {}):
+        config["jobs"]["blocked_commands"] = config["shell"]["blocked_commands"]
+    if isinstance(managed_execution, dict) and managed_execution.get("enabled") is True:
+        config["managed_jobs"] = dict(managed_execution)
+        config["managed_jobs"]["files_allowed_dirs"] = config.get("files", {}).get("allowed_dirs", ())
+        if "blocked_commands" in config.get("shell", {}):
+            config["managed_jobs"]["blocked_commands"] = config["shell"]["blocked_commands"]
+    if config.get("jobs", {}).get("enabled") is True and config["jobs"].get("foreground") is True:
+        config.setdefault("shell", {}).update(
+            managed_foreground=True, detach_after_seconds=config["jobs"].get("detach_after_seconds", 0),
+        )
+    # Transient default for the wairu-next profile: opt the files plugin into
+    # read_file_ranges unless the user set batch_reads explicitly.  Applied to
+    # this in-memory copy only — never persisted back to the profile.
+    if batch_reads_default:
+        config = apply_batch_reads_default(config)
+    return config
+
+
+def apply_batch_reads_default(
+    config: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Apply the transient ``batch_reads`` default to a plugins config mapping.
+
+    Returns the same object when nothing changes.  When the default is added,
+    a fresh top-level mapping and a fresh ``files`` mapping are returned so the
+    caller's original mapping (and its hashes) stay untouched.  An explicit
+    ``batch_reads`` setting — ``true``, ``false`` or an invalid value — is
+    always respected and never overwritten.
+    """
+    files = config.get("files")
+    if isinstance(files, dict) and "batch_reads" in files:
+        return config
+    config = dict(config)
+    files = dict(files) if isinstance(files, dict) else {}
+    files["batch_reads"] = True
+    files["_implicit_batch_reads"] = True
+    config["files"] = files
+    return config
+
+
+def workspace_semantiscan_config(plugins: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    from wairu.workspace_instructions import instruction_scope
+
+    cwd = Path.cwd().resolve()
+    root, _ = instruction_scope(cwd)
+    files = plugins.get("files", {})
+    return {
+        **plugins.get("semantiscan", {}),
+        "_workspace_scope": (root, cwd, files.get("allowed_dirs") or ()),
+        "_files_search": {
+            key: files[key] for key in (
+                "max_grep_results", "max_search_match_bytes", "search_timeout_seconds",
+            ) if key in files
+        },
+    }
+
+
+def inject_llmcore_into_plugins(
+    registry: "PluginRegistry", llmcore: Any, *, session_id: str | None = None, research_store_dir: str | None = None,
+) -> int:
     """Hand the shared LLMCore instance to every plugin that accepts it.
 
     Some plugins (e.g. ``semantiscan``, ``web``) need the LLMCore instance to
@@ -342,6 +443,7 @@ def inject_llmcore_into_plugins(registry: "PluginRegistry", llmcore: Any) -> int
     Args:
         registry: The plugin registry whose enabled plugins get the instance.
         llmcore: The shared ``LLMCore`` instance (may be ``None`` → no-op).
+        research_store_dir: Archive directory from the effective Wairu profile.
 
     Returns:
         The number of plugins that accepted the instance.
@@ -364,7 +466,41 @@ def inject_llmcore_into_plugins(registry: "PluginRegistry", llmcore: Any) -> int
             )
     if injected:
         logger.debug("Injected LLMCore into %d plugin(s)", injected)
+    if session_id is not None and registry.is_enabled("web"):
+        try:
+            configure_host_research(
+                registry.get("web"), getattr(llmcore, "config", None), session_id, store_dir=research_store_dir,
+            )
+        except Exception as exc:
+            registry.disable("web", unavailable_reason="research setup failed")
+            logger.warning(
+                "Web tools disabled for this session. Research setup failed (%s). "
+                "Check wairu.research.host_store_dir and the llmcore research settings.",
+                type(exc).__name__,
+            )
     return injected
+
+
+def configure_host_research(web: Any, config: Any, session_id: str, *, store_dir: str | None = None) -> bool:
+    """Bind a built-in web plugin to a private llmcore research namespace."""
+    if config is None or not callable(getattr(config, "get", None)):
+        return False
+    if store_dir is None:
+        store_dir = config.get("wairu.research.host_store_dir", "")
+        if not store_dir:
+            store_dir = (config.get("wairu", {}).get("research", {}) or {}).get("host_store_dir", "")
+    if not store_dir:
+        return False
+    setter = getattr(web, "set_host_research", None)
+    if not callable(setter):
+        return False
+    from llmcore.research import ResearchClient
+
+    namespace = hashlib.sha256(session_id.encode()).hexdigest()
+    research = ResearchClient.from_config(Path(store_dir).expanduser() / namespace, config)
+    setter(research, owns_store=True)
+    web.host_research_fingerprint = research.admission_fingerprint
+    return True
 
 
 def inject_research_state_into_plugins(
@@ -474,27 +610,23 @@ def inject_research_memory_into_plugins(
     return injected
 
 
-def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
-    """Render an ``--- Available Tools ---`` block for a system prompt.
+def format_tool_for_prompt(tool: ToolDefinition) -> str:
+    """Render one tool's signature and policy as a line in the system prompt."""
+    params = ", ".join(
+        f"{k}: {v.get('type', 'string') if isinstance(v, dict) else 'string'}"
+        for k, v in tool.parameters.items()
+    )
+    risk = f" [risk: {tool.risk_level}]" if tool.risk_level != "low" else ""
+    return f"  - {tool.name}({params}){risk}: {tool.description}"
 
-    Shared by fly and REPL so both describe the same tool surface to the model.
 
-    Args:
-        tools: Tool definitions to describe (typically ``registry.get_all_tools()``).
-
-    Returns:
-        The formatted block, or an empty string when there are no tools.
-    """
+def format_tools_for_prompt(tools: list[ToolDefinition], *, native_runtime=None) -> str:
+    """Guide tool use with native declarations or render the legacy catalog."""
     if not tools:
         return ""
-    tool_lines: list[str] = []
-    for t in tools:
-        params = ", ".join(
-            f"{k}: {v.get('type', 'string') if isinstance(v, dict) else 'string'}"
-            for k, v in t.parameters.items()
-        )
-        risk = f" [risk: {t.risk_level}]" if t.risk_level != "low" else ""
-        tool_lines.append(f"  - {t.name}({params}){risk}: {t.description}")
+    if native_runtime is not None:
+        return native_runtime.render_system("wairu/tools/native_guidance")
+    tool_lines = [format_tool_for_prompt(tool) for tool in tools]
     return (
         "--- Available Tools ---\n"
         + "\n".join(tool_lines)

@@ -21,9 +21,9 @@
 # Wairu CLI Settings
 # -----------------------------------------------------------------------------
 [wairu]
-# Default LLM provider for chat interactions
+# Override the llmcore default provider only for Wairu.
 # Options: "anthropic", "openai", "google", "ollama", "mistral", "xai", "deepseek"
-default_provider = "ollama"
+default_provider = ""
 
 # Default model (provider-specific, leave empty to use provider's default)
 # Examples:
@@ -53,6 +53,14 @@ data_dir = ""
 # Requires the optional `textual` package: pip install 'wairu[tui]'. When
 # textual is absent the launch degrades to the standard REPL with a message.
 tui = false
+# tui_backend = "avui"  # Select AVUI when full screen is enabled.
+# theme = "terminal"    # terminal, dark, light, or high-contrast.
+
+# Keep recoverable Lite turns in the local journal. Use --no-record-turns
+# for a one-off override of an enabled profile.
+record_turns = false
+# Provider trace capture for recorded turns: "off", "metadata", or "http".
+trace_capture = "off"
 
 # Show welcome banner on start
 show_banner = true
@@ -67,6 +75,18 @@ max_history = 1000
 # simple: "wairu> "
 # full: "wairu [session_id]> "
 prompt_style = "full"
+
+# Optional next-prompt suggestions in AVUI, after a completed local chat turn.
+[wairu.prompt_prediction]
+enabled = false
+# route = "deepseek:deepseek-chat"  # Configured instance and exact priced model
+# budget = "<separate workspace budget ID>"
+
+# Optional title for the first settled recorded reply.
+[wairu.session_titles]
+enabled = false
+# route = "deepseek:deepseek-chat"  # Configured instance and exact priced model
+# budget = "<separate workspace budget ID>"
 
 # -----------------------------------------------------------------------------
 # Autonomous Mode (wairu fly)
@@ -136,8 +156,79 @@ engine = "lite"
 # run for minutes.  The Darwin-vs-Lite benchmark uses 5.
 headless_max_iterations = 10
 
+# Optional limits for a headless Darwin cycle after setup. Retries and forced
+# finalization share the model-attempt limit. Remove either line to omit it.
+# headless_max_model_attempts = 12
+# headless_cycle_timeout_seconds = 120
+
+# Bound state stored between iterations of a recorded Darwin turn.
+# The final answer and original admitted input are retained in full.
+# headless_resume_snapshot = { max_iterations = 5, max_string_chars = 4000, max_observation_chars = 4000, max_items = 50 }
+
+# With --require-check, run an additional diagnostic check after this many
+# iterations if the turn has room to repair and answer. Set 0 to disable it.
+# headless_check_after_iterations = 0
+# Bound the checkpoint's model-visible diagnostic bytes per output stream.
+# headless_check_diagnostic_bytes = 2048
+
+# Return declared argument names, constraints and safe retry guidance for
+# rejected tool calls. The guidance never authorizes or runs a corrected call.
+tool_argument_feedback = true
+
+# Prefer the native decision prompt when the interactive Darwin request
+# attaches tool schemas. Requires an llmcore with the native prompt setting.
+repl_native_decision_prompt = true
+
+# Retain the answer and required verifier boundary for /recovery and /resume-turn.
+repl_record_verifier = false
+
+# Persist the whole interactive Darwin turn, including approved native effects.
+repl_record_turns = false
+# Carry recent dialogue into recorded Darwin turns and carry recorded Darwin replies back to Lite.
+# Set either value to zero to disable this context on new turns.
+repl_history_turns = 6
+repl_history_bytes = 8192
+# Use Semantiscan lexical recall for older settled dialogue. Zero disables the corresponding allowance.
+# repl_history_recall_turns = 2
+# repl_history_recall_candidates = 96
+# repl_history_recall_bytes = 2048
+# repl_history_recall_min_score = 0.6
+# repl_history_fork_swarm = true  # Share admitted Darwin dialogue with explicitly forked Swarm workers.
+# Configure the recorded conversation reader for both engines.
+# [wairu.history]
+# lookup = true
+# lookup_candidates = 96
+# lookup_limit = 4
+# lookup_bytes = 4096
+# admission_refresh_retries = 1  # Rebuild a prompt if a parallel turn settles during preparation.
+# repl_max_model_attempts = 40
+# repl_cycle_timeout_seconds = 600
+# Pin the corrected path and diff before reviewing an unambiguous local edit.
+# repl_correct_edit_prefixes = true
+# Resume an approved native file edit in its original iteration on compatible llmcore.
+# repl_observe_file_edits = true
+# Journal a bounded local source read before its Darwin iteration settles.
+# Zero disables this. The byte limit is pinned when a recorded turn opens.
+repl_read_observation_bytes = 0
+# Carry the admitted run context into model reflection on compatible llmcore.
+# reflect_initial_context = true
+
+# Allow the workspace's companion host to review exact local proposals.
+repl_share_approvals = false
+repl_shared_approval_bytes = 65536
+
+# Receive native THINK decisions through verified streams on supported routes.
+# An interrupted stream requires explicit retry of its recorded attempt.
+repl_stream_native_decisions = false
+repl_stream_decision_bytes = 2097152
+
+# A progress-only circuit break can use the remaining cycle time for
+# terminal synthesis. The required verifier runs before answer publication.
+headless_synthesis_on_progress_stall = true
+repl_synthesis_on_progress_stall = true
+
 # Bypass llmcore's internal VALIDATE safety phase for Darwin tool calls
-# (default true).  Wairu already governs every tool at its own handler —
+# (default true).  Wairu governs its plugin tools at the bridged handler —
 # HITL approval, moderation, the persona allowlist, and pre/post-tool hooks —
 # so llmcore's separate LLM safety-validator is redundant and was
 # non-deterministically REJECTING legitimate tools, starving the cognitive
@@ -198,10 +289,110 @@ max_delay = 30.0
 #   "auto" (default): use native tool-role messages (an assistant message
 #           carrying the round's tool_calls plus one role="tool" result per
 #           call, paired by tool_call_id) whenever the installed llmcore
-#           supports them; otherwise fall back to the legacy user-role text
-#           block automatically.
-#   "off":  always use the legacy user-role text block.
+#           supports them, or flatten the results into a user message.
+#   "off":  flatten results, keeping call IDs and arguments in coding batches.
+#   "legacy": use the original tool-name text blocks even for coding batches.
 tool_role = "auto"
+
+# "coding" keeps approved tools available on intermediate feedback requests
+# for tasks such as read → edit → test. The final request at the round cap
+# has no tools. "legacy" preserves the original feedback-only request.
+tool_loop = "coding"
+
+# Ask a capable direct provider for native JSON Schema on the single
+# tool-free headless response correction. Wairu still validates locally.
+headless_native_response_repair = false
+# Apply the same correction format to new recorded interactive Lite turns.
+interactive_native_response_repair = false
+
+# Keep one idle connection open during a recorded Lite coding turn. Each
+# transaction still commits independently with full SQLite durability.
+# keep_journal_open = true
+
+# Recorded direct streams stop being live once the model stops sending
+# reasoning, text, tool-call or usage chunks. After this many seconds of
+# no model progress, a stalled recorded stream is closed and the turn
+# stays provider_outcome_unknown for explicit provider-retry
+# authorization. Applies to headless, interactive and native Swarm
+# streaming. 0 disables the deadline. Values below 2 seconds are
+# rejected because llmcore batches stream activity samples at up to one
+# second.
+# stream_idle_seconds = 90
+
+# Opt-in: after a verified stream idle expiry on a recorded headless Lite
+# coding turn, automatically authorize ONE resend of the exact recorded
+# request (same journal cursor and replay pin as --retry-provider-at). Only
+# admitted when no ordinary response text was delivered in the attempt;
+# reasoning and incomplete tool arguments do not block it. A second expiry,
+# guarded, pooled, interactive or swarm work stays on the manual cursor.
+# Values other than true/false are rejected. Default false.
+# headless_retry_idle_once = false
+
+# Cap tool-capable steps per new Lite turn. Defaults to eight for recorded
+# turns and five otherwise. Set 0 for replies without tools.
+# max_tool_rounds = 8
+
+# New headless Lite turns that require both edits and a check keep their
+# final tool round for the verifier when at least two rounds are available.
+# An explicit --reserve-check-round overrides this setting.
+# reserve_check_after_required_edits = true
+
+# Optional reasoning share of max_output_tokens for unbudgeted recorded Lite turns.
+# The selected provider route must support a separate reasoning limit.
+# max_output_tokens = 8192
+# reasoning_tokens = 0
+
+# With a reserved required shell check, request an early check after this
+# many tool rounds. Set 0 to check before the first ordinary request.
+# Leave three slots for the checkpoint, repair, and final check.
+# check_after_rounds = 2
+# Set a different command here to use an early smoke check alongside the
+# required final verifier. A smoke check cannot satisfy the final verifier.
+# check_checkpoint_command = "python3 scripts/smoke.py"
+# Use a schedule in place of the single-checkpoint settings to check twice.
+# checkpoints = [{after_rounds = 0, command = "python3 scripts/startup.py"}, {after_rounds = 4, command = "python3 scripts/smoke.py"}]
+# A scheduled check may specify ready_after to use a passing readiness command or its round deadline.
+# checkpoints = [{after_rounds = 8, ready_after = "python3 scripts/ready.py", command = "python3 scripts/smoke.py"}]
+
+# Finish with a summary after a passing required check in a reserved-check turn.
+# finish_after_check = true
+
+# Set the requested output-token limit for each model call in a new,
+# unbudgeted recorded Lite turn. Guarded runs use the selected budget's limit.
+# max_output_tokens = 8192  # recorded direct turns, including unguarded Swarm workers
+# worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
+# worker_retry_buffered_once = false  # opt in to one resend after an unconfirmed buffered vLLM worker reply
+# worker_feedback_assignment_bytes = 0  # Repeat a complete recorded Lite assignment beside native tool feedback up to this UTF-8 size. Zero disables it.
+# worker_feedback_guidance_after_bytes = 512  # Keep extra native continuation guidance request-local above this size. Zero disables it.
+# checked_draft_summary_retry = true  # one tools-disabled retry after a checked Lite draft's summary is cut off
+# repair_failed_draft_after_cutoff = true  # use the failed check in the next admitted Lite worker iteration
+# native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite worker retries
+# native_argument_nested_repair_hint = true  # include declared objects and arrays implicated by a native argument rejection
+# worker_retry_argument_at_boundary = true  # a settled argument rejection may use the next admitted Lite iteration
+# native_argument_repair_scope = "selected"  # use "full" to keep other tools in the catalog during a writer correction
+# focused_anchor_read_retry = true  # reopen one bounded read of the rejected edit's file in a focused Lite turn
+# focused_batch_anchor_read_retry = true  # include rejected literal replacements in native multi-file patches
+# focused_revision_read_retry = true  # also reopen a bounded read for a stale, missing, or invalid patch revision
+# focused_batch_revision_read_retry = true  # refresh multiple rejected patch sources with one native range read
+# required_edit_opening_read_rounds = false  # set a nonnegative count to start fresh managed Lite writers with focused file tools
+
+# A positive schema token budget enables the Lite coding loop and loads
+# additional tools through find_tools.
+# tool_schema_budget = 2304
+
+# Shorten tool and parameter descriptions after a recorded interactive turn's
+# local preflight proves that shortened tool feedback still cannot fit.
+# compact_tool_annotations = true
+
+# Keep excerpts of large recorded whole-file reads in the model context.
+# Use read_saved_text to reopen the original result from the turn journal.
+# When omitted, new headless --require-edit turns shorten a required file's
+# result only when its saved content contains an identifier from the prompt.
+# Set false to keep full inline feedback, or true for general excerpts.
+# offload_file_feedback = true
+
+# Stream recorded interactive coding turns on supported direct native routes.
+stream_tools = true
 
 # -----------------------------------------------------------------------------
 # Content moderation (SF-1): two-stage gateway on the tool dispatcher
@@ -258,6 +449,13 @@ default_action = "block"
 # Budget warnings (F12): one-shot alerts when session usage crosses a threshold
 # -----------------------------------------------------------------------------
 [wairu.budget]
+# Per-request limit for newly created workspace budgets.
+max_output_tokens = 1200
+# Dedicated Council ceiling on the same total spending budget.
+council_max_output_tokens = 19096
+# Local journal lock wait for confirmed charges on a new budget. Zero uses the journal default.
+settlement_wait_seconds = 15
+
 # When the session's accumulated token/cost tally (metered LLM calls of this
 # run) crosses a threshold, wairu warns ONCE per threshold: the REPL prints a
 # yellow line after the turn, fly logs a warning. 0 disables (the default).
@@ -268,10 +466,255 @@ warn_tokens = 0
 # without pricing data never trigger this).
 warn_usd = 0.0
 
+# Opt-in route for `wairu turn handoff --summarize`. Use one configured
+# llmcore instance and explicit model. Ordinary handoffs remain local.
+# [wairu.compaction]
+# summary_route = "review-deepseek:deepseek-chat"
+# auto = "literal"       # or "model" to use the configured summary route
+# reactive = true        # one smaller retry after a definitive native SDK rejection
+# headless_threshold_tokens = 16000  # optional rolling watermark for recorded headless turns
+# headless_threshold_bytes = 128000  # optional replay-aware message byte watermark
+# interactive_threshold_bytes = 128000  # recorded Lite replay watermark, including opening when auto is enabled
+# interactive_threshold_tokens = 16000  # optional active-turn local token watermark
+# interactive_reopen_text_reads = true  # serve covered historical read_file results by receipt
+# interactive_reopen_shell_commands = true  # reopen approved local commands and outcomes from a cut
+# headless_reopen_shell_commands = true     # same capability for recorded headless turns
+# offload_images = true  # replace older local inline images with saved references
+# max_request_images = 8            # optional native wire image count ceiling
+# max_encoded_image_bytes = 8388608 # optional bytes across all inline data URLs
+# retry_target = "deepseek:deepseek-chat#deepseek-long"  # optional authorized larger-window route
+# threshold = 0.8        # fraction of locally estimated usable input
+# keep_recent = 8        # minimum recent messages outside the cut
+# summary_budget = "<workspace-budget-id>"  # optional, for model mode
+
+# Opt in separately for recorded swarm workers. A model summary uses one
+# pinned native destination and the explicitly selected workspace budget.
+# [wairu.subagents]
+# research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page", "research_claim", "research_read_claim"]
+# max_tool_rounds_per_iteration = 6
+# required_edit_retry_turns = 1  # focus Lite writers after stalled edits or output cutoffs, zero disables
+# opening_source_max_bytes = 8192  # rendered Git excerpts per managed writer
+# opening_source_batch_max_bytes = 131072  # rendered Git excerpts shared by the whole batch
+# opening_source_max_blob_bytes = 2097152  # committed file size limit when reading an opening excerpt
+# opening_source_edit_revisions = true  # attach full-file revisions for verified editable checkout bytes
+# opening_query_results = 3  # keyword candidates per writer's opening query
+# opening_query_lines = 24  # maximum lines selected around a keyword match
+# required_edit_read_limit_turns = 2  # focus after this many tool-using iterations before the first edit, zero disables
+# required_edit_count_uncapped_turns = true  # count iterations ending before the tool ceiling toward that threshold
+# member_settle_grace_s = 5.0  # persist an already received reply after the member deadline
+# keep_journal_open = true  # retain one idle journal connection during a recorded Swarm batch
+# route_admission_batch_size = 8  # maximum queued admission checks per SQLite transaction, 1 to disable batching
+# route_wait_batch_size = 1  # maximum waiting tickets per read snapshot
+# journal_append_batch_size = 1  # maximum ready event appends per durable Swarm transaction
+# provider_checkpoint_batch_size = 8  # maximum open provider checkpoints per Swarm write transaction, 1 for individual writes
+#
+# [wairu.swarm_compaction]
+# auto = "model"         # or "literal" for a local, extractive handoff
+# threshold = 0.8
+# keep_recent = 8
+# rolling_threshold_tokens = 12000  # also compact settled exchanges within a recorded worker turn
+# rolling_threshold_bytes = 48000   # optional estimated serialized history threshold
+# continuation_threshold_tokens = 6000  # default for managed Lite writers with literal compaction; false uses the route watermark only
+# rolling_reopen_text_reads = true  # reopen exact numbered results from the active worker turn
+# rolling_reopen_batch_reads = true # also reopen read_file_ranges feedback from the active worker turn
+# research_reference_bytes = 2048  # keep bounded research reopening arguments in opening, rolling, or reactive handoffs
+# required_read_excerpt_bytes = 8192  # keep verified lines from operator-required ranges in literal cuts
+# worktree_continuation_page_bytes = 8192  # bound saved source pages on the opening request of a worktree follow-up
+# worktree_continuation_handoff_bytes = 16384  # aim to cap the entire follow-up handoff; zero uses the full archival allowance
+# worktree_coalesce_batch_cursors = true  # reference repeated batch reread arguments in the same handoff
+# opening_tokenizer = "provider"  # inherits provider measurement when rolling_tokenizer uses it; "local" opts out
+# opening_tokenizer_timeout_ms = 5000  # time allowed for each opening measurement
+# rolling_tokenizer = "provider"  # measure on a pinned route that supports native chat tokenization
+# rolling_tokenizer_timeout_ms = 5000  # total time for one provider comparison and its candidates
+# summary_route = "review-deepseek:deepseek-chat"
+# summary_budget = "<workspace-budget-id>"
+
+[wairu.swarm_darwin]
+retry_history_iterations = 0  # Keep this many recent iterations in one retry after a confirmed context rejection. Zero disables.
+max_phase_input_tokens = 0  # Estimated native input cap before sending. Requires retry_history_iterations. Zero disables.
+phase_steering = true  # Deliver an owner instruction at the next recorded phase.
+follow_history_bytes = 16384  # Cap the evidence presented to a continued Darwin worker.
+turn_history_bytes = 16384  # Carry evidence across turns within the same Darwin assignment. Zero disables.
+turn_history_turns = 3  # Inspect at most this many settled turns within the same byte allowance.
+continue_after_limit = true  # Let a writer continue after a reported inner limit while a Swarm turn remains.
+scope_limit_continuation = true  # With owned numbered source, offer editors on the first decision after the limit.
+show_tool_budget = true  # Include the remaining allowances in each native tool decision.
+show_spend_availability = true  # Include the shared balance observed before a budgeted phase.
+reserve_edit_tool_positions = 1  # Protect native calls for a required edit. Zero disables the reserve.
+narrow_edit_corrections = true  # Show only admitted editors when no inspection positions remain.
+scope_reserved_edit_decisions = false  # Hide inspections before a decision when only reserved edit positions remain.
+edit_correction_excerpt_chars = 0  # Include one complete verified source window with an edit-only decision when positive.
+edit_correction_probe_bytes = 262144  # Max on-disk file size for checking the window's revision.
+max_iterations = 6
+max_model_attempts = 14
+max_tool_attempts = 6
+max_draft_repair_turns = 1  # Additional turns after a settled verifier failure. Zero disables.
+skip_failed_draft_synthesis = true  # Hand a failed draft back at the tool limit before synthesis.
+max_calls_per_reply = 4
+max_proposal_repairs = 3  # Bounded model retries after rejected native proposals. Zero disables.
+finalize_on_tool_limit = true  # Report from settled effects using a remaining model request.
+planning_mode = "first"
+reflection_mode = "on_failure"
+# Carry the admitted worker context into reflection on compatible llmcore.
+# reflect_initial_context = true
+require_final_answer = true
+compact_context = true
+compact_observation_actions = true
+revision_context_paths = 6  # Set to zero to omit the latest file revisions and draft-check receipt.
+revision_context_ranges = 2
+repeated_read_excerpt_chars = 1200  # Set to zero to omit guidance after an exact repeat.
+redirect_read_probe_bytes = 0  # Opt in with a positive byte limit per file for redirecting an all-repeated group.
+redirect_read_excerpt_chars = 4000  # Total retained excerpt budget for one correction. Either zero disables redirection.
+post_edit_evidence_paths = 0  # Set a positive path limit to include recorded post-edit evidence.
+
+# [wairu.swarm_darwin.history_limits]
+# iterations = 3
+# excerpt_chars = 3000
+# finalize_iterations = 5
+# finalize_excerpt_chars = 4000
+# retry_excerpt_chars = 512  # Clips tool results and observations only on a shorter-history retry.
+
+# [wairu.worktree_review]
+# pin_wait_seconds = 10.0  # Wait to pin Council evidence after another repository operation. Zero fails immediately.
+# context_lines = 12  # Preferred Git hunk context for new assignments. Set 3 to use the minimum.
+
+[wairu.council]
+# Diversity floors for ad hoc votes. A preset can set its own quorum.
+minimum_serving_routes = 2
+minimum_model_identities = 2
+# Maximum voting requests in flight within a concurrent round.
+max_parallel = 3
+# Maximum ready live provider checkpoints per durable Council write. Set 1 to write them individually.
+provider_checkpoint_batch_size = 8
+# End automatic rounds after every seat loses its provider connection.
+stop_on_transport_failure = true
+# Stop automatic standalone voting after this many consecutive matching sealed rounds. Zero disables.
+stop_after_stable_rounds = 0
+# Keep buffered provider read timeouts open for an explicit recorded seat retry.
+hold_read_timeouts = false
+# Advisory Darwin cycle limits per voting seat. A final ballot uses one more call.
+darwin_max_iterations = 3
+darwin_max_model_attempts = 5
+darwin_planning_mode = "complex_only"
+# Per call, shared by every seat and facilitator. Override on `council run`.
+max_output_tokens = 15000
+count_reasoning_tokens = false
+reasoning_tokens = 4096
+# Allocate a shared model or context cap to the answer first, or fit both allowances proportionally.
+output_budget_fit = "answer_first"
+# Reject replies whose provider-reported tokens exceed the effective generation budget.
+enforce_output_budget = true
+context_preflight = true
+# Reserve the fitted generation allowance in direct seat context preparation.
+reserve_output_context = true
+# Auto selects native schemas per eligible seat. True requires them, false uses prompts.
+structured_ballots = "auto"
+# Maximum characters per rationale, objection or verification field. Zero leaves the fields unbounded.
+ballot_field_chars = 0
+# Per ballot. Zero preserves the standard citation ceiling.
+ballot_max_citations = 0
+# Let voters cite a numbered row from an admitted source passage.
+line_citations = false
+# With structured numbered ballots, constrain each citation to its admitted passage.
+constrain_line_citations = true
+# Use strict decoding for native numbered ballots when every field is required.
+strict_numbered_ballots = true
+# Bind a structured private consultation citation to the exact nonblank rows in its passage.
+constrain_finding_lines = false
+# Let structured consultation findings quote only literal spans of the admitted question.
+constrain_question_quotes = false
+# Recover a verified direct text reply after a local interruption. Zero disables retention.
+verified_reply_max_bytes = 262144
+# With structured quoted ballots and required citations, require the citation array during decoding.
+require_quote_citation_array = true
+# Correct a wrong entry ID when the exact quote uniquely matches another granted passage of the same revision.
+correct_citation_entries = true
+# UTF-8 bytes per explanation in a prior ballot delivered to a voter. Zero keeps full text.
+prior_ballot_field_bytes = 0
+# Give voters the verified tally for the previous ballots they may see.
+include_prior_ballot_tally = true
+# Explain a rejected citation privately in that seat's next admitted round.
+include_prior_citation_feedback = true
+# Send private correction guidance after a ballot exceeds its output, explanation or citation limit.
+include_prior_output_feedback = true
+# Count an exact verified citation once when a seat repeats it.
+deduplicate_citations = true
+max_rounds = 50
+# Per committed file, in MiB. Trusted user config or an explicit profile can
+# select 1 through 64. Larger files need Semantiscan's streaming passage API.
+git_source_max_mib = 8
+
+[wairu.coordination]
+# Limits for an explicitly enabled private Council tool in the conversation.
+council_tool_calls = 3
+council_tool_ttl_seconds = 1800
+council_tool_requests_per_call = 24
+council_tool_seat_seconds = 120
+council_tool_question_chars = 4096
+council_tool_max_options = 8
+council_tool_option_chars = 256
+council_tool_max_findings = 16
+# council_tool_source_projection = "source-coverage-v2"  # prioritize verified citations to distinct ranges
+# council_tool_retain_verified_findings = true  # carry earlier verified findings into later scoped rounds
+# council_tool_record_prior_findings = true  # journal the selected findings' source coordinates
+council_tool_finding_chars = 512
+council_tool_mode = "decision"
+# Owner-selected evidence for private consultations.
+council_tool_citations = []
+council_tool_search_receipts = []
+# Seat-scoped native Swarm archive reads, in SEAT=research:BATCH/TURN/RESULT form.
+council_tool_research_receipts = []
+# Seat-scoped settled exchanges, in SEAT=TURN@CLOSING_SEQUENCE form.
+council_tool_dialogue_receipts = []
+council_tool_draft_receipts = []
+# Optional exact patch paths for seats granted a draft, in SEAT=PATH form.
+council_tool_draft_paths = []
+council_tool_draft_repair_only = false
+council_tool_require_source_citations = false
+# Prompt-only guidance for required citations. Zero leaves the standard prompt in place.
+council_tool_prompt_finding_words = 0
+council_tool_source_ref = "HEAD"
+council_tool_source_bytes = 16384
+# Quote selected citations to the parent. Zero keeps source text in the Council.
+council_tool_parent_evidence_bytes = 0
+council_tool_parent_evidence_context_lines = 1
+
+[wairu.coordination.participants]
+engine = "lite"
+darwin_max_iterations = 3
+darwin_max_model_attempts = 5
+darwin_planning_mode = "complex_only"
+max_members = 8
+calls = 12
+ttl_seconds = 7200
+timeout_seconds = 120
+question_chars = 4096
+response_chars = 4096
+history_entries = 20
+max_reply_depth = 4
+guidance_max_replies = 4
+guidance_max_bytes = 16384
+guidance_max_consults = 4
+discussion_max_rounds = 6
+discussion_max_parallel = 4
+discussion_timeout_seconds = 600
+discussion_stop_poll_ms = 150
+memory_top_k = 3
+memory_max_bytes = 4096
+memory_lesson_max_bytes = 4096
+output_tokens = 2048
+count_reasoning_tokens = false
+reasoning_tokens = 2048
+context_preflight = true
+
 # -----------------------------------------------------------------------------
 # Project intelligence (F3): WAIRU.md context injection + git awareness
 # -----------------------------------------------------------------------------
 [wairu.project]
+# Set in your user config or explicit profile to load permitted preferences
+# from .wairu/config.toml at the checkout root.
+# workspace_settings = false
+
 # When true, Wairu looks for a project context file (WAIRU.md by default) at
 # session start — in the working directory or any parent up to the git root,
 # nearest wins — and injects its content into the system prompt as a clearly
@@ -293,15 +736,29 @@ git = true
 # -----------------------------------------------------------------------------
 # Lifecycle hooks (F3): user-configurable shell commands, disabled by default
 # -----------------------------------------------------------------------------
+[wairu.spec_workflows]
+enabled = true
+aliases = true
+max_file_bytes = 131072
+max_items = 256
+verification_max_paths = 4096
+verification_max_bytes = 67108864
+verification_scan_seconds = 10
+require_complete_tasks = false
+swarm_assignment_max_bytes = 12288
+swarm_total_max_bytes = 262144
+bulk_archive_max_bytes = 67108864
+
 [wairu.hooks]
 # Each hook is a shell command string (run through the shell) or an argv list
 # (run directly). All hooks are optional; with no commands configured this
 # section does nothing. Each run is bounded by `timeout` seconds (default 10);
-# hook failures (spawn errors, timeouts) are logged and never fatal.
+# require_pre_tool makes a missing, unavailable, or timed-out guard deny the tool.
+# Known and configured provider keys are filtered from the hook environment.
 #
 # session_start — runs once at session init. Env: WAIRU_SESSION_ID.
 #                 Stdin: {"session_id": "..."} as JSON.
-# pre_tool      — runs before EVERY tool execution. Env: WAIRU_TOOL_NAME,
+# pre_tool      — checks tool invocations. Env: WAIRU_TOOL_NAME,
 #                 WAIRU_TOOL_RISK. Stdin: the tool arguments as JSON.
 #                 A non-zero exit BLOCKS the tool: the model receives
 #                 {"error": "blocked by pre_tool hook"} instead of a result.
@@ -311,6 +768,7 @@ git = true
 #
 # session_start = "notify-send 'wairu session started'"
 # pre_tool = ["/usr/local/bin/wairu-tool-guard"]
+# require_pre_tool = true
 # post_tool = "logger -t wairu-tool"
 # timeout = 10
 
@@ -473,10 +931,11 @@ default = ""
 # WARNING: enabling this writes to a real metastore (SQLite by default).
 long_term = false
 
-# Memory scope (semantiscan workspace). All wairu memories live under the
-# "wairu" tenant, so collections are named mem_wairu_<namespace>.
-# Special value "auto" scopes memories per project (current directory name).
+# Named memory scope. The legacy value "auto" uses the current directory name.
 namespace = "wairu"
+# scope = "project"    # Isolate by physical checkout, owner, and purpose.
+# purpose = "coding"   # A lowercase label for this project's memory.
+# owner = "work"      # Optional label for a separate owner profile.
 
 # Number of memories injected as pre-turn context (REPL turns / fly iterations).
 recall_top_k = 3
@@ -520,7 +979,7 @@ retrieval_config = {}
 # MCP Servers (Model Context Protocol tool bridges, F1)
 # -----------------------------------------------------------------------------
 # Each [wairu.mcp.servers.<name>] block exposes one MCP server's tools on the
-# agent tool bus (REPL and fly) under the name "<name>__<tool>". Servers
+# agent tool bus (REPL, fly, and Lite print) under the name "<name>__<tool>". Servers
 # connect lazily on first use; a server that fails to start is skipped with a
 # warning and never breaks a session.
 #
@@ -549,9 +1008,11 @@ retrieval_config = {}
 # enabled = true
 # # Tool names exempt from HITL approval (risk downgraded to "low").
 # allow = []
-# # When true, and the server offers MCP resources, add a read-only
-# # "<name>__read_resource" tool so the agent can fetch resources by URI.
+# # Offer namespaced resource listing, template listing, and read tools.
 # expose_resources = false
+# # In the native coding loop, load matching schemas through find_tools.
+# deferred = false
+# call_timeout_seconds = 60  # Optional deadline. A timeout leaves the tool outcome unknown.
 #
 # Example remote server over SSE (or "http" for streamable HTTP):
 # [wairu.mcp.servers.remote]
@@ -568,6 +1029,10 @@ retrieval_config = {}
 # care and prefer running over stdio or a trusted, bound host:port.
 # [wairu.mcp.serve]
 # allow = []
+
+# Make an upstream failure count in a local run_command pipeline (requires /bin/bash).
+# [wairu.plugins.shell]
+# pipefail = false
 
 # -----------------------------------------------------------------------------
 # Multimodal Media Plugin (F12)
@@ -586,13 +1051,29 @@ enabled = true
 # Cap (bytes) on files this plugin reads / base64-encodes (default 20 MiB).
 # max_bytes = 20971520
 
+# Direct speech provider and model for transcription. The active provider's
+# speech default applies when this option is absent.
+# transcription_route = "speech:whisper-large-v3-turbo"
+
+# Keep a verified private copy of generated files in the workspace artifact catalog.
+# retain_artifacts = false
+
 # -----------------------------------------------------------------------------
 # Deep-research preset (wairu research / [wairu.research])
+# [wairu.plugins.web]
+# research_page_max_chars = 4000  # limit a page read from retained research evidence
+# research_max_report_items = 50  # limit items per report section, page, or claim submission
+# research_report_page_bytes = 16000  # cap model-facing UTF-8 bytes per report page or finding
 # -----------------------------------------------------------------------------
 # The research preset accumulates a deduped citations ledger and (opt-in) can
 # ingest fetched documents into a private, ephemeral per-run vector collection
 # for grounded synthesis. `enabled` turns the preset on outside `wairu research`.
 [wairu.research]
+# Set this directory to enable llmcore's host-native web search, retrieval
+# and research jobs. Wairu keeps each session's evidence in its own namespace.
+# Discovery additionally needs an admitted llmcore [research] search provider.
+host_store_dir = ""
+
 # Force the research preset (structured working memory + citation tools) even
 # in plain `wairu fly`. `wairu research` sets this implicitly. Default OFF.
 # enabled = false
@@ -607,6 +1088,10 @@ ingest = false
 # Keep the ephemeral per-run collection after the session ends. Default false:
 # the collection is deleted on completion so runs don't accumulate collections.
 keep_collection = false
+
+# Recovered passages shown to the model at the start of a resumed study.
+recovered_evidence_passages = 6
+recovered_evidence_excerpt_chars = 600
 
 # Per-document size ceiling (bytes) for research ingestion (default 10 MiB).
 # max_ingest_bytes = 10485760
@@ -629,6 +1114,9 @@ shutdown_timeout = 30
 
 # Health check interval in seconds
 health_check_interval = 60
+
+# Seconds between scans when daemon start is given --worktree-handoffs
+handoff_poll_seconds = 5
 
 # How often to save checkpoints (every N iterations)
 checkpoint_interval = 5

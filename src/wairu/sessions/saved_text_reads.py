@@ -1,0 +1,695 @@
+"""Reopen text already sent from a trusted reader in the current recorded turn."""
+
+import asyncio
+import json
+import re
+from base64 import b64encode
+from hashlib import sha256
+from pathlib import PurePosixPath
+
+from wairu.plugins.base import ToolDefinition
+from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK
+from wairu.sessions.journal import contract_bytes, contract_digest
+from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
+
+SAVED_TEXT_READ_TOOL = "read_saved_text"
+SAVED_TEXT_NOTICE = "Use read_saved_text with a saved_text selector to reopen historical feedback from this turn."
+SAVED_TEXT_ORIGIN_LABELS = {
+    "context_cut_sequence": "cut", "context_retry_sequence": "retry", "feedback_offload_sequence": "offload",
+}
+SAVED_TEXT_READ_POLICY = 3
+SAVED_NUMBERED_READ_POLICY = 4
+SAVED_BATCH_READ_POLICY = 5
+RETAIN_SAVED_TEXT_PAGES_POLICY = 6
+SEARCHABLE_FILE_FEEDBACK_POLICY = 2
+COMPACT_FILE_FEEDBACK_POLICY = 3
+ANCHORED_FILE_FEEDBACK_POLICY = 4
+FILE_FEEDBACK_REPEAT_WINDOW = 8
+MAX_SAVED_TEXT_READS = 32
+MAX_SAVED_TEXT_MATCH_CHARS = 128
+MAX_SAVED_TEXT_MATCH_BYTES = 4 * MAX_SAVED_TEXT_MATCH_CHARS
+RETAINED_SAVED_PAGE_BYTES = 4096
+RETAINED_SAVED_PAGES = 8
+FILE_FEEDBACK_MIN_BYTES = 4096
+FILE_FEEDBACK_EXCERPT_CHARS = 300
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+_IDENTIFIER = re.compile(r"\b[A-Za-z_]\w{2,127}\b", re.ASCII)
+_QUOTED_IDENTIFIER = re.compile(r"`([A-Za-z_]\w{2,127})`", re.ASCII)
+
+
+def searchable_file_feedback(policy):
+    """Whether the policy admits read_saved_text match seeking."""
+    return type(policy) is int and policy in (
+        SEARCHABLE_FILE_FEEDBACK_POLICY, COMPACT_FILE_FEEDBACK_POLICY, ANCHORED_FILE_FEEDBACK_POLICY,
+    )
+
+
+def offload_file_feedback_from_config(section, *, required_edits=False):
+    if not isinstance(section, dict) or "offload_file_feedback" not in section:
+        return ANCHORED_FILE_FEEDBACK_POLICY if required_edits else False
+    enabled = section["offload_file_feedback"]
+    if type(enabled) is not bool:
+        raise ValueError("wairu.protocol.offload_file_feedback must be a boolean")
+    return COMPACT_FILE_FEEDBACK_POLICY if enabled else False
+
+
+def file_feedback_policy(opened):
+    """Read the file feedback policy admitted by a recorded turn."""
+    policy = opened.get("offload_file_feedback")
+    if policy == ANCHORED_FILE_FEEDBACK_POLICY and not opened.get("required_edit_paths"):
+        return None
+    if policy is True or searchable_file_feedback(policy):
+        return policy
+    return None
+
+
+def retains_whole_file_source(turn):
+    return file_feedback_policy(turn.opened) is not None or saved_text_reads_enabled(turn.coding_rolling_policy)
+
+
+def worker_saved_text_enabled(turn):
+    opened = getattr(turn, "opened", {})
+    return "worker" in opened and (opened.get("compaction") or {}).get("rolling_reopen_text_reads") is True
+
+
+def worker_saved_batch_reads_enabled(turn):
+    return worker_saved_text_enabled(turn) and turn.opened["compaction"].get("rolling_reopen_batch_reads") is True
+
+
+def saved_text_root(turn):
+    worktree = getattr(turn, "opened", {}).get("worker", {}).get("worktree")
+    return worktree["path"] if worktree else turn.workspace
+
+
+def saved_text_reads_enabled(policy):
+    policy = policy or {}
+    return policy.get("reopen_worker_reads") is True or policy.get("rolling_read_evidence") in (
+        SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY,
+    )
+
+
+def saved_numbered_reads_enabled(policy):
+    return (policy or {}).get("rolling_read_evidence") == SAVED_NUMBERED_READ_POLICY or saved_batch_reads_enabled(policy)
+
+
+def saved_batch_reads_enabled(policy):
+    return (policy or {}).get("rolling_read_evidence") in (SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY)
+
+
+def valid_saved_text_source(source):
+    if not isinstance(source, str) or not source or "\0" in source:
+        return False
+    path = PurePosixPath(source)
+    return bool(path.parts and not path.is_absolute() and ".." not in path.parts and path.as_posix() == source)
+
+
+def _selector(turn, message_id, sequence):
+    return contract_digest({"turn": turn.id, "message": message_id, "receipt": sequence, "kind": "saved_text"})[:32]
+
+
+def _verified_result(turn, step, call_id):
+    key = turn.call_key(step, call_id)
+    saved = turn.results.get(key, {})
+    execution = saved.get("result", {})
+    name = execution.get("tool_name")
+    whole = name == "read_file" and execution.get("local_text_read") is True
+    numbered = (name == "read_file_lines" and execution.get("file_page") is True
+                and (worker_saved_text_enabled(turn) or saved_numbered_reads_enabled(turn.coding_rolling_policy)))
+    batch = (name == "read_file_ranges" and execution.get("compact_range_feedback") is True
+             and (worker_saved_batch_reads_enabled(turn) or saved_batch_reads_enabled(turn.coding_rolling_policy)))
+    if saved.get("executed") is True and (whole or numbered or batch) and _source_paths(turn, execution):
+        return execution
+    return None
+
+
+def _source_paths(turn, execution):
+    if execution["tool_name"] != "read_file_ranges":
+        source = execution.get("local_text_source")
+        return (source,) if valid_saved_text_source(source) else ()
+
+    # A selector returns the exact native batch. Every page in it must have a
+    # proven workspace source so no bytes can bypass the current path checks.
+    root = PurePosixPath(saved_text_root(turn))
+    sources = {}
+    for page in execution["result"]["results"]:
+        path = page.get("path")
+        revision = page.get("revision")
+        if ("error" in page or not isinstance(path, str)
+                or not isinstance(revision, str) or not revision.startswith("sha256:")
+                or not _DIGEST.fullmatch(revision[7:]) or not isinstance(page.get("lines"), list)
+                or not (target := PurePosixPath(path)).is_relative_to(root)):
+            return ()
+        source = target.relative_to(root).as_posix()
+        if not valid_saved_text_source(source) or path != (root / source).as_posix():
+            return ()
+        sources[source] = None
+    return tuple(sources)
+
+
+def covered_tool_results(turn, covered, *tool_names):
+    """Link native feedback to the exact assistant occurrence and call arguments."""
+    from llmcore.context.tool_feedback import response_tool_calls
+
+    by_assistant = {body["request_id"]: (step, body) for step, body in turn.steps.items() if body.get("request_id")}
+    active = {}
+    for message in covered:
+        if message.role == "assistant":
+            active = {}
+            if message.id not in by_assistant:
+                continue
+            step, proposal = by_assistant[message.id]
+            declared = response_tool_calls({"message": {
+                "tool_calls": message.tool_calls or message.metadata.get("tool_calls"),
+            }}) or []
+            calls = {call["id"]: call for call in declared}
+            for call in proposal["calls"]:
+                call_id = call["id"]
+                function = calls.get(call_id, {}).get("function", {})
+                name = call["name"]
+                if name in tool_names and function.get("name") == name and json.loads(function["arguments"]) == call["arguments"]:
+                    active[call_id] = (message.id, step, call)
+        elif message.role == "tool":
+            call_id = message.tool_call_id or message.metadata.get("tool_call_id")
+            if entry := active.pop(call_id, None):
+                yield message, *entry
+        else:
+            active = {}
+
+
+def _saved_feedback(execution):
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    # Recorded native feedback uses journal key order, even in the live worker.
+    return format_tool_result_content(json.loads(contract_bytes(execution)))
+
+
+def match_saved_text_reads(turn, covered):
+    """Bind covered native result messages to the original assistant and host receipt."""
+    matched = {}
+    for message, assistant, step, call in covered_tool_results(
+        turn, covered, "read_file", "read_file_lines", "read_file_ranges",
+    ):
+        call_id = call["id"]
+        execution = _verified_result(turn, step, call_id)
+        if execution is None:
+            continue
+        full = _saved_feedback(execution)
+        if message.content != full:
+            projection = turn.offloaded_feedback.get(step + 1, {})
+            if (call_id not in projection.get("saved_text_calls", ())
+                    or message.content != projection["feedback"].get(call_id)):
+                continue
+        sequence = turn.result_sequences[turn.call_key(step, call_id)]
+        matched[message.id] = {
+            "ref": _selector(turn, message.id, sequence), "source": message.id,
+            "assistant": assistant, "step": step, "call_id": call_id, "receipt": sequence,
+            "sha256": sha256(full.encode()).hexdigest(),
+        }
+    return matched
+
+
+def retained_saved_text_pages(turn, covered):
+    """Carry a bounded set of exact, settled historical pages through later cuts."""
+    if (not (worker_saved_text_enabled(turn)
+             or (turn.coding_rolling_policy or {}).get("rolling_read_evidence") == RETAIN_SAVED_TEXT_PAGES_POLICY)
+            or not turn.saved_text_pages):
+        return frozenset()
+    candidates = list(covered_tool_results(turn, covered, SAVED_TEXT_READ_TOOL))
+    selected, seen = set(), set()
+    remaining = RETAINED_SAVED_PAGE_BYTES
+    for message, _, step, call in reversed(candidates):
+        key = turn.call_key(step, call["id"])
+        page = turn.saved_text_pages.get(key)
+        if page is None or message.content != _saved_feedback(turn.results[key]["result"]):
+            continue
+        span = (page["source_result_sequence"], page["start"], page["end"], "first_line" in page)
+        # Price the extra escaping when the stored native JSON becomes a quote.
+        size = len(json.dumps(message.content, ensure_ascii=False).encode())
+        if span in seen or size > remaining:
+            continue
+        selected.add(message.id)
+        seen.add(span)
+        remaining -= size
+        if len(selected) == RETAINED_SAVED_PAGES:
+            break
+    return frozenset(selected)
+
+
+def _source_excerpt(prompt, content):
+    """Locate the most specific task identifier when it has one source location."""
+    if not isinstance(prompt, str) or not isinstance(content, str):
+        return None
+    anchors = set(_QUOTED_IDENTIFIER.findall(prompt))
+    anchors.update(name for name in _IDENTIFIER.findall(prompt) if "_" in name or re.search(r"[a-z][A-Z]", name))
+    if not anchors:
+        return None
+    matches = [item for item in _IDENTIFIER.finditer(content) if item.group() in anchors]
+    match = max(matches, key=lambda item: len(item.group()), default=None)
+    if match is None or sum(item.group() == match.group() for item in matches) != 1:
+        return None
+    line = content.rfind("\n", 0, match.start()) + 1
+    start = max(line, match.start() - FILE_FEEDBACK_EXCERPT_CHARS)
+    excerpt = content[start:start + MODEL_RANGE_LIMIT].encode()[:MODEL_RANGE_LIMIT].decode("utf-8", errors="ignore")
+    return {"match": match.group(), "first_line": content.count("\n", 0, start) + 1, "text": excerpt}
+
+
+def offloaded_file_feedback(turn, step, call_id):
+    """Project a large local read with a selector tied to its receipt."""
+    execution = _verified_result(turn, step - 1, call_id)
+    if not execution or execution["tool_name"] != "read_file":
+        return None
+    path = execution["local_text_source"]
+    policy = file_feedback_policy(turn.opened)
+    if policy == ANCHORED_FILE_FEEDBACK_POLICY and path not in turn.opened["required_edit_paths"]:
+        return None
+    feedback = _saved_feedback(execution)
+    full = feedback.encode("utf-8")
+    if len(full) < FILE_FEEDBACK_MIN_BYTES:
+        return None
+    sequence = turn.result_sequences[turn.call_key(step - 1, call_id)]
+    fields = {"path": path, "saved_text": _selector(turn, "file_feedback", sequence), "available_bytes": len(full)}
+    result = execution["result"]
+    if result.get("feedback_format") == REVISIONED_TEXT_FEEDBACK:
+        fields.update(revision=result["revision"], revision_status=result["revision_status"])
+    focus = None
+    if policy == ANCHORED_FILE_FEEDBACK_POLICY:
+        focus = _source_excerpt(turn.opened.get("prompt"), result.get("content"))
+        if focus is None:
+            return None
+    earlier = (_matching_file_result(turn, step, feedback, path)
+               if policy in (COMPACT_FILE_FEEDBACK_POLICY, ANCHORED_FILE_FEEDBACK_POLICY) else None)
+    if earlier is not None:
+        fields.update({
+            "unchanged_since_result": earlier,
+            "instruction": "The live read confirmed the same bytes as the earlier read of this file in this "
+                           "turn. Use read_saved_text with the saved_text selector (pass match for a name or "
+                           "fragment) or a narrow live line read for more context.",
+        })
+    elif focus is not None:
+        fields.update(
+            focus=focus,
+            instruction="This excerpt starts near an identifier from the task. Use read_saved_text with the "
+                        "saved_text selector or a narrow live line read for more context.",
+        )
+    else:
+        instruction = (
+            "Use read_saved_text with the saved_text selector: pass match for a name or fragment, "
+            "or use offset for exact ranges."
+            if searchable_file_feedback(policy) else
+            "Use read_saved_text with the saved_text selector to read the original feedback."
+        )
+        fields.update(head=feedback[:FILE_FEEDBACK_EXCERPT_CHARS], tail=feedback[-FILE_FEEDBACK_EXCERPT_CHARS:],
+                      instruction=instruction)
+    projected = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+    if len(projected.encode()) >= len(full):
+        return None
+    return feedback, projected
+
+
+def _matching_file_result(turn, step, feedback, path):
+    """Return the receipt for the latest matching, already projected read."""
+    for old_step in range(step - 1, max(0, step - FILE_FEEDBACK_REPEAT_WINDOW - 1), -1):
+        for old_call in reversed(turn.offloaded_feedback.get(old_step, {}).get("saved_text_calls", ())):
+            execution = _verified_result(turn, old_step - 1, old_call)
+            if (execution is not None and execution["local_text_source"] == path
+                    and _saved_feedback(execution) == feedback):
+                return turn.result_sequences[turn.call_key(old_step - 1, old_call)]
+    return None
+
+
+def active_saved_evidence_cut(turn):
+    """Find the exact historical projection bound to the current model attempt."""
+    attempt = turn.provider_attempt or {}
+    retry = getattr(turn, "context_retry", None) or {}
+    if ((active := retry.get("active_handoff")) and attempt.get("context_retry_sequence") == retry["sequence"]
+            and attempt.get("rolling_cut_sequence") == retry["sequence"]):
+        return {**active, "sequence": retry["sequence"]}, "context_retry_sequence"
+    if (retry.get("handoff") and attempt.get("context_retry_sequence") == retry["sequence"]
+            and (worker_saved_text_enabled(turn) or {"saved_text_reads", "saved_commands"} & retry.keys())):
+        return {**retry, "source_digest": retry["handoff"]["source_digest"]}, "context_retry_sequence"
+    cut = turn.rolling_cut or {}
+    return (cut if _projected_cut(attempt) == cut.get("sequence") else {}), "context_cut_sequence"
+
+
+def _saved_text_source(turn, ref):
+    cut, origin = active_saved_evidence_cut(turn)
+    for entry in cut.get("saved_text_reads", ()):
+        if entry["ref"] == ref and (source := _verified_result(turn, entry["step"], entry["call_id"])):
+            return entry, source, {origin: cut["sequence"]}
+    if not turn.opened.get("offload_file_feedback"):
+        return None
+    attempt = turn.provider_attempt or {}
+    for step, projection in turn.offloaded_feedback.items():
+        if step > attempt.get("step", -1):
+            continue
+        for call_id in projection.get("saved_text_calls", ()):
+            receipt = turn.result_sequences[turn.call_key(step - 1, call_id)]
+            if _selector(turn, "file_feedback", receipt) == ref:
+                source = _verified_result(turn, step - 1, call_id)
+                if source:
+                    return ({"ref": ref, "receipt": receipt, "sha256": sha256(_saved_feedback(source).encode()).hexdigest()},
+                            source, {"feedback_offload_sequence": projection["sequence"]})
+    return None
+
+
+def saved_text_prefix(text, refs):
+    """Keep inherited quote rows in step with the new cut's saved selectors."""
+    from wairu.sessions.handoff_summary import json_line
+
+    if '"saved_text"' not in text:
+        return text
+    lines = []
+    for line in text.split("\n"):
+        if not refs and line.startswith(SAVED_TEXT_NOTICE):
+            continue
+        if line.startswith("{") and '"saved_text"' in line:
+            quote = json.loads(line)
+            source = quote.get("source")
+            if "saved_text" in quote and (not isinstance(source, str) or refs.get(source) != quote["saved_text"]):
+                del quote["saved_text"]
+                if quote.keys() == {"source"}:
+                    # The archive sometimes renders a pointer with no excerpt.
+                    continue
+                line = json_line(quote)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def inherited_saved_text_roster(previous, cut):
+    """Reconstruct the roster omitted by the older literal prefix appender."""
+    if not previous or not (inherited := previous.get("saved_text_reads")):
+        return None
+    current = cut.get("saved_text_reads")
+    text, prefix = cut.get("text"), previous.get("text")
+    if (not isinstance(current, list) or not isinstance(inherited, list)
+            or len(current) + len(inherited) > MAX_SAVED_TEXT_READS
+            or not isinstance(text, str) or not isinstance(prefix, str) or not prefix):
+        return None
+    if "research_references" in cut:
+        from wairu.sessions.research_handoff import strip_research_footer
+
+        prefix = strip_research_footer(prefix)
+    if not text.startswith(prefix + "\n\n"):
+        return None
+    original, extended = previous.get("source_ids"), cut.get("source_ids")
+    if (not isinstance(original, list) or not isinstance(extended, list)
+            or len(extended) <= len(original) or extended[:len(original)] != original
+            or any(not isinstance(entry, dict) or not isinstance(entry.get("source"), str)
+                   or entry["source"] in original for entry in current)):
+        return None
+    return [*inherited, *current]
+
+
+def valid_saved_text_roster(turn, cut):
+    roster = cut.get("saved_text_reads")
+    if not isinstance(roster, list) or len(roster) > MAX_SAVED_TEXT_READS:
+        return False
+    try:
+        quotes = [json.loads(line) for line in cut["text"].split("\n") if line.startswith("{")]
+    except (ValueError, RecursionError):
+        return False
+    rendered = [(quote.get("source"), quote["saved_text"]) for quote in quotes
+                if isinstance(quote, dict) and "saved_text" in quote]
+    fields = {"ref", "source", "assistant", "step", "call_id", "receipt", "sha256"}
+    positions = {source: index for index, source in enumerate(cut["source_ids"])}
+    seen, last = set(), -1
+    for entry in roster:
+        if (not isinstance(entry, dict) or entry.keys() != fields
+                or not all(isinstance(entry[field], str) for field in ("ref", "source", "assistant", "call_id", "sha256"))
+                or not _DIGEST.fullmatch(entry["sha256"])):
+            return False
+        source, assistant = positions.get(entry["source"]), positions.get(entry["assistant"])
+        step, call_id, sequence = entry["step"], entry["call_id"], entry["receipt"]
+        if (source is None or assistant is None or assistant >= source or source <= last
+                or type(step) is not int or not 0 <= step < cut["step"] - 1
+                or type(sequence) is not int or sequence in seen
+                or turn.steps.get(step, {}).get("request_id") != entry["assistant"]
+                or turn.result_sequences.get(turn.call_key(step, call_id)) != sequence
+                or not _verified_result(turn, step, call_id)
+                or _selector(turn, entry["source"], sequence) != entry["ref"]):
+            return False
+        seen.add(sequence)
+        last = source
+    return rendered == [(entry["source"], entry["ref"]) for entry in roster]
+
+
+def valid_retry_saved_text_roster(turn, body):
+    if "saved_text_reads" not in body:
+        return "published_handoff_tokens" not in body
+    roster = body["saved_text_reads"]
+    worker = worker_saved_text_enabled(turn)
+    if not isinstance(roster, list) or (worker and bool(roster)) != ("published_handoff_tokens" in body):
+        return False
+    if worker and roster and (type(tokens := body["published_handoff_tokens"]) is not int or not 0 < tokens < 2**53):
+        return False
+    handoff = body.get("handoff")
+    headless = turn.headless_context and saved_text_reads_enabled(turn.opened.get("headless_compaction"))
+    return ((worker or headless) and isinstance(handoff, dict) and isinstance(handoff.get("text"), str)
+            and isinstance(ids := handoff.get("source_ids"), list) and all(isinstance(source, str) for source in ids)
+            and type(body.get("step")) is int and valid_saved_text_roster(turn, {
+                **handoff, "step": body["step"], "saved_text_reads": roster,
+            }))
+
+
+def saved_text_page(text, offset, limit):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
+        raise ValueError("Invalid saved text page offset or size")
+    if offset > len(text):
+        raise ValueError("Saved text page offset exceeds the available range")
+    data = text[offset:offset + limit]
+    try:
+        content, encoding = data.decode(), "utf-8"
+    except UnicodeDecodeError:
+        content, encoding = b64encode(data).decode("ascii"), "base64"
+    end = offset + len(data)
+    return {"encoding": encoding, "data": content,
+            "start": offset, "end": end, "next_offset": end if end < len(text) else None,
+            "available_bytes": len(text)}
+
+
+def _valid_saved_text_match(match):
+    if not isinstance(match, str) or not 0 < len(match) <= MAX_SAVED_TEXT_MATCH_CHARS:
+        return False
+    if any(ord(character) < 0x20 for character in match):
+        return False
+    try:
+        return len(match.encode("utf-8")) <= MAX_SAVED_TEXT_MATCH_BYTES
+    except UnicodeEncodeError:
+        return False
+
+
+def _saved_text_match_page(text, offset, limit, match):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
+        raise ValueError("Invalid saved text page offset or size")
+    if offset > len(text):
+        raise ValueError("Saved text page offset exceeds the available range")
+    needle = match.encode("utf-8")
+    if len(needle) > limit:
+        raise ValueError("Saved text match exceeds the requested page size")
+    start = text.find(needle, offset)
+    if start < 0:
+        return {"encoding": "utf-8", "data": "", "start": len(text), "end": len(text),
+                "next_offset": None, "available_bytes": len(text),
+                "match_start": None, "match_end": None}
+    return {**saved_text_page(text, start, limit),
+            "match_start": start, "match_end": start + len(needle)}
+
+
+def _numbered_window(execution, line, limit, match):
+    page = execution["result"]
+    if (execution["tool_name"] != "read_file_lines" or type(limit) is not int
+            or not 1 <= limit <= MODEL_RANGE_LIMIT):
+        raise ValueError("Invalid saved numbered byte limit")
+    first, rows = page.get("offset"), page.get("lines", [])
+    if (type(first) is not int or not rows
+            or any(not isinstance(row, str) or not row.startswith(f"{number}|")
+                   for number, row in enumerate(rows, first))):
+        raise ValueError("Invalid saved numbered page")
+    last = first + len(rows) - 1
+    bounds = {"saved_first_line": first, "saved_last_line": last}
+    if match is not None:
+        if not _valid_saved_text_match(match):
+            raise ValueError("Invalid saved text match")
+        needle = match.casefold()
+        line = next((n for n, row in enumerate(rows, first) if needle in row.split("|", 1)[1].casefold()), None)
+        if line is None:
+            return {"error": "Literal not found in this saved page", **bounds}
+    if type(line) is not int or not first <= line <= last:
+        return {"error": "Pass an absolute file line inside the saved page", **bounds}
+    index = line - first
+    selected = []
+    remaining = limit - 2  # JSON array brackets.
+    for row in rows[index:]:
+        size = len(json.dumps(row, ensure_ascii=False).encode()) + bool(selected)
+        if size > remaining:
+            break
+        selected.append(row)
+        remaining -= size
+    if not selected:
+        return {"error": "The saved line exceeds the byte limit. Increase limit or use byte paging.", **bounds}
+    row_sizes = [len(row.encode()) + 1 for row in rows]
+    stop = index + len(selected)
+    return {
+        "path": page["path"], "revision": page["revision"], "lines": selected,
+        "first_line": line, "last_line": line + len(selected) - 1,
+        "next_line": first + stop if stop < len(rows) else None,
+        "column_offset": page.get("column_offset", 0) if index == 0 else 0,
+        "source_page_truncated": page.get("truncated", False),
+        "start": sum(row_sizes[:index]), "end": sum(row_sizes[:stop]), "available_bytes": sum(row_sizes),
+    }
+
+
+def _text_page(execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False):
+    text = _saved_feedback(execution).encode()
+    if sha256(text).hexdigest() != entry["sha256"]:
+        raise ValueError("Saved text differs from its recorded feedback")
+    if worker and execution["tool_name"] == "read_file_lines" and (line is not None or match is not None):
+        if offset != 0 or (line is not None and match is not None):
+            raise ValueError("Choose line or match without a byte offset for a saved numbered page")
+        return {"ref": entry["ref"], "scope": "historical numbered lines", **_numbered_window(execution, line, limit, match)}
+    if line is not None:
+        raise ValueError("Line selection is not admitted")
+    if match is not None:
+        if not searchable:
+            raise ValueError("Saved text match is not admitted")
+        if not _valid_saved_text_match(match):
+            raise ValueError("Invalid saved text match")
+        return {"ref": entry["ref"], "scope": f"historical {execution['tool_name']} feedback",
+                **_saved_text_match_page(text, offset, limit, match)}
+    return {"ref": entry["ref"], "scope": f"historical {execution['tool_name']} feedback",
+            **saved_text_page(text, offset, limit)}
+
+
+def observe_saved_text_page(turn, body, sequence):
+    """Derive a content-free link from the range admitted by the active cut."""
+    execution = body["result"]
+    if (execution.get("tool_name") != SAVED_TEXT_READ_TOOL or execution.get("success") is not True
+            or body.get("executed") is not True or body.get("pending") is not None):
+        return None
+    step, call_id = body.get("step"), execution.get("call_id")
+    attempt = turn.provider_attempt or {}
+    if attempt.get("step") != step:
+        return None
+    arguments = next((call["arguments"] for call in turn.steps.get(step, {}).get("calls", ())
+                      if call["name"] == SAVED_TEXT_READ_TOOL and call["id"] == call_id), {})
+    found = _saved_text_source(turn, arguments.get("ref"))
+    if found is None:
+        return None
+    entry, source, origin = found
+    worker = worker_saved_text_enabled(turn)
+    try:
+        page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024),
+                          match=arguments.get("match"), line=arguments.get("line"), worker=worker,
+                          searchable=worker or searchable_file_feedback(file_feedback_policy(turn.opened)))
+    except ValueError:
+        return None
+    if page.get("error") or execution.get("result") != page:
+        return None
+    return {**origin, "source_result_sequence": entry["receipt"],
+            "result_sequence": sequence, "start": page["start"], "end": page["end"],
+            "available_bytes": page["available_bytes"],
+            **({key: page[key] for key in ("first_line", "last_line")} if "first_line" in page else {})}
+
+
+def _projected_cut(attempt):
+    return attempt.get("rolling_cut_sequence", attempt.get("pressure_sequence"))
+
+
+def format_saved_text_range(page):
+    key = next(field for field in SAVED_TEXT_ORIGIN_LABELS if field in page)
+    origin = f"{SAVED_TEXT_ORIGIN_LABELS[key]} #{page[key]}"
+    span = (f"lines {page['first_line']:,}–{page['last_line']:,}" if "first_line" in page
+            else f"bytes {page['start']:,}–{page['end']:,}")
+    return f"Historical {span} · source #{page['source_result_sequence']} · {origin}"
+
+
+def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
+    """Read verified range links from the same journal snapshot as the caller."""
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    turn = CodingReceipts(journal, workspace, turn_id)
+    try:
+        turn.load_in(db, through=through)
+    except ValueError:
+        return {}
+    return {page["result_sequence"]: page for page in turn.saved_text_pages.values()}
+
+
+def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_feedback=False, searchable=False,
+                               worker=False):
+    if worker:
+        source = "read_file_lines or read_file_ranges" if batches else "read_file_lines"
+    elif batches:
+        source = "read_file, read_file_lines or read_file_ranges"
+    elif numbered:
+        source = "read_file or read_file_lines"
+    else:
+        source = "read_file"
+    selector_source = "this turn's history handoff or compact file feedback" if file_feedback else "this turn's handoff"
+    description = f"Reopen bytes of historical {source} feedback using a saved_text selector from {selector_source}."
+    if searchable:
+        if worker and batches:
+            description += " Pass match to search numbered lines without case or seek an exact literal in saved batch feedback."
+        elif worker:
+            description += " Pass match for a case-insensitive literal search of the saved lines."
+        else:
+            description += " Pass match to seek the first literal occurrence in the saved feedback."
+    properties = {
+        "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
+        "offset": {"type": "integer", "minimum": 0, "default": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT, "default": 1024},
+    }
+    if searchable:
+        properties["match"] = {
+            "type": "string", "minLength": 1, "maxLength": MAX_SAVED_TEXT_MATCH_CHARS,
+            "pattern": "^[^\\u0000-\\u001f]*$",
+        }
+    if worker:
+        numbered_example = "an absolute file line in a saved single-file page" if batches else "an absolute file line"
+        description += f" Pass line for {numbered_example}. Limit is an encoded byte count."
+        properties["line"] = {"type": "integer", "minimum": 1, "description": "Absolute file line inside the saved page."}
+    return ToolDefinition(
+        name=SAVED_TEXT_READ_TOOL,
+        description=description,
+        parameters={"type": "object", "properties": properties,
+                    "required": ["ref"], "additionalProperties": False},
+        handler=handler, idempotent=True,
+    )
+
+
+class SavedTextReader:
+    def __init__(self, turn, allowed):
+        self.turn = turn
+        self.allowed = allowed
+
+    def definition(self):
+        worker = worker_saved_text_enabled(self.turn)
+        return saved_text_tool_definition(
+            self.read, numbered=saved_numbered_reads_enabled(self.turn.coding_rolling_policy),
+            batches=(worker_saved_batch_reads_enabled(self.turn) or saved_batch_reads_enabled(self.turn.coding_rolling_policy)),
+            file_feedback=file_feedback_policy(self.turn.opened) is not None,
+            searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)), worker=worker,
+        )
+
+    async def read(self, ref: str, offset: int = 0, limit: int = 1024, match: str | None = None,
+                   line: int | None = None):
+        found = _saved_text_source(self.turn, ref)
+        if found is None:
+            raise ValueError("Saved text selector is unavailable")
+        entry, execution, origin = found
+        if not self.allowed(execution["tool_name"], None):
+            raise ValueError("Saved text selector is unavailable")
+        name = execution["tool_name"]
+        sources = _source_paths(self.turn, execution)
+
+        def allowed():
+            return all(self.allowed(name, source) for source in sources)
+
+        if not sources or not await asyncio.to_thread(allowed):
+            raise ValueError("Saved text access was withdrawn")
+        worker = worker_saved_text_enabled(self.turn)
+        page = _text_page(execution, entry, offset, limit, match=match, line=line, worker=worker,
+                          searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)))
+        if not await asyncio.to_thread(allowed) or _saved_text_source(self.turn, ref) != (entry, execution, origin):
+            raise ValueError("Saved text access was withdrawn")
+        return page

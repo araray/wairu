@@ -7,6 +7,8 @@ Configuration is loaded via llmcore's confy integration.
 """
 
 import importlib.resources
+import os
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,46 @@ def get_user_config_path() -> Path:
         Path to ~/.config/wairu/config.toml
     """
     return Path.home() / ".config" / "wairu" / "config.toml"
+
+
+def get_user_data_dir() -> Path:
+    """Locate Wairu's data under an absolute XDG data home or the default."""
+    data_home = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not data_home.is_absolute():
+        data_home = Path.home() / ".local" / "share"
+    return data_home / "wairu"
+
+
+def read_fly_config(config_path: Path | None) -> dict:
+    """Read Fly's selected profile without initializing its runtime."""
+    from wairu.config.resolver import read_toml
+
+    path = config_path if config_path is not None and config_path.exists() else get_user_config_path()
+    try:
+        return read_toml(path)
+    except (OSError, ValueError):
+        return {}
+
+
+def fly_checkpoint_paths(config_path: Path | None, workspace: Path) -> tuple[Path, Path | None]:
+    """Return the workspace checkpoint and any former default to inspect."""
+    config = read_fly_config(config_path)
+    autonomous = config.get("autonomous")
+    state = autonomous.get("state") if isinstance(autonomous, dict) else None
+    path = state.get("path") if isinstance(state, dict) else None
+    if path is not None:
+        return Path(os.path.expandvars(os.path.expanduser(str(path)))).resolve(), None
+    state_dir = (get_user_data_dir() / "state").resolve()
+    key = sha256(os.fsencode(workspace.resolve())).hexdigest()
+    return state_dir / "fly" / f"{key}.json", state_dir / "fly_state.json"
+
+
+def llmcore_config_path(explicit: str | Path | None) -> str | None:
+    """Select the Wairu layer above llmcore's own user configuration."""
+    if explicit is not None:
+        return str(explicit)
+    user = get_user_config_path()
+    return str(user) if user.is_file() else None
 
 
 def load_default_config() -> dict[str, Any]:

@@ -32,13 +32,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      # Same GitHub-hosted install path as ci.yml (confy/llmcore are not on
-      # PyPI), but pull llmcore's [sandbox-docker] extra so the docker SDK the
-      # bridge needs is present.
+      # Use the ecosystem repositories and llmcore's Docker SDK extra.
       - name: Install ecosystem dependencies from GitHub
         run: |
           pip install \
             "confy @ git+https://github.com/araray/confy.git" \
+            "grimoire @ git+https://github.com/araray/grimoire.git" \
             "llmcore[sandbox-docker] @ git+https://github.com/araray/llmcore.git"
 
       - name: Install wairu
@@ -89,13 +88,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      # Same GitHub-hosted install path as ci.yml (confy/llmcore are not on
-      # PyPI). No extra backends: this test only makes a remote HTTP call.
+      # The DeepSeek smoke test uses llmcore's OpenAI SDK extra.
       - name: Install ecosystem dependencies from GitHub
         run: |
           pip install \
             "confy @ git+https://github.com/araray/confy.git" \
-            "llmcore @ git+https://github.com/araray/llmcore.git"
+            "grimoire @ git+https://github.com/araray/grimoire.git" \
+            "llmcore[openai] @ git+https://github.com/araray/llmcore.git"
 
       - name: Install wairu
         run: pip install -e ".[test]"

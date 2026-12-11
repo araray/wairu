@@ -24,7 +24,9 @@ import asyncio
 import errno
 import inspect
 import logging
+import math
 import random
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional, TypeVar
@@ -55,6 +57,28 @@ _TRANSIENT_ERRNOS = frozenset(
 )
 
 _RATE_LIMIT_MARKERS = ("rate limit", "rate limited", "too many requests")
+
+
+class SingleModelAttempt:
+    """Admit one native dispatch to a pinned instance and model."""
+
+    def __init__(self, target, check_dispatch=None, *, schedule=None):
+        self.route = target.instance, target.model
+        self.used = False
+        self.check_dispatch = check_dispatch
+        self.schedule = schedule
+
+    @asynccontextmanager
+    async def slot(self, provider, model):
+        if self.used or (provider, model) != self.route:
+            raise ValueError("The model route changed or requested another attempt")
+        async with self.schedule.slot(provider, model) if self.schedule is not None else nullcontext():
+            if self.check_dispatch is not None:
+                await asyncio.to_thread(self.check_dispatch)
+            if self.used:
+                raise ValueError("The model requested another attempt")
+            self.used = True
+            yield
 
 
 class ErrorClass(Enum):
@@ -100,6 +124,8 @@ def _classify_llmcore(exc: BaseException, exc_mod: Any) -> Optional[ErrorClass]:
 
     provider_error = _cls("ProviderError")
     if provider_error is not None and isinstance(exc, provider_error):
+        if getattr(exc, "retryable", None) is False:
+            return ErrorClass.FATAL
         if getattr(exc, "status_code", None) == _RATE_LIMIT_STATUS or _has_rate_limit_marker(exc):
             return ErrorClass.RATE_LIMIT
         if getattr(exc, "retryable", False):
@@ -137,6 +163,8 @@ def _classify_llmcore(exc: BaseException, exc_mod: Any) -> Optional[ErrorClass]:
 
 def _classify_generic(exc: BaseException) -> ErrorClass:
     """Classification fallback keyed on stdlib types and common attributes."""
+    if isinstance(exc, TypeError):
+        return ErrorClass.FATAL
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return ErrorClass.TRANSIENT
     if isinstance(exc, ConnectionError):
@@ -177,7 +205,7 @@ def _has_rate_limit_marker(exc: BaseException) -> bool:
     return any(marker in text for marker in _RATE_LIMIT_MARKERS)
 
 
-def _retry_after_hint(exc: BaseException) -> Optional[float]:
+def retry_after_hint(exc: BaseException) -> Optional[float]:
     """Extract a server-provided retry delay (seconds) from an exception."""
     for attr in ("retry_after", "retry_after_seconds"):
         value = getattr(exc, attr, None)
@@ -187,7 +215,7 @@ def _retry_after_hint(exc: BaseException) -> Optional[float]:
             seconds = float(value)
         except (TypeError, ValueError):
             continue
-        if seconds >= 0.0:
+        if math.isfinite(seconds) and seconds >= 0.0:
             return seconds
     return None
 
@@ -249,6 +277,7 @@ async def retry_call(
     *,
     policy: Optional[RetryPolicy] = None,
     on_retry: Optional[RetryCallback] = None,
+    delay_managed: Callable[[BaseException], bool] | None = None,
     sleep: Optional[Callable[[float], Awaitable[Any]]] = None,
 ) -> T:
     """Await ``fn()`` retrying TRANSIENT / RATE_LIMIT failures with backoff.
@@ -285,18 +314,21 @@ async def retry_call(
                     "Giving up after %d attempt(s) (%s): %s",
                     attempt,
                     error_class.value,
-                    exc,
+                    type(exc).__name__,
                 )
                 raise
 
-            delay = active_policy.compute_delay(attempt, retry_after=_retry_after_hint(exc))
+            delay = (
+                0.0 if delay_managed and delay_managed(exc)
+                else active_policy.compute_delay(attempt, retry_after=retry_after_hint(exc))
+            )
             logger.warning(
                 "Retryable %s error on attempt %d/%d — backing off %.2fs: %s",
                 error_class.value,
                 attempt,
                 active_policy.max_attempts,
                 delay,
-                exc,
+                type(exc).__name__,
             )
             if on_retry is not None:
                 outcome = on_retry(exc, attempt, delay)

@@ -15,6 +15,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -221,6 +222,37 @@ class TestDispatcherHookWiring:
         # The documented error payload is fed back to the model.
         assert PRE_TOOL_BLOCKED_ERROR in llm.chat_messages[1]
 
+    @pytest.mark.parametrize(("command", "expected"), [
+        ("sleep 5", "timeout"), (["/missing/wairu-fixture"], "unavailable"), (None, "unavailable"),
+    ])
+    async def test_required_guard_blocks_lite_and_darwin_and_records_the_reason(self, tmp_path, command, expected):
+        from wairu.sessions.trace import TraceRecorder, inspect_trace
+
+        hooks = build_hook_runner({"pre_tool": command, "timeout": .1, "require_pre_tool": True})
+        handler = AsyncMock(return_value={"changed": True})
+        tool = _ToolDef(name="write_file", handler=handler)
+        llm = _FakeLLMCore(["", "done"], [_tool_call_raw("write_file", {"path": "fixture-private"}), None])
+        capture = tmp_path / "trace.jsonl"
+        recorder = TraceRecorder(capture)
+        try:
+            dispatcher = ToolDispatcher(llm, "sid", tools=[tool], hooks=hooks, recorder=recorder)
+            result = await dispatcher.run_turn("change the file", "SYS")
+        finally:
+            await recorder.aclose(0)
+        assert not result.tools_executed
+        reason = "timed out" if expected == "timeout" else "unavailable"
+        assert f"required pre_tool hook {reason}" in llm.chat_messages[-1]
+        [observation] = inspect_trace(capture)["tool_calls"]
+        [guard] = observation["hooks"]
+        assert guard["state"] == expected and guard["allowed"] is False
+        assert observation["last_observation"] == "call.blocked"
+        assert "fixture-private" not in capture.read_text()
+
+        darwin = _darwin_session(hooks)._make_darwin_tool_handler(tool)
+        with pytest.raises(RuntimeError, match=f"required pre_tool hook {reason}"):
+            await darwin(path="fixture-private")
+        handler.assert_not_awaited()
+
     async def test_pre_tool_env_and_stdin_from_dispatcher(self, tmp_path):
         capture = tmp_path / "capture.txt"
         handler = AsyncMock(return_value="ok")
@@ -244,18 +276,85 @@ class TestDispatcherHookWiring:
         assert json.loads(lines[0]) == {"pattern": "x", "path": "."}
         assert lines[1] == "grep low"
 
-    async def test_post_tool_failure_does_not_break_turn(self):
+    async def test_post_tool_failure_does_not_break_turn(self, tmp_path):
+        from wairu.sessions.trace import TraceRecorder, inspect_trace
+
         handler = AsyncMock(return_value="ok")
         tool = _ToolDef(name="grep", handler=handler)
         llm = _FakeLLMCore(
             chat_texts=["", "final"],
             raw_seq=[_tool_call_raw("grep", {"pattern": "x"}), None],
         )
-        hooks = HookRunner(HookSettings(post_tool="exit 7"))
-        d = ToolDispatcher(llm, "sid", tools=[tool], hooks=hooks)
-        result = await d.run_turn("search", "SYS")
+        hooks = HookRunner(HookSettings(post_tool="echo fixture-private >&2; exit 7"))
+        path = tmp_path / "trace.jsonl"
+        recorder = TraceRecorder(path)
+        try:
+            d = ToolDispatcher(llm, "sid", tools=[tool], hooks=hooks, recorder=recorder)
+            result = await d.run_turn("search", "SYS")
+        finally:
+            await recorder.aclose(0)
         assert result.response_text == "final"
         assert result.tools_executed[0]["success"] is True
+        [observation] = inspect_trace(path)["tool_calls"]
+        [hook] = observation["hooks"]
+        assert (hook["phase"], hook["state"], hook["exit_code"]) == ("post_tool", "nonzero", 7)
+        assert observation["last_observation"] == "effect.succeeded"
+        assert "fixture-private" not in path.read_text()
+
+    async def test_recorded_effect_is_durable_when_cancelled_during_post_hook(self, tmp_path, monkeypatch):
+        from wairu.sessions.coding_receipts import CodingReceipts
+        from wairu.sessions.journal import SessionJournal
+        from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
+
+        journal = SessionJournal(tmp_path / "journal")
+        turn = CodingReceipts(journal, str(tmp_path), parent="owner")
+        await turn.open_interactive(llmcore_session_id="owner")
+        call = {"id": "write", "name": "write_file", "arguments": {}}
+        await turn.add("attempt.started", "0", step=0)
+        await turn.add("attempt.settled", "0", step=0, text="", calls=[call])
+        before_post = asyncio.Event()
+
+        async def observe(*_):
+            before_post.set()
+            await asyncio.Event().wait()
+
+        hooks = HookRunner(HookSettings(post_tool="true"))
+        monkeypatch.setattr(hooks, "observe_post_tool", observe)
+        handler = AsyncMock(return_value={"written": True})
+        tool = _ToolDef(name=call["name"], handler=handler)
+        dispatcher = ToolDispatcher(_FakeLLMCore([], []), "owner", tools=[tool], hooks=hooks)
+        entries = [(tool, None)]
+
+        def run(receipts):
+            return dispatcher._recorded_call(
+                receipts, 0, call, entries, None, advertised_names={tool.name},
+                tools_executed=[], pending_approvals=[],
+            )
+
+        task = asyncio.create_task(run(turn))
+        try:
+            await asyncio.wait_for(before_post.wait(), timeout=3)
+            resumed = CodingReceipts(journal, str(tmp_path), turn.id, parent="owner")
+            resumed.load()
+            saved = resumed.results[resumed.call_key(0, call["id"])]
+            assert saved["executed"] and saved["result"]["result"] == {"written": True}
+            [reported] = resumed.status()["calls"]
+            [hook] = reported["hooks"]
+            assert hook["phase"] == "post_tool" and hook["state"] == "unconfirmed"
+            assert hook["source_sequence"] < hook["started_sequence"]
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert await asyncio.wait_for(run(resumed), timeout=3) == saved["result"]
+        resumed.load()
+        assert resumed.status()["calls"][0]["hooks"] == [hook]
+        entries, _, _ = project_coding_timeline(journal.replay(str(tmp_path), "coding", turn.id))
+        start = entries[hook["started_sequence"]]
+        assert start["hook"]["state"] == "unconfirmed"
+        assert entries[hook["source_sequence"]]["outcome"] == "succeeded"
+        assert "Post-tool observer · unconfirmed" in format_timeline_entry(start)
+        handler.assert_awaited_once()
 
     async def test_post_tool_receives_execution_summary(self, tmp_path):
         capture = tmp_path / "capture.json"

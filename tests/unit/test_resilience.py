@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -67,6 +68,70 @@ def _flaky(failures: list[BaseException], result: Any = "ok"):
 def llmcore_exc():
     """The real llmcore exceptions module (skips if llmcore is absent)."""
     return pytest.importorskip("llmcore.exceptions")
+
+
+@pytest.mark.parametrize("case", ["clean", "sdk-retries", "ambiguous-send", "mixed-status", "stream-output", "quota"])
+def test_recorded_retry_requires_complete_http_rejection_evidence(case, monkeypatch, llmcore_exc):
+    from wairu.sessions import recorded_throttle as throttle
+
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(time=lambda: 100))
+    proof = throttle.ThrottleProbe()
+    identity = {"attempt_id": "b" * 32, "request_id": "a" * 32, "dropped_before": 0}
+    shared = {**identity, "provider": "deepseek", "configured_instance": "office", "model": "fixture",
+              "ordinal": 1, "streaming": True}
+    proof._observe(SimpleNamespace(**shared, sequence=1, elapsed_ns=1, phase="resolved"))
+    proof._observe(SimpleNamespace(**shared, sequence=2, elapsed_ns=2, phase="adapter_entered", http_observation="enabled"))
+    last = 3
+    if case == "stream-output":
+        proof._observe(SimpleNamespace(**shared, sequence=3, elapsed_ns=3, phase="stream_opened"))
+        last = 4
+    proof._observe(SimpleNamespace(**shared, sequence=last, elapsed_ns=last, phase="finished", outcome="failed",
+                                   status_code=429, chunks=int(case == "stream-output")))
+    statuses = (None, 429) if case == "ambiguous-send" else (503, 429) if case == "mixed-status" else (
+        (429, 429, 429) if case == "sdk-retries" else (429,)
+    )
+    sequence = 0
+    for exchange, status in enumerate(statuses, 1):
+        details = {**identity, "exchange": exchange}
+        sequence += 1
+        proof._observe_http(SimpleNamespace(**details, sequence=sequence, elapsed_ns=sequence, phase="request",
+                                            endpoint="chat_completions"))
+        if status is not None:
+            sequence += 1
+            proof._observe_http(SimpleNamespace(**details, sequence=sequence, elapsed_ns=sequence, phase="headers",
+                                                status_code=status, response_mode="raw_stream"))
+            sequence += 1
+            proof._observe_http(SimpleNamespace(**details, sequence=sequence, elapsed_ns=sequence, phase="end",
+                                                outcome="eof", byte_count=1, fragments=1))
+    error = llmcore_exc.ProviderError("deepseek", status_code=429, retry_after_seconds=90, retryable=case != "quota")
+    assert proof.retry_at(error, RetryPolicy()) == (190_000 if case in {"clean", "sdk-retries"} else None)
+
+
+async def test_long_recorded_cooldown_parks_until_the_saved_deadline(monkeypatch):
+    from wairu.sessions import recorded_throttle as throttle
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
+    notices = []
+    now = 100
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(time=lambda: now))
+    with pytest.raises(UnsettledTurn, match="90 seconds") as error:
+        await throttle.wait_for_throttle_retry(190_000, RetryPolicy(), on_wait=notices.append)
+    assert error.value.state == "provider_rate_limited"
+    now = 190
+    await throttle.wait_for_throttle_retry(190_000, RetryPolicy(), on_wait=notices.append)
+    assert notices == []
+
+    now, delays = 185, []
+
+    async def sleep(delay):
+        nonlocal now
+        delays.append(delay)
+        now = 187 if len(delays) == 1 else 190
+
+    monkeypatch.setattr(throttle, "asyncio", SimpleNamespace(sleep=sleep))
+    await throttle.wait_for_throttle_retry(190_000, RetryPolicy(), on_wait=notices.append)
+    assert delays == [5, 3]
+    assert notices == ["Provider cooldown · HTTP 429 · retry in 5s"]
 
 
 # =========================================================================

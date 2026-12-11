@@ -21,6 +21,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable
 from unittest.mock import AsyncMock
+import pytest
 
 
 def _ensure_real_llmcore() -> None:
@@ -51,6 +52,7 @@ from wairu.sessions.tool_dispatch import (  # noqa: E402
     format_tool_results_as_message,
     tool_role_mode_from_config,
 )
+from wairu.sessions.tool_outcomes import RESEARCH_EVIDENCE_FEEDBACK  # noqa: E402
 
 
 @dataclass
@@ -207,23 +209,23 @@ class TestToolRoleDetection:
     async def test_new_api_backend_detected(self):
         llm = ToolRoleLLMCore(chat_texts=[], raw_seq=[])
         d = ToolDispatcher(llm, "sid", tools=[])
-        assert d._tool_role_supported() is True
+        assert d.supports_native_tool_feedback() is True
 
     async def test_legacy_backend_not_detected(self):
         """A **kwargs catch-all does NOT count as extra_messages support."""
         llm = LegacyLLMCore(chat_texts=[], raw_seq=[])
         d = ToolDispatcher(llm, "sid", tools=[])
-        assert d._tool_role_supported() is False
+        assert d.supports_native_tool_feedback() is False
 
     async def test_uninspectable_mock_not_detected(self):
         """AsyncMock backends (signature ``*args, **kwargs``) stay legacy."""
         d = ToolDispatcher(AsyncMock(), "sid", tools=[])
-        assert d._tool_role_supported() is False
+        assert d.supports_native_tool_feedback() is False
 
     async def test_off_mode_short_circuits_even_on_capable_backend(self):
         llm = ToolRoleLLMCore(chat_texts=[], raw_seq=[])
         d = ToolDispatcher(llm, "sid", tools=[], tool_role="off")
-        assert d._tool_role_supported() is False
+        assert d.supports_native_tool_feedback() is False
 
     async def test_chat_with_usage_without_extra_messages_disables(self):
         """A hybrid backend (usage entry predating R-2) stays legacy."""
@@ -234,7 +236,7 @@ class TestToolRoleDetection:
 
         llm.chat_with_usage = chat_with_usage
         d = ToolDispatcher(llm, "sid", tools=[])
-        assert d._tool_role_supported() is False
+        assert d.supports_native_tool_feedback() is False
 
 
 # =========================================================================
@@ -277,6 +279,36 @@ class TestToolRoleFeedback:
         assert tool_msg.tool_call_id == "call_abc"
         assert "listed" in tool_msg.content
 
+    @pytest.mark.parametrize(
+        ("tool_name", "evidence"),
+        [
+            ("web_fetch", {"snapshot_id": "a" * 64, "extraction_id": "b" * 64}),
+            ("research_read", {"next_start": 42, "citation": {"quote_sha256": "c" * 64}}),
+        ],
+    )
+    async def test_host_research_feedback_preserves_evidence(self, tool_name, evidence):
+        payload = {
+            "content": "Evidence with café",
+            "feedback_format": RESEARCH_EVIDENCE_FEEDBACK,
+            "untrusted_content": True,
+            **evidence,
+        }
+        tool = _make_tool(tool_name, AsyncMock(return_value=payload))
+        llm = ToolRoleLLMCore(
+            chat_texts=["", "final answer"],
+            raw_seq=[_openai_raw(("call_evidence", tool_name, {"path": "source"})), None],
+        )
+        dispatcher = ToolDispatcher(llm, "sid", tools=[tool])
+        await dispatcher.run_turn("read the source", "SYS")
+
+        tool_message = llm.chat_calls[1]["extra_messages"][1]
+        assert tool_message.tool_call_id == "call_evidence"
+        assert json.loads(tool_message.content) == payload
+        receipt = {"tool_name": tool_name, "call_id": "call_evidence", "success": True, "result": payload}
+        assert tool_message.content in format_tool_results_as_message([receipt])
+        old_payload = {key: value for key, value in payload.items() if key != "feedback_format"}
+        assert format_tool_result_content({**receipt, "result": old_payload}) == "--- content ---\nEvidence with café"
+
     async def test_multi_tool_round_pairs_ids_in_order(self):
         ok = AsyncMock(return_value="fine")
         boom = AsyncMock(side_effect=RuntimeError("kaput"))
@@ -297,8 +329,7 @@ class TestToolRoleFeedback:
         assert [m.tool_call_id for m in extra[1:]] == ["call_1", "call_2"]
         assert extra[1].content == "fine"
         # The failed tool's result is an error content, still id-paired.
-        assert extra[2].content.startswith("Error:")
-        assert "kaput" in extra[2].content
+        assert extra[2].content == "Error: [execution_failed] Tool beta failed while executing."
 
     async def test_unknown_tool_result_is_paired_too(self):
         llm = ToolRoleLLMCore(
@@ -309,7 +340,7 @@ class TestToolRoleFeedback:
         await d.run_turn("go", "SYS")
         extra = llm.chat_calls[1]["extra_messages"]
         assert extra[1].tool_call_id == "call_x"
-        assert extra[1].content == "Error: Unknown tool: ghost"
+        assert extra[1].content == "Error: [unknown_tool] Unknown tool: ghost"
 
     async def test_format_tool_result_content_matches_legacy_rendering(self):
         tr = {
@@ -674,3 +705,314 @@ class TestContinuationThreadsBothPaths:
 
         assert native_instruction == "SAME TEXT"
         assert legacy_feedback.endswith("SAME TEXT")
+
+
+@pytest.mark.parametrize("tool_role", ["auto", "off"])
+@pytest.mark.parametrize("limit", [1, 8])
+async def test_coding_round_limit_ends_with_tools_disabled(tool_role, limit):
+    handler = AsyncMock(return_value="done")
+    tool = _make_tool("read", handler)
+    llm = ToolRoleLLMCore(
+        chat_texts=[""] * limit + ["bounded answer"],
+        raw_seq=[_openai_raw((f"id-{index}", "read", {})) for index in range(limit)],
+    )
+    dispatcher = ToolDispatcher(
+        llm, "sid", tools=[tool], coding_loop=True, tool_role=tool_role, tool_limit_synthesis=True,
+    )
+    result = await dispatcher.run_turn("inspect", "SYS", max_tool_rounds=limit)
+    assert [bool(call["tools"]) for call in llm.chat_calls] == [True] * limit + [False]
+    assert handler.await_count == limit
+    assert result.response_text == "bounded answer"
+    assert result.tool_round_limit_reached == limit
+    assert "This turn reached its tool round limit." in llm.chat_calls[-1]["message"]
+
+
+@pytest.mark.parametrize("failure", [None, TypeError, TimeoutError])
+async def test_dispatch_logs_exclude_tool_payloads_and_exception_text(caplog, failure):
+    marker = "private-sentinel-426"
+    handler = AsyncMock(return_value=marker, side_effect=failure(marker) if failure else None)
+    tool = _make_tool("read", handler)
+    llm = ToolRoleLLMCore(
+        chat_texts=["", "end"], raw_seq=[_openai_raw(("id", "read", {"text": marker}))],
+    )
+    caplog.set_level("INFO", logger="wairu.sessions.tool_dispatch")
+    await ToolDispatcher(llm, "sid", tools=[tool]).run_turn("inspect", "SYS")
+    handler.assert_awaited_once()
+    assert "Executing tool read" in caplog.text
+    assert marker not in caplog.text
+
+
+@pytest.mark.parametrize("invalid", ["[1]", "{bad", '{"x":1,"x":2}'])
+async def test_invalid_coding_batch_runs_no_handlers(invalid):
+    handler = AsyncMock()
+    raw = _openai_raw(("first", "read", {}), ("second", "read", {}))
+    raw["choices"][0]["message"]["tool_calls"][1]["function"]["arguments"] = invalid
+    llm = ToolRoleLLMCore([""], [raw])
+    result = await ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler)],
+                                  coding_loop=True).run_turn("inspect", "system")
+    assert "round rejected" in result.response_text
+    assert result.tool_stop == "invalid_tool_proposal"
+    handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("case", ["false-group", "wrong-role", "wrong-type", "missing-id", "zero-id", "missing-arguments", "deep-json"])
+async def test_invalid_host_envelope_never_admits_a_partial_tool_group(case):
+    handler = AsyncMock()
+    tool = _make_tool("read", handler)
+    tool.requires_approval = True
+    approve = AsyncMock(return_value=True)
+    raw = _openai_raw(("first", "read", {}), ("second", "read", {}))
+    message = raw["choices"][0]["message"]
+    second = message["tool_calls"][1]
+    if case == "false-group":
+        message["tool_calls"] = {}
+    elif case == "wrong-role":
+        message["role"] = "tool"
+    elif case == "wrong-type":
+        second["type"] = "custom"
+    elif case == "missing-id":
+        del second["id"]
+    elif case == "zero-id":
+        second["id"] = 0
+    elif case == "missing-arguments":
+        del second["function"]["arguments"]
+    else:
+        second["function"]["arguments"] = '[' * 2000 + ']' * 2000
+    llm = LegacyLLMCore(["No actions yet.", "Still no actions."], [raw, raw])
+    dispatcher = ToolDispatcher(llm, "sid", tools=[tool], coding_loop=True, approval_callback=approve)
+    result = await dispatcher.run_turn("Inspect the tool response.", "SYS")
+    assert result.tool_stop == "invalid_tool_proposal" and result.response_text.startswith("Tool round rejected:")
+    assert len(llm.chat_calls) == 2 and result.tools_executed == []
+    assert "rejected before any call was executed" in llm.chat_calls[1]["message"]
+    handler.assert_not_awaited()
+    approve.assert_not_awaited()
+
+
+async def test_strict_coding_keeps_idless_flat_calls_supported():
+    handler = AsyncMock(return_value="complete")
+    raw = {"message": {"role": "assistant", "tool_calls": [{"function": {"name": "read", "arguments": {}}}]}}
+    llm = LegacyLLMCore(["", "Read complete."], [raw])
+    dispatcher = ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler)], coding_loop=True)
+    result = await dispatcher.run_turn("Read the fixture.", "SYS")
+    handler.assert_awaited_once()
+    assert result.tool_stop is None and result.tools_executed[0]["call_id"].startswith("call_")
+
+
+async def test_signature_mismatch_is_reported_before_approval():
+    attempts = []
+
+    async def handler(target):
+        attempts.append(target)
+
+    tool = _make_tool("inspect", handler)
+    tool.requires_approval = True
+    approval = AsyncMock(return_value=True)
+    llm = ToolRoleLLMCore(["", "Need different arguments."], [_openai_raw(("wrong", "inspect", {"path": "a"}))])
+    result = await ToolDispatcher(llm, "sid", tools=[tool], approval_callback=approval).run_turn("Inspect a.", "SYS")
+    feedback = llm.chat_calls[1]["extra_messages"][1]
+    assert feedback.tool_call_id == "wrong" and "Invalid arguments for inspect" in feedback.content
+    assert not attempts and not result.tools_executed and not result.pending_approvals
+    approval.assert_not_awaited()
+
+
+async def test_exclusive_tool_rejects_every_call_before_approval():
+    handler = AsyncMock()
+    exclusive = _make_tool("batch", handler)
+    exclusive.exclusive = True
+    approve = AsyncMock(return_value=True)
+    llm = ToolRoleLLMCore([""], [_openai_raw(("1", "read", {}), ("2", "batch", {}))])
+    host = ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler), exclusive],
+                          approval_callback=approve)
+    result = await host.run_turn("inspect", "system")
+    assert "exclusive tool" in result.response_text
+    handler.assert_not_awaited()
+    approve.assert_not_awaited()
+
+
+async def test_replayed_id_across_coding_steps_cannot_repeat_effect():
+    handler = AsyncMock(return_value="ok")
+    raw = _openai_raw(("id", "read", {}))
+    llm = ToolRoleLLMCore(["", ""], [raw, raw])
+    host = ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler)], coding_loop=True)
+    result = await host.run_turn("inspect", "system")
+    assert "duplicate tool call ID" in result.response_text
+    handler.assert_awaited_once()
+
+
+@pytest.mark.parametrize("stale", ["session", "arguments", "missing group", "same assistant", "duplicate in group"])
+async def test_native_call_ownership_is_checked_before_effects(stale):
+    from types import SimpleNamespace
+
+    raw = _openai_raw(("id", "read", {"path": "requested"}))
+    group = raw["choices"][0]["message"]["tool_calls"]
+    if stale == "duplicate in group":
+        group.append(group[0])
+    stored_group = group
+    if stale == "arguments":
+        stored_group = _openai_raw(("id", "read", {"path": "changed"}))["choices"][0]["message"]["tool_calls"]
+    if stale == "missing group":
+        stored_group = []
+    message = Message(role=Role.ASSISTANT, content="", id="saved", tool_calls=stored_group)
+    llm = ToolRoleLLMCore(["", ""], [raw, raw])
+
+    async def chat_with_usage(*, extra_messages=None, retain_tool_requests=False, **kwargs):
+        assert retain_tool_requests
+        return "", SimpleNamespace(assistant_message_id="other" if stale == "session" else "saved")
+
+    llm.chat_with_usage = chat_with_usage
+    llm.get_session = AsyncMock(return_value=SimpleNamespace(messages=[message]))
+    handler = AsyncMock(return_value="read")
+    host = ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler)], coding_loop=True)
+    host._retains_tool_requests = lambda: True
+    result = await host.run_turn("read", "system")
+    assert "round rejected" in result.response_text
+    assert handler.await_count == int(stale == "same assistant")
+
+@pytest.mark.parametrize("bad_args", [
+    {"change": {}},
+    {"change": {"lines": [True]}},
+    {"change": {"lines": [1]}, "surprise": 1},
+])
+async def test_schema_failure_in_second_call_prevents_first_effect(bad_args):
+    handler = AsyncMock(return_value="touched")
+    read = _make_tool("read", handler)
+    edit = _make_tool("edit", handler)
+    edit.parameters = {
+        "type": "object", "required": ["change"], "additionalProperties": False,
+        "properties": {"change": {"$ref": "#/$defs/edit"}},
+        "$defs": {"edit": {"type": "object", "required": ["lines"],
+                           "properties": {"lines": {"type": "array", "items": {"type": "integer"}}}}},
+    }
+    llm = ToolRoleLLMCore([""], [_openai_raw(("first", "read", {}), ("second", "edit", bad_args))])
+    host = ToolDispatcher(llm, "sid", tools=[read, edit], coding_loop=True)
+    turn = await host.run_turn("two steps", "system")
+    assert "call 2 violates its argument schema" in turn.response_text
+    handler.assert_not_awaited()
+
+
+async def test_annotated_edit_schema_accepts_nested_edits_and_rejects_text():
+    from jsonschema import Draft202012Validator
+
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.tool_dispatch import convert_tools_to_llmcore
+
+    plugin = FilesPlugin()
+    await plugin.initialize()
+    (schema,) = [t.parameters for t in convert_tools_to_llmcore(plugin.get_tools()) if t.name == "edit_file"]
+    check = Draft202012Validator(schema)
+    assert check.is_valid({"path": "sample", "edits": [{"old": "a", "new": "b"}]})
+    assert not check.is_valid({"path": "sample", "edits": "a -> b"})
+    assert not check.is_valid({"path": "sample", "edits": [], "unknown": 3})
+
+
+async def test_native_edit_declaration_names_item_fields_and_keeps_deletion_arguments():
+    from jsonschema import Draft202012Validator
+
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.tool_dispatch import _coding_builtin_defaults, tool_argument_schema
+    from wairu.sessions.tool_outcomes import BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, NAMED_EDIT_FIELDS_POLICY
+
+    plugin = FilesPlugin()
+    await plugin.initialize()
+    definition = next(tool for tool in plugin.get_tools() if tool.name == "edit_file")
+    original = _coding_builtin_defaults(definition, None, BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY)
+    current = _coding_builtin_defaults(definition, None, NAMED_EDIT_FIELDS_POLICY)
+    legacy_items = tool_argument_schema(original)["properties"]["edits"]["items"]
+    current_schema = tool_argument_schema(current)
+    items = current_schema["properties"]["edits"]["items"]
+    assert "properties" not in legacy_items
+    assert set(items["properties"]) == {"old", "new"} and items["required"] == ["old"]
+    check = Draft202012Validator(current_schema)
+    assert check.is_valid({"path": "sample", "edits": [{"old": "a"}]})
+    assert check.is_valid({"path": "sample", "edits": [{"old": "a", "new": "", "note": "reason"}]})
+    assert not check.is_valid({"path": "sample", "edits": [{"new": "b"}]})
+    assert not check.is_valid({"edits": [{"path": "sample", "edits": [{"old": "a", "new": "b"}]}]})
+    assert _coding_builtin_defaults(definition, object(), NAMED_EDIT_FIELDS_POLICY) is definition
+
+
+async def test_workspace_shell_guidance_is_pinned_to_local_builtin_declarations():
+    from dataclasses import replace
+
+    from wairu.plugins.builtin.shell import ShellPlugin
+    from wairu.sessions.tool_dispatch import _coding_builtin_defaults
+    from wairu.sessions.tool_outcomes import SHELL_WORKSPACE_PATH_POLICY, WORKSPACE_PATH_FIELDS_POLICY
+
+    plugin = ShellPlugin()
+    await plugin.initialize()
+    definition = next(tool for tool in plugin.get_tools() if tool.name == "run_command")
+    remote = replace(definition, execution_target="remote")
+    external = replace(definition, handler=AsyncMock())
+    assert _coding_builtin_defaults(definition, None, WORKSPACE_PATH_FIELDS_POLICY) is definition
+    assert _coding_builtin_defaults(remote, None, SHELL_WORKSPACE_PATH_POLICY) is remote
+    assert _coding_builtin_defaults(external, object(), SHELL_WORKSPACE_PATH_POLICY) is external
+    assert _coding_builtin_defaults(external, None, SHELL_WORKSPACE_PATH_POLICY) is external
+    current = _coding_builtin_defaults(definition, None, SHELL_WORKSPACE_PATH_POLICY)
+    assert current.parameters == definition.parameters and current.requires_approval is True
+    assert "starts inside the active workspace" in current.description
+
+
+async def test_unresolved_schema_ref_stops_group_before_effects():
+    handler = AsyncMock()
+    tool = _make_tool("edit", handler)
+    tool.parameters = {"type": "object", "properties": {"x": {"$ref": "urn:wairu:test:missing"}}}
+    llm = ToolRoleLLMCore([""], [_openai_raw(("id", "edit", {"x": 1}))])
+    result = await ToolDispatcher(llm, "sid", tools=[tool], coding_loop=True).run_turn("edit", "sys")
+    assert "invalid schema" in result.response_text
+    handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["exception", "missing_receipt", None])
+async def test_protected_feedback_uses_one_buffered_call_even_with_a_token_callback(failure):
+    sent = []
+
+    class Backend:
+        async def chat(self, **kwargs):
+            pytest.fail("Protected feedback must not fall back to a second call")
+
+        async def chat_with_usage(self, **kwargs):
+            sent.append(kwargs)
+            if failure == "exception":
+                raise TypeError("fixture failed after dispatch")
+            if failure == "missing_receipt":
+                return "ambiguous reply"
+            return "verified", None
+
+    dispatcher = ToolDispatcher(Backend(), "session", on_token=lambda _: None, continuation_instruction="")
+    request = dispatcher._chat(
+        "continue", "system", tools=None, required_tool_result_ids=("receipt",),
+    )
+    if failure == "exception":
+        with pytest.raises(TypeError, match="after dispatch"):
+            await request
+    elif failure == "missing_receipt":
+        with pytest.raises(ValueError, match="no completion receipt"):
+            await request
+    else:
+        assert await request == "verified"
+    [call] = sent
+    assert call["required_tool_result_ids"] == ("receipt",) and "stream" not in call
+
+
+def test_tool_proposal_repair_allowance_checks_identity_and_normalizes_array_positions():
+    pytest.importorskip("llmcore.context.tool_feedback")
+    from wairu.sessions.tool_outcomes import HOST_TOOL_VALIDATION_POLICY, allow_tool_proposal_repair
+
+    def rejection(field, *, tool="read_file_ranges", position=0, call=1, repair=True):
+        return {"reason": "rejected", "repair": repair, "issue": {
+            "code": "argument_schema", "call": call, "tool": tool,
+            "violations": [{"path": ["ranges", position, field], "rule": "minimum", "bound": 1}],
+        }}
+
+    def allowed(history, step, current):
+        return allow_tool_proposal_repair(HOST_TOOL_VALIDATION_POLICY, history, step, current)
+
+    initial = rejection("offset")
+    assert allowed({0: initial}, 1, rejection("limit"))
+    assert not allowed({0: initial}, 1, rejection("offset", position=1))
+    assert not allowed({0: initial}, 1, rejection("limit", call=2))
+    assert not allowed({0: initial}, 1, rejection("limit", tool="different_tool"))
+    assert not allowed({0: initial}, 1, {"reason": "malformed", "repair": False})
+    assert not allowed({0: initial, 1: rejection("limit")}, 2, rejection("max_chars"))
+    assert allowed({0: initial, 1: rejection("limit")}, 3, initial)
+    assert not allowed({0: initial, 1: rejection("limit"), 3: initial}, 5, initial)
+    assert not allow_tool_proposal_repair(7, {0: initial}, 2, rejection("limit"))

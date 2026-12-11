@@ -157,6 +157,14 @@ class TestConfig:
         config = LongTermMemoryConfig.from_section({"recall_top_k": "many"})
         assert config.recall_top_k == 3
 
+    @pytest.mark.parametrize("settings", [
+        {"scope": "invalid"}, {"purpose": "coding"}, {"scope": "project", "owner": ""},
+        {"scope": "project", "purpose": "coding/review"},
+    ])
+    def test_invalid_scope_config_cannot_open_a_named_store(self, settings):
+        with pytest.raises(ValueError, match="Memory"):
+            LongTermMemoryConfig.from_section({"long_term": True, **settings})
+
     def test_empty_semantiscan_config_is_none(self):
         assert LongTermMemoryConfig.from_section({}).semantiscan_config() is None
 
@@ -227,6 +235,15 @@ class TestRecall:
 
     async def test_recall_no_results(self, memory):
         assert await memory.recall("anything") == []
+
+    async def test_recall_explanation_withholds_out_of_scope_backend_rows(self, memory, service):
+        private = _make_item("foreign history", workspace_id="other")
+        own = _make_item("the local design")
+        service.search_response = _make_response([(private, 0.99), (own, 0.65)])
+        batch = await memory.recall_with_explanation("design", top_k=2)
+        assert [item["text"] for item in batch.memories] == ["the local design"]
+        assert batch.observation["items"][0]["rank"] == 2
+        assert private.id not in str(batch.observation)
 
 
 @requires_semantiscan

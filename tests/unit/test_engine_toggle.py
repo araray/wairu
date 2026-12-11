@@ -14,6 +14,7 @@ Covers:
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -182,6 +183,23 @@ class TestEngineCommand:
         await handler.handle("/engine")
         assert "unavailable" in capsys.readouterr().out
 
+    async def test_darwin_capture_context_enables_comparison_without_bodies(self, tmp_path):
+        from wairu.sessions.trace_capture import interactive_trace_capture
+
+        session = make_session()
+        session.set_engine("darwin")
+        session._config["wairu"]["interactive"] = {"trace_capture": "context"}
+        assert "Prepared context and HTTP timings · profile" in session.trace_capture_status()
+        session._trace_dir = tmp_path / "darwin traces"
+        assert "Prepared context and HTTP timings" in interactive_trace_capture(session, "capture context")
+        recorder = await session._open_darwin_trace()
+        assert recorder is not None
+        assert session._trace_dir.stat().st_mode & 0o777 == 0o700
+        await recorder.aclose(0)
+        header = json.loads(session.latest_darwin_trace.path.read_text().splitlines()[0])
+        assert header["schema"] == "wairu.trace.v4" and header["context_comparison"]
+        assert "http_bodies" not in header
+
     async def test_switch_to_darwin(self, capsys):
         session = make_session()
         handler = REPLCommandHandler(session)
@@ -279,6 +297,10 @@ class TestRunEngineThreading:
         captured: dict = {}
 
         class FakeSession:
+            fresh_conversation = None
+            session_selection = None
+            startup_route_notice = None
+
             def __init__(self, **kwargs):
                 captured.update(kwargs)
 
@@ -310,6 +332,10 @@ class TestRunEngineThreading:
         captured: dict = {}
 
         class FakeSession:
+            fresh_conversation = None
+            session_selection = None
+            startup_route_notice = None
+
             def __init__(self, **kwargs):
                 captured.update(kwargs)
 

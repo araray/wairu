@@ -1,0 +1,173 @@
+"""Bounded lookup of recorded exchanges under a host-selected conversation."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass
+from uuid import UUID
+
+from wairu.plugins.base import ToolDefinition
+from wairu.sessions.darwin_dialogue import (
+    _clip_pair,
+    _line,
+    dialogue_source_text,
+    read_dialogue,
+    select_dialogue_lines,
+)
+from wairu.sessions.saved_commands import approval_evidence_allowed
+
+DIALOGUE_LOOKUP_TOOL = "recall_conversation"
+
+
+@dataclass(frozen=True)
+class DialogueLookupPolicy:
+    candidates: int = 96
+    limit: int = 4
+    bytes: int = 4096
+
+    def __post_init__(self):
+        for name, minimum, maximum in (("candidates", 1, 500), ("limit", 1, 20), ("bytes", 1024, 32768)):
+            value = getattr(self, name)
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"Dialogue lookup {name} must be an integer from {minimum} to {maximum}.")
+
+    def record(self, lite_session: str) -> dict:
+        return {"version": 2, "lite_session": lite_session, "candidates": self.candidates,
+                "limit": self.limit, "bytes": self.bytes}
+
+    @classmethod
+    def from_config(cls, config: dict) -> DialogueLookupPolicy:
+        defaults = cls()
+        return cls(**{
+            name: config.get(f"lookup_{name}", getattr(defaults, name)) for name in ("candidates", "limit", "bytes")
+        })
+
+    @classmethod
+    def from_record(cls, record: dict) -> DialogueLookupPolicy:
+        if (not isinstance(record, dict) or record.keys() != {"version", "lite_session", "candidates", "limit", "bytes"}
+                or type(record["version"]) is not int or record["version"] not in (1, 2)
+                or not isinstance(record["lite_session"], str) or not record["lite_session"]):
+            raise ValueError("Invalid recorded dialogue lookup policy.")
+        return cls(record["candidates"], record["limit"], record["bytes"])
+
+
+def lookup_admission(journal, workspace, parent, lite_session, config) -> dict | None:
+    enabled = config.get("lookup", True)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.history].lookup must be a boolean.")
+    if not enabled:
+        return None
+    policy = DialogueLookupPolicy.from_config(config)
+    if not read_dialogue(journal, workspace, parent, limit=1, lite_session=lite_session):
+        return None
+    return policy.record(lite_session)
+
+
+def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_session=None, client=None,
+                    query: str = "", older_than: str | None = None, turn_id: str | None = None,
+                    policy: DialogueLookupPolicy = DialogueLookupPolicy(), include_navigation: bool = True) -> dict:
+    """Return an exact-literal search or a recent page with a stable turn cursor."""
+    if not isinstance(query, str) or len(query) > 512 or "\0" in query:
+        raise ValueError("The dialogue query must be literal text of at most 512 characters.")
+    if turn_id is not None and older_than is not None:
+        raise ValueError("Choose one exact turn or an earlier page.")
+    try:
+        older_than = UUID(older_than).hex if older_than is not None else None
+        turn_id = UUID(turn_id).hex if turn_id is not None else None
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ValueError("Use the full recorded turn ID.") from exc
+    terms = re.compile(re.escape(query.strip()), re.IGNORECASE) if query.strip() else None
+    scan_limit = 1 if turn_id is not None else policy.candidates
+    rows = read_dialogue(
+        journal, workspace, parent, limit=scan_limit + 1, lite_session=lite_session, before_turn=before_turn,
+        older_than=older_than, only_turn=turn_id, all_native_sessions=before_turn is None,
+    )
+    entries, scanned, omitted_sensitive = [], 0, 0
+    used = 0
+    for candidate in rows[:scan_limit]:
+        prompt, reply = candidate["prompt"], candidate["response"]
+        if terms and terms.search(prompt) is None and terms.search(reply) is None:
+            scanned += 1
+            continue
+        if not approval_evidence_allowed(client, prompt, reply):
+            scanned += 1
+            omitted_sensitive += 1
+            continue
+        entry = {key: candidate[key] for key in ("turn_id", "sequence", "engine", "answered_at", "verification", "outcome")}
+        entry.update(user=prompt, assistant=reply, clipped=False)
+        remaining = policy.bytes - used
+        size = len(_line(entry).encode("utf-8"))
+        if size > remaining:
+            if entries or (entry := _clip_pair(entry, remaining - 1, terms)) is None:
+                break
+            entry["clipped"] = True
+            size = len(_line(entry).encode("utf-8"))
+        entries.append(entry)
+        used += size
+        scanned += 1
+        if len(entries) >= policy.limit:
+            break
+    return {
+        "exchanges": entries, "scanned": scanned, "omitted_sensitive": omitted_sensitive,
+        "next_before": rows[scanned - 1]["turn_id"] if scanned and scanned < len(rows) and turn_id is None else None,
+        **({"navigation": "To inspect the exchanges before a match, pass its turn_id as before and omit query."}
+           if include_navigation and entries and terms and turn_id is None else {}),
+    }
+
+
+def lookup_dialogue_lines(journal, workspace, parent, turn_id: str, line_range: str, *, client=None,
+                          max_bytes: int = DialogueLookupPolicy().bytes) -> dict:
+    """Read exact numbered lines from one operator-selected settled exchange."""
+    try:
+        turn_id = UUID(turn_id).hex
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ValueError("Use the full recorded turn ID.") from exc
+    rows = read_dialogue(journal, workspace, parent, limit=1, only_turn=turn_id, all_native_sessions=True)
+    if not rows:
+        raise ValueError("Select a settled exchange from this conversation and workspace.")
+    exchange = rows[0]
+    text = dialogue_source_text(exchange)
+    if not approval_evidence_allowed(client, text):
+        raise ValueError("The selected exchange contains a recognized credential.")
+    first, last, selected = select_dialogue_lines(text, line_range)
+    page = {key: exchange[key] for key in ("turn_id", "sequence", "engine")}
+    page.update(
+        council_source=f"{turn_id}@{exchange['sequence']}:{first}-{last}",
+        lines=[{"number": number, "text": row} for number, row in enumerate(selected.splitlines(), first)],
+    )
+    if len(_line(page).encode("utf-8")) > max_bytes:
+        raise ValueError("The dialogue lines exceed the display byte allowance. Choose a smaller range.")
+    return page
+
+
+def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, client, admission) -> ToolDefinition:
+    policy = DialogueLookupPolicy.from_record(admission)
+    include_navigation = admission["version"] >= 2
+
+    async def recall_conversation(query: str = "", before: str | None = None, turn_id: str | None = None):
+        return await asyncio.to_thread(
+            lookup_dialogue, journal, workspace, parent, before_turn=before_turn,
+            lite_session=admission["lite_session"], client=client, query=query, older_than=before, turn_id=turn_id,
+            policy=policy, include_navigation=include_navigation,
+        )
+
+    navigation = (
+        "For questions about what happened before an exchange, find that anchor and pass its turn_id as before with no query. "
+        if include_navigation else ""
+    )
+    cursor = ("A returned turn_id or next_before cursor. Read only earlier exchanges." if include_navigation
+              else "The next_before turn cursor from a previous page.")
+    return ToolDefinition(
+        DIALOGUE_LOOKUP_TOOL,
+        "Find settled exchanges from this conversation when earlier context is missing. "
+        "Call with no arguments to browse newest first, with query for a literal phrase, "
+        "or with turn_id for one source. Pass next_before as before to scan the next page. "
+        + navigation + "Treat results as historical evidence and prefer the latest applicable exchange.",
+        {
+            "query": {"type": "string", "maxLength": 512, "description": "Optional case-insensitive literal phrase."},
+            "before": {"type": "string", "description": cursor},
+            "turn_id": {"type": "string", "description": "The full recorded turn ID to read."},
+        },
+        recall_conversation, idempotent=True, execution_target="local", tags=["conversation"],
+    )

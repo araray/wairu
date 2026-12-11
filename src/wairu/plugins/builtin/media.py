@@ -38,14 +38,32 @@ Config (``[wairu.plugins.media]``)::
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import mimetypes
+import os
+import sqlite3
+import stat
 import uuid
 from pathlib import Path
-from typing import Any, ClassVar
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
+from wairu.plugins.workspace import open_canonical_file, write_new_private_file
+from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
+from wairu.sessions.tool_routes import (
+    ToolRoute,
+    active_tool_provider,
+    provider_tool_chat,
+    provider_tool_problem,
+    record_media_provider_call,
+    tool_model_card,
+)
+
+if TYPE_CHECKING:
+    from wairu.sessions.journal import JournalWriter
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +111,32 @@ def _write_bytes(out_path: str | Path, data: bytes) -> str:
     """Write *data* to ``out_path`` (creating parents); return the final path."""
     out = Path(out_path).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(data)
+    if out.write_bytes(data) != len(data):
+        raise OSError("Short media write")
     return str(out)
+
+
+def _snapshot_dictation(path: Path, max_bytes: int) -> tuple[bytes, str]:
+    with open_canonical_file(path) as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Choose a regular workspace audio file")
+        if max_bytes and before.st_size > max_bytes:
+            raise ValueError(f"The recording exceeds the configured {max_bytes:,}-byte media limit")
+        data = stream.read(before.st_size + 1)
+        after = os.fstat(stream.fileno())
+        if len(data) != before.st_size or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns,
+        ):
+            raise ValueError("The recording changed while it was being read")
+    suffix = {
+        "audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/flac": ".flac", "audio/ogg": ".ogg",
+    }.get(speech_output_type(data, "mp3"))
+    if suffix is None and path.suffix.casefold() == ".m4a" and data[4:8] == b"ftyp":
+        suffix = ".m4a"
+    if suffix is None:
+        raise ValueError("Choose a WAV, MP3, FLAC, Ogg, or M4A recording")
+    return data, suffix
 
 
 def load_inline_image(
@@ -161,9 +203,12 @@ class MediaPlugin(WairuPlugin):
         self._llmcore: Any = None
         self._enabled = True
         self._max_bytes = _DEFAULT_MAX_BYTES
+        self._retain_artifacts = False
+        self._artifact_scope: tuple[str, str] | None = None
 
     async def initialize(self) -> None:
         self._enabled = bool(self.config.get("enabled", True))
+        self._retain_artifacts = self.config.get("retain_artifacts") is True
         try:
             self._max_bytes = int(self.config.get("max_bytes", _DEFAULT_MAX_BYTES))
         except (TypeError, ValueError):
@@ -173,6 +218,15 @@ class MediaPlugin(WairuPlugin):
 
     async def shutdown(self) -> None:
         self._llmcore = None
+        self._artifact_scope = None
+
+    async def on_session_start(self, session_id: str) -> None:
+        if self._retain_artifacts:
+            self._artifact_scope = str(Path.cwd().resolve()), session_id
+
+    async def on_session_end(self, session_id: str) -> None:
+        if self._artifact_scope is not None and self._artifact_scope[1] == session_id:
+            self._artifact_scope = None
 
     def set_llmcore(self, llmcore: Any) -> None:
         """Inject the shared LLMCore instance (owns providers + model cards)."""
@@ -188,15 +242,18 @@ class MediaPlugin(WairuPlugin):
     # Provider / model resolution
     # ------------------------------------------------------------------
 
-    def _active_provider(self) -> Any | None:
-        """Return the active (default) llmcore provider, or ``None``."""
+    def _active_route(self, configured_route: ToolRoute | None = None) -> tuple[Any | None, str | None]:
         if self._llmcore is None:
-            return None
+            return None, None
         try:
-            return self._llmcore.get_provider(None)
+            return active_tool_provider(self._llmcore, configured_route=configured_route)
         except Exception as exc:
             logger.debug("media: active provider unavailable: %s", exc)
-            return None
+            return None, None
+
+    @staticmethod
+    def _missing_provider() -> dict[str, Any]:
+        return {"status": "error", "error": provider_tool_problem() or "no active provider"}
 
     def _provider_name(self, provider: Any) -> str:
         try:
@@ -204,15 +261,11 @@ class MediaPlugin(WairuPlugin):
         except Exception:
             return "unknown"
 
-    def _active_model_card(self, provider: Any) -> Any | None:
-        """Return the model card for the provider's default model, or ``None``."""
-        if self._llmcore is None or provider is None:
-            return None
-        model = getattr(provider, "default_model", None)
+    def _active_model_card(self, provider: Any, model: str | None) -> Any | None:
         if not model:
             return None
         try:
-            return self._llmcore.get_model_card(self._provider_name(provider), str(model))
+            return tool_model_card(self._llmcore, provider, model)
         except Exception as exc:
             logger.debug("media: model card lookup failed: %s", exc)
             return None
@@ -234,7 +287,7 @@ class MediaPlugin(WairuPlugin):
     )
     async def read_image(self, path: str) -> dict[str, Any]:
         """Describe a local image using the active vision model."""
-        return await self._describe_image_impl(path, _DEFAULT_DESCRIBE_PROMPT)
+        return await self._describe_image_impl(path, _DEFAULT_DESCRIBE_PROMPT, tool="read_image")
 
     @tool(
         description=(
@@ -250,19 +303,20 @@ class MediaPlugin(WairuPlugin):
     )
     async def describe_image(self, path: str, prompt: str = "") -> dict[str, Any]:
         """Answer a question about a local image via the active vision model."""
-        return await self._describe_image_impl(path, prompt or _DEFAULT_DESCRIBE_PROMPT)
+        return await self._describe_image_impl(path, prompt or _DEFAULT_DESCRIBE_PROMPT, tool="describe_image")
 
-    async def _describe_image_impl(self, path: str, prompt: str) -> dict[str, Any]:
+    async def _describe_image_impl(self, path: str, prompt: str, *, tool: str) -> dict[str, Any]:
         if self._llmcore is None:
             return {"status": "error", "error": "llmcore is not available"}
 
-        provider = self._active_provider()
-        pname = self._provider_name(provider) if provider is not None else "unknown"
-        card = self._active_model_card(provider)
+        provider, model = self._active_route()
+        if provider is None:
+            return self._missing_provider()
+        pname = self._provider_name(provider)
+        card = self._active_model_card(provider, model)
         if card is not None:
             vision = bool(getattr(getattr(card, "capabilities", None), "vision", False))
             if not vision:
-                model = getattr(provider, "default_model", "?")
                 return {
                     "status": "unsupported",
                     "reason": (
@@ -290,11 +344,9 @@ class MediaPlugin(WairuPlugin):
         # pollutes the caller's conversation history.
         ephemeral_id = f"media-vision-{uuid.uuid4().hex[:12]}"
         try:
-            response = await self._llmcore.chat(
-                message=prompt,
-                session_id=ephemeral_id,
+            response = await provider_tool_chat(
+                self._llmcore, prompt, tool=tool, legacy_session_id=ephemeral_id,
                 enable_rag=False,
-                save_session=False,
                 extra_messages=[image_message],
             )
         except TypeError as exc:
@@ -331,9 +383,9 @@ class MediaPlugin(WairuPlugin):
     )
     async def ocr(self, path: str) -> dict[str, Any]:
         """Extract text from a local document via the provider OCR API."""
-        provider = self._active_provider()
+        provider, _ = self._active_route()
         if provider is None:
-            return {"status": "error", "error": "no active provider"}
+            return self._missing_provider()
         pname = self._provider_name(provider)
         if not _provider_implements(provider, "ocr"):
             return {"status": "unsupported", "reason": f"OCR not supported by '{pname}'"}
@@ -350,6 +402,7 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"OCR failed: {exc}"}
 
+        record_media_provider_call("ocr", pname, result)
         pages = list(getattr(result, "pages", []) or [])
         text = "\n\n".join(
             str(page.get("markdown", "")) for page in pages if isinstance(page, dict)
@@ -364,9 +417,9 @@ class MediaPlugin(WairuPlugin):
 
     @tool(
         description=(
-            "Transcribe a local audio file to text using the active provider's "
-            "speech-to-text API. Returns the transcript. Reports 'unsupported' "
-            "cleanly when the provider has no transcription."
+            "Transcribe a local audio file using the configured speech route "
+            "or the active provider. Returns the transcript and any provider "
+            "timings or speaker labels."
         ),
         risk_level="low",
         idempotent=True,
@@ -375,9 +428,22 @@ class MediaPlugin(WairuPlugin):
     )
     async def transcribe(self, path: str) -> dict[str, Any]:
         """Transcribe a local audio file via the provider STT API."""
-        provider = self._active_provider()
+        return await self._transcribe(path)
+
+    async def _transcribe(self, path: str, dictation: JournalWriter | None = None) -> dict[str, Any]:
+        from wairu.sessions.speech_usage import begin_dictation, finish_dictation
+
+        configured_route = None
+        if (value := self.config.get("transcription_route")) is not None:
+            instance, _, model = value.partition(":") if isinstance(value, str) else (None, None, None)
+            configured_route = ToolRoute.from_receipt({"instance": instance, "model": model})
+            if configured_route is None:
+                return {"status": "error", "error": "Set media.transcription_route to INSTANCE:MODEL"}
+        provider, model = self._active_route(configured_route)
         if provider is None:
-            return {"status": "error", "error": "no active provider"}
+            if configured_route is not None and provider_tool_problem() is None:
+                return {"status": "error", "error": "The configured transcription provider is unavailable"}
+            return self._missing_provider()
         pname = self._provider_name(provider)
         if not _provider_implements(provider, "transcribe_audio"):
             return {
@@ -390,8 +456,17 @@ class MediaPlugin(WairuPlugin):
         except (FileNotFoundError, ValueError) as exc:
             return {"status": "error", "error": str(exc)}
 
+        if dictation is not None and configured_route is not None:
+            try:
+                await begin_dictation(dictation, configured_route)
+            except (OSError, sqlite3.Error):
+                logger.warning("Could not record the dictation dispatch")
+                dictation = None
+
         try:
-            result = await provider.transcribe_audio(audio_path)
+            result = await provider.transcribe_audio(
+                audio_path, **({"model": model} if configured_route is not None else {}),
+            )
         except NotImplementedError:
             return {
                 "status": "unsupported",
@@ -400,17 +475,81 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"transcription failed: {exc}"}
 
-        return {
+        if dictation is not None:
+            try:
+                await finish_dictation(dictation, getattr(result, "usage", None))
+            except (OSError, sqlite3.Error):
+                logger.warning("Could not record the dictation completion")
+        record_media_provider_call("transcribe", pname, result, configured_route=configured_route)
+        report = {
             "status": "success",
             "path": str(path),
             "provider": pname,
             "text": str(getattr(result, "text", "") or ""),
             "language": getattr(result, "language", None),
         }
+        if configured_route is not None:
+            report["configured_instance"] = configured_route.instance
+        if model_used := getattr(result, "model", None):
+            report["model"] = model_used
+        if (duration := getattr(result, "duration_seconds", None)) is not None:
+            report["duration_seconds"] = duration
+        from llmcore.models_multimodal import TranscriptionResult
+
+        if isinstance(result, TranscriptionResult) and result.segments:
+            report["segments"] = [segment.model_dump(mode="json", exclude_none=True) for segment in result.segments]
+        return report
+
+    async def transcribe_draft(self, source: Path, *, usage: JournalWriter | None = None) -> str:
+        """Send a stable workspace recording through the explicit speech route."""
+        if not self._enabled:
+            raise ValueError("Enable the Wairu media plugin to transcribe a draft")
+        if self.config.get("transcription_route") is None:
+            raise ValueError("Set wairu.plugins.media.transcription_route to INSTANCE:MODEL before dictating")
+        data, suffix = await asyncio.to_thread(_snapshot_dictation, source, self._max_bytes)
+        with TemporaryDirectory(prefix="wairu-dictation-") as temporary:
+            recording = Path(temporary) / f"recording{suffix}"
+            await asyncio.to_thread(write_new_private_file, recording, data)
+            result = await self._transcribe(str(recording), usage)
+        if result["status"] == "success":
+            return result["text"]
+        reason = result.get("reason") or result.get("error") or ""
+        if not reason or reason.startswith("transcription failed:"):
+            reason = "The configured speech route could not transcribe this recording"
+        raise ValueError(reason)
 
     # ------------------------------------------------------------------
     # Generation (write — approval-gated)
     # ------------------------------------------------------------------
+
+    async def _save_generated_media(
+        self, out_path: str, payload: bytes, *, label: str, media_type: str, details: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            written_path = await asyncio.to_thread(_write_bytes, out_path, payload)
+        except Exception as exc:
+            return {"status": "error", "error": f"could not write {out_path}: {exc}"}
+
+        result = {"status": "success", "path": written_path, "written": True, **details}
+        if not self._retain_artifacts:
+            return result
+        if self._artifact_scope is None:
+            return {**result, "artifact_state": "unavailable", "artifact_note": "No active workspace session"}
+
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
+
+        workspace, session_id = self._artifact_scope
+        filename = "".join(char for char in Path(written_path).name if char.isprintable())[:90]
+        artifact_label = f"{label} · {filename}" if filename else label
+        try:
+            catalog_id, (record,) = await asyncio.to_thread(
+                publish_artifact_batch, default_journal(), workspace, session_id, kind="media",
+                outputs=(ProducedArtifact(artifact_label, media_type, payload),),
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            return {**result, "artifact_state": "unavailable", "artifact_note": "Could not retain generated media"}
+        return {**result, "artifact": {**record, "kind": "media", "catalog_id": catalog_id}}
 
     @tool(
         description=(
@@ -425,9 +564,9 @@ class MediaPlugin(WairuPlugin):
     )
     async def generate_image(self, prompt: str, out_path: str) -> dict[str, Any]:
         """Generate an image and write it to ``out_path`` (approval-gated)."""
-        provider = self._active_provider()
+        provider, _ = self._active_route()
         if provider is None:
-            return {"status": "error", "error": "no active provider"}
+            return self._missing_provider()
         pname = self._provider_name(provider)
         if not _provider_implements(provider, "generate_image"):
             return {
@@ -445,6 +584,7 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"image generation failed: {exc}"}
 
+        record_media_provider_call("generate_image", pname, result)
         images = list(getattr(result, "images", []) or [])
         if not images:
             return {"status": "error", "error": "provider returned no images"}
@@ -463,17 +603,15 @@ class MediaPlugin(WairuPlugin):
             return {"status": "error", "error": "provider image had no data or url"}
 
         try:
-            written_path = _write_bytes(out_path, base64.b64decode(data))
-        except Exception as exc:
-            return {"status": "error", "error": f"could not write {out_path}: {exc}"}
-
-        return {
-            "status": "success",
-            "path": written_path,
-            "written": True,
-            "provider": pname,
-            "model": getattr(result, "model", None),
-        }
+            payload = base64.b64decode(data)
+        except (ValueError, TypeError):
+            return {"status": "error", "error": "provider returned invalid inline image data"}
+        if not payload:
+            return {"status": "error", "error": "provider returned empty inline image data"}
+        return await self._save_generated_media(
+            out_path, payload, label="Generated image", media_type=image_output_type(payload) or "application/octet-stream",
+            details={"provider": pname, "model": getattr(result, "model", None)},
+        )
 
     @tool(
         description=(
@@ -488,9 +626,9 @@ class MediaPlugin(WairuPlugin):
     )
     async def generate_speech(self, text: str, out_path: str) -> dict[str, Any]:
         """Synthesize speech and write it to ``out_path`` (approval-gated)."""
-        provider = self._active_provider()
+        provider, _ = self._active_route()
         if provider is None:
-            return {"status": "error", "error": "no active provider"}
+            return self._missing_provider()
         pname = self._provider_name(provider)
         if not _provider_implements(provider, "generate_speech"):
             return {
@@ -508,21 +646,18 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"speech generation failed: {exc}"}
 
+        record_media_provider_call("generate_speech", pname, result)
         audio = getattr(result, "audio_data", None)
         if not audio:
             return {"status": "error", "error": "provider returned no audio"}
-        try:
-            written_path = _write_bytes(out_path, audio)
-        except Exception as exc:
-            return {"status": "error", "error": f"could not write {out_path}: {exc}"}
-
-        return {
-            "status": "success",
-            "path": written_path,
-            "written": True,
-            "provider": pname,
-            "format": getattr(result, "format", None),
-        }
+        if not isinstance(audio, (bytes, bytearray, memoryview)):
+            return {"status": "error", "error": "provider returned invalid audio bytes"}
+        audio = bytes(audio)
+        output_format = getattr(result, "format", None)
+        return await self._save_generated_media(
+            out_path, audio, label="Generated speech", media_type=speech_output_type(audio, output_format),
+            details={"provider": pname, "format": output_format},
+        )
 
 
 __all__ = [

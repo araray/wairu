@@ -3,8 +3,10 @@
 Wairu Daemon CLI Commands
 
 Provides CLI commands for managing the wairu daemon:
-    wairu daemon start   - Start the daemon with a goal
+    wairu daemon start   - Start the daemon with a goal or worktree queue
     wairu daemon stop    - Stop the running daemon
+    wairu daemon pause   - Pause admission of new iterations and handoffs
+    wairu daemon resume  - Resume admission
     wairu daemon status  - Show daemon status
     wairu daemon logs    - Show recent daemon logs
     wairu daemon systemd - Generate systemd unit file
@@ -24,9 +26,11 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -49,12 +53,22 @@ def daemon_command(
     output: str | None = None,
     config: Path | None = None,
     early_config: dict[str, Any] | None = None,
+    worktree_handoffs: bool = False,
+    workflow_schedules: bool = False,
+    worker_trace_dir: Path | None = None,
+    trace_http: bool = False,
+    trace_context: bool = False,
+    council_trace_dir: Path | None = None,
+    trace_worker_http_bodies: int | None = None,
+    trace_council_http_bodies: int | None = None,
+    model_trace_dir: Path | None = None,
+    trace_model_http_bodies: int | None = None,
 ) -> None:
     """Dispatch daemon subcommand.
 
     Args:
-        action: Subcommand — start, stop, status, logs, systemd.
-        goal: Goal text (required for start/systemd).
+        action: Subcommand — start, stop, pause, resume, status, logs, systemd.
+        goal: Goal text for the optional autonomous session.
         provider: LLM provider override.
         model: Model override.
         engine: Autonomous execution engine override.
@@ -65,6 +79,8 @@ def daemon_command(
         output: Output path for systemd unit file.
         config: Configuration file path.
         early_config: Pre-loaded config dict.
+        worktree_handoffs: Serve this repository's scheduled queue.
+        workflow_schedules: Serve this workspace's typed workflow schedules.
     """
     # Load daemon config from the wairu config
     daemon_cfg = (early_config or {}).get("wairu", {}).get("daemon", {})
@@ -74,11 +90,24 @@ def daemon_command(
     execution_engine = engine or autonomous_cfg.get("execution_engine", "lite")
     warm_up_enabled = bool(autonomous_cfg.get("warm_up", False) if warm_up is None else warm_up)
 
+    if worktree_handoffs and action != "start":
+        raise typer.BadParameter("--worktree-handoffs applies to daemon start")
+    if workflow_schedules and action != "start":
+        raise typer.BadParameter("--workflow-schedules applies to daemon start")
+    captures = {}
+    if (worker_trace_dir is not None or council_trace_dir is not None or trace_http or trace_context
+            or trace_worker_http_bodies is not None or trace_council_http_bodies is not None
+            or model_trace_dir is not None or trace_model_http_bodies is not None):
+        if action != "start" or not workflow_schedules:
+            raise typer.BadParameter("Workflow tracing requires daemon start --workflow-schedules")
+        from wairu.cli.commands.workflow import workflow_captures
+
+        captures = workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context,
+                                     trace_worker_http_bodies, trace_council_http_bodies=trace_council_http_bodies,
+                                     model_dir=model_trace_dir, trace_model_http_bodies=trace_model_http_bodies)
     if action == "start":
-        if not goal:
-            console.print("[red]Error:[/red] --goal is required for daemon start")
-            console.print('[dim]Usage: wairu daemon start --goal "Your goal here"[/dim]')
-            return
+        if not goal and not (worktree_handoffs or workflow_schedules):
+            raise typer.BadParameter("Supply --goal, --worktree-handoffs or --workflow-schedules")
         _start_daemon(
             goal=goal,
             provider=provider,
@@ -90,10 +119,18 @@ def daemon_command(
             pid_file=pid_file,
             config_path=config,
             warm_up=warm_up_enabled,
+            worktree_handoffs=worktree_handoffs,
+            handoff_poll_seconds=daemon_cfg.get("handoff_poll_seconds", 5),
+            workflow_schedules=workflow_schedules,
+            workflow_poll_seconds=daemon_cfg.get("workflow_poll_seconds", 5),
+            **captures,
         )
 
     elif action == "stop":
         _stop_daemon(pid_file=pid_file, socket_path=socket_path)
+
+    elif action in ("pause", "resume"):
+        asyncio.run(_set_paused(socket_path, pause=action == "pause"))
 
     elif action == "status":
         asyncio.run(_show_status(socket_path=socket_path, pid_file=pid_file))
@@ -118,11 +155,11 @@ def daemon_command(
 
     else:
         console.print(f"[red]Unknown daemon action:[/red] {action}")
-        console.print("[dim]Available: start, stop, status, logs, systemd[/dim]")
+        console.print("[dim]Available: start, stop, pause, resume, status, logs, systemd[/dim]")
 
 
 def _start_daemon(
-    goal: str,
+    goal: str | None,
     provider: str | None,
     model: str | None,
     engine: str,
@@ -132,6 +169,13 @@ def _start_daemon(
     pid_file: str,
     config_path: Path | None,
     warm_up: bool = False,
+    worktree_handoffs: bool = False,
+    handoff_poll_seconds: int = 5,
+    workflow_schedules: bool = False,
+    workflow_poll_seconds: int = 5,
+    worker_capture=None,
+    council_capture=None,
+    model_capture=None,
 ) -> None:
     """Start the daemon server."""
     from wairu.daemon.server import DaemonServer, is_daemon_running
@@ -144,7 +188,8 @@ def _start_daemon(
         return
 
     console.print("[bold blue]🚀 Starting daemon[/bold blue]")
-    console.print(f"[dim]Goal: {goal}[/dim]")
+    if goal:
+        console.print(f"[dim]Goal: {goal}[/dim]")
     console.print(f"[dim]Socket: {socket_path}[/dim]")
     console.print(f"[dim]PID file: {pid_file}[/dim]")
     console.print()
@@ -155,6 +200,32 @@ def _start_daemon(
     )
 
     try:
+        handoff_worker = None
+        worker_config = config_path.absolute() if config_path is not None else None
+        if worktree_handoffs:
+            from wairu.cli.commands.worktree_handoff import local_queue, review_handoff
+
+            queue = local_queue()
+            async def review(job, receipts):
+                return await review_handoff(job, receipts, worker_config)
+
+            handoff_worker = (queue, review)
+            console.print(Text(f"Worktree handoffs: {queue.worktrees.origin}", style="dim"))
+        workflow_worker = None
+        if workflow_schedules:
+            from wairu.cli.commands.workflow import local_schedules, step_scheduled_workflow
+
+            schedules = local_schedules()
+
+            async def run_workflow(run, cursor):
+                return await step_scheduled_workflow(
+                    schedules.workflows, run, cursor, worker_config,
+                    worker_capture=worker_capture, council_capture=council_capture,
+                    **({"model_capture": model_capture} if model_capture is not None else {}),
+                )
+
+            workflow_worker = (schedules, run_workflow)
+            console.print(Text(f"Workflow schedules: {schedules.workspace}", style="dim"))
         asyncio.run(
             server.start(
                 goal=goal,
@@ -165,6 +236,10 @@ def _start_daemon(
                 max_cost_usd=max_cost,
                 config_path=config_path,
                 warm_up=warm_up,
+                handoff_worker=handoff_worker,
+                handoff_poll_seconds=handoff_poll_seconds,
+                workflow_worker=workflow_worker,
+                workflow_poll_seconds=workflow_poll_seconds,
             )
         )
     except KeyboardInterrupt:
@@ -172,6 +247,8 @@ def _start_daemon(
     except Exception as e:
         console.print(f"[red]Daemon failed:[/red] {e}")
         logger.exception("Daemon start failed")
+        if worktree_handoffs or workflow_schedules:
+            raise typer.Exit(1) from None
 
 
 def _stop_daemon(pid_file: str, socket_path: str) -> None:
@@ -214,6 +291,19 @@ def _stop_daemon(pid_file: str, socket_path: str) -> None:
         console.print("[red]Failed to stop daemon[/red]")
 
 
+async def _set_paused(socket_path: str, *, pause: bool) -> None:
+    from wairu.daemon.client import DaemonClient
+
+    client = DaemonClient(socket_path=socket_path, timeout=5.0)
+    try:
+        accepted = await client.pause() if pause else await client.resume()
+    except (ConnectionError, TimeoutError, RuntimeError) as exc:
+        raise typer.BadParameter("Could not reach the daemon or apply the requested state") from exc
+    if not accepted:
+        raise typer.Exit(1)
+    console.print("Daemon paused" if pause else "Daemon resumed")
+
+
 async def _show_status(socket_path: str, pid_file: str) -> None:
     """Display daemon status."""
     from wairu.daemon.server import is_daemon_running
@@ -243,6 +333,16 @@ async def _show_status(socket_path: str, pid_file: str) -> None:
 
         table.add_row("Goal", str(status.get("goal", "N/A")))
         table.add_row("Iteration", str(status.get("iteration", 0)))
+        if handoffs := status.get("worktree_handoffs"):
+            table.add_row("Worktree Handoffs", Text(handoffs["repository"]))
+            table.add_row("Queue Poll", f"{handoffs['poll_seconds']}s")
+            if last := handoffs.get("last"):
+                table.add_row("Last Handoff", f"{last['state']} · {last['id']}")
+        if workflows := status.get("workflow_schedules"):
+            table.add_row("Workflow Schedules", Text(workflows["workspace"]))
+            table.add_row("Workflow Poll", f"{workflows['poll_seconds']}s")
+            if last := workflows.get("last"):
+                table.add_row("Last Workflow", f"{last['state']} · {last['id']}")
 
         cost = status.get("total_cost", 0.0)
         table.add_row("Total Cost", f"${cost:.4f}" if cost > 0 else "N/A (local model)")

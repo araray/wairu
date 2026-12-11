@@ -1,0 +1,244 @@
+"""Admit and recover a native guarded council inside a typed workflow."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+from contextlib import nullcontext
+from functools import partial
+
+from wairu.sessions.council import CouncilRosterChanged, Seat, council_roster, deliberate
+from wairu.sessions.council_presets import restore_preset
+from wairu.sessions.council_review import CouncilReview
+from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_system
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.spending import require_guarded_chat
+from wairu.sessions.trace_capture import CouncilCapture
+from wairu.sessions.trace_catalog import index_workflow_council_capture
+from wairu.sessions.workflow_council_binding import WORKFLOW_EVIDENCE_GUIDANCE, require_parent
+from wairu.sessions.workflow_parent import workflow_effect
+from wairu.sessions.worktree_advice import reviewer_prompts_digest
+
+MAX_SEATS = 8
+_SEAT_SECONDS = 90
+
+
+def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts=None) -> dict:
+    if len(preset.seats) > MAX_SEATS:
+        raise ValueError(f"Workflow councils support up to {MAX_SEATS} voting seats")
+    require_guarded_chat(client, stream=True, scheduled=True)
+    if "expected_destinations" not in inspect.signature(client.chat_with_usage).parameters:
+        raise ValueError("Workflow councils need destination-bound llmcore requests")
+    limit = min(1200, ledger.status(budget)["output_token_limit"])
+    system = voter_system(runtime, preset.knowledge) + WORKFLOW_EVIDENCE_GUIDANCE
+    facilitator_prompt = (
+        facilitator_system(runtime, preset.order) + WORKFLOW_EVIDENCE_GUIDANCE
+        if preset.facilitator
+        else None
+    )
+    roles = voter_roles(runtime, preset.roles, system)
+    _, _, roster = council_roster(
+        client,
+        preset.seats,
+        preset.facilitator,
+        preset.rounds,
+        budget,
+        limit,
+        roles=roles,
+        order=preset.order,
+        knowledge=preset.knowledge,
+        quorum=preset.quorum,
+        guarded_stream=True,
+        bind_destinations=True,
+        live_efforts=live_efforts,
+    )
+    if roster["one_attempt_total_nusd"] is None:
+        raise ValueError("Workflow councils require metered routes for all participants")
+    if roles:
+        roster["ballot_instructions"] = system
+    return {
+        "preset": preset.snapshot(),
+        "roster": roster,
+        "prompts_sha256": reviewer_prompts_digest(system, facilitator_prompt),
+        "seat_seconds": _SEAT_SECONDS,
+    }
+
+
+def prepare_council(arguments: dict, authority: dict) -> dict:
+    question = arguments["question"].strip()
+    options = [option.strip() for option in arguments["options"]]
+    if not question or len(question.encode()) > 8192:
+        raise ValueError("A workflow council needs a question up to 8 KiB")
+    if len(set(options)) != len(options) or any(
+        not option or len(option.encode()) > 128 for option in options
+    ):
+        raise ValueError("Choose distinct, nonempty council options up to 128 UTF-8 bytes each")
+    evidence = {"schema": "wairu.workflow.evidence.v1", "text": arguments.get("evidence", "")}
+    brief = {"question": question, "options": options, "evidence": evidence}
+    if len(json.dumps(brief, ensure_ascii=False).encode()) > 48 * 1024:
+        raise ValueError("The workflow council brief exceeds 48 KiB")
+    return {"arguments": brief, "council": authority}
+
+
+def _load(writer, effect):
+    with writer.journal.transaction() as db:
+        admission = db.execute(
+            "SELECT workspace, parent, category FROM streams WHERE id=?", (writer.id,)
+        ).fetchone()
+    if admission is None:
+        return None
+    if tuple(admission) != (writer.workspace, writer.parent, writer.category):
+        raise ValueError("The native council belongs to a different workflow invocation")
+    events = list(writer.journal.replay(writer.workspace, "council", writer.id))
+    previous = CouncilReview(writer.id, events, writer)
+    previous.require_owner(writer.parent)
+    if previous.opened.get("workflow") != effect:
+        raise ValueError("The native council belongs to a different workflow invocation")
+    writer.tail = events[-1]["seq"]
+    return previous
+
+
+async def run_council(client_factory, runtime_factory, workflow_writer, step, call_id, request, *, capture=None):
+    from llmcore.exceptions import LLMCoreError
+
+    run_id = workflow_writer.id
+    effect = workflow_effect(run_id, step, call_id, request)
+    writer = JournalWriter(
+        workflow_writer.journal, workflow_writer.workspace, f"workflow-{run_id}", "council", call_id
+    )
+    authority = request["council"]
+    roster = authority["roster"]
+    with writer.claim():
+        previous = await asyncio.to_thread(_load, writer, effect)
+        sealed = previous and previous.seals and previous.seals[-1]["body"]["round"] == roster["rounds"]
+        if previous and previous.events[-1]["kind"] == "council.closed":
+            return _result(previous, recovered=True)
+        if previous and not sealed and (unresolved := previous.unconfirmed()):
+            return {
+                "state": "unconfirmed",
+                "reason": "council_request_unconfirmed",
+                "service": {
+                    "council": call_id,
+                    "through_seq": writer.tail,
+                    "unconfirmed": unresolved,
+                },
+            }
+        try:
+            capture_options = {"workspace": writer.workspace} if isinstance(capture, CouncilCapture) else {}
+            async with capture(call_id, **capture_options) if capture else nullcontext() as trace:
+                if trace is not None:
+                    await asyncio.to_thread(index_workflow_council_capture, writer, effect, trace)
+                if sealed:
+                    memo = previous.report(previous.seals, awaiting=False)
+                    sequence = await writer.record(
+                        "memo", "council.closed", memo,
+                        before_insert=partial(require_parent, child=writer, effect=effect),
+                    )
+                    if trace:
+                        trace.council_event(
+                            "council.closed", revision=memo["brief_revision"],
+                            status=memo["status"], journal_seq=sequence,
+                        )
+                else:
+                    preset = restore_preset(authority["preset"])
+                    seats, facilitator = list(preset.seats), preset.facilitator
+                    if previous:
+                        seats = [Seat.from_record(pin) for pin in previous.opened["pinned_seats"]]
+                        pin = previous.opened["pinned_facilitator"]
+                        facilitator = Seat.from_record(pin) if pin else None
+                    drive = partial(
+                        deliberate,
+                        seats=seats,
+                        facilitator=facilitator,
+                        writer=writer,
+                        budget_id=roster["budget_id"],
+                        rounds=roster["rounds"],
+                        seat_seconds=authority["seat_seconds"],
+                        preset=authority["preset"],
+                        order=preset.order,
+                        knowledge=preset.knowledge,
+                        expected_roster=roster["sha256"],
+                        reviewer_prompts_sha256=authority["prompts_sha256"],
+                        role_selectors=preset.roles,
+                        guarded_stream=True,
+                        previous=previous,
+                        workflow_effect=effect,
+                        item_budget_nusd=request.get("item", {}).get("max_spend_nusd"),
+                        trace=trace,
+                        **request["arguments"],
+                    )
+                    if previous and previous.needs_no_provider():
+                        await drive(None, None)
+                    else:
+                        first = preset.seats[0]
+                        async with client_factory(first.provider, first.model) as client:
+                            await drive(client, None if previous else runtime_factory())
+        except CouncilRosterChanged as exc:
+            return {
+                "state": "unconfirmed" if previous else "failed",
+                "reason": "council_roster_changed",
+                "service": {"council": call_id, "error": str(exc)[:1024]},
+            }
+        except LLMCoreError as exc:
+            return {
+                "state": "unconfirmed" if previous else "failed",
+                "reason": "council_client_unavailable",
+                "service": {"council": call_id, "error": type(exc).__name__},
+            }
+        return _result(
+            await asyncio.to_thread(_load, writer, effect), recovered=previous is not None
+        )
+
+
+def _result(saved: CouncilReview, *, recovered: bool) -> dict:
+    event = saved.events[-1]
+    service = {"council": saved.council_id, "through_seq": event["seq"]}
+    if event["kind"] != "council.closed":
+        return {"state": "unconfirmed", "reason": "council_memo_unconfirmed", "service": service}
+    report = event["body"]
+    service.update(
+        seal_seq=saved.seals[-1]["seq"],
+        status=report["status"],
+        votes=report["votes"],
+        rounds=len(saved.seals),
+        recommendation=report["recommendation"],
+    )
+    seats = [seat for seal in saved.seals for seat in seal["body"]["decision"]["seats"]]
+    facilitations = [round_.get("facilitation") for round_ in report["rounds"]]
+    unknown = any(
+        row and row["status"] in {"budget_unconfirmed", "schedule_release_failed"}
+        for row in [*seats, *facilitations]
+    )
+    if unknown or any(seat["status"] not in {"voted", "abstained"} for seat in seats):
+        return {
+            "state": "unconfirmed" if unknown else "failed",
+            "reason": "council_ballots_incomplete",
+            "service": service,
+        }
+    rows = []
+    for seat in report["seats"]:
+        ballot = {
+            key: value.encode()[:512].decode(errors="ignore") if isinstance(value, str) else value
+            for key, value in seat["ballot"].items()
+        }
+        rows.append(
+            {
+                "seat": seat["seat"],
+                "status": seat["status"],
+                "resolved": seat["resolved"],
+                "ballot": ballot,
+            }
+        )
+    return {
+        "state": "succeeded",
+        "service": service,
+        "value": {
+            "council": saved.council_id,
+            "rounds": len(saved.seals),
+            "status": report["status"],
+            "recommendation": report["recommendation"] or "",
+            "text": json.dumps(rows, ensure_ascii=False, separators=(",", ":")),
+        },
+        **({"recovery": "sealed_council"} if recovered else {}),
+    }

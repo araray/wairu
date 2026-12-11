@@ -34,6 +34,7 @@ def build_checkpoint_extra(result: dict[str, Any], session: Any) -> dict[str, An
     approved_tools = getattr(session, "_approved_tools", None)
     if isinstance(approved_tools, (set, list, tuple)) and approved_tools:
         extra["approved_tools"] = sorted(str(tool) for tool in approved_tools)
+        extra["approved_tools_explicit"] = True
     if "darwin_observability_events" in result:
         extra["darwin_observability_events"] = (
             result.get("darwin_observability_events") or []

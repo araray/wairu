@@ -31,9 +31,15 @@ class FakeLongTermMemory:
         self.recent_calls.append(limit)
         return self.recent_results
 
-    async def forget(self, entity_id, hard=False):
+    async def forget_with_receipt(self, entity_id):
         self.forgotten.append(entity_id)
-        return self.forget_result
+        if not self.forget_result:
+            return {"status": "not_found"}
+        return {
+            "status": "forgotten", "run_id": "forget-run", "lineage": "checked",
+            "records": [{"entity_id": entity_id, "relation": "requested", "metastore": "excluded",
+                         "vector": "removed"}],
+        }
 
 
 class FakeMemoryPlugin:
@@ -168,7 +174,10 @@ class TestMemoryForget:
         handler, _ = _handler(memory)
         await handler.handle("/memory forget e42")
         assert memory.forgotten == ["e42"]
-        assert "Forgot memory e42" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "Memory excluded from future recall" in out
+        assert "e42" in out and "Removal verified" in out
+        assert "session history are retained" in out and "forget-run" in out
 
     @pytest.mark.asyncio
     async def test_forget_missing_id(self, capsys):

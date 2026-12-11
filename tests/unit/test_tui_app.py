@@ -116,7 +116,7 @@ class TestChatTurn:
 
     async def test_streamed_tokens_and_tool_line_render(self):
         session = _make_session(
-            response="streamed hello world",
+            response="world",
             stream=[
                 ("token", "streamed "),
                 ("token", "hello "),
@@ -130,13 +130,22 @@ class TestChatTurn:
             await _submit(app, pilot, "go")
             joined = "\n".join(app._log_lines)
             assert "You: go" in joined
-            # Streamed text was frozen into the log (not duplicated by the
-            # final message, since tokens streamed this turn).
             assert "streamed hello" in joined
-            assert "world" in joined
+            assert app._log_lines.count("world") == 1
             # The tool call produced a ⚒ activity line.
             assert "read_file" in joined
             assert any("read_file" in line for line in app._log_lines)
+
+    async def test_buffered_final_reply_follows_an_earlier_streamed_proposal(self):
+        session = _make_session(
+            response="Verified outcome.",
+            stream=[("token", "A proposed read."), ("tool", "read_file", "start")],
+        )
+        app = WairuTuiApp(session)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await _submit(app, pilot, "go")
+            assert app._log_lines.index("A proposed read.") < app._log_lines.index("Verified outcome.")
 
 
 class TestSlashCommands:

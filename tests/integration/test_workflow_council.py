@@ -1,0 +1,432 @@
+"""Verify a workflow-owned council through the installed CLI and a native SDK."""
+
+import importlib.util
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+import wairu
+
+RITUAL = """\
+id: team/decide
+steps:
+  - id: inspect
+    wairu:
+      tool: files.read_file_lines
+      arguments: {path: evidence.txt}
+      exports: [text]
+  - id: vote
+    wairu:
+      tool: council.review
+      arguments:
+        question: Is the recorded procedure ready?
+        options: [accept, reject]
+        evidence: {step: inspect, output: text}
+      exports: [council, status, rounds, recommendation, text]
+  - id: record
+    wairu:
+      tool: files.patch_file
+      arguments: {path: decision.txt, old_string: Pending, new_string: {step: vote, output: recommendation}}
+      when: {value: {step: vote, output: status}, equals: advisory}
+"""
+
+CLI = """\
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+async def interrupt(self, command, kind, body, **kwargs):
+    cut = os.getenv("COUNCIL_CUT")
+    if (
+        (cut == "before_seal" and kind == "round.sealed" and body["round"] == 2)
+        or (cut == "before_memo" and kind == "council.closed")
+        or (cut == "after_memo" and kind == "step.finished" and body.get("step") == "vote")
+        or (cut == "seat_unknown" and kind == "seat.returned")
+    ):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return await record(self, command, kind, body, **kwargs)
+
+JournalWriter.record = interrupt
+main()
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+@pytest.mark.parametrize(("pooled", "directed"), [(False, False), (True, False), (True, True)],
+                         ids=["exact", "pool", "facilitator-pool"])
+def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
+    tmp_path, monkeypatch, pooled, directed
+):
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def answer(self, body):
+            user = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            system = next(row["content"] for row in body["messages"] if row["role"] == "system")
+            brief = json.loads(user)
+            if (
+                not body.get("stream")
+                or body.get("tools")
+                or brief["options"] != ["accept", "reject"]
+                or brief["review_evidence"]
+                != {
+                    "schema": "wairu.workflow.evidence.v1",
+                    "text": "Recorded check passed.",
+                }
+                or "quoted data from the workflow" not in system
+            ):
+                raise ValueError("The council request did not use the approved tool-free brief")
+            if "source_round" in brief:
+                if [seat["ballot"]["choice"] for seat in brief["previous_round"]] != [
+                    "accept",
+                    "reject",
+                ]:
+                    raise ValueError("The facilitator did not receive the sealed dissent")
+                return json.dumps(
+                    {
+                        **({"order": ["second", "primary"], "reason": "Start with the objection."} if directed else {}),
+                        "challenges": [
+                            {
+                                "source": "primary",
+                                "target": "second",
+                                "field": "verification",
+                                "question": "Does this check address the objection?",
+                            }
+                        ]
+                    }
+                )
+            primary = body["model"] == fixture.MODEL
+            if directed:
+                expected = (["second"] if primary else []) if "previous_round" in brief else ([] if primary else ["primary"])
+                if [prior["seat"] for prior in brief["earlier_ballots"]] != expected:
+                    raise ValueError("The workflow voter did not receive the preceding ballot")
+            if (
+                primary
+                and "For each viable option, identify an observable acceptance condition."
+                not in system
+            ):
+                raise ValueError("The voting request did not receive the bundled verifier role")
+            if not primary and body["model"] != "deepseek-chat":
+                raise ValueError("Unexpected voting model")
+            if (
+                brief.get("previous_round")
+                and not primary
+                and not brief.get("facilitator_question")
+            ):
+                raise ValueError("The selected seat did not receive the facilitator's question")
+            if not pooled and not self.entered.is_set():
+                self.entered.set()
+                if not self.release.wait(25):
+                    raise ValueError("Timed out waiting for the workflow monitor")
+            return json.dumps(
+                {
+                    "choice": "accept" if primary or "facilitator_question" in brief else "reject",
+                    "rationale": "The evidence supports this vote.",
+                    "strongest_objection": "Check adjacent procedures.",
+                    "verification": "Repeat the recorded check.",
+                }
+            )
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    grimoire = tmp_path / "grimoire"
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text(
+        "name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n"
+    )
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    trace_dir = tmp_path / "council captures"
+    trace_dir.mkdir()
+    tracing = ("--council-trace-dir", str(trace_dir), "--trace-context", "--trace-council-http-bodies", "10")
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = tmp_path / "wairu.toml"
+        route = "pool:review" if pooled else f"deepseek/{fixture.MODEL}"
+        order = 'order="facilitator"\nknowledge="latest"\n' if directed else ""
+        with config.open("a") as stream:
+            if pooled:
+                stream.write(
+                    '\n[routing.pools.review]\nstrategy="priority"\n'
+                    f'targets=["deepseek:{fixture.MODEL}", "deepseek:deepseek-chat"]\n'
+                )
+            stream.write(
+                f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n"
+                f"\n[wairu.council.presets.release]\nrevision=1\nmax_rounds=2\n"
+                f'seats=["primary={route}", "second=deepseek/deepseek-chat"]\n'
+                f'facilitator="deepseek/{fixture.MODEL}"\n'
+                f"{order}"
+                '[wairu.council.presets.release.roles]\nprimary="wairu/council/roles/verifier"\n'
+            )
+        original = config.read_text()
+
+        def cli(*args, status=0, cut=None, cwd=workspace, json_lines=False):
+            child = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
+            code, expired, stdout, stderr = fixture.invoke(
+                harness, ["--config", str(config), *args], child, cwd, 45
+            )
+            assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            if json_lines:
+                return [json.loads(line) for line in stdout.splitlines()]
+            return json.loads(stdout) if stdout else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
+        options = ("team/decide", "--council-preset", "release", "--budget", budget)
+        plan = cli("workflow", "plan", *options)
+        assert plan["version"] == 5
+        assert plan["council"]["roster"]["max_model_calls"] == 5
+
+        def approve(*, terminal=False, scheduled=False):
+            if scheduled:
+                from wairu.sessions.schedule_rules import format_due
+
+                cli("workflow", "schedule", "create", *options, "--expect", plan["sha256"],
+                    "--at", format_due(int(time.time()) - 1))
+                opened = cli("workflow", "schedule", "worker", "--once", *tracing)
+                run = opened["id"]
+            else:
+                run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
+                opened = cli("workflow", "run", run, *tracing)
+            step = opened["steps"]["vote"]
+            assert step["state"] == "awaiting_approval"
+            assert step["request"]["arguments"]["evidence"]["text"] == "Recorded check passed."
+            role = step["request"]["council"]["roster"]["voter_roles"]["primary"]
+            assert role["id"] == "wairu/council/roles/verifier" and len(role["sha256"]) == 64
+            if terminal:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                run_terminal_case(
+                    [str(harness), "--config", str(config), "workflow", "attach", run],
+                    {**env, "TERM": "xterm-256color"},
+                    [
+                        (b"Awaiting approval", b"\x1b[Ba"),
+                        (b"Verifier 1.0.0", b"\t\r"),
+                        (b"Approved vote", b"\x11"),
+                    ],
+                    cwd=workspace,
+                    dimensions=(28, 80),
+                    line_input=False,
+                )
+                approval = cli("workflow", "show", run)["steps"]["vote"]
+                assert (
+                    approval["approval"] == step["approval"] and approval["decision"] == "approved"
+                )
+            else:
+                cli("workflow", "decide", run, step["approval"], "approve")
+            return run, step["call_id"]
+
+        run, council = approve(
+            terminal=not pooled and importlib.util.find_spec("avui") is not None, scheduled=pooled,
+        )
+        command = ("workflow", "schedule", "worker", "--once") if pooled else ("workflow", "run", run)
+        drift, _ = approve()
+        assert not script.requests and not list(trace_dir.iterdir())
+        if pooled:
+            cli(*command, *tracing, cut="before_memo", status=-signal.SIGKILL)
+        else:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                coordinator = executor.submit(cli, *command, *tracing, cut="before_seal", status=-signal.SIGKILL)
+                try:
+                    assert script.entered.wait(15)
+                    [live, *live_trace] = cli("workflow", "watch", run, "--step", "vote", "--recorded-captures",
+                                              "--once", "--json", json_lines=True)
+                    [voting] = live["steps"]
+                    assert live["coordinator_active"] and voting["state"] == "running"
+                    assert voting["child"]["id"] == council and voting["child"]["activity"]["coordinator_active"]
+                    assert any(seat["state"] == "in_progress" for seat in voting["child"]["activity"]["seats"])
+                    assert any(row["type"] == "watch.trace_state" and row["state"] == "following"
+                               for row in live_trace)
+                    assert any(row.get("link") == "verified" and row["trace"].get("request_text_candidate")
+                               for row in live_trace)
+                    assert "Recorded check passed." not in json.dumps([live, *live_trace])
+                finally:
+                    script.release.set()
+                coordinator.result()
+        [initial_capture] = trace_dir.glob("*.jsonl")
+        assert initial_capture.stat().st_mode & 0o777 == 0o600
+        attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(script.requests) == len(attempts) == 5 and not script.failures
+        assert all(
+            row["state"] == "settled" and row["owner"].startswith(f"council/{council}/")
+            for row in attempts
+        )
+        partial = cli("council", "show", council)
+        assert partial["status"] == "incomplete" and not partial["unconfirmed"]
+        [interrupted, *capture_rows] = cli("workflow", "watch", run, "--step", "vote", "--recorded-captures",
+                                          "--once", "--json", json_lines=True)
+        assert not interrupted["coordinator_active"]
+        [voting] = interrupted["steps"]
+        assert voting["state"] == "running" and voting["child"]["start_sequence"] <= interrupted["through_seq"]
+        assert any(row["type"] == "watch.trace_state" and row["state"] == "interrupted" for row in capture_rows)
+        if directed:
+            assert partial["order"] == "facilitator" and partial["knowledge"] == "latest"
+            results = [row["body"]["record"]["seat"] for row in partial["events"] if row["kind"] == "seat.returned"]
+            assert results == ["primary", "second", "second", "primary"]
+        cli("council", "resume", council, status=2)
+        config.write_text(original.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+        cli(*command, *tracing, cut="after_memo", status=-signal.SIGKILL)
+        [recovered_capture] = set(trace_dir.glob("*.jsonl")) - {initial_capture}
+        finished = cli(*command, *tracing)
+        assert set(trace_dir.glob("*.jsonl")) == {initial_capture, recovered_capture}
+        vote = finished["steps"]["vote"]
+        assert vote["state"] == "succeeded" and vote["recovery"] == "sealed_council"
+        assert vote["outputs"]["recommendation"] == "accept" and vote["outputs"]["rounds"] == 2
+        assert vote["outputs"]["council"] == council
+        memo = cli("council", "show", council)
+        assert memo["workflow"]["workflow"] == run
+        assert memo["rounds"][0]["status"] == "unresolved"
+        assert memo["rounds"][0]["votes"] == {"accept": 1, "reject": 1}
+        assert memo["votes"] == {"accept": 2, "reject": 0}
+        assert all(row["destination_revision"] for row in memo["seats"])
+        if pooled:
+            assert memo["seats"][0]["pool_spend"]["attempt"] in {row["id"] for row in attempts}
+        assert cli("budget", "show", budget, "--attempts")["attempts"] == attempts
+        assert len(script.requests) == 5 and decision.read_text() == "Pending\n"
+        [snapshot, *watch] = cli("council", "watch", council, "--recorded-captures", "--once", "--json",
+                                 json_lines=True)
+        assert snapshot["state"] == "closed"
+        trace_states = [row for row in watch if row["type"] == "watch.trace_state"]
+        assert {row["path"] for row in trace_states} == {str(initial_capture), str(recovered_capture)}
+        prepared = [row for row in watch if "context" in row.get("trace", {})]
+        assert len(prepared) == 5
+        assert all(row["link"] == "verified" and row["trace"]["tools"] == 0 for row in prepared)
+        assert {row["round"] for row in prepared if row["participant"] == "facilitator"} == {2}
+        assert "Recorded check passed." not in json.dumps(watch)
+        cli("council", "watch", council, "--recorded-captures", "--once", cwd=tmp_path, status=2)
+        captures = (str(initial_capture), str(recovered_capture))
+        timeline = cli("trace", "timeline", *captures)
+        assert timeline["council_id"] == council
+        assert timeline["workflow"]["run"] == run and timeline["workflow"]["step"] == "vote"
+        from wairu.sessions.journal import SessionJournal
+
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        events = list(journal.replay(str(workspace), "workflow", run))
+        [approval] = [event["seq"] for event in events
+                      if event["kind"] == "step.decided" and event["body"]["step"] == "vote"]
+        [start] = [event["seq"] for event in events
+                   if event["kind"] == "step.started" and event["body"]["step"] == "vote"]
+        assert timeline["workflow"] == {"run": run, "step": "vote", "approval_sequence": approval, "started_sequence": start}
+        owned = cli("workflow", "timeline", run, "vote")
+        assert owned["kind"] == "council" and owned["report"]["workflow"] == timeline["workflow"]
+        assert [source["path"] for source in owned["report"]["captures"]] == list(captures)
+        assert owned["report"]["events"] == timeline["events"]
+        cli("workflow", "timeline", run, "record", status=2)
+        moved = recovered_capture.with_suffix(".saved")
+        recovered_capture.rename(moved)
+        try:
+            partial = cli("workflow", "timeline", run, "vote")["report"]
+            assert partial["catalog"]["unavailable"] == [{"run": timeline["captures"][1]["run"], "state": "missing"}]
+            assert len(partial["captures"]) == 1 and partial["events"][-1]["kind"] == "council.closed"
+        finally:
+            moved.rename(recovered_capture)
+        if not pooled and hasattr(socket, "SO_PEERCRED"):
+            from tests.integration.test_shared_workflow import companion_child
+
+            remote_step, remote = companion_child(workspace, Path(env["HOME"]), run, "vote", council, sibling="record")
+            assert remote_step["state"] == "succeeded" and remote_step["service"]["votes"] == memo["votes"]
+            assert remote["kind"] == "council" and remote["report"]["workflow"] == timeline["workflow"]
+            assert not remote["report"]["captures"]
+            assert any(row["kind"] == "facilitator.started" for row in remote["report"]["events"])
+        assert [capture["closed"] for capture in timeline["captures"]] == [False, True]
+        assert all(not capture["unavailable_links"] for capture in timeline["captures"])
+        assert all(capture["http_bodies"]["version"] == 1 for capture in owned["report"]["captures"])
+        [facilitator] = [row for row in timeline["events"] if row["kind"] == "facilitator.started"]
+        [observation] = facilitator["observed_in"]
+        [attempt] = observation["routes"]
+        assert [exchange["status_code"] for exchange in attempt["http"]["exchanges"]] == [200]
+        prepared = cli("trace", "inputs", captures[0], str(attempt["number"]))
+        assert prepared["status"] == "observed" and prepared["basis"]["facilitator_started_sequence"] == facilitator["sequence"]
+        assert prepared["basis"]["source_seal_sequence"] == facilitator["source_seal_sequence"]
+        assert prepared["adapter_slots"] == {
+            "system": {"position": 1, "status": "matched"}, "query": {"position": 2, "status": "matched"},
+        }
+        assert all(row["state"] == "included" for row in prepared["basis"]["ballots"])
+        payload = tmp_path / "workflow-council-request.json"
+        body = cli("trace", "body", captures[0], str(attempt["number"]), "1", "--direction", "request",
+                   "--output", str(payload))
+        assert body["state"] == "complete"
+        request = json.loads(payload.read_bytes())
+        assert request in [entry["body"] for entry in script.requests]
+        assert "Recorded check passed." in json.dumps(request)
+        trace_status = cli("trace", "retention", captures[1])
+        assert trace_status["observed_directions"] == 0
+        exported = tmp_path / "shareable-workflow-council.json"
+        cli("trace", "export", captures[0], "--output", str(exported))
+        assert "Recorded check passed." not in exported.read_text()
+        assert "http_bodies" not in exported.read_text()
+        assert cli("trace", "show", captures[1])["provider_attempts"] == []
+        cli("trace", "timeline", *captures, cwd=tmp_path, status=2)
+        for path in (initial_capture, recovered_capture):
+            text = path.read_text()
+            assert all(private not in text for private in ("Recorded check passed.", "decision.txt", "Is the recorded procedure ready?"))
+        if not pooled and importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            run_terminal_case(
+                [str(harness), "--config", str(config), "workflow", "attach", run],
+                {**env, "TERM": "xterm-256color"},
+                [(b"Awaiting approval", b"\x1b[Bl"), ((b"Workflow step vote", b"F4 Trace"), b"\x1bOS"),
+                 ((b"Saved trace", b"F9 request text"), b"\x1b[20~"),
+                 ((b"Private request text", b"Message 1"), b"\x1b"), (b"request text", b"\x1b"),
+                 (b"Workflow step vote", b"\x1b"),
+                 (b"Awaiting approval", b"\x11")],
+                cwd=workspace, dimensions=(28, 80), line_input=False,
+            )
+        patch = finished["steps"]["record"]
+        assert patch["state"] == "awaiting_approval"
+        cli("workflow", "decide", run, patch["approval"], "approve")
+        assert cli(*command)["state"] == "completed"
+        assert decision.read_text() == "accept\n"
+
+        refused = cli("workflow", "run", drift, status=1)
+        assert refused["steps"]["vote"]["reason"] == "council_roster_changed"
+        assert len(script.requests) == 5
+        config.write_text(original)
+        held, held_council = approve()
+        cli("workflow", "run", held, *tracing, cut="seat_unknown", status=-signal.SIGKILL)
+        traces = set(trace_dir.glob("*.jsonl"))
+        before = len(script.requests)
+        unknown = cli("workflow", "run", held, *tracing, status=1)
+        assert unknown["steps"]["vote"]["reason"] == "council_request_unconfirmed"
+        assert unknown["steps"]["record"]["reason"] == "dependency_unsatisfied"
+        assert cli("council", "show", held_council)["unconfirmed"] and len(script.requests) == before
+        assert traces == set(trace_dir.glob("*.jsonl"))
+
+        # A file names a council but does not prove its link to the workflow.
+        with journal.transaction(write=True) as db:
+            opening = json.loads(db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (council,)).fetchone()["body"])
+            opening["review_evidence"]["text"] = "Different evidence"
+            db.execute("UPDATE events SET body=? WHERE stream=? AND seq=1", (json.dumps(opening), council))
+        cli("trace", "timeline", *captures, status=2)
+        [invalid] = cli("workflow", "watch", run, "--step", "vote", "--recorded-captures", "--once", "--json",
+                        json_lines=True)
+        [invalid_vote] = invalid["steps"]
+        assert invalid_vote["step"] == "vote" and invalid_vote["state"] == "succeeded"
+        assert invalid_vote["child_state"] == "unavailable" and "child" not in invalid_vote

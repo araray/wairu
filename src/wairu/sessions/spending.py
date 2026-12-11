@@ -1,0 +1,1271 @@
+"""Workspace-scoped SQLite reservations shared by council seats and swarm workers."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import re
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING, Any, Callable
+
+from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest, drain_write
+from wairu.sessions.managed_accounting import (
+    DEFAULT_ACCOUNTING_WAIT_SECONDS,
+    LEGACY_ACCOUNTING_WAIT_SECONDS,
+    MAX_ACCOUNTING_WAIT_SECONDS,
+)
+
+if TYPE_CHECKING:
+    from wairu.sessions.coding_pool import CodingPool
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.swarm_routes import MemberRoute
+    from wairu.sessions.swarm_scheduling import MemberSchedule
+
+_MAX = 2**63 - 1
+MAX_SETTLEMENT_WAIT_SECONDS = 900
+_HOLD_STATES = ("reserved", "started", "unknown")
+_BUDGET_CHANGES = "budget-changes"
+_OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = ContextVar(
+    "wairu_openrouter_accounting", default=None,
+)
+SPEND_WORKLOAD_LABELS = {
+    "coding": "Coding turns",
+    "swarm": "Swarm workers",
+    "council": "Councils",
+    "participant": "Conversation participants",
+    "handoff": "Compaction",
+    "btw": "Side questions",
+    "prompt-prediction": "Prompt predictions",
+    "session-title": "Conversation titles",
+    "workflow": "Workflows",
+    "tower-draft": "Tower drafts",
+    "other": "Other attempts",
+}
+
+
+@contextmanager
+def openrouter_accounting_scope(attempt, observer, *, defer=False):
+    """Bind accounting options to one original reservation."""
+    token = _OPENROUTER_ACCOUNTING.set((attempt, observer, defer))
+    try:
+        yield
+    finally:
+        _OPENROUTER_ACCOUNTING.reset(token)
+
+
+@dataclass
+class _SpendTotals:
+    attempts: int = 0
+    settled: int = 0
+    quote_breached: bool = False
+    holds: dict[str, dict[str, int]] = field(
+        default_factory=lambda: {state: {"attempts": 0, "ceiling": 0} for state in _HOLD_STATES},
+    )
+
+    def add(self, state: str, ceiling: int, amount: str | None) -> None:
+        self.attempts += 1
+        if state in self.holds:
+            self.holds[state]["attempts"] += 1
+            self.holds[state]["ceiling"] += ceiling
+        elif state in ("settled", "overrun"):
+            self.settled += int(amount)
+            self.quote_breached |= state == "overrun"
+
+    @property
+    def held(self) -> int:
+        return sum(hold["ceiling"] for hold in self.holds.values())
+
+    def report(self) -> dict:
+        return {"held": self.held, "settled": self.settled, "holds": self.holds, "quote_breached": self.quote_breached}
+
+
+@dataclass
+class _RouteSpendTotals(_SpendTotals):
+    prompt: int = 0
+    completion: int = 0
+    usage_receipts: int = 0
+
+    def add_attempt(self, state: str, ceiling: int, amount: str | None, receipt: str | None) -> None:
+        self.add(state, ceiling, amount)
+        if state in {"settled", "overrun"} and receipt:
+            usage = json.loads(receipt).get("usage") or {}
+            prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+            if type(prompt) is int and type(completion) is int and min(prompt, completion) >= 0:
+                self.prompt += prompt
+                self.completion += completion
+                self.usage_receipts += 1
+
+    def record(self, provider, instance, model) -> dict:
+        return {
+            "provider": provider, "configured_instance": instance, "model": model,
+            "attempts": self.attempts, **self.report(), "usage_receipts": self.usage_receipts,
+            "prompt_tokens": self.prompt if self.usage_receipts else None,
+            "completion_tokens": self.completion if self.usage_receipts else None,
+        }
+
+
+def usd_limit(text: str) -> int:
+    try:
+        dollars = Decimal(text)
+        if not dollars.is_finite() or not Decimal("1e-9") <= dollars <= Decimal(
+            "9223372036.854775807"
+        ):
+            raise ValueError
+        numerator, denominator = dollars.as_integer_ratio()
+        value, remainder = divmod(numerator * 10**9, denominator)
+        if remainder:
+            raise ValueError
+        return value
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("Use a positive USD amount with at most nine fractional digits") from exc
+
+
+def format_usd(nanodollars: int) -> str:
+    whole, fraction = divmod(nanodollars, 10**9)
+    return f"${whole}.{fraction:09d}".rstrip("0").rstrip(".")
+
+
+def _require_reservation_funds(scope: str, cap: int, totals: _SpendTotals, ceiling: int) -> None:
+    if totals.quote_breached:
+        raise ValueError(f"{scope} is blocked because an earlier charge exceeded its quote")
+    available = cap - totals.held - totals.settled
+    if ceiling > available:
+        raise ValueError(
+            f"{scope} has insufficient unreserved funds. This request needs {format_usd(ceiling)} reserved. "
+            f"{format_usd(max(0, available))} available, {format_usd(totals.held)} held, "
+            f"{format_usd(totals.settled)} settled, {format_usd(cap)} total limit."
+        )
+
+
+def format_budget_choice(balance: dict) -> str:
+    council = balance.get("council_output_token_limit")
+    return (
+        f"{balance['budget_id']} · {format_usd(balance['available'])} available of {format_usd(balance['limit'])}"
+        f" · {balance['output_token_limit']:,} output tokens per call"
+        + (f" · {council:,} for Council" if council is not None and council != balance["output_token_limit"] else "")
+    )
+
+
+def council_budget_output_limit(balance: dict) -> int:
+    return balance.get("council_output_token_limit", balance["output_token_limit"])
+
+
+def _attempt_record(row) -> dict:
+    return {
+        "id": row["attempt"],
+        "owner": row["owner"],
+        "state": row["state"],
+        "ceiling": row["ceiling"],
+        "quote": json.loads(row["quote"]),
+        "receipt": json.loads(row["receipt"]) if row["receipt"] else None,
+        "settled": int(row["amount"]) if row["amount"] is not None else None,
+    }
+
+
+def _has_table(db, name: str) -> bool:
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,),
+    ).fetchone() is not None
+
+
+def _budget_changes_stream(budget: str) -> str:
+    return contract_digest({"category": _BUDGET_CHANGES, "budget": budget})
+
+
+def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool = False) -> None:
+    for method in ("chat", "chat_with_usage"):
+        call = getattr(client, method, None)
+        if not callable(call) or "spend_guard" not in inspect.signature(call).parameters:
+            raise ValueError("This llmcore build lacks shared spending admission")
+    if stream:
+        preview = getattr(client, "preview_chat_target", None)
+        if (
+            not callable(preview) or "guarded_stream" not in inspect.signature(preview).parameters
+            or "stream" not in inspect.signature(client.chat_with_usage).parameters
+        ):
+            raise ValueError("This llmcore build lacks metered guarded text streams")
+    if scheduled and getattr(client, "supports_scheduled_guarded_streams", False) is not True:
+        raise ValueError("This llmcore build lacks scheduled guarded text streams")
+
+
+async def prepare_managed_coding_quote(provider, model, output_limit, effort):
+    """Price a native tool route with the selected effort, if any."""
+    quote = provider.prepare_managed_text_quote
+    if effort is None:
+        return await quote(model, output_limit, local_tools=True)
+    if "reasoning_effort" not in inspect.signature(quote).parameters:
+        raise ValueError("This llmcore build cannot quote a managed OpenRouter reasoning effort")
+    return await quote(model, output_limit, local_tools=True, reasoning_effort=effort)
+
+
+async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, model=None, effort=None, reactive=False):
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.swarm_routes import MemberRoute, worker_grant
+
+    if getattr(client, "supports_saved_guarded_streams", False) is not True:
+        raise UnsettledTurn("contract_changed", "This llmcore build lacks saved guarded streams")
+    require_guarded_chat(client, stream=True)
+    ledger = BudgetLedger(receipts.journal, receipts.workspace)
+    active = client.get_provider(provider)
+    instance = provider or active.get_name()
+    model = model or active.default_model
+    target = f"{instance}:{model}#{instance}"
+    managed = getattr(active, "requires_explicit_managed_quote", False) is True or receipts.managed_budget_route is not None
+    if effort is not None and not managed:
+        raise UnsettledTurn("contract_changed", "Budgeted reasoning effort requires a managed OpenRouter route")
+
+    def check_retry_admission(db):
+        # A separate no-send recovery can follow a refused admission for this
+        # same step. Keep the original throttle hold in force for all its retries.
+        step = (receipts.provider_attempt or {}).get("step")
+        for retry in receipts.provider_retries.values():
+            if retry["step"] == step and (held := retry.get("held_attempt")) is not None:
+                check_coding_throttle_hold(db, receipts, held)
+
+    guard = await asyncio.to_thread(ledger.bind, budget_id, receipts.budget_owner,
+                                    check_admission=check_retry_admission if managed else None)
+    if managed:
+        if (getattr(client, "supports_saved_managed_openrouter_streams", False) is not True
+                or getattr(active, "requires_explicit_managed_quote", False) is not True):
+            raise UnsettledTurn("contract_changed", "This route cannot save a managed OpenRouter tool stream")
+        if reactive and getattr(client, "supports_managed_openrouter_context_recovery", False) is not True:
+            raise UnsettledTurn("context_recovery_unavailable", "This llmcore build lacks managed OpenRouter context recovery")
+        destination = client.preview_chat_destination(target)
+        if not destination.revision or destination.instance != instance or destination.model != model:
+            raise UnsettledTurn("contract_changed", "Managed OpenRouter requires its configured native destination")
+        if pinned := receipts.managed_budget_route:
+            if ((pinned.instance, pinned.model, pinned.destination_revision) != (instance, model, destination.revision)
+                    or pinned.openrouter_quote["output_limit"] != guard.output_limit
+                    or (effort is not None and effort != pinned.openrouter_quote.get("reasoning_effort"))):
+                raise UnsettledTurn("contract_changed", "The managed OpenRouter budget route changed")
+            return guard, pinned
+        quote = await prepare_managed_coding_quote(active, model, guard.output_limit, effort)
+        route = MemberRoute(worker_grant(instance, model, effort), destination.provider, instance, destination.revision,
+                            openrouter_quote=quote.record())
+        if receipts.opened and not (receipts.interactive or receipts.headless_context):
+            await receipts.add("turn.managed_route_admitted", "", budget_route=route.record())
+        return guard, route
+    selected = client.preview_chat_target(
+        target,
+        guarded_output_tokens=guard.output_limit, guarded_stream=True,
+    )
+    if not selected.instance:
+        raise UnsettledTurn("contract_changed", "The budgeted model has no configured instance")
+    revision = None
+    if reactive:
+        from llmcore.exceptions import LLMCoreError
+
+        from wairu.sessions.reactive_compaction import require_reactive_context
+
+        require_reactive_context(client, guarded=True)
+        try:
+            client.preview_context_retry_target(selected.spec(), guarded=True)
+            revision = client.preview_chat_destination(selected.spec()).revision
+        except (LLMCoreError, ValueError) as exc:
+            raise UnsettledTurn("context_recovery_unavailable", "The budgeted route cannot recover guarded context") from exc
+        if not revision:
+            raise UnsettledTurn("context_recovery_unavailable", "The budgeted context retry requires a pinned destination")
+    return guard, MemberRoute(f"{selected.instance}/{selected.model}", selected.provider, selected.instance, revision)
+
+
+def coding_charge_options(turn, spend) -> dict:
+    if route := turn.managed_budget_route:
+        return managed_charge_options(route, spend)
+    return {"quote": turn.pool.quote(spend) if turn.pool else None}
+
+
+def managed_charge_options(route, spend) -> dict:
+    return {"quote": route.openrouter_quote, "generation_sha256": spend["generation_sha256"],
+            "reported_fee_usd": spend["reported_fee_usd"]}
+
+
+def valid_managed_charge_fields(spend) -> bool:
+    generation, fee = spend.get("generation_sha256"), spend.get("reported_fee_usd")
+    return bool(
+        isinstance(generation, str) and re.fullmatch(r"[a-f0-9]{64}", generation)
+        and isinstance(fee, str) and re.fullmatch(r"(0|[1-9][0-9]{0,23})(\.[0-9]{0,23}[1-9])?", fee)
+    )
+
+
+def check_coding_throttle_hold(db, turn, attempt: str) -> None:
+    """Check the original managed rejection before admitting its separate retry."""
+    ledger = BudgetLedger(turn.journal, turn.workspace)
+    charge = ledger._dispatched_attempt(db, turn.budget_id, turn.budget_owner, attempt)
+    route = turn.managed_budget_route
+    if route is None or json.loads(charge["quote"]) != route.openrouter_quote:
+        raise ValueError("The original OpenRouter throttle hold changed")
+    record = json.loads(charge["receipt"] or "{}")
+    if not isinstance(record, dict):
+        raise ValueError("The original OpenRouter throttle hold changed")
+    if charge["state"] == "unknown" and charge["amount"] is None and record == {"usage": None, "model": None}:
+        return  # Legacy holds and providers that supplied no lookup ID.
+    generation = record.get("openrouter_generation_sha256")
+    if (record.get("openrouter_rejection_status") != 429
+            or record.get("charge_basis") != route.openrouter_quote["charge_basis"]
+            or not isinstance(generation, str) or re.fullmatch(r"[a-f0-9]{64}", generation) is None):
+        raise ValueError("The original OpenRouter throttle hold changed")
+    if charge["state"] == "unknown" and charge["amount"] is None and record.get("usage") is None and record.get("model") is None:
+        return
+    if (charge["state"] == "settled" and charge["amount"] is not None
+            and record.get("model") == route.openrouter_quote["model"]
+            and record.get("billed_model") == route.openrouter_quote.get("canonical_model")
+            and valid_managed_charge_fields({"generation_sha256": generation, "reported_fee_usd": record.get("reported_fee_usd")})):
+        return
+    raise ValueError("The original OpenRouter throttle hold changed")
+
+
+async def guarded_turn_schedule(
+    client: Any, receipts: CodingReceipts, route: MemberRoute | CodingPool,
+) -> MemberSchedule | None:
+    """Queue constrained attempts while the recorded turn holds its existing lease."""
+    from wairu.sessions.coding_pool import CodingPool
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.swarm_scheduling import RouteScheduler, bind_turn_schedule
+
+    scheduler = RouteScheduler(receipts.journal, receipts.workspace)
+    targets = (
+        [(offer["instance"], offer["model"]) for offer in route.offers]
+        if isinstance(route, CodingPool) else [(route.instance, route.model)]
+    )
+    scheduled = await asyncio.to_thread(lambda: any(scheduler.has_configured_limits(target) for target in targets))
+    if scheduled:
+        try:
+            require_guarded_chat(client, stream=True, scheduled=True)
+        except ValueError as exc:
+            raise UnsettledTurn("contract_changed", str(exc)) from exc
+    return await bind_turn_schedule(scheduler, receipts, scheduled=scheduled)
+
+
+class BudgetLedger:
+    def __init__(
+        self, journal: SessionJournal, workspace: str, *, owner_limit: tuple[str, int] | None = None,
+    ) -> None:
+        if owner_limit is not None:
+            prefix, cap = owner_limit
+            if not prefix or type(cap) is not int or not 0 < cap <= _MAX:
+                raise ValueError("Invalid spending limit for this operation")
+        self.journal = journal
+        self.workspace = workspace
+        self.owner_limit = owner_limit
+
+    def create(self, cap: int, output_limit: int, *, accounting_wait_seconds: int = DEFAULT_ACCOUNTING_WAIT_SECONDS,
+               council_output_limit: int | None = None, settlement_wait_seconds: int | None = None) -> str:
+        if (
+            type(cap) is not int
+            or not 0 < cap <= _MAX
+            or type(output_limit) is not int
+            or not 0 < output_limit <= _MAX
+        ):
+            raise ValueError("Invalid spending or output limit")
+        if type(accounting_wait_seconds) is not int or not 0 <= accounting_wait_seconds <= MAX_ACCOUNTING_WAIT_SECONDS:
+            raise ValueError(f"Accounting wait must be an integer from 0 to {MAX_ACCOUNTING_WAIT_SECONDS} seconds")
+        if settlement_wait_seconds is not None and (
+            type(settlement_wait_seconds) is not int or not 0 <= settlement_wait_seconds <= MAX_SETTLEMENT_WAIT_SECONDS
+        ):
+            raise ValueError(f"Settlement wait must be an integer from 0 to {MAX_SETTLEMENT_WAIT_SECONDS} seconds")
+        self._validate_council_output(council_output_limit)
+        budget = uuid.uuid4().hex
+        with self.journal.transaction(write=True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS budgets (
+                id TEXT PRIMARY KEY, workspace TEXT NOT NULL, cap INTEGER NOT NULL, output_limit INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS spend_attempts (
+                budget TEXT NOT NULL REFERENCES budgets(id), attempt TEXT NOT NULL, owner TEXT NOT NULL,
+                quote TEXT NOT NULL, ceiling INTEGER NOT NULL, state TEXT NOT NULL, receipt TEXT, amount TEXT,
+                PRIMARY KEY(budget, attempt))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS budget_native_accounting (
+                budget TEXT PRIMARY KEY REFERENCES budgets(id), wait_seconds INTEGER NOT NULL)""")
+            db.execute(
+                "INSERT INTO budgets VALUES (?, ?, ?, ?)",
+                (budget, self.workspace, cap, output_limit),
+            )
+            db.execute("INSERT INTO budget_native_accounting VALUES (?, ?)", (budget, accounting_wait_seconds))
+            if settlement_wait_seconds:
+                db.execute("""CREATE TABLE IF NOT EXISTS budget_settlement_waits (
+                    budget TEXT PRIMARY KEY REFERENCES budgets(id), wait_seconds INTEGER NOT NULL)""")
+                db.execute("INSERT INTO budget_settlement_waits VALUES (?, ?)", (budget, settlement_wait_seconds))
+            if council_output_limit is not None:
+                self._set_council_output(db, budget, council_output_limit)
+        return budget
+
+    @staticmethod
+    def _validate_council_output(limit):
+        if limit is not None and (type(limit) is not int or not 0 < limit <= _MAX):
+            raise ValueError("The Council output-token limit must be a positive integer")
+
+    @staticmethod
+    def _set_council_output(db, budget, limit):
+        db.execute("""CREATE TABLE IF NOT EXISTS budget_council_limits (
+            budget TEXT PRIMARY KEY REFERENCES budgets(id), output_limit INTEGER NOT NULL)""")
+        db.execute("""INSERT INTO budget_council_limits VALUES (?,?)
+            ON CONFLICT(budget) DO UPDATE SET output_limit=excluded.output_limit""", (budget, limit))
+
+    @staticmethod
+    def _council_output(db, budget):
+        if _has_table(db, "budget_council_limits"):
+            row = db.execute("SELECT output_limit FROM budget_council_limits WHERE budget=?", (budget,)).fetchone()
+            if row is not None:
+                return row["output_limit"]
+        return None
+
+    @staticmethod
+    def _settlement_wait(db, budget):
+        if not _has_table(db, "budget_settlement_waits"):
+            return None
+        row = db.execute("SELECT wait_seconds FROM budget_settlement_waits WHERE budget=?", (budget,)).fetchone()
+        return row["wait_seconds"] if row is not None else None
+
+    def _limit_change(self, db, budget, command, kind, body):
+        stream = _budget_changes_stream(budget)
+        head = db.execute("SELECT tail FROM streams WHERE id=?", (stream,)).fetchone()
+        self.journal.append_in_transaction(
+            db, stream=stream, workspace=self.workspace, parent=budget, category=_BUDGET_CHANGES,
+            expected_tail=head["tail"] if head else 0, command=command, kind=kind, body=body,
+        )
+
+    def extend(self, budget: str, cap: int | None = None, *, council_output_limit: int | None = None) -> dict:
+        """Raise an authorized ceiling while retaining the original attempt receipts."""
+        if cap is not None and (type(cap) is not int or not 0 < cap <= _MAX):
+            raise ValueError("Invalid spending limit")
+        if cap is None and council_output_limit is None:
+            raise ValueError("Set a new USD or Council output-token ceiling")
+        self._validate_council_output(council_output_limit)
+        if self.owner_limit is not None:
+            raise ValueError("An operation-scoped ledger cannot extend a workspace budget")
+        with self.journal.transaction(write=True) as db:
+            row = self._budget(db, budget)
+            current = row["cap"]
+            council = self._council_output(db, budget) or row["output_limit"]
+            if cap is not None and cap < current:
+                raise ValueError(f"The new total must be at least the current limit of {format_usd(current)}")
+            if council_output_limit is not None and council_output_limit < council:
+                raise ValueError(f"The new Council cap must be at least its current limit of {council:,} tokens")
+            if cap is not None and cap > current:
+                self._limit_change(db, budget, f"extend/{cap}", "budget.extended",
+                                   {"previous_limit": current, "limit": cap})
+                db.execute("UPDATE budgets SET cap=? WHERE id=? AND workspace=?", (cap, budget, self.workspace))
+            if council_output_limit is not None and council_output_limit > council:
+                self._limit_change(db, budget, f"council-output/{council_output_limit}", "budget.council_output_extended",
+                                   {"workload": "council", "previous_output_token_limit": council,
+                                    "output_token_limit": council_output_limit})
+                self._set_council_output(db, budget, council_output_limit)
+            return self.status_in(db, budget, changes=True)
+
+    def _output_limit(self, db, row, owner):
+        if owner.startswith("council/") and (limit := self._council_output(db, row["id"])) is not None:
+            return limit
+        return row["output_limit"]
+
+    def _budget(self, db, budget):
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='budgets'"
+        ).fetchone():
+            row = db.execute(
+                "SELECT * FROM budgets WHERE id=? AND workspace=?", (budget, self.workspace)
+            ).fetchone()
+            if row:
+                return row
+        raise ValueError("Unknown budget in this workspace")
+
+    @staticmethod
+    def _accounting_wait(db, budget):
+        if _has_table(db, "budget_native_accounting"):
+            row = db.execute("SELECT wait_seconds FROM budget_native_accounting WHERE budget=?", (budget,)).fetchone()
+            if row is not None:
+                return row["wait_seconds"]
+        return LEGACY_ACCOUNTING_WAIT_SECONDS
+
+    @staticmethod
+    def _totals(db, budget, owner_prefix=None, *, owner=None):
+        totals = _SpendTotals()
+        query = "SELECT state, ceiling, amount FROM spend_attempts WHERE budget=?"
+        params = (budget,)
+        if owner is not None:
+            query += " AND owner=?"
+            params += (owner,)
+        elif owner_prefix is not None:
+            query += " AND substr(owner,1,?)=?"
+            params += (len(owner_prefix), owner_prefix)
+        for state, ceiling, amount in db.execute(query, params):
+            totals.add(state, ceiling, amount)
+        return totals
+
+    def status(
+        self, budget: str, *, attempts: bool = False, owner_prefix: str | None = None, by_workload: bool = False,
+        by_route: bool = False, changes: bool = False,
+    ) -> dict:
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            return self.status_in(db, budget, attempts=attempts, owner_prefix=owner_prefix, by_workload=by_workload,
+                                  by_route=by_route, changes=changes)
+
+    def status_in(
+        self, db, budget: str, *, attempts: bool = False, owner_prefix: str | None = None, by_workload: bool = False,
+        by_route: bool = False, changes: bool = False,
+    ) -> dict:
+        """Read the shared balance and optionally project operation-scoped attempt receipts."""
+        row = self._budget(db, budget)
+        summary = self._balance(db, row, by_workload=by_workload, by_route=by_route)
+        if changes:
+            stream = _budget_changes_stream(budget)
+            history = db.execute("""
+                SELECT e.seq, e.at, e.body FROM streams s JOIN events e ON e.stream=s.id
+                WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=?
+                  AND e.kind IN ('budget.extended','budget.council_output_extended')
+                ORDER BY e.seq
+            """, (stream, self.workspace, _BUDGET_CHANGES, budget))
+            summary["changes"] = [{"seq": event["seq"], "at": event["at"], **json.loads(event["body"])} for event in history]
+        if attempts:
+            query = "SELECT * FROM spend_attempts WHERE budget=?"
+            params = (budget,)
+            if owner_prefix is not None:
+                query += " AND substr(owner,1,?)=?"
+                params += (len(owner_prefix), owner_prefix)
+            records = [_attempt_record(row) for row in db.execute(query + " ORDER BY rowid", params)]
+            saved = set()
+            for table in ("openrouter_council_completions", "openrouter_native_completions", "council_verified_text_replies"):
+                if _has_table(db, table):
+                    saved.update(row["attempt"] for row in db.execute(f"SELECT attempt FROM {table} WHERE budget=?", (budget,)))
+            for record in records:
+                if record["id"] in saved and record["state"] in {"started", "unknown", "settled"}:
+                    record["completion_saved"] = True
+            summary["attempts"] = records
+        return summary
+
+    def list_balances(self, *, limit: int | None = None) -> list[dict]:
+        """Read this workspace's budgets and available balances from one snapshot."""
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budgets'").fetchone():
+                    rows = db.execute(
+                        "SELECT * FROM budgets WHERE workspace=? ORDER BY rowid DESC LIMIT ?",
+                        (self.workspace, -1 if limit is None else limit),
+                    )
+                    return [self._balance(db, row) for row in rows]
+        except (FileNotFoundError, UninitializedJournal):
+            pass
+        return []
+
+    def budget_refs(self, prefix: str) -> list[tuple[str, int]]:
+        """Complete recent budget IDs and their caps without reading attempt data."""
+        try:
+            with self.journal.transaction() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budgets'").fetchone():
+                    rows = db.execute(
+                        """SELECT id,cap FROM budgets WHERE workspace=? AND substr(id,1,length(?))=?
+                           ORDER BY rowid DESC LIMIT 20""",
+                        (self.workspace, prefix, prefix),
+                    )
+                    return [(row["id"], row["cap"]) for row in rows]
+        except (FileNotFoundError, UninitializedJournal):
+            pass
+        return []
+
+    @staticmethod
+    def _breakdown_totals(db, budget, *, by_workload, by_route):
+        totals = _SpendTotals()
+        workloads = {}
+        routes = {}
+        extra_columns = ",quote,receipt" if by_route else ""
+        for row in db.execute(f"SELECT owner,state,ceiling,amount{extra_columns} FROM spend_attempts WHERE budget=?",
+                              (budget,)):
+            owner, state, ceiling, amount = row[:4]
+            totals.add(state, ceiling, amount)
+            if by_workload:
+                kind, separator, _ = owner.partition("/")
+                if owner.startswith("btw-"):
+                    kind = "btw"
+                elif not separator or kind not in SPEND_WORKLOAD_LABELS:
+                    kind = "other"
+                if kind not in workloads:
+                    workloads[kind] = _SpendTotals()
+                workloads[kind].add(state, ceiling, amount)
+            if by_route:
+                quote = json.loads(row["quote"])
+                key = quote.get("provider"), quote.get("configured_instance"), quote.get("model")
+                if key not in routes:
+                    routes[key] = _RouteSpendTotals()
+                routes[key].add_attempt(state, ceiling, amount, row["receipt"])
+        breakdown = {}
+        if by_workload:
+            breakdown["workloads"] = {
+                kind: {"attempts": subtotal.attempts, **subtotal.report()}
+                for kind in SPEND_WORKLOAD_LABELS if (subtotal := workloads.get(kind)) is not None
+            }
+        if by_route:
+            breakdown["routes"] = sorted(
+                (subtotal.record(*route) for route, subtotal in routes.items()),
+                key=lambda row: (-(row["settled"] + row["held"]), row["provider"] or "",
+                                 row["configured_instance"] or "", row["model"] or ""),
+            )
+        return totals, breakdown
+
+    def _balance(self, db, row, *, by_workload=False, by_route=False):
+        if by_workload or by_route:
+            totals, breakdown = self._breakdown_totals(db, row["id"], by_workload=by_workload, by_route=by_route)
+        else:
+            totals, breakdown = self._totals(db, row["id"]), {}
+        council = self._council_output(db, row["id"])
+        settlement_wait = self._settlement_wait(db, row["id"])
+        return {
+            "budget_id": row["id"],
+            "unit": "nanoUSD",
+            "limit": row["cap"],
+            **totals.report(),
+            "available": 0 if totals.quote_breached else max(0, row["cap"] - totals.held - totals.settled),
+            "output_token_limit": row["output_limit"],
+            **({"council_output_token_limit": council} if council is not None else {}),
+            "accounting_wait_seconds": self._accounting_wait(db, row["id"]),
+            **({"settlement_wait_seconds": settlement_wait} if settlement_wait is not None else {}),
+            **breakdown,
+        }
+
+    def recovery_balance_in(self, db, budget, owner):
+        """Summarize one turn's holds and the available workspace balance."""
+        summary = self.status_in(db, budget)
+        turn = self._totals(db, budget, owner=owner)
+        return {
+            "available": summary["available"], "quote_breached": summary["quote_breached"],
+            "settled": turn.settled, "held": turn.held, "holds": turn.holds,
+        }
+
+    def has_unconfirmed(self, budget, owner):
+        with self.journal.transaction() as db:
+            return db.execute(
+                "SELECT 1 FROM spend_attempts WHERE budget=? AND owner=? AND state IN ('started','unknown') LIMIT 1",
+                (budget, owner),
+            ).fetchone() is not None
+
+    def coding_usage(self, parent: str) -> dict | None:
+        """Read coding attempts joined to the opening of this conversation's guarded turns."""
+        totals, turns, budgets = _SpendTotals(), set(), {}
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='spend_attempts'").fetchone() is None:
+                    return None
+                # Visit each budget's attempts once, then resolve each owner by the stream primary key.
+                for turn, budget, state, ceiling, amount in db.execute(
+                    """SELECT s.id,b.id,a.state,a.ceiling,a.amount FROM budgets b
+                       CROSS JOIN spend_attempts a ON a.budget=b.id AND substr(a.owner,1,7)='coding/'
+                       CROSS JOIN streams s ON s.id=substr(a.owner,8) AND s.workspace=b.workspace
+                       CROSS JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='turn.opened'
+                         AND b.id=json_extract(e.body,'$.budget_id')
+                       WHERE b.workspace=? AND s.category='coding' AND s.parent=?""",
+                    (self.workspace, parent),
+                ):
+                    turns.add(turn)
+                    if budget not in budgets:
+                        budgets[budget] = _SpendTotals()
+                    budgets[budget].add(state, ceiling, amount)
+                    totals.add(state, ceiling, amount)
+        except (FileNotFoundError, UninitializedJournal):
+            return None
+        if not turns:
+            return None
+        return {"turns": len(turns), "attempts": totals.attempts, **totals.report(),
+                "budgets": {budget: subtotal.report() for budget, subtotal in sorted(budgets.items())}}
+
+    def bind(
+        self, budget: str, owner: str, *, attempt_limit: int | None = None,
+        check_admission: Callable[[sqlite3.Connection], None] | None = None,
+        output_limit: int | None = None,
+    ) -> BudgetGuard:
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            output = self._output_limit(db, self._budget(db, budget), owner)
+            wait = self._accounting_wait(db, budget)
+            settlement_wait = self._settlement_wait(db, budget)
+        if output_limit is not None and (type(output_limit) is not int or not 0 < output_limit <= output):
+            raise ValueError("The recorded output-token cap exceeds the budget's current limit")
+        return BudgetGuard(self, budget, owner, output if output_limit is None else output_limit,
+                           attempt_limit=attempt_limit, check_admission=check_admission,
+                           accounting_wait_seconds=wait, settlement_wait_seconds=settlement_wait)
+
+    def attempt_state(self, budget: str, owner: str, attempt: str) -> str | None:
+        """Read one admission from a consistent workspace budget snapshot."""
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            return self.attempt_state_in(db, budget, owner, attempt)
+
+    def attempt_state_in(self, db, budget: str, owner: str, attempt: str) -> str | None:
+        self._budget(db, budget)
+        row = db.execute(
+            "SELECT owner,state FROM spend_attempts WHERE budget=? AND attempt=?", (budget, attempt),
+        ).fetchone()
+        if row is not None and row["owner"] != owner:
+            raise ValueError("The spending attempt belongs to another operation")
+        return row["state"] if row is not None else None
+
+    def has_admission(self, db, budget: str, attempts: list[str]) -> bool:
+        """Check exact charge IDs under the caller's read or write transaction."""
+        self._budget(db, budget)
+        placeholders = ",".join("?" for _ in attempts)
+        return db.execute(
+            f"SELECT 1 FROM spend_attempts WHERE budget=? AND attempt IN ({placeholders}) LIMIT 1",
+            (budget, *attempts),
+        ).fetchone() is not None
+
+    def has_owner_attempts(self, db, budget: str, owner_prefix: str) -> bool:
+        """Check for any prior attempt within the caller's transaction."""
+        self._budget(db, budget)
+        return db.execute(
+            "SELECT 1 FROM spend_attempts WHERE budget=? AND substr(owner,1,?)=? LIMIT 1",
+            (budget, len(owner_prefix), owner_prefix),
+        ).fetchone() is not None
+
+    def reserve(self, budget, owner, attempt, quote, *, dispatch=False, check_admission=None):
+        ceiling = quote.ceiling_nusd
+        if type(ceiling) is not int or not 0 <= ceiling <= _MAX:
+            raise ValueError("Invalid USD reservation")
+        if hasattr(quote, "charge_basis"):
+            from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+            if (not isinstance(quote, OpenRouterTextQuote) or not quote.configured_instance
+                    or quote.provider != "openrouter" or not quote.endpoint or not quote.serving_provider):
+                raise ValueError("A managed OpenRouter attempt requires a quote with a configured instance")
+            fields = quote.record()
+        else:
+            fields = asdict(quote)
+        if fields.get("configured_instance") is None:
+            fields.pop("configured_instance", None)
+        encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+        if self.owner_limit is not None and not owner.startswith(self.owner_limit[0]):
+            raise ValueError("Spending attempt falls outside this operation")
+        with self.journal.transaction(write=True) as db:
+            if check_admission is not None:
+                check_admission(db)
+            row = self._budget(db, budget)
+            previous = db.execute(
+                "SELECT * FROM spend_attempts WHERE budget=? AND attempt=?", (budget, attempt)
+            ).fetchone()
+            if previous:
+                if (
+                    not dispatch
+                    and previous["state"] == "reserved"
+                    and (previous["owner"], previous["quote"]) == (owner, encoded)
+                ):
+                    return
+                raise ValueError("Attempt already admitted or changed")
+            _require_reservation_funds("Shared budget", row["cap"], self._totals(db, budget), ceiling)
+            if self.owner_limit is not None:
+                prefix, cap = self.owner_limit
+                _require_reservation_funds("Workflow item budget", cap, self._totals(db, budget, prefix), ceiling)
+            if quote.output_limit > self._output_limit(db, row, owner):
+                raise ValueError("Attempt exceeds the budget's output-token cap")
+            state = "started" if dispatch else "reserved"
+            db.execute(
+                "INSERT INTO spend_attempts VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+                (budget, attempt, owner, encoded, ceiling, state),
+            )
+
+    def transition_reserved(self, budget, owner, attempt, *, release: bool):
+        with self.journal.transaction(write=True) as db:
+            self._budget(db, budget)
+            destination = "released" if release else "started"
+            updated = db.execute(
+                "UPDATE spend_attempts SET state=? WHERE budget=? AND attempt=? AND owner=? AND state='reserved'",
+                (destination, budget, attempt, owner),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("Only an unstarted reservation can be dispatched or released")
+
+    def _dispatched_attempt(self, db, budget, owner, attempt):
+        self._budget(db, budget)
+        row = db.execute(
+            "SELECT * FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
+            (budget, attempt, owner),
+        ).fetchone()
+        if not row or row["state"] in {"reserved", "released"}:
+            raise ValueError("No dispatched attempt for this owner")
+        return row
+
+    def bind_openrouter_generation(self, budget, owner, attempt, generation_id):
+        """Persist the exact completion generation before reading its account charge."""
+        generation, _ = self._bind_openrouter_generation(budget, owner, attempt, generation_id)
+        return generation
+
+    def bind_openrouter_rejection(self, budget, owner, attempt, generation_id, status_code):
+        """Bind the lookup ID of a failed generation without staging a reply."""
+        if type(status_code) is not int or not 400 <= status_code <= 599:
+            raise ValueError("OpenRouter rejection requires a failure status")
+        self._bind_openrouter_generation(budget, owner, attempt, generation_id, rejection_status=status_code)
+
+    def stage_openrouter_completion(self, budget, owner, attempt, generation_id, response, reported_model,
+                                    destination_revision, *, finish_reason=None):
+        """Bind a verified text completion to its original request before accounting."""
+        completion = {"response": response, "reported_model": reported_model, "destination_revision": destination_revision}
+        if finish_reason is not None:
+            if finish_reason not in ("stop", "length"):
+                raise ValueError("Unsupported OpenRouter text finish reason")
+            completion["finish_reason"] = finish_reason
+        return self._bind_openrouter_generation(budget, owner, attempt, generation_id, completion=completion)
+
+    def stage_openrouter_native_completion(self, budget, owner, attempt, generation_id, pending):
+        """Atomically bind a terminal native reply and its accounting lookup."""
+        return self._bind_openrouter_generation(
+            budget, owner, attempt, generation_id, native_completion=pending,
+        )
+
+    def _bind_openrouter_generation(self, budget, owner, attempt, generation_id, *, completion=None,
+                                    native_completion=None, rejection_status=None):
+        from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING, generation_fingerprint
+
+        generation = generation_fingerprint(generation_id)
+        staged = False
+        with self.journal.transaction(write=True) as db:
+            row = self._dispatched_attempt(db, budget, owner, attempt)
+            quote = json.loads(row["quote"])
+            if quote.get("charge_basis") != OPENROUTER_MANAGED_BILLING:
+                raise ValueError("This attempt has no OpenRouter managed charge quote")
+            saved = json.loads(row["receipt"] or "{}")
+            known = saved.get("openrouter_generation_sha256")
+            if known != generation and (known or row["state"] in {"settled", "overrun"}):
+                raise ValueError("The attempt has a different recorded generation")
+            if known and rejection_status is not None and saved.get("openrouter_rejection_status") != rejection_status:
+                raise ValueError("The attempt already has a different OpenRouter outcome")
+            if "openrouter_rejection_status" in saved and (completion is not None or native_completion is not None):
+                raise ValueError("An OpenRouter rejection cannot stage a reply")
+            if known is None:
+                db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS spend_openrouter_generations
+                    ON spend_attempts(json_extract(receipt, '$.openrouter_generation_sha256'))
+                    WHERE json_extract(receipt, '$.openrouter_generation_sha256') IS NOT NULL""")
+                record = {"usage": None, "model": None, "charge_basis": OPENROUTER_MANAGED_BILLING,
+                          "openrouter_generation_sha256": generation}
+                if rejection_status is not None:
+                    record["openrouter_rejection_status"] = rejection_status
+                try:
+                    db.execute("UPDATE spend_attempts SET state='unknown', receipt=? WHERE budget=? AND attempt=?",
+                               (json.dumps(record, sort_keys=True, separators=(",", ":")), budget, attempt))
+                except sqlite3.IntegrityError:
+                    raise ValueError("The OpenRouter generation belongs to another spending attempt") from None
+            if row["state"] in {"started", "unknown"} and self.journal.path.stat().st_mode & 0o077 == 0:
+                # Keep the lookup ID outside public attempt receipts and only while accounting is pending.
+                db.execute("""CREATE TABLE IF NOT EXISTS openrouter_pending_charges (
+                    budget TEXT NOT NULL, attempt TEXT NOT NULL, generation_id TEXT NOT NULL,
+                    PRIMARY KEY(budget, attempt),
+                    FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
+                db.execute("""INSERT INTO openrouter_pending_charges VALUES (?, ?, ?)
+                    ON CONFLICT(budget, attempt) DO NOTHING""", (budget, attempt, generation_id))
+                if completion is not None:
+                    staged = self._stage_managed_text_completion(db, budget, owner, attempt, generation, completion)
+                elif native_completion is not None:
+                    staged = self._stage_openrouter_native(db, row, generation, native_completion)
+        return generation, staged
+
+    @staticmethod
+    def _stage_openrouter_native(db, attempt_row, generation, pending):
+        key = attempt_row["attempt"]
+        quote = json.loads(attempt_row["quote"])
+        if (pending.get("version") != 1 or pending.get("generation") != generation or pending.get("key") != key
+                or pending.get("quote") != quote or quote.get("local_tools") is not True):
+            raise ValueError("The pending native reply differs from its managed spending attempt")
+        encoded = json.dumps(pending, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(encoded) > 2 * 1024 * 1024:
+            return False
+        budget, owner = attempt_row["budget"], attempt_row["owner"]
+        fingerprint = contract_digest([budget, owner, key, pending])
+        db.execute("""CREATE TABLE IF NOT EXISTS openrouter_native_completions (
+            budget TEXT NOT NULL, attempt TEXT NOT NULL, draft TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY(budget, attempt),
+            FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
+        db.execute("INSERT INTO openrouter_native_completions VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+                   (budget, key, encoded, fingerprint))
+        row = db.execute(
+            "SELECT digest FROM openrouter_native_completions WHERE budget=? AND attempt=?", (budget, key),
+        ).fetchone()
+        if row["digest"] != fingerprint:
+            raise ValueError("The attempt already has a different pending native reply")
+        return True
+
+    def read_openrouter_native_completion(self, budget, owner, key):
+        """Read the unpublished reply and its scoped accounting state in one snapshot."""
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self._budget(db, budget)
+            if not _has_table(db, "openrouter_native_completions"):
+                return None
+            row = db.execute("""SELECT p.draft,p.digest,a.receipt,a.quote,a.state,g.generation_id
+                FROM openrouter_native_completions p JOIN spend_attempts a USING (budget,attempt)
+                LEFT JOIN openrouter_pending_charges g USING (budget,attempt)
+                WHERE p.budget=? AND p.attempt=? AND a.owner=?""", (budget, key, owner)).fetchone()
+            if row is None:
+                return None
+            pending = json.loads(row["draft"])
+            receipt = json.loads(row["receipt"])
+            if (contract_digest([budget, owner, key, pending]) != row["digest"]
+                    or pending.get("generation") != receipt.get("openrouter_generation_sha256")
+                    or pending.get("quote") != json.loads(row["quote"])):
+                raise ValueError("The pending native reply no longer matches its bound generation")
+            if "openrouter_cancelled" in receipt:
+                return None
+            if row["state"] == "settled":
+                return pending, None, receipt
+            if row["state"] != "unknown" or not row["generation_id"]:
+                raise ValueError("The pending native reply has no eligible accounting receipt")
+            return pending, row["generation_id"], None
+
+    def discard_openrouter_native_completion(self, budget, owner, key):
+        with self.journal.transaction(write=True) as db:
+            self._budget(db, budget)
+            if _has_table(db, "openrouter_native_completions"):
+                db.execute("""DELETE FROM openrouter_native_completions WHERE budget=? AND attempt=?
+                    AND EXISTS (SELECT 1 FROM spend_attempts WHERE budget=? AND attempt=? AND owner=? AND state='settled')""",
+                    (budget, key, budget, key, owner))
+
+    def openrouter_native_completion_state_in(self, db, budget, owner, key):
+        """Read the accounting state of a private native reply without opening its payload."""
+        if _has_table(db, "openrouter_native_completions"):
+            row = db.execute("""SELECT a.state FROM openrouter_native_completions p
+                JOIN spend_attempts a USING (budget,attempt) JOIN budgets b ON b.id=p.budget
+                WHERE b.workspace=? AND p.budget=? AND p.attempt=? AND a.owner=?
+                AND json_type(a.receipt, '$.openrouter_cancelled') IS NULL""",
+                (self.workspace, budget, key, owner)).fetchone()
+            if row is not None:
+                return row["state"]
+        return None
+
+    def openrouter_native_request_state_in(self, db, budget, owner, turn, attempt_at):
+        """Locate the charge for an admitted native request without reading its reply."""
+        attempt = db.execute("""SELECT json_extract(body,'$.completion.key') AS completion_key
+            FROM events WHERE stream=? AND seq=? AND kind='attempt.started'
+            AND json_extract(body,'$.completion.spend')=1""", (turn, attempt_at)).fetchone()
+        if attempt is not None and isinstance(key := attempt["completion_key"], str):
+            return self.openrouter_native_completion_state_in(db, budget, owner, key)
+        return None
+
+    def _stage_managed_text_completion(self, db, budget, owner, attempt, generation, completion) -> bool:
+        parts = owner.split("/", 2)
+        if len(parts) != 3 or len(completion["response"].encode(errors="surrogatepass")) > 256 * 1024:
+            return False
+        kind, stream, request = parts
+        if kind == "council":
+            fence = db.execute(
+                """SELECT kind FROM events WHERE stream=? AND kind IN ('owner.paused','owner.pause_resolved')
+                ORDER BY seq DESC LIMIT 1""", (stream,),
+            ).fetchone()
+            if fence is not None and fence["kind"] == "owner.paused":
+                return False
+            opening = db.execute(
+                """SELECT e.seq FROM events e JOIN streams s ON s.id=e.stream
+                WHERE e.stream=? AND s.workspace=? AND s.category='council'
+                AND e.kind IN ('seat.started','seat.phase_started','facilitator.started')
+                AND json_extract(e.body,'$.budget_owner')=?
+                ORDER BY e.seq DESC LIMIT 1""", (stream, self.workspace, owner),
+            ).fetchone()
+        elif kind == "participant":
+            parent, phase_marker, ordinal = request.partition("/phase/")
+            if phase_marker:
+                ordinal = ordinal.removesuffix("/")
+                command, event_kind = f"phase/{parent}/{ordinal}/started", "participant.phase_started"
+            else:
+                command, event_kind = request, "participant.asked"
+            opening = db.execute(
+                """SELECT e.seq FROM events e JOIN streams s ON s.id=e.stream
+                WHERE e.stream=? AND s.workspace=? AND s.category='conversation-participants'
+                AND e.kind=? AND e.command=?
+                AND json_extract(e.body,'$.budget_owner')=?
+                AND NOT EXISTS (SELECT 1 FROM events f WHERE f.stream=e.stream AND f.command IN (
+                    'reply/' || ?, 'leave/' || json_extract(e.body,'$.membership_id')))""",
+                (stream, self.workspace, event_kind, command, owner, parent),
+            ).fetchone()
+        else:
+            return False
+        if opening is None:
+            return False
+        encoded = json.dumps(completion, separators=(",", ":"), sort_keys=True)
+        digest = contract_digest([generation, opening["seq"], completion])
+        db.execute("""CREATE TABLE IF NOT EXISTS openrouter_council_completions (
+            budget TEXT NOT NULL, attempt TEXT NOT NULL, start_seq INTEGER NOT NULL,
+            completion TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY(budget, attempt),
+            FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
+        saved = db.execute(
+            "SELECT start_seq,digest FROM openrouter_council_completions WHERE budget=? AND attempt=?",
+            (budget, attempt),
+        ).fetchone()
+        if saved is None:
+            db.execute("INSERT INTO openrouter_council_completions VALUES (?,?,?,?,?)",
+                       (budget, attempt, opening["seq"], encoded, digest))
+        elif (saved["start_seq"], saved["digest"]) != (opening["seq"], digest):
+            raise ValueError("The OpenRouter attempt already has a different saved completion")
+        return True
+
+    def managed_text_completion(self, budget: str, owner: str, start_seq: int) -> tuple[dict, dict] | None:
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self._budget(db, budget)
+            if not _has_table(db, "openrouter_council_completions"):
+                return None
+            rows = db.execute(
+                """SELECT a.*, c.completion, c.digest FROM openrouter_council_completions c
+                JOIN spend_attempts a USING (budget,attempt)
+                WHERE c.budget=? AND a.owner=? AND c.start_seq=? LIMIT 2""",
+                (budget, owner, start_seq),
+            ).fetchall()
+            if len(rows) > 1:
+                raise ValueError("Multiple OpenRouter completions match this request")
+            if rows:
+                attempt = _attempt_record(rows[0])
+                completion = json.loads(rows[0]["completion"])
+                generation = (attempt["receipt"] or {}).get("openrouter_generation_sha256")
+                if generation is None or contract_digest([generation, start_seq, completion]) != rows[0]["digest"]:
+                    raise ValueError("The saved OpenRouter completion no longer matches its generation binding")
+                return attempt, completion
+        return None
+
+    def discard_text_completions(self, db, budget: str, owner: str, *, by_prefix: bool = False) -> None:
+        self._budget(db, budget)
+        expression = "substr(owner,1,?)=?" if by_prefix else "owner=?"
+        params = (len(owner), owner) if by_prefix else (owner,)
+        for table in ("openrouter_council_completions", "council_verified_text_replies"):
+            if not _has_table(db, table):
+                continue
+            db.execute(
+                f"""DELETE FROM {table} WHERE budget=? AND attempt IN (
+                    SELECT attempt FROM spend_attempts WHERE budget=? AND {expression})""", (budget, budget, *params),
+            )
+
+    def openrouter_attempt(self, budget: str, attempt: str) -> tuple[dict, str | None]:
+        """Read a bound managed charge and its private recovery ID from one snapshot."""
+        from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING
+
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self._budget(db, budget)
+            row = db.execute(
+                "SELECT * FROM spend_attempts WHERE budget=? AND attempt=?", (budget, attempt),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Unknown spending attempt in this budget")
+            report = _attempt_record(row)
+            if report["quote"].get("charge_basis") != OPENROUTER_MANAGED_BILLING:
+                raise ValueError("This attempt has no OpenRouter managed charge quote")
+            if not (report["receipt"] or {}).get("openrouter_generation_sha256"):
+                raise ValueError("This attempt has no bound OpenRouter generation")
+            if report["state"] == "unknown" and _has_table(db, "openrouter_pending_charges"):
+                pending = db.execute(
+                    "SELECT generation_id FROM openrouter_pending_charges WHERE budget=? AND attempt=?",
+                    (budget, attempt),
+                ).fetchone()
+                if pending is not None:
+                    return report, pending["generation_id"]
+            return report, None
+
+    def finish(self, budget, owner, attempt, usage, model, *, charge=None, write_timeout=None, allow_cancelled=False):
+        with self.journal.transaction(write=True, timeout=write_timeout) as db:
+            row = self._dispatched_attempt(db, budget, owner, attempt)
+            q = json.loads(row["quote"])
+            record, amount = {"usage": usage, "model": model}, None
+            if "charge_basis" in q or charge is not None:
+                from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING, managed_charge_receipt
+
+                if q.get("charge_basis") != OPENROUTER_MANAGED_BILLING or usage is not None or model is not None:
+                    raise ValueError("A managed OpenRouter attempt requires its verified charge")
+                saved = json.loads(row["receipt"] or "{}")
+                generation = saved.get("openrouter_generation_sha256")
+                if charge is not None:
+                    if not generation:
+                        raise ValueError("No OpenRouter generation is bound to this attempt")
+                    record, amount = managed_charge_receipt(
+                        q, generation, charge, **({"allow_cancelled": True} if allow_cancelled else {}),
+                    )
+                elif row["state"] in {"settled", "overrun"}:
+                    return
+                elif generation:
+                    record.update(charge_basis=OPENROUTER_MANAGED_BILLING, openrouter_generation_sha256=generation)
+                if "openrouter_rejection_status" in saved:
+                    record["openrouter_rejection_status"] = saved["openrouter_rejection_status"]
+            elif usage is not None:
+                if (
+                    model != q["model"]
+                    or set(usage) != {"prompt_tokens", "completion_tokens"}
+                    or any(type(v) is not int or v < 0 for v in usage.values())
+                ):
+                    raise ValueError("Invalid provider usage receipt")
+                amount = (
+                    usage["prompt_tokens"] * q["input_nusd"]
+                    + usage["completion_tokens"] * q["output_nusd"]
+                )
+            receipt = json.dumps(record, sort_keys=True, separators=(",", ":"))
+            if receipt == row["receipt"]:
+                return
+            if row["state"] in {"settled", "overrun"}:
+                raise ValueError("Conflicting settlement receipt")
+            state = "unknown"
+            if amount is not None:
+                usage = record["usage"]
+                state = ("overrun" if amount > row["ceiling"] or usage["prompt_tokens"] > q["input_limit"]
+                         or usage["completion_tokens"] > q["output_limit"] else "settled")
+            db.execute(
+                "UPDATE spend_attempts SET state=?, receipt=?, amount=? WHERE budget=? AND attempt=?",
+                (state, receipt, str(amount) if amount is not None else None, budget, attempt),
+            )
+            if charge is not None and _has_table(db, "openrouter_pending_charges"):
+                db.execute("DELETE FROM openrouter_pending_charges WHERE budget=? AND attempt=?", (budget, attempt))
+
+
+    def require_settled(self, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None, reported_fee_usd=None):
+        """Verify a saved reply against its scoped, within-quote ledger receipt."""
+        with self.journal.transaction() as db:
+            self.check_settled(db, budget, owner, attempt, model, usage, quote=quote, generation_sha256=generation_sha256,
+                               reported_fee_usd=reported_fee_usd)
+
+    def check_settled(self, db, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None,
+                      reported_fee_usd=None) -> int:
+        """Verify within the caller's transaction and return the settled amount in nanoUSD."""
+        if any(type(count) is not int or count < 0 for count in usage.values()):
+            raise ValueError("Invalid saved provider usage")
+        self._budget(db, budget)
+        row = db.execute(
+            "SELECT state, receipt, quote, amount FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
+            (budget, attempt, owner),
+        ).fetchone()
+        if not row or row["state"] != "settled":
+            raise ValueError("The saved provider reply has no matching within-budget settlement")
+        actual = json.loads(row["quote"])
+        record = json.loads(row["receipt"] or "null")
+        managed = "charge_basis" in actual
+        if managed:
+            if (quote is None or not generation_sha256 or not record or record.get("charge_basis") != actual["charge_basis"]
+                    or "openrouter_cancelled" in record
+                    or "openrouter_rejection_status" in record
+                    or record.get("openrouter_generation_sha256") != generation_sha256
+                    or record.get("model") != model or record.get("usage") != usage or "reported_fee_usd" not in record
+                    or record.get("billed_model") != actual.get("canonical_model")
+                    or (reported_fee_usd is not None and record["reported_fee_usd"] != reported_fee_usd)):
+                raise ValueError("The saved provider reply has no matching managed generation settlement")
+        elif generation_sha256 is not None or reported_fee_usd is not None or record != {"model": model, "usage": usage}:
+            raise ValueError("The saved provider reply has no matching within-budget settlement")
+        if quote is not None and managed:
+            if actual != quote:
+                raise ValueError("The charge differs from the exact managed endpoint quote")
+        elif quote is not None:
+            limit = actual.pop("output_limit", None)
+            expected = {key: value for key, value in quote.items() if key != "output_limit"}
+            if actual != expected or type(limit) is not int or not 0 < limit <= quote["output_limit"]:
+                raise ValueError("The charge differs from the recorded pool tariff or configured instance")
+        return int(row["amount"])
+
+
+class BudgetGuard:
+    def __init__(self, ledger, budget, owner, output_limit, *, attempt_limit=None, check_admission=None,
+                 accounting_wait_seconds=LEGACY_ACCOUNTING_WAIT_SECONDS, settlement_wait_seconds=None):
+        self.ledger = ledger
+        self.budget = budget
+        self.owner = owner
+        self.output_limit = output_limit
+        self.accounting_wait_seconds = accounting_wait_seconds
+        self._settlement_wait_seconds = settlement_wait_seconds
+        self.admissions = 0
+        self.openrouter_completion_staged = False
+        self.verified_text_reply_staged = False
+        self._staged_council_attempt = None
+        self.attempt_limit = attempt_limit
+        self._check_admission = check_admission
+        self._slots_taken = 0
+
+    @staticmethod
+    def failure_status(exc: Exception) -> str | None:
+        from llmcore.routing.reservations import SpendError, SpendUnconfirmed
+
+        if isinstance(exc, SpendUnconfirmed):
+            return "budget_unconfirmed"
+        return "budget_denied" if isinstance(exc, SpendError) else None
+
+    @property
+    def settlement_wait_seconds(self):
+        return self._settlement_wait_seconds
+
+    async def has_unconfirmed(self):
+        return bool(self.admissions) and await asyncio.to_thread(self.ledger.has_unconfirmed, self.budget, self.owner)
+
+    async def admit(self, attempt, quote):
+        if quote.output_limit > self.output_limit:
+            raise ValueError("Attempt exceeds the bound request's output-token cap")
+        if self.attempt_limit is not None and self._slots_taken >= self.attempt_limit:
+            raise ValueError("This operation reached its spending attempt limit")
+        self._slots_taken += 1
+        _, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True,
+            **({"check_admission": self._check_admission} if self._check_admission is not None else {}),
+        ))
+        self.admissions += 1
+        if cancelled:
+            raise cancelled
+
+    async def bind_openrouter_generation(self, attempt, generation_id):
+        generation, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.bind_openrouter_generation, self.budget, self.owner, attempt, generation_id,
+        ))
+        if cancelled:
+            raise cancelled
+        return generation
+
+    async def bind_openrouter_rejection(self, attempt, generation_id, status_code):
+        _, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.bind_openrouter_rejection, self.budget, self.owner, attempt, generation_id, status_code,
+        ))
+        if cancelled:
+            raise cancelled
+
+    def openrouter_lookup_observer(self, attempt):
+        active = _OPENROUTER_ACCOUNTING.get()
+        return active[1] if active and self._matches_accounting_scope(active[0], attempt) else None
+
+    def defer_openrouter_accounting(self, attempt):
+        active = _OPENROUTER_ACCOUNTING.get()
+        return bool(active and active[2] and self._matches_accounting_scope(active[0], attempt))
+
+    def _matches_accounting_scope(self, scope, attempt):
+        return scope == attempt or (scope is self and self._staged_council_attempt == attempt)
+
+    async def stage_openrouter_completion(self, attempt, generation_id, response, reported_model, destination_revision,
+                                          *, finish_reason=None):
+        result, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.stage_openrouter_completion, self.budget, self.owner,
+            attempt, generation_id, response, reported_model, destination_revision, finish_reason=finish_reason,
+        ))
+        self.openrouter_completion_staged = result[1]
+        self._staged_council_attempt = attempt if result[1] else None
+        if cancelled:
+            raise cancelled
+        return result
+
+    async def stage_openrouter_native_completion(self, key, generation_id, pending):
+        result, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.stage_openrouter_native_completion, self.budget, self.owner, key, generation_id, pending,
+        ))
+        if cancelled:
+            raise cancelled
+        return result[1]
+
+    async def read_openrouter_native_completion(self, key):
+        return await asyncio.to_thread(self.ledger.read_openrouter_native_completion, self.budget, self.owner, key)
+
+    async def discard_openrouter_native_completion(self, key):
+        await asyncio.to_thread(self.ledger.discard_openrouter_native_completion, self.budget, self.owner, key)
+
+    async def finish(self, attempt, *, usage, model, charge=None):
+        options = {"charge": charge} if charge is not None else {}
+        if self._settlement_wait_seconds is not None and (usage is not None or charge is not None):
+            options["write_timeout"] = self._settlement_wait_seconds
+        _, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options,
+        ))
+        if cancelled:
+            raise cancelled
+
+    async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens, quote=None, generation_sha256=None,
+                              reported_fee_usd=None):
+        await asyncio.to_thread(
+            self.ledger.require_settled, self.budget, self.owner, attempt, model,
+            {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}, quote=quote, generation_sha256=generation_sha256,
+            reported_fee_usd=reported_fee_usd,
+        )

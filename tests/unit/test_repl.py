@@ -91,20 +91,22 @@ class TestREPLSession:
         """Regression: a configured-but-failing LLM must show the real error,
         never the dev echo. A 401/unknown-model/network failure used to be
         swallowed and replaced with 'I received your message: ...'."""
+        from llmcore.exceptions import ProviderError
+
         session._plugin_registry = None
         session._tool_dispatcher = MagicMock()
         session._tool_dispatcher.run_turn = AsyncMock(
-            side_effect=RuntimeError("API Error (401): Missing Authentication header")
+            side_effect=ProviderError("openai", "private response payload", status_code=401)
         )
         session._llmcore = MagicMock()
-        session._llmcore.chat = AsyncMock(
-            side_effect=RuntimeError("API Error (401): Missing Authentication header")
-        )
+        session._llmcore.chat = AsyncMock()
 
         out = await session._run_cognitive_cycle("write a powershell script")
 
         assert "401" in out and "failed" in out.lower()
+        assert "/login" in out and "private response payload" not in out
         assert "I received your message" not in out
+        session._llmcore.chat.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_llm_configured_says_so(self, session):
@@ -181,7 +183,7 @@ class TestREPLConfigResolution:
         monkeypatch.setattr("wairu.config.get_user_config_path", lambda: user_cfg)
 
         session = REPLSession(config_path=None, enable_tui=False)
-        config = session._read_effective_config()
+        config = session._read_effective_config().values
 
         # The user config's hooks section is honored without --config …
         assert config["wairu"]["hooks"]["pre_tool"] == "exit 1"
@@ -196,7 +198,7 @@ class TestREPLConfigResolution:
         monkeypatch.setattr("wairu.config.get_user_config_path", lambda: user_cfg)
 
         session = REPLSession(config_path=cli_cfg, enable_tui=False)
-        config = session._read_effective_config()
+        config = session._read_effective_config().values
 
         assert config["wairu"]["budget"]["warn_usd"] == 5.0
         # An explicit --config replaces (not layers over) the user config.
@@ -207,8 +209,9 @@ class TestREPLConfigResolution:
             "wairu.config.get_user_config_path", lambda: tmp_path / "nope.toml"
         )
         session = REPLSession(config_path=None, enable_tui=False)
-        config = session._read_effective_config()
-        assert config["wairu"]["default_provider"] == "ollama"
+        config = session._read_effective_config().values
+        assert config["wairu"]["default_provider"] == ""
+        assert config["llmcore"]["default_provider"] == "ollama"
 
 
 class TestREPLCommandHandler:
@@ -220,6 +223,7 @@ class TestREPLCommandHandler:
         mock_session = MagicMock()
         mock_session.session_id = "test-session"
         mock_session._goal_manager = None
+        mock_session.conversation_goal_command = AsyncMock(return_value="No conversation goal.")
         mock_session.get_session_info.return_value = {
             "session_id": "test-session",
             "turn_count": 5,
@@ -238,6 +242,26 @@ class TestREPLCommandHandler:
         """Test /help command."""
         result = await handler.handle("/help")
         assert result is True  # Continue REPL
+
+    @pytest.mark.asyncio
+    async def test_schedule_command_uses_the_workspace_registry(self, handler, tmp_path, monkeypatch, capsys):
+        from wairu.sessions.journal import SessionJournal
+        from wairu.sessions.schedule_rules import ScheduleRule
+        from wairu.sessions.workflow_schedules import WorkflowSchedules
+        from wairu.sessions.workflows import Workflows
+
+        monkeypatch.chdir(tmp_path)
+        journal = SessionJournal(tmp_path / "journal")
+        monkeypatch.setattr("wairu.repl.schedule_commands.default_journal", lambda: journal)
+        schedules = WorkflowSchedules(Workflows(journal, tmp_path))
+        enrolled = schedules.create({"sha256": "a" * 64, "ritual": "fixture/owner"}, ScheduleRule(anchor_utc=10), 60)
+        schedule = enrolled["id"]
+        assert await handler.handle("/schedule list workflow")
+        assert "fixture/owner" in capsys.readouterr().out
+        assert await handler.handle(f"/schedule edit workflow {schedule} 1 --at 2050-01-01T00:00:00Z")
+        view = schedules.show(schedule)
+        assert view["revision"] == 2 and view["next_occurrences"] == ["2050-01-01T00:00:00Z"]
+        assert "Command receipt" in capsys.readouterr().out
 
     @pytest.mark.asyncio
     async def test_quit_command(self, handler):
@@ -279,15 +303,22 @@ class TestREPLCommandHandler:
     @pytest.mark.asyncio
     async def test_model_command_show(self, handler):
         """Test /model command without argument."""
-        result = await handler.handle("/model")
+        result = await handler.handle("/model show")
         assert result is True
 
     @pytest.mark.asyncio
-    async def test_model_command_set(self, handler):
-        """Test /model command with argument."""
-        result = await handler.handle("/model new-model")
+    async def test_model_command_set(self, handler, monkeypatch):
+        """Typed model selection goes through the same validated route API."""
+        from wairu.repl import route_picker
+
+        parse = MagicMock(return_value=("openrouter", "group/model"))
+        apply = AsyncMock(return_value=route_picker.RouteChoice("openrouter", "group/model", "high"))
+        monkeypatch.setattr(route_picker, "parse_model_reference", parse)
+        monkeypatch.setattr(route_picker, "apply_route", apply)
+        result = await handler.handle("/model openrouter:group/model --effort high")
         assert result is True
-        assert handler.session.model == "new-model"
+        parse.assert_called_once_with(handler.session, "openrouter:group/model")
+        apply.assert_awaited_once_with(handler.session, provider="openrouter", model="group/model", effort="high")
 
     @pytest.mark.asyncio
     async def test_unknown_command(self, handler, capsys):
@@ -349,10 +380,10 @@ class TestCommandRegistry:
             assert spec.name == canonical
 
     def test_registry_preserves_definition_order(self, handler):
-        """/help lists commands in their historical order."""
+        """The core command registration order stays stable."""
         names = [spec.name for spec in handler.registry.specs()]
         prefix = ["help", "quit", "goal", "status", "clear", "history", "session", "save", "model"]
-        assert names[: len(prefix)] == prefix
+        assert [name for name in names if name in prefix] == prefix
 
     def test_collision_first_registration_wins(self, handler):
         """Registering a colliding name is refused with the original intact."""
@@ -472,6 +503,40 @@ class TestResumeCommand:
         s._tool_dispatcher = MagicMock()
         return s
 
+    async def test_recorded_resume_uses_the_workspace_parent_and_keeps_staged_images(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        from tests.unit.test_session_history import add_turn
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.session_history import SessionSelection
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        workspace = str(tmp_path.resolve())
+        journal = default_journal()
+        turn = add_turn(journal, "pending-parent", "Earlier input", workspace=workspace)
+        add_turn(journal, "foreign-parent", "Foreign input", workspace=f"{workspace}/other")
+        s = REPLSession(session_id="current", enable_tui=False, record_turns=True)
+        s._llmcore = MagicMock(list_sessions=AsyncMock(), get_session=AsyncMock())
+        handler = REPLCommandHandler(s)
+
+        assert await handler.handle("/resume") is True
+        output = capsys.readouterr().out
+        assert "pending-parent" in output and "foreign-parent" not in output
+        s._llmcore.list_sessions.assert_not_awaited()
+        assert await handler.handle("/resume foreign-parent") is True
+        assert "Unknown recorded session in this workspace" in capsys.readouterr().out
+        s._llmcore.get_session.assert_not_awaited()
+
+        s._pending_attachments.append({"media_type": "image/png"})
+        assert await handler.handle("/resume pending-parent") is True
+        assert "Clear staged images" in capsys.readouterr().out
+        assert s.session_selection is None
+        assert await handler.handle("/image clear") is True
+        assert await handler.handle("/resume pending-parent") is False
+        assert s.session_selection == SessionSelection("pending-parent", turn)
+        assert s.llmcore_session_id == s.session_id == "current"
+
     @pytest.mark.asyncio
     async def test_resume_lists_sessions_newest_first(
         self, tmp_path, make_mock_llmcore, capsys
@@ -564,39 +629,28 @@ class TestResumeCommand:
 
 
 class TestToolsCommand:
-    """F2: /tools lists the dispatcher's aggregated tool bus."""
-
-    @staticmethod
-    def _tool(name, *, risk="low", approval=False, description="does things"):
-        t = MagicMock()
-        t.name = name
-        t.risk_level = risk
-        t.requires_approval = approval
-        t.description = description
-        return t
+    """/tools describes the cached dispatcher catalog and active persona."""
 
     @pytest.mark.asyncio
     async def test_tools_lists_risk_and_approval_markers(self, capsys):
-        source = MagicMock()
-        source.name = "mcp:files"
-        dispatcher = MagicMock()
-        dispatcher.list_tool_entries.return_value = [
-            (self._tool("read_file"), None),
-            (self._tool("run_command", risk="high", approval=True), source),
-        ]
+        from wairu.plugins.base import ToolDefinition
+        from wairu.sessions.tool_dispatch import ToolDispatcher
+
         session = MagicMock()
-        session._tool_dispatcher = dispatcher
+        session._llmcore = None
+        session._tool_dispatcher = ToolDispatcher(None, "sid", tools=[
+            ToolDefinition("read_file", "Read files", {}, AsyncMock()),
+            ToolDefinition("run_command", "Run a command", {}, AsyncMock(), requires_approval=True, risk_level="high"),
+        ], tool_allow={"read_file"})
         handler = REPLCommandHandler(session)
-
         assert await handler.handle("/tools") is True
-
         out = capsys.readouterr().out
         assert "read_file" in out
-        assert "run_command" in out
-        assert "high" in out
-        assert "ask" in out  # approval marker
-        assert "mcp:files" in out  # source label
-        assert "plugins" in out  # direct-list label
+        assert "run_command" not in out and "1 persona-blocked tools" in out
+        assert await handler.handle("/tools explain run_command") is True
+        out = capsys.readouterr().out
+        assert "run_command" in out and "high" in out and "ask" in out
+        assert "persona blocked" in out and "plugins" in out
 
     @pytest.mark.asyncio
     async def test_tools_without_dispatcher(self, capsys):
@@ -1053,6 +1107,63 @@ class TestLLMCoreTranscripts:
         assert "hello there" in out
         assert "a.py and b.py" in out
 
+    @pytest.mark.asyncio
+    async def test_restore_uses_recorded_prompts_and_filters_only_complete_native_feedback(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from llmcore.models import Message
+
+        from wairu.integrations.grimoire_runtime import bundled_runtime
+        from wairu.sessions import session_history
+        from wairu.sessions.coding_receipts import history_receipt
+        from wairu.sessions.journal import contract_digest
+
+        default = bundled_runtime().render("wairu/turn/continuation_direct_answer")
+
+        def message(role, text, **fields):
+            return Message(role=role, content=text, **fields)
+
+        messages = [
+            message("user", "A plain prompt"),
+            message("assistant", "", tool_calls=[{"id": "inherited"}]),
+            message("tool", "Raw result", tool_call_id="inherited"),
+            message("user", default),
+            message("assistant", "An imported answer"),
+            message("user", "Accepted plan and private instructions before the actual request"),
+            message("assistant", "Opening commentary", tool_calls=[{"id": "seen"}]),
+            message("tool", "Another raw result", tool_call_id="seen"),
+            message("user", "An older custom continuation"),
+            message("assistant", "Raw accepted reply", id="confirmed"),
+            message("tool", "An orphan result", tool_call_id="orphan"),
+            message("user", default),
+            message("assistant", "The literal user prompt was retained"),
+        ]
+        settings = {"type": "json", "path": str(tmp_path)}
+        ranges = [{"start": 5, "end": 10, "asked_at": "2026-01-02T09:30:00Z", "answered_at": "2026-01-02T09:30:04Z",
+                   "storage": contract_digest(settings), "assistant_id": "confirmed", "native_answer": "Raw accepted reply",
+                   "digest": history_receipt(messages[:10], exclude_tokens=True)["digest"],
+                   "prompt": "Actual operator request", "response": "Displayed answer", "background": False}]
+        monkeypatch.setattr(session_history, "recorded_transcript_ranges", lambda *args: ranges)
+        s = self._make_session(tmp_path)
+        self._write_session_file(s, {"session_id": s.session_id, "llmcore_session_id": s.session_id, "turn_count": 7})
+        s._llmcore = SimpleNamespace(get_session=AsyncMock(return_value=SimpleNamespace(messages=messages)),
+                                     get_runtime_config=lambda section: settings)
+        await s._restore_session()
+        assert [turn["content"] for turn in s.get_transcript()] == [
+            "A plain prompt", "An imported answer", "Actual operator request", "Displayed answer", default,
+            "The literal user prompt was retained",
+        ]
+        assert s.get_transcript()[2]["timestamp"] == ranges[0]["asked_at"] and s._turn_count == 3
+        s._run_cognitive_cycle = AsyncMock(return_value="One new reply")
+        await s._chat("One new user turn")
+        assert s._turn_count == 4 and s._turn_correlation_ids[4] == "repl-rt-test-t8"
+        assert len(messages) == 13 and messages[3].content == default
+
+        messages[5].content += " with an out-of-band change"
+        await s._rebuild_transcript_from_llmcore()
+        assert "Actual operator request" not in {turn["content"] for turn in s.get_transcript()}
+        assert "An older custom continuation" in {turn["content"] for turn in s.get_transcript()}
+
 
 class TestUsageFooterAndBudget:
     """F12: per-turn usage footer + [wairu.budget] one-shot warnings."""
@@ -1193,66 +1304,6 @@ class TestCostCommandTally:
         out = capsys.readouterr().out
         assert "This run" not in out
         assert "Last turn" not in out
-
-
-class TestDarwinActivityApproval:
-    """The darwin activity-fallback approval callback must be UI-aware.
-
-    llmcore invokes this callback synchronously on the event-loop thread; a
-    blocking ``console.input()`` under the Textual TUI would freeze the app, so
-    with a UI bridge attached it must degrade fail-closed without touching
-    stdin instead.
-    """
-
-    @staticmethod
-    def _session():
-        return REPLSession(session_id="darwin-approval", enable_tui=False)
-
-    def test_ui_attached_degrades_without_blocking_input(self, monkeypatch):
-        """With a UI bridge, the callback never calls the blocking
-        ``console.input()`` — it surfaces a system message and denies."""
-        from wairu.repl import session as session_mod
-
-        s = self._session()
-        s._ui = MagicMock()
-
-        # Fail loudly if the callback ever reaches the blocking stdin prompt.
-        blocking = MagicMock(side_effect=AssertionError("console.input() called under TUI"))
-        monkeypatch.setattr(session_mod.console, "input", blocking)
-
-        result = s._darwin_activity_approval("Activity 'x' requires approval.\nApprove?")
-
-        assert result is False  # fail-closed deny
-        blocking.assert_not_called()
-        s._ui.system.assert_called_once()
-        msg = s._ui.system.call_args.args[0]
-        assert "auto-denied" in msg
-        assert "Activity 'x'" in msg
-
-    def test_no_ui_uses_console_input(self, monkeypatch):
-        """In the plain REPL (no UI bridge) the interactive prompt is used."""
-        from wairu.repl import session as session_mod
-
-        s = self._session()
-        assert s._ui is None
-
-        monkeypatch.setattr(session_mod.console, "input", lambda *a, **k: "y")
-        assert s._darwin_activity_approval("approve?") is True
-
-        monkeypatch.setattr(session_mod.console, "input", lambda *a, **k: "n")
-        assert s._darwin_activity_approval("approve?") is False
-
-    def test_no_ui_eof_denies(self, monkeypatch):
-        """EOF/interrupt at the prompt fails closed (deny)."""
-        from wairu.repl import session as session_mod
-
-        s = self._session()
-
-        def _raise(*_a, **_k):
-            raise EOFError
-
-        monkeypatch.setattr(session_mod.console, "input", _raise)
-        assert s._darwin_activity_approval("approve?") is False
 
 
 class TestCleanAssistantText:

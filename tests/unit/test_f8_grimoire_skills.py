@@ -68,7 +68,7 @@ Say hello to {{ name }}.
 _DEMO_RITUAL = """
 id: rituals/demo
 name: Demo recipe
-description: A one-step demo recipe
+description: Render a greeting and check two conditions
 steps:
   - id: greet
     spell: greetings/hello
@@ -77,6 +77,11 @@ steps:
         name: World
     output:
       capture: greeting
+  - id: omitted
+    when: missing_flag
+    spell: greetings/hello
+  - id: check
+    when: greeting
 """
 
 _MISSING_RITUAL = """
@@ -497,7 +502,7 @@ class TestReplWiring:
         session._config = {"wairu": {}}
         assert session._build_grimoire_sources() == []
 
-    async def test_init_procedural_builds_selector(self, repo_path: Path):
+    def test_init_procedural_builds_selector(self, repo_path: Path):
         from wairu.repl.session import REPLSession
 
         session = REPLSession(enable_tui=False)
@@ -510,16 +515,16 @@ class TestReplWiring:
                 }
             }
         }
-        await session._init_grimoire_procedural()
+        session._init_grimoire_procedural()
         assert session._grimoire is not None
         assert session._grimoire_procedural_selector is not None
 
-    async def test_init_procedural_disabled_is_noop(self):
+    def test_init_procedural_disabled_is_noop(self):
         from wairu.repl.session import REPLSession
 
         session = REPLSession(enable_tui=False)
         session._config = {"wairu": {"grimoire": {"enabled": False}}}
-        await session._init_grimoire_procedural()
+        session._init_grimoire_procedural()
         assert session._grimoire is None
         assert session._grimoire_procedural_selector is None
 
@@ -552,9 +557,11 @@ def _handler(source: Any, answer: str = "y"):
 
 
 class TestSkillsCommand:
-    async def test_disabled_prints_enable_hint(self, monkeypatch):
+    async def test_disabled_prints_enable_hint(self, monkeypatch, tmp_path):
         import wairu.repl.commands as commands
 
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
         buffer = _record_console(monkeypatch, commands)
         handler = _handler(None)
         assert await handler._cmd_skills("") is True
@@ -628,6 +635,110 @@ class TestSkillsCommand:
         handler = _handler(source)
         await handler._cmd_skills("run rituals/ghost")
         assert "Unknown recipe" in buffer.getvalue()
+
+
+async def test_avui_recipe_review_renders_only_after_explicit_selection(source, monkeypatch):
+    import asyncio
+    from threading import Event as ThreadEvent
+    from types import SimpleNamespace
+
+    pytest.importorskip("avui")
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+    from avui.runtime import EventEmitter, VirtualClock
+    from grimoire.rituals.evaluator import RitualEvaluator
+
+    from wairu.tui.avui_app import WairuAvui
+
+    rendered = []
+    entered = ThreadEvent()
+    release = ThreadEvent()
+    block = False
+    original = RitualEvaluator.evaluate
+
+    def evaluate(self, ritual, variables, defaults):
+        if block:
+            entered.set()
+            assert release.wait(8)
+        rendered.append(ritual.id)
+        return original(self, ritual, variables, defaults)
+
+    monkeypatch.setattr(RitualEvaluator, "evaluate", evaluate)
+    session = SimpleNamespace(_grimoire_sources=[source], get_transcript=lambda: [], attach_ui=lambda ui: None)
+    backend = HeadlessBackend(HeadlessConfig(Size(90, 28)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "recipe-test")
+
+    async def wait_for(condition):
+        async with asyncio.timeout(4):
+            while not condition():  # noqa: ASYNC110 - wait for the rendered AVUI frame
+                await asyncio.sleep(0.01)
+
+    async def submit(command):
+        await wait_for(lambda: host.composer.mounted and not host.composer.submission_pending)
+        host.composer.set_text(command)
+        assert host.composer.submit()
+
+    def key(value):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": value, "repeat": False}))
+
+    async def open_review():
+        await submit("/skills run rituals/demo")
+        await wait_for(lambda: host.recipe_review.is_open and not host.recipe_review.action_row_rect.empty)
+        await wait_for(lambda: "Render" in backend.plain_text())
+
+    async def render():
+        for index in range(2):
+            key("Tab")
+            target = f"/action/{index}"
+            await wait_for(lambda target=target: host.surface.tree.focused_widget.identifier.endswith(target))
+        key("Enter")
+        await wait_for(lambda: not host.recipe_review.is_open)
+
+    try:
+        await open_review()
+        assert "Capture to greeting" in backend.plain_text()
+        assert "Say hello to World." not in backend.plain_text()
+        assert rendered == []
+        key("Ctrl+C")
+        await wait_for(host.turn.done)
+        assert rendered == []
+        assert not host.recipe_review.is_open
+        assert host.surface.tree.focused_widget is host.composer
+
+        await submit("/skills run rituals/broken")
+        await wait_for(host.turn.done)
+        assert not host.recipe_review.is_open
+        assert "greetings/does_not_exist (missing)" in host.model.blocks[-1].content
+
+        await open_review()
+        assert rendered == []
+        await render()
+        await wait_for(host.turn.done)
+        assert rendered == ["rituals/demo"]
+        assert host.surface.tree.focused_widget is host.composer
+        result = host.model.blocks[-1].content
+        assert "Say hello to World." in result
+        assert "omitted · skipped" in result
+        assert "check · no spell (no-op)" in result
+
+        block = True
+        await open_review()
+        await render()
+        await wait_for(entered.is_set)
+        assert "Rendering recipe" in host.status.text
+        await submit("/cancel")
+        await wait_for(host.turn.done)
+        assert host.turn.cancelled()
+        assert host.model.blocks[-1].content == "Recipe run cancelled"
+        release.set()
+        await wait_for(lambda: len(rendered) == 2)
+        assert sum(row.content.startswith("Recipe result") for row in host.model.blocks) == 1
+    finally:
+        release.set()
+        host.app.stop(reason="test complete")
+        await run
 
 
 # ---------------------------------------------------------------------------

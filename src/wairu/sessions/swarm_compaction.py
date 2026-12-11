@@ -1,0 +1,277 @@
+"""Owner admission for scheduled worker history compaction."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+
+from wairu.sessions.automatic_compaction import compaction_policy
+from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE
+from wairu.sessions.worktree_read_context import (
+    BATCHED_WORKTREE_HISTORY,
+    COALESCED_WORKTREE_HISTORY,
+    SHARED_BATCH_CURSOR_HISTORY,
+)
+
+HISTORICAL_EVIDENCE = 1
+WORKTREE_CONTINUATION_EVIDENCE = 1
+DEFAULT_CONTINUATION_TOKENS = 6000
+DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
+DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
+DEFAULT_WORKTREE_CONTINUATION_HANDOFF_BYTES = 16384
+DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS = 5000
+DEFAULT_OPENING_FIT_ATTEMPTS = 3
+MAX_OPENING_FIT_ATTEMPTS = 8
+_ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
+
+
+def _base_policy(settings):
+    policy = compaction_policy(settings)
+    for setting, unit in (("rolling_threshold_tokens", "token"), ("rolling_threshold_bytes", "byte"),
+                          ("continuation_threshold_tokens", "token")):
+        if setting in settings:
+            threshold = settings[setting]
+            if setting == "continuation_threshold_tokens" and threshold is False:
+                continue
+            if policy is None or type(threshold) is not int or not 0 < threshold < 2**53:
+                raise ValueError(f"{setting} needs a swarm automatic compaction mode and a positive {unit} threshold")
+            policy[setting] = threshold
+    reopen = settings.get("rolling_reopen_text_reads", False)
+    if type(reopen) is not bool or (reopen and (policy is None or not _ROLLING_WATERMARKS & policy.keys())):
+        raise ValueError("rolling_reopen_text_reads requires a boolean and an enabled Swarm rolling threshold")
+    if reopen:
+        policy["rolling_reopen_text_reads"] = True
+    reopen_batches = settings.get("rolling_reopen_batch_reads", False)
+    if type(reopen_batches) is not bool or (reopen_batches and not reopen):
+        raise ValueError("rolling_reopen_batch_reads requires a boolean and rolling_reopen_text_reads")
+    if reopen_batches:
+        policy["rolling_reopen_batch_reads"] = True
+    if "research_reference_bytes" in settings:
+        from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+        allowance = settings["research_reference_bytes"]
+        if type(allowance) is not int or not 0 <= allowance <= MAX_HANDOFF_BYTES:
+            raise ValueError("research_reference_bytes must be a nonnegative handoff byte allowance")
+        if allowance:
+            if policy is None:
+                raise ValueError("research_reference_bytes requires automatic Swarm compaction")
+            policy["research_reference_bytes"] = allowance
+    for setting, minimum in (("required_read_excerpt_bytes", 1), ("worktree_continuation_page_bytes", 0)):
+        if setting not in settings:
+            continue
+        from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+        limit = settings[setting]
+        if policy is None or policy["auto"] != "literal" or type(limit) is not int or not minimum <= limit <= MAX_HANDOFF_BYTES:
+            raise ValueError(f"Invalid {setting} byte allowance for literal Swarm compaction")
+        if limit:
+            policy[setting] = limit
+    for stage in ("opening", "rolling"):
+        key = f"{stage}_tokenizer"
+        if key in settings:
+            tokenizer = settings[key]
+            if tokenizer not in ("local", "provider") or policy is None:
+                raise ValueError(f"{key} needs automatic Swarm compaction and must be 'local' or 'provider'")
+            if stage == "rolling" and not _ROLLING_WATERMARKS & policy.keys():
+                raise ValueError("rolling_tokenizer needs a Swarm rolling threshold")
+            if stage == "rolling" and tokenizer == "provider" and "rolling_threshold_tokens" not in policy:
+                raise ValueError("Provider rolling tokenization needs a Swarm rolling token threshold")
+            policy[key] = tokenizer
+        timeout_key = f"{key}_timeout_ms"
+        if timeout_key in settings:
+            timeout = settings[timeout_key]
+            if (policy is None or policy.get(key) != "provider"
+                    or type(timeout) is not int or not 0 < timeout <= 2**31 - 1):
+                raise ValueError(f"{timeout_key} needs a provider tokenizer and a positive millisecond limit")
+            policy[timeout_key] = timeout
+    if "rolling_on_reported_pressure" in settings:
+        reported = settings["rolling_on_reported_pressure"]
+        if type(reported) is not bool or policy is None or "rolling_threshold_tokens" not in policy:
+            raise ValueError("rolling_on_reported_pressure needs a boolean and a Swarm rolling token threshold")
+        policy["rolling_on_reported_pressure"] = reported
+    if "minimum_keep_recent" in settings:
+        minimum = settings["minimum_keep_recent"]
+        if (policy is None or policy.get("rolling_tokenizer") != "provider"
+                or type(minimum) is not int or not 1 <= minimum <= policy["keep_recent"]):
+            raise ValueError("minimum_keep_recent needs a provider tokenizer and a value from 1 through keep_recent")
+        policy["minimum_keep_recent"] = minimum
+    if policy and (policy.get("retry_target") or policy.get("feedback_retry")
+                   or {"max_request_images", "max_encoded_image_bytes"} & policy.keys()):
+        raise ValueError("Worker context retries use the recorded route and a literal history cut")
+    if policy and policy["auto"] == "model" and not policy.get("summary_budget"):
+        raise ValueError("Swarm model compaction needs an explicit summary budget")
+    if "worktree_archive_overflow" in settings:
+        archive = settings["worktree_archive_overflow"]
+        if type(archive) is not bool or policy is None or policy["auto"] != "literal":
+            raise ValueError("worktree_archive_overflow requires literal Swarm compaction and a boolean")
+        if archive:
+            policy["worktree_archive_overflow"] = True
+    if "worktree_continuation_handoff_bytes" in settings:
+        from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+        limit = settings["worktree_continuation_handoff_bytes"]
+        pages = (policy or {}).get("worktree_continuation_page_bytes")
+        if (not pages or not settings.get("worktree_archive_overflow", True) or type(limit) is not int
+                or (limit != 0 and not pages <= limit <= MAX_HANDOFF_BYTES)):
+            raise ValueError("worktree_continuation_handoff_bytes needs literal worktree archival "
+                             "and must be zero or between the page allowance and handoff maximum")
+        policy["worktree_continuation_handoff_bytes"] = limit
+    if "opening_fit_attempts" in settings:
+        attempts = settings["opening_fit_attempts"]
+        if (policy is None or policy["auto"] != "literal" or policy.get("opening_tokenizer") != "provider"
+                or not settings.get("worktree_archive_overflow", True)
+                or type(attempts) is not int or not 0 <= attempts <= MAX_OPENING_FIT_ATTEMPTS):
+            raise ValueError(
+                "opening_fit_attempts needs literal Swarm archival, a provider opening tokenizer, "
+                f"and a value from 0 to {MAX_OPENING_FIT_ATTEMPTS}"
+            )
+        policy["opening_fit_attempts"] = attempts
+    return policy
+
+
+def worker_compaction_policy(settings):
+    if settings.get("rolling_tokenizer") == "provider" and "opening_tokenizer" not in settings:
+        settings = {**settings, "opening_tokenizer": "provider"}
+    policy = _base_policy(settings)
+    share_cursors = settings.get("worktree_coalesce_batch_cursors", True)
+    if type(share_cursors) is not bool or (
+        "worktree_coalesce_batch_cursors" in settings and not (policy and policy.get("worktree_continuation_page_bytes"))
+    ):
+        raise ValueError("worktree_coalesce_batch_cursors requires a boolean and a positive worktree page allowance")
+    if policy is None:
+        return None
+    if policy.get("rolling_tokenizer") == "provider":
+        policy.setdefault("rolling_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
+    if policy.get("opening_tokenizer") == "provider":
+        policy.setdefault("opening_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
+    if _ROLLING_WATERMARKS & policy.keys() or policy.get("reactive"):
+        policy["rolling_read_evidence"] = WORKTREE_ROLLING_READ_EVIDENCE
+    if policy["auto"] == "literal" and settings.get("worktree_archive_overflow", True):
+        policy["worktree_archive_overflow"] = True
+        if policy.get("opening_tokenizer") == "provider":
+            policy.setdefault("opening_fit_attempts", DEFAULT_OPENING_FIT_ATTEMPTS)
+        if pages := policy.get("worktree_continuation_page_bytes"):
+            policy.setdefault("worktree_continuation_handoff_bytes", max(DEFAULT_WORKTREE_CONTINUATION_HANDOFF_BYTES, pages))
+    continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
+    if "worktree_continuation_page_bytes" in policy:
+        continuation = SHARED_BATCH_CURSOR_HISTORY if share_cursors else BATCHED_WORKTREE_HISTORY
+    return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
+
+
+def default_worker_compaction_policy(client, *, worktree=False, routes=()):
+    from wairu.sessions.coding_handoff import supports_handoff
+
+    if not supports_handoff(client):
+        return None
+    settings = {"auto": "literal", "keep_recent": 1, "continuation_threshold_tokens": DEFAULT_CONTINUATION_TOKENS}
+    if worktree:
+        settings["rolling_threshold_tokens"] = DEFAULT_WORKTREE_ROLLING_TOKENS
+        settings["rolling_on_reported_pressure"] = True
+        settings["worktree_continuation_page_bytes"] = DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
+        if routes and all(_uses_opted_in_tokenizer(client, route) for route in routes):
+            settings["rolling_tokenizer"] = "provider"
+    return worker_compaction_policy(settings)
+
+
+def _uses_opted_in_tokenizer(client, route):
+    from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
+
+    if not isinstance(route, MemberRoute) or not route.instance or not route.destination_revision:
+        return False
+    _, _, effort = split_worker_route(route.grant)
+    if effort is not None:
+        return False
+    providers = (getattr(client, "config", None) or {}).get("providers", {})
+    settings = providers.get(route.instance) if isinstance(providers, Mapping) else None
+    return (isinstance(settings, Mapping) and settings.get("rendered_chat_tokenizer") is True
+            and callable(getattr(client.get_provider(route.instance), "count_rendered_chat_tokens", None)))
+
+
+def validate_worker_compaction_policy(policy):
+    if not isinstance(policy, dict):
+        raise ValueError("Invalid recorded swarm compaction policy")
+    base = dict(policy)
+    if "context_reserves" in base:
+        reserves = base.pop("context_reserves")
+        if (not _uses_provider_measurement(base) or not isinstance(reserves, dict)
+                or reserves.keys() != {"reserved_response_tokens", "safety_margin_tokens"}
+                or any(type(value) is not int or not 0 <= value < 2**53 for value in reserves.values())):
+            raise ValueError("Invalid recorded worker context reserves")
+    version = base.pop("history_evidence", HISTORICAL_EVIDENCE)
+    if "worktree_continuation_evidence" in base:
+        evidence = base.pop("worktree_continuation_evidence")
+        if (type(evidence) is not int
+                or evidence not in (WORKTREE_CONTINUATION_EVIDENCE, COALESCED_WORKTREE_HISTORY,
+                                    BATCHED_WORKTREE_HISTORY, SHARED_BATCH_CURSOR_HISTORY)
+                or (evidence >= COALESCED_WORKTREE_HISTORY and base.get("auto") != "literal")
+                or (evidence >= BATCHED_WORKTREE_HISTORY and not base.get("worktree_continuation_page_bytes"))):
+            raise ValueError("Invalid recorded worktree continuation evidence policy")
+    if "rolling_read_evidence" in base:
+        read_version = base.pop("rolling_read_evidence")
+        if (type(read_version) is not int or read_version not in (ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE)
+                or (not _ROLLING_WATERMARKS & base.keys() and not base.get("reactive"))):
+            raise ValueError("Invalid recorded swarm rolling read policy")
+    if type(version) is not int or version != HISTORICAL_EVIDENCE or _base_policy(base) != base:
+        raise ValueError("Invalid recorded swarm compaction policy")
+    return policy
+
+
+def _uses_provider_measurement(policy):
+    return "provider" in (policy.get("opening_tokenizer"), policy.get("rolling_tokenizer"))
+
+
+def admit_worker_compaction(client, receipt, policy):
+    from llmcore.exceptions import LLMCoreError
+
+    from wairu.sessions.coding_handoff import supports_handoff
+    from wairu.sessions.handoff_summary import resolve_summary_route
+
+    if not supports_handoff(client):
+        raise ValueError("Swarm compaction requires native llmcore history preparation")
+    if _uses_provider_measurement(policy) and "context_reserves" not in policy:
+        defaults = getattr(client, "default_context_reserves", None)
+        if defaults is not None:
+            policy = {**policy, "context_reserves": defaults.to_record()}
+    admission = {"policy": policy}
+    if policy["auto"] == "model":
+        try:
+            route, cap, _ = resolve_summary_route(client, receipt, policy["summary_route"], policy["summary_budget"])
+            destination = client.preview_chat_destination(route.spec())
+        except (AttributeError, LLMCoreError) as exc:
+            raise ValueError("The swarm summary route cannot pin its native destination") from exc
+        if destination.status != "resolved" or not destination.revision:
+            raise ValueError("The swarm summary route cannot pin its native destination")
+        admission["summary"] = {"target": route.spec(), "cap": cap, "destination": destination.revision}
+    return validate_worker_compaction(admission)
+
+
+def worker_context_reserves(opened):
+    """Read the reserves admitted for an unguarded worker's context preparation."""
+    if {"budget_id", "pool_name"} & opened.keys():
+        return None
+    return (opened.get("compaction") or {}).get("context_reserves")
+
+
+def validate_worker_compaction(admission):
+    from wairu.sessions.handoff_summary import OUTPUT_TOKENS
+
+    if not isinstance(admission, dict):
+        raise ValueError("Invalid swarm compaction admission")
+    policy = validate_worker_compaction_policy(admission.get("policy"))
+    if policy["auto"] == "literal" and set(admission) == {"policy"}:
+        return admission
+    summary = admission.get("summary")
+    if (
+        policy["auto"] != "model" or set(admission) != {"policy", "summary"}
+        or not isinstance(summary, dict) or set(summary) != {"target", "cap", "destination"}
+        or not isinstance(summary["target"], str) or not 0 < len(summary["target"]) <= 256
+        or type(summary["cap"]) is not int or not 0 < summary["cap"] <= OUTPUT_TOKENS
+        or not isinstance(summary["destination"], str) or not re.fullmatch(r"[0-9a-f]{64}", summary["destination"])
+    ):
+        raise ValueError("Invalid recorded swarm summary destination")
+    from llmcore.routing.models import Target
+
+    target = Target.parse(summary["target"])
+    if not (target.provider and target.instance and target.model) or target.params or target.spec() != summary["target"]:
+        raise ValueError("Invalid recorded swarm summary target")
+    return admission

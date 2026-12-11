@@ -1,0 +1,481 @@
+"""Check recorded shell selectors, result provenance, and the read boundary."""
+
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+from llmcore.models import Message
+
+from wairu.sessions.required_check import (
+    INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
+    OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET,
+    REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET,
+    REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION,
+    REQUIRED_CHECK_TURN_VERSION,
+    VERIFIER_ARGUMENTS_NOTE,
+    base_check_evidence_policy,
+    matches_turn_verifier_call,
+    matches_verifier_call,
+    required_check_annotation,
+    required_check_evidence_version,
+    scoped_verifier_schema,
+    valid_required_check_evidence,
+    verifier_arguments,
+    verifier_prompt_command,
+)
+from wairu.sessions.saved_commands import (
+    MAX_SAVED_COMMANDS,
+    SavedCommandReader,
+    approval_evidence_allowed,
+    command_text_allowed,
+    saved_command_roster,
+    shell_evidence_allowed,
+    valid_saved_command_roster,
+)
+from wairu.sessions.tool_dispatch import _validate_coding_group, format_tool_result_content
+
+
+def test_coordination_review_accepts_receipt_ids_and_rejects_credential_fields(monkeypatch):
+    monkeypatch.setenv("FIXTURE_TOKEN", "fixture-opaque-credential")
+    client = SimpleNamespace(config={})
+    assert approval_evidence_allowed(client, {"question": "Inspect the earlier result.",
+                                             "roster": "a" * 64, "budget": "f" * 32})
+    assert not approval_evidence_allowed(client, {"options": ["Use fixture-opaque-credential"]})
+    assert not approval_evidence_allowed(client, {"question": "Use Authorization: Bearer b8261da4"})
+    assert not approval_evidence_allowed(client, {"api_key": "unknown"})
+
+
+def recorded_commands(commands):
+    turn = SimpleNamespace(id="a" * 32, steps={}, results={}, result_sequences={}, compact_feedback={},
+                           offloaded_feedback={}, saved_command_refs={}, call_key=lambda step, call: (step, call),
+                           workspace="/recorded/checkout", opened={"required_check": commands[0]},
+                           approvals={}, effects={}, effect_sequences={})
+    messages = []
+    for step, command in enumerate(commands):
+        arguments = {"command": command}
+        call = {"name": "run_command", "id": "repeat", "arguments": arguments}
+        assistant = Message(id=f"a-{step}", role="assistant", content="", tool_calls=[{
+            "id": call["id"], "type": "function",
+            "function": {"name": call["name"], "arguments": json.dumps(arguments)},
+        }])
+        result = {"tool_name": "run_command", "call_id": "repeat", "success": True, "result": {
+            "returncode": step, "stdout": f"stdout from build {step}", "stderr": "", "timed_out": step == 2,
+        }}
+        feedback = Message(id=f"r-{step}", role="tool", tool_call_id="repeat", content=format_tool_result_content(result))
+        messages.extend((assistant, feedback))
+        key = turn.call_key(step, "repeat")
+        turn.steps[step] = {"request_id": assistant.id, "calls": [call]}
+        turn.results[key] = {"shell_completion": step + 10, "result": result, "local_shell_workspace": turn.workspace}
+        turn.result_sequences[key] = step + 50
+    return turn, messages
+
+
+def test_verifier_prompt_arguments_matches_verifier_arguments_contract():
+    command = 'echo "build  stage"  done'
+    cases = [
+        {},
+        {"required_check_timeout": 240},
+        {"required_check_tail_lines": 5},
+        {"required_check_timeout": 240, "required_check_tail_lines": 5},
+    ]
+    expected_options = [
+        set(),
+        {"timeout"},
+        {"output_tail_lines"},
+        {"timeout", "output_tail_lines"},
+    ]
+    for case_options, option_keys in zip(cases, expected_options):
+        opening = dict(required_check=command, **case_options)
+        rendered = verifier_prompt_command(command, opening.get("required_check_tail_lines"),
+                                           opening.get("required_check_timeout"))
+        prompt_command, _, prompt_json = rendered.partition("\n\n")
+        assert json.loads(prompt_command) == command
+        assert prompt_json.startswith(VERIFIER_ARGUMENTS_NOTE)
+        decoded = json.loads(prompt_json[len(VERIFIER_ARGUMENTS_NOTE):])
+        assert decoded == verifier_arguments(opening, command)
+        assert decoded["command"] == command
+        assert set(decoded) == {"command", *option_keys}
+
+    other = "make other-check"
+    other_opening = dict(required_check="make other-check")
+    other_rendered = verifier_prompt_command(other, other_opening.get("required_check_tail_lines"),
+                                             other_opening.get("required_check_timeout"))
+    other_json = json.loads(other_rendered.partition("\n\n")[2][len(VERIFIER_ARGUMENTS_NOTE):])
+    assert other_json == verifier_arguments(opening, other)
+    assert verifier_arguments(opening, other) == {"command": other}
+
+
+def test_verifier_shell_scope_distinguishes_the_exact_argument_sets():
+    opening = {"required_check": "make verify", "required_check_timeout": 30, "required_check_tail_lines": 2,
+               "checkpoints": [{"after_rounds": 3, "ready_after": "make ready", "command": "make smoke"}]}
+    schema, _ = scoped_verifier_schema(opening)
+    assert schema["properties"]["command"]["enum"] == ["make verify", "make smoke", "make ready"]
+    catalog = {"run_command": schema}
+
+    def verify(arguments):
+        _validate_coding_group([{"name": "run_command", "arguments": arguments}], catalog, verifier_opening=opening)
+
+    verify({"command": "make verify", "timeout": 30, "output_tail_lines": 2})
+    verify({"command": "make smoke"})
+    verify({"command": "make ready"})
+    for invalid in ({"command": "make other"}, {"command": "make verify"}, {"command": "make smoke", "timeout": 30},
+                    {"command": "make verify", "timeout": 30.0, "output_tail_lines": 2}):
+        with pytest.raises(ValueError):
+            verify(invalid)
+
+
+def cut_for(turn, messages, digest="sha256:" + "f" * 64):
+    entries = saved_command_roster(turn, messages, digest)
+    return {"sequence": 200, "step": len(messages) + 1, "source_digest": digest,
+            "source_ids": [message.id for message in messages], "saved_commands": entries,
+            "text": "\n".join(json.dumps({"source": entry["source"], "result_for": entry["call_id"],
+                                          "saved_command": entry["ref"]}) for entry in entries)}
+
+
+def test_roster_keeps_the_verifier_and_recent_exact_local_receipts():
+    turn, messages = recorded_commands([f"make check-{i}" for i in range(25)])
+    turn.results[24, "repeat"].pop("local_shell_workspace")
+    messages[-3].content = "unmatched tool feedback"
+    cut = cut_for(turn, messages)
+    entries = cut["saved_commands"]
+    assert len(entries) == MAX_SAVED_COMMANDS
+    assert [entry["step"] for entry in entries] == [0, *range(8, 23)]
+    assert valid_saved_command_roster(turn, cut)
+    assert not saved_command_roster(turn, [messages[0], messages[3]], cut["source_digest"])
+    tampered = deepcopy(cut)
+    tampered["saved_commands"][0]["receipt"] += 1
+    assert not valid_saved_command_roster(turn, tampered)
+    tampered = deepcopy(cut)
+    tampered["text"] = tampered["text"].replace('"result_for": "repeat"', '"result_for": "different"', 1)
+    assert not valid_saved_command_roster(turn, tampered)
+
+
+def test_shell_evidence_checks_active_config_and_disallowed_environment_credentials(monkeypatch):
+    client = SimpleNamespace(config={"providers": {"openrouter": {"api_key": "masked fixture value"}}})
+    monkeypatch.setenv("OPENROUTER_API_KEY_NEW", "another fixture value")
+    assert not shell_evidence_allowed(client, "make", "printed another fixture value")
+    assert not shell_evidence_allowed(client, "echo masked fixture value")
+    assert shell_evidence_allowed(client, "make", "Build succeeded.")
+
+
+async def test_saved_command_reads_exact_pages_and_rechecks_projection_and_secret_grants():
+    turn, messages = recorded_commands(["make 'café'", "make unit", "make slow"])
+    cut = turn.rolling_cut = cut_for(turn, messages)
+    turn.provider_attempt = {"rolling_cut_sequence": cut["sequence"]}
+    enabled = True
+    known = set()
+    reader = SavedCommandReader(turn, lambda: enabled, lambda text: command_text_allowed(text, known))
+    first, _, slow = cut["saved_commands"]
+    page = await reader.read(first["ref"])
+    assert page["data"] == "make 'café'" and page["cwd"] == turn.workspace and page["exit_code"] == 0
+    split = await reader.read(first["ref"], offset=9, limit=1)
+    assert split["encoding"] == "base64" and split["next_offset"] == 10
+    feedback = await reader.read(slow["ref"], part="feedback")
+    assert feedback["timed_out"] is True and "stdout from build 2" in feedback["data"]
+
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read("0" * 32)
+    known.add("stdout from build 0")
+    with pytest.raises(ValueError, match="secret handling"):
+        await reader.read(first["ref"], part="feedback", offset=0, limit=1)
+    known.clear()
+    known.add("café")
+    with pytest.raises(ValueError, match="secret handling"):
+        await reader.read(first["ref"], limit=1)
+    enabled = False
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(first["ref"])
+    enabled = True
+    turn.rolling_cut = cut_for(turn, messages, digest="sha256:" + "1" * 64)
+    turn.rolling_cut["sequence"] += 1
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(first["ref"])
+    current = turn.rolling_cut["saved_commands"][0]["ref"]
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(current)
+    turn.provider_attempt = {"rolling_cut_sequence": turn.rolling_cut["sequence"]}
+    known.clear()
+    assert (await reader.read(current))["data"] == "make 'café'"
+    assert not command_text_allowed("utility --password 'synthetic value'")
+
+
+async def test_saved_command_selector_continues_across_cuts_for_the_same_receipt():
+    turn, messages = recorded_commands(["make 'café'", "make unit", "make slow"])
+    prior = turn.rolling_cut = cut_for(turn, messages)
+    prior_refs = [entry["ref"] for entry in prior["saved_commands"]]
+    # A later cut keeps the same receipts but issues new selectors for its own digest.
+    current = cut_for(turn, messages, digest="sha256:" + "1" * 64)
+    current["sequence"] = prior["sequence"] + 1
+    turn.saved_command_refs = {entry["ref"]: entry["receipt"] for entry in prior["saved_commands"]}
+    turn.rolling_cut = current
+    enabled, known = True, set()
+    reader = SavedCommandReader(turn, lambda: enabled, lambda text: command_text_allowed(text, known))
+
+    # The attempt is still bound to the new cut, so the older selector resolves
+    # through the derived binding to the same receipt and echoes the requested ref.
+    turn.provider_attempt = {"rolling_cut_sequence": current["sequence"]}
+    page = await reader.read(prior_refs[0])
+    assert page["ref"] == prior_refs[0] and page["result_sequence"] == current["saved_commands"][0]["receipt"]
+    assert page["data"] == "make 'café'" and page["cwd"] == turn.workspace
+
+    # Without the derived bindings from replaying the validated rosters, a cold
+    # reader must not accept the stale selector.
+    turn.saved_command_refs = {}
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(prior_refs[0])
+    turn.saved_command_refs = {entry["ref"]: entry["receipt"] for entry in prior["saved_commands"]}
+
+    # An attempt bound to the earlier cut stays rejected.
+    turn.provider_attempt = {"rolling_cut_sequence": prior["sequence"]}
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(prior_refs[0])
+    turn.provider_attempt = {"rolling_cut_sequence": current["sequence"]}
+
+    # An unknown ref never resolves, even with bindings present.
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read("b" * 32)
+
+    # Once the bound receipt is evicted from the current roster, the prior
+    # selector stops resolving; current selectors only work for live receipts.
+    evicted = deepcopy(current)
+    evicted["saved_commands"] = current["saved_commands"][1:]
+    evicted["text"] = "\n".join(json.dumps({"source": entry["source"], "result_for": entry["call_id"],
+                                            "saved_command": entry["ref"]})
+                               for entry in evicted["saved_commands"])
+    turn.rolling_cut = evicted
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(prior_refs[0])
+
+    # Receipts that the current roster still carries keep resolving through their
+    # prior selectors even after another receipt was evicted.
+    feedback = await reader.read(prior_refs[1], part="feedback")
+    assert "stdout from build 1" in feedback["data"] and feedback["result_sequence"] == 51
+
+    # Denied grants and secret-bearing reads stay rejected for historical selectors.
+    turn.rolling_cut = current
+    enabled = False
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(prior_refs[0])
+    enabled = True
+    known.add("café")
+    with pytest.raises(ValueError, match="secret handling"):
+        await reader.read(prior_refs[0], limit=1)
+
+
+def annotated_cut(turn, messages, annotation):
+    digest = "sha256:" + "f" * 64
+    entries = saved_command_roster(turn, messages, digest)
+    quotes = []
+    for entry in entries:
+        quote = {"source": entry["source"], "result_for": entry["call_id"], "saved_command": entry["ref"]}
+        if annotation and entry["ref"] == annotation[0]:
+            quote["required_check"] = annotation[1]
+        quotes.append(json.dumps(quote))
+    return {"sequence": 200, "step": len(messages) + 1, "source_digest": digest,
+            "source_ids": [message.id for message in messages], "saved_commands": entries,
+            "text": "\n".join(quotes)}
+
+
+def test_required_check_annotation_quotes_the_exact_latest_receipt():
+    turn, messages = recorded_commands(["make build", "make check"])
+    turn.opened = {"required_check": "make check"}
+    digest = "sha256:" + "f" * 64
+    roster = saved_command_roster(turn, messages, digest)
+    annotation = required_check_annotation(turn, roster)
+    ref, seen = annotation
+    entry = next(row for row in roster if row["ref"] == ref)
+    assert (entry["step"], entry["receipt"]) == (1, 51)
+    assert seen == {"status": "failed", "step": 1, "result_sequence": 51, "exit_code": 1, "timed_out": False}
+
+    assert valid_saved_command_roster(turn, annotated_cut(turn, messages, annotation))
+
+    # A changed status or receipt is refused during cut replay.
+    for key, value in (("status", "passed"), ("result_sequence", 1)):
+        forged = annotated_cut(turn, messages, annotation)
+        forged["text"] = forged["text"].replace(
+            f'"{key}": {json.dumps(seen[key])}', f'"{key}": {json.dumps(value)}', 1)
+        assert not valid_saved_command_roster(turn, forged)
+
+    # Without the annotation the old cut shape stays valid, but a different
+    # roster receipt cannot carry the annotation.
+    unannotated = annotated_cut(turn, messages, None)
+    assert valid_saved_command_roster(turn, unannotated)
+    misattributed = deepcopy(unannotated)
+    first = json.loads(misattributed["text"].splitlines()[0])
+    first["required_check"] = seen
+    misattributed["text"] = json.dumps(first) + "\n" + "\n".join(misattributed["text"].splitlines()[1:])
+    assert not valid_saved_command_roster(turn, misattributed)
+
+    # A different same-text shell call is not the required check: the exact
+    # configured verifier arguments pick the prioritized receipt.
+    turn.opened = {"required_check": "make check", "required_check_timeout": 240}
+    for step, timeout in ((0, 60), (1, 240)):
+        turn.steps[step]["calls"][0]["arguments"]["timeout"] = timeout
+        assistant = next(m for m in messages if m.role == "assistant" and m.id == f"a-{step}")
+        assistant.tool_calls[0]["function"]["arguments"] = json.dumps({"command": "make check", "timeout": timeout})
+    roster = saved_command_roster(turn, messages, digest)
+    assert roster[0]["step"] == 1
+    assert required_check_annotation(turn, roster)[0] == roster[0]["ref"]
+
+
+def test_roster_admits_an_output_tail_lines_verifier_argument():
+    turn, messages = recorded_commands(["make check"])
+    turn.opened = {"required_check": "make check", "required_check_tail_lines": 40}
+    turn.steps[0]["calls"][0]["arguments"]["output_tail_lines"] = 40
+    messages[0].tool_calls[0]["function"]["arguments"] = json.dumps({"command": "make check", "output_tail_lines": 40})
+    roster = saved_command_roster(turn, messages, "sha256:" + "f" * 64)
+    assert [entry["step"] for entry in roster] == [0]
+    assert required_check_annotation(turn, roster)[0] == roster[0]["ref"]
+
+
+def test_annotation_without_a_configured_verifier_is_none():
+    turn, messages = recorded_commands(["make build", "make check"])
+    turn.opened = {}
+    roster = saved_command_roster(turn, messages, "sha256:" + "f" * 64)
+    assert roster
+    assert required_check_annotation(turn, roster) is None
+
+
+def test_annotation_rejects_forged_field_types():
+    turn, messages = recorded_commands(["make build", "make check"])
+    turn.opened = {"required_check": "make check"}
+    cut = annotated_cut(turn, messages, required_check_annotation(
+        turn, saved_command_roster(turn, messages, "sha256:" + "f" * 64)))
+    assert valid_saved_command_roster(turn, cut)
+    # Canonical JSON comparison keeps Python equality booleans from passing:
+    # a bool exit code, a numeric timed_out flag and a float receipt sequence
+    # are all distinct JSON values.
+    for old, new in (("\"exit_code\": 1", "\"exit_code\": true"),
+                     ("\"timed_out\": false", "\"timed_out\": 0"),
+                     ("\"result_sequence\": 51", "\"result_sequence\": 51.0")):
+        forged = deepcopy(cut)
+        assert old in forged["text"]
+        forged["text"] = forged["text"].replace(old, new, 1)
+        assert not valid_saved_command_roster(turn, forged)
+
+
+def test_annotation_quote_without_a_selector_is_rejected():
+    turn, messages = recorded_commands(["make build", "make check"])
+    turn.opened = {"required_check": "make check"}
+    roster = saved_command_roster(turn, messages, "sha256:" + "f" * 64)
+    annotation = required_check_annotation(turn, roster)
+    corrupted = annotated_cut(turn, messages, annotation)
+    lines = corrupted["text"].splitlines()
+    target = next(line for line in lines if annotation[0] in line)
+    corrupted["text"] = "\n".join(line.replace(annotation[0], "") if line is target else line for line in lines)
+    assert not valid_saved_command_roster(turn, corrupted)
+
+
+def test_roster_pins_the_exact_verifier_beyond_capacity():
+    turn, messages = recorded_commands(
+        ["make check", "make check", *(f"make target-{i}" for i in range(17))])
+    turn.opened = {"required_check": "make check", "required_check_timeout": 240}
+    turn.steps[0]["calls"][0]["arguments"]["timeout"] = 240
+    messages[0].tool_calls[0]["function"]["arguments"] = json.dumps({"command": "make check", "timeout": 240})
+    # A later same-text call under a different configuration is not the verifier.
+    turn.steps[1]["calls"][0]["arguments"]["timeout"] = 60
+    messages[2].tool_calls[0]["function"]["arguments"] = json.dumps({"command": "make check", "timeout": 60})
+    cut = cut_for(turn, messages)
+    entries = cut["saved_commands"]
+    assert len(entries) == MAX_SAVED_COMMANDS
+    assert entries[0]["step"] == 0
+    assert [entry["step"] for entry in entries[1:]] == list(range(4, len(turn.steps)))
+    annotation = required_check_annotation(turn, entries)
+    assert annotation is not None and annotation[0] == entries[0]["ref"]
+    assert valid_saved_command_roster(turn, annotated_cut(turn, messages, annotation))
+    assert valid_saved_command_roster(turn, cut)
+
+
+def preview_turn(opening):
+    turn, _ = recorded_commands(["make check", "make other"])
+    turn.opened = {"required_check": "make check", **opening}
+    turn.checkpoints = set()
+    turn.check_reminder_step = None
+    return turn
+
+
+def preview_call(arguments):
+    return {"name": "run_command", "id": "preview", "arguments": arguments}
+
+
+def test_optional_preview_tail_matches_only_ordinary_steps():
+    opening = {
+        "version": REQUIRED_CHECK_TURN_VERSION,
+        "required_check_timeout": 240,
+        "required_check_evidence": required_check_evidence_version(
+            REQUIRED_CHECK_TURN_VERSION, (), timeout=True, optional_preview=True),
+    }
+    turn = preview_turn(opening)
+    tail = {"command": "make check", "timeout": 240, "output_tail_lines": 60}
+    exact = {"command": "make check", "timeout": 240}
+    # The bounded preview tail is accepted on an ordinary step.
+    assert matches_turn_verifier_call(turn, 0, preview_call(tail))
+    # The strict replay match still wins for an exact call.
+    assert matches_turn_verifier_call(turn, 0, preview_call(exact))
+    # Pinned mismatches fail: a different timeout, another extra option,
+    # and a tail outside the valid range.
+    assert not matches_turn_verifier_call(turn, 0, preview_call({**tail, "timeout": 241}))
+    assert not matches_turn_verifier_call(turn, 0, preview_call({**tail, "cwd": " elsewhere"}))
+    assert not matches_turn_verifier_call(turn, 0, preview_call({"command": "make check", "timeout": 240,
+                                                                "output_tail_lines": -1}))
+    # The reserved check step (the check reminder) never gets the fallback.
+    turn.check_reminder_step = 1
+    assert not matches_turn_verifier_call(turn, 1, preview_call(tail))
+    turn.check_reminder_step = None
+    # A checkpoint step never gets the fallback either.
+    turn.checkpoints = {1}
+    assert not matches_turn_verifier_call(turn, 1, preview_call(tail))
+    turn.checkpoints = set()
+
+
+def test_optional_preview_fails_under_old_evidence_and_old_scopes_survive():
+    old_opening = {
+        "version": REQUIRED_CHECK_TURN_VERSION,
+        "required_check_timeout": 240,
+        "required_check_evidence": required_check_evidence_version(REQUIRED_CHECK_TURN_VERSION, (), timeout=True),
+    }
+    turn = preview_turn(old_opening)
+    tail = {"command": "make check", "timeout": 240, "output_tail_lines": 60}
+    # Old timeout evidence keeps strict replay matching only.
+    assert not matches_turn_verifier_call(turn, 0, preview_call(tail))
+    assert matches_verifier_call(preview_call({"command": "make check", "timeout": 240}),
+                                 "make check", opening=turn.opened)
+    # The old tail-lines scope is unchanged.
+    tail_opening = {"version": REQUIRED_CHECK_TURN_VERSION, "required_check_tail_lines": 5,
+                    "required_check_evidence": required_check_evidence_version(
+                        REQUIRED_CHECK_TURN_VERSION, (), timeout=False)}
+    tail_turn = preview_turn(tail_opening)
+    tail_turn.opened = {"required_check": "make check", "required_check_tail_lines": 5}
+    assert matches_verifier_call(preview_call({"command": "make check", "output_tail_lines": 5}),
+                                 "make check", opening=tail_turn.opened)
+    assert not matches_verifier_call(preview_call({"command": "make check", "output_tail_lines": 60}),
+                                     "make check", opening=tail_turn.opened)
+
+
+def test_optional_preview_evidence_decoding():
+    base = required_check_evidence_version(REQUIRED_CHECK_TURN_VERSION, (), timeout=True)
+    preview = required_check_evidence_version(
+        REQUIRED_CHECK_TURN_VERSION, (), timeout=True, optional_preview=True)
+    assert preview == base + OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
+    # Without timeout the optional offset is never applied.
+    assert required_check_evidence_version(
+        REQUIRED_CHECK_TURN_VERSION, (), optional_preview=True) == required_check_evidence_version(
+        REQUIRED_CHECK_TURN_VERSION, ())
+    headless = {"version": REQUIRED_CHECK_TURN_VERSION, "required_check_timeout": 240,
+                "required_check_evidence": preview}
+    assert base_check_evidence_policy(headless) == REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
+    assert valid_required_check_evidence(headless)
+    # A pinned tail-line setting rejects the optional-preview opening ID.
+    assert not valid_required_check_evidence({**headless, "required_check_tail_lines": 5})
+    # Interactive turn versions reject the optional-preview opening ID.
+    assert not valid_required_check_evidence({**headless, "version": INTERACTIVE_REQUIRED_CHECK_TURN_VERSION})
+    # The timeout-only ID still requires a timeout.
+    timeout_only = headless["required_check_evidence"] - OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
+    assert valid_required_check_evidence({**headless, "required_check_evidence": timeout_only})
+    no_timeout = {key: value for key, value in headless.items() if key != "required_check_timeout"}
+    assert not valid_required_check_evidence({**no_timeout, "required_check_evidence": timeout_only})
+    # Non-evidence and unknown IDs stay rejected.
+    assert not valid_required_check_evidence({**headless, "required_check_evidence": "preview"})
+    assert not valid_required_check_evidence({**headless, "required_check_evidence": timeout_only
+                                              + REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET})

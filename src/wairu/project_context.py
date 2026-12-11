@@ -433,15 +433,34 @@ def write_wairu_md(root: Path, name: str = DEFAULT_CONTEXT_FILE) -> Optional[Pat
     return target
 
 
+@dataclass(frozen=True)
+class ProjectContextSnapshot:
+    prompt: str = ""
+    binding: str = ""
+    instructions: str = ""
+
+
 def build_project_context_block(
     cwd: Optional[Path] = None,
     config: ProjectContextConfig | dict[str, Any] | None = None,
+    *,
+    include_context_file: bool = True,
 ) -> str:
-    """Assemble the delimited project-context section for a system prompt.
+    """Render the project snapshot for a fresh system prompt."""
+    return capture_project_context(cwd, config, include_context_file=include_context_file).prompt
+
+
+def capture_project_context(
+    cwd: Optional[Path] = None,
+    config: ProjectContextConfig | dict[str, Any] | None = None,
+    *,
+    include_context_file: bool = True,
+) -> ProjectContextSnapshot:
+    """Capture the project prompt and its stable replay binding together.
 
     Combines the nearest context file (if any) with the git "Repository
-    state" block (if inside a git repo).  Returns ``""`` when the feature
-    is disabled or when there is nothing to inject.  Never raises.
+    state" block (if inside a git repo). The replay binding omits the
+    informational count of changed files. Never raises.
 
     Args:
         cwd: Directory to start from; defaults to the process working dir.
@@ -451,16 +470,16 @@ def build_project_context_block(
     if not isinstance(config, ProjectContextConfig):
         config = ProjectContextConfig.from_config(config)
     if not config.enabled:
-        return ""
+        return ProjectContextSnapshot()
 
     try:
         base = Path(cwd) if cwd is not None else Path.cwd()
     except OSError:
-        return ""
+        return ProjectContextSnapshot()
 
     parts: list[str] = []
     try:
-        found = find_context_file(base, config.context_file)
+        found = find_context_file(base, config.context_file) if include_context_file else None
         if found is not None:
             text = load_context_text(found, config.max_chars)
             if text:
@@ -472,6 +491,8 @@ def build_project_context_block(
     except Exception as e:
         logger.debug("Project context file skipped: %s", e)
 
+    instructions = "\n\n".join(parts)
+    binding = list(parts)
     if config.git:
         try:
             git_state = collect_git_state(base)
@@ -479,10 +500,14 @@ def build_project_context_block(
                 parts.append(
                     f"--- Repository state ---\n{git_state}\n--- End repository state ---"
                 )
+                stable_state = "\n".join(
+                    line for line in git_state.splitlines() if not line.startswith("Uncommitted changes: ")
+                )
+                binding.append(f"--- Repository state ---\n{stable_state}\n--- End repository state ---")
         except Exception as e:
             logger.debug("Git context skipped: %s", e)
 
-    return "\n\n".join(parts)
+    return ProjectContextSnapshot("\n\n".join(parts), "\n\n".join(binding), instructions)
 
 
 __all__ = [

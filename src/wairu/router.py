@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 #: Recognized tier names (the values GoalClassifier can suggest).
 TIER_NAMES = ("fast", "balanced", "capable")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def is_auto_model(model: Optional[str]) -> bool:

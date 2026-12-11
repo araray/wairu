@@ -46,6 +46,15 @@ def count_text_tokens(text: str, model: str | None = None) -> int:
     return count_tokens(text, model=model)
 
 
+def declared_output_token_parameter(provider: Any, model: str) -> str | None:
+    """Find the output limit spelling advertised by this adapter and model."""
+    supported = getattr(provider, "get_supported_parameters", None)
+    if not callable(supported):
+        return None
+    parameters = supported(model)
+    return next((name for name in ("max_tokens", "max_completion_tokens", "max_output_tokens") if name in parameters), None)
+
+
 @dataclass(frozen=True)
 class ContextWindowPolicy:
     """Caps for the lite-loop sliding context window (``[wairu.context]``).
@@ -180,5 +189,6 @@ __all__ = [
     "HistoryTurn",
     "build_history_window",
     "count_text_tokens",
+    "declared_output_token_parameter",
     "elision_marker",
 ]

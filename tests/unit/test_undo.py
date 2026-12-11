@@ -341,7 +341,7 @@ class TestUndoCommand:
         handler = self._handler(undo)
         assert await handler.handle("/undo") is True
         assert target.read_text() == "before\n"
-        out = capsys.readouterr().out
+        out = " ".join(capsys.readouterr().out.split())
         assert "Reverted write_file" in out
         assert "restored pre-image" in out
 

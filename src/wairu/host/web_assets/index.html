@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Wairu Companion</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div>
+      <h1>Wairu</h1>
+      <p id="workspace"></p>
+    </div>
+    <p id="connection" role="status">Connecting</p>
+  </header>
+  <main>
+    <aside id="workspace-rail" class="rail" aria-labelledby="turn-heading">
+      <div id="scopes" class="row scope-switch" role="group" aria-label="Workspace views">
+        <button type="button" data-scope="turns" aria-pressed="true">Turns</button>
+        <button type="button" data-scope="workflows" aria-pressed="false">Workflows</button>
+        <button type="button" data-scope="deliverables" aria-pressed="false">Deliverables</button>
+      </div>
+      <h2 id="turn-heading">Recorded turns</h2>
+      <div id="catalog-controls" hidden>
+        <label for="catalog-kind">Producer</label>
+        <select id="catalog-kind">
+          <option value="">All producers</option>
+          <option value="decision">Decision</option>
+          <option value="media">Media</option>
+          <option value="research">Research</option>
+        </select>
+        <div id="catalog-pages" class="row"></div>
+      </div>
+      <form id="open-turn">
+        <label for="turn-id" id="record-label">Open by turn ID</label>
+        <div class="row">
+          <input id="turn-id" name="turn" required autocomplete="off" spellcheck="false"
+                 pattern="[0-9a-fA-F-]{32,36}">
+          <button>Open</button>
+        </div>
+      </form>
+      <ul id="turns" class="list"></ul>
+      <details id="share-panel" class="panel" hidden>
+        <summary>Share a record</summary>
+        <form id="share-form">
+          <p id="share-target"></p>
+          <div class="row">
+            <label for="share-role">Access</label>
+            <select id="share-role">
+              <option value="observer">Read only</option>
+              <option value="controller">Reviewed approvals</option>
+            </select>
+          </div>
+          <div class="row">
+            <label for="share-minutes">Lifetime in minutes</label>
+            <input id="share-minutes" type="number" min="1" max="1440" value="60" required>
+          </div>
+          <button id="create-share">Create link</button>
+        </form>
+        <section id="share-link" hidden></section>
+        <ul id="active-shares" class="list" aria-label="Active share links"></ul>
+      </details>
+    </aside>
+    <section class="detail" aria-labelledby="selection">
+      <header class="detail-header">
+        <h2 id="selection">Select a recorded turn</h2>
+        <p id="turn-state"></p>
+      </header>
+      <nav id="views" aria-label="Turn views" hidden>
+        <button type="button" data-view="transcript" aria-pressed="true">Transcript</button>
+        <button type="button" data-view="plan" aria-pressed="false">Plan</button>
+        <button type="button" data-view="diff" aria-pressed="false">Diff</button>
+        <button type="button" data-view="jobs" aria-pressed="false">Jobs</button>
+        <button type="button" data-view="recovery" aria-pressed="false" hidden>Provider recovery</button>
+        <button type="button" data-view="artifacts" aria-pressed="false">Artifacts</button>
+      </nav>
+      <nav id="workflow-views" aria-label="Workflow views" hidden>
+        <button type="button" data-view="steps" aria-pressed="true">Steps</button>
+        <button type="button" data-view="artifacts" aria-pressed="false">Artifacts</button>
+      </nav>
+      <p id="notice" role="status" hidden></p>
+      <div id="turn-pause" class="row" aria-label="Turn pause" hidden></div>
+      <section id="turn-steering" class="panel" aria-label="Turn steering" hidden>
+        <form id="steering-form">
+          <label for="steering-text">Steer this turn</label>
+          <textarea id="steering-text" rows="3" required></textarea>
+          <button type="submit" id="steering-send">Send correction</button>
+        </form>
+        <p id="steering-status" role="status" hidden></p>
+      </section>
+      <section id="approvals" class="approvals" aria-label="Pending approvals" hidden>
+        <h3>Pending approvals</h3>
+        <div id="approval-list" class="row"></div>
+        <div id="approval-detail"></div>
+      </section>
+      <section id="questions" class="panel" aria-labelledby="questions-heading" hidden>
+        <h3 id="questions-heading">Questions</h3>
+        <div id="question-list" class="row"></div>
+        <div id="question-detail"></div>
+      </section>
+      <section id="transcript" aria-label="Transcript" hidden>
+        <button id="earlier" type="button" hidden>Load earlier events</button>
+        <ol id="records" class="list"></ol>
+        <section id="live" class="panel live" aria-label="Live response" hidden>
+          <h3 id="live-heading"></h3>
+          <p id="live-offset" hidden></p>
+          <pre id="live-text" hidden></pre>
+        </section>
+      </section>
+      <section id="workflow" aria-label="Workflow steps" hidden>
+        <p id="workflow-source"></p>
+        <ol id="workflow-steps" class="list"></ol>
+        <section id="workflow-timeline" aria-label="Child timeline" hidden></section>
+      </section>
+      <section id="inspector" aria-label="Turn details" hidden></section>
+    </section>
+  </main>
+</body>
+</html>

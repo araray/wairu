@@ -1,0 +1,706 @@
+"""Run and recover a recorded Darwin turn through the terminal tool bridge."""
+
+import asyncio
+import math
+import sqlite3
+from copy import copy
+from pathlib import Path
+
+from wairu.sessions.compiler_feedback import DEFAULT_COMPILER_PREFIX_BYTES, MAX_COMPILER_PREFIX_BYTES
+from wairu.sessions.darwin_check import DarwinCompletionCheck
+from wairu.sessions.darwin_dialogue import (
+    DialogueRecall,
+    bind_dialogue,
+    capture_dialogue,
+    dialogue_cursor,
+    dialogue_limits,
+    validate_dialogue,
+)
+from wairu.sessions.darwin_edit_gate import DarwinEditGate
+from wairu.sessions.darwin_pause import DEFAULT_DARWIN_PAUSE_POLL_SECONDS, DarwinPauseMonitor, move_darwin_pause
+from wairu.sessions.darwin_questions import (
+    DARWIN_QUESTION_POLICY, DEFAULT_QUESTION_POLL_SECONDS, DarwinQuestions, validate_question_policy,
+)
+from wairu.sessions.darwin_headless import (
+    DarwinHeadlessLimits,
+    DarwinInteractiveHost,
+    DarwinUnavailable,
+    run_headless_darwin_turn,
+)
+from wairu.sessions.darwin_read_observation import read_observation_limit
+from wairu.sessions.darwin_recording import (
+    DARWIN_COORDINATION_HOOK_VERSION,
+    DARWIN_EDITOR_HANDOFF_VERSION,
+    DARWIN_EDITOR_IMAGES_VERSION,
+    DARWIN_EDITOR_PATCH_VERSION,
+    DARWIN_EDITOR_READER_VERSION,
+    DARWIN_EDITOR_VERSION,
+    DarwinRecording,
+    latest_interactive_darwin,
+    snapshot_limits,
+)
+from wairu.sessions.darwin_response import INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
+from wairu.sessions.darwin_retry import SHARED_PROVIDER_RETRY
+from wairu.sessions.darwin_shared_review import DEFAULT_REVIEW_BYTES
+from wairu.sessions.darwin_stream import (
+    DARWIN_INTERRUPTED_MESSAGE,
+    DEFAULT_NATIVE_DECISION_STREAM_BYTES,
+    DarwinStop,
+    cognitive_cycle_of,
+    darwin_model_calls_metered,
+    reflection_context_enabled,
+    supports_native_decision_stream,
+)
+from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
+from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+from wairu.sessions.journal import JournalWriter, contract_digest
+from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary
+from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, response_failure_text
+from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
+from wairu.sessions.turn_pausing import DARWIN_PAUSE_FENCE, SHARED_DARWIN_PAUSE, pending_pause
+from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
+
+
+def _authority(session) -> str:
+    persona = session._active_persona
+    return contract_digest({
+        "persona": getattr(persona, "name", None),
+        "grants": getattr(persona, "tool_allow", None),
+        "persona_prompt": session._persona_prompt_section(),
+        "argument_feedback": session._wairu_config_section("darwin").get("tool_argument_feedback", True),
+        **{name: session._wairu_config_section(name) for name in ("plugins", "hooks", "moderation", "grimoire")},
+    })
+
+
+async def _render(session, recording, payload: dict) -> str:
+    from wairu.repl.session import _UnavailableReply, logger
+
+    if recording.opening.get("darwin_steering") and not recording.opening.get("editor_buffer_guard"):
+        from wairu.sessions.turn_steering import steering_receipts
+
+        writer = recording.writer
+        await session._record_delivered_steering(writer, darwin=True)
+        try:
+            steering = await asyncio.to_thread(steering_receipts, writer.journal, writer.workspace, writer.id)
+        except (OSError, sqlite3.Error) as exc:
+            logger.debug("Could not load steering status for %s: %s", writer.id, exc)
+        else:
+            if outstanding := sum(row["state"] != "delivered" for row in steering):
+                session._recorded_notice(f"Steering corrections without confirmed delivery · {outstanding}.")
+    answer = payload["response"]
+    check = payload.get("required_check")
+    if validation := payload.get("response_validation"):
+        if check is not None:
+            session._recorded_notice(f"Required shell check {required_check_summary(check)}.")
+        if validation["status"] == "invalid_response":
+            return _UnavailableReply(response_failure_text(validation["reason"]))
+        return _UnavailableReply(answer) if required_check_failed(check) else answer
+    if check is None:
+        return answer
+    text = f"Required shell check {required_check_summary(check)}.\n\n{answer}"
+    return _UnavailableReply(text) if required_check_failed(check) else text
+
+
+def _completion_exit(payload: dict) -> int:
+    if payload.get("response_validation", {}).get("status") == "invalid_response":
+        return EXIT_INVALID_RESPONSE
+    return EXIT_REQUIRED_CHECK_FAILED if required_check_failed(payload.get("required_check")) else 0
+
+
+def _claim_operator_interrupt(session) -> bool:
+    claim = getattr(session._ui, "claim_darwin_interrupt", None)
+    return claim is not None and claim() is True
+
+
+async def _operator_interrupt(session, recording, trace=None) -> tuple[str, int]:
+    from wairu.repl.session import _UnavailableReply
+
+    await recording.record_operator_interrupt()
+    if recording.completed is not None:
+        return await _render(session, recording, recording.completed), _completion_exit(recording.completed)
+    if trace is not None:
+        trace.darwin_stop("operator_interrupt")
+    return _UnavailableReply("Darwin interrupted. The turn is saved. Use /recovery to inspect it."), 130
+
+
+def _paused_reply(recording) -> str:
+    from wairu.repl.session import _UnavailableReply
+
+    command = "/resume" if recording.opening.get("editor_buffer_guard") else "/resume-turn"
+    return _UnavailableReply(f"Darwin turn paused. Use /recovery to inspect it, then {command} from the owner.")
+
+
+async def _settle_shared_pause(recording, monitor, trace):
+    if monitor is None:
+        return None
+    await monitor.close()
+    receipt = await asyncio.to_thread(pending_pause, recording.writer)
+    if receipt is None or receipt["state"] not in ("queued", "paused"):
+        return None
+    await move_darwin_pause(recording)
+    if trace is not None:
+        trace.darwin_stop("operator_pause")
+    return _paused_reply(recording)
+
+
+def _live_council(session):
+    if getattr(session, "_agent_council_engine", None) == "darwin":
+        return getattr(session, "_agent_council", None)
+    return None
+
+
+def _pending_coordination(recording, name):
+    approval = recording.extra.get("pending_approval") or {}
+    decision = recording.extra.get("pending_native_decision") or {}
+    proposed = approval.get("act") if approval.get("kind") == "coordination" else decision.get("proposal")
+    if proposed and proposed["action"]["name"] == name:
+        return proposed["iteration"], proposed["action"]
+    return None
+
+
+def _register_repl_tool(session, manager, definition, **handler_options) -> str | None:
+    from wairu.sessions.darwin_stream import darwin_tool_metadata, upsert_darwin_tool
+    from wairu.sessions.tool_dispatch import convert_tools_to_llmcore
+
+    allowed = getattr(session._active_persona, "tool_allow", None)
+    if allowed is not None and definition.name not in allowed:
+        return None
+    registry = getattr(manager, "_tool_manager", None)
+    if not callable(getattr(registry, "restrict_tool_catalog", None)):
+        raise ValueError("The installed llmcore cannot scope Darwin tools to the recorded turn.")
+    [tool] = convert_tools_to_llmcore([definition])
+    if not upsert_darwin_tool(
+        registry, tool, f"wairu.repl.{session.session_id}.{definition.name}",
+        session._make_repl_darwin_tool_handler(definition, **handler_options),
+        darwin_tool_metadata(definition),
+    ):
+        raise ValueError(f"{definition.name} could not be registered for this Darwin turn.")
+    return definition.name
+
+
+def _register_coordination(session, manager, source, scope, **handler_options) -> str | None:
+    if scope is None or source is None or source.recorded_scope() != scope:
+        return None
+    if definitions := source.get_tool_definitions():
+        [definition] = definitions
+        return _register_repl_tool(session, manager, definition, **handler_options)
+    return None
+
+
+async def start_recorded_darwin(
+    session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
+    effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
+    display_prompt: str | None = None, inline_images=(), background_reply=None,
+) -> str:
+    cfg = session._wairu_config_section("darwin")
+    response_contract = None
+    if session.response_schema is not None:
+        native = session._wairu_config_section("protocol").get("interactive_native_response_repair", False)
+        if type(native) is not bool:
+            raise ValueError("[wairu.protocol].interactive_native_response_repair must be a boolean.")
+        response_contract = DarwinResponse.render(session.response_schema, session._require_grimoire_runtime(), native=native)
+    history_turns, history_bytes = dialogue_limits(cfg)
+    history_recall = DialogueRecall.from_config(cfg)
+    limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
+    darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {})}
+    share_reviews = cfg.get("repl_share_approvals", False)
+    if type(share_reviews) is not bool:
+        raise ValueError("[wairu.darwin].repl_share_approvals must be a boolean.")
+    editor = getattr(session._ui, "requires_recorded_darwin", False) is True
+    if editor and getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
+        raise ValueError("The installed llmcore cannot restore recorded editor approvals.")
+    handoff = None
+    if editor and session._ui.requires_editor_edit_handoff:
+        if not session._ui.read_buffer:
+            raise ValueError("Editor-applied handoff requires ACP file-read support.")
+        handoff = "versioned" if session._ui.versioned_edit else "manual"
+    editor_reader = (
+        session._tool_dispatcher.darwin_editor_reader(Path.cwd()) if editor and session._tool_dispatcher else None
+    )
+    editor_patch = (
+        session._tool_dispatcher.darwin_editor_patch(Path.cwd()) if editor and session._tool_dispatcher else None
+    )
+    if share_reviews:
+        limit = cfg.get("repl_shared_approval_bytes", DEFAULT_REVIEW_BYTES)
+        if type(limit) is not int or not 1 <= limit <= DEFAULT_REVIEW_BYTES:
+            raise ValueError(f"[wairu.darwin].repl_shared_approval_bytes must be an integer from 1 to {DEFAULT_REVIEW_BYTES}.")
+        darwin_config["repl_shared_approval_bytes"] = limit
+    for name in ("repl_correct_read_prefixes", "repl_correct_edit_prefixes", "repl_diagnostic_read_hints"):
+        enabled = cfg.get(name, cfg.get("tool_argument_feedback", True))
+        if type(enabled) is not bool:
+            raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
+        darwin_config[name] = enabled
+    cycle = cognitive_cycle_of(manager)
+    question_policy = None
+    protocol = session._wairu_config_section("protocol")
+    questions = cfg.get("repl_questions", protocol.get("interactive_questions", False))
+    background_questions = cfg.get("repl_background_questions", protocol.get("background_questions", False))
+    if type(questions) is not bool or type(background_questions) is not bool:
+        raise ValueError("[wairu.darwin].repl_questions and repl_background_questions must be booleans.")
+    if questions or background_questions:
+        if not all(getattr(cycle, flag, False) is True for flag in ("supports_act_resume", "supports_native_decision_resume")):
+            raise ValueError("The installed llmcore cannot reopen a recorded Darwin question.")
+        question_policy = validate_question_policy({
+            "version": 1, "shared": cfg.get("repl_share_questions", False),
+            "poll_seconds": cfg.get("repl_question_poll_seconds", DEFAULT_QUESTION_POLL_SECONDS),
+            **({"background": True} if background_questions else {}),
+            **({"blocking": False} if not questions else {}),
+        })
+    if read_bytes := read_observation_limit(cfg):
+        if getattr(cycle, "supports_observe_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot continue a recorded file read at OBSERVE.")
+        darwin_config["repl_read_observation_bytes"] = read_bytes
+    darwin_config["reflect_initial_context"] = reflection_context_enabled(
+        cfg, supported=getattr(cycle, "supports_initial_context_in_reflection", False) is True,
+    )
+    observes_edits = all(getattr(cycle, capability, False) is True for capability in (
+        "supports_act_resume", "supports_native_decision_resume", "supports_observe_resume",
+    ))
+    observe_edits = cfg.get("repl_observe_file_edits", observes_edits)
+    if type(observe_edits) is not bool:
+        raise ValueError("[wairu.darwin].repl_observe_file_edits must be a boolean.")
+    if observe_edits and not observes_edits:
+        raise ValueError("The installed llmcore cannot continue a recorded file edit at OBSERVE.")
+    darwin_config["repl_observe_file_edits"] = observe_edits
+    radius = cfg.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES)
+    if type(radius) is not int or not 0 <= radius <= 20:
+        raise ValueError("[wairu.darwin].repl_diagnostic_context_lines must be a whole number from 0 to 20.")
+    darwin_config["repl_diagnostic_context_lines"] = radius
+    prefix_bytes = cfg.get("repl_diagnostic_prefix_bytes", DEFAULT_COMPILER_PREFIX_BYTES)
+    if type(prefix_bytes) is not int or not 0 <= prefix_bytes <= MAX_COMPILER_PREFIX_BYTES:
+        raise ValueError(f"[wairu.darwin].repl_diagnostic_prefix_bytes must be an integer from 0 to {MAX_COMPILER_PREFIX_BYTES}.")
+    darwin_config["repl_diagnostic_prefix_bytes"] = prefix_bytes
+    paths = cfg.get("repl_finish_on_verified_edits", [])
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise ValueError("[wairu.darwin].repl_finish_on_verified_edits must be a list of workspace file paths.")
+    if paths:
+        from wairu.sessions.required_edits import prepare_edit_paths
+
+        if verifier is None:
+            raise ValueError("Set a required shell check for repl_finish_on_verified_edits.")
+        if getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot record native edits for verified delivery.")
+        paths = prepare_edit_paths(Path.cwd(), paths)
+    snapshot_limits(darwin_config)
+    if not darwin_model_calls_metered(manager):
+        raise ValueError("The installed llmcore cannot record interactive Darwin model attempts.")
+    if share_reviews and getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
+        raise ValueError("The installed llmcore cannot restore shared Darwin approvals.")
+    if ((context or verifier is not None or response_contract is not None)
+            and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
+        raise ValueError("The installed llmcore cannot carry saved workspace guidance into Darwin decisions.")
+    if inline_images:
+        from wairu.sessions.handoff_images import require_vision_model
+
+        if not editor:
+            raise ValueError("Use a recorded Darwin ACP session for inline images.")
+        model = require_vision_model(session._llmcore, provider, model)
+    recording = DarwinRecording.create(interactive_parent=session.session_id,
+                                       turn_id=background_reply.turn_id if background_reply else None)
+    writer = recording.writer
+    authority = _authority(session)
+    if background_reply:
+        from wairu.sessions.background_questions import darwin_background_source
+
+        with writer.journal.transaction() as db:
+            source = darwin_background_source(db, writer.workspace, writer.parent, background_reply.origin)
+        route = FlyDarwinRoute.from_extra(source)
+        if (route != FlyDarwinRoute.from_client(session._llmcore, route.provider, route.model)
+                or authority != source["authority"] or editor != bool(source["editor_buffer_guard"])):
+            raise ValueError("Restore the original Darwin model, tool authority and owner surface to admit the queued answer.")
+        effort, listed_effort = source["effort"], source["listed_effort"]
+        if prompt != background_reply.text or display_prompt is not None:
+            raise ValueError("The Darwin follow-up prompt differs from the queued answer.")
+        display_prompt = background_reply.text
+    else:
+        route = FlyDarwinRoute.from_client(session._llmcore, provider, model)
+    if cfg.get("repl_stream_native_decisions") is True:
+        if getattr(cognitive_cycle_of(manager), "supports_native_decision_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot recover streamed Darwin tool decisions.")
+        if not supports_native_decision_stream(session._llmcore, session._llmcore.get_provider(route.provider), route.model):
+            raise ValueError("Select a Darwin route with verifiable native streams or disable repl_stream_native_decisions.")
+        limit = cfg.get("repl_stream_decision_bytes", DEFAULT_NATIVE_DECISION_STREAM_BYTES)
+        if type(limit) is not int or limit < 1:
+            raise ValueError("[wairu.darwin].repl_stream_decision_bytes must be a positive integer.")
+        darwin_config["repl_stream_decision_bytes"] = limit
+    with DarwinVerifierReceipts(session.session_id).writer.claim():
+        if await session._pending_recorded_turn():
+            raise ValueError("A recorded turn is pending. Use /recovery before sending another prompt.")
+        dialogue_scope = None
+        if history_turns and history_bytes:
+            observed = await asyncio.to_thread(
+                dialogue_cursor, writer.journal, writer.workspace, writer.parent, session.llmcore_session_id,
+            )
+            dialogue_scope = (session.llmcore_session_id, observed)
+        dialogue = await asyncio.to_thread(
+            capture_dialogue, writer.journal, writer.workspace, writer.parent, session.llmcore_session_id, session._llmcore,
+            turns=history_turns, byte_limit=history_bytes, query=display_prompt or prompt, recall=history_recall,
+        )
+        if (dialogue and dialogue["text"]
+                and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
+            raise ValueError("The installed llmcore cannot carry prior dialogue into recorded Darwin decisions.")
+        if dialogue is not None:
+            context, dialogue = bind_dialogue(context, dialogue)
+        lookup = None
+        if history_turns and history_bytes:
+            from wairu.sessions.dialogue_lookup import lookup_admission
+
+            lookup = await asyncio.to_thread(
+                lookup_admission, writer.journal, writer.workspace, writer.parent,
+                session.llmcore_session_id, session._wairu_config_section("history"),
+            )
+        source = _live_council(session)
+        council_scope = source.recorded_scope() if source is not None and source.remaining_calls else None
+        swarm = getattr(session, "_swarm", None)
+        swarm_scope = swarm.recorded_scope() if swarm is not None else None
+        coordination = bool(swarm_scope or council_scope)
+        version = DARWIN_COORDINATION_HOOK_VERSION if coordination else 1
+        if response_contract is not None:
+            version = INTERACTIVE_DARWIN_RESPONSE_VERSION
+        if editor:
+            version = DARWIN_EDITOR_READER_VERSION if editor_reader is not None else DARWIN_EDITOR_VERSION
+        if editor_patch is not None or handoff:
+            if not all(getattr(cycle, capability, False) is True for capability in (
+                "supports_act_resume", "supports_native_decision_resume", "supports_observe_resume",
+            )):
+                raise ValueError("The installed llmcore cannot recover recorded editor patch and handoff results.")
+            version = DARWIN_EDITOR_HANDOFF_VERSION if handoff else DARWIN_EDITOR_PATCH_VERSION
+        if inline_images:
+            version = DARWIN_EDITOR_IMAGES_VERSION
+        if (coordination
+                and not all(getattr(cycle, capability, False) is True
+                            for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
+            raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
+        steering = _steering_admission(cfg, session._ui, editor=editor)
+        shared_provider_retry = cfg.get("repl_shared_provider_retry", False)
+        if type(shared_provider_retry) is not bool:
+            raise ValueError("[wairu.darwin].repl_shared_provider_retry must be a boolean.")
+        shared_pause = cfg.get("repl_shared_pause", False)
+        if type(shared_pause) is not bool:
+            raise ValueError("[wairu.darwin].repl_shared_pause must be a boolean.")
+        pause_poll = cfg.get("repl_pause_poll_seconds", DEFAULT_DARWIN_PAUSE_POLL_SECONDS)
+        if shared_pause and (type(pause_poll) not in (float, int) or not math.isfinite(pause_poll) or pause_poll <= 0):
+            raise ValueError("[wairu.darwin].repl_pause_poll_seconds must be positive and finite.")
+        opening = {
+            "prompt": prompt, "context": context, "authority": authority,
+            "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
+            "options": options, "verifier_arguments": verifier.arguments if verifier else None,
+            "max_model_attempts": limits.max_model_attempts if limits else None,
+            **({"display_prompt": display_prompt} if display_prompt is not None else {}),
+            **({"background_reply": background_reply.provenance} if background_reply else {}),
+            **({"verify_after_edits": paths} if paths else {}),
+            **({"prior_dialogue": dialogue} if dialogue is not None else {}),
+            **({"dialogue_lookup": lookup} if lookup is not None else {}),
+            **({"private_council_scope": council_scope} if council_scope else {}),
+            **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
+            **({"response_contract": response_contract.record} if response_contract is not None else {}),
+            **({"editor_buffer_guard": True} if editor else {}),
+            **steering,
+            **({SHARED_PROVIDER_RETRY: True} if shared_provider_retry else {}),
+            **({SHARED_DARWIN_PAUSE: True, "pause_poll_seconds": pause_poll} if shared_pause else {}),
+            **({DARWIN_QUESTION_POLICY: question_policy} if question_policy is not None else {}),
+            **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
+            **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
+            **({"editor_handoff": handoff} if handoff else {}),
+        }
+        if preparing := getattr(session._ui, "darwin_turn_preparing", None):
+            preparing(recording)
+        try:
+            await recording.open(opening, route, limits.timeout_seconds if limits else None, version=version,
+                                 dialogue_scope=dialogue_scope, inline_images=inline_images, background_reply=background_reply)
+        except asyncio.CancelledError:
+            if not _claim_operator_interrupt(session) or not writer.tail:
+                raise
+            response, _ = await _operator_interrupt(session, recording)
+            return response
+        if background_reply:
+            from wairu.sessions.background_questions import background_answer_text
+
+            shown = background_answer_text(background_reply.text)
+            session._record_turn("user", shown, kind="background_answer")
+            if session._ui is not None and (notify := getattr(session._ui, "attached_prompt", None)) is not None:
+                notify(shown)
+        session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
+        return await _drive(session, manager, recording, route, verifier)
+
+
+def _steering_admission(cfg, ui, *, editor):
+    if editor:
+        enabled = cfg.get("repl_editor_steering", True)
+        if type(enabled) is not bool:
+            raise ValueError("[wairu.darwin].repl_editor_steering must be a boolean.")
+        return {"darwin_steering": 1} if enabled else {}
+    owner = cfg.get("repl_owner_steering", True)
+    attached = cfg.get("repl_shared_steering", False)
+    if type(owner) is not bool or type(attached) is not bool:
+        raise ValueError("[wairu.darwin] repl_owner_steering and repl_shared_steering must be booleans.")
+    grants = {}
+    if owner and getattr(ui, "accepts_owner_steering", False) is True:
+        grants["darwin_owner_steering"] = True
+    if attached:
+        grants["darwin_attached_steering"] = True
+    return {"darwin_steering": 1, **grants} if grants else {}
+
+
+async def resume_recorded_darwin(session, recording, *, retry_provider_at: int | None = None) -> str:
+    with DarwinVerifierReceipts(session.session_id).writer.claim():
+        latest = await asyncio.to_thread(latest_interactive_darwin, session.session_id, prefer_pending=True)
+        if latest is None or latest.writer.id != recording.writer.id:
+            raise ValueError("The recorded turn changed. Refresh /recovery before continuing.")
+        if latest.abandoned:
+            raise ValueError("This recorded Darwin turn was abandoned.")
+        if latest.completed is None:
+            editor = getattr(session._ui, "requires_recorded_darwin", False) is True
+            if latest.opening.get("editor_buffer_guard", False) is not editor:
+                raise ValueError("Resume this recorded Darwin turn from its original editor or terminal surface.")
+        if latest.pending and latest.opening.get(SHARED_DARWIN_PAUSE) and not latest.paused:
+            if receipt := await move_darwin_pause(latest):
+                if receipt["state"] == "paused":
+                    return _paused_reply(latest)
+        if retry_provider_at is None and (authorization := latest.pending_shared_provider_retry):
+            retry_provider_at = authorization["attempt"]
+        if retry_provider_at is not None or latest.completed is None:
+            latest.assert_can_resume(retry_provider_at)
+        if latest.completed is not None:
+            return await _render(session, latest, latest.completed)
+        if latest.opening.get("verify_after_edits"):
+            gate = DarwinEditGate(latest)
+            if (not await gate.close_from_pass() and latest.extra.get("final_ready")
+                    and latest.extra["state"].get("termination_reason") == "verified_edits"):
+                raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
+        if (payload := latest.recover_completion()) is not None:
+            if latest.paused:
+                await move_darwin_pause(latest, resume=True)
+            try:
+                await latest.complete(payload)
+            except sqlite3.IntegrityError as exc:
+                if str(exc) != DARWIN_PAUSE_FENCE:
+                    raise
+                await move_darwin_pause(latest)
+                return _paused_reply(latest)
+            return await _render(session, latest, payload)
+        if session._llmcore is None:
+            raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
+        saved = FlyDarwinRoute.from_extra(latest.opening)
+        if FlyDarwinRoute.from_client(session._llmcore, saved.provider, saved.model) != saved:
+            raise ValueError("The recorded Darwin provider configuration changed. Restore the original profile.")
+        if latest.opening["authority"] != _authority(session):
+            raise ValueError("The recorded Darwin persona or tool policy changed. Restore the original profile.")
+        if (manager := await session._ensure_repl_darwin_manager()) is None:
+            raise ValueError("Could not start the terminal Darwin tool bridge.")
+        check = DarwinCompletionCheck(arguments) if (arguments := latest.opening.get("verifier_arguments")) else None
+        if check is not None:
+            session._bind_darwin_verifier(check, manager)
+        if latest.paused:
+            await move_darwin_pause(latest, resume=True)
+            latest.assert_can_resume(retry_provider_at)
+        session._recorded_notice(f"Resuming recorded Darwin turn {latest.writer.id}.")
+        return await _drive(session, manager, latest, saved, check)
+
+
+async def recover_recorded_darwin_swarm(session, batch, **options):
+    from wairu.sessions.darwin_swarm import recover_darwin_swarm
+
+    with DarwinVerifierReceipts(session.session_id).writer.claim():
+        recording = await asyncio.to_thread(latest_interactive_darwin, session.session_id, prefer_pending=True)
+        if recording is None or not recording.pending or session._swarm is None or session._llmcore is None:
+            raise ValueError("Reopen the original pending Darwin conversation to recover its Swarm.")
+        if (recording.opening["authority"] != _authority(session)
+                or recording.opening.get("swarm_session_id") != session._swarm.dispatcher.session_id):
+            raise ValueError("The recorded Darwin Swarm conversation or tool policy changed.")
+        route = FlyDarwinRoute.from_extra(recording.opening)
+        if FlyDarwinRoute.from_client(session._llmcore, route.provider, route.model) != route:
+            raise ValueError("The recorded Darwin route changed. Restore its original profile.")
+        return await recover_darwin_swarm(session._swarm, recording, batch, options)
+
+
+async def _drive(session, manager, recording, route, check) -> str:
+    from wairu.repl.session import _UnavailableReply
+    from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS
+    from wairu.sessions.darwin_swarm import DarwinSwarm
+    from wairu.sessions.trace_catalog import index_capture
+
+    opening = recording.opening
+    if started := getattr(session._ui, "darwin_turn_started", None):
+        started(recording)
+    validate_dialogue(opening.get("prior_dialogue"), opening["context"])
+    tools = session._plugin_registry.get_all_tools() if session._plugin_registry is not None else ()
+    limits = DarwinHeadlessLimits(opening["max_model_attempts"], None)
+    attempts = JournalWriter(recording.writer.journal, str(Path.cwd().resolve()), session.session_id, DARWIN_ATTEMPTS)
+    session._darwin_usage_turn = session._turn_count
+    session._darwin_usage_tally.begin_turn()
+    trace = None
+    exit_code = 1
+    monitor = (DarwinPauseMonitor(recording.writer, opening.get("pause_poll_seconds", DEFAULT_DARWIN_PAUSE_POLL_SECONDS))
+               if opening.get(SHARED_DARWIN_PAUSE) else None)
+
+    def claim_interrupt():
+        return (monitor is not None and monitor.claim_interrupt()) or _claim_operator_interrupt(session)
+
+    try:
+        trace = await session._open_darwin_trace(turn_id=recording.writer.id)
+        council = _live_council(session)
+        swarm = getattr(session, "_swarm", None)
+        council_scope = opening.get("private_council_scope")
+        swarm_scope = opening.get("swarm_scope")
+        council_replay = swarm_replay = None
+        if (council_scope and not council_scope["automatic"]
+                and (council is None or council.recorded_scope() != council_scope)
+                and (council_replay := _pending_coordination(recording, "agent_council")) is not None):
+            from wairu.repl.council_tool import RecoveredDarwinCouncil
+
+            council = RecoveredDarwinCouncil(session, recording.writer, council_scope)
+        if (swarm_scope and swarm is not None and swarm.recorded_scope() != swarm_scope
+                and (swarm_replay := _pending_coordination(recording, "agent_swarm")) is not None):
+            if opening["swarm_session_id"] != swarm.dispatcher.session_id:
+                raise ValueError("The saved Swarm proposal belongs to a different conversation.")
+            swarm = copy(swarm)
+            await asyncio.to_thread(swarm.restore_recorded_scope, swarm_scope)
+        council_name = _register_coordination(
+            session, manager, council, council_scope, private_council=council, coordination_replay=council_replay,
+        )
+        swarm_name = _register_coordination(
+            session, manager, swarm, swarm_scope, swarm=DarwinSwarm(swarm, route), coordination_replay=swarm_replay,
+        )
+        coordination = {name for name in (council_name, swarm_name) if name is not None}
+        admitted_tools = set(coordination)
+        if opening.get("editor_reader"):
+            definition = (
+                session._tool_dispatcher.darwin_editor_reader(recording.writer.workspace)
+                if session._tool_dispatcher else None
+            )
+            if definition is None or not (name := _register_repl_tool(session, manager, definition)):
+                raise ValueError("Reconnect with ACP file-read capability and the recorded editor tool permissions.")
+            admitted_tools.add(name)
+            tools = (*tools, definition)
+        if opening.get("editor_patch"):
+            definition = (
+                session._tool_dispatcher.darwin_editor_patch(recording.writer.workspace)
+                if session._tool_dispatcher else None
+            )
+            if definition is None or not (name := _register_repl_tool(session, manager, definition)):
+                raise ValueError("Reconnect to this Darwin turn with the recorded editor patch permissions.")
+            admitted_tools.add(name)
+            tools = (*tools, definition)
+        if lookup := opening.get("dialogue_lookup"):
+            from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL, dialogue_lookup_definition
+
+            if any(tool.name == DIALOGUE_LOOKUP_TOOL for tool in tools):
+                raise ValueError("A plugin conflicts with the admitted conversation reader.")
+
+            writer = recording.writer
+            definition = dialogue_lookup_definition(
+                writer.journal, writer.workspace, writer.parent, before_turn=writer.id,
+                client=session._llmcore, admission=lookup,
+            )
+            if name := _register_repl_tool(session, manager, definition):
+                admitted_tools.add(name)
+        question_tools = []
+        if opening.get(DARWIN_QUESTION_POLICY):
+            registered_names = {tool.name for tool in tools}
+            for definition in DarwinQuestions(recording, session._prompt_recorded_question).definitions():
+                if definition.name in registered_names:
+                    raise ValueError("A plugin conflicts with an admitted Darwin question tool.")
+                if name := _register_repl_tool(session, manager, definition, operator_interaction=True):
+                    question_tools.append(name)
+                    admitted_tools.add(name)
+                    tools = (*tools, definition)
+        handoff = None
+        if opening.get("editor_handoff"):
+            from wairu.sessions.darwin_editor_handoff import DarwinEditorHandoff
+
+            editor = session._ui
+            if not (getattr(editor, "read_buffer", False) and getattr(editor, "requires_editor_edit_handoff", False)):
+                raise ValueError("Reconnect to this Darwin turn with editor handoff and ACP file reads.")
+            handoff = DarwinEditorHandoff(recording, editor, tools)
+        reviewed_coordination = tuple(name for name, reviewed in (
+            (council_name, council_name is not None and not council_scope["automatic"]), (swarm_name, True),
+        ) if name is not None and reviewed)
+        recovered_coordination = tuple(name for name, replay in (
+            (council_name, council_replay), (swarm_name, swarm_replay),
+        ) if name is not None and replay is not None)
+        if trace is not None:
+            await asyncio.to_thread(index_capture, recording.writer, trace.path, trace)
+        images = ()
+        if opening.get("editor_images"):
+            from wairu.sessions.darwin_editor_images import restore_editor_images
+
+            images = await asyncio.to_thread(restore_editor_images, recording)
+        with session._provider_attempts.tracking():
+            result = await run_headless_darwin_turn(
+                llmcore=session._llmcore, session_id=recording.session_id, prompt=opening["prompt"],
+                provider=route.provider, model=route.model, tools=tools, initial_context=opening["context"],
+                effort=opening["effort"], listed_effort=opening["listed_effort"], pin_route=True,
+                persona_tool_allow=session._darwin_tool_allow(manager, admitted_tools=admitted_tools),
+                required_check=check, limits=limits, trace=trace, recording=recording,
+                response_contract=recording.response_contract, moderation=session._moderation_guard,
+                inline_images=images,
+                claim_interrupt=claim_interrupt,
+                interactive=DarwinInteractiveHost(
+                    manager, session._show_darwin_update, session._darwin_usage_tally,
+                    session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
+                    verifier_post_hook=getattr(session._hook_runner, "has_post_tool", False),
+                    coordination_tools=reviewed_coordination, recovered_coordination=recovered_coordination,
+                    hook_runner=session._hook_runner, editor_handoff=handoff, question_tools=tuple(question_tools),
+                ),
+                **{key: opening["options"][key]
+                   for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},
+            )
+        if (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+            exit_code = 130
+            return paused
+        if (result.response or result.structured_output is not None) and (payload := recording.recover_completion()) is not None:
+            if (recording.response_contract is not None and payload["termination_reason"] == "verified_edits"
+                    and not await DarwinEditGate(recording).close_from_pass()):
+                return _UnavailableReply("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
+            await recording.complete(payload)
+            exit_code = _completion_exit(payload)
+            return await _render(session, recording, payload)
+        reason = result.termination_reason
+        if reason == "operator_interrupt":
+            response, exit_code = await _operator_interrupt(session, recording, trace)
+            return response
+        if trace is not None and reason in HOST_STOP_MESSAGES:
+            trace.darwin_stop(reason)
+        message = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
+        if result.breaker_reason:
+            message += f"\n{BREAKER_LABELS[result.breaker_reason]}."
+        if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed", "steering_changed", "provider_resend_changed",
+                      "attempt_checkpoint_failed", "awaiting_question", "question_changed") and result.error:
+            message += f"\n{result.error}"
+        if result.provider_failure:
+            from wairu.sessions.provider_failure import format_provider_failure
+
+            message += f"\n{format_provider_failure(result.provider_failure)}"
+        return _UnavailableReply(f"{message}\nUse /recovery to inspect the recorded turn.")
+    except DarwinUnavailable as exc:
+        return _UnavailableReply(str(exc))
+    except DarwinStop as exc:
+        if (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+            exit_code = 130
+            return paused
+        message = HOST_STOP_MESSAGES.get(exc.reason, DARWIN_INTERRUPTED_MESSAGE)
+        return _UnavailableReply(f"{message}\n{exc.detail}\nUse /recovery to inspect the recorded turn.")
+    except sqlite3.IntegrityError as exc:
+        if str(exc) == DARWIN_PAUSE_FENCE and (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+            exit_code = 130
+            return paused
+        raise
+    except asyncio.CancelledError:
+        exit_code = 130
+        if claim_interrupt():
+            if (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+                return paused
+            response, exit_code = await _operator_interrupt(session, recording, trace)
+            return response
+        raise
+    except KeyboardInterrupt:
+        exit_code = 130
+        raise
+    finally:
+        if monitor is not None:
+            await monitor.close()
+        session._darwin_attempts = list(recording.attempts.values())
+        if trace is not None:
+            await trace.aclose(exit_code)

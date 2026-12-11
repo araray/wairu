@@ -38,6 +38,34 @@ from wairu.sessions.tool_dispatch import ToolDispatcher
 _MARKER_RE = re.compile(r"^\[(\d+) older turns elided\]$")
 
 
+async def test_recorded_watermark_requires_native_context_preparation(tmp_path):
+    from wairu.sessions.automatic_compaction import compaction_policy
+    from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
+    from wairu.sessions.journal import SessionJournal
+
+    turn = CodingReceipts(SessionJournal(tmp_path), str(tmp_path), parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner", compaction=compaction_policy({"auto": "literal"}))
+    dispatcher = ToolDispatcher(object(), "owner", context_window=ContextWindowPolicy())
+
+    with pytest.raises(UnsettledTurn, match="requires native session preparation"):
+        await dispatcher.run_turn("Check.", "", receipts=turn)
+
+    assert turn.context_pressure is None and turn.active_handoff is None
+
+
+def test_opening_byte_pressure_allows_only_subthreshold_token_growth():
+    from wairu.sessions.automatic_compaction import _replacement_outcome, valid_opening_pressure_bytes
+
+    pressure = {"before_bytes": 180_000, "after_bytes": 70_000, "watermark_bytes": 128_000,
+                "before_tokens": 100, "after_tokens": 150, "watermark_tokens": 200,
+                "budget": {"prompt_tokens_available": 300}}
+    assert valid_opening_pressure_bytes({"opening_threshold_bytes": 128_000}, pressure)
+    assert not valid_opening_pressure_bytes({}, pressure)
+    assert _replacement_outcome(pressure) == "compacted"
+    assert _replacement_outcome({**pressure, "after_tokens": 200}) == "no_reduction"
+    assert _replacement_outcome({**pressure, "after_bytes": 180_000}) == "no_reduction"
+
+
 def _role_value(role: Any) -> str:
     """Normalise a Message.role (enum or str) to its string value."""
     return str(getattr(role, "value", role))

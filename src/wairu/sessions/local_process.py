@@ -1,0 +1,351 @@
+"""Bounded local process capture shared by shell tools and detached jobs."""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import os
+import signal
+import subprocess
+import sys
+from collections.abc import Callable
+from contextlib import suppress
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any, Protocol, TypeVar
+
+from wairu.sessions.live_process_usage import observe_local_process
+from wairu.sessions.process_usage import encode_resource_usage, valid_resource_usage
+
+BASH_PATH = "/bin/bash"
+MAX_OUTPUT_TAIL_LINES = 2_000
+_PipeText = TypeVar("_PipeText", str, bytes)
+
+
+def last_output_lines(text: _PipeText, limit: int, newline: _PipeText) -> _PipeText:
+    """Select the suffix of a pipe, retaining its original line endings."""
+    if limit <= 0:
+        return text
+    # A trailing newline belongs to the previous line. An unterminated
+    # final line counts as a line too.
+    boundaries = limit + text.endswith(newline)
+    parts = text.rsplit(newline, boundaries)
+    return newline.join(parts[1:]) if len(parts) > boundaries else text
+
+
+def valid_output_tail_lines(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= MAX_OUTPUT_TAIL_LINES
+
+
+def shell_command_argv(command: str, *, pipefail: bool) -> list[str]:
+    if pipefail:
+        return [BASH_PATH, "--noprofile", "--norc", "-o", "pipefail", "-c", command]
+    return ["/bin/sh", "-c", command]
+
+
+class ShellOutputSink(Protocol):
+    def append(self, descriptor: int, data: bytes) -> None: ...
+
+    def publish(self, truncated: tuple[bool, bool]) -> dict: ...
+
+
+shell_output_sink: ContextVar[ShellOutputSink | None] = ContextVar("shell_output_sink", default=None)
+
+
+class LiveShellOutput:
+    """An in-process tail of each pipe for one approved foreground command."""
+
+    TAIL_BYTES = 16 * 1024
+
+    def __init__(self, turn_id: str, step: int, effect_sequence: int) -> None:
+        self.turn_id = turn_id
+        self.step = step
+        self.effect_sequence = effect_sequence
+        self.finished = False
+        self.resource_usage = None
+        self.process_sample = None
+        self._tails = {1: bytearray(), 2: bytearray()}
+        self._observed = {1: 0, 2: 0}
+
+    def append(self, descriptor: int, data: bytes) -> None:
+        tail = self._tails[descriptor]
+        tail.extend(data[-self.TAIL_BYTES:])
+        del tail[:-self.TAIL_BYTES]
+        self._observed[descriptor] += len(data)
+
+    def snapshot(self, stream: str) -> tuple[bytes, int]:
+        descriptor = 1 if stream == "stdout" else 2
+        tail = self._tails[descriptor]
+        return bytes(tail), self._observed[descriptor] - len(tail)
+
+    def observe_process_sample(self, sample: dict) -> None:
+        if not self.finished:
+            self.process_sample = sample
+
+    def finish(self, resource_usage=None) -> None:
+        if self.finished:
+            return
+        self.resource_usage = resource_usage
+        self.finished = True
+
+
+class _OutputPreview:
+    """Keep bounded UTF-8 text while draining the entire pipe."""
+
+    def __init__(self, limit: int, *, excerpt: bool, tail_lines: int = 0) -> None:
+        self.limit = max(0, limit)
+        self.remaining = self.limit
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.parts: list[str] = []
+        self.truncated = False
+        self.excerpt = excerpt
+        self.tail_lines = tail_lines
+        self.tail_limit = self.limit if tail_lines else self.limit - self.limit // 4 if excerpt else 0
+        self.tail = ""
+        self.observed = 0
+
+    def append(self, data: bytes, *, final: bool = False) -> None:
+        if self.truncated and not (self.excerpt or self.tail_lines):
+            return
+        decoded = self.decoder.decode(data, final=final)
+        if self.excerpt or self.tail_lines:
+            self.observed += len(decoded)
+        if self.tail_limit and decoded:
+            self.tail = (self.tail + decoded[-self.tail_limit:])[-self.tail_limit:]
+        if self.tail_lines:
+            self.truncated = self.observed > self.limit
+            return
+        prefix = decoded[: self.remaining]
+        if prefix:
+            self.parts.append(prefix)
+            self.remaining -= len(prefix)
+        self.truncated |= len(decoded) > len(prefix)
+
+    def finish(self) -> str:
+        self.append(b"", final=True)
+        if self.tail_lines:
+            text = last_output_lines(self.tail, self.tail_lines, "\n")
+            omitted = self.observed - len(text)
+            self.truncated = omitted > 0
+            if self.truncated:
+                return "\n".join(filter(None, (f"... ({omitted} chars omitted) ...", text)))
+            return text
+        text = "".join(self.parts)
+        if self.truncated:
+            if self.excerpt:
+                head = text[:self.limit - self.tail_limit]
+                omitted = self.observed - self.limit
+                marker = f"... ({omitted} chars omitted) ..."
+                return "\n".join(part for part in (head, marker, self.tail) if part)
+            return text + f"\n... (truncated at {self.limit} chars)"
+        return text
+
+
+class _CommandCapture(asyncio.SubprocessProtocol):
+    def __init__(self, limit: int, *, excerpt: bool, tail_lines: int = 0) -> None:
+        self.stdout = _OutputPreview(limit, excerpt=excerpt, tail_lines=tail_lines)
+        self.stderr = _OutputPreview(limit, excerpt=excerpt, tail_lines=tail_lines)
+        self.sink = shell_output_sink.get()
+        self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        if self.sink is not None:
+            self.sink.append(fd, data)
+        (self.stdout if fd == 1 else self.stderr).append(data)
+
+    def result(self, returncode: int, *, timeout_diagnostic: str = "") -> dict[str, Any]:
+        stdout, stderr = self.stdout.finish(), self.stderr.finish()
+        result = {
+            "returncode": returncode,
+            "stdout": stdout,
+            "stderr": "\n".join(filter(None, (stderr, timeout_diagnostic))),
+            "timed_out": bool(timeout_diagnostic),
+        }
+        if self.sink is not None:
+            outputs = self.sink.publish((self.stdout.truncated, self.stderr.truncated))
+            if outputs:
+                result["output_artifacts"] = outputs
+        return result
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if exc is None:
+            self.closed.set_result(None)
+        else:
+            self.closed.set_exception(exc)
+
+
+async def _terminate_command(
+    transport: asyncio.SubprocessTransport, capture: _CommandCapture, *, grace: float = 0,
+) -> None:
+    # POSIX shells and ordinary children share the private group created at spawn.
+    # Close our read ends too: a detached descendant can retain a pipe descriptor.
+    try:
+        if os.name == "posix":
+            if grace:
+                try:
+                    os.killpg(transport.get_pid(), signal.SIGTERM)
+                    await asyncio.wait_for(asyncio.shield(capture.closed), grace)
+                except (ProcessLookupError, TimeoutError):
+                    pass
+            try:
+                os.killpg(transport.get_pid(), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    finally:
+        transport.close()
+        await asyncio.shield(capture.closed)
+
+
+async def _await_child_exit(pid: int) -> None:
+    """Observe exit and leave the process waitable for wait4."""
+    try:
+        descriptor = os.pidfd_open(pid)
+    except (AttributeError, OSError):
+        # Older or restricted kernels can still check exit without blocking or reaping.
+        while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:  # noqa: ASYNC110, ASYNC222
+            await asyncio.sleep(0.025)
+        return
+
+    loop = asyncio.get_running_loop()
+    exited = loop.create_future()
+
+    def ready():
+        loop.remove_reader(descriptor)
+        if not exited.done():
+            exited.set_result(None)
+
+    try:
+        loop.add_reader(descriptor, ready)
+        await exited
+    finally:
+        loop.remove_reader(descriptor)
+        os.close(descriptor)
+
+
+def _reap_with_usage(process):
+    _, status, usage = os.wait4(process.pid, 0)
+    process.returncode = os.waitstatus_to_exitcode(status)
+    return encode_resource_usage(usage)
+
+
+async def _run_accounted_command(command, capture, options, timeout_seconds, on_usage, on_process_sample):
+    # asyncio's subprocess watcher reaps with waitpid. Own the wait for this child
+    # so concurrent children cannot either consume or inflate its measurements.
+    process = subprocess.Popen(command, shell=isinstance(command, str), bufsize=0, **options)  # noqa: ASYNC220
+    loop = asyncio.get_running_loop()
+    pipes = ((1, process.stdout), (2, process.stderr))
+    readers = {}
+    timed_out = False
+    settled = False
+
+    def read_pipe(descriptor, fd, done):
+        if done.done():
+            return
+        try:
+            chunk = os.read(fd, 256 * 1024)
+            if chunk:
+                capture.pipe_data_received(descriptor, chunk)
+                return
+        except BlockingIOError:
+            return
+        except Exception as exc:
+            done.set_exception(exc)
+        else:
+            done.set_result(None)
+        loop.remove_reader(fd)
+
+    async with observe_local_process(process.pid, on_process_sample):
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                for descriptor, pipe in pipes:
+                    fd = pipe.fileno()
+                    os.set_blocking(fd, False)
+                    done = loop.create_future()
+                    loop.add_reader(fd, read_pipe, descriptor, fd, done)
+                    readers[fd] = done
+                await asyncio.gather(*readers.values())
+                await _await_child_exit(process.pid)
+            settled = True
+        except TimeoutError:
+            timed_out = True
+        finally:
+            if not settled:
+                # Keep the leader waitable through kill to preserve the group identity
+                # even when a descendant has held a stdout or stderr descriptor open.
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            for fd, done in readers.items():
+                loop.remove_reader(fd)
+                done.cancel()
+            for _, pipe in pipes:
+                pipe.close()
+            if settled:
+                usage = _reap_with_usage(process)
+            else:
+                usage = await asyncio.shield(asyncio.to_thread(_reap_with_usage, process))
+
+    if valid_resource_usage(usage):
+        on_usage(usage)
+    if timed_out:
+        return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+    return capture.result(process.returncode)
+
+
+async def run_local_command(
+    command: str | list[str],
+    *,
+    timeout_seconds: float,
+    output_limit: int,
+    output_excerpt: bool = False,
+    output_tail_lines: int = 0,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    stdin_data: bytes | None = None,
+    termination_grace: float = 0,
+    on_started: Callable[[], None] | None = None,
+    on_usage: Callable[[dict], None] | None = None,
+    on_process_sample: Callable[[dict], None] | None = None,
+) -> dict[str, Any]:
+    """Run a command with isolated input, bounded output and process-group cancellation."""
+    capture = _CommandCapture(output_limit, excerpt=output_excerpt, tail_lines=output_tail_lines)
+    loop = asyncio.get_running_loop()
+    options = {
+        "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
+        "start_new_session": os.name == "posix",
+        "stdin": asyncio.subprocess.DEVNULL if stdin_data is None else asyncio.subprocess.PIPE,
+    }
+    if (sys.platform == "linux" and on_usage is not None
+            and stdin_data is None and on_started is None and not termination_grace):
+        return await _run_accounted_command(command, capture, options, timeout_seconds, on_usage, on_process_sample)
+    if isinstance(command, str):
+        pending = loop.subprocess_shell(lambda: capture, command, **options)
+    else:
+        pending = loop.subprocess_exec(lambda: capture, *command, **options)
+    spawn = asyncio.create_task(pending)
+    try:
+        transport, _ = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        transport, _ = await spawn
+        await _terminate_command(transport, capture, grace=termination_grace)
+        raise
+
+    async with observe_local_process(transport.get_pid(), on_process_sample):
+        try:
+            if stdin_data is not None:
+                pipe = transport.get_pipe_transport(0)
+                if pipe is not None:
+                    pipe.write(stdin_data)
+                    pipe.close()
+            if on_started is not None:
+                on_started()
+            await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
+        except TimeoutError:
+            await _terminate_command(transport, capture, grace=termination_grace)
+            return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+        except asyncio.CancelledError:
+            await _terminate_command(transport, capture, grace=termination_grace)
+            raise
+        else:
+            return capture.result(transport.get_returncode())
+        finally:
+            transport.close()

@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1090" width="1000" height="1090" role="img" aria-labelledby="sc-title sc-desc">
+  <title id="sc-title">Swarm review to Council evidence in Wairu NEXT</title>
+  <desc id="sc-desc">Parallel Swarm reviewer workers each produce a report and native read receipts. The operator selects findings and scoped passages. A Council preview pins the roster and the evidence digests. Independent seats, each with its own model identity, see only their scoped sources and produce ballots. The Council memo retains votes, objections and citations. A report and a verified exact source citation are distinct evidence types. A formal recommendation requires agreement across distinct model identities.</desc>
+  <rect x="0" y="0" width="1000" height="1090" fill="#FAF7F0"/>
+
+  <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, 'DejaVu Sans', sans-serif">
+    <!-- Title -->
+    <text x="40" y="58" font-size="32" font-weight="700" fill="#1F3A5F">Swarm review to Council evidence</text>
+    <text x="40" y="92" font-size="20" fill="#4A5363">Parallel findings become a pinned, independently judged record</text>
+
+    <text x="40" y="140" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">SWARM REVIEWERS, IN PARALLEL</text>
+
+    <!-- Workers -->
+    <g>
+      <rect x="40" y="160" width="280" height="110" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
+      <text x="60" y="198" font-size="21" font-weight="700" fill="#1C2533">Reviewer worker 1</text>
+      <rect x="360" y="160" width="280" height="110" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
+      <text x="380" y="198" font-size="21" font-weight="700" fill="#1C2533">Reviewer worker 2</text>
+      <rect x="680" y="160" width="280" height="110" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
+      <text x="700" y="198" font-size="21" font-weight="700" fill="#1C2533">Reviewer worker 3</text>
+    </g>
+    <g font-family="'DejaVu Sans Mono', Menlo, Consolas, ui-monospace, monospace" font-size="19" text-anchor="middle">
+      <rect x="54" y="214" width="88" height="36" rx="8" fill="#E6ECF4" stroke="#1F3A5F" stroke-width="1.5"/>
+      <text x="98" y="239" fill="#1F3A5F">report</text>
+      <rect x="150" y="214" width="160" height="36" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
+      <text x="230" y="239" fill="#155652">read receipts</text>
+
+      <rect x="374" y="214" width="88" height="36" rx="8" fill="#E6ECF4" stroke="#1F3A5F" stroke-width="1.5"/>
+      <text x="418" y="239" fill="#1F3A5F">report</text>
+      <rect x="470" y="214" width="160" height="36" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
+      <text x="550" y="239" fill="#155652">read receipts</text>
+
+      <rect x="694" y="214" width="88" height="36" rx="8" fill="#E6ECF4" stroke="#1F3A5F" stroke-width="1.5"/>
+      <text x="738" y="239" fill="#1F3A5F">report</text>
+      <rect x="790" y="214" width="160" height="36" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
+      <text x="870" y="239" fill="#155652">read receipts</text>
+    </g>
+
+    <!-- Converge to operator -->
+    <g stroke="#1F3A5F" stroke-width="2.5" fill="none">
+      <path d="M180 270 V298 H820 V270"/>
+      <line x1="500" y1="270" x2="500" y2="326"/>
+    </g>
+    <polygon points="500,336 493,324 507,324" fill="#1F3A5F"/>
+
+    <!-- Operator -->
+    <text x="40" y="384" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">OPERATOR</text>
+    <rect x="250" y="338" width="500" height="82" rx="12" fill="#FFFFFF" stroke="#C98A1B" stroke-width="2"/>
+    <text x="500" y="372" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Operator selects</text>
+    <text x="500" y="402" font-size="19" fill="#4A5363" text-anchor="middle">findings and scoped passages</text>
+
+    <line x1="500" y1="420" x2="500" y2="448" stroke="#1F3A5F" stroke-width="2.5"/>
+    <polygon points="500,458 493,446 507,446" fill="#1F3A5F"/>
+
+    <!-- Council preview -->
+    <text x="40" y="510" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">COUNCIL</text>
+    <rect x="250" y="460" width="500" height="90" rx="12" fill="#1F3A5F"/>
+    <text x="500" y="496" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="middle">Council preview</text>
+    <text x="500" y="528" font-size="19" fill="#F2C66D" text-anchor="middle">pins roster and evidence digests</text>
+
+    <!-- Fan out to seats -->
+    <g stroke="#1D6F6B" stroke-width="2.5" fill="none">
+      <line x1="500" y1="550" x2="500" y2="576"/>
+      <path d="M180 598 V576 H820 V598"/>
+      <line x1="500" y1="576" x2="500" y2="598"/>
+    </g>
+    <g fill="#1D6F6B">
+      <polygon points="180,608 173,596 187,596"/>
+      <polygon points="500,608 493,596 507,596"/>
+      <polygon points="820,608 813,596 827,596"/>
+    </g>
+
+    <!-- Seats -->
+    <rect x="40" y="610" width="280" height="130" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
+    <text x="60" y="648" font-size="21" font-weight="700" fill="#1C2533">Seat 1 · model A</text>
+    <text x="60" y="678" font-size="19" fill="#4A5363">sees its scoped sources</text>
+
+    <rect x="360" y="610" width="280" height="130" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
+    <text x="380" y="648" font-size="21" font-weight="700" fill="#1C2533">Seat 2 · model B</text>
+    <text x="380" y="678" font-size="19" fill="#4A5363">sees its scoped sources</text>
+
+    <rect x="680" y="610" width="280" height="130" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
+    <text x="700" y="648" font-size="21" font-weight="700" fill="#1C2533">Seat 3 · model C</text>
+    <text x="700" y="678" font-size="19" fill="#4A5363">sees its scoped sources</text>
+
+    <g font-family="'DejaVu Sans Mono', Menlo, Consolas, ui-monospace, monospace" font-size="19" text-anchor="middle">
+      <rect x="60" y="692" width="90" height="34" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
+      <text x="105" y="716" fill="#155652">ballot</text>
+      <rect x="380" y="692" width="90" height="34" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
+      <text x="425" y="716" fill="#155652">ballot</text>
+      <rect x="700" y="692" width="90" height="34" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
+      <text x="745" y="716" fill="#155652">ballot</text>
+    </g>
+
+    <!-- Converge to memo -->
+    <g stroke="#1D6F6B" stroke-width="2.5" fill="none">
+      <path d="M180 740 V766 H820 V740"/>
+      <line x1="500" y1="740" x2="500" y2="788"/>
+    </g>
+    <polygon points="500,798 493,786 507,786" fill="#1D6F6B"/>
+
+    <!-- Memo -->
+    <text x="40" y="850" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">RECORD</text>
+    <rect x="250" y="800" width="500" height="90" rx="12" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="2"/>
+    <text x="500" y="836" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Council memo</text>
+    <text x="500" y="868" font-size="19" fill="#4A5363" text-anchor="middle">votes · objections · citations</text>
+
+    <!-- Memo to recommendation -->
+    <path d="M750 845 H795 V916" fill="none" stroke="#C98A1B" stroke-width="2.5"/>
+    <polygon points="795,926 788,914 802,914" fill="#C98A1B"/>
+
+    <!-- Evidence types -->
+    <rect x="40" y="928" width="560" height="132" rx="12" fill="#FFFFFF" stroke="#D8D0BF" stroke-width="1.5"/>
+    <text x="60" y="960" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">TWO DISTINCT EVIDENCE TYPES</text>
+    <g font-family="'DejaVu Sans Mono', Menlo, Consolas, ui-monospace, monospace" font-size="19" text-anchor="middle">
+      <rect x="60" y="974" width="110" height="34" rx="8" fill="#E6ECF4" stroke="#1F3A5F" stroke-width="1.5"/>
+      <text x="115" y="998" fill="#1F3A5F">report</text>
+      <rect x="60" y="1014" width="110" height="34" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
+      <text x="115" y="1038" fill="#155652">citation</text>
+    </g>
+    <text x="186" y="998" font-size="19" fill="#4A5363">a worker's account of findings</text>
+    <text x="186" y="1038" font-size="19" fill="#4A5363">exact source passage, verified</text>
+
+    <!-- Recommendation rule -->
+    <rect x="630" y="928" width="330" height="132" rx="12" fill="#F8ECD2" stroke="#C98A1B" stroke-width="2"/>
+    <text x="795" y="966" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Formal recommendation</text>
+    <text x="795" y="1000" font-size="19" fill="#7A500A" text-anchor="middle">requires agreement across</text>
+    <text x="795" y="1028" font-size="19" fill="#7A500A" text-anchor="middle">distinct model identities</text>
+  </g>
+</svg>

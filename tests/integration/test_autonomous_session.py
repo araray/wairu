@@ -486,6 +486,15 @@ class TestDarwinExecutionEngine:
 
     async def test_darwin_iteration_calls_manager_run(self, darwin_session):
         """Darwin iteration is bounded to one llmcore agent iteration."""
+        from llmcore.agents.cognitive.models import EnhancedAgentState
+
+        from wairu.sessions.darwin_state import WairuDarwinState
+
+        state = EnhancedAgentState(goal="saved work")
+        state.set_working_memory("using_activity_fallback", True)
+        state.set_working_memory("pending_activities_text", "old proposal")
+        state.set_working_memory("saved_fact", "retained")
+        darwin_session._agent_state = state
         darwin_manager = AsyncMock()
         darwin_manager.run = AsyncMock(
             return_value=SimpleNamespace(
@@ -515,6 +524,11 @@ class TestDarwinExecutionEngine:
         assert call_kwargs["model_name"] == "qwen3:1.7b"
         assert call_kwargs["session_id"] == "fly-test-darwin-001"
         assert call_kwargs["skip_goal_classification"] is True
+        effective_state = call_kwargs["agent_state"]
+        assert isinstance(effective_state, WairuDarwinState)
+        assert "using_activity_fallback" not in effective_state.working_memory
+        assert effective_state.get_working_memory("pending_activities_text") is None
+        assert effective_state.get_working_memory("saved_fact") == "retained"
 
     async def test_darwin_iteration_exports_context_failure_events(self, darwin_session):
         """llmcore context diagnostics are surfaced through Wairu results."""
@@ -716,6 +730,33 @@ class TestDarwinExecutionEngine:
         ]
         assert result["darwin_iteration_summaries"][0]["action"]["name"] == "inspect_file"
 
+    async def test_resumed_darwin_iteration_keeps_failed_result_with_current_call(self, darwin_session):
+        from wairu.sessions.darwin_state import WairuDarwinState
+
+        state = WairuDarwinState(goal="Check build")
+        state.start_iteration(1)
+        state.complete_iteration()
+        darwin_session._agent_state = state
+        darwin_session._darwin_manager = AsyncMock()
+        payload = {"returncode": 7, "stderr": "current diagnostics"}
+
+        async def run(**kwargs):
+            darwin_session._record_darwin_tool_result("run_command", payload)
+            return SimpleNamespace(iteration_summaries=[
+                {"iteration_number": 1, "action": {"name": "run_command"},
+                 "tool_result": {"content": "earlier success", "is_error": False}},
+                {"iteration_number": 2, "action": {"name": "run_command"},
+                 "tool_result": {"content": "Command exit 7", "is_error": True}},
+            ])
+
+        darwin_session._darwin_manager.run.side_effect = run
+        result = await darwin_session.run_iteration()
+
+        assert result["tools_executed"] == [
+            {"tool_name": "run_command", "arguments": {}, "success": False, "iteration": 2,
+             "error": "Command exit 7", "result": payload},
+        ]
+
     def test_darwin_tools_executed_reattaches_structured_result(self, darwin_session):
         """A buffered raw tool result is reattached as the record's dict result.
 
@@ -893,38 +934,41 @@ class TestDarwinExecutionEngine:
         assert darwin_session._agent_state is agent_state
 
     async def test_darwin_iteration_reuses_restored_agent_state(self, darwin_session):
-        """A restored llmcore state is passed into the next Darwin run."""
-        restored_state = SimpleNamespace(
+        """Adopt the llmcore resume snapshot and retain its progress across runs."""
+        from llmcore.agents.cognitive.models import EnhancedAgentState
+
+        from wairu.sessions.darwin_state import WairuDarwinState
+
+        state = EnhancedAgentState(
+            goal=darwin_session.goal,
             session_id="fly-test-darwin-001",
-            iteration_count=2,
             progress_estimate=0.5,
-            is_finished=False,
-            current_plan_step_index=0,
-            plan=[],
-            plan_steps_status=[],
-            total_tokens_used=0,
-            total_tool_calls=0,
-            awaiting_human_approval=False,
         )
-        darwin_session._agent_state = restored_state
+        snapshot = state.to_resume_snapshot()
+        snapshot["metrics"]["iteration_count"] = 2
+        darwin_session._agent_state = EnhancedAgentState.from_resume_snapshot(snapshot)
         darwin_session._darwin_manager = AsyncMock()
-        darwin_session._darwin_manager.run = AsyncMock(
-            return_value=SimpleNamespace(
+        async def run(*, agent_state, **kwargs):
+            return SimpleNamespace(
                 final_answer="working",
                 success=False,
                 iteration_count=3,
                 total_tokens=0,
                 error=None,
-                agent_state=restored_state,
+                agent_state=agent_state,
             )
-        )
+
+        darwin_session._darwin_manager.run = AsyncMock(side_effect=run)
 
         await darwin_session.run_iteration()
+        effective_state = darwin_session._darwin_manager.run.await_args.kwargs["agent_state"]
+        assert isinstance(effective_state, WairuDarwinState)
+        assert effective_state.iteration_count == 2
+        assert effective_state.progress_estimate == 0.5
+        assert effective_state.session_id == "fly-test-darwin-001"
 
-        assert (
-            darwin_session._darwin_manager.run.await_args.kwargs["agent_state"]
-            is restored_state
-        )
+        await darwin_session.run_iteration()
+        assert darwin_session._darwin_manager.run.await_args.kwargs["agent_state"] is effective_state
 
     async def test_registers_plugin_tools_with_darwin_tool_manager(self, darwin_session):
         """Wairu plugin tools are executable through Darwin's ToolManager."""
@@ -1251,19 +1295,23 @@ class TestDarwinExecutionEngine:
         assert tool_manager._tool_metadata["danger_tool"]["permissions"] == ["write_fs"]
         assert tool_manager._tool_metadata["danger_tool"]["execution_target"] == "local"
         assert tool_manager._tool_metadata["danger_tool"]["tags"] == ["filesystem"]
-        assert darwin_session._darwin_pending_tool_approval == [
-            {
-                "tool_name": "danger_tool",
-                "arguments": {"path": "/tmp/file"},
-                "risk_level": "high",
-                "description": "Danger tool",
-            }
-        ]
+        offer, = darwin_session._darwin_pending_tool_approval
+        assert offer["tool_name"] == "danger_tool"
+        assert offer["arguments"] == {"path": "/tmp/file"}
+        assert offer["risk_level"] == "high"
+        assert not darwin_session.approve_pending_tool({**offer, "arguments": {"path": "/tmp/other"}})
+        assert darwin_session.approve_pending_tool(offer)
+        assert not darwin_session.approve_pending_tool(offer)
 
-        darwin_session.approve_tool("danger_tool")
-        allowed = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/file"})
+        with darwin_session._deferred_tool_approvals.attempt():
+            changed = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/other"})
+            allowed = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/file"})
+            again = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/file"})
+        assert changed.is_error is True
         assert allowed.is_error is False
         assert allowed.content == "deleted /tmp/file"
+        assert again.is_error is True
+        assert not darwin_session._approved_tools
 
     async def test_darwin_iteration_surfaces_pending_approval(self, darwin_session):
         """Pending approvals are copied into the Wairu iteration result."""
@@ -1278,10 +1326,8 @@ class TestDarwinExecutionEngine:
         darwin_session._darwin_manager = AsyncMock()
 
         async def run_with_pending_approval(**kwargs):
-            darwin_session._add_darwin_pending_tool_approval(
-                tool_def,
-                {"path": "/tmp/file"},
-            )
+            with pytest.raises(PermissionError, match="requires Wairu approval"):
+                await darwin_session._darwin_approval_strategy(tool_def, {"path": "/tmp/file"})
             return SimpleNamespace(
                 final_answer="approval needed",
                 success=False,

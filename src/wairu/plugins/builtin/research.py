@@ -37,10 +37,23 @@ import asyncio
 import logging
 import os
 import tempfile
+from inspect import isawaitable
+from collections import Counter
+from hashlib import sha256
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Optional
+from typing import Any, Awaitable, Callable, ClassVar, Optional
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.research_claims import (
+    MAX_CLAIM_CHARS,
+    MAX_CLAIMS,
+    WebEvidence,
+    assessments,
+    imported_passages,
+    insufficient,
+    verifier_input,
+)
 from wairu.sessions.research_corpus import (
     DEFAULT_MAX_INGEST_BYTES,
     assert_run_scoped,
@@ -48,6 +61,7 @@ from wairu.sessions.research_corpus import (
     research_collection_name,
     within_size_bound,
 )
+from wairu.sessions.research_provenance import DocumentRevision, ImportedDocument
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +69,8 @@ logger = logging.getLogger(__name__)
 _INGEST_TOOL_NAMES: frozenset[str] = frozenset({"research_ingest", "research_search"})
 
 _DEFAULT_TOP_K: int = 8
+_MAX_RESEARCH_HITS: int = 50
+_MAX_RESEARCH_EXCERPT_BYTES: int = 48 * 1024
 _DEFAULT_FETCH_TIMEOUT: int = 30
 # Per-run corpus retrieval strategy. Passed EXPLICITLY to semantiscan (its own
 # default is "vector"); research grounding wants hybrid retrieval.
@@ -78,6 +94,10 @@ class ResearchPlugin(WairuPlugin):
         # Live accessor to the full research working memory (synthesis_draft /
         # findings), used by research_verify to auto-extract claims.
         self._memory_getter: Optional[Callable[[], dict[str, Any]]] = None
+        self._evidence_observer: Callable[[str, str, list[dict]], None | Awaitable[None]] | None = None
+        self._claim_judge: Callable[[str], Awaitable[str]] | None = None
+        self._web_evidence = WebEvidence()
+        self._imported_sources: dict[str, dict] = {}
 
         # F9 part B — per-run ingestion gating (all default OFF/conservative).
         self._ingest_enabled: bool = bool(self.config.get("ingest", False))
@@ -98,9 +118,12 @@ class ResearchPlugin(WairuPlugin):
         self._corpus_override: Any = None  # test seam (an object with the corpus API)
         self._collection_created: bool = False
         self._cleaned_up: bool = False
-        # Map an ingested document's on-disk path → its originating source, so
-        # retrieved chunks can be linked back to a part-A citation id.
         self._ingested: dict[str, dict[str, Any]] = {}
+        self._documents: dict[str, tuple[ImportedDocument, dict[str, Any], bool]] = {}
+        self._corpus_observer: Callable[[dict], Awaitable[None]] | None = None
+        self._ingest_lock = asyncio.Lock()
+        self._reopen_collection = False
+        self._retain_for_recovery = False
 
         self._initialized = True
 
@@ -133,6 +156,92 @@ class ResearchPlugin(WairuPlugin):
         """Inject the shared LLMCore instance (used to build the corpus backend)."""
         self._llmcore = llmcore
 
+    def set_evidence_observer(self, observe: Callable[[str, str, list[dict]], None | Awaitable[None]]) -> None:
+        """Capture passages at the tool boundary before a model sees the result."""
+        self._evidence_observer = observe
+
+    async def _observe_evidence(self, kind: str, query: str, hits: list[dict]) -> None:
+        if self._evidence_observer is not None:
+            observed = self._evidence_observer(kind, query, hits)
+            if isawaitable(observed):
+                await observed
+
+    def set_claim_judge(self, judge: Callable[[str], Awaitable[str]]) -> None:
+        self._claim_judge = judge
+
+    def set_corpus_checkpoint(self, save: Callable[[dict], Awaitable[None]], saved: dict | None = None) -> list[dict]:
+        """Keep acknowledged imports available until the study finishes."""
+        if saved is not None:
+            self._restore_corpus_checkpoint(saved)
+        self._corpus_observer = save
+        self._retain_for_recovery = True
+        return [citation.copy() for citation in self._imported_sources.values()]
+
+    def _restore_corpus_checkpoint(self, saved: dict) -> None:
+        if not isinstance(saved, dict):
+            raise ValueError("Invalid research corpus checkpoint")
+        manifest = dict(saved)
+        collection = research_collection_name(self._run_id)
+        assert_run_scoped(collection, default_collection=self._default_collection)
+        if (
+            manifest.pop("digest", None) != contract_digest(manifest)
+            or manifest.get("version") != 1 or manifest.get("run") != self._run_id
+            or manifest.get("collection") != collection
+            or not isinstance(manifest.get("documents"), list) or not manifest["documents"]
+        ):
+            raise ValueError("Invalid research corpus checkpoint for this study")
+        documents = {}
+        for entry in manifest["documents"]:
+            document = ImportedDocument.from_checkpoint(entry["document"])
+            link, downloaded = entry["link"], entry["downloaded"]
+            if (
+                not isinstance(link, dict) or set(link) != {"source_id", "url", "title"}
+                or not all(isinstance(value, str) for value in link.values())
+                or not link["source_id"] or not link["url"] or type(downloaded) is not bool
+                or document.indexed_path in documents
+            ):
+                raise ValueError("Invalid research corpus source")
+            documents[document.indexed_path] = (document, link, downloaded)
+        self._documents.update(documents)
+        self._imported_sources.update({link["source_id"]: self._citation(link) for _, link, _ in documents.values()})
+        self._reopen_collection = True
+
+    @staticmethod
+    def _citation(link: dict) -> dict:
+        return {"id": link["source_id"], "url": link["url"], "title": link["title"], "snippet": "", "fetched": True}
+
+    async def _acknowledge_document(self, document: ImportedDocument, link: dict, downloaded: bool) -> None:
+        record = (document, link, downloaded)
+        documents = {**self._documents, document.indexed_path: record}
+        if self._corpus_observer is not None:
+            manifest = {
+                "version": 1, "run": self._run_id, "collection": research_collection_name(self._run_id),
+                "documents": [
+                    {"document": item.checkpoint(), "link": source, "downloaded": captured}
+                    for item, source, captured in documents.values()
+                ],
+            }
+            await self._corpus_observer({**manifest, "digest": contract_digest(manifest)})
+        self._documents[document.indexed_path] = record
+
+    async def finish_corpus(self) -> None:
+        """Release the recovery hold after checkpointing a terminal report."""
+        self._retain_for_recovery = False
+        await self._cleanup_collection()
+
+    def corpus_retirement(self) -> dict | None:
+        if self._keep_collection or not (self._collection_created or self._reopen_collection):
+            return None
+        config = getattr(self._llmcore, "config", None)
+        if config is None:
+            return None
+        from wairu.sessions.research_retirement import research_retirement
+
+        return research_retirement(config, self._run_id)
+
+    def capture_web_fetch(self, response: dict) -> None:
+        self._web_evidence.capture(response)
+
     def set_run_id(self, run_id: str) -> None:
         """Inject the run identifier used to scope the per-run collection."""
         self._run_id = str(run_id or "").strip()
@@ -153,15 +262,17 @@ class ResearchPlugin(WairuPlugin):
 
     def _accumulated_sources(self) -> list[dict[str, Any]]:
         """Return the accumulated sources (best-effort; never raises)."""
+        from wairu.sessions.research_state import merge_sources
+
         getter = getattr(self, "_sources_getter", None)
-        if not callable(getter):
-            return []
         try:
-            sources = getter() or []
+            sources = (getter() or []) if callable(getter) else []
         except Exception as exc:  # never break a tool call
             logger.debug("research source accessor failed: %s", exc)
-            return []
-        return [s for s in sources if isinstance(s, dict)]
+            sources = []
+        gathered = [*self._web_evidence.sources(), *(record.copy() for record in self._imported_sources.values())]
+        merged, _ = merge_sources([s.copy() for s in sources if isinstance(s, dict)], gathered)
+        return merged
 
     def _research_memory(self) -> dict[str, Any]:
         """Return the current research working memory (best-effort; never raises)."""
@@ -183,19 +294,21 @@ class ResearchPlugin(WairuPlugin):
             return True
         if self._llmcore is None:
             return False
-        return self._corpus is not None or self._collection_created
+        return self._corpus is not None or self._collection_created or self._reopen_collection
 
-    async def _corpus_hits_for(self, query: str) -> list[dict[str, Any]]:
+    async def _corpus_hits_for(self, query: str) -> tuple[list[dict[str, Any]], bool]:
         """Best-effort grounded retrieval for verification (never raises)."""
         try:
             corpus = await self._ensure_corpus()
             results = await corpus.retrieve(
-                query=query, top_k=self._top_k, strategy=_RETRIEVAL_STRATEGY
+                query=query, top_k=max(1, min(self._top_k, _MAX_RESEARCH_HITS)), strategy=_RETRIEVAL_STRATEGY
             )
         except Exception as exc:
             logger.debug("research_verify corpus retrieval failed: %s", exc)
-            return []
-        return [self._result_item(r) for r in (results or [])]
+            return [], False
+        hits, withheld = await asyncio.to_thread(self._project_corpus_hits, results or [])
+        await self._observe_evidence("claim", query, hits)
+        return hits, not withheld
 
     # ------------------------------------------------------------------
     # Tools — citations (part A)
@@ -241,30 +354,16 @@ class ResearchPlugin(WairuPlugin):
 
     @tool(
         description=(
-            "Verify research claims against the gathered evidence BEFORE writing "
-            "the final report. Pass a list of claims to check, or omit them to "
-            "auto-extract candidate claims from the working draft/findings. Each "
-            "claim is checked against the deduplicated sources and — when a "
-            "per-run corpus exists — grounded retrieval over the ingested "
-            "documents. Returns per claim {claim, status: supported|unsupported|"
-            "uncertain, source_ids}. Use it to catch ungrounded assertions and "
-            "cite the supporting sources by id."
+            "Assess up to 20 claims against fetched web text or verified imported passages before writing "
+            "the report. Uses one bounded model verification call when evidence is available. "
+            "Returns supported, contradicted or insufficient with exact quotes and source references. "
+            "Omit claims to use the working draft."
         ),
         risk_level="low",
-        idempotent=True,
     )
     async def research_verify(self, claims: Optional[list[str]] = None) -> dict[str, Any]:
-        """Check claims against gathered sources and the per-run corpus (F9 Full).
-
-        Args:
-            claims: Explicit claims to verify. When empty/omitted, claims are
-                auto-extracted from the current ``synthesis_draft`` / ``findings``.
-
-        Returns:
-            Dict with ``status``, ``count`` and ``verifications`` — a list of
-            ``{claim, status, source_ids}`` (see :func:`verify_claim`).
-        """
-        from wairu.sessions.research_state import extract_claims, verify_claim
+        """Record only assessments with quotes that the host can reopen in captured evidence."""
+        from wairu.sessions.research_state import extract_claims
 
         resolved = [str(c).strip() for c in (claims or []) if str(c).strip()]
         if not resolved:
@@ -276,24 +375,48 @@ class ResearchPlugin(WairuPlugin):
         if not resolved:
             return {"status": "success", "count": 0, "verifications": []}
 
-        sources = self._accumulated_sources()
+        omitted = max(0, len(resolved) - MAX_CLAIMS)
+        resolved = resolved[:MAX_CLAIMS]
         corpus_available = self._corpus_search_available()
-
-        verifications: list[dict[str, Any]] = []
+        candidates = []
+        reasons = []
         for claim in resolved:
-            hits = await self._corpus_hits_for(claim) if corpus_available else []
-            verifications.append(
-                verify_claim(
-                    claim,
-                    sources,
-                    corpus_hits=hits,
-                    corpus_searched=corpus_available,
-                )
+            if len(claim) > MAX_CLAIM_CHARS:
+                candidates.append([])
+                reasons.append("claim_too_long")
+                continue
+            hits, corpus_searched = await self._corpus_hits_for(claim) if corpus_available else ([], False)
+            documents = imported_passages(hits)
+            web = self._web_evidence.passages(claim)
+            candidates.append(documents[:2] + web[:2] + documents[2:] + web[2:])
+            reasons.append("source_unavailable" if corpus_available and not corpus_searched else "no_captured_evidence")
+
+        prompt, sent = verifier_input(resolved, candidates)
+        judged = {}
+        reason = "verifier_unavailable"
+        if sent and self._claim_judge is not None:
+            try:
+                async with asyncio.timeout(60):
+                    answer = await self._claim_judge(prompt)
+            except Exception as exc:
+                logger.debug("Research verifier call failed: %s", type(exc).__name__)
+            else:
+                try:
+                    judged = assessments(answer, resolved, sent)
+                    reason = "unassessed_claim"
+                except (ValueError, RecursionError):
+                    reason = "invalid_verdict"
+        verifications = [
+            judged.get(index) or insufficient(
+                claim, reason if index in sent else "evidence_budget" if candidates[index] else reasons[index],
             )
+            for index, claim in enumerate(resolved)
+        ]
         return {
             "status": "success",
             "count": len(verifications),
             "verifications": verifications,
+            **({"omitted_claims": omitted} if omitted else {}),
         }
 
     # ------------------------------------------------------------------
@@ -353,14 +476,26 @@ class ResearchPlugin(WairuPlugin):
             return {"status": "error", "error": err or "could not resolve source", "source": src}
 
         try:
-            corpus = await self._ensure_corpus()
-            chunks = int(await corpus.ingest(path) or 0)
-            self._register_ingested(src, path, chunks)
+            async with self._ingest_lock:
+                corpus = await self._ensure_corpus()
+                if self._corpus_override is None:
+                    document = await corpus.ingest(path, max_bytes=cap)
+                    link = self._source_link(src if is_temp else str(document.original))
+                    await self._acknowledge_document(document, link, is_temp)
+                    count = len(document.passages)
+                    citation = self._citation(link)
+                    self._imported_sources[link["source_id"]] = citation
+                    provenance = {"document": document.describe(), "citation_source": citation.copy()}
+                else:
+                    count = int(await corpus.ingest(path) or 0)
+                    self._register_ingested(src, path, count)
+                    provenance = {}
             return {
                 "status": "success",
                 "source": src,
                 "collection": corpus.collection,
-                "chunks_indexed": chunks,
+                "chunks_indexed": count,
+                **provenance,
             }
         except Exception as exc:
             logger.warning("research_ingest failed for %s: %s", src, exc)
@@ -404,11 +539,11 @@ class ResearchPlugin(WairuPlugin):
                 "error": "llmcore backend not configured for research retrieval",
                 "query": query,
             }
-        if self._corpus is None and self._corpus_override is None and not self._collection_created:
+        if not self._corpus_search_available():
             # Nothing has been ingested yet — no corpus to search.
             return {"status": "success", "query": query, "count": 0, "results": []}
 
-        k = top_k if top_k > 0 else self._top_k
+        k = max(1, min(top_k if top_k > 0 else self._top_k, _MAX_RESEARCH_HITS))
         try:
             corpus = await self._ensure_corpus()
             results = await corpus.retrieve(
@@ -418,7 +553,8 @@ class ResearchPlugin(WairuPlugin):
             logger.warning("research_search failed: %s", exc)
             return {"status": "error", "error": str(exc), "query": query}
 
-        items = [self._result_item(r) for r in (results or [])]
+        items, withheld = await asyncio.to_thread(self._project_corpus_hits, results or [])
+        await self._observe_evidence("search", query, items)
         return {
             "status": "success",
             "query": query,
@@ -426,6 +562,7 @@ class ResearchPlugin(WairuPlugin):
             "collection": corpus.collection,
             "count": len(items),
             "results": items,
+            "withheld": withheld,
         }
 
     # ------------------------------------------------------------------
@@ -447,8 +584,14 @@ class ResearchPlugin(WairuPlugin):
                 self._corpus = self._build_corpus(collection)
         # Guard: whatever backend we hold must be run-scoped.
         assert_run_scoped(self._corpus.collection, default_collection=self._default_collection)
+        if self._corpus.collection != research_collection_name(self._run_id):
+            raise ValueError("Research collection belongs to a different run")
         if not self._collection_created:
-            await self._corpus.create()
+            if self._reopen_collection:
+                await self._corpus.reopen()
+                self._reopen_collection = False
+            else:
+                await self._corpus.create()
             self._collection_created = True
         return self._corpus
 
@@ -462,14 +605,15 @@ class ResearchPlugin(WairuPlugin):
 
     async def _cleanup_collection(self) -> None:
         """Delete the ephemeral run collection (best-effort, idempotent)."""
-        if self._cleaned_up:
+        if self._cleaned_up or self._retain_for_recovery:
             return
         self._cleaned_up = True
-        if self._keep_collection or not self._collection_created or self._corpus is None:
+        if self._keep_collection or not (self._collection_created or self._reopen_collection):
             return
         try:
-            await self._corpus.delete()
-            logger.info("Deleted ephemeral research collection: %s", self._corpus.collection)
+            corpus = await self._ensure_corpus()
+            await corpus.delete()
+            logger.info("Deleted ephemeral research collection: %s", corpus.collection)
         except Exception as exc:
             logger.debug("research collection cleanup failed (non-fatal): %s", exc)
 
@@ -540,38 +684,8 @@ class ResearchPlugin(WairuPlugin):
         return tmp, None, True
 
     def _register_ingested(self, source: str, path: str, chunks: int) -> None:
-        """Record a path→source link so retrieved chunks map to a citation id."""
-        entry = self._source_link(source)
-        for key in self._path_keys(path):
-            self._ingested[key] = entry
-
-    def _link_source(self, source_file: str) -> dict[str, Any] | None:
-        """Look up the originating source for a retrieved chunk's source_file."""
-        if not source_file:
-            return None
-        for key in self._path_keys(source_file):
-            hit = self._ingested.get(key)
-            if hit:
-                return hit
-        return None
-
-    @staticmethod
-    def _path_keys(path: str) -> list[str]:
-        """Candidate lookup keys for a path (raw, resolved, basename)."""
-        keys = [str(path)]
-        try:
-            keys.append(str(Path(path).resolve()))
-        except Exception:
-            pass
-        keys.append(Path(path).name)
-        # De-dup while preserving order.
-        seen: set[str] = set()
-        out: list[str] = []
-        for k in keys:
-            if k and k not in seen:
-                seen.add(k)
-                out.append(k)
-        return out
+        """Record an exact link for an unversioned corpus adapter."""
+        self._ingested[path] = self._source_link(source)
 
     @staticmethod
     def _source_link(source: str) -> dict[str, Any]:
@@ -588,24 +702,59 @@ class ResearchPlugin(WairuPlugin):
         digest = hashlib.sha1(source.encode("utf-8")).hexdigest()[:10]
         return {"source_id": f"src-{digest}", "url": source, "title": ""}
 
-    def _result_item(self, result: Any) -> dict[str, Any]:
-        """Serialize a retrieval result and attach citation linkback."""
-        source_file = getattr(result, "source_file", "") or ""
-        item: dict[str, Any] = {
-            "content": getattr(result, "content", "") or "",
-            "score": getattr(result, "score", 0.0),
-            "source_file": source_file,
-            "start_line": getattr(result, "start_line", None),
-            "end_line": getattr(result, "end_line", None),
-            "chunk_id": getattr(result, "chunk_id", None),
-        }
-        link = self._link_source(source_file)
-        if link:
-            item["source_id"] = link["source_id"]
-            item["url"] = link["url"]
-            if link.get("title"):
-                item["title"] = link["title"]
-        return item
+    def _project_corpus_hits(self, results: list[Any]) -> tuple[list[dict], dict[str, int]]:
+        """Verify the observed passage and refresh local source revisions once per document."""
+        items = []
+        withheld: Counter[str] = Counter()
+        freshness = {}
+        remaining = _MAX_RESEARCH_EXCERPT_BYTES
+        if len(results) > _MAX_RESEARCH_HITS:
+            withheld["result_limit"] = len(results) - _MAX_RESEARCH_HITS
+        for result in results[:_MAX_RESEARCH_HITS]:
+            path = getattr(result, "source_file", "") or ""
+            chunk_id = getattr(result, "chunk_id", None)
+            content = getattr(result, "content", "") or ""
+            score = getattr(result, "score", 0.0)
+            if not isinstance(path, str) or not isinstance(content, str):
+                withheld["unverifiable_passage"] += 1
+                continue
+            if path not in self._documents:
+                link = self._ingested.get(path)
+                if link is None:
+                    withheld["unbound_passage"] += 1
+                    continue
+                items.append({
+                    **link, "content": content, "score": score, "source_file": path, "chunk_id": chunk_id,
+                    "start_line": getattr(result, "start_line", None), "end_line": getattr(result, "end_line", None),
+                    "provenance": {"status": "unversioned_source"},
+                })
+                continue
+            document, link, downloaded = self._documents[path]
+            passage = document.passages.get(chunk_id) if isinstance(chunk_id, str) else None
+            excerpt = content.encode("utf-8", errors="surrogatepass")
+            if passage is None or sha256(excerpt).hexdigest() != passage.sha256:
+                withheld["passage_mismatch"] += 1
+                continue
+            if path not in freshness:
+                freshness[path] = "captured" if downloaded else document.revision.check(document.original)
+            status = freshness[path]
+            if status not in {"current", "captured"}:
+                withheld[status] += 1
+                continue
+            if len(excerpt) > remaining:
+                withheld["output_budget"] += 1
+                continue
+            remaining -= len(excerpt)
+            items.append({
+                **link, "content": content, "score": score, "source_file": link["url"], "chunk_id": chunk_id,
+                "start_line": None, "end_line": None,
+                "provenance": {
+                    **document.describe(), "status": status, "excerpt_sha256": passage.sha256,
+                    "pages": list(passage.pages) if passage.pages is not None else None,
+                    "retrieval_method": getattr(result, "strategy", "unknown"),
+                },
+            })
+        return items, dict(withheld)
 
     @staticmethod
     def _safe_unlink(path: str) -> None:
@@ -657,10 +806,24 @@ class _SemantiscanResearchCorpus:
         self._ensure_backends()
         await self._api.create_collection(self.collection)
 
-    async def ingest(self, path: str) -> int:
+    async def reopen(self) -> None:
         self._ensure_backends()
-        result = await self._ingestor.ingest(Path(path), incremental=False)
-        return int(getattr(result, "chunks_stored", 0) or 0)
+        if self.collection not in await self._api.list_collections():
+            raise ValueError("The saved research collection is unavailable on the configured vector backend.")
+
+    async def ingest(self, path: str, *, max_bytes: int) -> ImportedDocument:
+        self._ensure_backends()
+        original = Path(path).resolve(strict=True)  # noqa: ASYNC240
+        with tempfile.TemporaryDirectory(prefix="wairu-research-") as private:
+            snapshot = Path(private) / f"document{Path(path).suffix}"
+
+            def stage():
+                with snapshot.open("xb") as destination:
+                    return DocumentRevision.read(original, max_bytes if max_bytes > 0 else -1, copy=destination)
+
+            revision = await asyncio.to_thread(stage)
+            result = await self._ingestor.ingest(snapshot, incremental=False)
+            return ImportedDocument.from_ingest(original, snapshot, revision, result)
 
     async def retrieve(self, *, query: str, top_k: int, strategy: str) -> list[Any]:
         self._ensure_backends()
@@ -671,7 +834,7 @@ class _SemantiscanResearchCorpus:
 
     async def delete(self) -> None:
         self._ensure_backends()
-        await self._api.delete_collection(self.collection)
+        await self._api.delete_collection(self.collection, force=True)
 
 
 __all__ = ["ResearchPlugin"]

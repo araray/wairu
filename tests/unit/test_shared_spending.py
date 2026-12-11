@@ -1,0 +1,314 @@
+"""Admission is atomic across operator processes, even after unclean shutdown."""
+
+import asyncio
+import multiprocessing as mp
+import signal
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+import pytest
+
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.spending import BudgetLedger, usd_limit
+
+
+@dataclass(frozen=True)
+class Quote:
+    model: str = "example"
+    input_limit: int = 10
+    output_limit: int = 5
+    input_nusd: int = 2
+    output_nusd: int = 3
+
+    @property
+    def ceiling_nusd(self):
+        return 35
+
+
+def ledger(path):
+    return BudgetLedger(SessionJournal(path), "workspace")
+
+
+def contend(path, budget, attempt, start, results):
+    start.wait(15)
+    try:
+        ledger(path).reserve(budget, "worker", attempt, Quote(), dispatch=True)
+    except ValueError as exc:
+        results.put((attempt, str(exc)))
+        return
+    results.put((attempt, "started"))
+    signal.pause()
+
+
+def test_one_winner_after_process_death(tmp_path):
+    store = ledger(tmp_path)
+    budget = store.create(35, 5)
+    ctx = mp.get_context("spawn")
+    start, results = ctx.Event(), ctx.Queue()
+    processes = [
+        ctx.Process(target=contend, args=(tmp_path, budget, str(i), start, results))
+        for i in range(2)
+    ]
+    for p in processes:
+        p.start()
+    try:
+        start.set()
+        outcomes = dict(results.get(timeout=20) for _ in processes)
+        assert sorted(outcomes.values()) == [
+            "Shared budget has insufficient unreserved funds. This request needs $0.000000035 reserved. "
+            "$0 available, $0.000000035 held, $0 settled, $0.000000035 total limit.",
+            "started",
+        ]
+        winner = next(key for key, value in outcomes.items() if value == "started")
+        processes[int(winner)].kill()
+        processes[int(winner)].join(5)
+        recovered = ledger(tmp_path)
+        assert recovered.status(budget)["held"] == 35
+        with pytest.raises(ValueError, match="already admitted"):
+            recovered.reserve(budget, "worker", winner, Quote(), dispatch=True)
+        with pytest.raises(ValueError, match="unstarted"):
+            recovered.transition_reserved(budget, "worker", winner, release=True)
+        with pytest.raises(ValueError, match="insufficient"):
+            recovered.reserve(budget, "operator-retry", "fresh", Quote(), dispatch=True)
+    finally:
+        for p in processes:
+            if p.is_alive():
+                p.kill()
+            p.join(5)
+
+
+async def test_confirmed_settlement_wait_survives_a_journal_reopen(tmp_path, monkeypatch):
+    from wairu.sessions import journal as journal_module
+
+    store = ledger(tmp_path)
+    legacy = store.create(100, 5, settlement_wait_seconds=0)
+    configured = store.create(100, 5, settlement_wait_seconds=5)
+    store = ledger(tmp_path)
+    old_guard, guard = (store.bind(budget, "seat") for budget in (legacy, configured))
+    for admission in (old_guard, guard):
+        await admission.admit("attempt", Quote())
+    assert "settlement_wait_seconds" not in store.status(legacy)
+    assert store.status(configured)["settlement_wait_seconds"] == 5
+    monkeypatch.setattr(journal_module, "_DEFAULT_WRITE_TIMEOUT", 0.15)
+    usage = {"prompt_tokens": 2, "completion_tokens": 1}
+    lock = sqlite3.connect(store.journal.path, isolation_level=None)
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError) as failure:
+            await old_guard.finish("attempt", usage=usage, model="example")
+        assert failure.value.sqlite_errorname == "SQLITE_BUSY"
+        pending = asyncio.create_task(guard.finish("attempt", usage=usage, model="example"))
+        try:
+            await asyncio.sleep(0.4)
+            assert not pending.done()
+        finally:
+            lock.execute("ROLLBACK")
+            await pending
+    finally:
+        lock.close()
+    await guard.finish("attempt", usage=usage, model="example")
+    assert store.status(configured)["settled"] == 7 and store.status(configured)["held"] == 0
+    assert store.attempt_state(legacy, "seat", "attempt") == "started"
+
+
+def test_receipt_idempotence_scope_and_overrun(tmp_path):
+    s = ledger(tmp_path)
+    b = s.create(100, 5)
+    s.reserve(b, "seat", "1", Quote())
+    s.reserve(b, "seat", "1", Quote())
+    s.transition_reserved(b, "seat", "1", release=True)
+    assert s.status(b)["available"] == 100
+    s.reserve(b, "seat", "2", Quote(), dispatch=True)
+    s.finish(b, "seat", "2", None, None)
+    assert s.status(b)["held"] == 35
+    counts = {"prompt_tokens": 2, "completion_tokens": 1}
+    with pytest.raises(ValueError, match="matching within-budget settlement"):
+        s.require_settled(b, "seat", "2", "example", counts)
+    for _ in range(2):
+        s.finish(b, "seat", "2", counts, "example")
+    assert s.status(b)["available"] == 93
+    s.require_settled(b, "seat", "2", "example", counts)
+    with pytest.raises(ValueError, match="matching within-budget settlement"):
+        s.require_settled(b, "other-seat", "2", "example", counts)
+    with pytest.raises(ValueError, match="matching within-budget settlement"):
+        s.require_settled(b, "seat", "2", "example", {**counts, "prompt_tokens": 1})
+    with pytest.raises(ValueError, match="Conflicting"):
+        s.finish(b, "seat", "2", {**counts, "prompt_tokens": 1}, "example")
+    with pytest.raises(ValueError, match="Unknown budget"):
+        BudgetLedger(s.journal, "elsewhere").bind(b, "seat")
+    s.reserve(b, "seat", "3", Quote(), dispatch=True)
+    s.finish(b, "seat", "3", {**counts, "completion_tokens": 6}, "example")
+    assert s.status(b, attempts=True)["attempts"][-1]["state"] == "overrun"
+    with pytest.raises(ValueError, match="matching within-budget settlement"):
+        s.require_settled(b, "seat", "3", "example", {**counts, "completion_tokens": 6})
+    assert s.status(b)["available"] == 0
+    with pytest.raises(ValueError, match="earlier charge exceeded its quote"):
+        s.reserve(b, "seat", "4", Quote(), dispatch=True)
+    assert s.extend(b, 150)["available"] == 0
+    with pytest.raises(ValueError, match="earlier charge exceeded its quote"):
+        s.reserve(b, "seat", "4", Quote(), dispatch=True)
+
+
+def test_budget_extension_preserves_held_attempts_and_only_records_each_increase_once(tmp_path):
+    store = ledger(tmp_path)
+    budget = store.create(60, 5, accounting_wait_seconds=20)
+    store.reserve(budget, "worker", "original", Quote(), dispatch=True)
+    store.finish(budget, "worker", "original", None, None)
+    prior = store.status(budget, attempts=True, changes=True)
+    assert prior["held"] == 35 and prior["changes"] == []
+    with pytest.raises(ValueError, match="insufficient"):
+        store.reserve(budget, "worker", "retry", Quote(), dispatch=True)
+
+    with ThreadPoolExecutor(2) as pool:
+        extensions = list(pool.map(lambda cap: ledger(tmp_path).extend(budget, cap), [85, 85]))
+
+    reloaded = ledger(tmp_path)
+    after = reloaded.status(budget, attempts=True, changes=True)
+    [event] = after["changes"]
+    assert {k: event[k] for k in ("seq", "previous_limit", "limit")} == {"seq": 1, "previous_limit": 60, "limit": 85}
+    assert all(report["limit"] == 85 and report["changes"] == [event] for report in extensions)
+    assert after["attempts"] == prior["attempts"]
+    assert after["held"] == 35 and after["available"] == 50
+    assert after["output_token_limit"] == 5 and after["accounting_wait_seconds"] == 20
+    with pytest.raises(ValueError, match="current limit"):
+        reloaded.extend(budget, 80)
+    with pytest.raises(ValueError, match="Unknown budget"):
+        BudgetLedger(store.journal, "elsewhere").extend(budget, 100)
+    with pytest.raises(ValueError, match="operation-scoped"):
+        BudgetLedger(store.journal, "workspace", owner_limit=("worker", 50)).extend(budget, 100)
+    reloaded.reserve(budget, "worker", "retry", Quote(), dispatch=True)
+    final = reloaded.status(budget, attempts=True, changes=True)
+    assert final["attempts"][0] == prior["attempts"][0]
+    assert final["held"] == 70 and final["available"] == 15
+
+
+@pytest.mark.asyncio
+async def test_council_output_extension_keeps_original_guards_and_spending(tmp_path):
+    store = ledger(tmp_path)
+    budget = store.create(105, 5)
+    owner = "council/review/seat/reader"
+    original = store.bind(budget, owner)
+    await original.admit("original", Quote())
+    await original.finish("original", usage=None, model=None)
+    before = store.status(budget, attempts=True)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: ledger(tmp_path).extend(budget, council_output_limit=10), range(2)))
+    assert results[0] == results[1]
+    [change] = results[0]["changes"]
+    assert (change["workload"], change["previous_output_token_limit"], change["output_token_limit"]) == ("council", 5, 10)
+    with pytest.raises(ValueError, match="current limit"):
+        store.extend(budget, 115, council_output_limit=9)
+    with pytest.raises(ValueError, match="bound request"):
+        await original.admit("too-large", Quote(output_limit=6))
+    with pytest.raises(ValueError, match="output-token cap"):
+        store.reserve(budget, "swarm/batch/member/1", "too-large", Quote(output_limit=6), dispatch=True)
+    with pytest.raises(ValueError, match="recorded output-token cap"):
+        store.bind(budget, owner, output_limit=11)
+    after = store.status(budget, attempts=True)
+    assert after["attempts"] == before["attempts"] and after["held"] == before["held"] == 35
+    assert after["limit"] == before["limit"] == 105 and after["output_token_limit"] == 5
+    assert store.bind(budget, owner, output_limit=5).output_limit == 5
+    fresh = store.bind(budget, owner)
+    assert fresh.output_limit == 10
+    await fresh.admit("new-council", Quote(output_limit=10))
+    assert store.status(budget)["held"] == 70
+
+
+@pytest.mark.asyncio
+async def test_spending_admission_waits_for_the_ledger_after_repeated_cancel(tmp_path, monkeypatch):
+    store = ledger(tmp_path)
+    budget = store.create(100, 5)
+    guard = store.bind(budget, "seat")
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    reserve = store.reserve
+
+    def delayed_reserve(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        reserve(*args, **kwargs)
+
+    monkeypatch.setattr(store, "reserve", delayed_reserve)
+    dispatch = asyncio.create_task(guard.admit("interrupted", Quote()))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        for reason in ("initial cancellation", "latest cancellation"):
+            dispatch.cancel(reason)
+            await asyncio.sleep(0)
+            assert not dispatch.done()
+        assert store.attempt_state(budget, "seat", "interrupted") is None
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError, match="latest cancellation"):
+        await dispatch
+    assert store.attempt_state(budget, "seat", "interrupted") == "started"
+
+
+def test_coding_spend_joins_only_the_budget_at_the_recorded_turn_opening(tmp_path):
+    s = ledger(tmp_path)
+    first, second = s.create(500, 5), s.create(500, 5)
+
+    def turn(identifier, budget, parent="owner", workspace="workspace", category="coding"):
+        s.journal.append(workspace=workspace, parent=parent, stream=identifier, category=category,
+                         expected_tail=0, command="open", kind="turn.opened", body={"budget_id": budget})
+        return f"coding/{identifier}"
+
+    old = turn("a" * 32, first)
+    new = turn("b" * 32, second)
+    other = turn("c" * 32, first, parent="other")
+    worker = turn("d" * 32, first, category="swarm-turn")
+    for budget, owner, attempt, dispatch in (
+        (first, old, "settled", True), (first, old, "unknown", True),
+        (second, new, "started", True), (second, new, "planned", False), (second, new, "released", False),
+        (second, old, "wrong-budget", True), (first, other, "foreign-session", True),
+        (first, worker, "worker", True), (first, f"handoff/{'a' * 32}", "handoff", True),
+    ):
+        s.reserve(budget, owner, attempt, Quote(), dispatch=dispatch)
+    s.finish(first, old, "settled", {"prompt_tokens": 2, "completion_tokens": 1}, "example")
+    s.finish(first, old, "unknown", None, None)
+    s.transition_reserved(second, new, "released", release=True)
+
+    report = s.coding_usage("owner")
+    assert report["turns"] == 2 and report["attempts"] == 5
+    assert report["held"] == 105 and report["settled"] == 7
+    assert report["holds"] == {key: {"attempts": 1, "ceiling": 35} for key in ("reserved", "started", "unknown")}
+    assert report["budgets"][first]["held"] == 35 and report["budgets"][second]["held"] == 70
+    assert s.coding_usage("other")["attempts"] == 1 and s.coding_usage("missing") is None
+    assert BudgetLedger(s.journal, "foreign").coding_usage("owner") is None
+    assert s.status(first)["holds"] == {
+        "reserved": {"attempts": 0, "ceiling": 0},
+        "started": {"attempts": 3, "ceiling": 105},
+        "unknown": {"attempts": 1, "ceiling": 35},
+    }
+    assert sum(row["ceiling"] for row in s.status(first)["holds"].values()) == s.status(first)["held"]
+
+
+def test_usd_precision():
+    assert usd_limit("0.000000001") == 1
+    assert usd_limit("9223372036.854775807") == 2**63 - 1
+    for bad in [
+        "-1",
+        "nan",
+        "Infinity",
+        "1.000000000000000000000000000000000000009",
+        "1e-999999999",
+        "9223372036.854775808",
+    ]:
+        with pytest.raises(ValueError):
+            usd_limit(bad)
+
+
+def test_guard_needs_explicit_support_on_usage_entrypoint():
+    from wairu.sessions.spending import require_guarded_chat
+
+    class LegacyMeter:
+        async def chat(self, *, spend_guard):
+            pass
+
+        async def chat_with_usage(self, **kwargs):
+            pass
+
+    with pytest.raises(ValueError, match="lacks shared spending"):
+        require_guarded_chat(LegacyMeter())

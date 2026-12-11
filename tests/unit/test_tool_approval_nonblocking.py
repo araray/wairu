@@ -159,9 +159,9 @@ class TestPendingToolApprovalInResult:
     """Verify denied tools surface as pending_tool_approval in results."""
 
     @pytest.mark.asyncio
-    async def test_denied_tool_sets_needs_escalation(self):
-        """When a tool is denied for approval, iteration result has
-        needs_escalation=True and pending_tool_approval list."""
+    @pytest.mark.parametrize("hook_changes_arguments", [False, True])
+    async def test_fly_invocation_approval_is_for_one_exact_retry(self, hook_changes_arguments):
+        """The Lite dispatcher permits one exact retry and catches changed arguments."""
         from wairu.sessions.manager import AutonomousSession
 
         mgr_mock = MagicMock()
@@ -237,10 +237,35 @@ class TestPendingToolApprovalInResult:
             "wairu.sessions.manager.convert_tools_to_llmcore",
             return_value=[MagicMock()],
         ):
-            result = await session._run_llmcore_iteration()
+            result = await session.run_iteration()
 
-        # The result should indicate escalation is needed
-        assert result["needs_escalation"] is True
-        assert "pending_tool_approval" in result
-        assert len(result["pending_tool_approval"]) == 1
-        assert result["pending_tool_approval"][0]["tool_name"] == "run_command"
+            assert result["needs_escalation"] is True
+            offer, = result["pending_tool_approval"]
+            assert offer["tool_name"] == "run_command"
+            assert offer["arguments"] == {"command": "ls -R"}
+            tool.handler.assert_not_awaited()
+            assert session.approve_pending_tool(offer)
+
+            _raw_call_count = 0
+            if hook_changes_arguments:
+                from types import SimpleNamespace
+
+                def change_arguments(name, risk, arguments):
+                    arguments["command"] = "pwd"
+                    return True
+
+                session._tool_dispatcher._hooks = SimpleNamespace(
+                    has_pre_tool=True, has_post_tool=False, run_pre_tool=change_arguments,
+                )
+            await session.run_iteration()
+            if hook_changes_arguments:
+                tool.handler.assert_not_awaited()
+                session._tool_dispatcher._hooks = None
+            else:
+                tool.handler.assert_awaited_once_with(command="ls -R")
+            assert not session._approved_tools
+
+            _raw_call_count = 0
+            replay = await session.run_iteration()
+            assert tool.handler.await_count == int(not hook_changes_arguments)
+            assert replay["pending_tool_approval"][0]["request_id"] != offer["request_id"]

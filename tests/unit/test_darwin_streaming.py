@@ -30,6 +30,174 @@ from wairu.sessions.darwin_stream import (
 )
 from wairu.sessions.manager import AutonomousSession, SessionManager
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflicting_trailer", [False, True])
+async def test_native_decision_verifies_fragments_and_drains_the_usage_trailer(conflicting_trailer):
+    from wairu.sessions.darwin_stream import DarwinStop, _collect_native_decision
+
+    def frame(delta, finish_reason=None):
+        return {"id": "reply", "model": "fixture", "choices": [{"delta": delta, "finish_reason": finish_reason}]}
+
+    usage = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25, "cost": 0.02}
+    trailer = {"id": "other" if conflicting_trailer else "reply", "model": "fixture", "choices": [], "usage": usage}
+    consumed = []
+
+    async def stream():
+        yield frame({"tool_calls": [{
+            "index": 0, "id": "edit", "function": {"name": "patch_file", "arguments": '{"path":'},
+        }]})
+        yield frame({"tool_calls": [{"index": 0, "function": {"arguments": '"file.txt"}'}}]})
+        yield frame({}, "tool_calls")
+        consumed.append(trailer)
+        yield trailer
+
+    provider = SimpleNamespace(extract_delta_content=lambda _: "")
+    if conflicting_trailer:
+        with pytest.raises(DarwinStop, match="native_stream_unconfirmed"):
+            await _collect_native_decision(provider, stream(), None, 1024)
+    else:
+        reply = await _collect_native_decision(provider, stream(), None, 1024)
+        assert reply["usage"] == usage
+        [call] = reply["choices"][0]["message"]["tool_calls"]
+        assert call["id"] == "edit"
+        assert call["function"] == {"name": "patch_file", "arguments": '{"path":"file.txt"}'}
+    assert consumed == [trailer]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_read", [False, True])
+async def test_recovered_shell_identity_survives_output_changes_until_a_confirmed_edit(tmp_path, pending_read):
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+    from wairu.sessions.mutation_preview import MutationPreview
+
+    class Store:
+        extra = None
+
+        async def checkpoint(self, *, session_id, extra):
+            self.extra = extra
+
+    store = Store()
+    first = DarwinEffectCheckpoint(store, tmp_path, "shell-session")
+    arguments = {"command": "make check", "output_tail_lines": 8}
+    call = await first.begin("run_command", arguments, reviewed_shell=True)
+    await first.settle(call, {"success": True, "result": {"returncode": 1}})
+
+    if pending_read:
+        from llmcore.agents.cognitive.models import ActResumeCheckpoint
+        from llmcore.models import ToolCall, ToolResult
+
+        from wairu.sessions.darwin_read_observation import READ_OBSERVATION
+        from wairu.sessions.journal import contract_digest
+
+        action = ActResumeCheckpoint(
+            session_id="shell-session", iteration=2,
+            action=ToolCall(id="read", name="read_editor_lines", arguments={"path": "source.txt"}),
+        )
+        result = ToolResult(tool_call_id="read", content="unsaved")
+        observation = {"act": action.model_dump(mode="json"), "result": result.model_dump(mode="json"), "bytes": 7}
+        store.extra[READ_OBSERVATION] = {**observation, "digest": contract_digest(observation)}
+    resumed = DarwinEffectCheckpoint(store, tmp_path, "shell-session")
+    assert "run_command" in await resumed.restore(store.extra)
+    with pytest.raises(PermissionError, match="already ran"):
+        resumed.check("run_command", {**arguments, "output_tail_lines": 20})
+
+    revision = byte_revision(b"after")
+    preview = MutationPreview(path=str(tmp_path / "source.txt"), revision=byte_revision(b"before"),
+                              proposed_revision=revision, proposed_text="after")
+    changed = await resumed.begin("patch_file", {"path": "source.txt"}, preview)
+    await resumed.settle(changed, {"success": True, "result": {"revision": revision}})
+    resumed.check("run_command", arguments)
+    resumed.check("run_command", {**arguments, "output_tail_lines": 20})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_settled", [False, True])
+async def test_a_sealed_failed_swarm_keeps_its_original_observation(tmp_path, parent_settled):
+    from llmcore.agents.cognitive.models import ActResumeCheckpoint
+    from llmcore.models import ToolCall
+
+    from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+
+    class Store:
+        extra = {}
+        opening = {"swarm_scope": {"allow_fork": False}}
+        writer = SimpleNamespace(id="1" * 32)
+
+        async def checkpoint(self, *, session_id, extra):
+            self.extra.update(extra)
+
+    store = Store()
+    owner = "swarm-parent"
+    checkpoint = DarwinEffectCheckpoint(store, tmp_path, owner, observe_coordination_results=True)
+    arguments = {"description": "Inspect both items", "items": ["alpha", "beta"]}
+    action = ActResumeCheckpoint(
+        session_id=owner, iteration=1, action=ToolCall(id="native-delegation", name="agent_swarm", arguments=arguments),
+    )
+    receipt = await checkpoint.begin(
+        "agent_swarm", arguments, swarm_scope=store.opening["swarm_scope"], coordination_action=action,
+    )
+    result = {"ok": False, "batch_id": receipt["swarm"]["batch"], "summary": "Both workers failed their checks."}
+    if parent_settled:
+        await checkpoint.settle(receipt, {"success": True, "result": result})
+        assert store.extra["darwin_effect"]["state"] == "failed"
+
+    for _ in range(2):
+        reopened = DarwinEffectCheckpoint(store, tmp_path, owner, observe_coordination_results=True)
+        reopened.swarm_result = AsyncMock(return_value=(True, result))
+        assert await reopened.restore(store.extra) == ""
+        observation = await reopened.saved_coordination_observation(store.extra)
+        assert observation.action == action.action and observation.iteration == action.iteration
+        assert observation.result.tool_call_id == action.action.id
+        assert result["summary"] in observation.result.content
+        assert "reported failure" in observation.result.content
+        assert store.extra["darwin_recovered_effects"][0]["state"] == "failed"
+
+
+@pytest.mark.parametrize(("currency", "value", "expected"), [
+    ("USD", 0.0, 0.0), ("USD", 0.03, 0.03), ("EUR", 0.03, None), (None, 0.03, None), ("USD", "0.03", None),
+])
+def test_reported_darwin_fee_takes_precedence_over_model_estimate(monkeypatch, currency, value, expected):
+    from wairu.sessions.darwin_stream import DarwinUsage
+    from wairu.sessions.usage import UsageTally
+
+    monkeypatch.setattr("llmcore.agents.cognitive.phases.usage._pricing_for",
+                        lambda *args: SimpleNamespace(get_cost=lambda **kwargs: 0.1))
+    tally = UsageTally()
+    usage = DarwinUsage(tally)
+    usage.observe("fixture", "review-model", {"usage": {
+        "prompt_tokens": 20, "completion_tokens": 5, "cost": value,
+    }}, usage_currency=currency)
+    usage.observe("fixture", "review-model", {"usage": {"prompt_tokens": 10, "completion_tokens": 2}})
+    report = usage.summary()
+    assert report["estimated_cost_usd"] == 0.2 and report.get("reported_fees_usd") == expected
+    assert report["budget_cost_usd"] == pytest.approx(0.1 + (expected if expected is not None else 0.1))
+    assert tally.fee_calls == (expected is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["before_dispatch", "before_return"])
+async def test_model_checkpoint_failure_fences_the_provider_boundary(tmp_path, failure):
+    from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FlyDarwinAttempts
+    from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, _MeteredDarwinProvider
+
+    error = OSError("unavailable checkpoint")
+    writes = [error] if failure == "before_dispatch" else [None, error]
+    storage = SimpleNamespace(checkpoint=AsyncMock(side_effect=writes))
+    ledger = FlyDarwinAttempts(storage, tmp_path, "fly")
+    usage = DarwinUsage(fly_attempts=ledger)
+    provider = SimpleNamespace(get_name=lambda: "fixture", chat_completion=AsyncMock(return_value={
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+    }))
+    bridge = _MeteredDarwinProvider(provider, usage, "fixture", None, "plan")
+    with pytest.raises(DarwinStop) as stopped:
+        await bridge.chat_completion(model="fixture-model")
+    assert stopped.value.reason == ATTEMPT_CHECKPOINT_FAILED
+    assert provider.chat_completion.await_count == (failure == "before_return")
+    assert ledger.unmetered == (failure == "before_return")
+
+
 # ---------------------------------------------------------------------------
 # Fakes
 # ---------------------------------------------------------------------------
@@ -235,14 +403,14 @@ class TestStreamingSurface:
         assert state.awaiting_human_approval is False
         assert state.pending_approval_prompt is None
 
-    def test_prepare_loads_default_tools_when_empty(self):
+    def test_prepare_preserves_an_empty_tool_catalog(self):
         tool_manager = MagicMock()
         tool_manager.get_tool_definitions.return_value = []
         single_agent = SimpleNamespace(tool_manager=tool_manager)
         prepare_streaming_state(
             single_agent, make_agent_state(), goal="g", session_id="s"
         )
-        tool_manager.load_default_tools.assert_called_once()
+        tool_manager.load_default_tools.assert_not_called()
 
     def test_prepare_applies_default_persona(self):
         persona = object()
@@ -257,8 +425,6 @@ class TestStreamingSurface:
         cycle = FakeCycle([make_update(), make_update(iteration=2, is_final=True)])
         manager = make_darwin_manager(cycle)
         state = make_agent_state()
-        callback = MagicMock()
-
         updates = await collect(
             stream_cognitive_updates(
                 manager,
@@ -268,7 +434,6 @@ class TestStreamingSurface:
                 max_iterations=7,
                 provider="ollama",
                 model="m",
-                approval_callback=callback,
             )
         )
 
@@ -280,7 +445,6 @@ class TestStreamingSurface:
         assert kwargs["max_iterations"] == 7
         assert kwargs["provider_name"] == "ollama"
         assert kwargs["model_name"] == "m"
-        assert kwargs["approval_callback"] is callback
         assert cycle.closed is True
 
     async def test_stream_raises_when_surface_missing(self):
@@ -293,6 +457,35 @@ class TestStreamingSurface:
                     goal="g",
                 )
             )
+
+    async def test_pinned_stream_blocks_other_routes_without_changing_default_effort(self):
+        selected, alternate = object(), object()
+        send = AsyncMock()
+        providers = SimpleNamespace(
+            get_provider={"selected": selected, "alternate": alternate}.__getitem__,
+            chat_completion_with_retry=send,
+        )
+
+        class RouteCycle(FakeCycle):
+            async def run_streaming(self, **kwargs):
+                route = self.provider_manager
+                assert route.get_provider() is selected
+                with pytest.raises(ValueError, match="change the selected provider"):
+                    route.get_provider("alternate")
+                with pytest.raises(ValueError, match="change the selected model"):
+                    await route.chat_completion_with_retry(selected, model="wrong")
+                await route.chat_completion_with_retry(selected, model="m", temperature=0.1)
+                yield make_update(is_final=True)
+
+        cycle = RouteCycle([])
+        cycle.provider_manager = providers
+        await collect(stream_cognitive_updates(
+            make_darwin_manager(cycle), agent_state=make_agent_state(), session_id="pinned", goal="g",
+            provider="selected", model="m", pin_route=True,
+        ))
+
+        send.assert_awaited_once_with(selected, model="m", temperature=0.1)
+        assert cycle.provider_manager is providers
 
 
 # ---------------------------------------------------------------------------
@@ -410,12 +603,29 @@ class TestRunDarwinStreaming:
         await collect(darwin_session.run_darwin_streaming(prompt_augmentation="retry"))
         assert darwin_session._agent_state.context == "retry"
 
-    async def test_approval_callback_forwarded(self, darwin_session):
+    async def test_resuming_stream_clears_legacy_activities(self, darwin_session):
+        from llmcore.agents.cognitive.models import EnhancedAgentState
+        from llmcore.models import ToolCall
+
+        state = EnhancedAgentState(goal="saved work")
+        state.set_working_memory("use_activity_execution", True)
+        state.set_working_memory("using_activity_fallback", True)
+        state.set_working_memory("pending_activities_text", "saved proposal")
+        state.set_working_memory("parsed_activity_requests", ["saved proposal"])
+        state.set_working_memory("unrelated", "retained")
+        state.pending_tool_call = ToolCall(id="old", name="activity:example", arguments={})
+        darwin_session._agent_state = state
         cycle = FakeCycle([make_update(is_final=True, status="complete")])
         wire_streaming(darwin_session, cycle)
-        callback = MagicMock()
-        await collect(darwin_session.run_darwin_streaming(approval_callback=callback))
-        assert cycle.calls[0]["approval_callback"] is callback
+        await collect(darwin_session.run_darwin_streaming())
+        state = darwin_session._agent_state
+        assert cycle.calls[0]["agent_state"] is state
+        assert state.get_working_memory("use_activity_execution") is True
+        assert state.get_working_memory("using_activity_fallback") is False
+        assert state.get_working_memory("pending_activities_text") is None
+        assert state.get_working_memory("parsed_activity_requests") is None
+        assert state.get_working_memory("unrelated") == "retained"
+        assert state.pending_tool_call is None
 
     async def test_skip_validation_passed_by_default(self, darwin_session):
         """wairu drives the cycle with skip_validation=True — its bridged
@@ -600,7 +810,6 @@ class FakeStreamingSession:
         self._segments = list(segments)
         self._streaming_enabled = streaming_enabled
         self.stream_calls: list[dict[str, Any]] = []
-        self._approved_tools: set[str] = set()
         self.approve_calls: list[str] = []
 
     def darwin_streaming_enabled(self) -> bool:
@@ -610,9 +819,9 @@ class FakeStreamingSession:
     def darwin_streaming_available(self) -> bool:
         return True
 
-    def approve_tool(self, tool_name: str) -> None:
-        self.approve_calls.append(tool_name)
-        self._approved_tools.add(tool_name)
+    def approve_pending_tool(self, offer: dict[str, Any]) -> bool:
+        self.approve_calls.append(offer["request_id"])
+        return True
 
     async def run_darwin_streaming(self, **kwargs: Any):
         self.stream_calls.append(kwargs)
@@ -687,6 +896,7 @@ class TestFlyStreamingLoop:
                         phase="complete",
                         response="ALL DONE",
                         progress=1.0,
+                        stop_reason="final_answer_text",
                     ),
                 ]
             ]
@@ -695,19 +905,20 @@ class TestFlyStreamingLoop:
         state_mgr.checkpoint = AsyncMock()
         state_mgr.reset = AsyncMock()
 
-        outcome = await self._run(session, state_mgr=state_mgr)
+        outcome = await self._run(session, state_mgr=state_mgr, recover_completion=True)
 
         assert outcome["stop_reason"] == "goal_complete"
         assert outcome["iteration"] == 2
         assert outcome["last_response"] == "ALL DONE"
         assert outcome["pricing_available"] is False
         assert len(outcome["iteration_results"]) == 2
-        state_mgr.reset.assert_awaited_once()
+        state_mgr.reset.assert_not_awaited()
         # Budget for the single segment = full remaining window.
         assert session.stream_calls[0]["max_iterations"] == 5
         # Per-update checkpoints + iteration_start.
         phases = [call.kwargs["phase"] for call in state_mgr.checkpoint.await_args_list]
-        assert phases == ["iteration_start", "update", "complete"]
+        assert phases == ["iteration_start", "update", "completion_ready"]
+        assert state_mgr.checkpoint.await_args.kwargs["extra"]["darwin_completion"]["answer"] == "ALL DONE"
 
     async def test_cost_limit_stops_mid_stream(self):
         session = FakeStreamingSession(
@@ -724,6 +935,16 @@ class TestFlyStreamingLoop:
         # Stopped at the update boundary after crossing the limit.
         assert outcome["iteration"] == 2
         assert outcome["total_cost"] == 12.0
+
+    @pytest.mark.parametrize("reason", ["deadline", "cost_limit"])
+    async def test_host_limit_is_terminal_at_the_cli_boundary(self, reason):
+        session = FakeStreamingSession([
+            [make_result(is_final=True, stop_reason=reason, needs_escalation=True)],
+            [make_result(goal_complete=True)],
+        ])
+        outcome = await self._run(session)
+        assert outcome["stop_reason"] == reason
+        assert outcome["iteration"] == 1 and len(session.stream_calls) == 1
 
     async def test_deadline_stops_before_streaming(self):
         from datetime import datetime, timedelta, timezone
@@ -765,6 +986,7 @@ class TestFlyStreamingLoop:
                                 "tool_name": "run_command",
                                 "arguments": {"cmd": "ls"},
                                 "risk_level": "high",
+                                "request_id": "one-call",
                             }
                         ],
                     )
@@ -783,10 +1005,11 @@ class TestFlyStreamingLoop:
         with patch.object(fly_module.console, "input", return_value="y"):
             outcome = await self._run(session)
 
-        assert session.approve_calls == ["run_command"]
+        assert session.approve_calls == ["one-call"]
         assert outcome["stop_reason"] == "goal_complete"
         # The retry augmentation reached the SECOND stream segment.
         assert "run_command" in session.stream_calls[1]["prompt_augmentation"]
+        assert '"cmd": "ls"' in session.stream_calls[1]["prompt_augmentation"]
         assert session.stream_calls[0]["prompt_augmentation"] == ""
 
     async def test_empty_segment_never_spins(self):
@@ -827,6 +1050,7 @@ class TestRunAutonomousStreamingBranch:
                 ]
             ]
         )
+        session._darwin_model_checkpoint_available = True
         session.close = AsyncMock()
         session.run_iteration = AsyncMock()
         session.get_goal_status = MagicMock(return_value=None)
@@ -931,11 +1155,36 @@ class TestReplDarwinRouting:
         # Manager cached for later turns.
         assert session._darwin_manager is manager
 
-    async def test_no_final_answer_falls_back_to_lite_not_echo(self):
-        """When the cycle ends WITHOUT a final answer (e.g. it exhausted the
-        iteration budget), the REPL must NOT return the tool-activity echo and
-        must NOT fabricate one — it returns None so the turn falls back to the
-        reliable lite (ToolDispatcher) path."""
+    async def test_workspace_guidance_admission_refuses_a_symlink(self, tmp_path, monkeypatch):
+        from wairu.repl.session import _UnavailableReply
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "other.txt").write_text("A rule outside the admitted instruction file.")
+        (tmp_path / "WAIRU.md").symlink_to("other.txt")
+        session = make_repl_session(repl_routing=True)
+        session._config["wairu"]["project"] = {"scoped_instructions": True}
+
+        response = await session._run_cognitive_cycle("Inspect the file.", listed_effort=False)
+
+        assert isinstance(response, _UnavailableReply) and "instruction source must be a regular file" in response
+        session._llmcore.create_enhanced_agent_manager.assert_not_called()
+        session._llmcore.chat.assert_not_called()
+
+    async def test_workspace_guidance_needs_the_darwin_context_contract(self):
+        from wairu.repl.session import _UnavailableReply
+
+        session = make_repl_session(repl_routing=True)
+        cycle = FakeCycle([], final_answer="")
+        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=make_darwin_manager(cycle))
+
+        response = await session._maybe_run_darwin_turn("Inspect the file.", request_guidance="Workspace rule.")
+
+        assert isinstance(response, _UnavailableReply) and "compatible llmcore" in response
+        assert cycle.calls == []
+
+    async def test_no_final_answer_reports_interruption_without_replay(self):
+        from wairu.repl.session import _UnavailableReply
+
         session = make_repl_session(repl_routing=True, repl_max_iterations=3)
         cycle = FakeCycle(
             [
@@ -955,9 +1204,10 @@ class TestReplDarwinRouting:
         # darwin path when the cycle did not converge.
         session._llmcore.chat = AsyncMock(return_value="should not be used")
 
-        response = await session._maybe_run_darwin_turn("research something hard")
+        response = await session._run_cognitive_cycle("research something hard")
 
-        assert response is None
+        assert isinstance(response, _UnavailableReply)
+        assert "Check for effects from this turn before retrying" in response
         session._llmcore.chat.assert_not_awaited()
 
     async def test_forced_finalize_answer_is_returned_without_grace(self):
@@ -1006,14 +1256,26 @@ class TestReplDarwinRouting:
         assert await session._maybe_run_darwin_turn("another complex ask") is None
         assert session._llmcore.create_enhanced_agent_manager.call_count == 1
 
-    async def test_error_final_falls_back(self):
+    @pytest.mark.parametrize("raises_before_update", [False, True])
+    async def test_stream_failure_does_not_run_lite(self, raises_before_update):
+        from wairu.repl.session import _UnavailableReply
+
+        effects = []
+
+        async def stream(**kwargs):
+            effects.append("action started")
+            if raises_before_update:
+                raise RuntimeError("interrupted after action")
+            yield make_update(is_final=True, status="error", error="exploded", message="")
+
         session = make_repl_session(repl_routing=True)
-        cycle = FakeCycle(
-            [make_update(is_final=True, status="error", error="exploded", message="")]
-        )
-        manager = make_darwin_manager(cycle)
+        manager = make_darwin_manager(SimpleNamespace(run_streaming=stream))
         session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
-        assert await session._maybe_run_darwin_turn("complex ask") is None
+        session._tool_dispatcher = SimpleNamespace(run_turn=AsyncMock())
+        response = await session._run_cognitive_cycle("complex ask")
+        assert isinstance(response, _UnavailableReply)
+        assert effects == ["action started"]
+        session._tool_dispatcher.run_turn.assert_not_awaited()
 
     async def test_repl_tool_handler_enforces_approval(self):
         from wairu.plugins.base import ToolDefinition
@@ -1045,6 +1307,120 @@ class TestReplDarwinRouting:
         result = await handler(path="x")
         assert result == "tool output"
         assert executed == [{"path": "x"}]
+
+    @pytest.mark.parametrize(
+        ("name", "change"),
+        [
+            ("write_file", {"content": "reviewed\n"}),
+            ("patch_file", {"old_string": "original", "new_string": "reviewed"}),
+            ("edit_file", {"edits": [{"old": "original", "new": "reviewed"}]}),
+        ],
+    )
+    @pytest.mark.parametrize("file_changed", [False, True])
+    async def test_repl_darwin_binds_native_edit_to_reviewed_revision(
+        self, tmp_path, monkeypatch, name, change, file_changed
+    ):
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.plugins.builtin.shell import ShellPlugin
+        from wairu.plugins.text_edits import byte_revision
+
+        config = {"allowed_dirs": [str(tmp_path)]}
+        plugin = ShellPlugin(config) if name == "write_file" else FilesPlugin(config)
+        await plugin.initialize()
+        tool = next(item for item in plugin.get_tools() if item.name == name)
+        target = tmp_path / "document.txt"
+        target.write_text("original\n")
+        session = make_repl_session(repl_routing=True)
+
+        async def approve(definition, arguments, context):
+            assert "-original" in context.preview.diff
+            assert "+reviewed" in context.preview.diff
+            assert context.preview.revision == byte_revision(b"original\n")
+            if file_changed:
+                target.write_text("original\nuser addition\n")
+            return True
+
+        monkeypatch.setattr(session, "_repl_approve_tool", approve)
+        invoke = session._make_repl_darwin_tool_handler(tool)
+        if file_changed:
+            with pytest.raises(PermissionError, match="Stale file revision"):
+                await invoke(path=str(target), **change)
+            assert target.read_text() == "original\nuser addition\n"
+        else:
+            result = await invoke(path=str(target), **change)
+            assert result["revision"] == byte_revision(b"reviewed\n")
+            assert target.read_text() == "reviewed\n"
+
+    async def test_repl_darwin_rejects_approval_after_target_is_repointed(self, tmp_path):
+        from wairu.plugins.builtin.shell import ShellPlugin
+
+        plugin = ShellPlugin({"allowed_dirs": [str(tmp_path)]})
+        await plugin.initialize()
+        tool = next(item for item in plugin.get_tools() if item.name == "write_file")
+        original, alternate, alias = (tmp_path / name for name in ("first", "second", "alias"))
+        for path in (original, alternate):
+            path.write_text("same bytes\n")
+        alias.symlink_to(original)
+        session = make_repl_session(repl_routing=True)
+
+        async def approve(definition, arguments, context):
+            assert context.preview.path == str(original)
+            alias.unlink()
+            alias.symlink_to(alternate)
+            return True
+
+        session._repl_approve_tool = approve
+        with pytest.raises(PermissionError, match="Stale file revision"):
+            await session._make_repl_darwin_tool_handler(tool)(path=str(alias), content="replacement\n")
+        assert original.read_text() == alternate.read_text() == "same bytes\n"
+
+    @pytest.mark.parametrize("initially_exists", [False, True])
+    async def test_repl_darwin_checks_file_revision_again_at_write(
+        self, monkeypatch, tmp_path, initially_exists
+    ):
+        from wairu.plugins.builtin.shell import ShellPlugin
+        from wairu.sessions import mutation_preview
+
+        plugin = ShellPlugin({"allowed_dirs": [str(tmp_path)]})
+        await plugin.initialize()
+        tool = next(item for item in plugin.get_tools() if item.name == "write_file")
+        target = tmp_path / "document.txt"
+        if initially_exists:
+            target.write_text("original\n")
+        verify = mutation_preview.mutation_preview_is_current
+
+        def change_after_verification(*args):
+            assert verify(*args)
+            target.write_text("newest content\n")
+            return True
+
+        monkeypatch.setattr(mutation_preview, "mutation_preview_is_current", change_after_verification)
+        session = make_repl_session(repl_routing=True)
+        session._repl_approve_tool = AsyncMock(return_value=True)
+        result = await session._make_repl_darwin_tool_handler(tool)(path=str(target), content="approved\n")
+        assert "Stale file revision" in result["error"]
+        assert target.read_text() == "newest content\n"
+
+    async def test_repl_darwin_rejects_changes_to_nested_approval_arguments(self, tmp_path):
+        from wairu.plugins.builtin.files import FilesPlugin
+
+        plugin = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+        await plugin.initialize()
+        tool = next(item for item in plugin.get_tools() if item.name == "edit_file")
+        target = tmp_path / "document.txt"
+        target.write_text("original\n")
+        session = make_repl_session(repl_routing=True)
+
+        async def approve(definition, arguments, context):
+            arguments["edits"][0]["new"] = "different"
+            return True
+
+        session._repl_approve_tool = approve
+        with pytest.raises(PermissionError, match="arguments changed during review"):
+            await session._make_repl_darwin_tool_handler(tool)(
+                path=str(target), edits=[{"old": "original", "new": "reviewed"}],
+            )
+        assert target.read_text() == "original\n"
 
     async def test_repl_tool_handler_pre_tool_hook_veto(self):
         from wairu.plugins.base import ToolDefinition
@@ -1361,6 +1737,7 @@ class TestUsageRecords:
                 "completion_tokens": 7,
                 "total_tokens": 18,
                 "cost": None,
+                "timestamp": iteration.started_at.isoformat(),
             }
         ]
 

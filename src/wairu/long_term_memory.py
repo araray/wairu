@@ -16,30 +16,49 @@ construction path — S-1).  Everything here is **opt-in and conservative**:
 Config (``[wairu.memory]``)::
 
     long_term = false      # master switch for cross-session memory
-    namespace = "wairu"    # memory scope; "auto" = current directory name
+    namespace = "wairu"    # named scope; "auto" = current directory name
+    # scope = "project"     # isolate by owner, checkout, and purpose
+    # purpose = "coding"
     recall_top_k = 3       # memories injected per turn/iteration
     [wairu.memory.metastore]           # passthrough to semantiscan's factory
     # backend = "sqlite"               # or "postgres"
     # sqlite_path = "~/.llmcore/metastore.db"
     [wairu.memory.memory]              # optional MemoryService tuning passthrough
 
-Memories are stored with ``tenant_id="wairu"`` and ``workspace_id=<namespace>``
-so wairu's memories live in their own vector collections
-(``mem_wairu_<namespace>``) and never mix with other semantiscan users.
+Named namespaces live under the ``wairu`` tenant. Project scopes live under
+the ``wairu-project`` tenant, with the scope digest as the workspace ID.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
+from socket import gethostname
 from typing import Any
+
+from wairu.sessions.memory_recall import (
+    MemoryRecall,
+    finite_score,
+    format_recall_block,
+    recall_observation,
+)
+from wairu.workspace_instructions import instruction_scope
 
 logger = logging.getLogger(__name__)
 
 #: Fixed tenant for all wairu-owned memories (isolates wairu's collections).
 MEMORY_TENANT = "wairu"
+PROJECT_MEMORY_TENANT = "wairu-project"
+
+
+def local_memory_principal() -> list:
+    return ["local", gethostname(), str(Path.home().resolve()), os.getuid() if hasattr(os, "getuid") else None]
+
 
 #: Default number of memories recalled per turn/iteration.
 DEFAULT_RECALL_TOP_K = 3
@@ -47,16 +66,35 @@ DEFAULT_RECALL_TOP_K = 3
 #: Cap on stored memory text (keeps episodes/prompt injection bounded).
 MAX_MEMORY_TEXT_CHARS = 4000
 
-#: Cap on each memory line rendered into the context block.
-_RECALL_LINE_CHARS = 400
-
 _NAMESPACE_SAFE = re.compile(r"[^a-z0-9_-]+")
+_SCOPE_LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 
 
 def _sanitize_namespace(value: str) -> str:
     """Normalize a namespace to a collection-safe slug (fallback: ``wairu``)."""
     slug = _NAMESPACE_SAFE.sub("_", str(value).strip().lower()).strip("_")
     return slug[:48] or "wairu"
+
+
+@dataclass(frozen=True)
+class MemoryScope:
+    tenant: str
+    namespace: str
+    purpose: str | None = None
+
+
+@dataclass(frozen=True)
+class DraftMemory:
+    basis: str
+    block: str = ""
+    selected_items: int = 0
+
+    def report(self, slot: str) -> dict[str, Any]:
+        return {
+            "basis": self.basis,
+            "selected_items": self.selected_items,
+            "placement": slot if self.block else None,
+        }
 
 
 @dataclass(frozen=True)
@@ -68,6 +106,10 @@ class LongTermMemoryConfig:
     recall_top_k: int = DEFAULT_RECALL_TOP_K
     metastore: dict[str, Any] = field(default_factory=dict)
     memory: dict[str, Any] = field(default_factory=dict)
+    scope: str = "namespace"
+    owner: str | None = None
+    purpose: str = "coding"
+    _bound_scope: MemoryScope | None = field(default=None, repr=False)
 
     @classmethod
     def from_section(cls, section: Any) -> "LongTermMemoryConfig":
@@ -80,16 +122,46 @@ class LongTermMemoryConfig:
             top_k = DEFAULT_RECALL_TOP_K
         metastore = section.get("metastore")
         memory = section.get("memory")
+        scope = section.get("scope", "namespace")
+        if scope not in ("namespace", "project"):
+            raise ValueError("Memory scope must be 'namespace' or 'project'")
+        if scope != "project" and {"owner", "purpose"} & section.keys():
+            raise ValueError("Memory owner and purpose require scope = 'project'")
+        for name in ("owner", "purpose"):
+            if name in section and (not isinstance(section[name], str) or not _SCOPE_LABEL.fullmatch(section[name])):
+                raise ValueError(f"Memory {name} must be a lowercase label")
         return cls(
             enabled=bool(section.get("long_term", False)),
             namespace=str(section.get("namespace", "wairu") or "wairu"),
             recall_top_k=top_k,
             metastore=dict(metastore) if isinstance(metastore, dict) else {},
             memory=dict(memory) if isinstance(memory, dict) else {},
+            scope=scope, owner=section.get("owner"), purpose=section.get("purpose", "coding"),
         )
 
+    def bind_project(self, workspace: Path) -> "LongTermMemoryConfig":
+        """Freeze a session's checkout before the lazy backend is opened."""
+        if self.enabled and self.scope == "project" and self._bound_scope is None:
+            return replace(self, _bound_scope=self.resolved_scope(workspace))
+        return self
+
+    def resolved_scope(self, workspace: Path | None = None) -> MemoryScope:
+        if self._bound_scope is not None:
+            return self._bound_scope
+        if self.scope == "namespace":
+            return MemoryScope(MEMORY_TENANT, self._named_namespace())
+        if self.scope != "project":
+            raise ValueError("Invalid memory scope")
+        root, _ = instruction_scope(workspace if workspace is not None else Path.cwd())
+        owner = ["configured", self.owner] if self.owner else local_memory_principal()
+        key = json.dumps([owner, str(root), self.purpose], ensure_ascii=True, separators=(",", ":"))
+        return MemoryScope(PROJECT_MEMORY_TENANT, f"p-{sha256(key.encode()).hexdigest()[:40]}", self.purpose)
+
     def resolved_namespace(self) -> str:
-        """The effective workspace namespace (``"auto"`` → cwd name)."""
+        """The effective workspace namespace."""
+        return self.resolved_scope().namespace
+
+    def _named_namespace(self) -> str:
         name = self.namespace.strip()
         if name.lower() in ("auto", "per-project", "per_project"):
             try:
@@ -143,6 +215,40 @@ def load_long_term_memory_config(config_path: Any = None) -> LongTermMemoryConfi
         return LongTermMemoryConfig()
 
 
+def _recall_query(text: str, scope: MemoryScope, limit: int):
+    from semantiscan.memory.models import MemoryQuery
+
+    return MemoryQuery(text=text, limit=max(1, min(100, int(limit))),
+                       tenant_id=scope.tenant, workspace_id=scope.namespace)
+
+
+def _owns_memory(scope: MemoryScope, item: Any) -> bool:
+    return getattr(item, "tenant_id", None) == scope.tenant and getattr(item, "workspace_id", None) == scope.namespace
+
+
+async def preview_local_memory(client, config: LongTermMemoryConfig, query: str) -> DraftMemory:
+    if config.metastore.get("backend", "sqlite") != "sqlite":
+        return DraftMemory("deferred")
+    if not config.enabled or not query.strip():
+        return DraftMemory("unavailable")
+    try:
+        from semantiscan.memory.factory import preview_sqlite_memory
+
+        scope = config.resolved_scope()
+        response = await preview_sqlite_memory(
+            _recall_query(query.strip(), scope, config.recall_top_k), config.semantiscan_config(),
+        )
+        vector = client.get_runtime_config("storage.vector")
+    except Exception as exc:
+        logger.debug("Local draft memory preview unavailable (%s)", type(exc).__name__)
+        return DraftMemory("unavailable")
+    memories = [{"text": row.item.text} for row in response.results
+                if _owns_memory(scope, row.item) and row.item.text.strip()]
+    if vector.get("type"):
+        return DraftMemory("sqlite_lexical_fallback", selected_items=len(memories))
+    return DraftMemory("sqlite_lexical", format_recall_block(memories), len(memories))
+
+
 class LongTermMemory:
     """Namespace-scoped facade over a semantiscan ``MemoryService``.
 
@@ -153,6 +259,7 @@ class LongTermMemory:
         api: Optional owning ``SemantiscanAPI`` — closed by :meth:`close`.
         recall_top_k: Default number of memories for pre-turn recall
             injection (``[wairu.memory] recall_top_k``).
+        scope: Optional resolved tenant and workspace binding.
     """
 
     def __init__(
@@ -162,10 +269,12 @@ class LongTermMemory:
         namespace: str = "wairu",
         api: Any = None,
         recall_top_k: int = DEFAULT_RECALL_TOP_K,
+        scope: MemoryScope | None = None,
     ) -> None:
         self._service = service
         self._api = api
-        self.namespace = _sanitize_namespace(namespace)
+        self.scope = scope or MemoryScope(MEMORY_TENANT, _sanitize_namespace(namespace))
+        self.namespace = self.scope.namespace
         self.recall_top_k = max(1, int(recall_top_k))
 
     # ------------------------------------------------------------------
@@ -191,6 +300,7 @@ class LongTermMemory:
             logger.debug("Long-term memory unavailable: semantiscan is not installed")
             return None
         try:
+            scope = config.resolved_scope()
             api = SemantiscanAPI.from_llmcore(
                 llmcore,
                 auto_memory=True,
@@ -209,7 +319,7 @@ class LongTermMemory:
             return None
         return cls(
             service,
-            namespace=config.resolved_namespace(),
+            scope=scope,
             api=api,
             recall_top_k=config.recall_top_k,
         )
@@ -243,7 +353,7 @@ class LongTermMemory:
             tags=list(tags or []),
             importance=importance if importance is not None else 0.5,
             session_id=session_id,
-            tenant_id=MEMORY_TENANT,
+            tenant_id=self.scope.tenant,
             workspace_id=self.namespace,
         )
         stored = await self._service.add(item)
@@ -256,46 +366,51 @@ class LongTermMemory:
 
     async def recall(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
         """Semantic search scoped to this namespace; list of plain dicts."""
-        from semantiscan.memory.models import MemoryQuery
+        return (await self.recall_with_explanation(query, top_k=top_k)).memories
 
+    async def recall_with_explanation(self, query: str, *, top_k: int, preview: bool = False) -> MemoryRecall:
+        """Project the actual scored results and the bounded context they can supply."""
         text = str(query or "").strip()
         if not text:
-            return []
-        response = await self._service.search(
-            MemoryQuery(
-                text=text,
-                limit=max(1, int(top_k)),
-                tenant_id=MEMORY_TENANT,
-                workspace_id=self.namespace,
-            )
-        )
+            return MemoryRecall([], None)
+        search = getattr(self._service, "preview_search", None) if preview else self._service.search
+        if not callable(search):
+            raise ValueError("Read-only explanations require Semantiscan with preview search support")
+        request = _recall_query(text, self.scope, top_k)
+        response = await search(request)
         results = getattr(response, "results", None) or []
-        recalled: list[dict[str, Any]] = []
-        for result in results:
+        recalled = []
+        evidence = []
+        for rank, result in enumerate(results[:request.limit], 1):
             item = getattr(result, "item", None)
-            if item is None:
+            if not self._owns(item):
                 continue
             entry = self._item_to_dict(item)
-            entry["score"] = round(float(getattr(result, "score", 0.0)), 4)
+            entry["score"] = round(finite_score(getattr(result, "score", None)) or 0.0, 4)
             recalled.append(entry)
-        return recalled
+            evidence.append((rank, item, result, entry))
+        return MemoryRecall(recalled, recall_observation(
+            request, response, evidence, mode="preview" if preview else "automatic",
+        ))
+
+    def _owns(self, item: Any) -> bool:
+        return _owns_memory(self.scope, item)
 
     async def recent(self, limit: int = 10) -> list[dict[str, Any]]:
         """Most recently created memories in this namespace (newest first).
 
-        Namespace scoping filters on the canonical natural-key prefix
-        (``memory_item://{tenant}/{workspace}/``) because semantiscan's
-        hydration does not restore tenant/workspace onto the item; stores
-        that return no natural key fall back to the item-level fields.
+        The natural-key prefix narrows the scan. Hydrated scope and the
+        service's recall policy govern what can be shown.
         """
         limit = max(1, int(limit))
         meta = getattr(self._service, "meta_store", None)
         if meta is None:
             return []
-        prefix = f"memory_item://{MEMORY_TENANT}/{self.namespace}/"
+        prefix = f"memory_item://{self.scope.tenant}/{self.namespace}/"
         entities = await meta.search_entities(
             entity_type="memory_item", text=prefix, limit=limit * 5
         )
+        is_recallable = getattr(self._service, "is_recallable", None)
         items = []
         for entity in entities or []:
             entity_id = entity.get("entity_id") if isinstance(entity, dict) else None
@@ -305,24 +420,33 @@ class LongTermMemory:
             if natural_key and not natural_key.startswith(prefix):
                 continue
             item = await self._service.get(entity_id)
-            if item is None:
+            if not self._owns(item):
                 continue
             metadata = getattr(item, "metadata", None) or {}
             if metadata.get("tombstoned"):
                 continue
-            if not natural_key:
-                # Fallback scoping for stores without natural keys (fakes).
-                if getattr(item, "tenant_id", None) != MEMORY_TENANT:
-                    continue
-                if getattr(item, "workspace_id", None) != self.namespace:
-                    continue
+            if callable(is_recallable) and not await is_recallable(item):
+                continue
             items.append(item)
         items.sort(key=lambda i: str(getattr(i, "created_at", "") or ""), reverse=True)
         return [self._item_to_dict(item) for item in items[:limit]]
 
     async def forget(self, entity_id: str, *, hard: bool = False) -> bool:
-        """Tombstone (or hard-delete) one memory item by id."""
-        return bool(await self._service.forget(str(entity_id), hard=hard))
+        """Tombstone a memory from this namespace."""
+        item = await self._service.get(str(entity_id))
+        if not self._owns(item):
+            return False
+        return bool(await self._service.forget(getattr(item, "entity_id", None) or str(entity_id), hard=hard))
+
+    async def forget_with_receipt(self, entity_id: str) -> dict[str, Any]:
+        """Forget through the scoped producer when it can verify cleanup."""
+        forget = getattr(self._service, "forget_with_receipt", None)
+        if callable(forget):
+            receipt = await forget(str(entity_id), tenant_id=self.scope.tenant, workspace_id=self.namespace)
+            return receipt.model_dump(mode="json")
+        if await self.forget(entity_id):
+            return {"status": "legacy"}
+        return {"status": "not_found"}
 
     async def close(self) -> None:
         """Release backend resources (owning API facade or bare service)."""
@@ -385,29 +509,24 @@ async def long_term_memory_from_registry(plugin_registry: Any) -> LongTermMemory
         return None
 
 
-def format_recall_block(memories: list[dict[str, Any]]) -> str:
-    """Render recalled memories as a delimited system-prompt section.
+async def preview_memory_from_registry(registry: Any, query: str) -> DraftMemory:
+    try:
+        plugin = registry.get("memory") if registry is not None else None
+        preview = getattr(plugin, "preview_long_term_memory", None)
+        if callable(preview):
+            return await preview(query)
+    except Exception as exc:
+        logger.debug("Draft memory plugin unavailable (%s)", type(exc).__name__)
+    return DraftMemory("unavailable")
 
-    Empty input → empty string (nothing is injected).
-    """
-    if not memories:
-        return ""
-    lines = [
-        "--- Long-term memory (recalled) ---",
-        "Relevant memories from previous sessions. They may be stale — verify "
-        "against the current state before relying on them.",
-    ]
-    for memory in memories:
-        text = " ".join(str(memory.get("text", "")).split())
-        if not text:
-            continue
-        if len(text) > _RECALL_LINE_CHARS:
-            text = text[: _RECALL_LINE_CHARS - 1] + "…"
-        lines.append(f"- {text}")
-    if len(lines) == 2:
-        return ""
-    lines.append("--- End long-term memory ---")
-    return "\n".join(lines)
+
+async def prepare_turn_recall(memory: Any, query: str) -> tuple[str, dict | None]:
+    """Return the exact block and the result of its single automatic lookup."""
+    if isinstance(memory, LongTermMemory):
+        selection = await memory.recall_with_explanation(query, top_k=memory.recall_top_k)
+        return format_recall_block(selection.memories), selection.observation
+    results = await memory.recall(query, top_k=memory.recall_top_k)
+    return format_recall_block(results), None
 
 
 def build_episode_text(

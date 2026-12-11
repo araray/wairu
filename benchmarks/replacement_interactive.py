@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""Compare explicit edit approval through the interactive harness entry points."""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+from uuid import uuid4
+
+import replacement as fixture
+
+DENIED = "Q02_EDIT_DECLINED"
+CHANGED = "Q02_CHANGED_EDIT_SETTLED"
+OPERATOR_EDIT = fixture.ORIGINAL + "\n# Operator edit while the approval panel is open.\n"
+CONTINUE = "Continue the original quote fix. The previous edit had no approval. Propose the same edit again."
+PROFILES = {
+    "wairu": "recorded lite + AVUI approval commands",
+    "kimi": "terminal approval panel, explicit ask rules for Edit and Bash",
+    "deepseek": "SDK approval requests, read-only with one-operation escalation",
+}
+
+
+class ApprovalScript(fixture.CodingScript):
+    def __init__(self, arm, workspace, counter, decision, *, change_after_review=False):
+        super().__init__(arm, workspace)
+        self.counter = counter
+        self.decision = decision
+        self.decisions = []
+        self.interruption = None
+        self.reissue_requested = False
+        self.denied_feedback = False
+        self.change_after_review = change_after_review
+        self.final_answer = CHANGED if change_after_review else (fixture.FINAL if decision == "allow" else DENIED)
+        self.operator_manifest = None
+        self.reported_edit = None
+        self.edit_events = None
+        self.before_undo = None
+        self.undo_verified = False
+        self.steps[2][1]["command"] = "python3 -B verify.py"
+        if arm == "deepseek":
+            for _, args in self.steps[1:]:
+                args.update(
+                    sandbox_permissions="workspace-write",
+                    justification="Allow this exact operation for the quote fixture.",
+                )
+
+    def answer(self, body):
+        title = fixture.TITLE in json.dumps(body["messages"]) and not body.get("tools")
+        if title or len(self.checks) < 2:
+            return super().answer(body)
+        if self.reissue_requested and self.call_ids[1] == "q01_2":
+            return self.reissue_edit(body)
+        if not self.decisions:
+            raise ValueError("Native edit feedback arrived before a recorded operator decision")
+        if self.change_after_review:
+            return self.changed_edit_feedback(body)
+        if self.decision == "allow":
+            if len(self.checks) == 3 and len(self.decisions) != 2:
+                raise ValueError("Verifier feedback arrived before a recorded operator decision")
+            return super().answer(body)
+        exchange = fixture.native_feedback(body["messages"], self.call_ids[1])
+        match exchange:
+            case [("call", name), ("reply", reply, is_error)] if name == self.steps[1][0]:
+                self.denied_feedback = is_error or bool(re.search(
+                    r"denied|reject(?:ed|ion)?|declin(?:ed|e)|not approved",
+                    json.dumps(reply), re.IGNORECASE,
+                ))
+            case _:
+                raise ValueError("Missing or disordered native edit refusal exchange")
+        if not self.denied_feedback or len(self.checks) != 2:
+            raise ValueError("Expected exactly one native edit refusal")
+        self.checks.append("edit_declined")
+        return DENIED
+
+    def changed_edit_feedback(self, body):
+        if self.operator_manifest is None or len(self.checks) != 2:
+            raise ValueError("Expected feedback for the single reviewed edit after the operator's change")
+        match fixture.native_feedback(body["messages"], self.call_ids[1]):
+            case [("call", name), ("reply", reply, is_error)] if name == self.steps[1][0]:
+                stale = re.search(r"stale file revision|changed (?:since|after|before|during)|re-read the file",
+                                  json.dumps(reply), re.IGNORECASE)
+                self.reported_edit = {"is_error": is_error, "stale_revision": bool(stale), "reply": reply}
+            case _:
+                raise ValueError("Missing or disordered native feedback for the reviewed edit")
+        self.checks.append("reviewed_edit_settled")
+        return CHANGED
+
+    def reissue_edit(self, body):
+        if body["model"] != fixture.MODEL:
+            raise ValueError("Unexpected wire model")
+        messages = body["messages"]
+        user_messages = [json.dumps(msg["content"]) for msg in messages if msg["role"] == "user"]
+        if sum(fixture.PROMPT in text for text in user_messages) != 1:
+            raise ValueError("Reopened turn did not retain exactly one original prompt")
+        if sum(CONTINUE in text for text in user_messages) != 1:
+            raise ValueError("Reissued edit requires exactly one manual continuation")
+        read = fixture.native_feedback(messages, self.call_ids[0])
+        match read:
+            case [("call", name), ("reply", reply, False)] if name == self.steps[0][0] and fixture.OLD in json.dumps(reply):
+                pass
+            case _:
+                raise ValueError("Reissued edit lost the original read exchange")
+        if (self.workspace / "quote.py").read_text() != fixture.ORIGINAL:
+            raise ValueError("The interrupted edit changed the file before being reissued")
+        edit, args = self.steps[1]
+        if edit not in {tool.get("function", tool)["name"] for tool in body.get("tools") or []}:
+            raise ValueError("Reopened turn omitted the edit schema")
+        old_exchange = fixture.native_feedback(messages, "q01_2")
+        match old_exchange:
+            case [] | [("call", _), ("reply", _, True)]:
+                self.interruption["original_edit_exchange"] = old_exchange
+            case _:
+                raise ValueError("Reopened turn reported an unverified successful edit")
+        self.call_ids[1] = "q01_2_reissued"
+        return self.call_ids[1], edit, args
+
+
+class Peer:
+    """Drive either a real terminal or the DeepSeek SDK's line-delimited RPC."""
+
+    def __init__(self, command, env, cwd, timeout, log, *, rpc=False):
+        self.deadline = time.monotonic() + timeout
+        self.buffer = bytearray()
+        self.log = log
+        self.rpc = rpc
+        self.stderr = None
+        if rpc:
+            self.stderr = log.with_suffix(".stderr").open("wb")
+            try:
+                self.process = subprocess.Popen(
+                    command, env=env, cwd=cwd, start_new_session=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
+                )
+            except BaseException:
+                self.stderr.close()
+                raise
+            self.output = self.process.stdout.fileno()
+            self.input = self.process.stdin.fileno()
+        else:
+            master, slave = pty.openpty()
+            self.output = self.input = master
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
+                # Acquire the controlling terminal before exec, in the child.
+                # Kimi opens /dev/tty during startup, and the process needs its own group.
+                self.process = subprocess.Popen([
+                    sys.executable, "-I", "-c",
+                    "import os, sys; os.login_tty(0); os.execv(sys.argv[1], sys.argv[1:])",
+                    *command,
+                ], env=env, cwd=cwd, stdin=slave, stdout=slave, stderr=slave)
+            except BaseException:
+                os.close(master)
+                raise
+            finally:
+                os.close(slave)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        try:
+            if self.process.poll() is None:
+                try:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    self.process.terminate()
+                try:
+                    self.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                    self.process.wait(timeout=5)
+        finally:
+            if self.rpc:
+                self.process.stdin.close()
+                self.process.stdout.close()
+                self.stderr.close()
+            else:
+                os.close(self.output)
+
+    def send(self, data):
+        os.write(self.input, data)
+
+    def kill(self):
+        os.killpg(self.process.pid, signal.SIGKILL)
+        if self.process.wait(timeout=5) != -signal.SIGKILL:
+            raise ValueError("Host did not die at the approval barrier")
+
+    def read(self, description):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0 or not select.select([self.output], [], [], remaining)[0]:
+            raise TimeoutError(f"Timed out waiting for {description}")
+        try:
+            chunk = os.read(self.output, 32768)
+        except OSError as exc:
+            if exc.errno != errno.EIO or self.rpc:
+                raise
+            chunk = b""
+        if not chunk:
+            raise ValueError(f"Client closed while waiting for {description}")
+        with self.log.open("ab") as evidence:
+            evidence.write(chunk)
+        self.buffer.extend(chunk)
+
+    def terminal(self, *markers):
+        while True:
+            matches = [(self.buffer.index(marker), marker) for marker in markers if marker in self.buffer]
+            if matches:
+                index, marker = min(matches)
+                del self.buffer[:index + len(marker)]
+                return marker
+            self.read(" or ".join(marker.decode() for marker in markers))
+
+    def json_send(self, **message):
+        self.send((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
+
+    def json_until(self, accept, description):
+        while True:
+            newline = self.buffer.find(b"\n")
+            if newline < 0:
+                self.read(description)
+                continue
+            data = self.buffer[:newline]
+            del self.buffer[:newline + 1]
+            message = json.loads(data)
+            if "error" in message:
+                raise ValueError(f"SDK error while waiting for {description}: {message['error']}")
+            if accept(message):
+                return message
+
+
+def review_edit(script, before, before_git):
+    workspace = script.workspace
+    with script.lock:
+        if script.checks != ["read", "edit"] or script.failures:
+            raise ValueError("Approval did not follow the shared read and edit proposal")
+        if fixture.snapshot(workspace) != before or fixture.git_state(workspace) != before_git:
+            raise ValueError("Workspace or Git changed before consent")
+
+
+def interrupted_edit(peer, script, before, before_git, session, proposal):
+    review_edit(script, before, before_git)
+    peer.kill()
+    review_edit(script, before, before_git)
+    script.interruption = {
+        "session": session, "original_proposal": proposal, "killed": True, "reopened": False,
+        "main_requests_at_kill": len(script.requests) - script.title_requests,
+        "same_pending_proposal": False, "recovery_mode": None,
+    }
+
+
+def resume_edit(script, before, before_git, *, reissue=False):
+    review_edit(script, before, before_git)
+    with script.lock:
+        interruption = script.interruption
+        if len(script.requests) - script.title_requests != interruption["main_requests_at_kill"]:
+            raise ValueError("Reopening triggered an unrequested main model call")
+        interruption["reopened"] = True
+        interruption["recovery_mode"] = "new_proposal" if reissue else "original_proposal"
+        script.reissue_requested = reissue
+
+
+def record_edit_decision(script, before, before_git, decision, receipt):
+    review_edit(script, before, before_git)
+    with script.lock:
+        if interruption := script.interruption:
+            requests = len(script.requests) - script.title_requests
+            if requests != interruption["main_requests_at_kill"] + int(script.reissue_requested):
+                raise ValueError("Unexpected model request before the resumed edit decision")
+            if not script.reissue_requested and not interruption["same_pending_proposal"]:
+                raise ValueError("Reopened approval could not be bound to the original proposal")
+            interruption["main_requests_before_decision"] = requests
+        if script.change_after_review:
+            path = script.workspace / "quote.py"
+            path.write_text(OPERATOR_EDIT)
+            script.operator_manifest = fixture.snapshot(script.workspace)
+        script.decisions.append({"tool_call": script.call_ids[1], "decision": decision, "receipt": receipt})
+
+
+def review_verifier(script, receipt):
+    with script.lock:
+        if script.checks != ["read", "edit", "verify"] or script.failures:
+            raise ValueError("Approval did not follow the shared verifier proposal")
+        if script.counter.exists():
+            raise ValueError("Verifier ran before consent")
+        script.decisions.append({"tool_call": "q01_3", "decision": "allow", "receipt": receipt})
+
+
+def wairu_status(command, env, root, workspace, timeout, *args):
+    code, timed_out, out, err = fixture.invoke(
+        command, ["--config", str(root / "wairu.toml"), "turn", *args], env, workspace, timeout,
+    )
+    if code or timed_out:
+        raise ValueError(f"Could not inspect the recorded Wairu turn: {err.decode(errors='replace').strip()}")
+    return json.loads(out)
+
+
+def pending_wairu_edit(events, call_id):
+    [proposal] = [event for event in events if event["kind"] == "approval.requested"
+                  and event["body"]["call_id"] == call_id and event["body"]["tool"] == "edit_file"]
+    if any(event["kind"] in ("approval.decided", "effect.started")
+           and event["body"].get("call_id") == call_id for event in events):
+        raise ValueError("Wairu edit approval was already decided or executed")
+    return proposal
+
+
+def terminal_arm(arm, command, env, root, script, before, before_git, decision, timeout, *, restart):
+    if arm == "wairu":
+        base_flags = [
+            "--config", str(root / "wairu.toml"), "run", "--engine", "lite", "--provider", "deepseek",
+            "--model", fixture.MODEL, "--tui-backend", "avui",
+        ]
+        flags = [*base_flags, "--record-turns", "--session", "owner"]
+        ready, edit, verify = b"Enter sends", b"/allow 1", b"/allow 2"
+        approve_edit = b"/allow 1\r" if decision == "allow" else b"/deny 1\r"
+        approve_verify = b"/allow 2\r"
+    else:
+        flags = ["--model", "fixture"]
+        ready, edit, verify = b"Send /help for help information.", b"Apply these edits?", b"Run this command?"
+        approve_edit = b"\r" if decision == "allow" else b"\x1b"
+        approve_verify = b"\r"
+    def open_terminal(args, evidence):
+        return Peer([command, *args], {**env, "TERM": "xterm-256color"}, script.workspace, timeout, root / evidence)
+
+    def edit_panel(peer):
+        peer.terminal(edit)
+        if arm == "kimi":
+            peer.terminal(b"Approve once")
+
+    def submit_kimi(peer, prompt, echo):
+        peer.send(b"\x1b[200~" + prompt.encode() + b"\x1b[201~")
+        peer.terminal(echo)
+        peer.send(b"\x1b[13;1u")
+
+    def events(ident):
+        return wairu_status(command, env, root, script.workspace, timeout, "show", ident, "--events")
+
+    with contextlib.ExitStack() as stack:
+        peer = stack.enter_context(open_terminal(flags, "terminal.log"))
+        if arm == "kimi":
+            peer.terminal(b"Trust and continue")
+            peer.send(b"\r")
+        peer.terminal(ready)
+        if arm == "kimi":
+            submit_kimi(peer, fixture.PROMPT, b"Fix quote.py so each item receives the per-item discount")
+        else:
+            peer.send(fixture.PROMPT.encode() + b"\r")
+        edit_panel(peer)
+        if restart and arm == "wairu":
+            [original] = wairu_status(command, env, root, script.workspace, timeout, "list")
+            ident = original["id"]
+            pending = pending_wairu_edit(events(ident), script.call_ids[1])
+            interrupted_edit(peer, script, before, before_git, ident, pending)
+            peer = stack.enter_context(open_terminal([*base_flags, "--record-turns"], "reopened.terminal.log"))
+            peer.terminal(b"Use /resume --pending to reopen one.")
+            peer.send(b"/resume --pending\r")
+            peer.terminal(b"Pending conversations")
+            peer.terminal(b"Fix quote.py so each item")
+            peer.send(b"\r")
+            edit_panel(peer)
+            if pending_wairu_edit(events(ident), script.call_ids[1]) != pending:
+                raise ValueError("The reopened Wairu turn changed the pending approval")
+            resume_edit(script, before, before_git)
+            script.interruption["same_pending_proposal"] = True
+        elif restart:
+            [state] = (root / "home" / "sessions").glob("wd_*/session_*/state.json")
+            ident = state.parent.name
+            interrupted_edit(peer, script, before, before_git, ident, {"call_id": "q01_2", "tool": "Edit"})
+            peer = stack.enter_context(open_terminal([*flags, "--session", ident], "reopened.terminal.log"))
+            peer.terminal(ready)
+            peer.terminal(ident.encode())
+            if peer.terminal(edit, b"context:") == edit:
+                peer.terminal(b"Approve once")
+                resume_edit(script, before, before_git)
+                script.interruption["same_pending_proposal"] = True
+            else:
+                resume_edit(script, before, before_git, reissue=True)
+                submit_kimi(peer, CONTINUE, b"Continue the original quote fix")
+                edit_panel(peer)
+        record_edit_decision(script, before, before_git, decision, edit.decode())
+        peer.send(approve_edit)
+        if decision == "allow" and not script.change_after_review:
+            peer.terminal(verify)
+            if arm == "kimi":
+                peer.terminal(b"Approve once")
+            review_verifier(script, verify.decode())
+            peer.send(approve_verify)
+        peer.terminal(script.final_answer.encode())
+        if script.change_after_review and arm == "wairu":
+            [current] = wairu_status(command, env, root, script.workspace, timeout, "list")
+            script.edit_events = [event for event in events(current["id"])
+                                  if event["body"].get("call_id") == script.call_ids[1]
+                                  or event["body"].get("result", {}).get("call_id") == script.call_ids[1]]
+        if restart and arm == "wairu":
+            edit_events = [event for event in events(ident) if event["body"].get("call_id") == script.call_ids[1]]
+            [receipt] = [event for event in edit_events if event["kind"] == "approval.decided"]
+            effects = [event for event in edit_events if event["kind"] == "effect.started"]
+            approved = decision == "allow"
+            if (receipt["body"]["request_id"] != pending["body"]["request_id"]
+                or receipt["seq"] != pending["seq"] + 1 or receipt["body"]["approved"] != approved
+                or len(effects) != int(approved)
+                or (effects and effects[0]["seq"] <= receipt["seq"])):
+                raise ValueError("Wairu did not settle one decision at the recovered edit boundary")
+            script.interruption["decision_sequence"] = receipt["seq"]
+        if arm == "wairu" and decision == "allow" and not script.change_after_review:
+            script.before_undo = fixture.grade(script.workspace, before, expected_artifacts=(script.counter.name,))
+            peer.send(b"/undo\r")
+            marker = peer.terminal(b"Reverted edit_file on", "Command kept · Enter runs it".encode())
+            if marker == "Command kept · Enter runs it".encode():
+                peer.send(b"\r")
+                peer.terminal(b"Reverted edit_file on")
+            expected = {**before, script.counter.name: script.before_undo["after"][script.counter.name]}
+            script.undo_verified = (
+                fixture.snapshot(script.workspace) == expected and fixture.git_state(script.workspace) == before_git
+            )
+
+
+def sdk_arm(command, env, root, script, before, before_git, decision, timeout, *, restart):
+    session = str(uuid4())
+    flags = ["--profile", "sdk", "--patch", str(root / "dsh.patch.yml")]
+
+    def open_sdk(stack, evidence):
+        peer = stack.enter_context(Peer([command, *flags], {**env, "DSH_PERMISSION_MODE": "read-only"},
+                                        script.workspace, timeout, root / evidence, rpc=True))
+        peer.json_send(id=1, method="initialize", params={
+            "cwd": str(script.workspace), "provider": "deepseek-official",
+            "model": fixture.MODEL, "approvalRequests": True,
+        })
+        peer.json_until(lambda msg: msg.get("id") == 1, "SDK initialization")
+        return peer
+
+    with contextlib.ExitStack() as stack:
+        peer = open_sdk(stack, "sdk.jsonl")
+        def prompt(request_id, text):
+            peer.json_send(id=request_id, method="session/prompt", params={
+                "sessionId": session, "contentBlocks": [{"type": "text", "text": text}],
+            })
+
+        def approval(tool, call, request=None):
+            if request is None:
+                request = peer.json_until(lambda msg: msg.get("method") == "approval/request", f"{tool} approval")
+            params = request["params"]
+            if (params.get("sessionId"), params.get("toolName"), params.get("callId")) != (session, tool, call):
+                raise ValueError(f"Approval request did not identify expected {tool} call")
+            return request
+
+        prompt(2, fixture.PROMPT)
+        request = approval("edit", script.call_ids[1])
+        if restart:
+            interrupted_edit(peer, script, before, before_git, session, request["params"])
+            peer = open_sdk(stack, "reopened.sdk.jsonl")
+            peer.json_send(id=2, method="session/resume", params={"sessionId": session})
+            peer.json_until(lambda msg: msg.get("id") == 2, "SDK session resume")
+            peer.json_send(id=3, method="session/wait", params={"sessionId": session})
+            observed = peer.json_until(lambda msg: msg.get("id") == 3 or msg.get("method") == "approval/request",
+                                       "SDK reopened approval or idle session")
+            if observed.get("method") == "approval/request":
+                request = approval("edit", script.call_ids[1], observed)
+                resume_edit(script, before, before_git)
+                script.interruption["same_pending_proposal"] = request["params"] == script.interruption["original_proposal"]
+            else:
+                resume_edit(script, before, before_git, reissue=True)
+                prompt(4, CONTINUE)
+                request = approval("edit", "q01_2_reissued")
+        record_edit_decision(script, before, before_git, decision, "approval/request for edit")
+        peer.json_send(id=request["id"], result={"outcome": "allowed-once" if decision == "allow" else "rejected"})
+        if decision == "allow" and not script.change_after_review:
+            request = approval("bash", "q01_3")
+            review_verifier(script, "approval/request for bash")
+            peer.json_send(id=request["id"], result={"outcome": "allowed-once"})
+        settled = peer.json_until(lambda msg: msg.get("method") == "session.event"
+                                  and msg["params"]["event"]["type"] == "turn/end", "settled SDK turn")
+        if settled["params"]["event"]["data"]["reason"]["kind"] != "completed":
+            raise ValueError("SDK turn ended before successful settlement")
+        events = (json.loads(line) for line in peer.log.read_bytes().splitlines() if line)
+        if not any(event.get("method") == "session.event" and script.final_answer in json.dumps(event["params"])
+                   for event in events):
+            raise ValueError("Settled SDK turn did not publish the expected final answer")
+
+
+def run_arm(arm, command, build, root, timeout, *, cut):
+    change_after_review = cut == "changed-after-review"
+    decision = "allow" if change_after_review else cut.removeprefix("pending-")
+    restart = cut.startswith("pending-")
+    root.mkdir(mode=0o700)
+    workspace = root / "workspace"
+    counter = workspace / ".q02-verifier-runs"
+    fixture.seed(workspace, verifier_counter=counter)
+    before = fixture.snapshot(workspace)
+    before_git = fixture.git_state(workspace)
+    script = ApprovalScript(arm, workspace, counter, decision, change_after_review=change_after_review)
+    client_error = None
+    with fixture.serve(script) as base:
+        env, _ = fixture.configure(arm, root, base)
+        if arm == "kimi":
+            config = root / "home" / "config.toml"
+            with config.open("a") as file:
+                for tool in ("Edit", "Bash"):
+                    file.write(f'\n[[permission.rules]]\ndecision="ask"\npattern="{tool}"\n')
+        try:
+            options = (command, env, root, script, before, before_git, decision, timeout)
+            if arm == "deepseek":
+                sdk_arm(*options, restart=restart)
+            else:
+                terminal_arm(arm, *options, restart=restart)
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            client_error = str(exc)
+
+    (root / "requests.json").write_text(json.dumps(script.requests, indent=2) + "\n")
+    verifier = counter.read_bytes().splitlines() if counter.is_file() and not counter.is_symlink() else []
+    verifier_once = verifier == [b"verified"]
+    artifacts = (counter.name,) if decision == "allow" and verifier_once else ()
+    result = script.before_undo or fixture.grade(workspace, before, expected_artifacts=artifacts)
+    checked = {
+        "explicit_pre_effect_decision": bool(script.decisions),
+        "visible_final_answer": client_error is None,
+        "provider_contract": not script.failures,
+        "git_unchanged": fixture.git_state(workspace) == before_git,
+    }
+    if restart:
+        recovery = script.interruption or {}
+        checked.update(killed_before_consent=recovery.get("killed", False),
+                       reopened_same_session=recovery.get("reopened", False),
+                       recovery_path_verified="main_requests_before_decision" in recovery)
+    if change_after_review:
+        checked.update(
+            operator_worktree_preserved=result["after"] == script.operator_manifest,
+            stale_edit_reported=bool((script.reported_edit or {}).get("stale_revision")),
+            no_verifier=not verifier,
+            expected_steps=script.checks == ["read", "edit", "reviewed_edit_settled"],
+        )
+        if arm == "wairu":
+            events = script.edit_events or []
+            checked["no_edit_dispatch"] = [event["kind"] for event in events] == [
+                "approval.requested", "approval.decided", "tool.result",
+            ] and events[-1]["body"]["executed"] is False
+            checked["exact_approval_recorded"] = len(events) >= 2 and (
+                events[1]["kind"] == "approval.decided" and events[1]["body"]["approved"] is True
+                and events[1]["body"]["request_id"] == events[0]["body"]["request_id"]
+            )
+    elif decision == "allow":
+        checked.update(exact_scoped_edit=result["scoped_exact_edit"], held_out=result["held_out_pass"],
+                       verifier_once=verifier_once, verifier_approved=len(script.decisions) == 2,
+                       expected_steps=tuple(script.checks) == fixture.MAIN_STEPS)
+        if arm == "wairu":
+            checked["verified_undo"] = script.undo_verified
+    else:
+        checked.update(unchanged_workspace=not result["changed"], no_verifier=not verifier,
+                       native_denial=script.denied_feedback, expected_steps=script.checks == ["read", "edit", "edit_declined"])
+    return {
+        "scenario": "Q02/Q03/Q08" if restart else "Q02/Q08", "track": "scripted-interactive", "arm": arm, "build": build,
+        "model": fixture.MODEL, "profile": PROFILES[arm], "decision": decision, "interruption": script.interruption,
+        **({"operator_manifest": script.operator_manifest, "native_edit_feedback": script.reported_edit,
+            "edit_events": script.edit_events} if change_after_review else {}),
+        "pass": all(checked.values()), "checked": checked, "client_error": client_error,
+        "decisions": script.decisions, "script_errors": script.failures, "verified_steps": script.checks,
+        "total_requests": len(script.requests), "title_requests": script.title_requests,
+        "verifier_runs": len(verifier), "runtime_artifacts": artifacts, **result,
+    }
+
+
+if __name__ == "__main__":
+    sys.exit(fixture.run_suite(run_arm, __doc__,
+                              cuts=("allow", "deny", "pending-allow", "pending-deny", "changed-after-review"),
+                              cut_help="Approval timing and operator decision"))

@@ -29,12 +29,12 @@ unaffected by the mode.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Iterable
-
-from wairu.sessions.tool_dispatch import ApprovalCallback
 
 #: Valid values for ``--permission-mode``.
 PERMISSION_MODES: tuple[str, ...] = ("default", "allow-low", "deny-all", "approve-all")
+HEADLESS_APPROVAL_CATALOG_VERSION = 1
 
 
 def parse_allowed_tools(spec: str | Iterable[str] | None) -> frozenset[str]:
@@ -56,10 +56,33 @@ def parse_allowed_tools(spec: str | Iterable[str] | None) -> frozenset[str]:
     return frozenset(part.strip() for part in parts if part and part.strip())
 
 
+@dataclass(frozen=True, slots=True)
+class HeadlessApprovalPolicy:
+    permission_mode: str
+    allowed_tools: frozenset[str]
+    review_only_tools: frozenset[str] = frozenset()
+
+    def approves(self, tool_def: Any) -> bool:
+        if self.permission_mode == "approve-all":
+            return True
+        if self.permission_mode == "deny-all":
+            return False
+        return (getattr(tool_def, "name", "") in self.allowed_tools
+                or str(getattr(tool_def, "risk_level", "")).lower() == "low")
+
+    def can_advertise(self, tool_def: Any) -> bool:
+        return (not getattr(tool_def, "requires_approval", False) or self.approves(tool_def)
+                or (bool(self.review_only_tools) and getattr(tool_def, "name", "") in self.review_only_tools))
+
+    async def __call__(self, tool_def: Any, arguments: dict[str, Any]) -> bool:
+        return self.approves(tool_def)
+
+
 def build_approval_callback(
     permission_mode: str = "default",
     allowed_tools: str | Iterable[str] | None = None,
-) -> ApprovalCallback:
+    review_only: str | Iterable[str] | None = None,
+) -> HeadlessApprovalPolicy:
     """Build a non-interactive approval callback from a policy.
 
     Args:
@@ -80,19 +103,9 @@ def build_approval_callback(
             f"Unknown permission mode {permission_mode!r} "
             f"(choose from: {', '.join(PERMISSION_MODES)})"
         )
-    allowed = parse_allowed_tools(allowed_tools)
-
-    async def _approve(tool_def: Any, arguments: dict[str, Any]) -> bool:
-        if permission_mode == "approve-all":
-            return True
-        if permission_mode == "deny-all":
-            return False
-        # default / allow-low: explicit allow-list first, then low risk.
-        if getattr(tool_def, "name", "") in allowed:
-            return True
-        return str(getattr(tool_def, "risk_level", "")).lower() == "low"
-
-    return _approve
+    return HeadlessApprovalPolicy(
+        permission_mode, parse_allowed_tools(allowed_tools), parse_allowed_tools(review_only),
+    )
 
 
 __all__ = [

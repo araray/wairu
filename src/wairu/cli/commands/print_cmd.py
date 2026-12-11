@@ -21,11 +21,16 @@ Output formats:
           "tokens_used", "tool_calls": [{"name", "approved", "ok"}]}.
           Darwin turns add {"engine", "iterations", "terminal_mode",
           "termination_reason"}.
+    jsonl Versioned progress records and one terminal result on stdout.
 
 Exit codes:
     0  success
     1  fatal error (bad flags, empty prompt, turn failure)
     3  provider / llmcore unavailable
+    4  response schema validation failed
+    5  a recorded program needs approval
+    8  the saved response is incomplete
+    9  the required check or its spec input evidence did not qualify
 """
 
 from __future__ import annotations
@@ -33,19 +38,172 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shlex
+import signal
+import sqlite3
 import sys
+import threading
 import uuid
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
-from typing import Any, Optional
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from wairu.credentials import (
+    CredentialError,
+    ProviderStartupError,
+    format_missing_provider_credential,
+    provider_instance_name,
+)
+from wairu.sessions.stream_idle import (
+    headless_retry_idle_once_from_config, stream_idle_seconds_from_config,
+)
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
-from wairu.sessions.approval_policy import build_approval_callback
+from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
+from wairu.repl.model_catalog import EFFORTS, provider_config_scope
+from wairu.repl.route_picker import parse_launch_model
+from wairu.repl.startup_route import (
+    SavedProviderConfigurationChanged,
+    StartupRoute,
+    preferred_provider_route,
+    read_named_launch_route,
+    read_route_record,
+    validate_launch_route,
+)
+from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION, build_approval_callback, parse_allowed_tools
+from wairu.sessions.coding_pool import bind_coding_pool
+from wairu.sessions.coding_program_contract import (
+    EXIT_PROGRAM_APPROVAL_REQUIRED,
+    HEADLESS_PROGRAM_TURN_VERSION,
+)
+from wairu.sessions.coding_receipts import (
+    BUDGETED_CODING_RECEIPT_VERSION,
+    CODING_RECEIPT_VERSION,
+    FLAT_SEARCH_OUTPUT_READER_VERSION,
+    GRIMOIRE_SKILLDOC_PROFILE,
+    HEADLESS_ROUTE_TURN_VERSION,
+    HEADLESS_TASK_CONTEXT_TURN_VERSION,
+    POOLED_CODING_RECEIPT_VERSION,
+    SHELL_OUTPUT_EXCERPT_VERSION,
+    STRUCTURED_CODING_VERSIONS,
+    CodingReceipts,
+    ProgramApprovalRequired,
+    UnsettledTurn,
+)
+from wairu.sessions.deferred_tools import tool_schema_budget_from_config
+from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
+from wairu.sessions.headless_prompt import (
+    BASE_SPELL,
+    CHECK_SPELL,
+    CONTINUATION_SPELL,
+    HEADLESS_COMPACT_PROMPT_VERSION,
+    HEADLESS_COMPACT_RECALL_PROMPT_VERSION,
+    HEADLESS_PROMPT_EVENT,
+    HEADLESS_RECALL_PROMPT_VERSIONS,
+    HEADLESS_TASK_PROMPT_VERSION,
+    HEADLESS_TASK_RECALL_PROMPT_VERSION,
+    REPAIR_SPELL,
+    SCHEMA_SPELL,
+    capture_headless_prompt,
+    headless_prompt_text,
+    with_headless_recall,
+)
+from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
+from wairu.sessions.required_edits import REQUIRED_EDIT_CHECK_GUIDANCE_VERSION, REQUIRED_EDIT_VERSION, required_edit_completion
+from wairu.sessions.required_check import (
+    EXIT_REQUIRED_CHECK_FAILED,
+    HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS,
+    HEADLESS_CHECK_FINISH_TURN_VERSION,
+    HEADLESS_CHECKPOINTS_TURN_VERSION,
+    HEADLESS_READY_CHECKPOINTS_TURN_VERSION,
+    HEADLESS_SMOKE_CHECK_TURN_VERSION,
+    HEADLESS_CHECKPOINT_TURN_VERSION,
+    READY_CHECKPOINT_FIELDS,
+    RESERVED_CHECK_FIELDS,
+    REQUIRED_CHECK_TURN_VERSION,
+    RESERVED_HEADLESS_CHECK_TURN_VERSION,
+    pinned_verifier_arguments,
+    required_check_report,
+    verified_completion_evidence,
+    reserved_check_fields,
+    required_check_evidence_version,
+    valid_check_command,
+    valid_check_tail_lines,
+    valid_check_timeout,
+    reserved_check_guidance,
+    verifier_prompt_command,
+)
+from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
+from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule
+from wairu.sessions.swarm_parent import (
+    coding_swarm_effects,
+    headless_swarm_scope,
+    validate_headless_swarm_scope,
+)
+from wairu.sessions.swarm_retry import parse_retry_options
+from wairu.sessions.swarm_routes import worker_grant
+from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
     ToolDispatcher,
     ToolTurnResult,
+    coding_loop_from_config,
+    direct_output_token_options,
+    keep_coding_journal_open_from_config,
+    native_tool_feedback_supported,
+    supports_retry_read_timeout,
+    tool_outcome_ok,
     tool_role_mode_from_config,
 )
+from wairu.sessions.tool_outcomes import (
+    DEFAULT_TOOL_ROUNDS,
+    EXIT_OUTPUT_TRUNCATED,
+    EXIT_TOOL_REJECTED,
+    EXIT_TOOL_STALLED,
+    HEADLESS_LOCAL_STALL_POLICY,
+    HOST_TOOL_VALIDATION_POLICY,
+    OUTPUT_LIMIT_NOTICE,
+    OUTPUT_LIMIT_REDRAFT_POLICY,
+    REPEATED_TOOL_FAILURE_POLICY,
+    TOOL_LIMIT_SYNTHESIS_POLICY,
+    TOOL_REJECTED,
+    TOOL_STALLED,
+    TOOL_STALL_CONTINUATIONS,
+    TOOL_SYNTHESIS_EMPTY,
+    TRUNCATED_TOOL_NOTICE,
+    max_output_tokens_from_config,
+    max_tool_rounds_from_config,
+    offload_shell_feedback_from_config,
+    reasoning_tokens_from_config,
+    shell_result_summary,
+    source_range_summary,
+    stalled_tool_response,
+    tool_error_summary,
+    tool_limit_notice,
+)
+from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.turn_cancellation import (
+    CancellationQueued,
+    pending_cancellation,
+    record_cancellation,
+    run_cancellable,
+)
+from wairu.sessions.turn_pausing import (
+    EXIT_HEADLESS_PAUSED,
+    HeadlessPauseQueued,
+    pending_pause,
+    record_pause,
+    resume_paused_turn,
+)
+from wairu.sessions.user_questions import QUESTION_FORM_VERSION
+
+if TYPE_CHECKING:
+    from wairu.cli.headless_jsonl import HeadlessJsonl
+    from wairu.plugins.mcp_bridge import MCPToolSource
+    from wairu.sessions.darwin_headless import DarwinHeadlessLimits
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +212,7 @@ EXIT_FATAL = 1
 EXIT_PROVIDER_UNAVAILABLE = 3
 
 #: Valid values for ``--output-format``.
-OUTPUT_FORMATS: tuple[str, ...] = ("text", "json")
+OUTPUT_FORMATS: tuple[str, ...] = ("text", "json", "jsonl")
 
 #: Valid values for ``--engine`` in headless mode.
 ENGINES: tuple[str, ...] = ("lite", "darwin", "auto")
@@ -71,6 +229,46 @@ def print_command(
     image: Optional[str] = None,
     engine: Optional[str] = None,
     early_config: Optional[dict[str, Any]] = None,
+    trace_file: Optional[Path] = None,
+    record_turn: bool = False,
+    resume_turn: str | None = None,
+    trace_context: bool = False,
+    trace_draft: bool = False,
+    budget: str | None = None,
+    pool: str | None = None,
+    trace_http: bool = False,
+    trace_http_bodies: int | None = None,
+    trace_workers: bool = False,
+    trace_worker_http_bodies: int | None = None,
+    trace_council: bool = False,
+    stream: HeadlessJsonl | None = None,
+    response_schema_path: Path | None = None,
+    effort: str | None = None,
+    route: str | None = None,
+    tool_round_limit: int | None = None,
+    tool_schema_budget_override: int | None = None,
+    require_check: str | None = None,
+    require_edit: list[str] | None = None,
+    reserve_check_round: bool = False,
+    check_tail_lines: int | None = None,
+    check_timeout: int | None = None,
+    scoped_instructions_default: bool = False,
+    batch_reads_default: bool = False,
+    swarm: bool = False,
+    swarm_retry: str | None = None,
+    council_preset: str | None = None,
+    council_budget: str | None = None,
+    preview_context: bool = False,
+    context_text: bool = False,
+    pin_task: bool = False,
+    allow_steering: bool = False,
+    review_tools: bool = False,
+    review_only: str | None = None,
+    allow_questions: bool = False,
+    key_from_dotenv: tuple[Path, str] | None = None,
+    retry_provider_at: int | None = None,
+    retry_read_timeout: int | None = None,
+    spec_workflow_scope: dict | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -80,7 +278,10 @@ def print_command(
         config: Path to configuration file (same chain as ``wairu run``).
         provider: LLM provider override.
         model: Model override.
-        output_format: ``"text"`` or ``"json"``.
+        effort: Reasoning effort for a direct model route.
+        route: Profile-local named provider, model and effort.
+        tool_round_limit: Tool-capable steps for a new Lite turn.
+        output_format: ``"text"``, ``"json"`` or ``"jsonl"``.
         allowed_tools: Comma-separated tool names auto-approved by policy.
         permission_mode: See :data:`wairu.sessions.approval_policy.PERMISSION_MODES`.
         image: Optional local image path (F12) attached to the prompt via the
@@ -101,6 +302,73 @@ def print_command(
             file=sys.stderr,
         )
         return EXIT_FATAL
+    if output_format == "jsonl" and stream is None:
+        print("Error: JSONL requires a headless stream writer", file=sys.stderr)
+        return EXIT_FATAL
+    if spec_workflow_scope is not None and not record_turn:
+        print("Error: Spec workflows need a recorded Lite turn.", file=sys.stderr)
+        return EXIT_FATAL
+    if preview_context and (resume_turn is not None or trace_file is not None):
+        print("Error: --preview-context requires a new --print prompt without --trace-file", file=sys.stderr)
+        return EXIT_FATAL
+    if trace_draft and (resume_turn is not None or preview_context or trace_file is None):
+        print("Error: --trace-draft requires a new Lite --print prompt and --trace-file", file=sys.stderr)
+        return EXIT_FATAL
+    early_config = early_config or {}
+    from wairu.sessions.darwin_recording import find_darwin_recording
+
+    try:
+        darwin_recording = find_darwin_recording(resume_turn)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
+    if darwin_recording is not None:
+        if engine not in (None, "darwin", "auto"):
+            print("Error: Resume this recorded turn with the Darwin engine.", file=sys.stderr)
+            return EXIT_FATAL
+        engine = "darwin"
+    wairu_config = early_config.get("wairu", {})
+    darwin_section = wairu_config.get("darwin", {}) if isinstance(wairu_config, dict) else {}
+    if not isinstance(darwin_section, dict):
+        darwin_section = {}
+    configured_engine = str(darwin_section.get("engine", "") or "").strip() or "lite"
+    darwin_verifier = None
+    if require_check is not None:
+        if not valid_check_command(require_check):
+            print("Error: --require-check requires a nonempty command of at most 8192 characters.", file=sys.stderr)
+            return EXIT_FATAL
+        if resume_turn is None and (engine or configured_engine) == "darwin" and route is None and not require_edit:
+            darwin_verifier = pinned_verifier_arguments(require_check, check_tail_lines, check_timeout)
+        else:
+            record_turn |= resume_turn is None
+    required_edit_paths = None
+    if require_edit:
+        from wairu.sessions.required_edits import prepare_edit_paths
+
+        if resume_turn is not None or preview_context or engine not in (None, "lite"):
+            print("Error: --require-edit requires a new recorded Lite turn.", file=sys.stderr)
+            return EXIT_FATAL
+        try:
+            required_edit_paths = prepare_edit_paths(Path.cwd(), require_edit)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_FATAL
+        engine, record_turn = "lite", True
+    # On --resume-turn these three become assertions of the exact values saved
+    # in the recorded opening; no new check fields are computed from live config.
+    if reserve_check_round and resume_turn is None and (require_check is None or preview_context):
+        print("Error: --reserve-check-round requires a new Lite turn with --require-check.", file=sys.stderr)
+        return EXIT_FATAL
+    if check_tail_lines is not None and (
+        resume_turn is None and (require_check is None or not valid_check_tail_lines(check_tail_lines))
+    ):
+        print("Error: --check-tail-lines requires a new --require-check and a preview of 1 to 2000 lines.", file=sys.stderr)
+        return EXIT_FATAL
+    if check_timeout is not None and (
+        resume_turn is None and (require_check is None or not valid_check_timeout(check_timeout))
+    ):
+        print("Error: --check-timeout requires a new --require-check and a positive whole-second timeout.", file=sys.stderr)
+        return EXIT_FATAL
 
     if engine is not None and engine not in ENGINES:
         print(
@@ -109,14 +377,75 @@ def print_command(
         )
         return EXIT_FATAL
 
+    review_only_names: frozenset[str] = frozenset()
     try:
-        approval_callback = build_approval_callback(permission_mode, allowed_tools)
+        if review_tools and permission_mode == "deny-all":
+            raise ValueError("--review-tools requires a permission mode that allows explicit approval")
+        if review_only is not None:
+            if not review_tools:
+                raise ValueError("--review-only requires --review-tools")
+            if permission_mode in ("deny-all", "approve-all"):
+                raise ValueError("--review-only requires a permission mode that allows explicit approval")
+            if any(not part.strip() for part in review_only.split(",")):
+                raise ValueError("--review-only requires nonblank comma-separated tool names")
+            review_only_names = parse_allowed_tools(review_only)
+            if not review_only_names:
+                raise ValueError("--review-only requires at least one nonblank tool name")
+        approval_callback = build_approval_callback(permission_mode, allowed_tools, review_only_names)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
 
-    resolved_prompt = _resolve_prompt(prompt)
-    if not resolved_prompt.strip():
+    # A resume never opens a new recorded turn; --review-tools there only
+    # asserts the recorded review profile after the receipt is loaded.
+    record_turn |= resume_turn is None and (
+        swarm or council_preset is not None or pin_task or allow_steering or review_tools or allow_questions or trace_draft
+    )
+    if council_budget is not None and council_preset is None:
+        print("Error: --council-budget requires --council-preset", file=sys.stderr)
+        return EXIT_FATAL
+    if council_preset is not None and ((not council_budget and not budget) or resume_turn is not None):
+        print("Error: --council-preset requires a new recorded Lite turn and a Council budget", file=sys.stderr)
+        return EXIT_FATAL
+    headless_cancellation = record_turn and CODING_RECEIPT_VERSION > 1
+    headless_pause = headless_cancellation
+    if resume_turn is not None and (record_turn or prompt or image):
+        print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
+        return EXIT_FATAL
+    if retry_provider_at is not None and resume_turn is None:
+        print("Error: --retry-provider-at requires --resume-turn", file=sys.stderr)
+        return EXIT_FATAL
+    if retry_read_timeout is not None and retry_provider_at is None:
+        print("Error: --retry-read-timeout requires --retry-provider-at", file=sys.stderr)
+        return EXIT_FATAL
+    if budget is not None and (not record_turn or image):
+        print("Error: --budget requires a new recorded text-only coding turn", file=sys.stderr)
+        return EXIT_FATAL
+    if pool is not None and (not budget or not pool.strip() or provider is not None or model is not None):
+        print("Error: --pool requires --budget and selects the route for this recorded turn", file=sys.stderr)
+        return EXIT_FATAL
+    named_launch_route = None
+    try:
+        if route is None:
+            provider, model, qualified = parse_launch_model(
+                config, provider, model, load_dotenv_file=key_from_dotenv is None,
+            )
+        else:
+            if any(value is not None for value in (provider, model, effort, resume_turn, budget, pool)):
+                raise ValueError("Use --route without --provider, --model, --effort, --resume-turn, --budget or --pool.")
+            named_launch_route = read_named_launch_route(
+                config, route, **({"load_dotenv_file": False} if key_from_dotenv is not None else {}),
+            )
+            provider, model, qualified = named_launch_route.choice.provider, named_launch_route.choice.model, True
+        if key_from_dotenv is not None and resume_turn is None:
+            provider = provider_instance_name(provider)
+            if provider is None:
+                raise ValueError("--key-from-dotenv requires --provider, --model INSTANCE:MODEL or --route.")
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
+    resolved_prompt = _resolve_prompt(prompt) if resume_turn is None else ""
+    if resume_turn is None and not resolved_prompt.strip():
         print("Error: empty prompt", file=sys.stderr)
         return EXIT_FATAL
 
@@ -134,41 +463,169 @@ def print_command(
 
     # Resolve provider/model exactly like the run command: CLI flag first,
     # then [wairu], then [llmcore] config sections.
-    early_config = early_config or {}
-    wairu_config = early_config.get("wairu", {})
     llmcore_config = early_config.get("llmcore", {})
     effective_provider = (
         provider
         or wairu_config.get("default_provider")
         or llmcore_config.get("default_provider")
     )
-    effective_model = (
-        model or wairu_config.get("default_model") or llmcore_config.get("default_model")
-    )
+    configured_model = wairu_config.get("default_model") or llmcore_config.get("default_model")
+    provider_default_model = provider is not None and model is None
+    effective_model = None if provider_default_model else model or configured_model
+    try:
+        swarm_recovery = _headless_swarm_retry(swarm_retry, resume_turn) if swarm_retry is not None else None
+        swarm_scope = None
+        if swarm:
+            from wairu.sessions.swarm_compaction import worker_compaction_policy
+
+            worker_route = f"pool:{pool}" if pool else None
+            if budget and not pool:
+                if effective_provider and not effective_model:
+                    effective_model = early_config.get("providers", {}).get(effective_provider, {}).get("default_model")
+                if not effective_provider or not effective_model:
+                    raise ValueError("Choose --model INSTANCE:MODEL or --pool for a budgeted swarm.")
+                worker_route = worker_grant(effective_provider, effective_model, None)
+            compaction = worker_compaction_policy(wairu_config.get("swarm_compaction", {}))
+            swarm_scope = headless_swarm_scope(budget, worker_route, compaction=compaction)
+            validate_headless_swarm_scope(swarm_scope, budget, pool)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
 
     # R-2: [wairu.protocol] tool_role guard ("auto" default).
     protocol_section = (
         wairu_config.get("protocol", {}) if isinstance(wairu_config, dict) else {}
     )
     tool_role = tool_role_mode_from_config(protocol_section)
+    round_settings = protocol_section if resume_turn is None else {}
+    if tool_round_limit is not None:
+        round_settings = {"max_tool_rounds": tool_round_limit}
+    check_fields = {}
+    try:
+        keep_coding_journal_open = keep_coding_journal_open_from_config(protocol_section)
+        offload_policy = offload_shell_feedback_from_config(protocol_section)
+        offload_shell_feedback = record_turn and offload_policy
+        offload_file_feedback = record_turn and resume_turn is None and offload_file_feedback_from_config(
+            protocol_section, required_edits=bool(required_edit_paths),
+        )
+        tool_schema_budget = tool_schema_budget_from_config(
+            protocol_section if resume_turn is None else {}, override=tool_schema_budget_override,
+        )
+        max_tool_rounds = max_tool_rounds_from_config(round_settings, recorded=record_turn and resume_turn is None)
+        if required_edit_paths and not max_tool_rounds:
+            raise ValueError("--require-edit needs at least one tool round.")
+        if required_edit_paths and require_check is not None and max_tool_rounds >= 2 and not reserve_check_round:
+            settings = protocol_section if isinstance(protocol_section, dict) else {}
+            reserve_check_round = settings.get("reserve_check_after_required_edits", True)
+            if type(reserve_check_round) is not bool:
+                raise ValueError("[wairu.protocol] reserve_check_after_required_edits must be true or false.")
+        if reserve_check_round and resume_turn is None:
+            if spec_workflow_scope is not None and "required_check" in spec_workflow_scope:
+                check_fields["verifier_only_run_command"] = True
+            else:
+                check_fields = reserved_check_fields(protocol_section, max_tool_rounds, require_check)
+            check_fields["reserved_check_guidance"] = True
+        if check_tail_lines is not None and resume_turn is None:
+            check_fields["required_check_tail_lines"] = check_tail_lines
+        if check_timeout is not None and resume_turn is None:
+            check_fields["required_check_timeout"] = check_timeout
+        new_direct_turn = record_turn and resume_turn is None and budget is None
+        output_limit = max_output_tokens_from_config(protocol_section) if new_direct_turn else None
+        reasoning_tokens = reasoning_tokens_from_config(protocol_section, output_limit) if new_direct_turn else 0
+        # Recorded direct streams stop being live once the model stops
+        # sending progress chunks; one shared parser/default for headless
+        # and interactive entry points.
+        stream_idle_seconds = stream_idle_seconds_from_config(protocol_section)
+        # [wairu.protocol] headless_retry_idle_once: snapshot the opt-in
+        # automatic one-time idle resend into the recorded turn opening at
+        # creation only; a resume reads the durable opening, never live config.
+        # Managed routes keep their existing startup, first charge and HTTP 429
+        # boundaries, so only a direct-eligible recorded new turn — no budget,
+        # pool or swarm scope — persists the opt-in.
+        headless_retry_idle_once = (
+            headless_retry_idle_once_from_config(protocol_section)
+            if record_turn and resume_turn is None
+            and budget is None and pool is None and not swarm else False
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
 
     # F4 x F11: resolve the execution engine — CLI flag first, then
     # [wairu.darwin] engine, else lite.  The darwin section also carries the
     # single-turn budget and the skip_validation gate.
-    darwin_section = (
-        wairu_config.get("darwin", {}) if isinstance(wairu_config, dict) else {}
+    if named_launch_route is not None:
+        if engine not in (None, "lite"):
+            print("Error: --route requires the Lite engine.", file=sys.stderr)
+            return EXIT_FATAL
+        engine = "lite"
+    effective_engine = engine or configured_engine
+    if reserve_check_round and resume_turn is None and (effective_engine != "lite" or max_tool_rounds < 2):
+        print("Error: --reserve-check-round requires Lite and at least two tool rounds.", file=sys.stderr)
+        return EXIT_FATAL
+    if key_from_dotenv is not None and (effective_engine not in ("lite", "darwin") or budget is not None or preview_context):
+        print("Error: --key-from-dotenv requires a direct headless Lite or Darwin run, or a recorded Lite resume.", file=sys.stderr)
+        return EXIT_FATAL
+    darwin_limits = None
+    if effective_engine in ("darwin", "auto"):
+        from wairu.sessions.darwin_headless import DarwinHeadlessLimits
+
+        try:
+            darwin_limits = DarwinHeadlessLimits.from_config(darwin_section)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_FATAL
+    if preview_context and effective_engine != "lite":
+        print("Error: --preview-context requires --engine lite", file=sys.stderr)
+        return EXIT_FATAL
+    if tool_round_limit is not None and effective_engine != "lite":
+        print("Error: --max-tool-rounds requires --engine lite.", file=sys.stderr)
+        return EXIT_FATAL
+    if tool_schema_budget_override is not None and effective_engine != "lite":
+        print("Error: --tool-schema-budget requires --engine lite.", file=sys.stderr)
+        return EXIT_FATAL
+    asserted_effort: str | None = None
+    asserts_effort = False
+    if effort is not None:
+        effort = effort.casefold()
+        if effort not in ("default", *EFFORTS):
+            print(f"Error: choose --effort from default, {', '.join(EFFORTS)}", file=sys.stderr)
+            return EXIT_FATAL
+        if resume_turn is None and pool is not None:
+            print("Error: --effort requires a new direct route", file=sys.stderr)
+            return EXIT_FATAL
+        if resume_turn is not None:
+            # A resume asserts the effort of the admitted exact route;
+            # "default" normalizes to the stored None. No new route is chosen.
+            asserts_effort = True
+            asserted_effort = None if effort == "default" else effort
+            effort = None
+        elif budget is not None and effort == "default":
+            effort = None
+    explicit_instance = provider is not None and (provider_default_model or record_turn or effective_engine != "darwin")
+    direct_route = resume_turn is None and (
+        effort is not None
+        or (budget is None and (qualified or explicit_instance or key_from_dotenv is not None or reasoning_tokens > 0))
     )
-    if not isinstance(darwin_section, dict):
-        darwin_section = {}
-    effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
 
     # F6: the memory plugin resolves its [wairu.memory] long_term gate from
     # this run's effective config (which honors --config), not from its own
     # user-config fallback.
     memory_section = wairu_config.get("memory", {}) if isinstance(wairu_config, dict) else {}
-    plugin_config: dict[str, dict[str, Any]] = {}
+    recall_enabled = isinstance(memory_section, dict) and memory_section.get("long_term") is True
+    from wairu.plugins.registry import workspace_plugin_config, apply_batch_reads_default
+
+    plugin_config = workspace_plugin_config(
+        wairu_config.get("plugins"),
+        managed_execution=wairu_config.get("managed_execution") if record_turn or resume_turn is not None else None,
+    )
+    if "jobs" in plugin_config:
+        plugin_config["jobs"]["_index_config_scope"] = "cli"
     if isinstance(memory_section, dict) and memory_section:
         plugin_config["memory"] = dict(memory_section)
+    subagents_section = wairu_config.get("subagents")
+    if isinstance(subagents_section, dict) and subagents_section:
+        plugin_config["subagents"] = dict(subagents_section)
     # F12: honor [wairu.plugins.media] (enabled + max_bytes); default enabled.
     plugins_cfg = wairu_config.get("plugins", {}) if isinstance(wairu_config, dict) else {}
     media_section = plugins_cfg.get("media", {}) if isinstance(plugins_cfg, dict) else {}
@@ -184,7 +641,7 @@ def print_command(
         from wairu.sessions.hooks import build_hook_runner
 
         hooks_section = wairu_config.get("hooks", {}) if isinstance(wairu_config, dict) else {}
-        hook_runner = build_hook_runner(hooks_section)
+        hook_runner = build_hook_runner(hooks_section, provider_config=early_config)
     except Exception as e:
         logger.warning("Hook config skipped: %s", e)
         hook_runner = None
@@ -207,9 +664,7 @@ def print_command(
     # W0: [wairu.grimoire] section for the shared control plane built inside
     # the turn (fail-loud: a broken user overlay aborts the run with a clear
     # startup error instead of silently degrading to hardcoded prompts).
-    grimoire_section = (
-        wairu_config.get("grimoire", {}) if isinstance(wairu_config, dict) else {}
-    )
+    grimoire_section = wairu_config.get("grimoire", {}) if isinstance(wairu_config, dict) else {}
     if not isinstance(grimoire_section, dict):
         grimoire_section = {}
 
@@ -218,34 +673,663 @@ def print_command(
     # a bad name warns and leaves no restriction, matching fly/REPL.
     persona_tool_allow = _resolve_persona_tool_allow(early_config)
 
+    recorded_darwin = darwin_recording is not None or (record_turn and effective_engine == "darwin")
+    journaled = (record_turn or resume_turn is not None) and not recorded_darwin
+    program_opt_in = (
+        journaled and isinstance(protocol_section, dict) and protocol_section.get("program_tools") is True
+        and permission_mode != "deny-all"
+    )
+    if journaled and effective_engine != "lite":
+        print("Error: recorded coding turns require the lite engine", file=sys.stderr)
+        return EXIT_FATAL
+    if response_schema_path is not None and effective_engine not in {"lite", "darwin"}:
+        print("Error: --response-schema requires the lite or darwin engine", file=sys.stderr)
+        return EXIT_FATAL
+    if trace_context and trace_file is None:
+        print("Error: --trace-context requires --trace-file.", file=sys.stderr)
+        return EXIT_FATAL
+    if trace_http and trace_file is None:
+        print("Error: --trace-http requires --trace-file.", file=sys.stderr)
+        return EXIT_FATAL
+    if trace_http_bodies is not None and trace_file is None:
+        print("Error: --trace-http-bodies requires --trace-file.", file=sys.stderr)
+        return EXIT_FATAL
+    capture_workers = trace_workers or trace_worker_http_bodies is not None
+    if capture_workers and (trace_file is None or (not swarm and resume_turn is None)):
+        print("Error: headless worker tracing requires --trace-file and a recorded swarm.", file=sys.stderr)
+        return EXIT_FATAL
+    if trace_council and (trace_file is None or council_preset is None):
+        print("Error: --trace-council requires --trace-file and --council-preset.", file=sys.stderr)
+        return EXIT_FATAL
     try:
-        return asyncio.run(
-            _run_headless(
+        response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
+        native_response_repair = (protocol_section.get("headless_native_response_repair", False)
+                                  if response_schema is not None and isinstance(protocol_section, dict) else False)
+        if type(native_response_repair) is not bool:
+            raise ValueError("wairu.protocol.headless_native_response_repair must be a boolean")
+        stall_synthesis = "local"
+        if record_turn and isinstance(protocol_section, dict):
+            stall_synthesis = protocol_section.get("headless_stall_synthesis", "local")
+        if record_turn and stall_synthesis not in ("local", "model"):
+            raise ValueError("wairu.protocol.headless_stall_synthesis must be local or model")
+        local_stall = HEADLESS_LOCAL_STALL_POLICY if record_turn and response_schema is None and stall_synthesis == "local" else None
+        workspace_instructions = None
+        if resume_turn is None:
+            from wairu.workspace_instructions import (
+                capture_workspace_instructions,
+                scoped_instructions_enabled,
+            )
+
+            if scoped_instructions_enabled(wairu_config.get("project", {}), default=scoped_instructions_default):
+                workspace_instructions = capture_workspace_instructions(Path.cwd())
+        if pin_task:
+            from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+            guidance = (workspace_instructions or {}).get("text")
+            required = f"{guidance}\n\n{resolved_prompt}" if guidance else resolved_prompt
+            if len(required.encode()) > MAX_GUIDANCE_BYTES:
+                raise ValueError("The task and opening project guidance exceed the native request guidance limit")
+        headless_context = None
+        headless_compaction = None
+        settings = wairu_config.get("compaction")
+        if record_turn:
+            from wairu.sessions.headless_compaction import headless_compaction_policy
+
+            headless_compaction = headless_compaction_policy(settings)
+        if record_turn and isinstance(settings, dict) and settings.get("reactive"):
+            from wairu.sessions.automatic_compaction import compaction_policy
+
+            headless_context = compaction_policy(settings)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
+    if recorded_darwin:
+        from wairu.cli.commands.print_darwin_recorded import run_recorded_darwin
+
+        if any((budget, pool, route, swarm, swarm_retry, council_preset, preview_context, spec_workflow_scope,
+                trace_workers, trace_council, pin_task, allow_steering, allow_questions, review_tools, require_edit,
+                retry_read_timeout, reserve_check_round)):
+            print("Error: These Lite turn options are unavailable for recorded Darwin turns.", file=sys.stderr)
+            return EXIT_FATAL
+        if resume_turn is not None:
+            darwin_verifier = {key: value for key, value in (
+                ("command", require_check), ("timeout", check_timeout), ("output_tail_lines", check_tail_lines),
+            ) if value is not None}
+        authority = contract_digest({
+            "plugins": plugin_config, "hooks": hooks_section, "moderation": moderation_section,
+            "persona": persona_tool_allow, "grimoire": grimoire_section,
+        })
+        policy_tools = sorted(parse_allowed_tools(allowed_tools)) if allowed_tools is not None else None
+        return run_recorded_darwin(
+            darwin_recording, output_format=output_format, stream=stream, trace_file=trace_file,
+            trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+            policy=(permission_mode, policy_tools), authority=authority, route_hint=(provider, model),
+            retry_provider_at=retry_provider_at,
+            options={
+                "prompt": resolved_prompt, "provider": effective_provider, "model": effective_model, "config": config,
+                "approval_callback": approval_callback, "hooks": hook_runner, "moderation": moderation_guard,
+                "persona_tool_allow": persona_tool_allow, "plugin_config": plugin_config, "grimoire_config": grimoire_section,
+                "attachments": attachments, "direct_route": True, "effort": effort, "permission_mode": permission_mode,
+                "darwin_config": darwin_section, "darwin_limits": darwin_limits, "darwin_verifier": darwin_verifier,
+                "request_guidance": (workspace_instructions or {}).get("text"), "key_from_dotenv": key_from_dotenv,
+                "response_schema": response_schema, "native_response_repair": native_response_repair,
+            },
+        )
+    direct_route |= response_schema is not None and effective_engine == "darwin"
+    recorder = None
+    receipts = None
+    saved_route = named_launch_route
+    direct_opening = None
+    council_opening = None
+    exit_code = EXIT_FATAL
+    run_engine = _resolve_headless_engine(effective_engine, resolved_prompt)
+    approval_catalog = HEADLESS_APPROVAL_CATALOG_VERSION if (
+        run_engine == "lite" and not review_tools and (not journaled or CODING_RECEIPT_VERSION > 1)
+    ) else None
+    try:
+        receipts = (
+            CodingReceipts(
+                default_journal(), str(Path.cwd().resolve()), resume_turn,
+                **({"on_receipt": stream.receipt} if stream else {}),
+            )
+            if journaled and not preview_context
+            else None
+        )
+        draft_context = None
+        if trace_draft:
+            from wairu.sessions.trace_draft import DraftContext
+
+            draft_context = DraftContext.start((receipts.workspace, "", receipts.id), "", resolved_prompt)
+        if trace_file:
+            recorder = TraceRecorder(
+                trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True,
+                trace_context=trace_context or trace_draft, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+                agent_turn=run_engine == "darwin",
+                darwin_timeline=run_engine == "darwin",
+                **({"draft_context": draft_context} if draft_context is not None else {}),
+            )
+        with receipts.coordinate() if receipts else nullcontext():
+            if receipts and resume_turn is not None:
+                receipts.load()
+                spec_workflow_scope = receipts.opened.get("spec_workflow_scope")
+                if receipts.interactive:
+                    raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                headless_cancellation = receipts.cancellation_enabled
+                headless_pause = receipts.opened.get("headless_pause") is True
+                if review_tools and receipts.opened.get("headless_review") is not True:
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded review settings")
+                review_tools = receipts.opened.get("headless_review") is True
+                review_only_names = parse_allowed_tools(receipts.opened.get("headless_review_only") or ())
+                if review_only_names and not review_tools:
+                    raise ValueError("Recorded review scope requires the recorded review profile")
+                if review_only is not None and parse_allowed_tools(review_only) != review_only_names:
+                    raise UnsettledTurn("contract_changed", "Resume with the originally recorded --review-only scope")
+                if review_only_names:
+                    approval_callback = build_approval_callback(permission_mode, allowed_tools, review_only_names)
+                approval_catalog = receipts.opened.get("headless_approval_catalog")
+                allow_questions = receipts.opened.get("headless_questions") is True
+                cancellation = pending_cancellation(receipts) if headless_cancellation else None
+                if receipts.cancelled or cancellation:
+                    if stream:
+                        stream.replay(receipts)
+                        stream.replayed = bool(receipts.cancelled)
+                    exit_code = asyncio.run(_finish_headless_cancel(receipts, cancellation, recorder, stream, output_format))
+                    return exit_code
+                pause = pending_pause(receipts) if headless_pause and receipts.paused is None else None
+                if pause and pause["state"] == "queued":
+                    if stream:
+                        stream.replay(receipts)
+                    exit_code = asyncio.run(_finish_headless_pause(receipts, recorder, stream, output_format))
+                    return exit_code
+                swarm_scope = receipts.opened.get("swarm_scope")
+                pin_task = receipts.opened.get("pin_task") is True
+                allow_steering = receipts.opened.get("headless_steering") is True
+                offload_shell_feedback = receipts.opened.get("offload_shell_feedback")
+                offload_file_feedback = receipts.opened.get("offload_file_feedback")
+                if capture_workers and not swarm_scope:
+                    raise ValueError("Headless worker tracing requires a recorded swarm")
+                if (swarm_scope and swarm_scope["budget_id"] and not receipts.pool_name
+                        and provider_default_model and not effective_model):
+                    from wairu.sessions.swarm_routes import split_worker_route
+
+                    worker_provider, worker_model, _ = split_worker_route(swarm_scope["routes"][0])
+                    if worker_provider == effective_provider:
+                        effective_model = worker_model
+                if swarm_recovery and not any(
+                    effect["batch"] == swarm_recovery[0] for effect in coding_swarm_effects(receipts, pending=True)
+                ):
+                    raise ValueError("Choose a batch pending in this recorded headless turn")
+                if require_check is not None and require_check != receipts.opened.get("required_check"):
+                    raise UnsettledTurn("contract_changed", "Resume with the originally recorded required check")
+                if reserve_check_round and not receipts.check_round_reserved:
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded reserve-check-round setting")
+                if check_tail_lines is not None and check_tail_lines != receipts.opened.get("required_check_tail_lines"):
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded check tail lines")
+                if check_timeout is not None and check_timeout != receipts.opened.get("required_check_timeout"):
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded check timeout")
+                require_check = receipts.opened.get("required_check")
+                reserve_check_round = receipts.check_round_reserved
+                check_fields = {key: receipts.opened[key] for key in RESERVED_CHECK_FIELDS if key in receipts.opened}
+                if tool_round_limit is not None and tool_round_limit != receipts.opened.get(
+                    "max_tool_rounds", DEFAULT_TOOL_ROUNDS,
+                ):
+                    print("Error: Resume with the recorded tool round limit.", file=sys.stderr)
+                    return EXIT_FATAL
+                tool_schema_budget = receipts.opened.get("tool_schema_budget", 0)
+                if tool_schema_budget_override is not None and tool_schema_budget_override != tool_schema_budget:
+                    print("Error: Resume with the recorded tool schema budget.", file=sys.stderr)
+                    return EXIT_FATAL
+                if "headless_route" in receipts.opened:
+                    saved_route = read_route_record(receipts.opened["headless_route"])
+                    selected = saved_route.choice
+                    if provider not in (None, selected.provider) or model not in (None, selected.model):
+                        raise UnsettledTurn("contract_changed", "Resume with the recorded provider and model")
+                    direct_route = True
+                    effective_provider, effective_model = selected.provider, selected.model
+                if asserts_effort and (
+                    saved_route is None or saved_route.choice.effort != asserted_effort
+                ):
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded reasoning effort")
+                if response_schema is not None and (
+                    not receipts.response_schema or response_schema.digest != receipts.response_schema.digest
+                ):
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded response schema")
+                response_schema = receipts.response_schema
+                if stream:
+                    stream.replay(receipts)
+                if receipts.closed is not None:
+                    if recorder:
+                        recorder.receipt("turn.replayed", receipts.tail)
+                    if stream:
+                        stream.replayed = True
+                    exit_code = _emit_headless(receipts.closed, output_format, stream,
+                                               empty_catalog_rejection=_empty_catalog_rejection(receipts))
+                    return exit_code
+                if key_from_dotenv is not None and ("headless_route" not in receipts.opened or receipts.budget_id):
+                    raise ValueError("--key-from-dotenv requires a recorded direct provider route to resume.")
+                if instructions := receipts.opened.get("workspace_instructions"):
+                    from wairu.workspace_instructions import instruction_scope
+
+                    root, chain = instruction_scope(Path.cwd())
+                    if (str(root), chain[-1].relative_to(root).as_posix()) != (instructions["root"], instructions["scope"]):
+                        raise UnsettledTurn("instruction_scope_changed", "The admitted workspace instruction scope changed")
+                if receipts.local_stall_at is not None and not receipts.paused:
+                    from wairu.sessions.turn_steering import SteeringAdvanced
+
+                    close_stall = partial(_finish_headless_stall, receipts, output_format, stream)
+                    try:
+                        exit_code = asyncio.run(_run_cancellable_headless(
+                            receipts, close_stall, recorder, stream, output_format,
+                        ) if headless_cancellation else close_stall())
+                    except SteeringAdvanced:
+                        pass  # A queued correction uses the ordinary recorded continuation.
+                    else:
+                        return exit_code
+            # Old recorded print turns opened with the builtin catalog only.
+            # Resolve configured sources for fresh turns and for their own resumes.
+            mcp_sources = []
+            if effective_engine != "darwin" and (resume_turn is None or receipts.opened.get("headless_mcp")):
+                mcp_sources = build_mcp_sources(load_mcp_config(config))
+            if receipts:
+                if swarm_scope and hook_runner and (hook_runner.has_pre_tool or hook_runner.has_post_tool):
+                    raise ValueError("Recorded headless swarms require a profile without pre-tool or post-tool hooks")
+                if council_preset is not None and hook_runner and (hook_runner.has_pre_tool or hook_runner.has_post_tool):
+                    raise ValueError("Recorded private Councils require a profile without pre-tool or post-tool hooks")
+                if resume_turn is not None:
+                    local_stall = receipts.opened.get("headless_local_stall")
+                    tool_limits = {key: receipts.opened[key]
+                                   for key in ("max_tool_rounds", "tool_limit_synthesis", "max_output_tokens", "reasoning_tokens")
+                                   if key in receipts.opened}
+                    prompt_profile = receipts.opened.get("headless_prompt_version")
+                    headless_compaction = receipts.opened.get("headless_compaction")
+                else:
+                    tool_limits = {"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}
+                    if output_limit is not None:
+                        tool_limits["max_output_tokens"] = output_limit
+                    if reasoning_tokens:
+                        tool_limits["reasoning_tokens"] = reasoning_tokens
+                    if CODING_RECEIPT_VERSION > 1:
+                        tool_limits["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
+                    prompt_profile = None
+                    if CODING_RECEIPT_VERSION > 1:
+                        prompt_profile = HEADLESS_TASK_RECALL_PROMPT_VERSION if recall_enabled else HEADLESS_TASK_PROMPT_VERSION
+                        if headless_compaction:
+                            prompt_profile = HEADLESS_COMPACT_RECALL_PROMPT_VERSION if recall_enabled else HEADLESS_COMPACT_PROMPT_VERSION
+                binding_fields = {
+                    "provider": effective_provider,
+                    "model": effective_model,
+                    "tool_role": tool_role,
+                    "hooks": wairu_config.get("hooks"),
+                    "moderation": wairu_config.get("moderation"),
+                    "plugins": plugin_config,
+                    "grimoire": grimoire_section,
+                    "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
+                    "permission_mode": permission_mode,
+                    "persona_allow": persona_tool_allow,
+                    **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
+                    **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
+                    **({"headless_compaction": headless_compaction} if headless_compaction else {}),
+                    **({"headless_local_stall": local_stall} if local_stall is not None else {}),
+                    **({"required_check": require_check} if require_check is not None else {}),
+                    **({"reserve_check_round": True} if reserve_check_round else {}),
+                    **check_fields,
+                    **tool_limits,
+                    **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
+                    **({"headless_route": asdict(saved_route)} if saved_route else {}),
+                    **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
+                    **({"pin_task": True} if pin_task else {}),
+                    **({"headless_steering": True} if allow_steering else {}),
+                    **({"headless_cancellation": True} if headless_cancellation else {}),
+                    **({"headless_pause": True} if headless_pause else {}),
+                    **({"headless_review": True} if review_tools else {}),
+                    **({"headless_review_only": sorted(review_only_names)} if review_only_names else {}),
+                    **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
+                    **({"headless_questions": True} if allow_questions else {}),
+                    **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
+                    **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
+                }
+                binding = contract_digest(binding_fields)
+                if resume_turn is not None:
+                    if binding != receipts.opened["binding"] and provider_default_model and saved_route is None:
+                        # Older turns may have admitted the profile model with --provider alone.
+                        legacy_binding = contract_digest({**binding_fields, "model": configured_model})
+                        if legacy_binding == receipts.opened["binding"]:
+                            binding, effective_model = legacy_binding, configured_model
+                    if receipts.opened["binding"] != binding:
+                        raise UnsettledTurn(
+                            "contract_changed",
+                            "Resume with the original configuration, route and approval policy",
+                        )
+                    if retry_provider_at is not None and retry_read_timeout is None:
+                        try:
+                            asyncio.run(receipts.authorize_coordinated_provider_retry(retry_provider_at))
+                        except ValueError as exc:
+                            state = "provider_retry_refused"
+                            if stream:
+                                stream.state = state
+                            if output_format == "json":
+                                print(json.dumps({"turn_id": receipts.id, "state": state, "detail": str(exc)}))
+                            else:
+                                print(f"Error: {exc}", file=sys.stderr)
+                            return EXIT_FATAL
+                    if retry_read_timeout is None:
+                        receipts.check_pending(allow_saved_completion=True)
+                    resolved_prompt = receipts.opened["prompt"]
+                    attachments = receipts.opened["attachments"]
+                else:
+                    version = CODING_RECEIPT_VERSION
+                    if pool is not None:
+                        version = POOLED_CODING_RECEIPT_VERSION
+                    elif budget is not None:
+                        version = BUDGETED_CODING_RECEIPT_VERSION
+                    if response_schema:
+                        version = STRUCTURED_CODING_VERSIONS[version]
+                    profile_version = version
+                    if program_opt_in:
+                        version = HEADLESS_PROGRAM_TURN_VERSION
+                    context_fields = {}
+                    if headless_context:
+                        context_fields = {
+                            "headless_context_profile_version": version,
+                            "headless_context_keep_recent": headless_context["keep_recent"],
+                        }
+                        version = HEADLESS_TASK_CONTEXT_TURN_VERSION
+                    if budget is not None:
+                        BudgetLedger(receipts.journal, receipts.workspace).status(budget)
+                    opening = dict(
+                        version=version,
+                        **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
+                        **({"headless_compaction": headless_compaction} if headless_compaction else {}),
+                        **({"headless_local_stall": local_stall} if local_stall is not None else {}),
+                        **({"llmcore_session_id": f"headless-{receipts.id}"}
+                           if headless_compaction or headless_context or swarm_scope is not None or council_preset is not None else {}),
+                        repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
+                        host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
+                        **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
+                           if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
+                           and not moderation_guard and not response_schema and budget is None else {}),
+                        **context_fields,
+                        **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
+                        **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
+                        **({"workspace_instructions": workspace_instructions} if workspace_instructions else {}),
+                        **({"program_profile_version": profile_version} if program_opt_in else {}),
+                        **({"budget_id": budget} if budget is not None else {}),
+                        **({"pool_name": pool} if pool is not None else {}),
+                        **({"response_schema": response_schema.record} if response_schema else {}),
+                        **({"native_response_repair": True} if native_response_repair else {}),
+                        **({"required_check": require_check} if require_check is not None else {}),
+                        **({"required_edit_paths": required_edit_paths,
+                            "required_edit_version": REQUIRED_EDIT_CHECK_GUIDANCE_VERSION if require_check else REQUIRED_EDIT_VERSION}
+                           if required_edit_paths else {}),
+                        **({"reserve_check_round": True} if reserve_check_round else {}),
+                        **check_fields,
+                        **({"pin_task": True} if pin_task else {}),
+                        **({"headless_steering": True} if allow_steering else {}),
+                        **({"headless_cancellation": True} if headless_cancellation else {}),
+                        **({"headless_pause": True} if headless_pause else {}),
+                        **({"headless_review": True} if review_tools else {}),
+                        **({"headless_review_only": sorted(review_only_names)} if review_only_names else {}),
+                        **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
+                        **({"headless_questions": True, "question_version": QUESTION_FORM_VERSION}
+                           if allow_questions else {}),
+                        **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
+                        **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
+                        **({"headless_retry_idle_once": True} if headless_retry_idle_once else {}),
+                        **({"output_reader": FLAT_SEARCH_OUTPUT_READER_VERSION,
+                            "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
+                            "mcp_output": MCP_OUTPUT_VERSION}
+                           if CODING_RECEIPT_VERSION > 1 else {}),
+                        **({"headless_mcp": True} if mcp_sources else {}),
+                        local_skills=GRIMOIRE_SKILLDOC_PROFILE,
+                        **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
+                        **tool_limits,
+                        prompt=resolved_prompt,
+                        attachments=attachments,
+                        binding=binding,
+                    )
+                    if direct_route:
+                        direct_opening = opening, binding_fields
+                    elif council_preset is not None:
+                        council_opening = opening
+                    else:
+                        asyncio.run(_open_headless_turn(receipts, opening))
+            worker_capture = None
+            if capture_workers:
+                from wairu.sessions.tool_artifacts import _private_directory
+                from wairu.sessions.trace_capture import WorkerCapture
+
+                directory = trace_file.with_name(trace_file.name + ".workers")
+                _private_directory(directory, create=True)
+                worker_capture = WorkerCapture(
+                    directory, context=trace_context, http=trace_http, http_bodies=trace_worker_http_bodies,
+                )
+            council_capture = None
+            if trace_council:
+                from wairu.sessions.tool_artifacts import _private_directory
+                from wairu.sessions.trace_capture import CouncilCapture
+
+                directory = trace_file.absolute().with_name(trace_file.name + ".councils")
+                _private_directory(directory, create=True)
+                council_capture = CouncilCapture(
+                    directory, context=trace_context, http=trace_http or trace_http_bodies is not None,
+                )
+            # Keep plugin_config for binding; default only applies to the lite run.
+            headless_plugin_config = plugin_config
+            if batch_reads_default and run_engine == "lite":
+                headless_plugin_config = apply_batch_reads_default(plugin_config)
+            work = partial(
+                _run_headless,
                 prompt=resolved_prompt,
                 config=config,
                 provider=effective_provider,
                 model=effective_model,
                 output_format=output_format,
+                **({"stream": stream} if stream else {}),
+                **({"response_schema": response_schema} if response_schema else {}),
+                native_response_repair=native_response_repair,
                 approval_callback=approval_callback,
+                **({"tool_catalog_permission": approval_callback.can_advertise}
+                   if approval_catalog is not None or review_only_names else {}),
                 tool_role=tool_role,
-                plugin_config=plugin_config,
+                coding_loop=journaled or coding_loop_from_config(protocol_section, schema_budget=tool_schema_budget),
+                **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
+                stream_idle_seconds=stream_idle_seconds,
+                keep_coding_journal_open=keep_coding_journal_open,
+                **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
+                **({"receipts": receipts} if receipts else {}),
+                **({"request_guidance": workspace_instructions["text"]}
+                   if not receipts and workspace_instructions and workspace_instructions["text"] else {}),
+                recorder=recorder,
+                **({"worker_capture": worker_capture} if worker_capture else {}),
+                **({"council_capture": council_capture} if council_capture else {}),
+                plugin_config=headless_plugin_config,
                 hooks=hook_runner,
                 moderation=moderation_guard,
                 attachments=attachments,
-                engine=effective_engine,
+                engine=run_engine,
                 permission_mode=permission_mode,
                 darwin_config=darwin_section,
+                **({"darwin_verifier": darwin_verifier} if darwin_verifier is not None else {}),
+                **({"darwin_limits": darwin_limits} if darwin_limits is not None else {}),
                 grimoire_config=grimoire_section,
                 persona_tool_allow=persona_tool_allow,
+                mcp_sources=mcp_sources,
+                **({"program_config": early_config} if program_opt_in else {}),
+                **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
+                **({"retry_timeout": (retry_provider_at, retry_read_timeout)} if retry_read_timeout is not None else {}),
+                **({"council_preset": council_preset, "council_budget": council_budget or budget, "council_opening": council_opening,
+                    "council_settings": wairu_config.get("council", {}),
+                    "coordination_settings": wairu_config.get("coordination", {})} if council_preset is not None else {}),
+                **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
+                **({"draft_context": draft_context} if draft_context is not None else {}),
+                **({"opening_preview": {
+                    "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
+                    "required_check": require_check, "budget_id": budget, "pool_name": pool,
+                    "pin_task": pin_task,
+                    "offload_shell_feedback": offload_shell_feedback,
+                    "offload_file_feedback": offload_file_feedback,
+                    "recall": recall_enabled,
+                }} if preview_context else {}),
+                **({"direct_route": True, "effort": effort, "saved_route": saved_route,
+                    "direct_opening": direct_opening} if direct_route else {}),
             )
-        )
+            if receipts and headless_cancellation:
+                exit_code = asyncio.run(_run_cancellable_headless(receipts, work, recorder, stream, output_format))
+            else:
+                exit_code = asyncio.run(work())
+        return exit_code
+    except ProgramApprovalRequired as exc:
+        exit_code = EXIT_PROGRAM_APPROVAL_REQUIRED
+        if recorder and receipts and receipts.tail:
+            recorder.receipt("turn.suspended", receipts.tail)
+        if stream:
+            stream.program_approval = exc.approval
+        elif output_format == "json":
+            print(json.dumps({"turn_id": receipts.id, "state": exc.state, "approval": exc.approval}))
+        else:
+            offer = exc.approval
+            print(
+                f"{exc}\nInspect with wairu workflow approval {offer['workflow_id']} "
+                f"{offer['step']} {offer['digest']} --review\n"
+                f"After deciding, resume with wairu --resume-turn {receipts.id}",
+                file=sys.stderr,
+            )
+        return exit_code
+    except UnsettledTurn as exc:
+        if recorder and receipts and receipts.tail:
+            recorder.receipt("turn.suspended", receipts.tail)
+        offer = _provider_retry_offer(receipts) if exc.state == "provider_outcome_unknown" else None
+        if stream:
+            stream.state = exc.state
+            if exc.state == "provider_outcome_unknown":
+                stream.detail = str(exc)
+            if offer:
+                stream.recovery = offer
+        if output_format == "json" and receipts is not None:
+            payload = {"turn_id": receipts.id, "state": exc.state, "detail": str(exc),
+                       **({"replay_changes": list(exc.replay_changes)} if exc.replay_changes else {})}
+            if offer:
+                payload["recovery"] = offer
+            print(json.dumps(payload))
+        else:
+            print(f"{exc.state}: {exc}", file=sys.stderr)
+            if offer:
+                print(_provider_retry_hint(receipts.id, offer["through_seq"]), file=sys.stderr)
+        return EXIT_FATAL
     except KeyboardInterrupt:
+        exit_code = 130
         print("Interrupted", file=sys.stderr)
-        return 130
+        return exit_code
     except Exception as e:
         logger.exception("Headless run failed")
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
+    finally:
+        if recorder:
+            recorder.close(exit_code)
+
+
+def _headless_swarm_retry(selection, turn_id):
+    parts = shlex.split(selection)
+    if not turn_id or not parts:
+        raise ValueError("Use --swarm-retry 'BATCH --generation G' with --resume-turn.")
+    batch = uuid.UUID(parts[0]).hex
+    options = parse_retry_options(parts[1:], allow_cursor=True, allow_restart_members=True)
+    if "generation" not in options:
+        raise ValueError("Include the reviewed --generation in --swarm-retry.")
+    return batch, options
+
+
+async def _finish_headless_cancel(receipts, request, recorder, stream, output_format):
+    if not receipts.cancelled:
+        await record_cancellation(receipts, request)
+    result = {"turn_id": receipts.id, "state": "cancelled", "cancellation": receipts.cancelled}
+    if recorder:
+        recorder.receipt("turn.cancelled", receipts.cancelled["sequence"])
+    if stream:
+        stream.cancellation = receipts.cancelled
+    elif output_format == "json":
+        print(json.dumps(result))
+    else:
+        print(f"Turn cancelled · journal #{receipts.cancelled['sequence']}", file=sys.stderr)
+    return 130
+
+
+async def _run_cancellable_headless(receipts, work, recorder, stream, output_format):
+    async def work_to_boundary():
+        try:
+            code = await work()
+        except (HeadlessPauseQueued, UnsettledTurn):
+            pause = await asyncio.to_thread(pending_pause, receipts) if receipts.opened.get("headless_pause") else None
+            if not pause or pause["state"] != "queued":
+                raise
+            return await _finish_headless_pause(receipts, recorder, stream, output_format)
+        if receipts.opened.get("headless_pause") and receipts.paused is None:
+            pause = await asyncio.to_thread(pending_pause, receipts)
+            if pause and pause["state"] == "queued":
+                return await _finish_headless_pause(receipts, recorder, stream, output_format)
+        return code
+
+    request, code = await run_cancellable(receipts, work_to_boundary)
+    if request:
+        return await _finish_headless_cancel(receipts, request, recorder, stream, output_format)
+    return code
+
+
+async def _finish_headless_pause(receipts, recorder, stream, output_format):
+    try:
+        pause = await record_pause(receipts)
+    except CancellationQueued:
+        request = await asyncio.to_thread(pending_cancellation, receipts)
+        return await _finish_headless_cancel(receipts, request, recorder, stream, output_format)
+    if not pause or pause["state"] != "paused":
+        raise UnsettledTurn("pause_boundary", "The queued pause could not be confirmed")
+    if recorder:
+        recorder.receipt("turn.paused", pause["pause_seq"])
+    if stream:
+        stream.pause = pause
+    elif output_format == "json":
+        print(json.dumps({"turn_id": receipts.id, "state": "paused", "pause": pause}))
+    else:
+        print(f"Turn paused · journal #{pause['pause_seq']}", file=sys.stderr)
+    return EXIT_HEADLESS_PAUSED
+
+
+async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any]) -> None:
+    from wairu.sessions.turn_steering import install_steering_inbox
+
+    if "required_check" in opening:
+        opening = dict(opening)
+        if opening.pop("reserve_check_round", False):
+            if "checkpoints" in opening:
+                version = (HEADLESS_READY_CHECKPOINTS_TURN_VERSION
+                           if any(READY_CHECKPOINT_FIELDS & row.keys() for row in opening["checkpoints"])
+                           else HEADLESS_CHECKPOINTS_TURN_VERSION)
+            elif "check_checkpoint_command" in opening:
+                version = HEADLESS_SMOKE_CHECK_TURN_VERSION
+            elif "finish_after_check" in opening:
+                version = HEADLESS_CHECK_FINISH_TURN_VERSION
+            elif "check_after_rounds" in opening:
+                version = HEADLESS_CHECKPOINT_TURN_VERSION
+            else:
+                version = RESERVED_HEADLESS_CHECK_TURN_VERSION
+        else:
+            version = REQUIRED_CHECK_TURN_VERSION
+        opening.update(
+            required_check_profile_version=opening["version"],
+            required_check_evidence=required_check_evidence_version(
+                version, opening.get("checkpoints", ()),
+                **({"timeout": "required_check_timeout" in opening,
+                    "optional_preview": "required_check_tail_lines" not in opening}
+                   if "required_check_timeout" in opening else {}),
+                before_completion=opening.get("finish_after_check") is True
+                and version in HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS,
+            ),
+            version=version,
+        )
+    before_insert = partial(install_steering_inbox, headless=True) if opening.get("headless_steering") else None
+    await receipts.add("turn.opened", "", before_insert=before_insert, **opening)
+    print(f"Recorded coding turn {receipts.id}", file=sys.stderr, flush=True)
 
 
 async def _run_headless(
@@ -263,11 +1347,51 @@ async def _run_headless(
     engine: str = "lite",
     permission_mode: str = "default",
     darwin_config: Optional[dict[str, Any]] = None,
+    darwin_limits: DarwinHeadlessLimits | None = None,
+    darwin_verifier: dict[str, Any] | None = None,
     grimoire_config: Optional[dict[str, Any]] = None,
     persona_tool_allow: Optional[list[str]] = None,
+    coding_loop: bool = False,
+    tool_schema_budget: int = 0,
+    max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
+    recorder: Optional[TraceRecorder] = None,
+    receipts: CodingReceipts | None = None,
+    stream: HeadlessJsonl | None = None,
+    response_schema: ResponseSchema | None = None,
+    native_response_repair: bool = False,
+    program_config: dict | None = None,
+    mcp_sources: list[MCPToolSource] | None = None,
+    direct_route: bool = False,
+    effort: str | None = None,
+    saved_route: StartupRoute | None = None,
+    direct_opening: tuple[dict, dict] | None = None,
+    request_guidance: str | None = None,
+    swarm_retry: tuple[str, dict] | None = None,
+    worker_capture=None,
+    opening_preview: dict | None = None,
+    draft_context=None,
+    key_from_dotenv: tuple[Path, str] | None = None,
+    tool_catalog_permission: Callable[[Any], bool] | None = None,
+    stream_idle_seconds: float | None = None,
+    council_preset: str | None = None,
+    council_capture=None,
+    council_budget: str | None = None,
+    council_opening: dict | None = None,
+    council_settings: dict | None = None,
+    coordination_settings: dict | None = None,
+    retry_timeout: tuple[int, int] | None = None,
+    keep_coding_journal_open: bool = True,
+    darwin_recording: Any = None,
+    darwin_opening: dict | None = None,
+    validate_config: Callable[[Any], None] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
-    session_id = f"headless-{uuid.uuid4().hex[:8]}"
+    session_id = (darwin_recording.session_id if darwin_recording is not None
+                  else f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}")
+    if (receipts and receipts.pool_name) or (opening_preview and opening_preview["pool_name"]):
+        # Let llmcore initialize from its own configured defaults. Wairu's
+        # single-route model defaults do not select or override pool members.
+        provider = model = None
 
     # W0: build the shared Grimoire control plane FIRST (llmcore receives the
     # instance).  Deliberately outside the try below: a broken user overlay is
@@ -275,36 +1399,223 @@ async def _run_headless(
     # provider-unavailable condition.
     runtime = await asyncio.to_thread(build_grimoire_runtime, grimoire_config or {})
 
+    startup_error = None
     try:
         llmcore = await _create_llmcore(
-            config, provider, model, grimoire_instance=runtime.grimoire
+            config, provider, model, **runtime.llmcore_options(),
+            **({"key_from_dotenv": key_from_dotenv, "saved_scope": saved_route.scope if saved_route else None}
+               if key_from_dotenv is not None else {}),
+            **({"validate_config": validate_config, "disable_warm_up": True} if darwin_recording is not None else {}),
         )
-    except Exception as e:
-        print(f"Error: llmcore/provider unavailable: {e}", file=sys.stderr)
+    except ProviderStartupError as exc:
+        if exc.requirement:
+            _report_missing_headless_key(exc.requirement, output_format, stream, receipts)
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
         return EXIT_PROVIDER_UNAVAILABLE
+    except CredentialError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_PROVIDER_UNAVAILABLE
+    except Exception as exc:
+        llmcore, startup_error = None, exc
     if llmcore is None:
-        print("Error: llmcore/provider unavailable", file=sys.stderr)
+        if key_from_dotenv is not None:
+            print("Error: Unable to initialize the selected provider with its dotenv key.", file=sys.stderr)
+            return EXIT_PROVIDER_UNAVAILABLE
+        from wairu.credentials import missing_provider_credential
+
+        instance = provider_instance_name(provider)
+        requirement = await asyncio.to_thread(
+            missing_provider_credential, SimpleNamespace(config_path=config), instance,
+        ) if instance else None
+        if requirement:
+            _report_missing_headless_key(requirement, output_format, stream, receipts)
+        else:
+            detail = f": {startup_error}" if startup_error else ""
+            print(f"Error: llmcore/provider unavailable{detail}", file=sys.stderr)
         return EXIT_PROVIDER_UNAVAILABLE
 
     # F3: session_start fires once at init, matching the REPL/fly seams
     # (hook failures are logged inside the runner, never fatal).
-    if hooks is not None:
-        await asyncio.to_thread(hooks.run_session_start, session_id)
+    from wairu.sessions.hooks import HookRunner
 
+    if isinstance(hooks, HookRunner):
+        hooks.protect_provider_keys(getattr(llmcore, "config", None))
     registry: Optional[Any] = None
     try:
-        registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config)
+        from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, DarwinResponse
+
+        answer_contract = darwin_recording.response_contract if darwin_recording is not None else None
+        if answer_contract is None and engine == "darwin" and response_schema is not None:
+            answer_contract = DarwinResponse.render(response_schema, runtime, native=native_response_repair)
+        route_options = {}
+        opening_to_record = council_opening
+        council_source = None
+        managed_effort = None
+        preview_effort = effort
+        if direct_route:
+            catalog = SimpleNamespace(config_path=config, _llmcore=llmcore, _model_catalogs={})
+            provider = provider or llmcore.config.get("llmcore.default_provider")
+            if not provider:
+                raise ValueError("Select a provider with --provider or --model INSTANCE:MODEL")
+            recovering_route = saved_route is not None and (receipts is not None or darwin_recording is not None) and direct_opening is None
+            try:
+                local_model = model
+                if not local_model and (darwin_recording is not None or answer_contract is not None):
+                    local_model = llmcore.get_provider(provider).default_model
+                selected_effort = saved_route.choice.effort if saved_route else effort
+                if opening_preview:
+                    preview_effort = selected_effort
+                    if local_model is None:
+                        preferred = await preferred_provider_route(catalog, llmcore, provider)
+                        local_model = preferred.choice.model if preferred else llmcore.get_provider(provider).default_model
+                        if preferred and preview_effort is None:
+                            preview_effort = preferred.choice.effort
+                budgeted = bool((receipts and receipts.budget_id)
+                                or (direct_opening and direct_opening[0].get("budget_id"))
+                                or (opening_preview and opening_preview.get("budget_id")))
+                if budgeted and selected_effort is not None:
+                    if getattr(llmcore.get_provider(provider), "requires_explicit_managed_quote", False) is not True:
+                        raise ValueError("Budgeted reasoning effort requires a managed OpenRouter route")
+                    managed_effort = selected_effort
+                choice, listed_effort = await validate_launch_route(
+                    catalog, llmcore, provider, local_model, None if opening_preview or managed_effort else selected_effort,
+                    scope=saved_route.scope if saved_route else None,
+                    listed_effort=saved_route.listed_effort if saved_route else False,
+                    verify_listed_effort=not recovering_route and (
+                        saved_route is not None or (local_model is None and selected_effort is None)
+                    ),
+                )
+            except SavedProviderConfigurationChanged:
+                if recovering_route:
+                    raise UnsettledTurn(
+                        "contract_changed",
+                        f"The saved provider configuration changed. Restore the original settings for "
+                        f"{provider} before resuming this turn.",
+                    ) from None
+                raise
+            except ValueError as exc:
+                if recovering_route:
+                    raise UnsettledTurn("contract_changed", str(exc)) from None
+                raise
+            provider, model = choice.provider, choice.model
+            if managed_effort is not None:
+                choice = replace(choice, effort=managed_effort)
+            else:
+                route_options = {"provider": provider, "model": model, "manual_route": True,
+                                 "effort": choice.effort, "listed_effort": listed_effort}
+            if direct_opening is not None:
+                opening, binding_fields = direct_opening
+                if reasoning := opening.get("reasoning_tokens"):
+                    direct_output_token_options(
+                        llmcore, provider, model, opening["max_output_tokens"], reasoning_tokens=reasoning,
+                    )
+                if (scope := provider_config_scope(llmcore, provider)) is None:
+                    raise ValueError("Select a configured provider instance for a recorded direct route")
+                route = asdict(StartupRoute(choice, scope, listed_effort))
+                binding = contract_digest({**binding_fields, "provider": provider, "model": model, "headless_route": route})
+                opening_to_record = {
+                    **opening, "headless_route_profile_version": opening["version"], "version": HEADLESS_ROUTE_TURN_VERSION,
+                    "headless_route": route, "binding": binding,
+                }
+        if retry_timeout is not None:
+            cursor, read_timeout = retry_timeout
+            if not supports_retry_read_timeout(llmcore, provider):
+                raise UnsettledTurn("provider_retry_refused", "The saved route cannot override its HTTP read timeout")
+            try:
+                await receipts.authorize_coordinated_provider_retry(cursor, http_read_timeout=read_timeout)
+            except ValueError as exc:
+                raise UnsettledTurn("provider_retry_refused", str(exc)) from None
+            receipts.check_pending(allow_saved_completion=True)
+        if council_preset is not None:
+            from wairu.cli.commands.print_council import prepare_print_council
+
+            council_source = await prepare_print_council(
+                llmcore, runtime, receipts, session_id, config, council_preset, council_budget,
+                council_settings or {}, coordination_settings or {},
+                capture=council_capture,
+            )
+            if opening_to_record is not None:
+                opening_to_record["private_council_scope"] = council_source.recorded_scope()
+        if opening_to_record is not None:
+            await _open_headless_turn(receipts, opening_to_record)
+        if receipts and recorder and receipts.opened:
+            from wairu.sessions.trace_catalog import index_capture
+
+            await asyncio.to_thread(index_capture, receipts, recorder.path, recorder)
+        enrollment = {}
+        capacity = None
+        if receipts and receipts.pool_name:
+            guard, pool = await bind_coding_pool(llmcore, receipts)
+            schedule = await guarded_turn_schedule(llmcore, receipts, pool)
+            enrollment = {"spend_guard": guard, "coding_pool": pool, "request_schedule": schedule}
+        elif receipts and receipts.budget_id:
+            guard, route = await bind_coding_spend(
+                llmcore, receipts, receipts.budget_id, provider=provider, model=model,
+                effort=managed_effort, reactive=receipts.headless_context,
+            )
+            schedule = await guarded_turn_schedule(llmcore, receipts, route)
+            enrollment = {"spend_guard": guard, "member_route": route, "request_schedule": schedule}
+        elif receipts:
+            capacity = await recorded_capacity_schedule(llmcore, receipts)
+        if receipts and receipts.headless_context:
+            from wairu.sessions.reactive_compaction import bind_headless_context
+
+            await bind_headless_context(llmcore, receipts, enrollment.get("member_route"))
+        darwin_session_start = True
+        if darwin_recording is not None:
+            from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+
+            if not darwin_recording.opening:
+                from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
+
+                from wairu.sessions.darwin_stream import reflection_context_enabled
+
+                recorded_config = dict(darwin_config or {})
+                recorded_config["reflect_initial_context"] = reflection_context_enabled(
+                    recorded_config,
+                    supported=getattr(CognitiveCycle, "supports_initial_context_in_reflection", False) is True,
+                )
+                route = FlyDarwinRoute.from_client(llmcore, provider, model)
+                await darwin_recording.open({
+                    **(darwin_opening or {}), "prompt": prompt, "attachments": attachments,
+                    "request_guidance": request_guidance, "darwin_config": recorded_config,
+                    "verifier_arguments": darwin_verifier, "effort": route_options.get("effort"),
+                    "listed_effort": route_options.get("listed_effort", False), "isolated_key": key_from_dotenv is not None,
+                    **({"response_contract": answer_contract.record} if answer_contract else {}),
+                }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None,
+                    **({"version": DARWIN_RESPONSE_VERSION} if answer_contract else {}))
+                print(f"Recorded Darwin turn {darwin_recording.writer.id}", file=sys.stderr, flush=True)
+                if stream:
+                    stream.turn_id = darwin_recording.writer.id
+                    stream.emit("turn.opened", engine="darwin")
+            if recorder is not None:
+                from wairu.sessions.trace_catalog import index_capture
+
+                await asyncio.to_thread(index_capture, darwin_recording.writer, recorder.path, recorder)
+            darwin_session_start = darwin_recording.extra.get("session_start") is None
+            if darwin_session_start:
+                await darwin_recording.checkpoint(session_id=session_id, extra={"session_start": "started"})
+        if not opening_preview and hooks is not None and (receipts is None or receipts.session_hook is None) and darwin_session_start:
+            if receipts:
+                await receipts.add("session_hook.started", "")
+            await asyncio.to_thread(hooks.run_session_start, session_id)
+            if receipts:
+                await receipts.add("session_hook.settled", "")
+        registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config,
+                                            **({"start_session": False} if opening_preview or not darwin_session_start else {}))
+        if darwin_recording is not None and darwin_session_start:
+            await darwin_recording.checkpoint(session_id=session_id, extra={"session_start": "settled"})
 
         # W3: catalog the loaded tools ([wairu.grimoire.tool_policy] applied
         # before rune creation) so both engines enforce the same policy.
         rune_catalog = _build_rune_catalog(runtime, grimoire_config or {}, tools)
 
-        # F4 x F11: resolve auto → lite/darwin, then route darwin turns to the
-        # cognitive-cycle runner.  A darwin run that produces no answer
-        # (terminal_mode "fallback"/"error") drops through to the lite path so
-        # the turn still returns a best-effort answer.
-        run_engine = _resolve_headless_engine(engine, llmcore, prompt)
-        if run_engine == "darwin":
+        # A Darwin setup failure can fall through to Lite. Once the cycle
+        # runs, its outcome ends the turn because tools may have executed.
+        if engine == "darwin":
+            from wairu.workspace_instructions import workspace_guidance_as_context
+
             handled, exit_code = await _run_headless_darwin(
                 llmcore=llmcore,
                 session_id=session_id,
@@ -315,24 +1626,72 @@ async def _run_headless(
                 approval_callback=approval_callback,
                 hooks=hooks,
                 moderation=moderation,
-                permission_mode=permission_mode,
                 darwin_config=darwin_config or {},
                 output_format=output_format,
                 attachments=attachments,
                 rune_catalog=rune_catalog,
                 persona_tool_allow=persona_tool_allow,
+                stream=stream,
+                effort=route_options.get("effort"),
+                listed_effort=route_options.get("listed_effort", False),
+                pin_route=key_from_dotenv is not None or darwin_recording is not None or answer_contract is not None,
+                limits=darwin_limits,
+                recorder=recorder,
+                initial_context=workspace_guidance_as_context(request_guidance) if request_guidance else "",
+                **({"verifier_arguments": darwin_verifier} if darwin_verifier is not None else {}),
+                **({"recording": darwin_recording} if darwin_recording is not None else {}),
+                **({"response_contract": answer_contract} if answer_contract is not None else {}),
             )
             if handled:
                 return exit_code
-            # Not handled → darwin yielded no answer; fall through to lite.
 
+        check_opening = receipts.opened if receipts else opening_preview or {}
+        command = check_opening.get("required_check")
+        check_tail_lines = check_opening.get("required_check_tail_lines")
+        check_timeout = check_opening.get("required_check_timeout")
+        scoped_verifier = check_opening.get("verifier_only_run_command") is True
+        check_guidance = (reserved_check_guidance(receipts.ordinary_tool_round_limit)
+                          if receipts and receipts.opened.get("reserved_check_guidance") is True else None)
+        saved_prompt = receipts.headless_prompt if receipts else None
+        prompt_profile = receipts.opened.get("headless_prompt_version") if receipts else None
+        native_tools = native_tool_feedback_supported(llmcore, tool_role)
+        tools_for_prompt = [] if native_tools and not max_tool_rounds else tools
+        workflow_scope = receipts.opened.get("spec_workflow_scope") if receipts else None
+        if workflow_scope is not None:
+            from wairu.spec_scope import scope_tool_allowed
+
+            tools_for_prompt = [definition for definition in tools_for_prompt
+                                if scope_tool_allowed(workflow_scope, definition.name)]
+        if tool_catalog_permission is not None:
+            tools_for_prompt = [td for td in tools_for_prompt
+                                if (persona_tool_allow is None or td.name in persona_tool_allow)
+                                and tool_catalog_permission(rune_catalog.inspect_policy(td) if rune_catalog else td)]
+        recall = None
+        if not opening_preview and draft_context is None and (
+            (prompt_profile in HEADLESS_RECALL_PROMPT_VERSIONS and saved_prompt is None)
+            or (receipts is None and (plugin_config or {}).get("memory", {}).get("long_term") is True)
+        ):
+            recall = await _headless_recall(registry, prompt)
+        if prompt_profile and saved_prompt is None:
+            tools_text = _headless_tools_prompt(runtime, tools_for_prompt, native=native_tools)
+            saved_prompt = capture_headless_prompt(
+                runtime, tools_text, command, response_schema, recall=recall,
+                checkpoint=("check_after_rounds" in receipts.opened and "check_checkpoint_command" not in receipts.opened),
+                check_tail_lines=check_tail_lines, check_timeout=check_timeout,
+                check_guidance=check_guidance, scoped_verifier=scoped_verifier,
+            )
+        continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
         dispatcher = ToolDispatcher(
             llmcore,
             session_id,
             provider=provider,
             model=model,
             tools=tools,
+            sources=mcp_sources,
+            local_skills=True,
+            skilldocs=runtime.skilldocs,
             approval_callback=approval_callback,
+            tool_catalog_permission=tool_catalog_permission,
             # Single-turn mode: feed denials back so the model can still
             # produce a final answer within this turn (REPL semantics).
             defer_pending_approvals=False,
@@ -340,55 +1699,165 @@ async def _run_headless(
             hooks=hooks,
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role,
+            coding_loop=coding_loop,
+            tool_schema_budget=tool_schema_budget,
+            max_tool_rounds=max_tool_rounds,
+            tool_limit_synthesis=True,
+            stream_tools=bool(stream and receipts and receipts.opened.get("output_limit_redraft")),
+            stream_idle_seconds=stream_idle_seconds,
+            keep_coding_journal_open=keep_coding_journal_open,
+            **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
+            **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
+            **({"on_tool_activity": partial(stream.tool_activity, progress_only=receipts is not None)} if stream else {}),
+            recorder=recorder,
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
             moderation=moderation,
             # Answer the user directly with the tool results — the default
             # fly continuation ("...say GOAL_COMPLETE") makes some models emit
             # ONLY the completion token instead of the actual answer.
-            continuation_instruction=runtime.render(
-                "wairu/turn/continuation_direct_answer"
-            ),
+            continuation_instruction=continuation,
             # W3: catalog policy stamping (rune-carried, same as darwin).
             rune_catalog=rune_catalog,
             # W4: the configured persona default's allowlist restricts the
             # lite headless path too (hidden from the model AND blocked at
             # dispatch), matching the darwin handler's persona gate.
             tool_allow=persona_tool_allow,
+            program_config=program_config,
+            **enrollment,
         )
+        if stream and receipts:
+            dispatcher.start_shell_output = stream.start_shell_output
+            dispatcher.observe_foreground_shell = stream.foreground_shell_progress
 
         try:
-            turn = await dispatcher.run_turn(
-                prompt, _build_system_prompt(runtime, tools), attachments=attachments
-            )
+            if council_source is not None:
+                dispatcher.add_source(council_source)
+            swarm_scope = receipts.opened.get("swarm_scope") if receipts else (opening_preview or {}).get("swarm_scope")
+            if swarm_scope:
+                from wairu.plugins.builtin.subagents import SubagentsPlugin
+                from wairu.plugins.swarm import LocalSwarm
+
+                plugin = registry.get("subagents") if registry is not None else None
+                if not isinstance(plugin, SubagentsPlugin):
+                    raise UnsettledTurn("contract_changed", "The headless swarm reviewer plugin is unavailable")
+                plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=model)
+                swarm_source = LocalSwarm(
+                    dispatcher, plugin, journal=receipts.journal if receipts else default_journal(), runtime=runtime,
+                    worker_capture=worker_capture,
+                    on_batch_receipt=stream.swarm_receipt if stream else None,
+                    on_worker_receipt=stream.worker_receipt if stream else None,
+                )
+                await asyncio.to_thread(swarm_source.restore_recorded_scope, swarm_scope)
+                dispatcher.add_source(swarm_source)
+            admit_tasks = receipts is not None and receipts.headless_task_profile and receipts.headless_prompt is None
+            task_policy = (dispatcher.recorded_task_policy()
+                           if admit_tasks and max_tool_rounds and workflow_scope is None else None)
+            if draft_context is not None and saved_prompt is not None:
+                from wairu.cli.context_preview import capture_opening_draft
+
+                recall_enabled = prompt_profile in HEADLESS_RECALL_PROMPT_VERSIONS
+                await capture_opening_draft(
+                    draft_context, dispatcher, llmcore, registry, receipts, prompt, headless_prompt_text(saved_prompt),
+                    enrollment=enrollment, swarm_scope=swarm_scope, provider=provider, model=model,
+                    attachments=attachments, guidance=request_guidance, recall=recall_enabled,
+                    durable_tasks=task_policy is not None,
+                )
+                if recall_enabled:
+                    saved_prompt = with_headless_recall(saved_prompt, await _headless_recall(registry, prompt))
+            if admit_tasks:
+                saved_prompt = {**saved_prompt, "version": prompt_profile, "task_policy": task_policy}
+            if receipts and receipts.headless_program:
+                if program_config is None:
+                    raise UnsettledTurn("contract_changed", "Resume with the original headless program policy")
+                if receipts.program_admission is None:
+                    profile = await dispatcher.program_admission(receipts.workspace)
+                    await receipts.add("program.admitted", "", profile=profile)
+            system_prompt = (headless_prompt_text(saved_prompt) if saved_prompt else
+                             _build_system_prompt(runtime, tools_for_prompt, native=native_tools))
+            if saved_prompt is None and command is not None:
+                fallback_command = verifier_prompt_command(command, check_tail_lines, check_timeout, scoped=scoped_verifier)
+                if check_guidance:
+                    fallback_command = f"{fallback_command}\n\n{check_guidance}"
+                system_prompt += "\n\n" + runtime.render(CHECK_SPELL, command=fallback_command)
+            response_options = {}
+            if response_schema:
+                if saved_prompt is None:
+                    system_prompt += "\n\n" + runtime.render(SCHEMA_SPELL, schema=response_schema.text)
+                repair = saved_prompt["spells"]["repair"]["text"] if saved_prompt else runtime.render(REPAIR_SPELL)
+                response_options = {
+                    "response_schema": response_schema,
+                    "response_repair_instruction": repair,
+                    **({"native_response_repair": True} if native_response_repair else {}),
+                }
+            if saved_prompt is None and recall and recall[0]:
+                system_prompt += "\n\n" + recall[0]
+            if opening_preview:
+                from wairu.cli.context_preview import show_opening_context
+
+                if opening_preview["recall"]:
+                    from wairu.long_term_memory import preview_memory_from_registry
+
+                    memory = await preview_memory_from_registry(registry, prompt)
+                    opening_preview["recall_preview"] = memory.report("system_prompt")
+                    if memory.block:
+                        system_prompt += "\n\n" + memory.block
+                return await show_opening_context(
+                    dispatcher, llmcore, prompt, system_prompt, opening_preview, provider=provider, model=model,
+                    effort=preview_effort, attachments=attachments,
+                    guidance=request_guidance, output_format=output_format, stream=stream, direct=direct_route,
+                )
+            from wairu.sessions.turn_steering import SteeringAdvanced
+
+            if receipts and receipts.steering_enabled and not dispatcher.supports_attached_steering():
+                raise UnsettledTurn("contract_changed", "This recorded headless turn requires native operator guidance")
+            if receipts and receipts.paused:
+                await resume_paused_turn(receipts)
+                if recorder:
+                    recorder.receipt("turn.resumed", receipts.tail)
+            if receipts and saved_prompt is not None and receipts.headless_prompt is None:
+                await receipts.add(HEADLESS_PROMPT_EVENT, "", **saved_prompt)
+            last_conflict = None
+            with dispatcher.recorded_capacity(capacity) if capacity is not None else nullcontext():
+                while True:
+                    turn = await dispatcher.run_turn(
+                        prompt, system_prompt, attachments=attachments,
+                        **({"receipts": receipts} if receipts else {}),
+                        **({"request_guidance": request_guidance} if request_guidance else {}),
+                        **({"swarm_retry": swarm_retry} if swarm_retry else {}),
+                        **route_options,
+                        **response_options,
+                    )
+                    try:
+                        return await _publish_headless_result(
+                            turn, receipts, llmcore, session_id, dispatcher.session_id,
+                            response_schema=response_schema, output_format=output_format, stream=stream,
+                        )
+                    except SteeringAdvanced as exc:
+                        if last_conflict == receipts.tail:
+                            raise UnsettledTurn("steering_boundary", "The queued correction awaits a usable model step") from exc
+                        last_conflict = receipts.tail
+        except (UnsettledTurn, CancellationQueued, HeadlessPauseQueued):
+            raise
         except Exception as e:
+            if stream is not None:
+                from llmcore.exceptions import ContextLengthError
+
+                if isinstance(e, ContextLengthError):
+                    stream.emit("model.context_limit", attempt_at=stream.attempt, **{
+                        key: value for key, value in (("limit_tokens", e.limit), ("reported_tokens", e.actual))
+                        if type(value) is int and 0 < value < 2**63
+                    })
             logger.exception("Headless turn failed")
             print(f"Error: {e}", file=sys.stderr)
             return EXIT_PROVIDER_UNAVAILABLE if _is_provider_error(e) else EXIT_FATAL
 
-        # Clean control tokens / reasoning blocks from the reply the same way
-        # the REPL does — the tool-results feedback turn's GOAL_COMPLETE /
-        # NEEDS_ESCALATION scaffolding and reasoning-model <think> blocks are
-        # not part of the answer and should not appear in -p output either.
-        from wairu.repl.session import clean_assistant_text
-
-        response = clean_assistant_text(turn.response_text)
-        if output_format == "json":
-            payload = {
-                "response": response,
-                "session_id": session_id,
-                "engine": "lite",
-                "turns": 1,
-                "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
-                "tool_calls": _summarize_tool_calls(turn),
-            }
-            print(json.dumps(payload, ensure_ascii=False))
-        else:
-            print(response)
-        return EXIT_OK
     finally:
+        if mcp_sources:
+            await asyncio.gather(*(source.close() for source in mcp_sources), return_exceptions=True)
         if registry is not None:
             try:
-                await registry.notify_session_end(session_id)
+                if not opening_preview:
+                    await registry.notify_session_end(session_id)
                 await registry.shutdown()
             except Exception as e:
                 logger.debug("Headless plugin shutdown error: %s", e)
@@ -396,6 +1865,245 @@ async def _run_headless(
             await llmcore.close()
         except Exception as e:
             logger.debug("Headless llmcore close error (safe to ignore): %s", e)
+
+
+async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_session, *, response_schema, output_format, stream):
+    from wairu.repl.session import clean_assistant_text
+
+    if receipts and receipts.local_stall_at is not None:
+        return await _finish_headless_stall(receipts, output_format, stream)
+    if response_schema and turn.structured_output is None:
+        raise ValueError("The structured turn produced no validated outcome")
+    text = turn.response_text.strip() if turn.response_text else ""
+    answer = turn.structured_output or {"response": clean_assistant_text(text)}
+    payload = {
+        **answer,
+        "engine": "lite",
+        **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
+        **({"output_truncated": True} if turn.output_truncated else {}),
+        **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
+    }
+    if output_format in ("json", "jsonl") or receipts or response_schema:
+        tokens_used = None
+        if receipts:
+            from wairu.sessions.turn_usage import settled_model_tokens
+
+            with receipts.journal.transaction() as db:
+                db.execute("BEGIN")
+                tokens_used = settled_model_tokens(db, receipts)
+        source = "settled_requests" if tokens_used is not None else "saved_session"
+        payload.update({
+            "session_id": session_id,
+            "turns": 1,
+            "tokens_used": tokens_used if tokens_used is not None else await _tokens_used(llmcore, usage_session),
+            **({"tokens_used_source": source} if receipts else {}),
+            "tool_calls": _summarize_tool_calls(turn),
+            **({"truncated_tool_stream": True} if receipts and receipts.truncated_tool_stream else {}),
+        })
+        if receipts:
+            if (marker := verified_completion_evidence(receipts)) is not None \
+                    and _tool_stop_code(turn.tool_stop) == EXIT_TOOL_STALLED \
+                    and not turn.output_truncated and not receipts.truncated_tool_stream \
+                    and not answer.get("response_validation", {}).get("reason"):
+                payload["verified_completion"] = marker
+            await _record_headless_result(receipts, payload)
+    return _emit_headless(payload, output_format, stream,
+                          empty_catalog_rejection=_empty_catalog_rejection(receipts))
+
+
+async def _finish_headless_stall(receipts, output_format, stream):
+    from wairu.sessions.turn_usage import settled_model_tokens
+
+    stop = receipts.local_stall_at
+    saved = [receipts.results[receipts.call_key(step, call["id"])]
+             for step, proposal in sorted(receipts.steps.items()) for call in proposal["calls"]]
+    turn = ToolTurnResult(tools_executed=[row["result"] for row in saved if row["executed"]],
+                          pending_approvals=[row["pending"] for row in saved if row.get("pending")])
+    with receipts.journal.transaction() as db:
+        db.execute("BEGIN")
+        tokens_used = settled_model_tokens(db, receipts)
+    reason = receipts.tool_stall.get("reason", TOOL_STALLED)
+    payload = {
+        "response": stalled_tool_response(reason, ""), "session_id": f"headless-{receipts.id}",
+        "engine": "lite", "turns": 1, "tokens_used": tokens_used if tokens_used is not None else 0,
+        "tokens_used_source": "settled_requests" if tokens_used is not None else "unavailable",
+        "tool_calls": _summarize_tool_calls(turn), "tool_stop": reason, "local_tool_stop_at": stop,
+    }
+    if limit := receipts.tool_round_limit_reached:
+        payload["tool_round_limit_reached"] = limit
+    if receipts.truncated_tool_stream:
+        payload.update(truncated_tool_stream=True, output_truncated=True)
+    await _record_headless_result(receipts, payload)
+    return _emit_headless(payload, output_format, stream)
+
+
+def _provider_retry_offer(receipts) -> dict[str, str | int] | None:
+    """Offer a native provider resend for an unsettled headless turn.
+
+    Reuses the authoritative workspace snapshot and the existing
+    owner-resend predicate so every surface shares one decision.  This is
+    an offer only: nothing here retries, alters eligibility, or covers an
+    active turn, a saved reply, or an ineligible recovery state.
+    """
+    if receipts is None:
+        return None
+    try:
+        from wairu.sessions.turn_recovery import read_turn_recovery, resend_cursor
+
+        snapshot = read_turn_recovery(receipts.journal, receipts.workspace, receipts.id)
+        cursor = resend_cursor(snapshot or {})
+    except (ValueError, OSError, sqlite3.Error):
+        # UninitializedJournal is a ValueError; a missing turn raises ValueError.
+        logger.debug("Recovery offer lookup failed after the unsettled turn")
+        return None
+    if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 1:
+        return None
+    return {"action": "retry_provider", "through_seq": cursor}
+
+
+def _provider_retry_hint(turn_id, through_seq: int) -> str:
+    """Human-readable owner command for the offered provider resend."""
+    return (
+        f"To retry the provider at this boundary, run with the same profile:\n"
+        f"  wairu --resume-turn {turn_id} --retry-provider-at {through_seq}\n"
+        f"Resending may incur a second provider charge."
+    )
+
+
+async def _record_headless_result(receipts, payload):
+    from wairu.sessions.turn_steering import require_steering_drained
+
+    payload["turn_id"] = receipts.id
+    payload.update(receipts.question_markers)
+    if receipts.budget_id:
+        payload["budget_id"] = receipts.budget_id
+    if receipts.pool_name:
+        payload["pool"] = receipts.pool_name
+    if check := required_check_report(receipts):
+        payload["required_check"] = check
+        item = receipts.opened.get("spec_workflow_scope", {}).get("verification_item", {})
+        if item.get("completion_freshness") is True:
+            from wairu.spec_verification import observe_spec_completion
+
+            payload["spec_verification"] = await asyncio.to_thread(observe_spec_completion, receipts, check)
+    if "required_edit_paths" in receipts.opened:
+        payload.update(await asyncio.to_thread(required_edit_completion, receipts))
+    before_insert = partial(require_steering_drained, receipts=receipts) if receipts.steering_enabled else None
+    await receipts.add("turn.closed", "", before_insert=before_insert, **payload)
+
+
+def _empty_catalog_rejection(receipts) -> bool:
+    """Whether the terminal saved step is a verified tools-disabled rejection.
+
+    The journal's turn.closed validator derives the durable TOOL_REJECTED
+    stop from the typed final rejected step; this inspects the same saved
+    receipt (exact issue code, zero callable tools, and the deterministic
+    host diagnostic) so the CLI can prefer the required-check exit code
+    where the command emits its result, without changing the closed format.
+    """
+    if receipts is None:
+        return False
+    from wairu.sessions.tool_dispatch import _TOOLS_DISABLED_REJECTION_DIAGNOSTIC
+
+    step = receipts.steps.get(max(receipts.steps, default=-1), {})
+    rejection = step.get("tool_rejection")
+    issue = rejection.get("issue") if isinstance(rejection, dict) else None
+    return (
+        isinstance(rejection, dict)
+        and rejection.get("reason") == "rejected"
+        and rejection.get("repair") is False
+        and isinstance(issue, dict)
+        and issue.get("code") == "unadvertised_tool"
+        and not step.get("calls")
+        and step.get("text") == _TOOLS_DISABLED_REJECTION_DIAGNOSTIC
+    )
+
+
+def _emit_headless(
+    payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None,
+    *, empty_catalog_rejection: bool = False,
+) -> int:
+    from wairu.spec_verification import spec_completion_failed, spec_completion_notices
+    from wairu.sessions.required_edits import EXIT_REQUIRED_EDIT_MISSING, required_edit_notice
+
+    validation = payload.get("response_validation", {})
+    invalid = validation.get("status") == "invalid_response"
+    if invalid:
+        print(f"Response validation failed ({validation['reason']})", file=sys.stderr)
+    check = payload.get("required_check")
+    edits = payload.get("required_edits")
+    missing_edits = edits and edits["status"] == "missing"
+    if missing_edits:
+        print(required_edit_notice(edits), file=sys.stderr)
+    spec_check = payload.get("spec_verification")
+    if check and check["status"] != "passed":
+        print(f"Required shell check {check['status'].replace('_', ' ')}.", file=sys.stderr)
+    if spec_check is not None:
+        for notice in spec_completion_notices(spec_check, show_tasks=output_format == "text",
+                                              show_verdict=not check or check["status"] == "passed"):
+            print(notice, file=sys.stderr)
+    empty_response = (
+        payload.get("engine") == "lite" and "response_validation" not in payload
+        and not payload.get("tool_stop") and not payload.get("output_truncated")
+        and isinstance(response := payload.get("response"), str) and not response.strip()
+    )
+    if empty_response:
+        payload = {**payload, "completion_issue": "empty_response"}
+        print("The model returned no visible response. The answer is incomplete.", file=sys.stderr)
+    if stream:
+        stream.payload = payload
+    elif output_format == "json":
+        print(json.dumps(payload, ensure_ascii=False))
+    elif not invalid:
+        print(payload["response"])
+        if limit := payload.get("tool_round_limit_reached"):
+            print(tool_limit_notice(limit), file=sys.stderr)
+        turn_id = payload.get("turn_id")
+        if payload.get("tool_stop") in TOOL_STALL_CONTINUATIONS and isinstance(turn_id, str):
+            try:
+                coordinate = uuid.UUID(turn_id).hex
+            except ValueError:
+                pass
+            else:
+                print(f"Saved tool results · wairu trace loops --turn {coordinate} --tree", file=sys.stderr)
+    if invalid:
+        return EXIT_INVALID_RESPONSE
+    if payload.get("output_truncated"):
+        print(TRUNCATED_TOOL_NOTICE if payload.get("truncated_tool_stream") else OUTPUT_LIMIT_NOTICE, file=sys.stderr)
+        return EXIT_OUTPUT_TRUNCATED
+    stop_code = _tool_stop_code(payload.get("tool_stop"))
+    if stop_code == EXIT_TOOL_STALLED and _verified_completion(payload):
+        stop_code = EXIT_OK
+    if stop_code == EXIT_TOOL_REJECTED and empty_catalog_rejection and check and check["status"] == "failed":
+        return EXIT_REQUIRED_CHECK_FAILED
+    if stop_code == EXIT_OK and missing_edits:
+        return EXIT_REQUIRED_EDIT_MISSING
+    if stop_code == EXIT_OK and (spec_completion_failed(spec_check) or (check and check["status"] != "passed")):
+        return EXIT_REQUIRED_CHECK_FAILED
+    if empty_response:
+        return EXIT_OUTPUT_TRUNCATED
+    return stop_code
+
+
+def _verified_completion(payload: dict[str, Any]) -> bool:
+    """Whether a recorded stall-recovery marker authorizes a clean exit."""
+    marker = payload.get("verified_completion")
+    check = payload.get("required_check")
+    return (isinstance(marker, dict) and isinstance(check, dict)
+            and marker.get("status") == "passed" and check.get("status") == "passed"
+            and type(marker.get("step")) is int and type(marker.get("stall_step")) is int
+            and marker["step"] == marker["stall_step"] + 1
+            and marker["step"] == check.get("step")
+            and marker.get("result_sequence") == check.get("result_sequence")
+            and marker.get("command_sha256") == check.get("command_sha256"))
+
+
+def _tool_stop_code(stop: str | None) -> int:
+    if stop == TOOL_SYNTHESIS_EMPTY:
+        return EXIT_OUTPUT_TRUNCATED
+    if stop == TOOL_REJECTED:
+        return EXIT_TOOL_REJECTED
+    return EXIT_TOOL_STALLED if stop else EXIT_OK
 
 
 def _resolve_persona_tool_allow(early_config: Optional[dict[str, Any]]) -> Optional[list[str]]:
@@ -449,7 +2157,7 @@ def _build_rune_catalog(
         return None
 
 
-def _resolve_headless_engine(engine: str, llmcore: Any, prompt: str) -> str:
+def _resolve_headless_engine(engine: str, prompt: str) -> str:
     """Resolve the effective engine for a headless turn (``lite`` or ``darwin``).
 
     ``lite``/``darwin`` pass through.  ``auto`` consults the F5 router
@@ -474,6 +2182,36 @@ def _resolve_headless_engine(engine: str, llmcore: Any, prompt: str) -> str:
         return "lite"
 
 
+@contextmanager
+def _observe_headless_sigint():
+    """Recognize a signal without replacing asyncio.Runner's cancellation policy."""
+    received = False
+    previous = signal.getsignal(signal.SIGINT)
+
+    def handle(signum, frame):
+        nonlocal received
+        received = True
+        previous(signum, frame)
+
+    def claim() -> bool:
+        nonlocal received
+        task = asyncio.current_task()
+        if not received or task is None or task.cancelling() != 1:
+            return False
+        received = False
+        task.uncancel()
+        return True
+
+    if threading.current_thread() is not threading.main_thread() or not callable(previous):
+        yield claim
+        return
+    signal.signal(signal.SIGINT, handle)
+    try:
+        yield claim
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 async def _run_headless_darwin(
     *,
     llmcore: Any,
@@ -485,12 +2223,21 @@ async def _run_headless_darwin(
     approval_callback: ApprovalCallback,
     hooks: Optional[Any],
     moderation: Optional[Any],
-    permission_mode: str,
     darwin_config: dict[str, Any],
     output_format: str,
     attachments: Optional[list[dict[str, Any]]],
     rune_catalog: Optional[Any] = None,
     persona_tool_allow: Optional[list[str]] = None,
+    stream: HeadlessJsonl | None = None,
+    effort: str | None = None,
+    listed_effort: bool = False,
+    pin_route: bool = False,
+    limits: DarwinHeadlessLimits | None = None,
+    recorder: TraceRecorder | None = None,
+    initial_context: str = "",
+    verifier_arguments: dict[str, Any] | None = None,
+    recording: Any = None,
+    response_contract: Any = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -501,22 +2248,19 @@ async def _run_headless_darwin(
     forced paths, so wairu no longer synthesizes one).
 
     Returns:
-        ``(handled, exit_code)``.  ``handled`` is ``True`` when the darwin
-        run produced an answer and output was printed — the caller returns
-        ``exit_code`` immediately.  ``False`` means the run yielded no
-        answer (terminal_mode ``fallback``/``error``); the caller drops
-        through to the lite path so the turn still answers.
+        ``(handled, exit_code)``. A started Darwin cycle is always handled.
+        Setup failures without host limits return ``False`` so the caller can try Lite.
     """
     from wairu.repl.session import clean_assistant_text
-    from wairu.sessions.darwin_headless import run_headless_darwin_turn
-
-    if attachments:
-        # The cognitive cycle takes a text goal; image attachments have no
-        # seam here.  Note it rather than silently dropping them.
-        print(
-            "Note: --image is ignored by the darwin engine (lite supports it).",
-            file=sys.stderr,
-        )
+    from wairu.sessions.darwin_check import DarwinCompletionCheck
+    from wairu.sessions.darwin_headless import (
+        DarwinHeadlessResult,
+        DarwinUnavailable,
+        run_headless_darwin_turn,
+    )
+    from wairu.sessions.darwin_recording import snapshot_limits
+    from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE, tool_argument_feedback_enabled
+    from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
 
     def _as_bool(value: Any, default: bool) -> bool:
         if isinstance(value, bool):
@@ -527,59 +2271,113 @@ async def _run_headless_darwin(
 
     skip_validation = _as_bool(darwin_config.get("skip_validation"), default=True)
     try:
+        argument_feedback = tool_argument_feedback_enabled(darwin_config)
+        stall_synthesis = darwin_config.get("headless_synthesis_on_progress_stall", True)
+        if type(stall_synthesis) is not bool:
+            raise ValueError("[wairu.darwin].headless_synthesis_on_progress_stall must be a boolean.")
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return True, EXIT_FATAL
+    try:
         max_iterations = max(
             1, int(darwin_config.get("headless_max_iterations", darwin_config.get("repl_max_iterations", 10)))
         )
     except (TypeError, ValueError):
         max_iterations = 10
+    check = None
+    if verifier_arguments is not None:
+        try:
+            check = DarwinCompletionCheck(
+                verifier_arguments, config=darwin_config, max_iterations=max_iterations,
+                on_checkpoint=partial(stream.emit, "check.checkpoint_result") if stream is not None else None,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return True, EXIT_FATAL
 
-    try:
-        result = await run_headless_darwin_turn(
-            llmcore=llmcore,
-            session_id=session_id,
-            prompt=prompt,
-            provider=provider,
-            model=model,
-            tools=tools,
-            approval_callback=approval_callback,
-            hooks=hooks,
-            moderation=moderation,
-            skip_validation=skip_validation,
-            max_iterations=max_iterations,
-            activity_fallback_approves=(permission_mode == "approve-all"),
-            rune_catalog=rune_catalog,
-            persona_tool_allow=persona_tool_allow,
-        )
-    except RuntimeError as e:
-        # Streaming surface unavailable on this llmcore build — fall back to
-        # lite so the turn still runs (matches the REPL's degrade path).
-        logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
-        return False, EXIT_OK
+    with _observe_headless_sigint() as claim_interrupt:
+        try:
+            result = await run_headless_darwin_turn(
+                llmcore=llmcore,
+                session_id=session_id,
+                prompt=prompt,
+                provider=provider,
+                model=model,
+                tools=tools,
+                approval_callback=approval_callback,
+                hooks=hooks,
+                moderation=moderation,
+                skip_validation=skip_validation,
+                max_iterations=max_iterations,
+                rune_catalog=rune_catalog,
+                persona_tool_allow=persona_tool_allow,
+                pin_route=pin_route,
+                limits=limits,
+                tool_argument_feedback=argument_feedback,
+                synthesis_on_progress_stall=stall_synthesis,
+                **({"reflect_initial_context": darwin_config["reflect_initial_context"]}
+                   if "reflect_initial_context" in darwin_config else {}),
+                claim_interrupt=claim_interrupt,
+                **({"initial_context": initial_context} if initial_context else {}),
+                **({"inline_images": attachments} if attachments else {}),
+                **({"required_check": check} if check is not None else {}),
+                **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
+                **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
+                **({"trace": recorder} if recorder is not None else {}),
+                **({"recording": recording} if recording is not None else {}),
+                **({"response_contract": response_contract, "response_snapshot_limits": snapshot_limits(darwin_config),
+                    "on_response_repair": partial(stream.emit, "response.repair_requested", engine="darwin") if stream else None}
+                   if response_contract is not None else {}),
+            )
+        except asyncio.CancelledError:
+            if not claim_interrupt():
+                raise
+            result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="operator_interrupt")
+        except DarwinUnavailable as e:
+            if limits is None and not attachments and check is None and recording is None and response_contract is None:
+                logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
+                return False, EXIT_OK
+            logger.warning("Headless Darwin unavailable (%s)", e)
+            reason = "verification_unavailable" if check is not None else (
+                "image_unavailable" if attachments else "limits_unavailable"
+            )
+            result = DarwinHeadlessResult("", 0, "interrupted", termination_reason=reason)
 
-    if result.terminal_mode in ("fallback", "error") and not result.response:
-        # Nothing to show — let the caller run the lite path instead (W5:
-        # matches the REPL invariant; an error WITH an answer still prints).
-        return False, EXIT_OK
-
-    response = clean_assistant_text(result.response)
-    if output_format == "json":
-        payload = {
-            "response": response,
-            "session_id": session_id,
-            "engine": "darwin",
-            "turns": 1,
-            "iterations": result.iterations,
-            "terminal_mode": result.terminal_mode,
-            # llmcore's raw stop signal (finish_tool / forced_finalize /
-            # max_iterations / ...) behind the terminal_mode mapping.
-            "termination_reason": getattr(result, "termination_reason", None),
-            "tokens_used": await _tokens_used(llmcore, session_id),
-            "tool_calls": result.tool_calls,
-        }
-        print(json.dumps(payload, ensure_ascii=False))
+    structured = getattr(result, "structured_output", None)
+    response = clean_assistant_text(result.response) if response_contract is None else ""
+    failure = getattr(result, "provider_failure", None)
+    reason = getattr(result, "termination_reason", None)
+    verification = check.report if check is not None else None
+    interrupted = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
+    if not response and recorder is not None and reason in HOST_STOP_MESSAGES:
+        recorder.darwin_stop(reason)
+    usage = getattr(result, "usage", None)
+    payload = {
+        **(structured or {"response": response}), "session_id": session_id, "engine": "darwin", "turns": 1,
+        "iterations": result.iterations, "terminal_mode": result.terminal_mode, "termination_reason": reason,
+        "tokens_used": usage["total_tokens"] if usage else await _tokens_used(llmcore, session_id),
+        **({"usage": usage} if usage else {}), "tool_calls": result.tool_calls,
+        **({"required_check": verification} if verification is not None else {}),
+        **({"turn_id": recording.writer.id, "native_effects": list(recording.native_effects.values())}
+           if recording is not None else {}),
+    }
+    if response or structured is not None:
+        if recording is not None:
+            await recording.complete(payload)
+        return True, _emit_headless(payload, output_format, stream)
+    if output_format in ("json", "jsonl"):
+        payload["error"] = interrupted
+        if failure:
+            payload["provider_failure"] = failure
+        _emit_headless(payload, output_format, stream)
     else:
-        print(response)
-    return True, EXIT_OK
+        print(interrupted, file=sys.stderr)
+        if failure:
+            from wairu.sessions.provider_failure import format_provider_failure
+
+            print(format_provider_failure(failure), file=sys.stderr)
+    failure_code = 130 if reason == "operator_interrupt" else EXIT_FATAL
+    return True, failure_code
 
 
 def _resolve_prompt(prompt: str) -> str:
@@ -604,11 +2402,29 @@ def _resolve_prompt(prompt: str) -> str:
     return prompt
 
 
+def _report_missing_headless_key(requirement, output_format, stream, receipts):
+    detail = format_missing_provider_credential(requirement)
+    fields = {"state": "provider_credentials_required", "credential_required": requirement, "detail": detail}
+    if stream is not None:
+        stream.credential_failure = fields
+    elif output_format == "json":
+        print(json.dumps({**fields, **({"turn_id": receipts.id} if receipts and receipts.opened else {})}))
+    else:
+        print(detail, file=sys.stderr)
+
+
 async def _create_llmcore(
     config: Optional[Path],
     provider: Optional[str],
     model: Optional[str],
     grimoire_instance: Any = None,
+    defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
+    *,
+    key_from_dotenv: tuple[Path, str] | None = None,
+    saved_scope: str | None = None,
+    expected_key_destination: str | None = None,
+    validate_config: Callable[[Any], None] | None = None,
+    disable_warm_up: bool = False,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
 
@@ -619,24 +2435,68 @@ async def _create_llmcore(
     control plane wairu renders from.
     """
     from llmcore.api import LLMCore
+    from llmcore.exceptions import InitializationError
+
+    from wairu.config import llmcore_config_path
+    from wairu.credentials import (
+        check_selected_provider_key,
+        isolated_launch_options,
+        llmcore_credential_options,
+        load_launch_provider_key,
+        provider_startup_error,
+        require_launch_provider_key,
+    )
 
     config_overrides: dict[str, Any] = {}
     if provider:
         config_overrides["llmcore.default_provider"] = provider
     if model:
         config_overrides["llmcore.default_model"] = model
+    if disable_warm_up:
+        config_overrides.update({"llmcore.provider_warm_up_enabled": False, "llmcore.embedding_warm_up_enabled": False})
 
-    return await LLMCore.create(
-        config_file_path=str(config) if config else None,
-        config_overrides=config_overrides or None,
-        grimoire_instance=grimoire_instance,
-    )
+    keys = None
+    resolved_bindings = {}
+    dotenv_options = {}
+    if key_from_dotenv is not None:
+        if provider is None:
+            raise CredentialError("--key-from-dotenv requires a selected provider.")
+        dotenv_options = isolated_launch_options(LLMCore.create)
+        keys = await asyncio.to_thread(
+            load_launch_provider_key, SimpleNamespace(config_path=config), provider, key_from_dotenv,
+            scope=saved_scope, expected_destination=expected_key_destination,
+        )
+        config_overrides["llmcore.provider_warm_up_enabled"] = False
+    try:
+        client = await LLMCore.create(
+            config_file_path=llmcore_config_path(config),
+            config_overrides=config_overrides or None,
+            grimoire_instance=grimoire_instance,
+            **llmcore_credential_options(LLMCore.create, session_keys=keys, resolved_bindings=resolved_bindings),
+            **dotenv_options,
+            **({"validate_config": validate_config} if validate_config is not None else {}),
+            **({"defer_grimoire_rune_requirement": defer_grimoire_rune_requirement}
+               if defer_grimoire_rune_requirement is not None else {}),
+        )
+        if keys is not None:
+            await require_launch_provider_key(client, provider, keys, resolved_bindings)
+    except InitializationError as exc:
+        if exc.stage != "providers":
+            raise
+        if key_from_dotenv is not None:
+            raise ProviderStartupError("Unable to initialize the selected provider with its dotenv key.") from None
+        raise await asyncio.to_thread(provider_startup_error, SimpleNamespace(config_path=config), provider) from None
+    finally:
+        if keys is not None:
+            keys.clear()
+    return await check_selected_provider_key(client, provider)
 
 
 async def _load_tools(
     llmcore: Any,
     session_id: str,
     plugin_config: Optional[dict[str, dict[str, Any]]] = None,
+    *, start_session: bool = True,
 ) -> tuple[Optional[Any], list[Any]]:
     """Load the builtin plugin toolset (module-level indirection for tests).
 
@@ -648,32 +2508,43 @@ async def _load_tools(
 
         registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
         await registry.discover_and_load()
-        await registry.notify_session_start(session_id)
-        inject_llmcore_into_plugins(registry, llmcore)
+        if start_session:
+            await registry.notify_session_start(session_id)
+        inject_llmcore_into_plugins(registry, llmcore, session_id=session_id)
         return registry, registry.get_all_tools()
     except Exception as e:
         logger.warning("Headless plugin load failed (running without tools): %s", e)
         return None, []
 
 
-def _build_system_prompt(runtime: Any, tools: list[Any]) -> str:
-    """Build the headless system prompt, including the tool list block.
+async def _headless_recall(registry, query):
+    from wairu.long_term_memory import long_term_memory_from_registry, prepare_turn_recall
 
-    The base text is the ``wairu/headless/system`` spell rendered through
-    the shared runtime (W2 — a user overlay can override it); the dynamic
-    tool block stays code-composed so an overlay can never silently drop it.
-    """
-    base = runtime.render_system("wairu/headless/system")
+    try:
+        memory = await long_term_memory_from_registry(registry)
+        if memory is not None:
+            return await prepare_turn_recall(memory, query)
+    except Exception as exc:
+        logger.debug("Headless memory recall unavailable (%s)", type(exc).__name__)
+    return "", None
+
+
+def _build_system_prompt(runtime: Any, tools: list[Any], *, native: bool = False) -> str:
+    """Compose the Grimoire headless prompt and its tool-use guidance."""
+    base = runtime.render_system(BASE_SPELL)
+    block = _headless_tools_prompt(runtime, tools, native=native)
+    return f"{base}\n\n{block}" if block else base
+
+
+def _headless_tools_prompt(runtime: Any, tools: list[Any], *, native: bool = False) -> str:
     if tools:
         try:
             from wairu.plugins.registry import format_tools_for_prompt
 
-            block = format_tools_for_prompt(tools)
-            if block:
-                return f"{base}\n\n{block}"
+            return format_tools_for_prompt(tools, native_runtime=runtime if native else None) or ""
         except Exception as e:
             logger.debug("Headless tool-prompt build failed: %s", e)
-    return base
+    return ""
 
 
 def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
@@ -686,7 +2557,11 @@ def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
         {
             "name": executed.get("tool_name"),
             "approved": True,
-            "ok": bool(executed.get("success")),
+            "ok": tool_outcome_ok(executed["tool_name"], executed),
+            **tool_error_summary(executed),
+            **source_range_summary(executed["tool_name"], executed),
+            **shell_result_summary(executed["tool_name"], executed),
+            **({"recovery": executed["recovery"]} if "recovery" in executed else {}),
         }
         for executed in turn.tools_executed
     ]
