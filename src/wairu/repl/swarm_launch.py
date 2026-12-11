@@ -46,6 +46,21 @@ from wairu.sessions.swarm_submissions import (
 
 
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
+    if action == "settle":
+        from wairu.sessions.tasks import ConversationTasks
+
+        fields = arguments.split()
+        if (len(fields) != 5 or fields[1::2] != ["--generation", "--at"]
+                or not all(value.isascii() and value.isdecimal() and len(value) <= 19 and int(value) > 0
+                           for value in fields[2::2])):
+            raise ValueError("Use /swarm settle BATCH --generation G --at SEQ from /tasks.")
+        try:
+            batch = UUID(fields[0]).hex
+        except ValueError:
+            raise ValueError("Use the batch ID shown in /tasks.") from None
+        store = ConversationTasks.for_session(session)
+        roster = await store.settle_background_swarm(batch, int(fields[2]), int(fields[4]))
+        return f"Swarm settled · generation {roster['generation']} · {roster['state']} · {batch}"
     if action == "research-findings":
         from wairu.sessions.swarm_timeline import swarm_research_findings_command
 

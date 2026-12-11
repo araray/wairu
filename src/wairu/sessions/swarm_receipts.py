@@ -567,6 +567,13 @@ def operator_settlement_state(roster: dict) -> str | None:
     return "completed" if all(member["state"] == "completed" for member in members) else "partial"
 
 
+def operator_settlement_offer(roster: dict) -> dict | None:
+    """Describe the exact roster that a successor can close under the lease."""
+    if roster["state"] == "open" and (state := operator_settlement_state(roster)) is not None:
+        return {"generation": roster["generation"], "through_seq": roster["through_seq"], "state": state}
+    return None
+
+
 async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at):
     """Close an interrupted standalone batch without constructing any worker clients."""
     from wairu.sessions.swarm_submissions import operator_manifest

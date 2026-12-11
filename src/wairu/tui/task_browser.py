@@ -70,6 +70,7 @@ class TaskBrowser(Stack):
         self.compare_ref = self.comparison = None
         self.retry_review = self.retry_attempt = self.retry_job = None
         self.retry_failure = None
+        self.settlement = None
         self.title = Label("Tasks")
         self.hint = Label("")
         self.selection = TraceEntryList(self.activate, identifier="task-entries")
@@ -229,6 +230,8 @@ class TaskBrowser(Stack):
                 self.hint.set_text(f"Wait for the current roster operation, then press {key} again.")
             else:
                 self._open_message(target, follow=follow)
+        elif key == "S" and self.batch and self.settlement is not None:
+            self._start(self._settle_swarm, self.batch, self.settlement)
         elif key in ("Space", " ") and self.batch and self.tree.focused_widget is self.selection:
             self._mark_retry(self.selection.cursor_key)
         elif key == "t" and self.batch:
@@ -429,6 +432,7 @@ class TaskBrowser(Stack):
         self.compare_ref = None
         self.retry_attempt = self.retry_job = None
         self.retry_failure = None
+        self.settlement = None
         self.rows = {f"{row['kind']}:{row['id']}": row for row in rows}
         self.title.set_text("Swarms" if self.launch_swarm is not None else "Tasks")
         label = review_history_label if self.review_page is not None else task_label
@@ -505,9 +509,9 @@ class TaskBrowser(Stack):
         edits = view.get("edit_targets", {})
         if following and finished_retry is None and (
             self.nodes, self.stop_targets, self.message_targets, self.retry_targets, self.follow_targets, self.council_targets,
-            self.result_targets, self.edit_targets, self.message_inboxes,
+            self.result_targets, self.edit_targets, self.message_inboxes, self.settlement,
         ) == (
-            nodes, targets, messages, retries, follows, findings, results, edits, inboxes,
+            nodes, targets, messages, retries, follows, findings, results, edits, inboxes, view.get("settlement"),
         ):
             return
         previous = self.selection.cursor_key if self.batch == batch else batch
@@ -537,6 +541,7 @@ class TaskBrowser(Stack):
         self.council_targets = findings
         self.result_targets = results
         self.edit_targets = edits
+        self.settlement = view.get("settlement")
         if self.inbox_position is None:
             self._render_swarm(previous)
             if not following:
@@ -579,6 +584,8 @@ class TaskBrowser(Stack):
             actions.append(f"{len(self.retry_marks)} marked")
         if self.retry_targets or self.retry_marks:
             actions.append("t retry")
+        if self.settlement:
+            actions.append("S settle")
         if self.retry_failure is not None:
             actions.append("s retry stderr")
         actions.append("r refresh")
@@ -598,6 +605,11 @@ class TaskBrowser(Stack):
         if self.follow_targets:
             actions.append("f follow up")
         self.hint.set_text(" · ".join(actions))
+
+    async def _settle_swarm(self, batch, offer):
+        roster = await self.store.settle_background_swarm(batch, offer["generation"], offer["through_seq"])
+        await self._refresh_swarm(batch)
+        self.hint.set_text(f"Swarm settled · generation {roster['generation']} · {roster['state']}")
 
     def _show_swarm_title(self):
         title = f"Swarm {self.batch}"

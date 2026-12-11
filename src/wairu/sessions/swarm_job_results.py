@@ -12,7 +12,7 @@ from wairu.sessions.process_jobs import (
     JobError,
     valid_job_wait_seconds,
 )
-from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_receipts import operator_settlement_offer, read_swarm
 from wairu.sessions.swarm_submissions import operator_manifest
 from wairu.sessions.swarm_view import clip_swarm_text, select_worker_attempt, worker_result_page, worker_result_ref
 
@@ -89,7 +89,11 @@ def _selected_status(journal, jobs, job_id, binding, generation, members):
     if batch_state == "open" and job["state"] not in ACTIVE_JOB_STATES and not JournalWriter(
         journal, workspace, roster["session_id"], "swarm", batch,
     ).claimed():
-        batch_state = "coordinator_unavailable"
+        if offer := operator_settlement_offer(roster):
+            report["settlement"] = offer
+            batch_state = "ready_to_settle"
+        else:
+            batch_state = "coordinator_unavailable"
     return {**report, "batch_state": batch_state, "generation": generation}
 
 

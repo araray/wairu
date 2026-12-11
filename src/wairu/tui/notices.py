@@ -3,7 +3,7 @@
 from avui.widget import WidgetConfig
 from avui.widgets import NotificationCenter, NotificationRequest, NotificationSeverity
 
-from wairu.host.job_access import job_state, review_notice
+from wairu.host.job_access import job_state, review_notice, swarm_job_notice
 
 
 class ActivityNotices(NotificationCenter):
@@ -27,9 +27,8 @@ class ActivityNotices(NotificationCenter):
         if row is None:
             return self.announce("Job completion history changed · /jobs", NotificationSeverity.WARNING) is not None
         severity = NotificationSeverity.SUCCESS if row["returncode"] == 0 else NotificationSeverity.WARNING
-        if row["returncode"] in (0, 1) and (batch := row.get("swarm_batch")):
-            outcome = "finished" if row["returncode"] == 0 else "incomplete"
-            return self.announce(f"Swarm review job {outcome} · /swarm status {batch}", severity) is not None
+        if notice := swarm_job_notice(row):
+            return self.announce(notice, severity) is not None
         # Job labels can contain command arguments. Keep them in the explicit /jobs view.
         message = f"Job {job_state(row)} · /jobs read {row['id']}"
         return self.announce(message, severity) is not None

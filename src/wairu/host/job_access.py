@@ -119,7 +119,19 @@ def job_state(row):
 def job_notice(row):
     if row is None:
         return "Job completion history changed. Use /jobs to see the available results."
+    if notice := swarm_job_notice(row):
+        return notice
     return f"Job {job_state(row)} · {row['label']} · {row['id']}"
+
+
+def swarm_job_notice(row):
+    if batch := row.get("swarm_batch"):
+        code = row["returncode"]
+        if code in (0, 1):
+            outcome = "finished" if code == 0 else "incomplete"
+            return f"Swarm review job {outcome} · /swarm status {batch}"
+        return f"Swarm review job interrupted · /tasks · {batch}"
+    return None
 
 
 def review_notice(row):

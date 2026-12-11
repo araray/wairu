@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
 from collections import Counter
@@ -23,7 +24,7 @@ from wairu.sessions.swarm_continuations import WorkerAddress, member_ref
 from wairu.sessions.swarm_control import request_worker_stop
 from wairu.sessions.swarm_follow_up import can_follow_review, saved_reviewer
 from wairu.sessions.swarm_inbox import read_message
-from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_receipts import operator_settlement_offer, read_swarm, settle_operator_swarm
 from wairu.sessions.swarm_retry import request_retry
 from wairu.sessions.swarm_submissions import operator_manifest, operator_parent
 from wairu.sessions.swarm_view import (
@@ -116,14 +117,21 @@ class ConversationTasks:
         roster = read_swarm(self.journal, self.workspace, batch)
         active = roster["state"] == "open"
         state = roster["state"].replace("_", " ")
+        settlement = None
         if active:
             coordinator = JournalWriter(self.journal, self.workspace, roster["session_id"], "swarm", batch)
-            state = "running" if coordinator.claimed() else "needs recovery"
+            if coordinator.claimed():
+                state = "running"
+            elif job_id is not None and (settlement := operator_settlement_offer(roster)):
+                state = "ready to settle"
+            else:
+                state = "needs recovery"
         return {
             "kind": "swarm", "id": batch, "state": state, "created": created, "active": active,
             "label": _label(roster["description"]) or "Swarm", "generation": roster["generation"],
             "workers": dict(Counter(member["state"] for member in roster["members"])),
             **({"job_id": job_id} if job_id is not None else {}),
+            **({"settlement": settlement} if settlement is not None else {}),
         }
 
     @staticmethod
@@ -209,6 +217,9 @@ class ConversationTasks:
             for position, (ordinal, unknown) in view["retryable"].items()
         }
         view["retry_pending"] = any(request["state"] == "queued" for request in roster["retry_requests"])
+        if background and not view["retry_pending"] and (offer := operator_settlement_offer(roster)):
+            if not JournalWriter(self.journal, self.workspace, roster["session_id"], "swarm", batch).claimed():
+                view["settlement"] = offer
         view["follow_targets"] = {
             member["id"]: WorkerAddress(member["agent_id"], member["id"], member.get("generation", 1))
             for member in roster["members"] if background and can_follow_review(member)
@@ -329,6 +340,11 @@ class ConversationTasks:
             config_path=self.config_path, cursor=cursor, credential_session=self.credential_session,
         )
 
+    async def settle_background_swarm(self, batch, generation, cursor):
+        if not await asyncio.to_thread(self.owns_background_swarm, batch):
+            raise ValueError("No matching background swarm in this conversation")
+        return await settle_operator_swarm(self.journal, self.workspace, batch, generation, cursor)
+
     def reviewer_at(self, ref: WorkerResultRef):
         if not self.owns_background_swarm(ref.batch):
             raise ValueError("Use a saved background reviewer from this conversation")
@@ -360,5 +376,9 @@ def task_label(row: dict) -> str:
 def format_tasks(rows: list[dict]) -> str:
     if not rows:
         return "No jobs or swarms in this conversation."
-    lines = [f"{row['id']}  {task_label(row)}" + (f" · job {row['job_id']}" if "job_id" in row else "") for row in rows]
+    lines = []
+    for row in rows:
+        lines.append(f"{row['id']}  {task_label(row)}" + (f" · job {row['job_id']}" if "job_id" in row else ""))
+        if offer := row.get("settlement"):
+            lines.append(f"  /swarm settle {row['id']} --generation {offer['generation']} --at {offer['through_seq']}")
     return "\n".join([*lines, "", "/jobs read ID for job output · /swarm timeline ID for worker receipts"])

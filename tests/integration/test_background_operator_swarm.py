@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -2333,6 +2334,106 @@ def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_argumen
         with pytest.raises(ValueError, match=error):
             launch_operator_swarm(f"{args} {extra}", owner="owner", config_path=None, inherited_budget=None)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("backend", ["classic", "avui"])
+def test_background_swarm_closes_saved_results_from_owner_terminal(tmp_path, monkeypatch, backend):
+    if backend == "avui":
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.process_jobs import wait_for_jobs
+
+    host = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+original = SwarmReceipts.record
+
+async def cut(self, command, kind, body, **kwargs):
+    if kind == "batch.closed":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return await original(self, command, kind, body, **kwargs)
+
+SwarmReceipts.record = cut
+main()
+"""
+
+    class Reviews(Script):
+        def answer(self, body):
+            return "Review complete. GOAL_COMPLETE"
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    manifest = workspace / "reviews.json"
+    manifest.write_text(json.dumps({
+        "description": "Recover the saved background review", "prompt_template": "Inspect {{item}}",
+        "items": ["first fixture", "second fixture"], "model": f"deepseek:{replacement.MODEL}",
+    }))
+    request = uuid4().hex
+    submission = OperatorSubmission.bind(str(workspace), request, read_submission(manifest), None)
+    batch = submission.batch
+    with replacement.serve(script := Reviews()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        for key in ("PYTHONPATH", "TIKTOKEN_CACHE_DIR"):
+            if value := os.environ.get(key):
+                env[key] = value
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        jobs = ProcessJobs(journal, workspace, "owner")
+        job_id = jobs.start([
+            sys.executable, "-P", "-c", host, *flags[:2], "swarm", "run", "--manifest", str(manifest),
+            "--request-id", request, "--expected-submission", submission.sha256,
+        ], label="Swarm review", swarm_review={"batch": batch, "sha256": submission.sha256}, env=env)["job_id"]
+        for _ in range(4):
+            result = asyncio.run(wait_for_jobs(jobs, [job_id], 10))
+            if not result["timed_out"]:
+                break
+        assert not result["timed_out"] and len(script.requests) == 2 and not script.failures
+    job = jobs.inspect(job_id)
+    assert job["returncode"] == -9
+    profile = Path(flags[1])
+    profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"', 'api_key=""'))
+    before = read_swarm(journal, str(workspace), batch)
+    assert before["state"] == "open"
+    report = asyncio.run(wait_for_swarm(journal, jobs, job_id, [1, 2], 0, mode="all"))
+    assert report["batch_state"] == "ready_to_settle" and report["job_state"] == job["state"]
+    assert report["settlement"] == {"generation": 1, "through_seq": before["through_seq"], "state": "completed"}
+    assert all(member["state"] == "completed" and member["receipt"] for member in report["members"])
+    outsider = ConversationTasks(journal, workspace, "other", "other")
+    with pytest.raises(ValueError, match="this conversation"):
+        asyncio.run(outsider.settle_background_swarm(batch, 1, before["through_seq"]))
+
+    entry = str(Path(sys.executable).with_name("wairu"))
+    command = [entry, *flags[:2], "run", "--engine", "lite", "--session", "owner"]
+    command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
+    ready = b"Enter sends" if backend == "avui" else b"wairu ["
+    with Peer(command, env, workspace, 75, tmp_path / "settlement-terminal.log") as peer:
+        peer.terminal(ready)
+        peer.send(b"/tasks\r")
+        peer.terminal(b"ready to settle")
+        if backend == "avui":
+            peer.send(b"\r")
+            peer.terminal(b"S settle")
+            peer.send(b"S")
+            peer.terminal(b"Swarm settled")
+            peer.send(b"\x1b\x1b")
+        else:
+            peer.send(f"/swarm settle {batch} --generation 1 --at {before['through_seq']}\r".encode())
+            peer.terminal(b"Swarm settled")
+        peer.terminal(ready)
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    after = read_swarm(journal, str(workspace), batch)
+    assert after["state"] == "completed" and after["generation"] == 1
+    assert after["through_seq"] == before["through_seq"] + 1 and after["members"] == before["members"]
+    assert jobs.inspect(job_id) == job and len(jobs.list()) == 1
+    settled = asyncio.run(wait_for_swarm(journal, jobs, job_id, [1, 2], 0, mode="all"))
+    assert settled["batch_state"] == "completed" and "settlement" not in settled
 
 
 async def test_local_job_label_does_not_authorize_swarm_results(tmp_path, monkeypatch):

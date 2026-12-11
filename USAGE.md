@@ -2661,6 +2661,10 @@ In AVUI, open `/tasks`, enter the background swarm, select a settled reviewer,
 and press `f` to write a follow-up. Enter queues it from the result you selected.
 The task list opens admitted background swarms as rosters. Use `o` or `s` on
 the task to read its job's stdout or stderr.
+When a background swarm shows **ready to settle**, every member result is
+already saved. In AVUI, open the roster and press `S`. In the classic terminal,
+run the `/swarm settle` command shown by `/tasks`. Wairu closes that generation
+without contacting a provider. The job's original exit status remains available.
 Use `resume_agent_ids` in a fresh manifest to follow up with several reviewers
 or mix them with new assignments.
 

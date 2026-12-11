@@ -9,7 +9,7 @@ from uuid import UUID
 
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_findings import member_finding_policy
-from wairu.sessions.swarm_receipts import operator_settlement_state, read_swarm
+from wairu.sessions.swarm_receipts import operator_settlement_offer, read_swarm
 from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
@@ -362,7 +362,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                         withdrawals.append({"action": "withdraw", "members": [worker["ordinal"]],
                                             "sequence": sequence, "retry_unknown": False, "command": command})
     if operation and not blockers:
-        if not selected and roster["state"] == "open" and operator_settlement_state(roster) is not None:
+        if not selected and operator_settlement_offer(roster):
             choices.insert(0, {
                 "action": "settle", "members": [], "retry_unknown": False,
                 "command": f"wairu swarm resume {batch} --generation {generation} --settle --at {cursor}",
