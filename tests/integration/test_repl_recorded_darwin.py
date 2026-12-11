@@ -44,6 +44,8 @@ def _recorded_darwin_status(workspace, env, profile):
 
 def test_avui_resumes_recorded_darwin_schema_on_the_original_route(tmp_path, monkeypatch):
     pytest.importorskip("avui")
+    from wairu.host.client import HostConnectionError, connect_host
+    from wairu.host.protocol import HostError
     from wairu.sessions.darwin_recording import find_darwin_recording
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.response_schema import ResponseSchema
@@ -151,10 +153,92 @@ main()
     assert recording.completed["response_validation"] == {"status": "valid", "repair_attempts": 1, "schema_sha256": schema.digest}
     assert len(recording.completed["tool_calls"]) == 1 and recording.completed["usage"]["model_attempts"] == 5
 
+    async def read_saved():
+        command = (str(entry), "host")
+        async with connect_host(workspace, command=command, env=env, read_only=True, request_timeout=45) as client:
+            result = await client.read_structured_response(recording.writer.id, recording.writer.tail,
+                                                          expected_schema_sha256=schema.digest)
+            assert result == {"structured_response": value, "response_validation": recording.completed["response_validation"]}
+            with pytest.raises(HostConnectionError, match="differs from the expected schema"):
+                await client.read_structured_response(recording.writer.id, recording.writer.tail,
+                                                      expected_schema_sha256="0" * 64)
+            with pytest.raises(HostError, match="No settled structured response"):
+                await client.read_structured_response(recording.writer.id, recording.writer.tail - 1)
+        async with connect_host(tmp_path, command=command, env=env, read_only=True, request_timeout=45) as other:
+            with pytest.raises(HostError, match="No settled structured response"):
+                await other.read_structured_response(recording.writer.id, recording.writer.tail)
+
+    asyncio.run(read_saved())
+
+
+def test_avui_schema_command_publishes_only_valid_darwin_json(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from wairu.host.client import connect_host
+    from wairu.repl.transcript import recorded_darwin_rows
+    from wairu.sessions.darwin_dialogue import read_dialogue
+    from wairu.sessions.journal import SessionJournal
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    schema_file = workspace / "answer.schema.json"
+    schema_file.write_text('{"type":"object","properties":{"finding":{"type":"string"}},"required":["finding"]}')
+    provider = Script()
+
+    def answer(body):
+        context = json.dumps(body["messages"])
+        if "strategic planning agent" in context:
+            return "1. Answer the fixture."
+        if "The previous final answer did not satisfy the JSON Schema" in context:
+            assert not body.get("tools")
+            return "PRIVATE_INVALID_CORRECTION"
+        if "Provide a deliberately invalid example" in context:
+            return 'Final Answer: {"finding": 7, "marker":"PRIVATE_INVALID_DRAFT"}'
+        return 'Final Answer: {"finding":"Literal GOAL_COMPLETE in the answer"}'
+
+    provider.answer = answer
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(profile.read_text() + "repl_record_turns = true\n")
+        flags = ["--config", str(profile), "run", "--engine", "darwin", "--session", "schema-command", "--tui-backend", "avui"]
+        with Peer([str(entry), *flags], env, workspace, 120, tmp_path / "schema.log") as owner:
+            owner.terminal(b"Enter sends")
+            owner.send(f"/schema {shlex.quote(str(schema_file))}\r".encode())
+            owner.terminal(b"for new turns")
+            owner.send(b"Provide a valid structured finding.\r")
+            owner.terminal(b"Literal GOAL_COMPLETE in the answer")
+            owner.send(b"Provide a deliberately invalid example.\r")
+            owner.terminal(b"The model did not produce a valid structured response")
+            owner.send(b"/schema off\r")
+            owner.terminal(b"Response schema off for new turns")
+            owner.send(b"/quit\r")
+            assert owner.process.wait(timeout=16) == 0
+    assert b"PRIVATE_INVALID" not in (tmp_path / "schema.log").read_bytes() and not provider.failures
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    settled = read_dialogue(journal, str(workspace), "schema-command", limit=3)
+    assert len(settled) == 1 and "Literal GOAL_COMPLETE" in settled[0]["response"]
+    display = read_dialogue(journal, str(workspace), "schema-command", limit=3, include_darwin_diagnostics=True)
+    failed, _ = display
+    diagnostic = list(recorded_darwin_rows([failed]))[-1]
+    assert diagnostic["kind"] == "diagnostic" and "invalid json" in diagnostic["content"]
+
+    async def read_failure():
+        async with connect_host(workspace, command=(str(entry), "host"), env=env, read_only=True, request_timeout=45) as client:
+            result = await client.read_structured_response(failed["turn_id"], failed["sequence"])
+            assert result.keys() == {"response_validation"} and result["response_validation"]["reason"] == "invalid_json"
+
+    asyncio.run(read_failure())
+
 
 @pytest.mark.parametrize("cut", [
     "live", "one-turn", "decision", "review", "parent", "partial", "seal", "worker-failure", "failed-post-hook",
-    "failed-skip-hook",
+    "failed-skip-hook", "structured-decision",
 ])
 def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -175,6 +259,9 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         (workspace / path).write_text(value + "\n")
     provider = Script()
     prompt = "Delegate the two independent checks and report the results."
+    structured = cut == "structured-decision"
+    if structured:
+        cut = "decision"
     skipping = cut == "failed-skip-hook"
     with_hook = cut in {"failed-post-hook", "failed-skip-hook"}
     failed_worker = cut == "worker-failure" or with_hook
@@ -206,7 +293,7 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
                 verified = True
                 if "You are a reflective AI agent" in text:
                     return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
-                return f"Final Answer: {final}"
+                return f"Final Answer: {json.dumps(final) if structured else final}"
             assert not proposed and "agent_swarm" in names
             proposed = True
             phases.append("propose")
@@ -253,6 +340,10 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "darwin-swarm"]
+        if structured:
+            schema = tmp_path / "answer.schema.json"
+            schema.write_text('{"type":"string"}')
+            options += ["--response-schema", str(schema)]
         fault = [sys.executable, "-c", f"""
 import asyncio
 from pathlib import Path
@@ -379,7 +470,11 @@ main()
     assert parent["kind"] == "darwin"
     recording = find_darwin_recording(parent["turn_id"], include_interactive=True, journal=journal, workspace=str(workspace))
     recording.load()
-    assert recording.completed["response"] == final
+    assert recording.completed["response"] == (json.dumps(final) if structured else final)
+    if structured:
+        assert recording.completed["structured_response"] == final
+        assert recording.completed["response_validation"]["status"] == "valid"
+        assert recording.binds_coordination_at_dispatch
     assert recording.extra.get("pending_coordination_observation") is None
     assert recording.extra.get("pending_coordination_post_hook") is None
     assert recording.native_effects[parent["effect"]]["swarm_id"] == batch_id

@@ -1,10 +1,31 @@
 """Connection-scoped follower for recorded interactive Darwin."""
 
+from hashlib import sha256
+
 from wairu.host.protocol import HostError
 from wairu.sessions.darwin_activity import DarwinWatch
-from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording, find_darwin_recording
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.journal import JournalWriter
+
+
+def structured_response_view(journal, workspace, turn_id, sequence):
+    """Read one exact Darwin completion without exposing intermediate state."""
+    try:
+        turn = find_darwin_recording(turn_id, include_interactive=True, journal=journal, workspace=workspace)
+    except ValueError:
+        turn = None
+    if turn is not None:
+        turn.load()
+    if (turn is None or turn.response_contract is None or turn.completed is None
+            or turn.writer.tail != sequence):
+        raise HostError("not_found", "No settled structured response at this transcript coordinate")
+    validation = turn.completed["response_validation"]
+    view = {"turn_id": turn_id, "seq": sequence, "response_validation": validation}
+    if validation["status"] == "valid":
+        text = turn.completed["response"]
+        view.update(text=text, text_sha256=sha256(text.encode("utf-8")).hexdigest())
+    return view
 
 
 class DarwinFeed:

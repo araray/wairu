@@ -125,7 +125,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
-         "darwin.review.read", "darwin.turn.follow",
+         "darwin.review.read", "darwin.turn.follow", "darwin.response", "darwin.response.page",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          TURN_PROVIDER_PHASES, TURN_PROVIDER_CLIENT_TIMING, TURN_CONTEXT_CHANGE, TURN_TOOL_PROPOSAL_ISSUES,
          TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
@@ -659,6 +659,17 @@ class HostService:
                 if self._darwin_feed is None:
                     self._darwin_feed = DarwinFeed(self.journal, self.workspace)
                 return self._darwin_feed.read(turn_id, after=after, limit=limit)
+            case "darwin.response":
+                from wairu.host.darwin_feed import structured_response_view
+
+                require_fields(params, ("turn_id", "seq"))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                seq = _number(params["seq"], "seq", 1)
+                return self._open_view("darwin response", structured_response_view(self.journal, self.workspace, turn, seq))
+            case "darwin.response.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("darwin response", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "darwin.review.read" | "darwin.review.decide":
                 from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
                 from wairu.sessions.darwin_shared_review import decide_shared_review, read_shared_review

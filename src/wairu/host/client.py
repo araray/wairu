@@ -481,8 +481,6 @@ class HostClient:
         expected_schema_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Read a settled structured result at a transcript sequence or position."""
-        from wairu.sessions.response_schema import _json
-
         selected = UUID(turn_id).hex
         if type(coordinate) is not int or not 1 <= coordinate < 2**63:
             raise ValueError("Transcript coordinate must be a positive journal cursor")
@@ -494,26 +492,22 @@ class HostClient:
                                          through_position=coordinate, limit=1)
                  if conversation else self.transcript_pages(selected, after_seq=coordinate - 1,
                                                             through_seq=coordinate, limit=1))
-        records = [row async for page in pages for row in page["records"]]
+        try:
+            records = [row async for page in pages for row in page["records"]]
+        except HostError as exc:
+            if conversation or exc.error["code"] != "not_found" or "darwin.response" not in self.hello["capabilities"]:
+                raise
+            return await self._read_darwin_response(selected, coordinate, expected_schema_sha256)
         if len(records) != 1 or records[0].get("kind") != "turn.closed" or "response_validation" not in records[0]:
             raise HostError("not_found", "No settled structured response at this transcript coordinate")
         record = records[0]
-        validation = record["response_validation"]
-        if (
-            not isinstance(validation, dict)
-            or not isinstance(validation.get("schema_sha256"), str) or not _SHA256.fullmatch(validation["schema_sha256"])
-            or type(validation.get("repair_attempts")) is not int or validation["repair_attempts"] not in (0, 1)
-        ):
-            raise HostConnectionError("Invalid structured response receipt")
-        if expected_schema_sha256 is not None and validation["schema_sha256"] != expected_schema_sha256:
-            raise HostConnectionError("Structured response differs from the expected schema")
-        if validation.get("status") == "invalid_response" and isinstance(validation.get("reason"), str):
+        validation = self._structured_validation(record, expected_schema_sha256)
+        if validation["status"] == "invalid_response":
             return {"response_validation": validation}
         source, sequence, size = record.get("turn_id", selected), record["seq"], record.get("text_bytes")
         digest = record.get("text_sha256")
         if (
-            validation.get("status") != "valid" or "reason" in validation
-            or not isinstance(source, str) or not _HANDLE.fullmatch(source)
+            not isinstance(source, str) or not _HANDLE.fullmatch(source)
             or type(size) is not int or not 0 < size <= MAX_VIEW_BYTES
             or ("text_sha256" in record and (not isinstance(digest, str) or not _SHA256.fullmatch(digest)))
         ):
@@ -525,6 +519,45 @@ class HostClient:
             payload.extend(chunk)
         if len(payload) != size:
             raise HostConnectionError("Structured response length differs from its receipt")
+        return self._decode_structured_response(payload, digest, validation)
+
+    async def _read_darwin_response(self, turn, sequence, expected_schema_sha256):
+        view = await self._read_view("darwin.response", "darwin.response.page", turn_id=turn, seq=sequence)
+        if view.get("turn_id") != turn or type(view.get("seq")) is not int or view["seq"] != sequence:
+            raise HostConnectionError("Structured response refers to a different transcript record")
+        validation = self._structured_validation(view, expected_schema_sha256)
+        if validation["status"] == "invalid_response":
+            return {"response_validation": validation}
+        text, digest = view.get("text"), view.get("text_sha256")
+        if not isinstance(text, str) or not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+            raise HostConnectionError("Invalid Darwin structured response receipt")
+        try:
+            body = text.encode("utf-8")
+        except UnicodeError as exc:
+            raise HostConnectionError("Invalid UTF-8 in the settled structured response") from exc
+        return self._decode_structured_response(body, digest, validation)
+
+    @staticmethod
+    def _structured_validation(record, expected_schema_sha256):
+        validation = record.get("response_validation")
+        if (
+            not isinstance(validation, dict)
+            or not isinstance(validation.get("schema_sha256"), str) or not _SHA256.fullmatch(validation["schema_sha256"])
+            or type(validation.get("repair_attempts")) is not int or validation["repair_attempts"] not in (0, 1)
+        ):
+            raise HostConnectionError("Invalid structured response receipt")
+        status = validation.get("status")
+        if not ((status == "valid" and "reason" not in validation)
+                or (status == "invalid_response" and isinstance(validation.get("reason"), str))):
+            raise HostConnectionError("Invalid structured response validation status")
+        if expected_schema_sha256 is not None and validation["schema_sha256"] != expected_schema_sha256:
+            raise HostConnectionError("Structured response differs from the expected schema")
+        return validation
+
+    @staticmethod
+    def _decode_structured_response(payload, digest, validation):
+        from wairu.sessions.response_schema import _json
+
         if digest is not None and hashlib.sha256(payload).hexdigest() != digest:
             raise HostConnectionError("Structured response checksum differs from its transcript receipt")
         try:
