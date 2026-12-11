@@ -1377,7 +1377,7 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def _supports_retry_timeout(self, value) -> bool:
         return (
-            not (self.worker.engine or self.worker.native_stream or self.worker.guarded)
+            not (self.worker.engine or self.worker.guarded)
             and type(value) is int and 0 < value <= 2**31 - 1
         )
 

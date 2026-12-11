@@ -326,15 +326,14 @@ def bind_worker_retry_timeout(journal, workspace, batch, member, seconds):
             turn.load_in(db)
             attempt = turn.recoverable_provider_attempt
             pending = turn.pending_provider_retry
-            if (attempt and turn._supports_retry_timeout(seconds) and not (
-                    attempt["completion"].get("stream") or attempt["completion"].get("tool_stream"))
+            if (attempt and turn._supports_retry_timeout(seconds)
                     and (turn.provider_retry_eligible or (pending and pending.get("source") is None
                          and pending.get("http_read_timeout", seconds) == seconds))):
                 pin = {"member": ordinal, "turn_id": stream, "attempt_sequence": attempt["sequence"], "seconds": seconds}
                 return worker_retry_timeout({
                     "retry_read_timeout": pin, "ordinals": [ordinal], "retry_unknown": True,
                 }, opening)
-    raise ValueError("No unanswered buffered worker request supports an HTTP read-timeout override")
+    raise ValueError("No unanswered direct Lite worker request supports an HTTP read-timeout override")
 
 
 def _exists(db):

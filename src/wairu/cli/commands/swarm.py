@@ -593,7 +593,7 @@ def resume_swarm(
     retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
     retry_read_timeout: int | None = typer.Option(
         None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",
-        help="Set the HTTP read timeout for one selected buffered resend.",
+        help="Set the HTTP read timeout for one selected direct Lite worker resend.",
     ),
     restart: bool = typer.Option(False, "--restart", help="Start fresh sessions for explicitly selected buffered members."),
     restart_member: list[int] | None = typer.Option(None, "--restart-member", min=1, max=128,

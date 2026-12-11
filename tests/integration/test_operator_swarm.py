@@ -82,11 +82,12 @@ def test_swarm_cli_can_require_all_workers_to_complete(tmp_path):
     assert len(script.requests) == 4
 
 
-@pytest.mark.parametrize("scenario", ["new", "authorized", "config-changed"])
+@pytest.mark.parametrize("scenario", ["new", "authorized", "config-changed", "streamed", "streamed-authorized"])
 def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_path, scenario):
     from benchmarks import replacement as fixture
 
-    pending_retry = scenario == "authorized"
+    pending_retry = scenario in {"authorized", "streamed-authorized"}
+    streamed = scenario.startswith("streamed")
     workspace = tmp_path / "work"
     workspace.mkdir()
     (workspace / "answer.txt").write_text("The fixture answer is 42.\n")
@@ -100,7 +101,7 @@ def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_pat
             self.requests, self.failures = [], []
 
         def answer(self, body):
-            assert not body.get("stream")
+            assert bool(body.get("stream")) is streamed
             feedback = [row for row in body["messages"] if row["role"] == "tool"]
             if not feedback:
                 assert all(reminder not in (row.get("content") or "") for row in body["messages"])
@@ -133,17 +134,19 @@ def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_pat
             assert code == expected and not expired and not script.failures, (out, err, script.failures)
             return json.loads(out) if out else {}
 
-        initial = run("run", "--task", assignment, "--model", f"vllm:{fixture.MODEL}")
+        stream_mode = ("--stream",) if streamed else ()
+        initial = run("run", "--task", assignment, "--model", f"vllm:{fixture.MODEL}", *stream_mode)
         batch = initial["batch_id"]
         assert len(script.requests) == 2
         assert initial["members"][0]["result"]["recovery_state"] == "provider_outcome_unknown"
         recovery = run("recovery", batch)
         [worker] = recovery["workers"]
-        assert worker["pending_buffered_reply"]
-        lookup, resend = recovery["choices"]
-        assert lookup["members"] == resend["members"] == [1]
-        assert not lookup["retry_unknown"] and resend["retry_unknown"]
-        assert resend["command"] == lookup["command"] + " --retry-unknown"
+        if not streamed:
+            assert worker["pending_buffered_reply"]
+            lookup, resend = recovery["choices"]
+            assert lookup["members"] == resend["members"] == [1]
+            assert not lookup["retry_unknown"] and resend["retry_unknown"]
+            assert resend["command"] == lookup["command"] + " --retry-unknown"
         assert len(script.requests) == 2
         config.write_text(profile.replace(f"worker_feedback_assignment_bytes={reminder_limit}",
                                           "worker_feedback_assignment_bytes=0"))
@@ -213,6 +216,7 @@ main()
             assert authorization["body"]["http_read_timeout"] == 8
         attempts = [row["body"] for row in events if row["kind"] == "attempt.started"]
         assert [row.get("http_read_timeout") for row in attempts] == [None, None, 8]
+        assert all(bool(attempt["completion"].get("stream")) is streamed for attempt in attempts)
         assert attempts[-1]["replay_pin"] == attempts[-2]["replay_pin"]
         assert len([row for row in events if row["kind"] == "tool.result"]) == 1
         timeline = run("timeline", batch)
