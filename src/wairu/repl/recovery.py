@@ -21,6 +21,7 @@ from wairu.sessions.coding_archive import (
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.handoff_images import validate_draft_images
 from wairu.sessions.journal import UninitializedJournal, default_journal
+from wairu.sessions.provider_replay import parse_retry_read_timeout
 from wairu.sessions.session_history import SessionSelection
 from wairu.sessions.turn_recovery import (
     format_turn_recovery,
@@ -29,6 +30,7 @@ from wairu.sessions.turn_recovery import (
     recovery_credential_target,
     recovery_resume_label,
     resend_cursor,
+    retry_timeout_cursor,
 )
 from wairu.sessions.turn_usage import read_pending_model_usage
 
@@ -174,6 +176,11 @@ class TurnRecovery:
                     rejected.update(source)
                     if instance != provider:
                         rejected.pop("replaceable", None)
+            if (snapshot.get("recovery") or {}).get("read_timeout_eligible"):
+                from wairu.sessions.tool_dispatch import supports_retry_read_timeout
+
+                if supports_retry_read_timeout(client, provider):
+                    snapshot["read_timeout_override"] = True
         return snapshot, review
 
     async def _credential_requirement(self, provider, startup_provider):
@@ -211,7 +218,7 @@ class TurnRecovery:
         snapshot, review = await self.inspect()
         if snapshot is None:
             return "No pending recorded turn in this conversation."
-        if resend_cursor(snapshot):
+        if resend_cursor(snapshot) or retry_timeout_cursor(snapshot):
             self._resend = review
         return format_turn_recovery(snapshot, surface="owner", can_authorize=True)
 
@@ -261,19 +268,43 @@ class TurnRecovery:
             raise ValueError("The recovery review belongs to another workspace.")
         return CodingReceipts(default_journal(), review.workspace, review.turn_id, parent=self._session.session_id)
 
-    async def _authorize_resend(self, review: RecoveryReview) -> tuple[int, bool]:
+    async def _authorize_resend(self, review: RecoveryReview, *, http_read_timeout=None) -> tuple[int, int | None]:
         turn = self._turn(review)
         snapshot, current = await self.inspect()
         if current == review and snapshot.get("saved_reply"):
             raise ValueError("A saved reply matches this request. Use /resume-turn.")
-        receipt = await asyncio.to_thread(turn.authorize_provider_retry, review.cursor)
+        if http_read_timeout is None:
+            receipt = await asyncio.to_thread(turn.authorize_provider_retry, review.cursor)
+        else:
+            if current != review:
+                raise ValueError("Turn changed. Refresh recovery before continuing.")
+            if retry_timeout_cursor(snapshot) != review.cursor:
+                raise ValueError("This request cannot override its HTTP read timeout. Refresh /recovery.")
+            with turn.claim():
+                await asyncio.to_thread(turn.load)
+                if turn.tail != review.cursor:
+                    raise ValueError("Turn changed. Refresh recovery before continuing.")
+                if attempt := turn.recoverable_provider_attempt:
+                    reply = await read_bound_saved_completion(
+                        self._session._llmcore, attempt["completion"], turn.opened["llmcore_session_id"],
+                    )
+                    if reply is not None:
+                        raise ValueError("A saved reply matches this request. Use /resume-turn.")
+                receipt = await turn.authorize_coordinated_provider_retry(
+                    review.cursor, http_read_timeout=http_read_timeout,
+                )
         sequence = receipt["sequence"]
-        return sequence, (turn.pending_provider_retry or {}).get("sequence") == sequence
+        if (turn.pending_provider_retry or {}).get("sequence") != sequence:
+            return sequence, None
+        return sequence, turn.tail if http_read_timeout is not None else sequence
 
-    async def authorize(self, review: RecoveryReview) -> str:
-        sequence, pending = await self._authorize_resend(review)
-        if pending:
-            return f"Resend authorized · journal #{sequence}. Use /resume-turn to continue."
+    async def authorize(self, review: RecoveryReview, *, http_read_timeout=None) -> str:
+        sequence, pending_cursor = await self._authorize_resend(review, http_read_timeout=http_read_timeout)
+        if pending_cursor is not None:
+            detail = f"Resend authorized · journal #{sequence}. Use /resume-turn to continue."
+            if http_read_timeout is not None:
+                detail += f"\nRead timeout for this resend · {http_read_timeout}s"
+            return detail
         return f"Authorization #{sequence} is already recorded. Use /recovery for the current step."
 
     async def resolve_observation(self, kind, args: str) -> str:
@@ -343,16 +374,19 @@ class TurnRecovery:
         report = await self.archive(review)
         return report, draft
 
-    async def resume(self, observed: RecoveryReview | None = None, *, draft: str = "", authorize_resend=False) -> str | None:
+    async def resume(
+        self, observed: RecoveryReview | None = None, *, draft: str = "", authorize_resend=False,
+        http_read_timeout=None,
+    ) -> str | None:
         if authorize_resend:
             if getattr(self._session, "staged_images", ()):
                 raise ValueError("Clear staged images with /image clear before reopening this turn.")
             if observed is None:
                 raise ValueError("Inspect the exact request in /recovery before authorizing a resend.")
-            sequence, pending = await self._authorize_resend(observed)
-            if not pending:
+            sequence, pending_cursor = await self._authorize_resend(observed, http_read_timeout=http_read_timeout)
+            if pending_cursor is None:
                 return f"Authorization #{sequence} is already recorded. Use /recovery for the current step."
-            observed = RecoveryReview(observed.workspace, observed.turn_id, sequence)
+            observed = RecoveryReview(observed.workspace, observed.turn_id, pending_cursor)
         try:
             turn = await self._pending(observed)
             if turn is None:
@@ -401,6 +435,8 @@ class TurnRecovery:
         choices.append(("Review archive", partial(self._pick_archive, review, prompt)))
         if can_resend:
             choices.append(("Authorize resend and resume (may incur charges)", partial(self.resume, review, authorize_resend=True)))
+        if retry_timeout_cursor(snapshot):
+            choices.append(("Extend HTTP read timeout for this resend", partial(self._pick_retry_timeout, review, prompt)))
         menu = "\n".join(f"  {number}. {label}" for number, (label, _) in enumerate(choices, 1))
         answer = (await prompt(f"{details}\n\n{menu}\nChoose an action, blank cancels > ")).strip()
         if not answer:
@@ -409,6 +445,19 @@ class TurnRecovery:
             raise ValueError("Choose a listed recovery action.")
         _, action = choices[int(answer) - 1]
         return await action()
+
+    async def _pick_retry_timeout(self, review, prompt):
+        value = await prompt("Read timeout in seconds, blank cancels > ")
+        if not value.strip():
+            return "Resend review closed."
+        seconds = parse_retry_read_timeout(value)
+        answer = await prompt(
+            f"Reviewed through #{review.cursor}. Resending may incur another charge. "
+            f"Type authorize to save the {seconds}s read timeout > ",
+        )
+        if answer.strip().casefold() != "authorize":
+            return "Resend review closed."
+        return await self.authorize(review, http_read_timeout=seconds)
 
     async def _pick_observation(self, kind, review, effect, prompt):
         from wairu.sessions.tool_observation import format_observation_preview
@@ -634,9 +683,19 @@ class TurnRecovery:
                         if self._archive else detail)
             case "retry-provider":
                 fields = args.split()
-                resume = len(fields) == 2 and fields[1] == "--resume"
-                review = _checked_review(self._resend, fields[0] if resume else args, "retry-provider", "recovery")
-                return await self.resume(review, authorize_resend=True) if resume else await self.authorize(review)
+                resume = fields[-1:] == ["--resume"]
+                if resume:
+                    fields.pop()
+                seconds = None
+                if len(fields) == 3 and fields[1] == "--retry-read-timeout":
+                    seconds = parse_retry_read_timeout(fields[2])
+                    fields = fields[:1]
+                if len(fields) != 1:
+                    raise ValueError("Use /retry-provider CURSOR [--retry-read-timeout SECONDS] [--resume] from /recovery.")
+                review = _checked_review(self._resend, fields[0], "retry-provider", "recovery")
+                if resume:
+                    return await self.resume(review, authorize_resend=True, http_read_timeout=seconds)
+                return await self.authorize(review, http_read_timeout=seconds)
             case "resolve-mcp":
                 return await self.resolve_observation("MCP", args)
             case "resolve-shell":

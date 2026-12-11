@@ -2062,7 +2062,8 @@ class REPLCommandHandler:
     async def _cmd_recovery(self, args: str) -> bool:
         return await self._run_recovery_command("recovery", args)
 
-    @command("retry-provider", help="Authorize one resend with /retry-provider CURSOR [--resume] from /recovery")
+    @command("retry-provider", options=("--retry-read-timeout", "--resume"),
+             help="Authorize one resend with /retry-provider CURSOR [--retry-read-timeout SECONDS] [--resume] from /recovery")
     async def _cmd_retry_provider(self, args: str) -> bool:
         return await self._run_recovery_command("retry-provider", args)
 

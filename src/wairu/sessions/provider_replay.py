@@ -47,7 +47,24 @@ def differing_replay_parts(original, current) -> tuple[str, ...]:
     return tuple(key for key in _LABELS if original[key] != current[key])
 
 
+def differing_replay_config(original, config) -> tuple[str, ...]:
+    """Diagnose config drift before reconstructing an interactive request."""
+    if not valid_replay_parts(original):
+        return ()
+    return tuple(
+        key for key, section in (("providers", "providers"), ("routing", "routing"), ("runtime", "llmcore"))
+        if original[key] != contract_digest({"value": config.get(section, {})})
+    )
+
+
 def replay_change_labels(value) -> str:
     if not isinstance(value, (tuple, list)) or any(not isinstance(key, str) or key not in _LABELS for key in value):
         return ""
     return ", ".join(_LABELS[key] for key in _LABELS if key in value)
+
+
+def parse_retry_read_timeout(value: str) -> int:
+    seconds = value.strip()
+    if not re.fullmatch(r"[0-9]{1,10}", seconds) or not 0 < int(seconds) <= 2**31 - 1:
+        raise ValueError("Enter a positive whole number of seconds up to 2147483647.")
+    return int(seconds)

@@ -10,6 +10,7 @@ from wairu.sessions.coding_archive import archive_provider_lines
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.mcp_recovery import resolvable_mcp_effect
+from wairu.sessions.provider_replay import replay_change_labels
 from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in
 from wairu.sessions.recorded_throttle import throttle_retry_status
 from wairu.sessions.required_check import (
@@ -165,6 +166,19 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         approvals=approvals, approved=approved, questions=questions, effects=effects,
         context=context, blocked=blocked, settled_tools=len(turn.results),
     )
+    if phase == "provider":
+        recovery = snapshot["recovery"]
+        if turn.interactive and turn.allows_owner_retry_timeout and (
+            recovery["retry_eligible"] or (
+                recovery["state"] == "authorized" and recovery.get("source") is None
+                and "http_read_timeout" not in recovery
+            )
+        ):
+            recovery["read_timeout_eligible"] = True
+        if blocked in {"provider_retry_changed", "contract_changed"}:
+            changes = turn.blocked.get("replay_changes")
+            if replay_change_labels(changes):
+                snapshot["replay_changes"] = changes
     if pause:
         snapshot["pause"] = pause
     if check := required_check_report(turn, pending=turn.closed is None):
@@ -272,6 +286,15 @@ def resend_cursor(snapshot):
             or snapshot.get("saved_reply") or snapshot.get("openrouter_native_reply")):
         return None
     if (snapshot.get("recovery") or {}).get("retry_eligible"):
+        return snapshot["through_seq"]
+    return None
+
+
+def retry_timeout_cursor(snapshot):
+    if (snapshot.get("phase") == "provider" and not snapshot.get("coordinator_active")
+            and not any(snapshot.get(key) for key in (
+                "saved_reply", "openrouter_native_reply", "credential_required", "credential_rejected",
+            )) and snapshot.get("read_timeout_override") is True):
         return snapshot["through_seq"]
     return None
 
@@ -445,6 +468,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
                 lines.append("The request has no spending admission.")
             elif state == "authorized":
                 lines.append(f"Resend authorized at #{recovery['authorization_sequence']}.")
+                if timeout := recovery.get("http_read_timeout"):
+                    lines.append(f"Read timeout for this resend · {timeout}s")
             elif not rejection:
                 lines.append("The provider reply is unconfirmed.")
     if observed := snapshot.get("provider_outcome"):
@@ -479,6 +504,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         lines.append(f"Context {context['state']} · step {context['step'] + 1} · receipt #{context['sequence']}")
     if blocked := snapshot.get("blocked"):
         lines.append(f"Last recovery stop · {blocked.replace('_', ' ')}")
+        if labels := replay_change_labels(snapshot.get("replay_changes")):
+            lines.append(f"The authorized resend differs in {labels}. Restore the recorded values and resume.")
     if "spending" in snapshot:
         if balance := snapshot["spending"]:
             holds = balance["holds"]
@@ -505,6 +532,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         lines.append(f"{command} {action}. The earlier request may have incurred charges.")
         if surface == "owner":
             lines.append("Add --resume to reopen the turn after authorization.")
+    if surface == "owner" and can_authorize and retry_timeout_cursor(snapshot):
+        lines.append(f"/retry-provider {at} --retry-read-timeout SECONDS sets the timeout for this resend.")
     if live:
         lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
     if surface == "picker" or phase in {"closed", "archived"}:

@@ -12,6 +12,7 @@ from avui.widget import WidgetConfig
 from avui.widgets import Label, Stack, TextInput, TextView, TextWrap
 
 from wairu.host.job_access import plain_output
+from wairu.sessions.provider_replay import parse_retry_read_timeout
 from wairu.sessions.shell_recovery import UNVERIFIED_SHELL_REASON
 from wairu.sessions.turn_recovery import (
     format_turn_recovery,
@@ -19,11 +20,12 @@ from wairu.sessions.turn_recovery import (
     recovery_credential_target,
     recovery_resume_label,
     resend_cursor,
+    retry_timeout_cursor,
 )
 from wairu.tui.trace_browser import TraceEntryList
 
 
-class _ResultPath(TextInput):
+class _RecoveryInput(TextInput):
     def __init__(self):
         super().__init__(WidgetConfig("recovery-result-path", tab_index=3))
         self.set_max_length(4096)
@@ -47,12 +49,13 @@ class RecoveryView(Stack):
         self.details = TextView(WidgetConfig("recovery-details", focusable=True, tab_index=2))
         self.details.set_wrap(TextWrap.WORD)
         self.details.set_selectable(True)
-        self.result_path = _ResultPath()
+        self.input_field = _RecoveryInput()
         self.hint = Label("")
-        super().__init__(self.title, self.selection, self.details, self.result_path, self.hint, id="recovery-view")
+        super().__init__(self.title, self.selection, self.details, self.input_field, self.hint, id="recovery-view")
         self.show_summary()
 
-    def _show(self, title, details, choices, *, confirming=False, result_path=None):
+    def _show(self, title, details, choices, *, confirming=False, submit_input=None,
+              placeholder="Path to observed result JSON"):
         self.confirming = confirming
         self.title.set_text(title)
         self.details.set_text(plain_output(details))
@@ -60,15 +63,16 @@ class RecoveryView(Stack):
         self.actions = {index: action for index, (_, action) in enumerate(choices)}
         self.selection.model.replace_all([{"id": i, "label": label} for i, (label, _) in enumerate(choices)])
         self.selection.move_cursor_edge(False)
-        self.result_path.on_submit = result_path
-        self.result_path.set_value("")
-        self.result_path.set_visibility(Visibility.VISIBLE if result_path else Visibility.HIDDEN)
+        self.input_field.on_submit = submit_input
+        self.input_field.set_placeholder(placeholder)
+        self.input_field.set_value("")
+        self.input_field.set_visibility(Visibility.VISIBLE if submit_input else Visibility.HIDDEN)
         self.set_tracks([Length.cells(1), Length.cells(min(len(choices), 8)), Length.fill(),
-                         Length.cells(int(result_path is not None)), Length.cells(1)])
-        self.hint.set_text("Enter previews · Esc goes back" if result_path else
+                         Length.cells(int(submit_input is not None)), Length.cells(1)])
+        self.hint.set_text("Enter previews · Esc goes back" if submit_input else
                            "Enter selects · Tab to details · Esc goes back")
         if self.tree is not None:
-            self.tree.focus_manager.request_focus(self.result_path if result_path else self.selection, "recovery")
+            self.tree.focus_manager.request_focus(self.input_field if submit_input else self.selection, "recovery")
 
     def show_summary(self):
         snapshot, review = self.snapshot, self.review
@@ -85,6 +89,8 @@ class RecoveryView(Stack):
                                     partial(self._start, self._configure_provider, review, change=True)))
                 if resend_cursor(snapshot):
                     choices.append(("Review provider resend", self._review_resend))
+                if retry_timeout_cursor(snapshot):
+                    choices.append(("Extend HTTP read timeout", self._choose_read_timeout))
                 if snapshot["phase"] == "effects":
                     for effect in snapshot["effects"]:
                         if kind := observation_kind(effect):
@@ -146,8 +152,33 @@ class RecoveryView(Stack):
             ("Authorize resend and resume", partial(self._start, self._resume, review, True, change=True)),
         ], confirming=True)
 
-    async def _authorize(self, review):
-        message = await self.recovery.authorize(review)
+    def _choose_read_timeout(self):
+        details = format_turn_recovery(self.snapshot, surface="picker")
+        self._show(
+            "Extend HTTP read timeout", details, [], confirming=True,
+            submit_input=partial(self._preview_read_timeout, self.review, details),
+            placeholder="Read timeout in seconds",
+        )
+
+    def _preview_read_timeout(self, review, details, value):
+        try:
+            seconds = parse_retry_read_timeout(value)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+            return False
+        self._show(
+            "Review provider resend",
+            f"{details}\n\nThe earlier request may have incurred charges. "
+            "The timeout applies to one resend. Choose Resume saved turn after authorization.",
+            [("Back to recovery", self.show_summary),
+             (f"Authorize resend with {seconds}s read timeout",
+              partial(self._start, self._authorize, review, seconds, change=True))],
+            confirming=True,
+        )
+        return True
+
+    async def _authorize(self, review, http_read_timeout=None):
+        message = await self.recovery.authorize(review, http_read_timeout=http_read_timeout)
         await self._refresh()
         self.hint.set_text(plain_output(message))
 
@@ -165,7 +196,7 @@ class RecoveryView(Stack):
         self._show(
             f"Open observed {kind} result",
             f"{label}\nEnter the path to a UTF-8 JSON file with the outcome you verified.",
-            [], confirming=True, result_path=partial(self._open_result, kind, self.review, effect["sequence"], label),
+            [], confirming=True, submit_input=partial(self._open_result, kind, self.review, effect["sequence"], label),
         )
 
     def _open_result(self, kind, review, effect, label, path):

@@ -165,6 +165,122 @@ def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded
     assert all(key.encode() not in log.read_bytes() for key in (rejected, replacement_key))
 
 
+@pytest.mark.parametrize("classic", [False, True], ids=["avui", "classic"])
+def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout(tmp_path, monkeypatch, classic):
+    if not classic:
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    class SlowFeedback(Script):
+        def answer(self, body):
+            feedback = [message for message in body["messages"] if message["role"] == "tool"]
+            if not feedback:
+                return ("read", "read_file_lines", {"path": "fixture.py", "offset": 1, "limit": 1})
+            assert len(feedback) == 1 and "answer = 42" in feedback[0]["content"]
+
+            def after_original_deadline():
+                sleep(1.6)
+                return "The saved file read confirms the answer."
+
+            return after_original_deadline
+
+    with replacement.serve(script := SlowFeedback()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(
+            profile.read_text().replace("deepseek", "vllm").replace('thinking="disabled"',
+                'timeout=1\ntransport="httpx"\nfallback_context_length=32768')
+            + "stream_tools=true\n",
+        )
+        original = profile.read_bytes()
+        (tmp_path / "fixture.py").write_text("answer = 42\n")
+        command = [str(entry), "--config", str(profile), "run", "--session", "owner",
+                   "--engine", "lite", "--record-turns", "--provider", "vllm", "--model", "qwen4"]
+        if classic:
+            command.append("--no-tui")
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+
+        with Peer(command, env, tmp_path, 22, tmp_path / "owner-retry.log") as peer:
+            peer.terminal(b"wairu [owner]>" if classic else b"Enter sends")
+            peer.send(b"Read fixture.py and report its answer.\r")
+            peer.terminal(b"Check stream progress and the provider instance's timeout.")
+            [stream] = journal.streams(str(tmp_path), "coding")
+            turn = CodingReceipts(journal, str(tmp_path), stream["id"], parent="owner")
+            turn.load()
+            assert turn.provider_retry_eligible and len(turn.results) == 1 and len(script.requests) == 2
+            at = turn.tail
+            if classic:
+                # Exercise the amendment path for an authorization already saved by the owner.
+                peer.send(b"/recovery\r")
+                peer.terminal(f"/retry-provider {at} authorizes".encode())
+                peer.send(f"/retry-provider {at}\r".encode())
+                peer.terminal(b"Resend authorized")
+                turn.load()
+                at = turn.tail
+                peer.send(b"/recovery\r")
+                peer.terminal(f"/retry-provider {at} --retry-read-timeout SECONDS".encode())
+                peer.send(f"/retry-provider {at} --retry-read-timeout 8\r".encode())
+            else:
+                peer.send(b"/recovery pick\r")
+                peer.terminal(b"Extend HTTP read timeout")
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"Read timeout in seconds")
+                peer.send(b"0\r")
+                peer.terminal(b"a positive whole number of seconds")
+                assert len(script.requests) == 2
+                peer.send(b"\x7f8\r")
+                peer.terminal(b"Authorize resend with 8s read timeout")
+                peer.send(b"\x1b[B\r")
+            peer.terminal(b"Read timeout for this resend")
+            assert len(script.requests) == 2 and profile.read_bytes() == original
+            turn.load()
+            assert turn.pending_provider_retry["http_read_timeout"] == 8 and len(turn.provider_retries) == 1
+            if classic:
+                peer.send(b"/quit\r")
+            else:
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"The saved file read confirms the answer.")
+                peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=8) == 0
+
+        if classic:
+            profile.write_bytes(original.replace(b"timeout=1\n", b"timeout=2\n"))
+            with Peer(command, env, tmp_path, 18, tmp_path / "owner-retry-drift.log") as peer:
+                peer.terminal(b"wairu [owner]>")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"contract_changed")
+                assert len(script.requests) == 2
+                peer.send(b"/recovery\r")
+                peer.terminal(b"Restore the recorded values and resume.")
+                turn.load()
+                assert turn.blocked["replay_changes"] == ["providers"]
+                assert turn.pending_provider_retry["http_read_timeout"] == 8
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=8) == 0
+
+            profile.write_bytes(original)
+            with Peer(command, env, tmp_path, 18, tmp_path / "owner-retry-restored.log") as peer:
+                peer.terminal(b"wairu [owner]>")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"The saved file read confirms the answer.")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=8) == 0
+
+    assert len(script.requests) == 3 and script.requests[1] == script.requests[2] and not script.failures
+    turn.load()
+    assert turn.closed and len(turn.results) == 1
+    assert profile.read_bytes() == original
+
+
 @pytest.mark.parametrize(("with_image", "classic"), [(False, False), (True, False), (True, True)],
                          ids=["text", "image", "classic-image"])
 def test_installed_terminal_archives_a_refused_route_and_restores_the_draft(tmp_path, monkeypatch, with_image, classic):

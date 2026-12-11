@@ -4441,11 +4441,12 @@ class CodingReceipts(JournalWriter):
             )
         return None
 
+    @property
+    def allows_owner_retry_timeout(self) -> bool:
+        return self.category == "coding" and not self.budget_id and not self.pool_name
+
     def _supports_retry_timeout(self, value) -> bool:
-        return (
-            self.category == "coding" and not self.interactive and not self.budget_id and not self.pool_name
-            and type(value) is int and 0 < value <= 2**31 - 1
-        )
+        return self.allows_owner_retry_timeout and type(value) is int and 0 < value <= 2**31 - 1
 
     async def authorize_coordinated_provider_retry(
         self, observed_sequence: int, *, http_read_timeout: int | None = None,
@@ -4457,7 +4458,7 @@ class CodingReceipts(JournalWriter):
         self.parent = parent
         if http_read_timeout is not None:
             if not self._supports_retry_timeout(http_read_timeout):
-                raise ValueError("A read-timeout override requires an unguarded headless coding turn and positive seconds")
+                raise ValueError("A read-timeout override requires an unguarded direct coding turn and positive seconds")
             pending = self.pending_provider_retry
             if pending and pending.get("source") is None and observed_sequence == self.tail:
                 if "http_read_timeout" not in pending:

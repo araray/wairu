@@ -2714,7 +2714,15 @@ class REPLSession:
             if not source_approved or not self._matches_recorded_binding(
                 opened.get("managed_source_binding"), managed_source=True, **binding_options,
             ):
-                raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
+                from wairu.sessions.provider_replay import differing_replay_config, replay_change_labels
+
+                detail = "Resume with the original configuration, route and persona"
+                changes = ()
+                if receipts.pending_provider_retry and (attempt := receipts.provider_attempt):
+                    changes = differing_replay_config(attempt.get("replay_parts"), self._llmcore.config)
+                    if labels := replay_change_labels(changes):
+                        detail += f". The authorized resend differs in {labels}."
+                raise UnsettledTurn("contract_changed", detail, replay_changes=changes)
         if instructions := opened.get("workspace_instructions"):
             from wairu.workspace_instructions import instruction_scope
 
