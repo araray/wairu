@@ -153,6 +153,6 @@ async def test_managed_generation_settlement_reopens_the_bound_attempt(tmp_path,
         await guard.finish("third", usage=None, model=None, charge=overage)
         balance = ledger.status(budget)
         assert balance["settled"] == 20_357 and balance["quote_breached"] and balance["available"] == 0
-        with pytest.raises(ValueError, match="insufficient"):
+        with pytest.raises(ValueError, match="earlier charge exceeded its quote"):
             await guard.admit("refused", quote)
     assert len(requests) == 6

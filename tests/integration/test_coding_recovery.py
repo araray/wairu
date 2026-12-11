@@ -5496,7 +5496,11 @@ def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(works
 
 @pytest.mark.parametrize("legacy_feedback", [False, True])
 def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, legacy_feedback):
-    turn = interrupted(workspace, "patch_file", legacy_feedback=legacy_feedback)
+    from wairu.sessions.tool_outcomes import DEFAULT_TOOL_ROUNDS
+
+    # Version 1 used the ordinary Lite default and had no saved round-limit field.
+    launch_options = ("--max-tool-rounds", str(DEFAULT_TOOL_ROUNDS)) if legacy_feedback else ()
+    turn = interrupted(workspace, "patch_file", legacy_feedback=legacy_feedback, launch_options=launch_options)
     assert turn.status()["calls"][-1]["state"] == "started"
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert not (workspace / "checks").exists()
