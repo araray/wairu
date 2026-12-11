@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import socket
 import subprocess
 import sys
 from base64 import b64decode
@@ -165,9 +166,13 @@ def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded
     assert all(key.encode() not in log.read_bytes() for key in (rejected, replacement_key))
 
 
-@pytest.mark.parametrize("classic", [False, True], ids=["avui", "classic"])
-def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout(tmp_path, monkeypatch, classic):
-    if not classic:
+@pytest.mark.parametrize("surface", [
+    "avui", "classic",
+    pytest.param("attached", marks=pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")),
+])
+def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout(tmp_path, monkeypatch, surface):
+    classic = surface != "avui"
+    if surface != "classic":
         pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -216,7 +221,45 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
             turn.load()
             assert turn.provider_retry_eligible and len(turn.results) == 1 and len(script.requests) == 2
             at = turn.tail
-            if classic:
+            if surface == "attached":
+                from tests.integration.test_companion_socket import local_host
+
+                socket_dir = tmp_path / "companion"
+                socket_dir.mkdir(mode=0o700)
+                endpoint = socket_dir / "host.sock"
+                host = [str(entry), "--config", str(profile), "host"]
+                attach = [str(entry), "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation"]
+                with local_host(tmp_path, env["HOME"], endpoint, command=host, env=env):
+                    with Peer(attach, env, tmp_path, 30, tmp_path / "attached-retry.log") as companion:
+                        companion.terminal(b"watching conversation")
+                        companion.send(b"/recovery\r")
+                        companion.terminal(f"/retry-provider {at} authorizes".encode())
+                        companion.send(f"/retry-provider {at}\r".encode())
+                        companion.terminal(b"Resend authorized")
+                        turn.load()
+                        authorization = turn.pending_provider_retry["sequence"]
+                        at = turn.tail
+                        attempt = f"/retry-provider {at} --retry-read-timeout"
+                        companion.send(b"/recovery\r")
+                        companion.terminal(f"{attempt} SECONDS".encode())
+                        companion.send(f"{attempt} 0\r".encode())
+                        companion.terminal(b"a positive whole number of seconds")
+                        assert len(script.requests) == 2
+                        companion.send(f"{attempt} 8\r".encode())
+                        companion.terminal(b"8s read timeout")
+                        turn.load()
+                        assert turn.pending_provider_retry["sequence"] == authorization
+                        updated_at = turn.tail
+                        companion.send(f"{attempt} 9\r".encode())
+                        companion.terminal(b"already has a different read timeout")
+                        companion.send(f"{attempt} 8\r".encode())
+                        companion.terminal(b"8s read timeout")
+                        turn.load()
+                        assert turn.tail == updated_at and len(script.requests) == 2
+                        companion.send(b"\x11")
+                        assert companion.process.wait(timeout=8) == 0
+                peer.send(b"/recovery\r")
+            elif classic:
                 # Exercise the amendment path for an authorization already saved by the owner.
                 peer.send(b"/recovery\r")
                 peer.terminal(f"/retry-provider {at} authorizes".encode())
@@ -242,7 +285,11 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
             assert len(script.requests) == 2 and profile.read_bytes() == original
             turn.load()
             assert turn.pending_provider_retry["http_read_timeout"] == 8 and len(turn.provider_retries) == 1
-            if classic:
+            if surface == "attached":
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"The saved file read confirms the answer.")
+                peer.send(b"/quit\r")
+            elif classic:
                 peer.send(b"/quit\r")
             else:
                 peer.send(b"\x1b")
@@ -252,7 +299,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                 peer.send(b"/quit --after-turn\r")
             assert peer.process.wait(timeout=8) == 0
 
-        if classic:
+        if surface == "classic":
             profile.write_bytes(original.replace(b"timeout=1\n", b"timeout=2\n"))
             with Peer(command, env, tmp_path, 18, tmp_path / "owner-retry-drift.log") as peer:
                 peer.terminal(b"wairu [owner]>")

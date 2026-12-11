@@ -29,11 +29,12 @@ from wairu.sessions.conversation_goals import format_conversation_goal, format_u
 from wairu.sessions.darwin_activity import format_darwin_receipt
 from wairu.sessions.goal_run_requests import format_goal_run_request, parse_goal_run_control
 from wairu.sessions.journal import JournalConflict
+from wairu.sessions.provider_replay import parse_retry_read_timeout
 from wairu.sessions.required_check import required_check_failed
 from wairu.sessions.tool_outcomes import recorded_reply_notices, shell_exit_label
 from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
 from wairu.sessions.turn_cancellation import describe_cancellation
-from wairu.sessions.turn_recovery import format_turn_recovery, resend_cursor
+from wairu.sessions.turn_recovery import format_turn_recovery, resend_cursor, retry_timeout_cursor
 from wairu.sessions.turn_steering import describe_steering
 from wairu.sessions.user_questions import (
     FORM_COMMANDS,
@@ -563,9 +564,11 @@ class TurnObserver:
             elif command == "/recovery" and not rest:
                 await self._review_provider_recovery()
             elif command == "/retry-provider":
-                if len(rest) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", rest[0]):
-                    raise ValueError("Use /retry-provider CURSOR from /recovery")
-                await self._authorize_provider_retry(int(rest[0]))
+                if (len(rest) not in (1, 3) or not re.fullmatch(r"[1-9][0-9]{0,18}", rest[0])
+                        or (len(rest) == 3 and rest[1] != "--retry-read-timeout")):
+                    raise ValueError("Use /retry-provider CURSOR [--retry-read-timeout SECONDS] from /recovery")
+                seconds = parse_retry_read_timeout(rest[2]) if len(rest) == 3 else None
+                await self._authorize_provider_retry(int(rest[0]), http_read_timeout=seconds)
             elif command == "/archive-review" and not rest:
                 await self._review_archive()
             elif command == "/archive":
@@ -1089,21 +1092,26 @@ class TurnObserver:
             self.status.set_text("No pending recorded turn in this conversation")
             return
         can_authorize = "turn.provider_retry.authorize" in client.hello["capabilities"]
-        if can_authorize and (at := resend_cursor(snapshot)):
-            self.provider_retry_review = (turn_id, at)
+        if can_authorize:
+            plain_at = resend_cursor(snapshot)
+            timeout_at = retry_timeout_cursor(snapshot, require_verified_route=False)
+            if plain_at is not None or timeout_at is not None:
+                self.provider_retry_review = (turn_id, plain_at, timeout_at)
         detail = format_turn_recovery(snapshot, surface="observer", can_authorize=can_authorize)
         self.model.append_block(TranscriptRole.SYSTEM, detail, int(datetime.now().timestamp() * 1000))
 
-    async def _authorize_provider_retry(self, at):
+    async def _authorize_provider_retry(self, at, *, http_read_timeout=None):
         client = self._connected("turn.provider_retry.authorize")
-        if not self.provider_retry_review or self.provider_retry_review[1] != at:
+        turn_id, plain_at, timeout_at = self.provider_retry_review or (None, None, None)
+        if at != (timeout_at if http_read_timeout is not None else plain_at):
             raise ValueError("Use /recovery to inspect the exact resend cursor first")
-        turn_id, _ = self.provider_retry_review
         try:
-            receipt = await client.authorize_provider_retry(turn_id, at=at)
+            receipt = await client.authorize_provider_retry(turn_id, at=at, http_read_timeout=http_read_timeout)
         except OSError as exc:
             raise ValueError("Reply unavailable. Repeat the same /retry-provider command after reconnecting") from exc
-        self.status.set_text(f"Resend authorized · journal #{receipt['sequence']} · resume from the owner client")
+        timeout = receipt.get("http_read_timeout")
+        limit = f" · {timeout}s read timeout" if timeout is not None else ""
+        self.status.set_text(f"Resend authorized · journal #{receipt['sequence']}{limit} · resume from the owner client")
 
     async def _review_archive(self):
         client = self._connected("turn.archive.inspect")

@@ -291,11 +291,14 @@ def resend_cursor(snapshot):
     return None
 
 
-def retry_timeout_cursor(snapshot):
+def retry_timeout_cursor(snapshot, *, require_verified_route=True):
+    """Return the review cursor for a timeout amendment or authorization."""
+    eligible = (snapshot.get("read_timeout_override") if require_verified_route else
+                (snapshot.get("recovery") or {}).get("read_timeout_eligible"))
     if (snapshot.get("phase") == "provider" and not snapshot.get("coordinator_active")
             and not any(snapshot.get(key) for key in (
                 "saved_reply", "openrouter_native_reply", "credential_required", "credential_rejected",
-            )) and snapshot.get("read_timeout_override") is True):
+            )) and eligible is True):
         return snapshot["through_seq"]
     return None
 
@@ -588,11 +591,13 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         lines.append(f"{command} {action}. The earlier request may have incurred charges.")
         if surface == "owner":
             lines.append("Add --resume to reopen the turn after authorization.")
-    if surface == "owner" and can_authorize and retry_timeout_cursor(snapshot):
-        lines.append(f"/retry-provider {at} --retry-read-timeout SECONDS sets the timeout for this resend.")
-    if (surface == "acp" and can_authorize and phase == "provider" and not live
-            and (snapshot.get("recovery") or {}).get("read_timeout_eligible")):
-        lines.append(f"On a supported direct route, use `retry-provider {ident} {at} --retry-read-timeout SECONDS`.")
+    if can_authorize and surface in {"owner", "observer", "acp"}:
+        timeout_at = retry_timeout_cursor(snapshot, require_verified_route=surface == "owner")
+        if timeout_at is not None and surface == "acp":
+            lines.append(f"On a supported direct route, use `retry-provider {ident} {timeout_at} --retry-read-timeout SECONDS`.")
+        elif timeout_at is not None:
+            condition = "On a supported direct route, " if surface == "observer" else ""
+            lines.append(f"{condition}/retry-provider {timeout_at} --retry-read-timeout SECONDS sets the timeout for this resend.")
     if live:
         lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
     if surface == "picker" or phase in {"closed", "archived"}:

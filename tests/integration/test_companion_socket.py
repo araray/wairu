@@ -28,10 +28,11 @@ COMMAND = (sys.executable, "-c", "from wairu.cli.main import main; main()", "hos
 
 
 @contextmanager
-def local_host(workspace, home, endpoint, *flags, command=COMMAND):
+def local_host(workspace, home, endpoint, *flags, command=COMMAND, env=None):
     with subprocess.Popen(
         [*command, "--socket", str(endpoint), *flags], cwd=workspace,
-        env={**os.environ, "HOME": str(home)}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        env={**(os.environ if env is None else env), "HOME": str(home)},
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     ) as process:
         try:
             yield process
