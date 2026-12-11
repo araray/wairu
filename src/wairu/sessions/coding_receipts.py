@@ -182,6 +182,7 @@ from wairu.sessions.tool_outcomes import (
     CAPTURED_TEST_COUNTS_POLICIES,
     COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
+    EXTENDED_TEST_RUNNERS_POLICY,
     PYTEST_FAILURE_DETAILS_POLICIES,
     SOURCE_RANGE_OUTCOME_POLICIES,
     VERIFIER_ONLY_SHELL_POLICIES,
@@ -2834,7 +2835,10 @@ class CodingReceipts(JournalWriter):
                     or result.get("tool_name") != "run_command" or result.get("success") is not True
                     or ("shell_completion" not in body and (not foreground_job or payload.get("status") != "exited"))
                     or payload.get("timed_out") is not False
-                    or not valid_captured_test_counts(payload["captured_test_counts"])
+                    or not valid_captured_test_counts(
+                        payload["captured_test_counts"],
+                        extended_runners=self.opened.get("host_tool_validation") == EXTENDED_TEST_RUNNERS_POLICY,
+                    )
                 ):
                     raise ValueError("Captured test counts lack a settled native shell result")
             if (result.get("tool_name") == "run_command" and isinstance(payload := result.get("result"), dict)

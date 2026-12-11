@@ -27,8 +27,20 @@ _NODE_TOTAL = re.compile(
     r"# cancelled (?P<cancelled>[0-9]{1,7})\n# skipped (?P<skipped>[0-9]{1,7})\n"
     r"# todo (?P<todo>[0-9]{1,7})\n# duration_ms [0-9]+(?:\.[0-9]+)?\Z"
 )
-RUNNER_LABELS = {"pytest": "Pytest", "ctest": "CTest", "node_tap": "Node TAP"}
-_AGGREGATE_OUTCOMES = ("total", "passed", "failed", "cancelled", "skipped", "todo")
+_CARGO_SUMMARY = re.compile(
+    r"(?m)^test result: (?P<verdict>ok|FAILED)\. (?P<passed>[0-9]{1,7}) passed; "
+    r"(?P<failed>[0-9]{1,7}) failed; (?P<skipped>[0-9]{1,7}) ignored; "
+    r"(?P<measured>[0-9]{1,7}) measured; [0-9]{1,7} filtered out; finished in [0-9]+(?:\.[0-9]+)?s[ \t]*$"
+)
+_CARGO_FAILURE_TRAILER = re.compile(r"error: test failed, to rerun pass .+")
+_GO_PACKAGE = re.compile(
+    r"(?m)^(?P<outcome>ok|FAIL|\?)[ \t]+(?P<package>[A-Za-z0-9_./~+-]+)\t+"
+    r"(?P<detail>[0-9]+(?:\.[0-9]+)?s|\(cached\)|\[(?:build failed|setup failed|no test files)\])"
+    r"(?:\tcoverage: [0-9]+(?:\.[0-9]+)?% of statements)?[ \t]*$"
+)
+RUNNER_LABELS = {"pytest": "Pytest", "ctest": "CTest", "node_tap": "Node TAP", "cargo": "Cargo", "go_test": "Go test"}
+_ADDED_RUNNERS = {"cargo", "go_test"}
+_AGGREGATE_OUTCOMES = ("total", "passed", "failed", "cancelled", "skipped", "todo", "measured")
 _TAIL_PIPE = re.compile(r"(.+?)(?: +2>&1)? *\| *tail(?: +(?:-([0-9]{1,4})|-n +([0-9]{1,4})))? *\Z")
 _SHELL_EXPANSION = re.compile(r"[\x00-\x1f\x7f$`;&|<>(){}*?\[\]~#\\]")
 _PYTHON = re.compile(r"python(?:3(?:\.[0-9]+)?)?\Z")
@@ -61,6 +73,41 @@ def node_tap_summary_counts(tail: str) -> dict[str, int]:
     return counts
 
 
+def cargo_summary_counts(tail: str) -> dict[str, int]:
+    counts = dict.fromkeys(("passed", "failed", "skipped", "measured"), 0)
+    suites = list(_CARGO_SUMMARY.finditer(tail))
+    if not suites:
+        return {}
+    trailer = tail[suites[-1].end():].strip()
+    if trailer and not _CARGO_FAILURE_TRAILER.fullmatch(trailer):
+        return {}
+    for summary in suites:
+        if (summary["verdict"] == "FAILED") != (int(summary["failed"]) > 0):
+            return {}
+        for name in counts:
+            counts[name] += int(summary[name])
+    total = sum(counts.values())
+    return {"total": total, **counts} if total <= 9_999_999 else {}
+
+
+def go_test_summary_counts(tail: str) -> dict[str, int]:
+    packages = list(_GO_PACKAGE.finditer(tail))
+    if not packages or len({row["package"] for row in packages}) != len(packages):
+        return {}
+    trailer = tail[packages[-1].end():].strip()
+    counts = {"total": len(packages), "passed": 0, "failed": 0, "skipped": 0}
+    labels = {"ok": "passed", "FAIL": "failed", "?": "skipped"}
+    for row in packages:
+        if (row["outcome"] == "?") != (row["detail"] == "[no test files]"):
+            return {}
+        if row["outcome"] != "FAIL" and row["detail"] in ("[build failed]", "[setup failed]"):
+            return {}
+        counts[labels[row["outcome"]]] += 1
+    if trailer not in ("", "FAIL") or (trailer == "FAIL" and not counts["failed"]):
+        return {}
+    return counts
+
+
 def test_tail_text(data: bytes | bytearray, offset: int) -> str:
     # A retained suffix may start inside a line, including inside a number.
     if offset:
@@ -88,27 +135,33 @@ class CapturedTestTails:
         }
 
 
-def _summary_counts(payload: dict) -> dict:
+def _summary_counts(payload: dict, *, extended_runners: bool) -> dict:
     tails = {
         stream: _ANSI.sub("", text[-_TAIL_CHARS:]).replace("\r\n", "\n").rstrip()
         for stream in ("stdout", "stderr") if isinstance(text := payload.get(stream), str)
     }
     summaries = {}
-    for runner, summarize in (
-        ("pytest", pytest_summary_counts), ("ctest", ctest_summary_counts), ("node_tap", node_tap_summary_counts),
-    ):
+    summarizers = [("pytest", pytest_summary_counts), ("ctest", ctest_summary_counts),
+                   ("node_tap", node_tap_summary_counts)]
+    if extended_runners:
+        summarizers.extend((("cargo", cargo_summary_counts), ("go_test", go_test_summary_counts)))
+    for runner, summarize in summarizers:
         if streams := {stream: counts for stream, tail in tails.items() if (counts := summarize(tail))}:
             summaries[runner] = streams
     return summaries
 
 
-def retain_test_observations(payload: dict, captured: dict, *, capture_pytest_failures: bool = False) -> dict:
+def retain_test_observations(
+    payload: dict, captured: dict, *, capture_pytest_failures: bool = False, extended_runners: bool = False,
+) -> dict:
     """Retain counts missing from the preview and bounded failure identities."""
     if payload.get("timed_out"):
         return payload
     output = {**payload, **captured}
     evidence = {}
-    if captured and (counts := _summary_counts(output)) != _summary_counts(payload):
+    if captured and (counts := _summary_counts(output, extended_runners=extended_runners)) != _summary_counts(
+        payload, extended_runners=extended_runners,
+    ):
         evidence[CAPTURED_TEST_COUNTS] = counts
     if capture_pytest_failures and payload.get("returncode") in (1, 2):
         if details := captured_pytest_failure_details(output):
@@ -116,12 +169,15 @@ def retain_test_observations(payload: dict, captured: dict, *, capture_pytest_fa
     return {**payload, **evidence} if evidence else payload
 
 
-def valid_captured_test_counts(summaries) -> bool:
+def valid_captured_test_counts(summaries, *, extended_runners: bool = True) -> bool:
     outcomes = {
         "pytest": PYTEST_SUMMARY_OUTCOMES,
         "ctest": {"total", "passed", "failed"},
         "node_tap": {"total", "passed", "failed", "cancelled", "skipped", "todo"},
     }
+    if extended_runners:
+        outcomes.update(cargo={"total", "passed", "failed", "skipped", "measured"},
+                        go_test={"total", "passed", "failed", "skipped"})
     if not isinstance(summaries, dict) or not summaries.keys() <= outcomes.keys():
         return False
     for runner, streams in summaries.items():
@@ -140,15 +196,17 @@ def valid_captured_test_counts(summaries) -> bool:
     return True
 
 
-def observed_test_output(tool: str, execution: dict) -> dict:
+def observed_test_output(tool: str, execution: dict, *, extended_runners: bool = True) -> dict:
     if not (shell := shell_exit_details(tool, execution)) or shell["timed_out"]:
         return {}
     payload = execution["result"]
     summaries = payload.get(CAPTURED_TEST_COUNTS)
     if summaries is None or not valid_captured_test_counts(summaries):
-        summaries = _summary_counts(payload)
+        summaries = _summary_counts(payload, extended_runners=extended_runners)
     report = {}
     for runner, streams in summaries.items():
+        if not extended_runners and runner in _ADDED_RUNNERS:
+            continue
         conflict = shell["exit_code"] == 0 and any(
             counts.get("failed") or counts.get("error") or counts.get("cancelled") for counts in streams.values()
         )
@@ -184,6 +242,8 @@ def _test_runner(words: list[str]) -> str | None:
                 return "pytest" if words[index:index + 2] == ["-m", "pytest"] else None
     if program in ("node", "nodejs") and "--test" in words[1:]:
         return "node_tap"
+    if words[1:2] == ["test"]:
+        return {"go": "go_test", "cargo": "cargo"}.get(program)
     return None
 
 
@@ -209,11 +269,13 @@ def _direct_test_retry(arguments: dict, conflicts: list[str]) -> dict | None:
     return {**arguments, "command": prefix + shlex.join(words), "output_tail_lines": min(lines, preview or lines)}
 
 
-def annotate_shell_test_result(payload: dict, *, arguments: dict | None = None) -> dict:
+def annotate_shell_test_result(
+    payload: dict, *, arguments: dict | None = None, extended_runners: bool = True,
+) -> dict:
     """Retain the tool's exit and record any conflicting visible test summary."""
     if type(payload.get("returncode")) is not int or payload["returncode"] != 0 or payload.get("timed_out"):
         return payload
-    report = observed_test_output("run_command", {"success": True, "result": payload})
+    report = observed_test_output("run_command", {"success": True, "result": payload}, extended_runners=extended_runners)
     if conflicts := conflicting_test_summaries(report):
         retry = _direct_test_retry(arguments, conflicts) if arguments is not None else None
         return {**payload, "test_summary_conflicts": conflicts, **({"test_retry_arguments": retry} if retry else {})}
@@ -246,7 +308,8 @@ def format_test_output_rows(report: dict, *, include_conflicts: bool = True) -> 
                 f"{counts[outcome]:,} {outcome}" for outcome in _AGGREGATE_OUTCOMES
                 if outcome in counts and (counts[outcome] or outcome in {"total", "passed"})
             ]
-            lines.append(f"{label} summary in {stream} · " + " · ".join(fields))
+            scope = "package summary" if runner == "go_test" else "summary"
+            lines.append(f"{label} {scope} in {stream} · " + " · ".join(fields))
         if include_conflicts and evidence["shell_exit_conflict"]:
             lines.append(f"{label} reported unsuccessful tests with shell exit 0.")
     return lines

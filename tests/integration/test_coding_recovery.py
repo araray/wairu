@@ -1445,13 +1445,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "inconsistent": ("1 failed in", "Pytest"),
                     "ctest-inconsistent": ("1 tests failed out of 1", "CTest"),
                     "node_tap-inconsistent": ("# fail 1", "Node TAP"),
+                    "cargo-inconsistent": ("test result: FAILED.", "Cargo"),
+                    "go_test-inconsistent": ("0.004s", "Go test"),
                 }
                 if finish_case in conflicts:
                     literal, runner = conflicts[finish_case]
                     assert tools and (literal in last.content) is not clipped_test
                     if clipped_test:
                         assert f"The retained {runner} output reports unsuccessful tests." in last.content
-                        assert f"{runner} summary in stdout · 1 total · 0 passed · 1 failed" in last.content
+                        scope = "package summary" if runner == "Go test" else "summary"
+                        assert f"{runner} {scope} in stdout · 1 total · 0 passed · 1 failed" in last.content
                     assert f"{runner} reported failures with shell exit 0" in context[-1].content
                     return {"message": {"role": "assistant", "content": "The required check remains incomplete."}}
                 if finish_case:
@@ -3867,6 +3870,7 @@ def test_ordinary_shell_test_feedback_survives_resume(workspace, case):
 @pytest.mark.parametrize(("runner", "preview"), [
     ("ctest", "full"), ("node_tap", "full"), ("legacy-ctest", "full"),
     ("ctest", "direct"), ("ctest", "supervised"), ("node_tap", "supervised"),
+    ("cargo", "direct"), ("go_test", "supervised"),
 ])
 def test_required_check_keeps_native_test_failures_after_process_loss(workspace, runner, preview):
     from benchmarks.chess_observations import report_trial
@@ -3874,6 +3878,7 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
 
     legacy = runner == "legacy-ctest"
     runner = runner.removeprefix("legacy-")
+    terminal_output = None
     if runner == "ctest":
         executable = shutil.which("ctest", path=os.defpath) or shutil.which("ctest")
         if not executable:
@@ -3883,7 +3888,7 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
         )
         argv = [executable, "--output-on-failure"]
         failing_exit = 8
-    else:
+    elif runner == "node_tap":
         executable = shutil.which("node")
         if not executable or int(subprocess.check_output([executable, "--version"], text=True).split(".")[0][1:]) < 18:
             pytest.skip("Node with the TAP test reporter is unavailable")
@@ -3893,8 +3898,18 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
         )
         argv = [executable, "--test", "--test-reporter=tap", "chess.test.cjs"]
         failing_exit = 1
+    elif runner == "cargo":
+        terminal_output = (
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; "
+            "0 filtered out; finished in 0.00s\nerror: test failed, to rerun pass `--lib`"
+        )
+    else:
+        terminal_output = "FAIL\texample.org/fixture\t0.004s\nFAIL"
     with (workspace / "verify.py").open("a") as script:
-        script.write(f"import subprocess, sys\nsys.stdout.flush()\nassert subprocess.run({argv!r}).returncode == {failing_exit}\n")
+        if terminal_output is None:
+            script.write(f"import subprocess, sys\nsys.stdout.flush()\nassert subprocess.run({argv!r}).returncode == {failing_exit}\n")
+        else:
+            script.write(f"print({terminal_output!r})\n")
     with (workspace / "fixture.toml").open("a") as profile:
         if preview == "supervised":
             profile.write("managed_foreground=true\n")
@@ -3919,7 +3934,7 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
         payload = saved["result"]
         assert ("job_id" in payload) == (preview == "supervised")
         assert payload["captured_test_counts"][runner]["stdout"]["failed"] == 1
-        assert not any(text in payload["stdout"] for text in ("tests failed out of", "# fail "))
+        assert not any(text in payload["stdout"] for text in ("tests failed out of", "# fail ", "test result:", "0.004s"))
         for record in saved["output_artifacts"].values():
             (turn.output_directory / f"{record['artifact_id']}.bin").unlink()
     (workspace / "legacy-test-summaries").unlink(missing_ok=True)

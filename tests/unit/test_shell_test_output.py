@@ -1,6 +1,9 @@
 import pytest
 
-from wairu.sessions.test_output import annotate_shell_test_result, format_test_output_rows, observed_test_output
+from wairu.sessions.test_output import (
+    annotate_shell_test_result, format_test_output_rows, observed_test_output, retain_test_observations,
+    valid_captured_test_counts,
+)
 from wairu.sessions.tool_dispatch import format_tool_result_content
 from wairu.sessions.tool_outcomes import shell_activity_details, successful_shell_feedback
 from wairu.tui.tool_activity import tool_activity_label
@@ -27,13 +30,19 @@ TAP = """\
 # duration_ms 78.965728
 """
 
+CARGO = "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+GO = "ok  \texample.org/project/lib\t(cached)\nFAIL\texample.org/project/cmd\t0.004s\nFAIL"
+
 
 def shell(stdout, *, stderr="", exit_code=0, timed_out=False):
     return {"success": True, "result": {"returncode": exit_code, "stdout": stdout,
                                        "stderr": stderr, "timed_out": timed_out}}
 
 
-@pytest.mark.parametrize("runner,output,label", [("ctest", CTEST, "CTest"), ("node_tap", TAP, "Node TAP")])
+@pytest.mark.parametrize("runner,output,label", [
+    ("ctest", CTEST, "CTest"), ("node_tap", TAP, "Node TAP"), ("cargo", CARGO, "Cargo"),
+    ("go_test", GO, "Go test"),
+])
 def test_records_native_summary_alongside_the_actual_shell_exit(runner, output, label):
     evidence = observed_test_output("run_command", shell("unrelated stdout", stderr=output.replace("\n", "\r\n")))
     verdict = evidence["test_output"][runner]
@@ -56,6 +65,10 @@ def test_records_native_summary_alongside_the_actual_shell_exit(runner, output, 
     TAP.replace("# tests 2", "# tests 3"),
     TAP.removeprefix("1..2\n"),
     TAP + "unrelated output\n",
+    CARGO.replace("FAILED", "ok"),
+    CARGO + "\nother command is still running",
+    GO.replace("0.004s", "partial"),
+    GO.replace("project/lib", "project/cmd"),
 ])
 def test_incomplete_or_inconsistent_terminal_summaries_supply_no_counts(output):
     assert not observed_test_output("run_command", shell(output))
@@ -68,10 +81,25 @@ def test_passing_native_summary_supplies_counts_without_a_conflict():
     assert verdict["shell_exit_conflict"] is False
 
 
+@pytest.mark.parametrize(("runner", "output"), [("cargo", CARGO), ("go_test", GO)])
+def test_new_runners_survive_a_clipped_preview_and_can_be_excluded_on_replay(runner, output):
+    preview = shell("shortened output")["result"]
+    payload = retain_test_observations(preview, {"stdout": output}, extended_runners=True)
+    assert payload["captured_test_counts"][runner]["stdout"]["failed"] == 1
+    assert valid_captured_test_counts(payload["captured_test_counts"])
+    assert not valid_captured_test_counts(payload["captured_test_counts"], extended_runners=False)
+    result = {"success": True, "result": payload}
+    assert observed_test_output("run_command", result)["test_output"][runner]["shell_exit_conflict"]
+    assert not observed_test_output("run_command", result, extended_runners=False)
+    assert annotate_shell_test_result(payload, extended_runners=False) is payload
+
+
 @pytest.mark.parametrize("runner,output,label", [
     ("pytest", "=== 1 failed, 24 passed in 0.50s ===", "Pytest"),
     ("ctest", CTEST, "CTest"),
     ("node_tap", TAP, "Node TAP"),
+    ("cargo", CARGO, "Cargo"),
+    ("go_test", GO, "Go test"),
 ])
 def test_conflicting_shell_feedback_keeps_the_original_exit_and_marks_the_summary(runner, output, label):
     original = shell("build output", stderr=output)["result"]
@@ -100,6 +128,8 @@ def test_conflicting_shell_feedback_keeps_the_original_exit_and_marks_the_summar
     ("python -B -I -m pytest -q | tail -3", "1 failed in 0.50s", "python -B -I -m pytest -q", 3),
     ("ctest --output-on-failure | tail", CTEST, "ctest --output-on-failure", 10),
     ("node --test --test-reporter=tap | tail -n 11", TAP, "node --test --test-reporter=tap", 11),
+    ("cargo test --offline 2>&1 | tail -3", CARGO, "cargo test --offline", 3),
+    ("go test ./... | tail -8", GO, "go test ./...", 8),
 ])
 def test_test_retry_uses_the_runner_and_native_output_limit(command, output, expected, lines):
     arguments = {"command": command, "timeout": 30}

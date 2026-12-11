@@ -5189,8 +5189,8 @@ An exit of 0 with failed or errored tests is flagged in the text and in
 `pytest_output.shell_exit_conflict` in the JSON. Use the receipt's
 `--output` option to inspect the saved output.
 
-New recorded Lite turns also recognize CTest and Node TAP summaries in
-the final 32 KiB of each native shell pipe. A short `output_tail_lines`
+New recorded Lite turns also recognize CTest, Node TAP, Cargo libtest, and
+plain-text Go package summaries in the final 32 KiB of each native shell pipe. A short `output_tail_lines`
 preview can omit the summary while Wairu keeps its counts and flags an
 exit of 0 with failed tests. The original verification verdict survives
 a restart or removal of the output artifact.
@@ -13238,7 +13238,8 @@ wairu -p "Fix the failing tests" --allowed-tools run_command \
 
 The check passes when the latest exact invocation has a recorded local shell
 exit of zero and any later effects are verified local reads. If retained
-output shows failures in a terminal pytest, CTest or Node TAP summary
+output shows failures in a terminal pytest, CTest, Node TAP, Cargo libtest,
+or plain-text Go package summary
 alongside exit zero, new turns record an `inconsistent` check. A Node TAP
 cancellation also leaves verification incomplete. The shell receipt keeps
 its actual exit code. JSONL and tool inspection show the observed runner

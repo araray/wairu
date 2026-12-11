@@ -62,6 +62,13 @@ _BEFORE_COMPLETION_EVIDENCE_VERSIONS = frozenset(
     for policy in (*_TEST_SUMMARIES_EVIDENCE_VERSIONS, *_REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS,
                    *_OPTIONAL_PREVIEW_EVIDENCE_VERSIONS)
 )
+# Pin the new runner interpretation without changing any admitted verifier.
+_EXTENDED_RUNNERS_OFFSET = 256
+_EXTENDED_RUNNER_POLICIES = frozenset(
+    policy + _EXTENDED_RUNNERS_OFFSET
+    for policy in (*_TEST_SUMMARIES_EVIDENCE_VERSIONS, *_REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS,
+                   *_OPTIONAL_PREVIEW_EVIDENCE_VERSIONS, *_BEFORE_COMPLETION_EVIDENCE_VERSIONS)
+)
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
@@ -185,13 +192,18 @@ def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeou
             policy += OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
     if before_completion:
         policy += BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
-    return policy
+    return policy + _EXTENDED_RUNNERS_OFFSET
+
+
+def _previous_runner_policy(policy):
+    return policy - _EXTENDED_RUNNERS_OFFSET if policy in _EXTENDED_RUNNER_POLICIES else policy
 
 
 def base_check_evidence_policy(opening: dict) -> int | None:
     policy = opening.get("required_check_evidence")
     if type(policy) is not int:
         return None
+    policy = _previous_runner_policy(policy)
     if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
         policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
     if policy in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS:
@@ -205,6 +217,7 @@ def valid_required_check_evidence(opening: dict) -> bool:
     raw = opening.get("required_check_evidence")
     if type(raw) is not int:
         return False
+    raw = _previous_runner_policy(raw)
     if raw in _BEFORE_COMPLETION_EVIDENCE_VERSIONS and (
         opening.get("version") not in HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS
         or opening.get("finish_after_check") is not True
@@ -237,7 +250,7 @@ def valid_required_check_evidence(opening: dict) -> bool:
 
 def before_completion_check_opening(opening: dict) -> bool:
     """Whether this opening admits the one opportunistic pre-completion check."""
-    return opening.get("required_check_evidence") in _BEFORE_COMPLETION_EVIDENCE_VERSIONS
+    return _previous_runner_policy(opening.get("required_check_evidence")) in _BEFORE_COMPLETION_EVIDENCE_VERSIONS
 
 
 def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
@@ -625,7 +638,9 @@ def smoke_check_report(turn, step: int | None, command: str) -> dict:
     return {**report, **_shell_check_result(turn, step, key, detect_stale=False)}
 
 
-def settled_shell_verdict(result: dict, *, summaries: Literal["all", "pytest", "none"] = "all") -> dict:
+def settled_shell_verdict(
+    result: dict, *, summaries: Literal["all", "pytest", "none"] = "all", extended_runners: bool = False,
+) -> dict:
     """Interpret a trusted local exit and its observed test summaries."""
     from wairu.sessions.pytest_output import observed_pytest_output
     from wairu.sessions.test_output import conflicting_test_summaries, observed_test_output
@@ -639,7 +654,7 @@ def settled_shell_verdict(result: dict, *, summaries: Literal["all", "pytest", "
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
         if summaries == "all":
-            evidence = observed_test_output("run_command", result)
+            evidence = observed_test_output("run_command", result, extended_runners=extended_runners)
             if conflicts := conflicting_test_summaries(evidence):
                 return {**report, "status": "inconsistent", "test_summary_conflicts": conflicts}
         elif summaries == "pytest" and observed_pytest_output(
@@ -659,7 +674,8 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         return report
 
     sequence = turn.result_sequences[key]
-    policy = turn.opened.get("required_check_evidence")
+    raw_policy = turn.opened.get("required_check_evidence")
+    policy = _previous_runner_policy(raw_policy)
     if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
         policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
     if (policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS or policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS
@@ -667,7 +683,9 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         summaries = "all"
     else:
         summaries = "pytest" if policy in REQUIRED_CHECK_EVIDENCE_VERSIONS else "none"
-    report.update(result_sequence=sequence, **settled_shell_verdict(saved["result"], summaries=summaries))
+    report.update(result_sequence=sequence, **settled_shell_verdict(
+        saved["result"], summaries=summaries, extended_runners=raw_policy in _EXTENDED_RUNNER_POLICIES,
+    ))
     if report["status"] == "passed" and detect_stale:
         start = {row["path"]: (row["result_sequence"], row["state"])
                  for row in turn.effects.get(key, {}).get("required_edit_inputs", ())}
@@ -890,7 +908,7 @@ def matches_turn_verifier_call(turn, step: int, call) -> bool:
     command = turn.opened.get("required_check")
     if matches_verifier_call(call, command, opening=turn.opened):
         return True
-    policy = turn.opened.get("required_check_evidence")
+    policy = _previous_runner_policy(turn.opened.get("required_check_evidence"))
     if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
         policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
     if policy not in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS:
