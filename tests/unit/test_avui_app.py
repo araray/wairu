@@ -243,8 +243,8 @@ async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path,
             assert saved["error_code"] == "outcome_unknown" and saved["result"] is None
             return
         assert view.selection.activate_cursor()
-        view.result_path.set_value(observed.name)
-        assert view.result_path.submit()
+        view.input_field.set_value(observed.name)
+        assert view.input_field.submit()
         await wait_for(lambda: "Observed verifier failure." in backend.plain_text())
         assert "python check_fixture.py" in backend.plain_text() and not turn.results
         observed.write_text(json.dumps({"returncode": 0, "stdout": "Changed after preview", "stderr": ""}))
