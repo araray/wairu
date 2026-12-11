@@ -1472,6 +1472,8 @@ marker = Path(sys.argv.pop(1))
 original = FileEffectAdmission._start
 
 def hold(self):
+    if sys.stdin.buffer.read(1) != b'1':
+        raise RuntimeError('Expected the watcher to observe the approval before admission')
     original(self)
     marker.touch()
     Event().wait()
@@ -1482,14 +1484,15 @@ app()
     owner = await asyncio.create_subprocess_exec(
         sys.executable, "-c", pause, str(marker), *command[1:], "goal", "run", str(goal["at"]),
         "--session", session, "--rounds", "1", "--route", f"deepseek:{transport.MODEL}", "--budget", budget["budget_id"],
-        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        cwd=workspace, env=env, stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     watcher = await asyncio.create_subprocess_exec(
         *command, "goal", "watch", "--session", session, "--json", cwd=workspace, env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
 
-    async def await_phase(phase, observation, *, running_tool=None):
+    async def await_phase(phase, observation, *, tool_stage=None):
         async with asyncio.timeout(15):
             while line := await watcher.stdout.readline():
                 row = json.loads(line)
@@ -1498,8 +1501,8 @@ app()
                 activity = worker.get("activity", {})
                 if worker.get("observation") != observation or activity.get("phase") != phase:
                     continue
-                if running_tool is None or any(
-                    call["tool"] == running_tool and call["stage"] == "running" for call in activity["pending"]
+                if tool_stage is None or any(
+                    call["tool"] == "patch_file" and call["stage"] == tool_stage for call in activity["pending"]
                 ):
                     return worker
         pytest.fail((await watcher.communicate())[1].decode())
@@ -1513,6 +1516,10 @@ app()
         assert worker["activity"]["prepared_context"]["messages"] > 0
         assert (await await_phase("model_request", "live"))["batch_id"] == worker["batch_id"]
         release.set()
+        approved = await await_phase("tools", "live", tool_stage="approved")
+        assert approved["batch_id"] == worker["batch_id"]
+        owner.stdin.write(b"1")
+        await owner.stdin.drain()
         async with asyncio.timeout(15):
             while not marker.exists():
                 if owner.returncode is not None:
@@ -1526,13 +1533,13 @@ app()
         assert tool["activity"]["phase"] == "tools"
         [call] = tool["activity"]["pending"]
         assert call["tool"] == "patch_file" and call["stage"] == "running"
+        assert call["at"] > approved["activity"]["pending"][0]["at"]
         assert new_text not in json.dumps(tool)
-        # The watcher can already have queued the proposal before admission.
-        assert await await_phase("tools", "live", running_tool="patch_file") == tool
+        assert await await_phase("tools", "live", tool_stage="running") == tool
         owner.kill()
         await asyncio.wait_for(owner.communicate(), timeout=10)
         lost = {**tool, "observation": "last_observed", "goal_coordinator_active": False}
-        assert await await_phase("tools", "last_observed", running_tool="patch_file") == lost
+        assert await await_phase("tools", "last_observed", tool_stage="running") == lost
         interrupted = await asyncio.to_thread(cli, "goal", "status", "--session", session)
         assert interrupted["worker_activity"] == lost and interrupted["at"] == current["at"]
         assert (checkout / "answer.py").read_text() == "value = 1\n"
