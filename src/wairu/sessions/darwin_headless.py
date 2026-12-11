@@ -287,7 +287,7 @@ async def run_headless_darwin_turn(
         if recording is None or not recording.opening.get("verify_after_edits"):
             initial_context = "\n\n".join(filter(None, (initial_context, required_check.guidance())))
 
-    effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = None
+    effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = steering = None
     read_observation = None
     correct_read_prefixes = False
     correct_edit_prefixes = False
@@ -448,6 +448,10 @@ async def run_headless_darwin_turn(
         if observe_resume is not None and (act_resume is not None or decision_resume is not None):
             raise ValueError("Conflicting saved Darwin continuation boundaries.")
         attempts = recording.model_attempts()
+        if recording.opening.get("darwin_steering") == 1:
+            from wairu.sessions.darwin_steering import DarwinSteering
+
+            steering = DarwinSteering(recording)
         if recording.retry_provider_at is not None:
             await recording.checkpoint(session_id=session_id, extra={"authorized_provider_retry": recording.retry_provider_at})
         if required_check is not None:
@@ -573,6 +577,7 @@ async def run_headless_darwin_turn(
         correct_read_prefixes=correct_read_prefixes,
         correct_edit_prefixes=correct_edit_prefixes,
         native_decision_stream_bytes=native_decision_stream_bytes,
+        steering=steering,
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
     )

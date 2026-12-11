@@ -174,6 +174,8 @@ class DarwinRecording:
             editor = interactive and body["version"] in _EDITOR_VERSIONS
             if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
                 raise ValueError("Invalid recorded Darwin editor authority.")
+            if "darwin_steering" in body and (not editor or type(body["darwin_steering"]) is not int or body["darwin_steering"] != 1):
+                raise ValueError("Invalid recorded Darwin steering authority.")
             if body["version"] == DARWIN_EDITOR_READER_VERSION or (
                 body["version"] in (DARWIN_EDITOR_PATCH_VERSION, DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
                 and "editor_reader" in body
@@ -340,12 +342,14 @@ class DarwinRecording:
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,
         }, before_insert=require_idle if self.writer.category == INTERACTIVE_DARWIN_RECORDING else None)
 
-    async def checkpoint(self, *, session_id: str, extra: dict, tokens_used=0, cost_usd=0.0):
+    async def checkpoint(self, *, session_id: str, extra: dict, tokens_used=0, cost_usd=0.0, before_insert=None):
         if session_id != self.session_id:
             raise ValueError("Darwin checkpoint belongs to another turn.")
-        await self._append("darwin.checkpoint", extra)
+        await self._append("darwin.checkpoint", extra, before_insert=before_insert)
 
     async def complete(self, result: dict):
+        if self.opening.get("darwin_steering") == 1:
+            result = {**result, "darwin_steering": 1}
         await self._append("darwin.completed", result)
 
     async def abandon(self, cursor: str):

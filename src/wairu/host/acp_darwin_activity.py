@@ -15,7 +15,7 @@ CAPABILITY = "wairu.dev/darwinActivity"
 _LOG = logging.getLogger(__name__)
 _MODEL_FIELDS = (
     "phase", "model_call", "attempt_at", "outcome", "elapsed_ns", "prompt_tokens", "completion_tokens",
-    "cached_tokens", "reasoning_tokens", "reported_cost_usd", "cost",
+    "cached_tokens", "reasoning_tokens", "reported_cost_usd", "cost", "steering_count",
 )
 _MODEL_TITLES = {
     "plan": "Planning", "think": "Choosing the next action", "validate": "Validating the action",
@@ -156,6 +156,8 @@ class DarwinEditorActivity:
         detail = f"Attempt {frame['model_call']} · {frame['outcome']}"
         if "completion_tokens" in frame:
             detail += f" · {frame['completion_tokens']:,} output tokens"
+        if "steering_count" in frame:
+            detail += f" · {frame['steering_count']} steering corrections"
         metadata = {"turnId": self.position.turn_id, "sequence": sequence, "type": kind,
                     **{key: frame[key] for key in _MODEL_FIELDS if key in frame}}
         await self.bridge.connection.session_update(self.bridge.session_id, SessionUpdateNotice(

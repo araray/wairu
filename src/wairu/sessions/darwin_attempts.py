@@ -127,7 +127,7 @@ class FlyDarwinAttempts:
     def unmetered(self) -> int:
         return self._snapshot["unmetered"]
 
-    async def begin(self, provider, model, *, instance, phase, trace=None) -> int:
+    async def begin(self, provider, model, *, instance, phase, trace=None, extra=None, before_insert=None) -> int:
         from wairu.sessions.darwin_stream import DarwinStop
 
         async with self._lock:
@@ -140,7 +140,8 @@ class FlyDarwinAttempts:
             })
             row = {"number": number, **fields, "outcome": "started"}
             recent = [*recent, row][-_RECENT_ATTEMPTS:]
-            await self._save({**self._snapshot, "started": number, "unmetered": self.unmetered + 1, "recent": recent})
+            await self._save({**self._snapshot, "started": number, "unmetered": self.unmetered + 1, "recent": recent},
+                             extra=extra, before_insert=before_insert)
             return number
 
     async def finish(self, number, record, *, extra=None):
@@ -158,15 +159,19 @@ class FlyDarwinAttempts:
             snapshot = {**self._snapshot, "unmetered": unmetered, "recent": [*recent[:-1], row]}
             await self._save(snapshot, tokens=tokens, cost=cost or 0.0, extra=extra)
 
-    async def _save(self, snapshot, *, tokens=0, cost=0.0, extra=None):
+    async def _save(self, snapshot, *, tokens=0, cost=0.0, extra=None, before_insert=None):
         from wairu.sessions.darwin_stream import DarwinStop
+        from wairu.sessions.turn_steering import SteeringAdvanced
 
         try:
             await self._manager.checkpoint(
                 session_id=self._identity["session"],
                 extra={**(extra or {}), "execution_engine": self._engine, FLY_ATTEMPTS: snapshot},
                 tokens_used=tokens, cost_usd=cost,
+                **({"before_insert": before_insert} if before_insert is not None else {}),
             )
+        except SteeringAdvanced:
+            raise
         except Exception as exc:
             raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not save the Darwin model attempt checkpoint.") from exc
         self._snapshot = snapshot

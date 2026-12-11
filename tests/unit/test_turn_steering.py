@@ -201,3 +201,57 @@ async def test_malformed_legacy_rows_stay_private_and_never_block_closing(tmp_pa
     )
     turn.load()
     assert turn.status()["closed"] is True
+
+
+async def test_darwin_steering_binds_a_racing_correction_and_fences_old_writers(tmp_path, monkeypatch):
+    from llmcore.models import Message
+
+    from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
+    from wairu.sessions.darwin_recording import DARWIN_EDITOR_VERSION, INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.darwin_steering import STEERING_BINDING, DarwinSteering
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.turn_steering import steering_receipts
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    writer = JournalWriter(journal, workspace, "editor", INTERACTIVE_DARWIN_RECORDING)
+    turn = DarwinRecording(writer)
+    route = FlyDarwinRoute("deepseek", "deepseek-chat", "0" * 64)
+    await turn.open({"prompt": "Start", "editor_buffer_guard": True, "darwin_steering": 1}, route, None,
+                    version=DARWIN_EDITOR_VERSION)
+    commands = uuid4().hex, uuid4().hex
+    queue_steering(journal, workspace, writer.id, commands[0], 1, "First correction.", editor_parent="editor")
+    for kind, body in (("darwin.checkpoint", {FLY_ATTEMPTS: {"recent": [{"phase": "think", "outcome": "started"}]}}),
+                       ("darwin.completed", {"response": "Old owner completion"})):
+        with pytest.raises(sqlite3.IntegrityError, match="compatible owner"):
+            journal.append(stream=writer.id, workspace=workspace, parent=writer.parent, category=writer.category,
+                           expected_tail=1, command=kind, kind=kind, body=body)
+
+    steering = DarwinSteering(turn)
+    select = steering._selection
+    reads = []
+
+    def competing_selection(phase):
+        selected, queued = select(phase)
+        reads.append(selected)
+        if len(reads) == 1:
+            queue_steering(journal, workspace, writer.id, commands[1], 1, "Second correction.", editor_parent="editor")
+        return selected, queued
+
+    monkeypatch.setattr(steering, "_selection", competing_selection)
+    model = turn.model_attempts()
+    original = {"context": [Message(role="user", content="Original task", tokens=3)]}
+    attempt, guided = await steering.begin(model, route.provider, route.model, instance=route.provider,
+                                            phase="think", trace=None, wire=original)
+    assert attempt == model.started == 1 and writer.tail == 2 and len(reads) == 2
+    assert turn.extra[STEERING_BINDING]["commands"] == list(commands)
+    assert guided["context"][0].content.endswith("1. First correction.\n\n2. Second correction.")
+    assert original["context"][0].content == "Original task" and guided["context"][0].tokens is None
+    assert [item["attempt_seq"] for item in steering_receipts(journal, workspace, writer.id)] == [2, 2]
+    await model.finish(attempt, {"phase": "think", "outcome": "completed"})
+    await turn.complete({"response": "Result"})
+    observer = HostService(journal, workspace, read_only=True)
+    assert observer.call("turn.steer.status", {"turn_id": writer.id, "command_id": commands[1]})["state"] == "delivered"
+    with pytest.raises(HostError) as refused:
+        observer.call("turn.steer", {"turn_id": writer.id, "at": writer.tail, "command_id": uuid4().hex, "text": "Late."})
+    assert refused.value.error["code"] == "forbidden"

@@ -18,11 +18,13 @@ from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.darwin_approval import reviewed_arguments
 from wairu.sessions.darwin_dialogue import read_dialogue
 from wairu.sessions.darwin_recording import find_darwin_recording, latest_interactive_darwin
+from wairu.sessions.darwin_steering import DARWIN_STEER_METHOD
 from wairu.sessions.darwin_stream import DarwinStop
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.response_schema import ResponseSchema, response_failure_text
+from wairu.sessions.turn_steering import queue_steering, steering_receipts
 from wairu.sessions.turn_submissions import validate_prompt
 
 
@@ -117,12 +119,31 @@ class DarwinAcp(WairuAcp):
 
     async def initialize(self, protocol_version, client_capabilities=None, **kwargs):
         result = await super().initialize(protocol_version, client_capabilities, **kwargs)
+        result.agent_capabilities.field_meta[DARWIN_STEER_METHOD] = 1
         if client_capabilities and (session := client_capabilities.session) and session.notices is not None:
             version = (client_capabilities.field_meta or {}).get(ACTIVITY_CAPABILITY)
             if type(version) is int and version == 1:
                 self.activity_notices = True
                 result.agent_capabilities.field_meta[ACTIVITY_CAPABILITY] = version
         return result
+
+    async def ext_method(self, method, params):
+        if method != DARWIN_STEER_METHOD:
+            return await super().ext_method(method, params)
+        if not isinstance(params, dict) or set(params) - {"_meta"} != {"sessionId", "turnId", "commandId", "at", "text"}:
+            raise _invalid("Supply sessionId, turnId, commandId, at and text for Darwin steering.")
+        session, turn, at = params["sessionId"], params["turnId"], params["at"]
+        if self.closing or not isinstance(session, str) or session not in self.sessions:
+            raise _invalid("Load the owning Darwin editor session before steering.")
+        if not isinstance(turn, str) or not _TURN_ID.fullmatch(turn) or type(at) is not int or not 1 <= at < 2**63:
+            raise _invalid("Steering requires the full turn ID and a reviewed journal sequence.")
+        if (bridge := self.active.get(session)) and bridge.cancel_id:
+            raise _invalid("The editor is stopping this turn. Refresh /recovery before steering.")
+        try:
+            return await asyncio.to_thread(queue_steering, self.journal, self.workspace, turn, params["commandId"], at,
+                                           params["text"], editor_parent=session)
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
 
     def _require_registered(self, session_id):
         with self.journal.transaction() as db:
@@ -157,6 +178,8 @@ class DarwinAcp(WairuAcp):
             meta = {"wairu.dev/engine": self.engine}
             if turn and turn.pending:
                 meta.update(await self._show_recovery(bridge, turn))
+            elif turn and (steering := await self._steering_receipts(turn)):
+                meta[DARWIN_STEER_METHOD] = steering
             return LoadSessionResponse(field_meta=meta)
         finally:
             self.loading.discard(session_id)
@@ -177,6 +200,8 @@ class DarwinAcp(WairuAcp):
                     continue
                 if kind not in {"turn.opened", "turn.closed"}:
                     continue
+                for entry in row.get("steering", ()):
+                    await bridge.send_steering(row["turn_id"], entry["command_id"], entry["text"])
                 text = row["text"]
                 if len(text.encode()) != row["text_bytes"]:
                     text = await self._full_text(row["turn_id"], row["seq"])
@@ -201,11 +226,21 @@ class DarwinAcp(WairuAcp):
             message += " Send `/resume` to continue from the recorded boundary."
         if turn.pending:
             message += " Send `/archive-review` to inspect closing this turn."
+        if steering := await self._steering_receipts(turn):
+            amounts = Counter(item["state"] for item in steering)
+            message += " Steering · " + " · ".join(f"{count} {state}" for state, count in sorted(amounts.items())) + "."
+            status["steering"] = steering
         await bridge.send_text(message)
         fields = {"wairu.dev/turnId": turn.writer.id, "wairu.dev/darwinRecovery": status}
         if status.get("pending_editor_handoff"):
             fields["wairu.dev/editorHandoff"] = "editor_handoff_pending"
         return fields
+
+    async def _steering_receipts(self, turn):
+        if turn.opening.get("darwin_steering") != 1:
+            return []
+        writer = turn.writer
+        return await asyncio.to_thread(steering_receipts, writer.journal, writer.workspace, writer.id)
 
     def _darwin_coordinator(self, session_id):
         return DarwinVerifierReceipts(session_id, journal=self.journal, workspace=self.workspace).writer
@@ -423,6 +458,16 @@ class DarwinAcp(WairuAcp):
             if turn.completed is not None:
                 result = turn.completed
                 text = result["response"]
+                if steering := await self._steering_receipts(turn):
+                    meta[DARWIN_STEER_METHOD] = steering
+                    tail = turn.writer.tail
+                    page = await asyncio.to_thread(self.host.call, "session.transcript", {
+                        "turn_id": turn.writer.id, "after_seq": tail - 1, "through_seq": tail, "limit": 1,
+                    })
+                    for entry in page["records"][0].get("steering", ()):
+                        await bridge.send_steering(turn.writer.id, entry["command_id"], entry["text"])
+                    if missed := sum(item["state"] != "delivered" for item in steering):
+                        await bridge.send_text(f"{missed} steering correction(s) did not reach a completed model request.")
                 if validation := result.get("response_validation"):
                     meta["wairu.dev/responseValidation"] = validation
                     if reason := validation.get("reason"):

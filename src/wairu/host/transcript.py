@@ -280,10 +280,17 @@ def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_to
         if record is not None:
             if turn is None:
                 record.update(position=position, turn_id=turn_id)
-            if darwin or (turn is None and row["category"] == INTERACTIVE_DARWIN_RECORDING):
+            is_darwin = darwin or (turn is None and row["category"] == INTERACTIVE_DARWIN_RECORDING)
+            if is_darwin:
                 record["engine"] = "darwin"
-            elif record["kind"] == "turn.closed":
-                if steering := delivered_steering(db, workspace, [turn_id]).get(turn_id):
+            if record["kind"] == "turn.closed":
+                if is_darwin:
+                    from wairu.sessions.darwin_steering import delivered_darwin_steering
+
+                    steering = delivered_darwin_steering(db, workspace, turn_id)
+                else:
+                    steering = delivered_steering(db, workspace, [turn_id]).get(turn_id)
+                if steering:
                     record["steering"] = steering
             size = len(json.dumps(record, separators=(",", ":"))) + 1
             if used + size > _PAGE_BUDGET:

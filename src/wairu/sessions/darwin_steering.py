@@ -1,0 +1,187 @@
+"""Bind editor corrections to the Darwin request that first carries them."""
+
+import asyncio
+import json
+from functools import partial
+
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.turn_steering import (
+    MAX_GUIDANCE_BYTES,
+    SteeringAdvanced,
+    _eligible_command_id,
+    bind_steering,
+    has_steering_inbox,
+    with_steering_guidance,
+)
+
+DARWIN_STEER_METHOD = "wairu.dev/darwinSteer"
+DARWIN_TERMINAL = "SELECT 1 FROM events WHERE stream=? AND kind IN ('darwin.completed','darwin.abandoned') LIMIT 1"
+STEERING_BINDING = "darwin_steering_binding"
+STEERING_PLAN = "darwin_steering_plan"
+_GUIDANCE_PHASES = frozenset({"plan", "think", "finalize"})
+
+
+def install_darwin_steering_guard(db):
+    # Earlier code can read the turn, but cannot silently drop accepted corrections.
+    db.execute(f"""
+        CREATE TRIGGER IF NOT EXISTS protect_darwin_steering BEFORE INSERT ON events
+        WHEN ((NEW.kind='darwin.checkpoint'
+          AND json_extract(NEW.body,'$.darwin_model_attempts.recent[#-1].outcome')='started'
+          AND json_extract(NEW.body,'$.darwin_model_attempts.recent[#-1].phase') IN ('plan','think','finalize')
+          AND json_type(NEW.body,'$.darwin_steering_binding') IS NULL)
+          OR (NEW.kind='darwin.completed' AND json_type(NEW.body,'$.darwin_steering') IS NULL))
+          AND EXISTS (SELECT 1 FROM coding_turn_steering m JOIN streams s ON s.id=m.turn_id
+                      WHERE m.turn_id=NEW.stream AND s.workspace=m.workspace AND s.category='darwin-interactive'
+                        AND {_eligible_command_id('m.command_id')})
+        BEGIN SELECT RAISE(ABORT,'Recorded Darwin steering requires a compatible owner'); END
+    """)
+
+
+def _delivered_at(db, row):
+    if row["attempt_seq"] is None:
+        return None
+    delivered = db.execute("""
+        SELECT settled.at FROM events admitted
+        JOIN json_each(admitted.body,'$.darwin_steering_binding.commands') command
+        JOIN events settled ON settled.stream=admitted.stream AND settled.seq>admitted.seq
+        JOIN json_each(settled.body,'$.darwin_model_attempts.recent') result
+        WHERE admitted.stream=? AND admitted.seq>=? AND command.value=?
+          AND json_extract(admitted.body,'$.darwin_steering_binding.attempt')=json_extract(result.value,'$.number')
+          AND json_extract(result.value,'$.outcome')='completed' ORDER BY settled.seq LIMIT 1
+    """, (row["turn_id"], row["attempt_seq"], row["command_id"])).fetchone()
+    return delivered[0] if delivered else None
+
+
+def review_darwin_steering(db, row):
+    attempt = row["attempt_seq"]
+    if _delivered_at(db, row) is not None:
+        state = "delivered"
+    elif db.execute(DARWIN_TERMINAL, (row["turn_id"],)).fetchone():
+        state = "unconfirmed" if attempt is not None else "undelivered"
+    else:
+        state = "admitted" if attempt is not None else "queued"
+    return {field: row[field] for field in ("turn_id", "command_id", "at", "position", "step", "attempt_seq")} | {
+        "state": state,
+    }
+
+
+def delivered_darwin_steering(db, workspace, turn):
+    if not has_steering_inbox(db):
+        return []
+    return [{"command_id": row["command_id"], "text": row["text"], "timestamp": delivered_at}
+            for row in db.execute("""
+        SELECT * FROM coding_turn_steering WHERE workspace=? AND turn_id=? AND attempt_seq IS NOT NULL ORDER BY position
+    """, (workspace, turn)) if (delivered_at := _delivered_at(db, row)) is not None]
+
+
+class DarwinSteering:
+    def __init__(self, recording):
+        self.writer = recording.writer
+        self.retry_at = recording.retry_provider_at
+        self.retry_phase = recording.attempts.get(self.retry_at, {}).get("phase")
+        self.plan = recording.extra.get(STEERING_PLAN)
+
+    @staticmethod
+    def _plan_input(provider, model, wire, state):
+        return contract_digest({"provider": provider.get_name(), "model": model, "iteration": state.iteration_count,
+                                "messages": [message.model_dump(mode="json", include={"role", "content", "metadata"})
+                                             for message in wire["context"]]})
+
+    def replay_plan(self, provider, model, wire, state):
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        plan = self.plan
+        if self.retry_at is None or self.retry_phase == "plan" or plan is None or state is None:
+            return None
+        if (not isinstance(plan, dict) or plan.keys() != {"attempt", "input", "text", "sha256"}
+                or type(plan["attempt"]) is not int or not isinstance(plan["text"], str)
+                or plan["sha256"] != contract_digest(plan["text"])):
+            raise DarwinStop("steering_changed", "The saved Darwin plan failed its integrity check.")
+        if self.retry_at <= plan["attempt"] or plan["input"] != self._plan_input(provider, model, wire, state):
+            return None
+        return {"choices": [{"message": {"content": plan["text"]}, "finish_reason": "stop"}]}
+
+    def record_plan(self, number, provider, model, wire, response, state):
+        from llmcore.agents.cognitive.hosted_replay import _portable_text
+
+        if state is None:
+            return None
+        content = provider.extract_response_content(response)
+        if not content or len(content.encode()) > MAX_GUIDANCE_BYTES:
+            return None
+        plan = _portable_text("cognitive.plan", content, state.goal, False)
+        return {STEERING_PLAN: {"attempt": number, "input": self._plan_input(provider, model, wire, state),
+                                "text": plan, "sha256": contract_digest(plan)}}
+
+    def _selection(self, phase):
+        writer = self.writer
+        with writer.journal.transaction() as db:
+            db.execute("BEGIN")
+            all_rows = db.execute(f"""
+                SELECT command_id,text,attempt_seq FROM coding_turn_steering
+                WHERE workspace=? AND turn_id=? AND {_eligible_command_id()} ORDER BY position
+            """, (writer.workspace, writer.id)).fetchall() if has_steering_inbox(db) else []
+            if self.retry_at is not None:
+                binding = db.execute("""
+                    SELECT json_extract(body,'$.darwin_steering_binding') FROM events WHERE stream=? AND kind='darwin.checkpoint'
+                      AND json_extract(body,'$.darwin_steering_binding.attempt')=?
+                """, (writer.id, self.retry_at)).fetchone()
+                if binding is None:
+                    return [], None
+                saved = json.loads(binding[0])
+                if (not isinstance(saved, dict) or saved.keys() != {"attempt", "phase", "commands", "sha256"}
+                        or not isinstance(saved["commands"], list)):
+                    raise ValueError("The saved Darwin steering binding is invalid.")
+                selected = [{"command_id": item["command_id"], "text": item["text"]} for item in all_rows
+                            if item["command_id"] in saved["commands"]]
+                if (saved["commands"] != [item["command_id"] for item in selected]
+                        or saved["sha256"] != contract_digest(selected) or (selected and saved["phase"] != phase)):
+                    raise ValueError("The original Darwin steering or its request phase changed before retry.")
+                return selected, None
+        queued = [{"command_id": item["command_id"], "text": item["text"]} for item in all_rows if item["attempt_seq"] is None]
+        selected = [{"command_id": item["command_id"], "text": item["text"]} for item in all_rows]
+        return selected, queued
+
+    async def begin(self, checkpoint, provider, model, *, instance, phase, trace, wire):
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        replacement = self.retry_at is not None and phase == self.retry_phase
+        while True:
+            extra = guard = None
+            guided = wire
+            if phase in _GUIDANCE_PHASES:
+                try:
+                    # Rebuilt prerequisite phases cannot consume new guidance or the reviewed retry.
+                    selected, queued = ([], None) if self.retry_at is not None and not replacement else (
+                        await asyncio.to_thread(self._selection, phase)
+                    )
+                    guided = self._guided(wire, selected)
+                except ValueError as exc:
+                    raise DarwinStop("steering_changed", str(exc)) from exc
+                attempt = checkpoint.started + 1
+                extra = {STEERING_BINDING: {"attempt": attempt, "phase": phase, "commands": [item["command_id"] for item in selected],
+                                            "sha256": contract_digest(selected)}}
+                if queued is not None:
+                    guard = partial(bind_steering, receipts=self.writer, step=attempt, selected=queued)
+            try:
+                number = await checkpoint.begin(provider, model, instance=instance, phase=phase, trace=trace,
+                                                extra=extra, before_insert=guard)
+            except SteeringAdvanced:
+                # An inbox submission won the write transaction. Rebuild before dispatch.
+                continue
+            if replacement or self.retry_phase is None:
+                self.retry_at = None
+            return number, guided
+
+    @staticmethod
+    def _guided(wire, selected):
+        if not selected:
+            return wire
+        guidance = with_steering_guidance({}, selected)["request_guidance"]
+        context = list(wire["context"])
+        for index in range(len(context) - 1, -1, -1):
+            message = context[index]
+            if message.role == "user":
+                context[index] = message.model_copy(update={"content": f"{message.content}\n\n{guidance}", "tokens": None})
+                return {**wire, "context": context}
+        raise ValueError("The selected Darwin request has no user message for steering.")

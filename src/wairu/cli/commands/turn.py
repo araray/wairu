@@ -183,6 +183,10 @@ def show_turn(turn_id: str, events: bool = False) -> None:
             else:
                 darwin.load()
                 report = darwin.status()
+                if darwin.opening.get("darwin_steering") == 1:
+                    from wairu.sessions.turn_steering import steering_receipts
+
+                    report.update(darwin_steering=1, steering=steering_receipts(writer.journal, writer.workspace, writer.id))
             typer.echo(json.dumps(report, ensure_ascii=False))
             return
         turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
@@ -232,7 +236,7 @@ def steer(
     at: int = typer.Option(..., "--at", min=1, help="Reviewed journal cursor from turn watch or turn show."),
     command_id: str | None = typer.Option(None, "--command-id", help="Reuse this UUID to retry the same submission."),
 ) -> None:
-    """Queue operator guidance on an opted-in headless turn."""
+    """Queue operator guidance on a supported headless or Darwin editor turn."""
     from wairu.sessions.turn_steering import MAX_STEER_BYTES, queue_steering
 
     try:

@@ -133,6 +133,10 @@ def _receipt(db, row):
         return {field: row[field] for field in ("turn_id", "at", "position", "step", "attempt_seq")} | {
             "command_id": None, "state": "rejected", "reason": "invalid_command_id",
         }
+    if db.execute("SELECT 1 FROM streams WHERE id=? AND category='darwin-interactive'", (row["turn_id"],)).fetchone():
+        from wairu.sessions.darwin_steering import review_darwin_steering
+
+        return review_darwin_steering(db, row)
     if attempt is not None and db.execute(
         "SELECT 1 FROM events WHERE stream=? AND seq>? AND kind IN ('attempt.settled','attempt.reconciled') "
         "AND json_extract(body,'$.step')=? LIMIT 1", (row["turn_id"], attempt, step),
@@ -147,7 +151,7 @@ def _receipt(db, row):
     }
 
 
-def queue_steering(journal, workspace, turn, command, at, text, *, headless=False):
+def queue_steering(journal, workspace, turn, command, at, text, *, headless=False, editor_parent=None):
     validate_steer_text(text)
     if not valid_steering_command_id(command):
         raise ValueError("Invalid steering command ID. Expected 32 lowercase hexadecimal characters.")
@@ -155,16 +159,27 @@ def queue_steering(journal, workspace, turn, command, at, text, *, headless=Fals
     with journal.transaction(write=True) as db:
         install_steering_inbox(db)
         target = db.execute(
-            """SELECT s.tail,json_type(e.body,'$.attached_steering')='true' AS attached,
+            """SELECT s.tail,s.category,s.parent,json_type(e.body,'$.attached_steering')='true' AS attached,
                       json_type(e.body,'$.owner_steering')='true' AS owner,
-                      json_type(e.body,'$.headless_steering')='true' AS headless
+                      json_type(e.body,'$.headless_steering')='true' AS headless,
+                      json_type(e.body,'$.darwin_steering')='integer' AND json_extract(e.body,'$.darwin_steering')=1 AS darwin
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-               WHERE s.workspace=? AND s.id=? AND s.category='coding' AND e.kind='turn.opened'""",
+               WHERE s.workspace=? AND s.id=? AND ((s.category='coding' AND e.kind='turn.opened')
+                   OR (s.category='darwin-interactive' AND e.kind='darwin.opened'))""",
             (workspace, turn),
         ).fetchone()
-        if headless and (target is None or owner or not target["headless"]):
+        darwin = target is not None and target["category"] == "darwin-interactive"
+        if editor_parent is not None and (not darwin or target["parent"] != editor_parent):
+            raise JournalConflict("The recorded turn belongs to another editor session")
+        if darwin:
+            from wairu.sessions.darwin_steering import DARWIN_TERMINAL, install_darwin_steering_guard
+
+            if owner or not target["darwin"]:
+                raise JournalConflict("This Darwin turn does not accept steering at that address")
+            install_darwin_steering_guard(db)
+        elif headless and (target is None or owner or not target["headless"]):
             raise JournalConflict("Start this recorded headless turn with --allow-steering to accept corrections")
-        if not headless and (target is None or not (target["attached"] or (owner and target["owner"]))):
+        elif not headless and (target is None or not (target["attached"] or (owner and target["owner"]))):
             raise JournalConflict("This recorded turn cannot accept owner steering" if owner else
                                   "The recorded owner has not enabled attached steering")
         if prior := _row(db, workspace, turn, command):
@@ -175,10 +190,11 @@ def queue_steering(journal, workspace, turn, command, at, text, *, headless=Fals
         # Only companions need to supply a previously observed journal cursor.
         if owner:
             at = target["tail"]
-        if target["tail"] != at or db.execute(_TERMINAL, (turn,)).fetchone():
+        if target["tail"] != at or db.execute(DARWIN_TERMINAL if darwin else _TERMINAL, (turn,)).fetchone():
             raise JournalConflict("The selected turn ended before steering was queued" if owner else
                                   "Turn changed. Refresh before steering")
-        require_no_cancel(db, workspace, turn, "attempt.started")
+        if not darwin:
+            require_no_cancel(db, workspace, turn, "attempt.started")
         position = db.execute(
             "SELECT coalesce(max(position),0)+1 FROM coding_turn_steering WHERE workspace=? AND turn_id=?",
             (workspace, turn),

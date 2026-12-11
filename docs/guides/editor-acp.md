@@ -91,6 +91,15 @@ coordinator still owns the turn, cancel it or wait and review again.
 In editors that handle slash commands locally, enter `archive-review`
 and `archive TURN_ID SEQUENCE` in the composer.
 
+From a terminal in the same workspace, use `wairu turn show TURN_ID`
+to read the current `through_seq`, then run
+`wairu turn steer TURN_ID --at SEQUENCE "Your correction"`. An ACP
+client can send the same correction while a prompt is running through
+`wairu.dev/darwinSteer`. Wairu applies it at a later model boundary and
+keeps the original review for any pending tool. `/recovery` shows the
+receipt. Set `[wairu.darwin].repl_editor_steering = false` to disable
+steering for new editor turns.
+
 Optional launch flags: `--edit-handoff` (the editor applies and saves
 approved edits; Wairu verifies the saved bytes), `--trace-dir DIR` plus
 `--trace-context`, `--trace-http`, `--trace-http-bodies MINUTES`,

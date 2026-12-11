@@ -5,6 +5,7 @@ from wairu.sessions.darwin_effects import EDITOR_IDEMPOTENT_TOOL
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
+from wairu.sessions.darwin_steering import STEERING_BINDING
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_darwin_turn import DARWIN_SHELL_EXIT, format_darwin_shell_exit
@@ -84,6 +85,8 @@ class DarwinWatch:
             yield {
                 "type": "darwin.model_started" if attempt["outcome"] == "started" else "darwin.model_settled",
                 "model_call": number, "attempt_at": self.recording.attempt_sequences[number],
+                **({"steering_count": len(binding["commands"])} if (binding := body.get(STEERING_BINDING))
+                   and binding["attempt"] == number and binding["commands"] else {}),
                 **{field: attempt[field] for field in fields if field in attempt},
             }
 

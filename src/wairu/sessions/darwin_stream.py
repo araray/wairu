@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
     from wairu.sessions.darwin_read_observation import DarwinReadObservation
+    from wairu.sessions.darwin_steering import DarwinSteering
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.trace import TraceRecorder
@@ -271,6 +272,11 @@ class _MeteredDarwinProvider:
         return getattr(self._provider, name)
 
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
+        steering = self._usage.steering
+        if steering is not None and self._phase == "plan":
+            replay = steering.replay_plan(self._provider, model, kwargs, _workspace_state.get())
+            if replay is not None:
+                return replay
         native_budget = self._usage.native_decision_stream_bytes if (
             self._phase == "think" and kwargs.get("stream", False) is False and kwargs.get("tools")
         ) else None
@@ -284,8 +290,14 @@ class _MeteredDarwinProvider:
         if checkpoint is not None:
             trace = self._usage.trace
             link = trace.darwin_request_link(self._request) if trace is not None and self._request is not None else None
-            number = await checkpoint.begin(self._provider.get_name(), model, instance=self._instance,
-                                            phase=self._phase, **({"trace": link} if link is not None else {}))
+            if steering is not None:
+                number, wire_kwargs = await steering.begin(
+                    checkpoint, self._provider.get_name(), model, instance=self._instance,
+                    phase=self._phase, trace=link, wire=wire_kwargs,
+                )
+            else:
+                number = await checkpoint.begin(self._provider.get_name(), model, instance=self._instance,
+                                                phase=self._phase, **({"trace": link} if link is not None else {}))
         started = monotonic_ns()
         response = None
         failure = None
@@ -323,6 +335,8 @@ class _MeteredDarwinProvider:
                         elif (self._phase == "think" and kwargs.get("stream", False) is False
                               and kwargs.get("tools") and self._usage.approvals is not None):
                             extra = self._usage.approvals.stage_response(_workspace_state.get(), response, number)
+                        elif steering is not None and self._phase == "plan":
+                            extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get())
                     await checkpoint.finish(number, record, extra=extra)
                     self._usage.checkpointed = len(self._usage.records)
                 await self._usage.save_attempts()
@@ -616,6 +630,7 @@ class DarwinUsage:
         correct_read_prefixes: bool = False,
         correct_edit_prefixes: bool = False,
         native_decision_stream_bytes: int | None = None,
+        steering: DarwinSteering | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -635,6 +650,7 @@ class DarwinUsage:
         self.correct_read_prefixes = correct_read_prefixes
         self.correct_edit_prefixes = correct_edit_prefixes
         self.native_decision_stream_bytes = native_decision_stream_bytes
+        self.steering = steering
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0

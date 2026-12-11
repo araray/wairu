@@ -279,6 +279,9 @@ async def start_recorded_darwin(
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
             raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
+        editor_steering = cfg.get("repl_editor_steering", True) if editor else False
+        if type(editor_steering) is not bool:
+            raise ValueError("[wairu.darwin].repl_editor_steering must be a boolean.")
         await recording.open({
             "prompt": prompt, "context": context, "authority": _authority(session),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
@@ -292,6 +295,7 @@ async def start_recorded_darwin(
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
             **({"editor_buffer_guard": True} if editor else {}),
+            **({"darwin_steering": 1} if editor_steering else {}),
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
             **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
             **({"editor_handoff": handoff} if handoff else {}),
@@ -487,7 +491,7 @@ async def _drive(session, manager, recording, route, check) -> str:
         message = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
         if result.breaker_reason:
             message += f"\n{BREAKER_LABELS[result.breaker_reason]}."
-        if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed",
+        if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed", "steering_changed",
                       "attempt_checkpoint_failed") and result.error:
             message += f"\n{result.error}"
         if result.provider_failure:

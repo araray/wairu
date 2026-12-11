@@ -595,7 +595,14 @@ class HostService:
                 require_fields(params, ("turn_id", "command_id", "at", "text") if is_write else ("turn_id", "command_id"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 command = _stream_id(params["command_id"], "command_id")
-                headless = not self._scope("coding", turn)["parent"]
+                with self.journal.transaction() as db:
+                    target = db.execute(
+                        "SELECT parent,category FROM streams WHERE workspace=? AND id=? AND category IN ('coding','darwin-interactive')",
+                        (self.workspace, turn),
+                    ).fetchone()
+                    if target is None:
+                        raise HostError("not_found", "Unknown recorded turn in this workspace")
+                    headless = target["category"] == "coding" and not target["parent"]
                 if is_write:
                     at = _number(params["at"], "at", 1)
                     try:
