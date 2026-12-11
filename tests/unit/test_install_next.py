@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -121,3 +122,13 @@ def test_editable_preview_excludes_provider_and_interface_extras(monkeypatch):
     assert set(report["packages"]) == {"confy", "grimoire", "llmcore", "wairu"}
     assert "darwin_act_resume" in report["capabilities"]
     assert "published_personas" in report["capabilities"]
+
+
+def test_editable_research_probe_accepts_unicode_temp_paths(tmp_path, monkeypatch):
+    from wairu.preview_check import _host_research
+
+    directory = tmp_path / "setup-\U0001f9ea"
+    directory.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(directory))
+
+    assert _host_research()

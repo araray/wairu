@@ -235,6 +235,7 @@ def _layered_config() -> bool:
 
 def _host_research() -> bool:
     from llmcore.api import LLMCore
+    from tomlkit import dumps
 
     from wairu.plugins.builtin.web import WebPlugin
     from wairu.plugins.registry import configure_host_research
@@ -243,7 +244,7 @@ def _host_research() -> bool:
         root = Path(directory)
         profile = root / "profile.toml"
         archive = str(root / "archive")
-        profile.write_text(f"[wairu.research]\nhost_store_dir = {json.dumps(archive)}\n", encoding="utf-8")
+        profile.write_text(dumps({"wairu": {"research": {"host_store_dir": archive}}}), encoding="utf-8")
         config = LLMCore.load_config(str(profile), load_dotenv_file=False)
         web = WebPlugin()
         return (
