@@ -25,6 +25,9 @@ from wairu.sessions.turn_steering import queue_steering
 def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, monkeypatch, rolling):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_handoff import CATEGORY
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_ancestry import inspect_ancestry
+    from wairu.sessions.trace_export import export_shareable_trace
     from wairu.sessions.trace_timeline import project_coding_timeline
 
     pytest.importorskip("avui")
@@ -36,6 +39,8 @@ def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, 
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
+    captures = workspace / "trace"
+    captures.mkdir()
     archived = workspace / "archive.txt"
     marker = "original active source evidence"
     archived.write_text("Settled background.\n" * 70 + marker + "\n" + "More background.\n" * 70)
@@ -121,7 +126,8 @@ next_main()
                            '\n[wairu.plugins.files]\nbatch_reads=true\n'
                            '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
                            f'interactive_threshold_bytes={watermark}\ninteractive_reopen_text_reads=true\n')
-        command = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui"]
+        command = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui",
+                   "--trace-dir", str(captures), "--trace-context"]
         launch = [*command, "--record-turns", "--model", f"retry-vllm:{fixture.MODEL}"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         existing = None
@@ -151,6 +157,7 @@ next_main()
                             if row["kind"] == "context.retry.stopped"]
                 pytest.fail(f"The retry was not saved before timeout. Stops: {failures}. Model steps: {script.checks}.")
             assert exited == 74, script.failures
+        [before_capture] = captures.glob("*.jsonl")
         [item] = [row for row in journal.streams(scope, "coding") if row["id"] != existing]
         archived.write_text("Changed after the interrupted retry.\n")
         (workspace / "companion.txt").write_text("Changed companion source.\n")
@@ -160,17 +167,49 @@ next_main()
             peer.terminal(final.encode())
             peer.send(b"/context --recovery\r")
             peer.terminal(b"shorter active history")
+            [resumed_capture] = set(captures.glob("*.jsonl")) - {before_capture}
+            peer.send(f'/trace ancestry "{resumed_capture.relative_to(workspace)}" 1\r'.encode())
+            peer.terminal(b"Active-turn history")
+            peer.terminal(b"matched at adapter input")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+        code, expired, output, error = fixture.invoke(entry, [*flags[:2], "trace", "ancestry", str(resumed_capture), "1"],
+                                                       env, workspace, 25)
+        assert code == 0 and not expired, error.decode(errors="replace")
+        ancestry = json.loads(output)
     assert script.checks == [0, 1, 2, 3, 4] and not script.failures
     rows = list(journal.replay(scope, "coding", item["id"]))
     [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
     decision = retry["body"]["active_handoff"]
     [entry] = decision["saved_text_reads"]
-    earlier = [row["body"] for row in rows if row["kind"] == INTERACTIVE_COMPACTION_EVENT and row["seq"] < retry["seq"]]
+    earlier = [row for row in rows if row["kind"] == INTERACTIVE_COMPACTION_EVENT and row["seq"] < retry["seq"]]
     assert bool(earlier) == rolling
+    active = ancestry["active_history"]
+    recovered_cut, *prior_cuts = active["cuts"]
+    assert active["state"] == "matched_at_adapter_input" and active["history_coverage"] == "complete"
+    assert recovered_cut == {
+        "scope": "active", "source_turn": item["id"], "sequence": retry["seq"],
+        "source_sequence": retry["body"]["rejection_sequence"], "projection": "literal",
+        "covered_messages": len(decision["source_ids"]), "cause": "rejection",
+    }
+    assert active["adapter_input"]["end"] - active["adapter_input"]["start"] == len(decision["source_ids"])
     if rolling:
-        assert decision["source_ids"] == earlier[-1]["source_ids"]
+        [cut] = earlier
+        assert decision["source_ids"] == cut["body"]["source_ids"]
+        assert ancestry["state"] == "matched_at_adapter_input"
+        assert ancestry["cuts"][0]["source_turn"] == existing
+        [rolling_cut] = prior_cuts
+        assert rolling_cut["sequence"] == cut["seq"] and rolling_cut["cause"] == "watermark"
+        prior_report = inspect_ancestry(inspect_trace(before_capture, include_context=True), "3")
+        assert prior_report["active_history"]["state"] == "matched_at_adapter_input"
+        assert prior_report["active_history"]["cuts"] == [rolling_cut]
+    else:
+        assert ancestry["state"] == "no_handoff_evidence" and prior_cuts == []
+    portable = tmp_path / "portable.jsonl"
+    export_shareable_trace(resumed_capture, portable)
+    assert all(value not in portable.read_text() for value in (
+        "active_history_ancestry", "active_history_handoff", item["id"], decision["source_digest"], marker,
+    ))
     assert len([event for stream in journal.streams(scope, CATEGORY)
                 for event in journal.replay(scope, CATEGORY, stream["id"])]) == int(rolling)
     timeline, _, _ = project_coding_timeline(rows)
@@ -187,6 +226,7 @@ next_main()
     (tmp_path / "retry-measurements.json").write_text(json.dumps({
         "before_bytes": script.before, "after_bytes": script.after, "prior_rolling_cut": rolling,
         "model_steps": len(script.checks), "saved_read_bytes": page["end"] - page["start"],
+        "active_ancestry_cuts": len(active["cuts"]), "inherited_ancestry_cuts": len(ancestry["cuts"]),
     }))
 
 

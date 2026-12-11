@@ -5816,9 +5816,15 @@ class ToolDispatcher:
                                 )):
                             throttle = ThrottleProbe()
             ancestry = None
+            active_ancestry = None
             if (self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None
                     and not (worker_turn and (receipts.rolling_cut or receipts.context_retry))):
                 ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
+            if (interactive_cut and self._recorder and self._recorder.captures_ancestry
+                    and (active_history := prepared_options.get("active_history_handoff")) is not None):
+                active_ancestry = await asyncio.to_thread(
+                    self._recorder.capture_active_ancestry, receipts, interactive_cut, active_history,
+                )
             traced_inputs = None
             traced_feedback = None
             if worker_turn and self._recorder and self._recorder.captures_worker_inputs:
@@ -5881,7 +5887,7 @@ class ToolDispatcher:
                 with (
                     self._recorder.bind_context_sequences(
                         receipts.instruction_sequence, pressure_sequence, retry_sequence,
-                        ancestry=ancestry, model_start=(step, receipts.tail),
+                        ancestry=ancestry, active_ancestry=active_ancestry, model_start=(step, receipts.tail),
                         **({"worker_input": traced_inputs} if traced_inputs is not None else {}),
                         **({"foreground_feedback": traced_feedback} if traced_feedback is not None else {}),
                         **({"headless_prompt": traced_system} if traced_system is not None else {}),

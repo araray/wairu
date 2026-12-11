@@ -31,8 +31,11 @@ from wairu.sessions.trace_accounting import (
     ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, AccountingProjection, format_accounting, format_accounting_handoffs, lookup_fields,
 )
 from wairu.sessions.trace_ancestry import (
+    ACTIVE_ANCESTRY,
+    ACTIVE_BINDINGS,
     format_ancestry,
     inspect_ancestry,
+    record_active_ancestry,
     record_ancestry,
     validate_ancestry,
 )
@@ -436,7 +439,8 @@ class TraceRecorder:
     @contextmanager
     def bind_context_sequences(
         self, instructions: int | None, pressure: int | None, retry: int | None = None,
-        *, ancestry: dict | None = None, model_start: tuple[int, int] | None = None, worker_input=None,
+        *, ancestry: dict | None = None, active_ancestry: dict | None = None,
+        model_start: tuple[int, int] | None = None, worker_input=None,
         foreground_feedback=None, headless_prompt=None,
     ):
         previous = self._context_bindings, self._worker_input_probe, self._feedback_probe, self._headless_system
@@ -447,6 +451,8 @@ class TraceRecorder:
         }
         if ancestry is not None:
             self._context_bindings["history_ancestry"] = ancestry
+        if active_ancestry is not None:
+            self._context_bindings[ACTIVE_ANCESTRY] = active_ancestry
         if model_start is not None:
             self._context_bindings.update(step=model_start[0], journal_seq=model_start[1])
         self._worker_input_probe = worker_input
@@ -490,6 +496,9 @@ class TraceRecorder:
     def capture_ancestry(self, receipts) -> dict | None:
         key = self._context_key
         return record_ancestry(receipts, key) if self._turn is not None and key is not None else None
+
+    def capture_active_ancestry(self, receipts, cut, handoff) -> dict:
+        return record_active_ancestry(receipts, self._context_key, cut, handoff)
 
     def mark_darwin_iteration(self):
         if self._darwin_timeline:
@@ -935,6 +944,7 @@ class TraceProjection:
             "instruction": {}, "pressure": {}, "context_retry": {},
         }
         self.history_bindings: dict[int, dict] = {}
+        self.active_history_bindings: dict[int, dict] = {}
         self.effect_links: dict[int, dict] = {}
         self.tool_calls: dict[int, ToolTraceCall] = {}
         self.darwin_phases: dict[int, str] = {}
@@ -1099,18 +1109,25 @@ class TraceProjection:
             ):
                 raise ValueError(f"Invalid trace {source} binding")
             bindings[attempt] = at
-        if "history_ancestry" in row:
+        for field, bindings in (("history_ancestry", self.history_bindings), (ACTIVE_ANCESTRY, self.active_history_bindings)):
+            if field not in row:
+                continue
             attempt = row.get("attempt")
+            active = field == ACTIVE_ANCESTRY
             if (
                 kind != "attempt.started" or self.turn_id is None or not self.context_comparison
-                or type(attempt) is not int or attempt < 1 or attempt in self.history_bindings
+                or type(attempt) is not int or attempt < 1 or attempt in bindings
+                or (active and (self.worker is not None or start_link is None or start_link["step"] < 1))
             ):
                 raise ValueError("Invalid trace history ancestry binding")
-            ancestry = validate_ancestry(row["history_ancestry"])
+            ancestry = validate_ancestry(row[field], active=active)
+            if active and any(cut["source_turn"] != self.turn_id or cut["sequence"] >= start_link["journal_seq"]
+                              for cut in ancestry["cuts"]):
+                raise ValueError("Active history ancestry belongs to another turn or model request")
             if self.include_context:
-                self.history_bindings[attempt] = ancestry
+                bindings[attempt] = ancestry
             else:
-                self.history_bindings[attempt] = {"coverage": ancestry["coverage"], "cuts": len(ancestry["cuts"])}
+                bindings[attempt] = {"coverage": ancestry["coverage"], "cuts": len(ancestry["cuts"])}
         if kind in _PROVIDER_KINDS:
             if ("participant" in row) != bool(self.council_id):
                 raise ValueError("Invalid provider trace host")
@@ -1257,6 +1274,8 @@ class TraceProjection:
             **({"draft_context_tracked": True} if self.draft_context_tracked else {}),
             **({"history_bindings": [{"attempt": key, "ancestry": value} for key, value in self.history_bindings.items()]}
                if self.history_bindings else {}),
+            **({ACTIVE_BINDINGS: [{"attempt": key, "ancestry": value} for key, value in self.active_history_bindings.items()]}
+               if self.active_history_bindings else {}),
             **{
                 f"{source}_bindings": [{"attempt": attempt, "journal_seq": at} for attempt, at in bindings.items()]
                 for source, bindings in self.context_bindings.items() if bindings
@@ -1362,6 +1381,7 @@ def format_trace(summary: dict) -> str:
     pressure = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("pressure_bindings", ())}
     retries = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("context_retry_bindings", ())}
     ancestry = {binding["attempt"]: binding["ancestry"] for binding in summary.get("history_bindings", ())}
+    active_ancestry = {binding["attempt"]: binding["ancestry"] for binding in summary.get(ACTIVE_BINDINGS, ())}
     for number, attempt in enumerate(summary.get("provider_attempts", ()), 1):
         if role := attempt.get("participant"):
             position = f" {attempt['seat']}" if role == "seat" else ""
@@ -1386,6 +1406,8 @@ def format_trace(summary: dict) -> str:
             lines.append(f"  Context retry · journal sequence {at}")
         if history := ancestry.get(attempt["attempt"]):
             lines.append(f"  History ancestry · {history['coverage']} · trace ancestry FILE {number}")
+        if active := active_ancestry.get(attempt["attempt"]):
+            lines.append(f"  Active history ancestry · {active['coverage']} · trace ancestry FILE {number}")
         if attempt.get("council_inputs_available"):
             lines.append(f"  Council inputs · trace inputs FILE {number}")
         if http := attempt.get("http"):

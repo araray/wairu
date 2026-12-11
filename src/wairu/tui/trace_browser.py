@@ -19,7 +19,7 @@ from wairu.sessions.journal import default_journal
 from wairu.sessions.trace import TracePrefix
 from wairu.sessions.trace_accounting import format_accounting
 from wairu.sessions.trace_adoption import format_reply_adoption
-from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
+from wairu.sessions.trace_ancestry import ACTIVE_BINDINGS, format_ancestry, inspect_ancestry
 from wairu.sessions.trace_context import compare_contexts, context_progression, format_context_diff, format_context_progression
 from wairu.sessions.trace_council_inputs import (
     format_council_inputs,
@@ -634,9 +634,12 @@ class TraceBrowser(Stack):
             sections.append(format_http(inspect_http(self.report, selector)))
         if item.get("council_inputs_available"):
             sections.append(format_council_inputs(inspect_council_inputs(self.report, selector)))
-        if "history_bindings" in self.report or item.get("required_context_source") == "history_handoff":
+        manifest = item.get("context_manifest") or {}
+        if ({"history_bindings", ACTIVE_BINDINGS} & self.report.keys()
+                or "active_history_handoff" in manifest
+                or item.get("required_context_source") in ("history_handoff", "active_history_handoff")):
             ancestry = inspect_ancestry(self.report, selector)
-            if ancestry["state"] != "no_handoff_evidence":
+            if ancestry["state"] != "no_handoff_evidence" or "active_history" in ancestry:
                 sections.append(format_ancestry(ancestry))
         return "\n\n".join(sections)
 

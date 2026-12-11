@@ -48,24 +48,44 @@ def test_history_handoff_metrics_report_exact_bytes_without_quote_text():
     assert "History handoff · 5 B · 2 saved messages" in format_timeline_entry(entry)
 
 
-def test_ancestry_requires_same_capture_identity_and_exact_covered_count():
+@pytest.mark.parametrize("active", [False, True], ids=["conversation", "active-turn"])
+def test_ancestry_requires_same_capture_identity_and_exact_covered_count(active):
     identity = "a" * 32
     position = {"start": 2, "end": 6, "position": 1, "identity": identity}
-    prepared = manifest([[1, "assistant", identity, None, None]], [])
-    malformed = {**prepared, "history_handoff": {**position, "identity": "b" * 32}}
+    prior_position = {"start": 0, "end": 1, "position": 1, "identity": "c" * 32}
+    if active:
+        position["position"] = 2
+        prepared = manifest([[1, "assistant", "c" * 32, None, None], [2, "assistant", identity, None, None]], [])
+        prepared["history_handoff"] = prior_position
+    else:
+        prepared = manifest([[1, "assistant", identity, None, None]], [])
+    source = "active_history_handoff" if active else "history_handoff"
+    malformed = {**prepared, source: {**position, "identity": "b" * 32}}
     with pytest.raises(ValueError, match="differs from its prepared message"):
         validate_manifest(malformed)
-    observed = validate_manifest({**prepared, "history_handoff": position})
+    observed = validate_manifest({**prepared, source: position})
     binding = {"identity": "b" * 32, "coverage": "complete", "cuts": [{"covered_messages": 4}]}
     capture = {
         "provider_attempts": [{"attempt": 1, "route_ordinal": 2, "context_manifest": observed}],
-        "history_bindings": [{"attempt": 1, "ancestry": binding}],
+        ("active_history_bindings" if active else "history_bindings"): [{"attempt": 1, "ancestry": binding}],
     }
-    assert inspect_ancestry(capture, "1")["state"] == "evidence_mismatch"
+    if active:
+        capture["history_bindings"] = [{"attempt": 1, "ancestry": {
+            "identity": prior_position["identity"], "coverage": "complete", "cuts": [{"covered_messages": 1}],
+        }}]
+
+    def selected():
+        report = inspect_ancestry(capture, "1")
+        if active:
+            assert report["state"] == "matched_at_adapter_input"
+            return report["active_history"]
+        return report
+
+    assert selected()["state"] == "evidence_mismatch"
     binding["identity"] = identity
-    assert inspect_ancestry(capture, "1")["state"] == "matched_at_adapter_input"
+    assert selected()["state"] == "matched_at_adapter_input"
     binding["cuts"][0]["covered_messages"] = 3
-    assert inspect_ancestry(capture, "1")["state"] == "evidence_mismatch"
+    assert selected()["state"] == "evidence_mismatch"
 
 
 def test_comparison_matches_occurrences_and_separates_relative_order_from_shift():

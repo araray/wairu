@@ -5707,9 +5707,12 @@ In either composer use `/trace ancestry FILE ATTEMPT`. The private report
 shows the exact zero-based saved-history interval and the one-based replacement
 position in the normalized adapter input when both observations can be linked.
 It identifies the source turn and retained handoff receipts, including the
-earlier cut when a new handoff extends it. A refused adapter preflight, missing
-observation or unverified link has its own status. The report opens from the
-private trace alone. Shareable exports keep their existing metadata profile.
+earlier cut when a new handoff extends it. **Active-turn history** follows
+rolling cuts and context retries within the current turn. When both ranges
+are present, the report shows and verifies each one. A refused adapter
+preflight, missing observation or unverified link has its own status. The
+private trace contains the receipt links needed for offline inspection.
+Shareable exports keep their existing metadata profile.
 
 <a id="inspect-a-council-voters-prepared-inputs"></a>
 
