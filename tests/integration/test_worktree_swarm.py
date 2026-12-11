@@ -2548,6 +2548,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
             self.repair_reviews = []
+            self.required_edit_retries = 0
 
         def answer(self, body):
             messages = body["messages"]
@@ -2656,22 +2657,29 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
                 assert edit["draft_check"]["state"] == "passed"
                 return "Ten faults rejected. GOAL_COMPLETE"
             if inherit:
-                if step in (3, 4):
-                    assert "Wairu runs the pinned draft check candidate after successful edits." in messages[-1]["content"]
-                    if case == "required-edit":
-                        assert "The owner requires a real change to an owned file" in messages[-1]["content"]
-                    if step == 3:
-                        return ("I already made the edit and the check passed. GOAL_COMPLETE" if case == "required-edit"
-                                else "Read-only advice. GOAL_COMPLETE")
-                    return "follow-read", "read_file_lines", {"path": "source.txt"}
-                if step == 5:
-                    read = json.loads(fixture.native_feedback(messages, "follow-read")[-1][1])
+                if edit_feedback := fixture.native_feedback(messages, "follow-edit"):
+                    result = json.loads(edit_feedback[-1][1])
+                    assert result["draft_check"]["state"] == "passed"
+                    return "The follow-up draft passed. GOAL_COMPLETE"
+                if read_feedback := fixture.native_feedback(messages, "follow-read"):
+                    read = json.loads(read_feedback[-1][1])
                     return "follow-edit", "patch_file", {"path": "source.txt", "old_string": "verified\n",
                                                           "new_string": "verified\n\n", "expected_revision": read["revision"]}
-                assert step == 6
-                result = json.loads(fixture.native_feedback(messages, "follow-edit")[-1][1])
-                assert result["draft_check"]["state"] == "passed"
-                return "The follow-up draft passed. GOAL_COMPLETE"
+                prompt = messages[-1]["content"]
+                if case == "required-edit" and "Wairu has recorded no successful edit" in prompt:
+                    assert "source.txt" in prompt
+                    assert {"patch_file", "read_file_lines"} <= {tool["function"]["name"] for tool in body["tools"]}
+                    self.required_edit_retries += 1
+                    return "I already made the edit and the check passed. GOAL_COMPLETE"
+                assert "Wairu runs the pinned draft check candidate after successful edits." in prompt
+                if case == "required-edit":
+                    assert "The owner requires a real change to an owned file" in prompt
+                    if "Add the requested change" in prompt:
+                        return "I already made the edit and the check passed. GOAL_COMPLETE"
+                elif "Explain the next change without editing" in prompt:
+                    return "Read-only advice. GOAL_COMPLETE"
+                assert "Add a blank line and verify it" in prompt
+                return "follow-read", "read_file_lines", {"path": "source.txt"}
             if case == "resume":
                 first = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
                 last = json.loads(fixture.native_feedback(messages, "repair")[-1][1])
@@ -3161,7 +3169,8 @@ main()
                 assert rendered.index(b"Delivery incomplete") < rendered.index(b"I already made the edit")
                 assert "successful writer" in run("swarm", "commit", advice["batch_id"], "1", "--json", status=2)
                 assert "different --require-edit" in run(*ask, status=2)
-                assert run(*ask, *required)["submission_reused"] and len(script.requests) == 4
+                assert script.required_edit_retries == 1
+                assert run(*ask, *required)["submission_reused"] and len(script.requests) == 5
             else:
                 assert advice["state"] == "completed"
             assert result["worktree_checkpoint"]["head"] == head
@@ -3179,7 +3188,7 @@ main()
             assert count.read_text().splitlines() == checked + ["checked"]
             replay = run(*follow, *required)
             assert replay["submission_reused"] and replay["batch_id"] == changed["batch_id"]
-            assert len(script.requests) == 7
+            assert len(script.requests) == (8 if required else 7)
 
 
 @pytest.mark.parametrize("surface", [
