@@ -150,8 +150,14 @@ next_main()
             peer.terminal(b"Enter sends")
             peer.send(prompt.encode() + b"\r")
             try:
-                exited = peer.process.wait(timeout=22)
-            except subprocess.TimeoutExpired:
+                while peer.process.poll() is None:
+                    try:
+                        peer.read("the recorded context retry")
+                    except ValueError:
+                        # The PTY reaches EOF as the crash barrier exits.
+                        break
+                exited = peer.process.wait(timeout=5)
+            except (TimeoutError, subprocess.TimeoutExpired):
                 [item] = [row for row in journal.streams(scope, "coding") if row["id"] != existing]
                 failures = [row["body"].get("code") for row in journal.replay(scope, "coding", item["id"])
                             if row["kind"] == "context.retry.stopped"]

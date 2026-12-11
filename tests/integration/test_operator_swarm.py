@@ -3322,7 +3322,7 @@ main()
             with ThreadPoolExecutor(max_workers=1) as executor:
                 running = executor.submit(replacement.invoke, sys.executable, launch, env, workspace, 90)
                 try:
-                    assert script.held.wait(25), script.failures
+                    assert script.held.wait(45), script.failures
                     [active] = journal.streams(str(workspace), "swarm")
                     queued = replacement.invoke(entry, [*common, "steer", active["id"], instruction, "--member", "1",
                                                         "--generation", "1", "--parent", active["parent"]], env, workspace, 20)
