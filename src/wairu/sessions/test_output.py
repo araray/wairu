@@ -10,6 +10,7 @@ from wairu.sessions.pytest_output import (
     PYTEST_FAILURE_DETAILS, PYTEST_SUMMARY_OUTCOMES, captured_pytest_failure_details,
     pytest_output_rows, pytest_summary_counts,
 )
+from wairu.sessions.required_check import ShellTestPolicy
 from wairu.sessions.tool_outcomes import shell_exit_details
 
 _TAIL_CHARS = 64 * 1024
@@ -38,8 +39,23 @@ _GO_PACKAGE = re.compile(
     r"(?P<detail>[0-9]+(?:\.[0-9]+)?s|\(cached\)|\[(?:build failed|setup failed|no test files)\])"
     r"(?:\tcoverage: [0-9]+(?:\.[0-9]+)?% of statements)?[ \t]*$"
 )
-RUNNER_LABELS = {"pytest": "Pytest", "ctest": "CTest", "node_tap": "Node TAP", "cargo": "Cargo", "go_test": "Go test"}
-_ADDED_RUNNERS = {"cargo", "go_test"}
+_VITEST_SUMMARY = re.compile(
+    r"(?m)^[ \t]*Test Files[ \t]+(?P<files>[^\n]{1,160})\n"
+    r"[ \t]*Tests[ \t]+(?P<tests>[^\n]{1,160})\n"
+    r"(?:[ \t]*Errors[ \t]+(?P<errors>[0-9]{1,7}) errors?[ \t]*\n)?"
+    r"[ \t]*Start at[ \t]+[0-9]{2}:[0-9]{2}:[0-9]{2}[ \t]*\n"
+    r"[ \t]*Duration[ \t]+[0-9]+(?:\.[0-9]+)?(?:ms|s)(?:[ \t]+\([^\n]*\))?[ \t]*\Z"
+)
+_VITEST_COUNTS = re.compile(r"(?P<counts>.+) \((?P<total>[0-9]{1,7})\)")
+_VITEST_COUNT = re.compile(r"(?P<count>[0-9]{1,7}) (?P<outcome>passed|failed|skipped|todo)")
+_VITEST_OUTCOMES = ("passed", "failed", "skipped", "todo", "total")
+RUNNER_LABELS = {
+    "pytest": "Pytest", "ctest": "CTest", "node_tap": "Node TAP",
+    "cargo": "Cargo", "go_test": "Go test", "vitest": "Vitest",
+}
+_RUNNER_POLICIES = {
+    "cargo": ShellTestPolicy.GO_CARGO, "go_test": ShellTestPolicy.GO_CARGO, "vitest": ShellTestPolicy.VITEST,
+}
 _AGGREGATE_OUTCOMES = ("total", "passed", "failed", "cancelled", "skipped", "todo", "measured")
 _TAIL_PIPE = re.compile(r"(.+?)(?: +2>&1)? *\| *tail(?: +(?:-([0-9]{1,4})|-n +([0-9]{1,4})))? *\Z")
 _SHELL_EXPANSION = re.compile(r"[\x00-\x1f\x7f$`;&|<>(){}*?\[\]~#\\]")
@@ -108,6 +124,35 @@ def go_test_summary_counts(tail: str) -> dict[str, int]:
     return counts
 
 
+def _vitest_counts(row: str) -> dict[str, int]:
+    counts = dict.fromkeys(_VITEST_OUTCOMES, 0)
+    if row == "no tests":
+        return counts
+    if not (summary := _VITEST_COUNTS.fullmatch(row)):
+        return {}
+    seen = set()
+    for item in summary["counts"].split(" | "):
+        if not (entry := _VITEST_COUNT.fullmatch(item)) or entry["outcome"] in seen:
+            return {}
+        seen.add(entry["outcome"])
+        counts[entry["outcome"]] = int(entry["count"])
+    total = int(summary["total"])
+    if not total or total != sum(counts.values()):
+        return {}
+    counts["total"] = total
+    return counts
+
+
+def vitest_summary_counts(tail: str) -> dict[str, int]:
+    if not (summary := _VITEST_SUMMARY.search(tail)):
+        return {}
+    files = _vitest_counts(summary["files"].strip())
+    tests = _vitest_counts(summary["tests"].strip())
+    if not tests or not files.get("total"):
+        return {}
+    return {**tests, **{f"file_{name}": count for name, count in files.items()}, "error": int(summary["errors"] or 0)}
+
+
 def test_tail_text(data: bytes | bytearray, offset: int) -> str:
     # A retained suffix may start inside a line, including inside a number.
     if offset:
@@ -143,7 +188,7 @@ class CapturedTestTails:
         }
 
 
-def _summary_counts(payload: dict, *, extended_runners: bool) -> dict:
+def _summary_counts(payload: dict, *, test_policy: ShellTestPolicy) -> dict:
     tails = {
         stream: _ANSI.sub("", text[-_TAIL_CHARS:]).replace("\r\n", "\n").rstrip()
         for stream in ("stdout", "stderr") if isinstance(text := payload.get(stream), str)
@@ -151,8 +196,10 @@ def _summary_counts(payload: dict, *, extended_runners: bool) -> dict:
     summaries = {}
     summarizers = [("pytest", pytest_summary_counts), ("ctest", ctest_summary_counts),
                    ("node_tap", node_tap_summary_counts)]
-    if extended_runners:
+    if test_policy >= ShellTestPolicy.GO_CARGO:
         summarizers.extend((("cargo", cargo_summary_counts), ("go_test", go_test_summary_counts)))
+    if test_policy >= ShellTestPolicy.VITEST:
+        summarizers.append(("vitest", vitest_summary_counts))
     for runner, summarize in summarizers:
         if streams := {stream: counts for stream, tail in tails.items() if (counts := summarize(tail))}:
             summaries[runner] = streams
@@ -160,15 +207,16 @@ def _summary_counts(payload: dict, *, extended_runners: bool) -> dict:
 
 
 def retain_test_observations(
-    payload: dict, captured: dict, *, capture_pytest_failures: bool = False, extended_runners: bool = False,
+    payload: dict, captured: dict, *, capture_pytest_failures: bool = False,
+    test_policy: ShellTestPolicy = ShellTestPolicy.STANDARD,
 ) -> dict:
     """Retain counts missing from the preview and bounded failure identities."""
     if payload.get("timed_out"):
         return payload
     output = {**payload, **captured}
     evidence = {}
-    if captured and (counts := _summary_counts(output, extended_runners=extended_runners)) != _summary_counts(
-        payload, extended_runners=extended_runners,
+    if captured and (counts := _summary_counts(output, test_policy=test_policy)) != _summary_counts(
+        payload, test_policy=test_policy,
     ):
         evidence[CAPTURED_TEST_COUNTS] = counts
     if capture_pytest_failures and payload.get("returncode") in (1, 2):
@@ -177,15 +225,17 @@ def retain_test_observations(
     return {**payload, **evidence} if evidence else payload
 
 
-def valid_captured_test_counts(summaries, *, extended_runners: bool = True) -> bool:
+def valid_captured_test_counts(summaries, *, test_policy: ShellTestPolicy = ShellTestPolicy.VITEST) -> bool:
     outcomes = {
         "pytest": PYTEST_SUMMARY_OUTCOMES,
         "ctest": {"total", "passed", "failed"},
         "node_tap": {"total", "passed", "failed", "cancelled", "skipped", "todo"},
     }
-    if extended_runners:
+    if test_policy >= ShellTestPolicy.GO_CARGO:
         outcomes.update(cargo={"total", "passed", "failed", "skipped", "measured"},
                         go_test={"total", "passed", "failed", "skipped"})
+    if test_policy >= ShellTestPolicy.VITEST:
+        outcomes["vitest"] = {*_VITEST_OUTCOMES, *(f"file_{name}" for name in _VITEST_OUTCOMES), "error"}
     if not isinstance(summaries, dict) or not summaries.keys() <= outcomes.keys():
         return False
     for runner, streams in summaries.items():
@@ -196,7 +246,12 @@ def valid_captured_test_counts(summaries, *, extended_runners: bool = True) -> b
                 return False
             if any(type(count) is not int or not 0 <= count <= 9_999_999 for count in counts.values()):
                 return False
-            if runner != "pytest" and (
+            if runner == "vitest":
+                if (counts.keys() != outcomes[runner] or not counts["file_total"]
+                        or counts["total"] != sum(counts[name] for name in _VITEST_OUTCOMES if name != "total")
+                        or counts["file_total"] != sum(counts[f"file_{name}"] for name in _VITEST_OUTCOMES if name != "total")):
+                    return False
+            elif runner != "pytest" and (
                 counts.keys() != outcomes[runner]
                 or counts["total"] != sum(count for name, count in counts.items() if name != "total")
             ):
@@ -204,19 +259,22 @@ def valid_captured_test_counts(summaries, *, extended_runners: bool = True) -> b
     return True
 
 
-def observed_test_output(tool: str, execution: dict, *, extended_runners: bool = True) -> dict:
+def observed_test_output(
+    tool: str, execution: dict, *, test_policy: ShellTestPolicy = ShellTestPolicy.VITEST,
+) -> dict:
     if not (shell := shell_exit_details(tool, execution)) or shell["timed_out"]:
         return {}
     payload = execution["result"]
     summaries = payload.get(CAPTURED_TEST_COUNTS)
     if summaries is None or not valid_captured_test_counts(summaries):
-        summaries = _summary_counts(payload, extended_runners=extended_runners)
+        summaries = _summary_counts(payload, test_policy=test_policy)
     report = {}
     for runner, streams in summaries.items():
-        if not extended_runners and runner in _ADDED_RUNNERS:
+        if test_policy < _RUNNER_POLICIES.get(runner, ShellTestPolicy.STANDARD):
             continue
         conflict = shell["exit_code"] == 0 and any(
-            counts.get("failed") or counts.get("error") or counts.get("cancelled") for counts in streams.values()
+            counts.get("failed") or counts.get("error") or counts.get("cancelled") or counts.get("file_failed")
+            for counts in streams.values()
         )
         evidence = {"streams": streams, "shell_exit_conflict": conflict}
         if runner == "pytest":
@@ -252,6 +310,8 @@ def _test_runner(words: list[str]) -> str | None:
         return "node_tap"
     if words[1:2] == ["test"]:
         return {"go": "go_test", "cargo": "cargo"}.get(program)
+    if program == "vitest" and words[1:2] == ["run"]:
+        return "vitest"
     return None
 
 
@@ -278,12 +338,12 @@ def _direct_test_retry(arguments: dict, conflicts: list[str]) -> dict | None:
 
 
 def annotate_shell_test_result(
-    payload: dict, *, arguments: dict | None = None, extended_runners: bool = True,
+    payload: dict, *, arguments: dict | None = None, test_policy: ShellTestPolicy = ShellTestPolicy.VITEST,
 ) -> dict:
     """Retain the tool's exit and record any conflicting visible test summary."""
     if type(payload.get("returncode")) is not int or payload["returncode"] != 0 or payload.get("timed_out"):
         return payload
-    report = observed_test_output("run_command", {"success": True, "result": payload}, extended_runners=extended_runners)
+    report = observed_test_output("run_command", {"success": True, "result": payload}, test_policy=test_policy)
     if conflicts := conflicting_test_summaries(report):
         retry = _direct_test_retry(arguments, conflicts) if arguments is not None else None
         return {**payload, "test_summary_conflicts": conflicts, **({"test_retry_arguments": retry} if retry else {})}
@@ -317,6 +377,13 @@ def format_test_output_rows(report: dict, *, include_conflicts: bool = True) -> 
                 if outcome in counts and (counts[outcome] or outcome in {"total", "passed"})
             ]
             scope = "package summary" if runner == "go_test" else "summary"
+            if runner == "vitest":
+                fields.extend(
+                    f"{counts[f'file_{outcome}']:,} files {outcome}"
+                    for outcome in _VITEST_OUTCOMES if outcome != "total" and counts[f"file_{outcome}"]
+                )
+                if counts["error"]:
+                    fields.append(f"{counts['error']:,} unhandled errors")
             lines.append(f"{label} {scope} in {stream} · " + " · ".join(fields))
         if include_conflicts and evidence["shell_exit_conflict"]:
             lines.append(f"{label} reported unsuccessful tests with shell exit 0.")

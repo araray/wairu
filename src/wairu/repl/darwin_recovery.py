@@ -491,7 +491,7 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
             raise ValueError("Could not start the terminal Darwin tool bridge.")
         check = None
         if arguments := latest.opening.get("verifier_arguments"):
-            check = DarwinCompletionCheck(arguments, extended_runners=latest.extended_verifier)
+            check = DarwinCompletionCheck(arguments, test_policy=latest.verifier_test_policy)
         if check is not None:
             session._bind_darwin_verifier(check, manager)
         if latest.paused:

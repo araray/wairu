@@ -179,10 +179,10 @@ from wairu.sessions.private_council import admission_from_scope, council_effect
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
+    shell_test_summary_policy,
     CAPTURED_TEST_COUNTS_POLICIES,
     COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
-    EXTENDED_TEST_RUNNERS_POLICY,
     PYTEST_FAILURE_DETAILS_POLICIES,
     SOURCE_RANGE_OUTCOME_POLICIES,
     VERIFIER_ONLY_SHELL_POLICIES,
@@ -2837,7 +2837,7 @@ class CodingReceipts(JournalWriter):
                     or payload.get("timed_out") is not False
                     or not valid_captured_test_counts(
                         payload["captured_test_counts"],
-                        extended_runners=self.opened.get("host_tool_validation") == EXTENDED_TEST_RUNNERS_POLICY,
+                        test_policy=shell_test_summary_policy(self.opened.get("host_tool_validation")),
                     )
                 ):
                     raise ValueError("Captured test counts lack a settled native shell result")

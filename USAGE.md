@@ -4943,11 +4943,10 @@ For a test you name in a task, ask Wairu to send the command exactly as
 written and take the exit code from the structured tool result. This keeps
 exit reporting in Wairu and lets the command focus on running the tests.
 
-Recorded Lite turns flag a conflict when the shell exits zero and retained
-pytest, CTest, or Node TAP output reports unsuccessful tests. The tool
-feedback preserves the shell exit and tells the model to verify using
-the test runner's own exit status. The terminal displays `test output
-conflicts` alongside the exit.
+Recorded Lite turns flag a conflict when the shell exits zero and a
+supported test reporter shows failures. The tool feedback preserves the
+shell exit and tells the model to verify using the test runner's own
+exit status. The terminal displays `test output conflicts` alongside the exit.
 
 #### Prefer native tools for source inspection
 
@@ -5189,11 +5188,13 @@ An exit of 0 with failed or errored tests is flagged in the text and in
 `pytest_output.shell_exit_conflict` in the JSON. Use the receipt's
 `--output` option to inspect the saved output.
 
-New recorded Lite turns also recognize CTest, Node TAP, Cargo libtest, and
-plain-text Go package summaries in the final 32 KiB of each native shell pipe. A short `output_tail_lines`
+New recorded Lite turns also recognize CTest, Node TAP, Cargo libtest,
+plain-text Go package summaries and Vitest default and minimal summaries
+in the final 32 KiB of each native shell pipe. A short `output_tail_lines`
 preview can omit the summary while Wairu keeps its counts and flags an
-exit of 0 with failed tests. The original verification verdict survives
-a restart or removal of the output artifact.
+exit of 0 with failed tests. Vitest reports separate test and file
+counts and records unhandled errors. The original verification verdict
+survives a restart or removal of the output artifact.
 
 To see provider preparation and HTTP activity beside those receipts, attach
 the trace from the original run. Use `--recorded-captures` to follow private
@@ -13239,9 +13240,9 @@ wairu -p "Fix the failing tests" --allowed-tools run_command \
 The check passes when the latest exact invocation has a recorded local shell
 exit of zero and any later effects are verified local reads. If retained
 output shows failures in a terminal pytest, CTest, Node TAP, Cargo libtest,
-or plain-text Go package summary
-alongside exit zero, new turns record an `inconsistent` check. A Node TAP
-cancellation also leaves verification incomplete. The shell receipt keeps
+plain-text Go package or Vitest summary alongside exit zero, new turns
+record an `inconsistent` check. A Node TAP cancellation or Vitest unhandled
+error also leaves verification incomplete. The shell receipt keeps
 its actual exit code. JSONL and tool inspection show the observed runner
 counts. Run the configured verifier again after further edits. With
 foreground jobs enabled, a supervised exit
@@ -13275,8 +13276,8 @@ result reports the observed shell outcome. Use `--trace-file` to retain
 the tool timing and approval evidence. Add `--record-turn` to keep the
 Darwin turn in the local journal.
 
-Darwin recognizes terminal pytest, CTest, Node TAP, Cargo libtest, and
-plain-text Go summaries in the native verifier's output. A failing summary
+Darwin recognizes terminal pytest, CTest, Node TAP, Cargo libtest,
+plain-text Go and Vitest summaries in the native verifier's output. A failing summary
 with shell exit zero is inconsistent. A short `--check-tail-lines` preview
 can hide the summary while the saved verdict and counts remain available.
 When resuming a recorded turn, Wairu uses the verifier policy admitted by

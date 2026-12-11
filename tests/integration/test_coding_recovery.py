@@ -1447,6 +1447,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "node_tap-inconsistent": ("# fail 1", "Node TAP"),
                     "cargo-inconsistent": ("test result: FAILED.", "Cargo"),
                     "go_test-inconsistent": ("0.004s", "Go test"),
+                    "vitest-inconsistent": ("Tests  1 failed (1)", "Vitest"),
                 }
                 if finish_case in conflicts:
                     literal, runner = conflicts[finish_case]
@@ -3871,6 +3872,7 @@ def test_ordinary_shell_test_feedback_survives_resume(workspace, case):
     ("ctest", "full"), ("node_tap", "full"), ("legacy-ctest", "full"),
     ("ctest", "direct"), ("ctest", "supervised"), ("node_tap", "supervised"),
     ("cargo", "direct"), ("go_test", "supervised"),
+    ("vitest", "direct"), ("vitest", "supervised"),
 ])
 def test_required_check_keeps_native_test_failures_after_process_loss(workspace, runner, preview):
     from benchmarks.chess_observations import report_trial
@@ -3903,6 +3905,11 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
             "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; "
             "0 filtered out; finished in 0.00s\nerror: test failed, to rerun pass `--lib`"
         )
+    elif runner == "vitest":
+        terminal_output = (
+            " Test Files  1 failed (1)\n      Tests  1 failed (1)\n"
+            "   Start at  14:00:02\n   Duration  128ms (tests 40%, worker 60%)"
+        )
     else:
         terminal_output = "FAIL\texample.org/fixture\t0.004s\nFAIL"
     with (workspace / "verify.py").open("a") as script:
@@ -3934,7 +3941,9 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
         payload = saved["result"]
         assert ("job_id" in payload) == (preview == "supervised")
         assert payload["captured_test_counts"][runner]["stdout"]["failed"] == 1
-        assert not any(text in payload["stdout"] for text in ("tests failed out of", "# fail ", "test result:", "0.004s"))
+        assert not any(text in payload["stdout"] for text in (
+            "tests failed out of", "# fail ", "test result:", "0.004s", "Tests  1 failed",
+        ))
         for record in saved["output_artifacts"].values():
             (turn.output_directory / f"{record['artifact_id']}.bin").unlink()
     (workspace / "legacy-test-summaries").unlink(missing_ok=True)

@@ -726,7 +726,7 @@ main()
         assert not provider.failures
 
 
-@pytest.mark.parametrize(("exit_code", "runner"), [(0, None), (7, None), (0, "go_test"), (0, "cargo")])
+@pytest.mark.parametrize(("exit_code", "runner"), [(0, None), (7, None), (0, "go_test"), (0, "cargo"), (0, "vitest")])
 def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_path, exit_code, runner):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -737,6 +737,10 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
         "cargo": (
             "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
             "error: test failed, to rerun pass `--lib`"
+        ),
+        "vitest": (
+            " Test Files  1 passed (1)\n      Tests  1 passed (1)\n     Errors  1 error\n"
+            "   Start at  14:00:02\n   Duration  128ms"
         ),
     }
     (tmp_path / "verify.py").write_text(
@@ -777,7 +781,8 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
                                       "exit_code": exit_code, "timed_out": False, **conflict}]
     if runner:
         evidence = payload["required_check"]["test_output"][runner]
-        assert evidence["shell_exit_conflict"] and evidence["streams"]["stdout"]["failed"] == 1
+        outcome = "error" if runner == "vitest" else "failed"
+        assert evidence["shell_exit_conflict"] and evidence["streams"]["stdout"][outcome] == 1
     replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
     assert replay.returncode == recovered.returncode and json.loads(replay.stdout) == payload
     assert ledger.read_text() == "verified\n"
@@ -795,8 +800,8 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
     assert "verify.py" not in watched.stdout and "The verifier ran." not in watched.stdout
 
 
-@pytest.mark.parametrize("masked_go", [False, True], ids=["nonzero", "masked-go"])
-def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_go):
+@pytest.mark.parametrize("masked_runner", [None, "go_test", "vitest"], ids=["nonzero", "masked-go", "masked-vitest"])
+def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_runner):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     target = workspace / "candidate.txt"
@@ -804,14 +809,18 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
     ledger = tmp_path / "invocations"
     barrier = tmp_path / "native-exit"
     secret_marker = "sk-fixtureOnlyNeverSendThisText"
-    failed_exit = 0 if masked_go else 7
+    failed_exit = 0 if masked_runner else 7
+    failures = {
+        "go_test": "FAIL\texample.org/fixture\t0.004s\nFAIL",
+        "vitest": " Test Files  1 failed (1)\n      Tests  no tests\n   Start at  14:00:02\n   Duration  128ms",
+    }
     (tmp_path / "verify.py").write_text(
         "from pathlib import Path\n"
         "value = Path('candidate.txt').read_text().strip()\n"
         f"with Path({str(ledger)!r}).open('a') as log: print(value, file=log)\n"
         "if value != 'AFTER':\n"
         f"    print('Set candidate to AFTER. token={secret_marker}')\n"
-        + ("    print('FAIL\\texample.org/fixture\\t0.004s\\nFAIL')\n" if masked_go else "")
+        + (f"    print({failures[masked_runner]!r})\n" if masked_runner else "")
         + f"    raise SystemExit({failed_exit})\n"
     )
     provider = Script()
@@ -824,14 +833,16 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
             return "read", "read_file_lines", {"path": target.name, "offset": 1, "limit": 1}
         if target.read_text() == "BEFORE\n":
             assert "Set candidate to AFTER. token=[REDACTED]" in messages and secret_marker not in messages
-            if masked_go:
-                assert "go_test" in messages and "inconsistent" in messages
+            if masked_runner:
+                assert masked_runner in messages and "inconsistent" in messages
             return "edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
         return "Final Answer: Repaired the candidate."
 
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         profile.write_text(profile.read_text() + "headless_check_after_iterations = 1\n")
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
@@ -849,7 +860,7 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
     assert payload["response"] == "Repaired the candidate."
     checkpoint = payload["required_check"]["checkpoint"]
     assert checkpoint["exit_code"] == failed_exit
-    assert checkpoint["status"] == ("inconsistent" if masked_go else "failed")
+    assert checkpoint["status"] == ("inconsistent" if masked_runner else "failed")
     assert payload["required_check"]["status"] == "passed"
     checks = [row for row in payload["tool_calls"] if row["name"] == "run_command"]
     assert [row["exit_code"] for row in checks] == [failed_exit, 0]

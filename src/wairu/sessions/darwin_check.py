@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.required_check import settled_shell_verdict
+from wairu.sessions.required_check import ShellTestPolicy, settled_shell_verdict
 from wairu.sessions.test_output import (
     CapturedTestTails,
     observed_test_output,
@@ -23,7 +23,8 @@ from wairu.sessions.worktree_verifiers import (
 class DarwinCompletionCheck:
     def __init__(
         self, arguments: dict, *, config: dict | None = None, max_iterations: int = 10,
-        on_checkpoint: Callable[..., None] | None = None, extended_runners: bool = True,
+        on_checkpoint: Callable[..., None] | None = None,
+        test_policy: ShellTestPolicy = ShellTestPolicy.VITEST,
     ):
         config = config or {}
         after = config.get("headless_check_after_iterations", 0)
@@ -41,7 +42,7 @@ class DarwinCompletionCheck:
         self.workspace = Path.cwd().resolve()
         self.checkpoint_after = after
         self.diagnostic_bytes = diagnostic_bytes
-        self.extended_runners = extended_runners
+        self.test_policy = test_policy
         self._on_checkpoint = on_checkpoint
         self._active_report: dict | None = None
         self._before_effect: Callable[[], Awaitable[None]] | None = None
@@ -62,7 +63,7 @@ class DarwinCompletionCheck:
 
     @property
     def active_conflicts(self) -> list[str]:
-        if self.extended_runners and self._active_report is not None:
+        if self.test_policy >= ShellTestPolicy.GO_CARGO and self._active_report is not None:
             return self._active_report.get("test_summary_conflicts", [])
         return []
 
@@ -131,15 +132,15 @@ class DarwinCompletionCheck:
         if iteration is not None:
             report = self.report["checkpoint"] = {"iteration": iteration}
         diagnostic = {}
-        captured = CapturedTestTails(shell_output_sink.get()) if self.extended_runners else None
+        captured = CapturedTestTails(shell_output_sink.get()) if self.test_policy >= ShellTestPolicy.GO_CARGO else None
 
         async def settled(payload: dict) -> None:
             if captured is not None:
-                payload = retain_test_observations(payload, captured.text(), extended_runners=True)
+                payload = retain_test_observations(payload, captured.text(), test_policy=self.test_policy)
             execution = {"success": True, "result": payload}
-            report.update(settled_shell_verdict(execution, extended_runners=self.extended_runners))
-            if self.extended_runners:
-                report.update(observed_test_output("run_command", execution))
+            report.update(settled_shell_verdict(execution, test_policy=self.test_policy))
+            if self.test_policy >= ShellTestPolicy.GO_CARGO:
+                report.update(observed_test_output("run_command", execution, test_policy=self.test_policy))
             if iteration is not None and report["status"] in ("failed", "inconsistent", "timed_out"):
                 diagnostic.update(verifier_diagnostic_preview(payload, diagnostic_bytes=self.diagnostic_bytes))
             if on_exit is not None and "exit_code" in report:

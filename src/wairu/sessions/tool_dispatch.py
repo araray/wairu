@@ -242,7 +242,6 @@ from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
     EXCLUSIVE_TOOL_REPAIR_POLICIES,
-    EXTENDED_TEST_RUNNERS_POLICY,
     FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     FOCUSED_ANCHOR_READ,
@@ -300,6 +299,7 @@ from wairu.sessions.tool_outcomes import (
     tool_effect_ok,
     tool_error_summary,
     tool_failure,
+    shell_test_summary_policy,
     tool_outcome_ok,
     valid_local_text_result,
     valid_tool_proposal_issue,
@@ -9001,7 +9001,7 @@ class ToolDispatcher:
             spill_minimum=MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None,
             capture_test_counts=policy in CAPTURED_TEST_COUNTS_POLICIES,
             capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
-            extended_test_runners=policy == EXTENDED_TEST_RUNNERS_POLICY,
+            test_policy=shell_test_summary_policy(policy),
         )
 
     @staticmethod
@@ -9012,7 +9012,7 @@ class ToolDispatcher:
 
             payload = annotate_shell_test_result(
                 payload, arguments=arguments if policy in SHELL_TEST_RETRY_POLICIES else None,
-                extended_runners=policy == EXTENDED_TEST_RUNNERS_POLICY,
+                test_policy=shell_test_summary_policy(policy),
             )
         if workspace_matches and policy in SHELL_WORKSPACE_FEEDBACK_POLICIES:
             payload = shell_workspace_feedback(arguments["command"], payload, Path(receipts.workspace), shell.allowed_dirs)
@@ -9115,7 +9115,7 @@ class ToolDispatcher:
             if captured is not None:
                 payload = retain_test_observations(
                     payload, captured.text(), capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
-                    extended_runners=policy == EXTENDED_TEST_RUNNERS_POLICY,
+                    test_policy=shell_test_summary_policy(policy),
                 )
             payload = self._settled_shell_feedback(
                 receipts, tool.handler.__self__, arguments, payload, workspace_matches=workspace_matches,

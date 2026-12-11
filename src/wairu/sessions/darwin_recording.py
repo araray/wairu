@@ -30,6 +30,7 @@ DARWIN_EDITOR_PATCH_VERSION = 8
 DARWIN_EDITOR_HANDOFF_VERSION = 9
 DARWIN_EDITOR_IMAGES_VERSION = 10
 _DARWIN_TEST_OUTPUT_OFFSET = 16
+_DARWIN_VITEST_OUTPUT_OFFSET = 32
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
@@ -41,6 +42,8 @@ SKIPPED_COORDINATION_HOOK_GUIDANCE = (
 
 
 def _base_recording_version(version: int | None) -> int | None:
+    if type(version) is int and version > _DARWIN_VITEST_OUTPUT_OFFSET:
+        return version - _DARWIN_VITEST_OUTPUT_OFFSET
     if type(version) is int and version > _DARWIN_TEST_OUTPUT_OFFSET:
         return version - _DARWIN_TEST_OUTPUT_OFFSET
     return version
@@ -151,8 +154,15 @@ class DarwinRecording:
         return _base_recording_version(self.opening.get("version"))
 
     @property
-    def extended_verifier(self) -> bool:
-        return self.opening.get("version") != self.base_version
+    def verifier_test_policy(self):
+        from wairu.sessions.required_check import ShellTestPolicy
+
+        version = self.opening.get("version", 0)
+        if version > _DARWIN_VITEST_OUTPUT_OFFSET:
+            return ShellTestPolicy.VITEST
+        if version > _DARWIN_TEST_OUTPUT_OFFSET:
+            return ShellTestPolicy.GO_CARGO
+        return ShellTestPolicy.STANDARD
 
     @property
     def binds_coordination_at_dispatch(self) -> bool:
@@ -477,7 +487,7 @@ class DarwinRecording:
                                          body["display_prompt"], background_reply, engine="darwin")
 
         if body.get("verifier_arguments") is not None:
-            version += _DARWIN_TEST_OUTPUT_OFFSET
+            version += _DARWIN_VITEST_OUTPUT_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,

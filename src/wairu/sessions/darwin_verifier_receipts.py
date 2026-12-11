@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest, default_journal
+from wairu.sessions.required_check import ShellTestPolicy
 
 _CATEGORY = "darwin-interactive-verifier"
 _READY = "verifier.ready"
@@ -11,7 +12,8 @@ _ADMITTED = "verifier.admitted"
 _SETTLED = "verifier.settled"
 _ABANDONED = "verifier.abandoned"
 _PENDING = (_READY, _ADMITTED)
-_TEST_OUTPUT_VERSION = 2
+_GO_CARGO_OUTPUT_VERSION = 2
+_TEST_OUTPUT_VERSION = 3
 
 
 class DarwinVerifierReceipts:
@@ -31,8 +33,13 @@ class DarwinVerifierReceipts:
         return self.event is not None and self.event["kind"] in _PENDING
 
     @property
-    def extended_verifier(self) -> bool:
-        return self.opening is not None and self.opening.get("version") == _TEST_OUTPUT_VERSION
+    def verifier_test_policy(self) -> ShellTestPolicy:
+        version = self.opening.get("version") if self.opening else None
+        if version == _TEST_OUTPUT_VERSION:
+            return ShellTestPolicy.VITEST
+        if version == _GO_CARGO_OUTPUT_VERSION:
+            return ShellTestPolicy.GO_CARGO
+        return ShellTestPolicy.STANDARD
 
     def load(self) -> None:
         writer = self.writer
@@ -57,7 +64,8 @@ class DarwinVerifierReceipts:
                 )
         except (FileNotFoundError, UninitializedJournal):
             return
-        if opening["kind"] != _READY or opening["body"].get("version") not in (1, _TEST_OUTPUT_VERSION):
+        if (opening["kind"] != _READY
+                or opening["body"].get("version") not in (1, _GO_CARGO_OUTPUT_VERSION, _TEST_OUTPUT_VERSION)):
             raise ValueError("Unsupported Darwin verifier receipt.")
         self.event, self.opening, self.opening_seq = event, opening["body"], opening_seq
         self.opened_at = opening["at"]

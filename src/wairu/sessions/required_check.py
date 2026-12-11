@@ -5,6 +5,7 @@ import os
 import stat
 from contextlib import ExitStack
 from dataclasses import dataclass
+from enum import IntEnum
 from pathlib import Path
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
@@ -13,6 +14,14 @@ from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.local_process import MAX_OUTPUT_TAIL_LINES, valid_output_tail_lines
 
 EXIT_REQUIRED_CHECK_FAILED = 9
+
+
+class ShellTestPolicy(IntEnum):
+    STANDARD = 0
+    GO_CARGO = 1
+    VITEST = 2
+
+
 REQUIRED_CHECK_EVIDENCE_VERSION = 1
 REQUIRED_CHECK_TAIL_EVIDENCE_VERSION = 2
 REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION = 3
@@ -68,6 +77,10 @@ _EXTENDED_RUNNER_POLICIES = frozenset(
     policy + _EXTENDED_RUNNERS_OFFSET
     for policy in (*_TEST_SUMMARIES_EVIDENCE_VERSIONS, *_REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS,
                    *_OPTIONAL_PREVIEW_EVIDENCE_VERSIONS, *_BEFORE_COMPLETION_EVIDENCE_VERSIONS)
+)
+_VITEST_RUNNER_OFFSET = 512
+_VITEST_RUNNER_POLICIES = frozenset(
+    policy + _VITEST_RUNNER_OFFSET - _EXTENDED_RUNNERS_OFFSET for policy in _EXTENDED_RUNNER_POLICIES
 )
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
@@ -192,10 +205,12 @@ def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeou
             policy += OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
     if before_completion:
         policy += BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
-    return policy + _EXTENDED_RUNNERS_OFFSET
+    return policy + _VITEST_RUNNER_OFFSET
 
 
 def _previous_runner_policy(policy):
+    if policy in _VITEST_RUNNER_POLICIES:
+        return policy - _VITEST_RUNNER_OFFSET
     return policy - _EXTENDED_RUNNERS_OFFSET if policy in _EXTENDED_RUNNER_POLICIES else policy
 
 
@@ -639,7 +654,8 @@ def smoke_check_report(turn, step: int | None, command: str) -> dict:
 
 
 def settled_shell_verdict(
-    result: dict, *, summaries: Literal["all", "pytest", "none"] = "all", extended_runners: bool = False,
+    result: dict, *, summaries: Literal["all", "pytest", "none"] = "all",
+    test_policy: ShellTestPolicy = ShellTestPolicy.STANDARD,
 ) -> dict:
     """Interpret a trusted local exit and its observed test summaries."""
     from wairu.sessions.pytest_output import observed_pytest_output
@@ -654,7 +670,7 @@ def settled_shell_verdict(
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
         if summaries == "all":
-            evidence = observed_test_output("run_command", result, extended_runners=extended_runners)
+            evidence = observed_test_output("run_command", result, test_policy=test_policy)
             if conflicts := conflicting_test_summaries(evidence):
                 return {**report, "status": "inconsistent", "test_summary_conflicts": conflicts}
         elif summaries == "pytest" and observed_pytest_output(
@@ -683,8 +699,13 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         summaries = "all"
     else:
         summaries = "pytest" if policy in REQUIRED_CHECK_EVIDENCE_VERSIONS else "none"
+    test_policy = ShellTestPolicy.STANDARD
+    if raw_policy in _VITEST_RUNNER_POLICIES:
+        test_policy = ShellTestPolicy.VITEST
+    elif raw_policy in _EXTENDED_RUNNER_POLICIES:
+        test_policy = ShellTestPolicy.GO_CARGO
     report.update(result_sequence=sequence, **settled_shell_verdict(
-        saved["result"], summaries=summaries, extended_runners=raw_policy in _EXTENDED_RUNNER_POLICIES,
+        saved["result"], summaries=summaries, test_policy=test_policy,
     ))
     if report["status"] == "passed" and detect_stale:
         start = {row["path"]: (row["result_sequence"], row["state"])

@@ -8,7 +8,7 @@ from wairu.plugins.patch_files import DIRECTORY_BUSY, PATCH_FILES
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, byte_revision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.required_check import required_check_summary
+from wairu.sessions.required_check import ShellTestPolicy, required_check_summary
 from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
 from wairu.sessions.source_read_advice import SOURCE_READ_SUGGESTED
 
@@ -100,10 +100,13 @@ FOCUSED_PATCH_REVISION_POLICY = 29
 BATCH_PATCH_REVISION_POLICY = 30
 # Version 31 recognizes Go and Cargo verdicts alongside existing shell feedback.
 EXTENDED_TEST_RUNNERS_POLICY = 31
-HOST_TOOL_VALIDATION_POLICY = EXTENDED_TEST_RUNNERS_POLICY
+# Version 32 adds Vitest test, file and unhandled-error counts.
+VITEST_SHELL_FEEDBACK_POLICY = 32
+HOST_TOOL_VALIDATION_POLICY = VITEST_SHELL_FEEDBACK_POLICY
 FOCUSED_PATCH_REVISION_POLICIES = (FOCUSED_PATCH_REVISION_POLICY, BATCH_PATCH_REVISION_POLICY)
 FAILED_DRAFT_CUTOFF_REPAIR_POLICIES = (
     FAILED_DRAFT_CUTOFF_REPAIR_POLICY, *FOCUSED_PATCH_REVISION_POLICIES, EXTENDED_TEST_RUNNERS_POLICY,
+    VITEST_SHELL_FEEDBACK_POLICY,
 )
 STRUCTURED_OUTPUT_LIMIT_POLICIES = (STRUCTURED_OUTPUT_LIMIT_POLICY, *FAILED_DRAFT_CUTOFF_REPAIR_POLICIES)
 FOREGROUND_OUTPUT_LIMIT_POLICIES = (FOREGROUND_OUTPUT_LIMIT_POLICY, *STRUCTURED_OUTPUT_LIMIT_POLICIES)
@@ -136,6 +139,7 @@ HOST_TOOL_VALIDATION_POLICIES = (LEGACY_HOST_TOOL_VALIDATION_POLICY, TYPED_HOST_
                                  *FLAT_TOOL_REPAIR_POLICIES)
 DEFAULT_TOOL_ROUNDS = 5
 DEFAULT_RECORDED_TOOL_ROUNDS = 8
+
 LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY = 1
 TOOL_LIMIT_SYNTHESIS_POLICY = 2
 TOOL_LIMIT_SYNTHESIS_POLICIES = (LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY)
@@ -236,6 +240,14 @@ TOOL_ERROR_CODES = frozenset({
     "outcome_unknown", DIRECTORY_BUSY, SOURCE_READ_SUGGESTED, WORKSPACE_PATH_PREFIX,
     "preview_unavailable", "preview_too_large", FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ,
 })
+
+
+def shell_test_summary_policy(tool_policy: int | None) -> ShellTestPolicy:
+    if tool_policy == VITEST_SHELL_FEEDBACK_POLICY:
+        return ShellTestPolicy.VITEST
+    if tool_policy == EXTENDED_TEST_RUNNERS_POLICY:
+        return ShellTestPolicy.GO_CARGO
+    return ShellTestPolicy.STANDARD
 
 
 def valid_tool_proposal_issue(issue: object) -> bool:

@@ -1,5 +1,6 @@
 import pytest
 
+from wairu.sessions.required_check import ShellTestPolicy
 from wairu.sessions.test_output import (
     annotate_shell_test_result, format_test_output_rows, observed_test_output, retain_test_observations,
     valid_captured_test_counts,
@@ -32,6 +33,12 @@ TAP = """\
 
 CARGO = "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
 GO = "ok  \texample.org/project/lib\t(cached)\nFAIL\texample.org/project/cmd\t0.004s\nFAIL"
+VITEST = """\
+ Test Files  1 failed (1)
+      Tests  1 failed | 1 passed (2)
+   Start at  14:12:46
+   Duration  128ms (import 38%, tests 30%, transform 16%, worker 15%, environment 1%)
+"""
 
 
 def shell(stdout, *, stderr="", exit_code=0, timed_out=False):
@@ -41,7 +48,7 @@ def shell(stdout, *, stderr="", exit_code=0, timed_out=False):
 
 @pytest.mark.parametrize("runner,output,label", [
     ("ctest", CTEST, "CTest"), ("node_tap", TAP, "Node TAP"), ("cargo", CARGO, "Cargo"),
-    ("go_test", GO, "Go test"),
+    ("go_test", GO, "Go test"), ("vitest", VITEST, "Vitest"),
 ])
 def test_records_native_summary_alongside_the_actual_shell_exit(runner, output, label):
     evidence = observed_test_output("run_command", shell("unrelated stdout", stderr=output.replace("\n", "\r\n")))
@@ -69,6 +76,10 @@ def test_records_native_summary_alongside_the_actual_shell_exit(runner, output, 
     CARGO + "\nother command is still running",
     GO.replace("0.004s", "partial"),
     GO.replace("project/lib", "project/cmd"),
+    VITEST.replace("1 passed (2)", "1 passed (3)"),
+    VITEST.replace("1 passed (2)", "1 failed (2)"),
+    VITEST.rsplit("   Duration", 1)[0],
+    VITEST + "another process is still running\n",
 ])
 def test_incomplete_or_inconsistent_terminal_summaries_supply_no_counts(output):
     assert not observed_test_output("run_command", shell(output))
@@ -81,17 +92,40 @@ def test_passing_native_summary_supplies_counts_without_a_conflict():
     assert verdict["shell_exit_conflict"] is False
 
 
+@pytest.mark.parametrize(("files", "tests", "errors", "conflict"), [
+    ("1 failed (1)", "no tests", "", True),
+    ("1 passed (1)", "1 passed (1)", "     Errors  1 error\n", True),
+    ("1 passed (1)", "1 passed | 1 skipped | 1 todo (3)", "", False),
+])
+def test_vitest_keeps_file_and_test_counts_separate(files, tests, errors, conflict):
+    output = f" Test Files  {files}\n      Tests  {tests}\n{errors}   Start at  12:00:01\n   Duration  0.5s"
+    result = shell("tail", exit_code=0)
+    result["result"] = retain_test_observations(
+        result["result"], {"stderr": output}, test_policy=ShellTestPolicy.VITEST,
+    )
+    summaries = result["result"]["captured_test_counts"]
+    assert valid_captured_test_counts(summaries)
+    assert not valid_captured_test_counts(summaries, test_policy=ShellTestPolicy.GO_CARGO)
+    verdict = observed_test_output("run_command", result)["test_output"]["vitest"]
+    counts = verdict["streams"]["stderr"]
+    assert counts["total"] == (0 if tests == "no tests" else 3 if "skipped" in tests else 1)
+    assert counts["file_failed"] == int(files.startswith("1 failed"))
+    assert counts["error"] == int(bool(errors))
+    assert verdict["shell_exit_conflict"] is conflict
+    assert not observed_test_output("run_command", result, test_policy=ShellTestPolicy.GO_CARGO)
+
+
 @pytest.mark.parametrize(("runner", "output"), [("cargo", CARGO), ("go_test", GO)])
 def test_new_runners_survive_a_clipped_preview_and_can_be_excluded_on_replay(runner, output):
     preview = shell("shortened output")["result"]
-    payload = retain_test_observations(preview, {"stdout": output}, extended_runners=True)
+    payload = retain_test_observations(preview, {"stdout": output}, test_policy=ShellTestPolicy.GO_CARGO)
     assert payload["captured_test_counts"][runner]["stdout"]["failed"] == 1
     assert valid_captured_test_counts(payload["captured_test_counts"])
-    assert not valid_captured_test_counts(payload["captured_test_counts"], extended_runners=False)
+    assert not valid_captured_test_counts(payload["captured_test_counts"], test_policy=ShellTestPolicy.STANDARD)
     result = {"success": True, "result": payload}
     assert observed_test_output("run_command", result)["test_output"][runner]["shell_exit_conflict"]
-    assert not observed_test_output("run_command", result, extended_runners=False)
-    assert annotate_shell_test_result(payload, extended_runners=False) is payload
+    assert not observed_test_output("run_command", result, test_policy=ShellTestPolicy.STANDARD)
+    assert annotate_shell_test_result(payload, test_policy=ShellTestPolicy.STANDARD) is payload
 
 
 @pytest.mark.parametrize("runner,output,label", [
@@ -100,6 +134,7 @@ def test_new_runners_survive_a_clipped_preview_and_can_be_excluded_on_replay(run
     ("node_tap", TAP, "Node TAP"),
     ("cargo", CARGO, "Cargo"),
     ("go_test", GO, "Go test"),
+    ("vitest", VITEST, "Vitest"),
 ])
 def test_conflicting_shell_feedback_keeps_the_original_exit_and_marks_the_summary(runner, output, label):
     original = shell("build output", stderr=output)["result"]
@@ -130,6 +165,7 @@ def test_conflicting_shell_feedback_keeps_the_original_exit_and_marks_the_summar
     ("node --test --test-reporter=tap | tail -n 11", TAP, "node --test --test-reporter=tap", 11),
     ("cargo test --offline 2>&1 | tail -3", CARGO, "cargo test --offline", 3),
     ("go test ./... | tail -8", GO, "go test ./...", 8),
+    ("./node_modules/.bin/vitest run | tail -8", VITEST, "./node_modules/.bin/vitest run", 8),
 ])
 def test_test_retry_uses_the_runner_and_native_output_limit(command, output, expected, lines):
     arguments = {"command": command, "timeout": 30}

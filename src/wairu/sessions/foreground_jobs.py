@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.local_process import last_output_lines, shell_command_argv
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, RETAIN_BYTES, STREAMS, JobError, ProcessJobs
+from wairu.sessions.required_check import ShellTestPolicy
 from wairu.sessions.tool_artifacts import (
     RETENTION_SECONDS, WorkspaceOutputQuota, publish_snapshot, recover_snapshot, shell_snapshot_record,
 )
@@ -45,7 +46,7 @@ def valid_foreground_outputs(job_id, records):
 class ForegroundCommand:
     def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0,
                  capture_output=None, spill_minimum=None, capture_test_counts=False, capture_pytest_failures=False,
-                 extended_test_runners=False):
+                 test_policy=ShellTestPolicy.STANDARD):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
@@ -56,7 +57,7 @@ class ForegroundCommand:
         self.spill_minimum = spill_minimum
         self.capture_test_counts = capture_test_counts
         self.capture_pytest_failures = capture_pytest_failures
-        self.extended_test_runners = extended_test_runners
+        self.test_policy = test_policy
 
     async def launch(self, command, timeout_seconds):
         return await self._launch(
@@ -149,7 +150,7 @@ class ForegroundCommand:
                     tails[stream] = test_tail_text(data, page["offset"])
             result = retain_test_observations(
                 result, tails, capture_pytest_failures=self.capture_pytest_failures,
-                extended_runners=self.extended_test_runners,
+                test_policy=self.test_policy,
             )
         return result
 
