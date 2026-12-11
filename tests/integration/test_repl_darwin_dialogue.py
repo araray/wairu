@@ -41,14 +41,13 @@ def test_companion_follows_a_mixed_conversation_through_host_replacement(tmp_pat
 
     def answer(body):
         context = json.dumps(body["messages"])
+        if "Record the next Lite handoff." in context:
+            return last_answer
+        if "Report the typed finding." not in context:
+            assert "Record the first Lite handoff." in context
+            return first_answer
         if "strategic planning agent" in context:
             return "1. Record the typed finding."
-        current = body["messages"][-1]["content"]
-        if current == "Record the first Lite handoff.":
-            return first_answer
-        if current == "Record the next Lite handoff.":
-            return last_answer
-        assert "Report the typed finding." in context
         return f"Final Answer: {json.dumps(value)}"
 
     provider.answer = answer
