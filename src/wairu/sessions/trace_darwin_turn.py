@@ -3,6 +3,7 @@
 from wairu.sessions.compiler_feedback import compiler_location_lines
 from wairu.sessions.darwin_recording import (
     DARWIN_HOOK_SKIPPED,
+    DARWIN_OPERATOR_INTERRUPTED,
     DARWIN_RECORDING,
     INTERACTIVE_DARWIN_RECORDING,
     DarwinRecording,
@@ -58,6 +59,7 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
     for skipped in recording.skipped_coordination_hooks.values():
         lineage = recording.tool_lineage.coordinates(recording.tool_lineage.effects.get(skipped["effect"]))
         events.append({"kind": DARWIN_HOOK_SKIPPED, **skipped, **lineage})
+    events.extend({"kind": DARWIN_OPERATOR_INTERRUPTED, "sequence": sequence} for sequence in recording.operator_interrupts)
     if recording.completed is not None:
         events.append({"sequence": recording.writer.tail, "kind": "turn.closed"})
 

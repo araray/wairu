@@ -12345,6 +12345,15 @@ workspace. The next prompt
 continues from the verified conversation before that turn. If Wairu exits
 before the archive finishes, reopen the turn with `--resume-turn TURN_ID`.
 
+In recorded Darwin, **Ctrl+C** or `/cancel` in the owning AVUI terminal
+interrupts the current turn and keeps its journal open for recovery.
+Use `/recovery` to inspect its saved decisions, then `/resume-turn` to
+continue. If a model request was already sent and its reply is unconfirmed,
+recovery shows the exact attempt to authorize with
+`/resume-turn --retry-provider-at NUMBER`. Inspect unconfirmed tool effects
+before deciding how to proceed. The turn's activity history shows the
+operator interruption at its committed journal sequence.
+
 With `--record-turns` on Lite, the queue belongs to the workspace and session.
 Reopen the original conversation in AVUI or the classic REPL to continue it.
 Use `/queue resume` to release a paused queue. An unsent restored draft or

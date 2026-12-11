@@ -3,7 +3,7 @@
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
 from wairu.sessions.darwin_effects import EDITOR_IDEMPOTENT_TOOL
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
-from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED
+from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED, DARWIN_OPERATOR_INTERRUPTED
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_steering import STEERING_BINDING
 from wairu.sessions.journal import format_elapsed_us
@@ -91,6 +91,8 @@ class DarwinWatch:
             }
 
     def _boundaries(self, body, previous):
+        if body.get("operator_interrupted") is True:
+            yield {"type": DARWIN_OPERATOR_INTERRUPTED}
         if (tool := body.get(EDITOR_IDEMPOTENT_TOOL)) and self.recording.opening.get("editor_buffer_guard"):
             yield {"type": "darwin.idempotent_tool", "tool": _tool_name(tool["tool"]),
                    "call": tool["call"], "state": tool["state"]}

@@ -15,7 +15,7 @@ from wairu.sessions.darwin_attempts import read_fly_attempts
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
-from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest, default_journal
+from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest, default_journal
 
 DARWIN_RECORDING = "darwin-headless"
 DARWIN_COORDINATION_RECORDING_VERSION = 2
@@ -29,6 +29,7 @@ DARWIN_EDITOR_IMAGES_VERSION = 10
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
+DARWIN_OPERATOR_INTERRUPTED = "darwin.operator_interrupted"
 SKIPPED_COORDINATION_HOOK_GUIDANCE = (
     "The operator skipped an interrupted coordination post-tool hook. Its outcome remains unknown. "
     "Continue from the saved child result and check any work that depends on the hook."
@@ -109,6 +110,7 @@ class DarwinRecording:
         self.reviewed_shell_commands: dict[str, str] = {}
         self.shared_review_decisions: dict[str, dict] = {}
         self.skipped_coordination_hooks: dict[int, dict] = {}
+        self.operator_interrupts: list[int] = []
         self.completed: dict | None = None
         self.abandoned = False
         self.retry_provider_at: int | None = None
@@ -224,6 +226,12 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
+                if "operator_interrupted" in body:
+                    if (self.writer.category != INTERACTIVE_DARWIN_RECORDING
+                            or body.keys() != {"operator_interrupted"} or body["operator_interrupted"] is not True):
+                        raise ValueError("Invalid recorded Darwin operator interruption.")
+                    self.operator_interrupts.append(sequence)
+                    return
                 if "response_repair" in body or "structured_outcome" in body:
                     if self.response_contract is None or not self.extra.get("final_ready") or self.extra.get("structured_outcome"):
                         raise ValueError("Unexpected Darwin response settlement.")
@@ -358,6 +366,18 @@ class DarwinRecording:
             result = {**result, "darwin_steering": 1}
         await self._append("darwin.completed", result)
 
+    async def record_operator_interrupt(self):
+        # Reload after draining cancelled writes. A companion may have settled
+        # the one outstanding review while the local owner was stopping.
+        await asyncio.to_thread(self.load)
+        if self.pending:
+            try:
+                await self._append("darwin.checkpoint", {"operator_interrupted": True})
+            except JournalConflict:
+                await asyncio.to_thread(self.load)
+                if self.pending:
+                    await self._append("darwin.checkpoint", {"operator_interrupted": True})
+
     async def abandon(self, cursor: str):
         if (self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending or self.cursor != cursor):
             raise ValueError("Recorded turn changed. Use /recovery to review the current cursor.")
@@ -436,6 +456,7 @@ class DarwinRecording:
         return {
             "turn_id": self.writer.id, "engine": "darwin",
             "state": "abandoned" if self.abandoned else "open" if self.pending else "completed",
+            **({"last_operator_interrupt": self.operator_interrupts[-1]} if self.operator_interrupts else {}),
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             "pending_provider_at": latest["number"] if latest and latest["outcome"] in (

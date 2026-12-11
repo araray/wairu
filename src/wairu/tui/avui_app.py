@@ -322,6 +322,7 @@ class WairuAvui:
         self._held_slash_status = ""
         self._recorded_turn: _RecordedTurn | None = None
         self._darwin_turn: tuple[asyncio.Task, DarwinRecording] | None = None
+        self._darwin_interrupt: tuple[asyncio.Task, bool] | None = None
         self._model_request: _ModelRequest | None = None
         self._cancel_attempt: tuple[_RecordedTurn, str] | None = None
         self._unconfirmed_steer = None
@@ -429,6 +430,16 @@ class WairuAvui:
         owner = asyncio.current_task()
         if owner is not None and owner is self.turn:
             self._darwin_turn = owner, recording
+
+    darwin_turn_preparing = darwin_turn_started
+
+    def claim_darwin_interrupt(self) -> bool:
+        owner = asyncio.current_task()
+        if owner is None or self._darwin_interrupt != (owner, True) or owner.cancelling() != 1:
+            return False
+        self._darwin_interrupt = owner, False
+        owner.uncancel()
+        return True
 
     def recorded_turn_preparing(self, receipts):
         owner = asyncio.current_task()
@@ -1503,6 +1514,11 @@ class WairuAvui:
 
     def _cancel_turn(self, turn):
         if turn is not None and not turn.done():
+            if self._darwin_turn is not None and self._darwin_turn[0] is turn:
+                if self._darwin_interrupt is not None or turn.cancelling() or not self._darwin_turn[1].pending:
+                    return
+                self._darwin_interrupt = turn, True
+                self.status.set_text("Stopping recorded Darwin turn")
             chat, self._foreground_chat = self._foreground_chat, None
             if chat is not None:
                 self._discard_queued_compaction(chat)
@@ -5234,6 +5250,7 @@ class WairuAvui:
             self._running_tools.clear()
             if self._darwin_turn is not None and self._darwin_turn[0] is asyncio.current_task():
                 self._darwin_turn = None
+                self._darwin_interrupt = None
             self._settle_stream(TranscriptStatus.COMPLETE)
 
     def restore_unsent_draft(self, draft: str) -> None:

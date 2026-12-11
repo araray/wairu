@@ -13,6 +13,7 @@ from pathlib import Path
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
 from wairu.sessions.darwin_recording import (
     DARWIN_HOOK_SKIPPED,
+    DARWIN_OPERATOR_INTERRUPTED,
     DARWIN_RECORDING,
     INTERACTIVE_DARWIN_RECORDING,
     find_darwin_recording,
@@ -155,7 +156,11 @@ _CODING_LABELS = {
     "turn.resumed": "Turn resumed",
     "turn.archived": "Turn archived",
 }
-_LABELS = {**_CODING_LABELS, **COUNCIL_LABELS, DARWIN_HOOK_SKIPPED: "Post-tool hook skipped"}
+_LABELS = {
+    **_CODING_LABELS, **COUNCIL_LABELS,
+    DARWIN_HOOK_SKIPPED: "Post-tool hook skipped",
+    DARWIN_OPERATOR_INTERRUPTED: "Operator interrupted the turn",
+}
 _OBSERVATIONS = {
     **_LABELS,
     ACCOUNTING_LOOKUP: "OpenRouter accounting lookup",

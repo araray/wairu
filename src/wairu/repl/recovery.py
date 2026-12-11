@@ -592,6 +592,8 @@ class TurnRecovery:
             f"Recorded Darwin turn {turn.writer.id} · {status['state']} · {status['iterations']} completed iterations",
             f"Model {status['provider']}:{status['model']} · {status['usage']['model_attempts']} recorded attempts.",
         ]
+        if sequence := status.get("last_operator_interrupt"):
+            lines.append(f"Last operator interruption recorded at #{sequence}.")
         if turn.opening.get("darwin_steering"):
             from wairu.sessions.turn_steering import describe_steering, steering_receipts
 

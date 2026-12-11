@@ -95,6 +95,28 @@ async def _render(session, recording, payload: dict) -> str:
     return _UnavailableReply(text) if required_check_failed(check) else text
 
 
+def _completion_exit(payload: dict) -> int:
+    if payload.get("response_validation", {}).get("status") == "invalid_response":
+        return EXIT_INVALID_RESPONSE
+    return EXIT_REQUIRED_CHECK_FAILED if required_check_failed(payload.get("required_check")) else 0
+
+
+def _claim_operator_interrupt(session) -> bool:
+    claim = getattr(session._ui, "claim_darwin_interrupt", None)
+    return claim is not None and claim() is True
+
+
+async def _operator_interrupt(session, recording, trace=None) -> tuple[str, int]:
+    from wairu.repl.session import _UnavailableReply
+
+    await recording.record_operator_interrupt()
+    if recording.completed is not None:
+        return await _render(session, recording, recording.completed), _completion_exit(recording.completed)
+    if trace is not None:
+        trace.darwin_stop("operator_interrupt")
+    return _UnavailableReply("Darwin interrupted. The turn is saved. Use /recovery to inspect it."), 130
+
+
 def _live_council(session):
     if getattr(session, "_agent_council_engine", None) == "darwin":
         return getattr(session, "_agent_council", None)
@@ -293,7 +315,7 @@ async def start_recorded_darwin(
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
             raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
         steering = _steering_admission(cfg, session._ui, editor=editor)
-        await recording.open({
+        opening = {
             "prompt": prompt, "context": context, "authority": _authority(session),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
             "options": options, "verifier_arguments": verifier.arguments if verifier else None,
@@ -310,8 +332,17 @@ async def start_recorded_darwin(
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
             **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
             **({"editor_handoff": handoff} if handoff else {}),
-        }, route, limits.timeout_seconds if limits else None, version=version, dialogue_scope=dialogue_scope,
-                             inline_images=inline_images)
+        }
+        if preparing := getattr(session._ui, "darwin_turn_preparing", None):
+            preparing(recording)
+        try:
+            await recording.open(opening, route, limits.timeout_seconds if limits else None, version=version,
+                                 dialogue_scope=dialogue_scope, inline_images=inline_images)
+        except asyncio.CancelledError:
+            if not _claim_operator_interrupt(session) or not writer.tail:
+                raise
+            response, _ = await _operator_interrupt(session, recording)
+            return response
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
 
@@ -403,9 +434,10 @@ async def _drive(session, manager, recording, route, check) -> str:
     attempts = JournalWriter(recording.writer.journal, str(Path.cwd().resolve()), session.session_id, DARWIN_ATTEMPTS)
     session._darwin_usage_turn = session._turn_count
     session._darwin_usage_tally.begin_turn()
-    trace = await session._open_darwin_trace(turn_id=recording.writer.id)
+    trace = None
     exit_code = 1
     try:
+        trace = await session._open_darwin_trace(turn_id=recording.writer.id)
         council = _live_council(session)
         swarm = getattr(session, "_swarm", None)
         council_scope = opening.get("private_council_scope")
@@ -492,6 +524,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 required_check=check, limits=limits, trace=trace, recording=recording,
                 response_contract=recording.response_contract, moderation=session._moderation_guard,
                 inline_images=images,
+                claim_interrupt=lambda: _claim_operator_interrupt(session),
                 interactive=DarwinInteractiveHost(
                     manager, session._show_darwin_update, session._darwin_usage_tally,
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
@@ -507,14 +540,12 @@ async def _drive(session, manager, recording, route, check) -> str:
                     and not await DarwinEditGate(recording).close_from_pass()):
                 return _UnavailableReply("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
             await recording.complete(payload)
-            if payload.get("response_validation", {}).get("status") == "invalid_response":
-                exit_code = EXIT_INVALID_RESPONSE
-            elif required_check_failed(payload.get("required_check")):
-                exit_code = EXIT_REQUIRED_CHECK_FAILED
-            else:
-                exit_code = 0
+            exit_code = _completion_exit(payload)
             return await _render(session, recording, payload)
         reason = result.termination_reason
+        if reason == "operator_interrupt":
+            response, exit_code = await _operator_interrupt(session, recording, trace)
+            return response
         if trace is not None and reason in HOST_STOP_MESSAGES:
             trace.darwin_stop(reason)
         message = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
@@ -533,7 +564,13 @@ async def _drive(session, manager, recording, route, check) -> str:
     except DarwinStop as exc:
         message = HOST_STOP_MESSAGES.get(exc.reason, DARWIN_INTERRUPTED_MESSAGE)
         return _UnavailableReply(f"{message}\n{exc.detail}\nUse /recovery to inspect the recorded turn.")
-    except (asyncio.CancelledError, KeyboardInterrupt):
+    except asyncio.CancelledError:
+        exit_code = 130
+        if _claim_operator_interrupt(session):
+            response, exit_code = await _operator_interrupt(session, recording, trace)
+            return response
+        raise
+    except KeyboardInterrupt:
         exit_code = 130
         raise
     finally:

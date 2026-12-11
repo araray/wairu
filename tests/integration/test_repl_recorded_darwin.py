@@ -1807,8 +1807,111 @@ main()
         assert not (Path(companion_env["XDG_DATA_HOME"]) / "wairu" / "journal").exists()
 
 
+@pytest.mark.parametrize("boundary", ["opening", "model"])
+def test_avui_preserves_a_darwin_turn_on_operator_interrupt(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    entry = str(Path(sys.executable).with_name("wairu"))
+    admission_barrier = tmp_path / "opening-saved"
+    paused_opening = f"""\
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+original = DarwinRecording.open
+async def park_after_open(self, *args, **kwargs):
+    await original(self, *args, **kwargs)
+    Path({str(admission_barrier)!r}).touch()
+    await asyncio.Event().wait()
+DarwinRecording.open = park_after_open
+main()
+"""
+    provider = Script()
+    dispatched, release = Event(), Event()
+    decisions = []
+
+    def drop_reply():
+        dispatched.set()
+        release.wait(COORDINATION_TERMINAL_TIMEOUT)
+        return None
+
+    def answer(body):
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Examine the saved task.\n2. Report its result."
+        decisions.append(body)
+        if boundary == "model" and len(decisions) == 1:
+            return drop_reply
+        return "Final Answer: The interrupted Darwin turn recovered."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(profile.read_text() + "repl_record_turns = true\n")
+        args = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                "--session", "interrupt-owner"]
+        opening = [sys.executable, "-B", "-c", paused_opening] if boundary == "opening" else [entry]
+        try:
+            with Peer([*opening, *args], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "opening.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Examine the saved task and report its result.\r")
+                if boundary == "opening":
+                    while not admission_barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                        time.sleep(0.025)
+                    assert admission_barrier.exists(), "The admission checkpoint was not reached"
+                else:
+                    assert dispatched.wait(COORDINATION_TERMINAL_TIMEOUT)
+                peer.send(b"\x03\x03")
+                saved = b"The turn is saved. Use /recovery"
+                assert peer.terminal(saved, b"Turn cancelled") == saved
+                stopped = _recorded_darwin_status(workspace, env, profile)
+                assert stopped["state"] == "open" and stopped["last_operator_interrupt"] == stopped["through_seq"]
+                assert stopped["pending_provider_at"] == (2 if boundary == "model" else None)
+                assert len(provider.requests) == (2 if boundary == "model" else 0)
+                peer.send(b"/quit\r")
+                peer.terminal(b"\x1b[?1049l")
+                assert peer.process.wait(timeout=12) == 0
+        finally:
+            release.set()
+
+        turn = stopped["turn_id"]
+        watch = invoke(workspace, env, profile, "turn", "watch", turn, "--once", "--json")
+        receipts = [json.loads(line) for line in watch.stdout.splitlines()]
+        [interrupted] = [row for row in receipts if {"type": "darwin.operator_interrupted"} in row.get("events", [])]
+        assert interrupted["sequence"] == stopped["last_operator_interrupt"]
+        timeline = json.loads(invoke(workspace, env, profile, "trace", "timeline", "--turn", turn).stdout)
+        assert {"kind": "darwin.operator_interrupted", "sequence": interrupted["sequence"]} in timeline["events"]
+        with Peer([entry, *args], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            peer.terminal(b"Last operator interruption recorded")
+            peer.send(b"/resume-turn\r")
+            if boundary == "model":
+                peer.terminal(b"Darwin model attempt 2 is unconfirmed")
+                assert len(provider.requests) == 2
+                peer.send(b"/resume-turn --retry-provider-at 2\r")
+            peer.terminal(b"The interrupted Darwin turn recovered.")
+            peer.send(b"/quit\r")
+            peer.terminal(b"\x1b[?1049l")
+            assert peer.process.wait(timeout=12) == 0
+        settled = _recorded_darwin_status(workspace, env, profile)
+        assert settled["turn_id"] == turn and settled["state"] == "completed"
+        assert settled["last_operator_interrupt"] == stopped["last_operator_interrupt"]
+        assert len(provider.requests) == (3 if boundary == "model" else 2)
+        assert not provider.failures
+        if boundary == "model":
+            assert len(decisions) == 2 and decisions[0] == decisions[1]
+
+
 @pytest.mark.parametrize("boundary", [
-    "provider-response", "waiting", "denied", "directory-changed", "admitted", "settled", "settled-success", "filtered-exit",
+    "provider-response", "waiting", "operator-waiting", "denied", "directory-changed", "admitted", "operator-admitted",
+    "settled", "settled-success", "filtered-exit",
     "settled-post-hook", "settled-compiler", "live-compiler", "settled-compiler-tail",
 ])
 def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
@@ -1819,6 +1922,8 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
+    operator_stop = boundary.startswith("operator-")
+    boundary = boundary.removeprefix("operator-")
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     barrier, ledger, guard_log = (tmp_path / name for name in ("cut", "runs", "guards"))
@@ -1850,7 +1955,7 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     if boundary == "admitted":
         running_delay = (
             f"import time\nPath({str(barrier)!r}).touch()\n"
-            "until = time.monotonic() + 8\n"
+            f"until = time.monotonic() + {25 if operator_stop else 8}\n"
             f"while not Path({str(release)!r}).exists() and time.monotonic() < until: time.sleep(0.025)\n"
         )
     fixture.write_text(
@@ -1876,7 +1981,7 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     post = tmp_path / "post.py"
     post.write_text(f"from pathlib import Path\nwith Path({str(post_log)!r}).open('a') as file: print('post', file=file)\n")
     command = f"{shlex.quote(sys.executable)} -B job.py"
-    arguments = {"command": command, "timeout": 11, "output_tail_lines": 2}
+    arguments = {"command": command, "timeout": 30 if operator_stop else 11, "output_tail_lines": 2}
     condition = {
         "provider-response": 'bool(extra.get("pending_native_decision")) and "darwin_model_attempts" in extra',
         "denied": '(extra.get("pending_approval") or {}).get("decision") == "denied"',
@@ -1959,6 +2064,8 @@ main()
     provider.answer = answer
     with replacement.serve(provider) as endpoint, ExitStack() as observers:
         env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
                            + ("repl_diagnostic_context_lines = 1\n" if compiler else "")
@@ -1971,7 +2078,8 @@ main()
                    "--session", "shell-recovery"]
         if traced_review:
             options.extend(["--trace-dir", str(tmp_path / "trace")])
-        with Peer([*first, *options], env, workspace, 50, tmp_path / "original.log") as peer:
+        timeout = COORDINATION_TERMINAL_TIMEOUT if operator_stop else 50
+        with Peer([*first, *options], env, workspace, timeout, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Run the requested ordinary local check once and report the outcome.\r")
             if boundary != "provider-response":
@@ -2015,7 +2123,16 @@ main()
                 return
             assert ledger.exists() == (boundary == "admitted" or saved_exit)
             assert guard_log.exists() == (boundary != "provider-response")
-            peer.kill()
+            if operator_stop:
+                peer.send(b"/cancel\r" if boundary == "waiting" else b"\x03")
+                peer.terminal(b"The turn is saved. Use /recovery")
+                stopped = _recorded_darwin_status(workspace, env, profile)
+                assert stopped["state"] == "open" and stopped["last_operator_interrupt"] == stopped["through_seq"]
+                assert stopped["pending_provider_at"] is None
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=12) == 0
+            else:
+                peer.kill()
             if boundary == "admitted":
                 release.touch()
         if compiler_tail:
@@ -2030,7 +2147,7 @@ main()
         if boundary == "directory-changed":
             workspace.rename(tmp_path / "prior-checkout")
             workspace.mkdir()
-        with Peer([str(entry), *options], env, workspace, 50, tmp_path / "resumed.log") as peer:
+        with Peer([str(entry), *options], env, workspace, timeout, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
             if boundary == "provider-response":
