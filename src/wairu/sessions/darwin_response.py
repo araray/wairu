@@ -1,0 +1,145 @@
+"""Admit, validate and recover a structured headless Darwin answer."""
+
+import json
+from dataclasses import dataclass
+
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.response_schema import OUTPUT_LIMIT_REASON, AnswerCheck, ResponseSchema
+
+DARWIN_RESPONSE_VERSION = 2
+
+
+def reply_choice(reply: dict) -> dict:
+    choices = reply.get("choices") or []
+    return choices[0] if choices and isinstance(choices[0], dict) else {}
+
+
+@dataclass(frozen=True)
+class DarwinResponse:
+    schema: ResponseSchema
+    instruction: str
+    repair_instruction: str
+    native: bool
+
+    @classmethod
+    def render(cls, schema, runtime, *, native):
+        from wairu.sessions.headless_prompt import REPAIR_SPELL, SCHEMA_SPELL
+
+        return cls(schema, runtime.render(SCHEMA_SPELL, schema=schema.text), runtime.render(REPAIR_SPELL), native)
+
+    @classmethod
+    def from_record(cls, record):
+        if (not isinstance(record, dict) or record.keys() != {"schema", "instruction", "repair_instruction", "native"}
+                or any(not isinstance(record[key], str) or not record[key].strip()
+                       for key in ("instruction", "repair_instruction")) or type(record["native"]) is not bool):
+            raise ValueError("Invalid recorded Darwin response contract.")
+        return cls(ResponseSchema.from_record(record["schema"]), record["instruction"], record["repair_instruction"],
+                   record["native"])
+
+    @property
+    def record(self):
+        return {"schema": self.schema.record, "instruction": self.instruction,
+                "repair_instruction": self.repair_instruction, "native": self.native}
+
+    async def check(self, text, *, truncated, moderation):
+        if moderation is not None and text and not (await moderation.check(text, context="output")).allowed:
+            return AnswerCheck("moderation_blocked")
+        return AnswerCheck(OUTPUT_LIMIT_REASON) if truncated else self.schema.check(text)
+
+    def check_outcome(self, outcome):
+        """Validate the outcome when reopening a journal, including JSON null."""
+        validation = outcome.get("response_validation") if isinstance(outcome, dict) else None
+        if (not isinstance(validation, dict) or not isinstance(text := outcome.get("response"), str)
+                or type(repaired := validation.get("repair_attempts")) is not int or repaired not in (0, 1)):
+            raise ValueError("Invalid recorded Darwin response validation.")
+        reason = validation.get("reason")
+        if isinstance(reason, str) and reason in {"invalid_json", "schema_mismatch", "schema_evaluation_failed", "response_too_large",
+                      "unexpected_tool_call", "moderation_blocked", OUTPUT_LIMIT_REASON}:
+            check = AnswerCheck(reason)
+        else:
+            check = self.schema.check(text)
+            if check.reason is not None:
+                raise ValueError("Invalid recorded Darwin structured answer.")
+        expected = self.schema.result(check, bool(repaired))
+        if contract_digest(outcome) != contract_digest(expected):
+            raise ValueError("Recorded Darwin answer differs from its schema outcome.")
+
+    def repair(self, provider, model, state, snapshot, reason, options):
+        """Carry the admitted goal and bounded observations into one tool-free request."""
+        supports = getattr(provider, "supports_chat_response_schema", None)
+        response_format = self.schema.native_repair_format() if self.native and callable(supports) and supports(model) else None
+        observations = json.dumps([
+            {"tool": (row.get("action") or {}).get("name"), "result": result["content"],
+             "is_error": result["is_error"], "truncated": result["truncated"]}
+            for row in snapshot["iterations"] if (result := row.get("tool_result")) is not None
+        ], ensure_ascii=False)
+        content = f"Task:\n{state.goal}\n\nCompleted work observations:\n{observations}\n\nPrevious answer:\n{snapshot['final_answer'] or ''}"
+        if reason == OUTPUT_LIMIT_REASON:
+            from wairu.sessions.response_schema import OUTPUT_LIMIT_REPAIR_GUIDANCE
+
+            content += f"\n\n{OUTPUT_LIMIT_REPAIR_GUIDANCE}"
+        request = {"reason": reason, "provider_options": options, "messages": [
+            {"role": "system", "content": state.context},
+            {"role": "user", "content": f"{content}\n\n{self.repair_instruction}"},
+        ], **({"response_format": response_format} if response_format is not None else {})}
+        return {**request, "sha256": contract_digest(request)}
+
+    def check_repair(self, request):
+        if (not isinstance(request, dict)
+                or request.keys() - {"response_format"} != {"reason", "messages", "sha256", "provider_options"}
+                or not isinstance(request["reason"], str) or not isinstance(messages := request["messages"], list)
+                or not isinstance(options := request["provider_options"], dict)
+                or options.keys() - {"effort", "reasoning_effort", "thinking"}
+                or len(messages) != 2 or any(not isinstance(row, dict) or row.keys() != {"role", "content"}
+                    or row["role"] != role or not isinstance(row["content"], str)
+                    for row, role in zip(messages, ("system", "user")))
+                or ("response_format" in request and (not self.native or self.schema.native_repair_format() is None
+                    or request["response_format"] != self.schema.native_repair_format()))
+                or contract_digest({key: val for key, val in request.items() if key != "sha256"}) != request["sha256"]):
+            raise ValueError("Invalid saved Darwin response correction.")
+
+    async def settle(
+        self, state, *, provider, model, llmcore, recording, usage, moderation,
+        snapshot_limits, effort, listed_effort, on_repair,
+    ):
+        from wairu.repl.route_picker import provider_effort_options
+        from wairu.sessions.darwin_stream import repair_darwin_answer
+
+        saved = recording.extra if recording is not None else {}
+        request = saved.get("response_repair")
+        check = (AnswerCheck(request["reason"]) if request else
+                 await self.check(state.final_answer, truncated=usage.answer_truncated, moderation=moderation))
+        if check.reason is None or check.reason == "moderation_blocked" or not usage.has_model_capacity():
+            repaired = recording is not None and any(row.get("phase") == "response_repair" for row in recording.attempts.values())
+            outcome = self.schema.result(check, repaired=repaired)
+            if recording is not None:
+                await recording.checkpoint(session_id=state.session_id, extra={"structured_outcome": outcome})
+            return outcome
+
+        adapter = llmcore.get_provider(provider)
+        if request is None:
+            options = provider_effort_options(adapter, model, effort, listed_effort=listed_effort) if effort is not None else {}
+            request = self.repair(adapter, model, state, state.to_resume_snapshot(**snapshot_limits), check.reason, options)
+            if recording is not None:
+                await recording.checkpoint(session_id=state.session_id, extra={"response_repair": request})
+        if on_repair is not None:
+            on_repair(reason=request["reason"], **({"format": "json_schema"} if "response_format" in request else {}))
+
+        outcome = None
+
+        async def check_reply(reply):
+            nonlocal outcome
+            choice = reply_choice(reply)
+            if (choice.get("message") or {}).get("tool_calls") or choice.get("finish_reason") == "tool_calls":
+                checked = AnswerCheck("unexpected_tool_call")
+            else:
+                checked = await self.check(adapter.extract_response_content(reply) or "",
+                                           truncated=choice.get("finish_reason") == "length", moderation=moderation)
+            outcome = self.schema.result(checked, repaired=True)
+            return {"structured_outcome": outcome}
+
+        # The metered adapter writes the result with the provider settlement.
+        reply = await repair_darwin_answer(adapter, provider, model, usage, request, check_reply)
+        if recording is None:
+            await check_reply(reply)
+        return outcome

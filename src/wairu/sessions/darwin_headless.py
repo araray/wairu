@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_recording import DarwinRecording
+    from wairu.sessions.darwin_response import DarwinResponse
     from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.trace import TraceRecorder
@@ -112,6 +113,7 @@ class DarwinHeadlessResult:
     provider_failure: dict[str, Any] | None = None
     required_check: dict[str, Any] | None = None
     breaker_reason: str | None = None
+    structured_output: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +162,9 @@ async def run_headless_darwin_turn(
     synthesis_on_progress_stall: bool = True,
     reflect_initial_context: bool | None = None,
     interactive: DarwinInteractiveHost | None = None,
+    response_contract: DarwinResponse | None = None,
+    response_snapshot_limits: dict | None = None,
+    on_response_repair: Callable[..., None] | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -262,10 +267,12 @@ async def run_headless_darwin_turn(
         )
     except ValueError as exc:
         raise DarwinUnavailable(str(exc)) from exc
+    if response_contract is not None:
+        initial_context = "\n\n".join(filter(None, (initial_context, response_contract.instruction)))
     if ((initial_context or required_check is not None)
             and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
         raise DarwinUnavailable("The installed llmcore cannot carry workspace instructions into Darwin decisions")
-    if (limits or recording is not None) and not model_calls_wrapped:
+    if (limits or recording is not None or response_contract is not None) and not model_calls_wrapped:
         raise DarwinUnavailable("llmcore cognitive-cycle model admission unavailable")
     if inline_images and not model_calls_wrapped:
         raise DarwinUnavailable("llmcore cognitive-cycle image admission unavailable")
@@ -527,6 +534,7 @@ async def run_headless_darwin_turn(
     breaker_reason = None
     host_stop: str | None = None
     stream_failed = False
+    structured_output = None
     clock = asyncio.get_running_loop().time
     timeout = limits.timeout_seconds if limits is not None else None
     if recording is not None and recording.opening.get("deadline") is not None:
@@ -556,6 +564,7 @@ async def run_headless_darwin_turn(
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
     )
+    usage.answer_truncated = earlier.get("answer_truncated", False)
     convergence = getattr(getattr(cognitive_cycle_of(manager), "agents_config", None), "convergence", None)
     finalize_reserve = getattr(convergence, "finalize_when_remaining", 0)
     checkpoint_room = 2
@@ -600,9 +609,11 @@ async def run_headless_darwin_turn(
             snapshot = state.to_resume_snapshot(**checkpoint_limits)
             if state.final_answer:
                 snapshot["final_answer"] = state.final_answer
+            final_ready = bool(update["is_final"] and state.final_answer)
             await recording.checkpoint(session_id=session_id, extra={
                 "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
-                "final_ready": bool(update["is_final"] and state.final_answer),
+                "final_ready": final_ready,
+                **({"answer_truncated": usage.answer_truncated} if final_ready and response_contract else {}),
                 **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
                 **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),
                 **{key: None for key in OBSERVATION_KEYS
@@ -662,7 +673,8 @@ async def run_headless_darwin_turn(
     cycle_timeout = asyncio.timeout_at(deadline)
     try:
         async with cycle_timeout, aclosing(updates):
-            finished = False
+            finished = bool(response_contract and earlier.get("final_ready")
+                            and (required_check is None or earlier.get("terminal_verified")))
             if edit_gate is not None and not any((act_resume, decision_resume, observe_resume)):
                 with usage.track(state):
                     finished = await verify_edits(prior_iterations, final=exhausted)
@@ -679,6 +691,12 @@ async def run_headless_darwin_turn(
                         breaker_reason = circuit_breaker_reason(update)
                     if update.get("edit_gate_finished"):
                         break
+            if response_contract is not None and state.final_answer and not final_error:
+                structured_output = await response_contract.settle(
+                    state, provider=provider, model=model, llmcore=llmcore, recording=recording, usage=usage,
+                    moderation=moderation, snapshot_limits=checkpoint_limits if recording else response_snapshot_limits or {},
+                    effort=effort, listed_effort=listed_effort, on_repair=on_response_repair,
+                )
     except DarwinStop as stop:
         host_stop = stop.reason
         final_error = stop.detail or None
@@ -724,6 +742,7 @@ async def run_headless_darwin_turn(
         provider_failure=usage.failure if not answer else None,
         required_check=required_check.report if required_check is not None else None,
         breaker_reason=breaker_reason,
+        structured_output=structured_output,
     )
 
 

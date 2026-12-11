@@ -29,6 +29,10 @@ def run_recorded_darwin(
         with recording.writer.claim():
             if resume:
                 recording.load()
+                supplied_schema = options.pop("response_schema", None)
+                if supplied_schema is not None and (recording.response_contract is None
+                        or supplied_schema.digest != recording.response_contract.schema.digest):
+                    raise ValueError("Resume with the originally recorded Darwin response schema.")
                 if recording.completed is not None:
                     if stream is not None:
                         stream.replayed = True

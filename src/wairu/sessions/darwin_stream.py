@@ -46,11 +46,13 @@ from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
+from inspect import isawaitable
 from math import fsum
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, attempt_budget_cost, attempt_total_tokens
+from wairu.sessions.darwin_response import reply_choice
 from wairu.sessions.hooks import check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.tool_outcomes import (
     format_nested_tool_argument_contract,
@@ -257,7 +259,7 @@ async def _collect_native_decision(provider: Any, stream: AsyncIterator, observa
 
 class _MeteredDarwinProvider:
     def __init__(self, provider: Any, usage: DarwinUsage, instance: str | None, request: Any, phase: str,
-                 *, checkpoint_result: Callable[[Any], dict] | None = None):
+                 *, checkpoint_result: Callable[[Any], dict | Awaitable[dict]] | None = None):
         self._provider = provider
         self._usage = usage
         self._instance = instance
@@ -300,6 +302,8 @@ class _MeteredDarwinProvider:
             response = reply if native_budget is None else await _collect_native_decision(
                 self._provider, reply, self._request.latest if self._request is not None else None, native_budget,
             )
+            if self._phase in {"think", "think.activity", "finalize"} and isinstance(response, dict):
+                self._usage.answer_truncated = reply_choice(response).get("finish_reason") == "length"
             return response
         except BaseException as exc:
             failure = exc
@@ -314,6 +318,8 @@ class _MeteredDarwinProvider:
                     if response is not None and failure is None:
                         if self._checkpoint_result is not None:
                             extra = self._checkpoint_result(response)
+                            if isawaitable(extra):
+                                extra = await extra
                         elif (self._phase == "think" and kwargs.get("stream", False) is False
                               and kwargs.get("tools") and self._usage.approvals is not None):
                             extra = self._usage.approvals.stage_response(_workspace_state.get(), response, number)
@@ -324,6 +330,26 @@ class _MeteredDarwinProvider:
                 if checkpoint is not None:
                     raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the Darwin model attempt.") from exc
                 logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
+
+
+async def repair_darwin_answer(adapter, instance, model, usage, request, checkpoint):
+    from llmcore.models import Message
+
+    options = dict(request["provider_options"])
+    if "response_format" in request:
+        options["response_format"] = request["response_format"]
+    trace = usage.trace
+    with trace.attempt(0, 0, 0, darwin_phase="response_repair") if trace else nullcontext():
+        observed = None
+        if trace is not None:
+            from llmcore.routing.observations import ObservationRequest
+
+            fields = trace.darwin_provider_options(tool_catalog=())
+            if (observer := fields.get("attempt_observer")) is not None:
+                observed = ObservationRequest(observer, None, fields.get("attempt_context"))
+        transport = _MeteredDarwinProvider(adapter, usage, instance, observed, "response_repair", checkpoint_result=checkpoint)
+        return await transport.chat_completion(model=model, context=[Message(**row) for row in request["messages"]],
+                                               stream=False, **options)
 
 
 class _MeteredDarwinProviderManager:
@@ -596,6 +622,7 @@ class DarwinUsage:
         self.trace = trace
         self.observer_factory = observer_factory
         self.failure: dict[str, Any] | None = None
+        self.answer_truncated = False
         self._admission = admission
         self.effects = effects
         self.read_observation = read_observation

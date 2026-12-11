@@ -1,9 +1,11 @@
 """Exercise the installed headless Darwin recorder across process loss."""
 
 import json
+import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -82,6 +84,161 @@ headless_max_iterations = 6
 headless_max_model_attempts = 12
 """)
     return env, profile
+
+
+def test_recorded_darwin_resumes_exact_structured_repair_across_process_cuts(tmp_path):
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.response_schema import ResponseSchema
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("EVIDENCE_FROM_ORIGINAL_READ\n")
+    schema_file = workspace / "answer.schema.json"
+    schema = ResponseSchema({"type": "object", "properties": {"finding": {"type": "string"}}, "required": ["finding"]})
+    schema_file.write_text(schema.text)
+    expected = {"finding": "GOAL_COMPLETE is literal JSON text."}
+    provider = Script()
+    wire = []
+    repair_dispatched, release_repair = Event(), Event()
+
+    def lose_repair_reply():
+        repair_dispatched.set()
+        release_repair.wait(timeout=120)
+        return None
+
+    def answer(body):
+        messages = body["messages"]
+        rendered = json.dumps(messages)
+        wire.append(body.get("response_format"))
+        if "strategic planning agent" in rendered:
+            return "1. Read the evidence.\n2. Summarize it."
+        if "The previous final answer did not satisfy the JSON Schema" in rendered:
+            assert not body.get("tools") and "EVIDENCE_FROM_ORIGINAL_READ" in rendered
+            assert body["response_format"] == schema.native_repair_format()
+            return lose_repair_reply if wire.count(schema.native_repair_format()) == 1 else json.dumps(expected)
+        assert "validates against the following JSON Schema" in rendered
+        if "EVIDENCE_FROM_ORIGINAL_READ" not in rendered:
+            return "source", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+        return 'Final Answer: {"finding":7}'
+
+    cut_program = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+base = DarwinRecording.checkpoint
+async def checkpoint(self, *, extra, **kwargs):
+    await base(self, extra=extra, **kwargs)
+    if os.environ['WAIRU_TEST_CUT'] in extra:
+        os._exit(72)
+DarwinRecording.checkpoint = checkpoint
+main()
+"""
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        config = profile.read_text().replace('default_provider="deepseek"', 'default_provider="schema-peer"')
+        config = config.replace('[providers.deepseek]', '[providers.schema-peer]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536')
+        config = config.replace('tool_loop="coding"', 'tool_loop="coding"\nheadless_native_response_repair=true')
+        profile.write_text(config)
+        common = ["--config", str(profile), "--output-format", "jsonl"]
+        program = [sys.executable, "-B", "-c", cut_program, *common]
+        first = subprocess.run([*program, "--engine", "darwin", "--record-turn", "--response-schema", str(schema_file),
+                                "--allowed-tools", "read_file_lines", "-p", "Read the source and report a finding."],
+                               cwd=workspace, env={**env, "WAIRU_TEST_CUT": "response_repair"}, capture_output=True, text=True, timeout=140)
+        assert first.returncode == 72, first.stdout + first.stderr + repr(provider.failures)
+        assert [frame["type"] for frame in map(json.loads, first.stdout.splitlines())].count("turn.opened") == 1
+        [opened] = [frame for frame in map(json.loads, first.stdout.splitlines()) if frame["type"] == "turn.opened"]
+        turn_id = opened["turn_id"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        recording = find_darwin_recording(turn_id, journal=journal, workspace=str(workspace))
+        recording.load()
+        assert recording.extra["response_repair"]["response_format"] == schema.native_repair_format()
+        assert wire == [None, None, None]
+        schema_file.unlink()
+        profile.write_text(config.replace("headless_native_response_repair=true", "headless_native_response_repair=false"))
+        (workspace / "evidence.txt").write_text("CHANGED_AFTER_APPROVED_READ\n")
+        with subprocess.Popen([*CLI, *common, "--resume-turn", turn_id], cwd=workspace, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
+            try:
+                assert repair_dispatched.wait(timeout=100)
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                owner.communicate(timeout=8)
+                release_repair.set()
+        refused = invoke(workspace, env, profile, "--resume-turn", turn_id, "--output-format", "jsonl", timeout=100)
+        assert refused.returncode == 1 and "Darwin model attempt 4 is unconfirmed" in refused.stderr
+        assert len(wire) == 4
+
+        second = subprocess.run([*program, "--resume-turn", turn_id, "--retry-provider-at", "4"], cwd=workspace,
+                                env={**env, "WAIRU_TEST_CUT": "structured_outcome"}, capture_output=True, text=True, timeout=120)
+        assert second.returncode == 72, second.stdout + second.stderr + repr(provider.failures)
+        recording.load()
+        assert recording.extra["structured_outcome"]["structured_response"] == expected
+        assert recording.completed is None and recording.usage_summary()["model_attempts"] == 5
+        assert wire == [None, None, None, schema.native_repair_format(), schema.native_repair_format()]
+        assert provider.requests[-2]["body"] == provider.requests[-1]["body"]
+        assert "CHANGED_AFTER_APPROVED_READ" not in json.dumps(provider.requests[-1]["body"])
+
+    profile.write_text('[llmcore]\ndefault_provider="unavailable"\n')
+    recovered = invoke(workspace, env, profile, "--resume-turn", turn_id, "--output-format", "jsonl", timeout=100)
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    [result] = [frame for frame in map(json.loads, recovered.stdout.splitlines()) if frame["type"] == "result"]
+    payload = result["result"]
+    assert payload["structured_response"] == expected and payload["engine"] == "darwin"
+    assert payload["response_validation"] == {"status": "valid", "repair_attempts": 1, "schema_sha256": schema.digest}
+    assert payload["usage"]["model_attempts"] == 5 and len(payload["tool_calls"]) == 1
+    assert not provider.failures
+
+
+@pytest.mark.parametrize("case", ["valid-null", "still-invalid", "attempt-limit"])
+def test_unrecorded_darwin_validates_without_exposing_a_draft(tmp_path, case):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    schema_file = workspace / "answer.schema.json"
+    schema_file.write_text('{"type":"null"}')
+    provider = Script()
+    answers = []
+
+    def answer(body):
+        rendered = json.dumps(body["messages"])
+        if "strategic planning agent" in rendered:
+            return "1. Answer the question."
+        if "The previous final answer did not satisfy the JSON Schema" in rendered:
+            assert not body.get("tools") and "response_format" not in body
+            answers.append("correction")
+            return "INVALID_PRIVATE_CORRECTION"
+        answers.append("draft")
+        return "Final Answer: null" if case == "valid-null" else "Final Answer: INVALID_PRIVATE_DRAFT"
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        if case == "attempt-limit":
+            profile.write_text(profile.read_text().replace("headless_max_model_attempts = 12", "headless_max_model_attempts = 2"))
+        result = invoke(workspace, env, profile, "--engine", "darwin", "--response-schema", str(schema_file),
+                        "--output-format", "json", "-p", "Return the JSON answer.", timeout=140)
+    assert not provider.failures
+    valid, corrected = case == "valid-null", case == "still-invalid"
+    assert result.returncode == (0 if valid else 4), result.stdout + result.stderr
+    assert "INVALID_PRIVATE" not in result.stdout
+    payload = json.loads(result.stdout)
+    assert "turn_id" not in payload and payload["engine"] == "darwin"
+    assert answers == (["draft", "correction"] if corrected else ["draft"])
+    assert payload["usage"]["model_attempts"] == len(provider.requests) == (3 if corrected else 2)
+    validation = payload["response_validation"]
+    assert validation["repair_attempts"] == int(corrected)
+    if valid:
+        assert payload["structured_response"] is None and payload["response"] == "null"
+        assert validation["status"] == "valid"
+    else:
+        assert "structured_response" not in payload and payload["response"] == ""
+        assert validation["status"] == "invalid_response" and validation["reason"] == "invalid_json"
 
 
 @pytest.mark.parametrize("allowed", [["read_file_lines"], []], ids=["read-only", "no-tools"])

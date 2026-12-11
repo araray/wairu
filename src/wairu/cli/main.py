@@ -374,7 +374,7 @@ def main_callback(
         help="Headless output format: text, json, or versioned jsonl.",
     ),
     response_schema: Optional[Path] = typer.Option(
-        None, "--response-schema", help="Validate a headless Lite answer against this local JSON Schema.",
+        None, "--response-schema", help="Validate a headless Lite or Darwin answer against this local JSON Schema.",
     ),
     require_check: str | None = typer.Option(
         None, "--require-check", metavar="COMMAND",

@@ -112,7 +112,7 @@ _ATTEMPT_SCHEMAS = (_PROVIDER_SCHEMA, _HTTP_SCHEMA)
 _RECORD_LIMIT = 8192
 _WRITE_BATCH = 32
 _PROVIDER_KINDS = frozenset({"provider.observation", "provider.unavailable"})
-_DARWIN_PHASES = frozenset({"plan", "think", "think.activity", "validate", "reflect", "finalize"})
+_DARWIN_PHASES = frozenset({"plan", "think", "think.activity", "validate", "reflect", "finalize", "response_repair"})
 _COUNCIL_KINDS = frozenset(
     {
         "council.opened",

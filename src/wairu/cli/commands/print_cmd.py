@@ -682,8 +682,8 @@ def print_command(
     if journaled and effective_engine != "lite":
         print("Error: recorded coding turns require the lite engine", file=sys.stderr)
         return EXIT_FATAL
-    if response_schema_path is not None and effective_engine != "lite":
-        print("Error: --response-schema requires the lite engine", file=sys.stderr)
+    if response_schema_path is not None and effective_engine not in {"lite", "darwin"}:
+        print("Error: --response-schema requires the lite or darwin engine", file=sys.stderr)
         return EXIT_FATAL
     if trace_context and trace_file is None:
         print("Error: --trace-context requires --trace-file.", file=sys.stderr)
@@ -772,8 +772,10 @@ def print_command(
                 "attachments": attachments, "direct_route": True, "effort": effort, "permission_mode": permission_mode,
                 "darwin_config": darwin_section, "darwin_limits": darwin_limits, "darwin_verifier": darwin_verifier,
                 "request_guidance": (workspace_instructions or {}).get("text"), "key_from_dotenv": key_from_dotenv,
+                "response_schema": response_schema, "native_response_repair": native_response_repair,
             },
         )
+    direct_route |= response_schema is not None and effective_engine == "darwin"
     recorder = None
     receipts = None
     saved_route = named_launch_route
@@ -1441,6 +1443,11 @@ async def _run_headless(
         hooks.protect_provider_keys(getattr(llmcore, "config", None))
     registry: Optional[Any] = None
     try:
+        from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, DarwinResponse
+
+        answer_contract = darwin_recording.response_contract if darwin_recording is not None else None
+        if answer_contract is None and engine == "darwin" and response_schema is not None:
+            answer_contract = DarwinResponse.render(response_schema, runtime, native=native_response_repair)
         route_options = {}
         opening_to_record = council_opening
         council_source = None
@@ -1454,7 +1461,7 @@ async def _run_headless(
             recovering_route = saved_route is not None and (receipts is not None or darwin_recording is not None) and direct_opening is None
             try:
                 local_model = model
-                if not local_model and darwin_recording is not None:
+                if not local_model and (darwin_recording is not None or answer_contract is not None):
                     local_model = llmcore.get_provider(provider).default_model
                 selected_effort = saved_route.choice.effort if saved_route else effort
                 if opening_preview:
@@ -1575,7 +1582,9 @@ async def _run_headless(
                     "request_guidance": request_guidance, "darwin_config": recorded_config,
                     "verifier_arguments": darwin_verifier, "effort": route_options.get("effort"),
                     "listed_effort": route_options.get("listed_effort", False), "isolated_key": key_from_dotenv is not None,
-                }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None)
+                    **({"response_contract": answer_contract.record} if answer_contract else {}),
+                }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None,
+                    **({"version": DARWIN_RESPONSE_VERSION} if answer_contract else {}))
                 print(f"Recorded Darwin turn {darwin_recording.writer.id}", file=sys.stderr, flush=True)
                 if stream:
                     stream.turn_id = darwin_recording.writer.id
@@ -1625,12 +1634,13 @@ async def _run_headless(
                 stream=stream,
                 effort=route_options.get("effort"),
                 listed_effort=route_options.get("listed_effort", False),
-                pin_route=key_from_dotenv is not None or darwin_recording is not None,
+                pin_route=key_from_dotenv is not None or darwin_recording is not None or answer_contract is not None,
                 limits=darwin_limits,
                 recorder=recorder,
                 initial_context=workspace_guidance_as_context(request_guidance) if request_guidance else "",
                 **({"verifier_arguments": darwin_verifier} if darwin_verifier is not None else {}),
                 **({"recording": darwin_recording} if darwin_recording is not None else {}),
+                **({"response_contract": answer_contract} if answer_contract is not None else {}),
             )
             if handled:
                 return exit_code
@@ -2227,6 +2237,7 @@ async def _run_headless_darwin(
     initial_context: str = "",
     verifier_arguments: dict[str, Any] | None = None,
     recording: Any = None,
+    response_contract: Any = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -2247,6 +2258,7 @@ async def _run_headless_darwin(
         DarwinUnavailable,
         run_headless_darwin_turn,
     )
+    from wairu.sessions.darwin_recording import snapshot_limits
     from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE, tool_argument_feedback_enabled
     from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
 
@@ -2313,13 +2325,16 @@ async def _run_headless_darwin(
                 **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
                 **({"trace": recorder} if recorder is not None else {}),
                 **({"recording": recording} if recording is not None else {}),
+                **({"response_contract": response_contract, "response_snapshot_limits": snapshot_limits(darwin_config),
+                    "on_response_repair": partial(stream.emit, "response.repair_requested", engine="darwin") if stream else None}
+                   if response_contract is not None else {}),
             )
         except asyncio.CancelledError:
             if not claim_interrupt():
                 raise
             result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="operator_interrupt")
         except DarwinUnavailable as e:
-            if limits is None and not attachments and check is None and recording is None:
+            if limits is None and not attachments and check is None and recording is None and response_contract is None:
                 logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
                 return False, EXIT_OK
             logger.warning("Headless Darwin unavailable (%s)", e)
@@ -2328,7 +2343,8 @@ async def _run_headless_darwin(
             )
             result = DarwinHeadlessResult("", 0, "interrupted", termination_reason=reason)
 
-    response = clean_assistant_text(result.response)
+    structured = getattr(result, "structured_output", None)
+    response = clean_assistant_text(result.response) if response_contract is None else ""
     failure = getattr(result, "provider_failure", None)
     reason = getattr(result, "termination_reason", None)
     verification = check.report if check is not None else None
@@ -2337,7 +2353,7 @@ async def _run_headless_darwin(
         recorder.darwin_stop(reason)
     usage = getattr(result, "usage", None)
     payload = {
-        "response": response, "session_id": session_id, "engine": "darwin", "turns": 1,
+        **(structured or {"response": response}), "session_id": session_id, "engine": "darwin", "turns": 1,
         "iterations": result.iterations, "terminal_mode": result.terminal_mode, "termination_reason": reason,
         "tokens_used": usage["total_tokens"] if usage else await _tokens_used(llmcore, session_id),
         **({"usage": usage} if usage else {}), "tool_calls": result.tool_calls,
@@ -2345,7 +2361,7 @@ async def _run_headless_darwin(
         **({"turn_id": recording.writer.id, "native_effects": list(recording.native_effects.values())}
            if recording is not None else {}),
     }
-    if response:
+    if response or structured is not None:
         if recording is not None:
             await recording.complete(payload)
         return True, _emit_headless(payload, output_format, stream)

@@ -10,6 +10,7 @@ from uuid import UUID
 from wairu.sessions.compiler_feedback import valid_compiler_locations
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pending_interactive_darwin_in
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
+from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_attempts import read_fly_attempts
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
@@ -103,6 +104,7 @@ class DarwinRecording:
         self.completed: dict | None = None
         self.abandoned = False
         self.retry_provider_at: int | None = None
+        self.response_contract: DarwinResponse | None = None
 
     @classmethod
     def create(cls, *, interactive_parent: str | None = None):
@@ -146,11 +148,16 @@ class DarwinRecording:
         if kind == "darwin.opened" and not self.opening:
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
                           DARWIN_COORDINATION_HOOK_VERSION)
-                         if self.writer.category == INTERACTIVE_DARWIN_RECORDING else (1,))
+                         if self.writer.category == INTERACTIVE_DARWIN_RECORDING else (1, DARWIN_RESPONSE_VERSION))
             if body.get("version") not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
             if FlyDarwinRoute.from_extra(body) is None:
                 raise ValueError("The Darwin turn has no saved route.")
+            structured = self.writer.category == DARWIN_RECORDING and body["version"] == DARWIN_RESPONSE_VERSION
+            if structured:
+                self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
+            elif "response_contract" in body:
+                raise ValueError("Unexpected response contract in a Darwin recording.")
             if "dialogue_lookup" in body:
                 from wairu.sessions.dialogue_lookup import DialogueLookupPolicy
 
@@ -160,6 +167,15 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
+                if "response_repair" in body or "structured_outcome" in body:
+                    if self.response_contract is None or not self.extra.get("final_ready") or self.extra.get("structured_outcome"):
+                        raise ValueError("Unexpected Darwin response settlement.")
+                    if "response_repair" in body:
+                        if self.extra.get("response_repair"):
+                            raise ValueError("Darwin response correction was already admitted.")
+                        self.response_contract.check_repair(body["response_repair"])
+                    if "structured_outcome" in body:
+                        self.response_contract.check_outcome(body["structured_outcome"])
                 if saved := read_fly_attempts(body, self.writer.workspace, self.session_id):
                     for row in saved["recent"]:
                         number = row["number"]
@@ -192,6 +208,12 @@ class DarwinRecording:
                 }
                 self.extra.update(pending_tool_hook=None, pending_coordination_post_hook=None)
             elif kind == "darwin.completed":
+                if self.response_contract is not None and (
+                    not (settled := self.extra.get("structured_outcome"))
+                    or contract_digest({key: body.get(key) for key in settled}) != contract_digest(settled)
+                    or ("structured_response" in body) != ("structured_response" in settled)
+                ):
+                    raise ValueError("Darwin completion differs from the recorded schema outcome.")
                 self.completed = body
             elif kind == "darwin.abandoned" and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
                 self.abandoned = True
@@ -312,14 +334,17 @@ class DarwinRecording:
                                                   and not self.extra.get("terminal_verified")):
             return None
         snapshot = self.extra["state"]
-        if not (response := clean_assistant_text(snapshot.get("final_answer") or "")):
+        outcome = self.extra.get("structured_outcome") if self.response_contract is not None else {
+            "response": clean_assistant_text(snapshot.get("final_answer") or ""),
+        }
+        if not outcome or (not outcome["response"] and "response_validation" not in outcome):
             return None
         reason = snapshot.get("termination_reason")
         usage = self.usage_summary()
         check = self.extra.get("check_report")
         return {
             "turn_id": self.writer.id, "session_id": self.session_id, "engine": "darwin", "turns": 1,
-            "response": response, "iterations": self.extra["iteration"], "termination_reason": reason,
+            **outcome, "iterations": self.extra["iteration"], "termination_reason": reason,
             "terminal_mode": "forced" if terminal_mode_from_termination_reason(reason) == "forced" else "converged",
             "usage": usage, "tokens_used": usage["total_tokens"], "tool_calls": self.extra.get("tool_calls", []),
             "native_effects": list(self.native_effects.values()),
@@ -343,6 +368,11 @@ class DarwinRecording:
                 "started", "interrupted", "unconfirmed",
             ) else None,
             "pending_verifier": self.extra.get("pending_verifier", False),
+            **({"response_schema_sha256": self.response_contract.schema.digest} if self.response_contract is not None else {}),
+            **({"response_repair_format": "json_schema"}
+               if self.extra.get("response_repair", {}).get("response_format") else {}),
+            **({"response_validation": outcome["response_validation"]}
+               if (outcome := self.extra.get("structured_outcome")) is not None else {}),
             **({"prior_dialogue": dialogue_metadata(dialogue)} if (dialogue := self.opening.get("prior_dialogue")) else {}),
             **({"dialogue_lookup": {key: lookup[key] for key in ("candidates", "limit", "bytes")}}
                if (lookup := self.opening.get("dialogue_lookup")) else {}),
@@ -391,6 +421,9 @@ class DarwinRecording:
             raise ValueError(f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects.")
         latest = self.attempts.get(len(self.attempts))
         pending = latest if latest and latest.get("outcome") in ("started", "interrupted", "unconfirmed") else None
+        if (latest and latest.get("phase") == "response_repair" and latest.get("outcome") == "failed"
+                and self.extra.get("response_repair") and not self.extra.get("structured_outcome")):
+            raise ValueError("The recorded Darwin response correction failed. Inspect its provider attempt before starting a new turn.")
         if pending is not None and retry_provider_at != pending["number"]:
             resume = ("/resume-turn" if self.writer.category == INTERACTIVE_DARWIN_RECORDING
                       else f"--resume-turn {self.writer.id}")

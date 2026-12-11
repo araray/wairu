@@ -13788,6 +13788,13 @@ The default is false. A recorded correction pins its chosen format before
 dispatch. JSONL identifies it with `format: json_schema` on
 `response.repair_requested`. Local validation governs the final result.
 
+Headless `--engine darwin` accepts the same schema file and result fields.
+Darwin carries the schema into its decisions and validates its final answer
+after the work and any required check settle. One bounded correction can use
+the saved tool results on the selected route. It shares Darwin's configured
+model-attempt allowance and deadline. Add `--record-turn` to resume with
+the original schema and correction request after interruption.
+
 On success, plain text mode prints the JSON value. The JSON and JSONL result
 objects also contain `structured_response` and `response_validation`.
 If the correction still fails, exit code 4 means `invalid_response`. JSON
