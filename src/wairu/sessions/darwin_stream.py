@@ -1435,6 +1435,7 @@ def build_darwin_tool_handler(
         receipt = None
         shell_cwd = None
         shell_approval = None
+        file_approval = None
         coordination_action = coordination_snapshot = None
         coordination_post_hook = None
         if source is not None and (coordination_scope is None or source.recorded_scope() != coordination_scope):
@@ -1447,6 +1448,10 @@ def build_darwin_tool_handler(
             # the preview and the post-hook starts after the native receipt.
             if approvals is not None:
                 shell_cwd = approvals.shell_dispatch_cwd(tool_def, arguments)
+                pending = approvals.pending or {}
+                if (native_edit and effects.observe_file_edits and preview is not None
+                        and pending.get("kind") == "file" and pending.get("decision") in ("waiting", "approved")):
+                    file_approval = pending
                 if source is not None and effects.observe_coordination_results:
                     if (approvals.pending or {}).get("kind") == "coordination":
                         coordination_action = approvals.saved_action()
@@ -1463,6 +1468,7 @@ def build_darwin_tool_handler(
                 **({"closes_approval": True} if closes_approval else {}),
                 **({"reviewed_shell": True} if shell_cwd is not None else {}),
                 **({"trace_call": link} if link is not None else {}),
+                **({"file_approval": file_approval} if file_approval is not None and not has_post_hook else {}),
                 **({"council_scope": coordination_scope} if private_council is not None else {}),
                 **({"swarm_scope": coordination_scope, "swarm_routes": swarm_routes} if swarm is not None else {}),
                 **({"coordination_action": coordination_action, "coordination_snapshot": coordination_snapshot,
@@ -1569,6 +1575,9 @@ def build_darwin_tool_handler(
                 if shell_approval is not None:
                     def settlement(_):
                         return effects.observed_shell_fields(receipt, shell_approval)
+                elif file_approval is not None:
+                    def settlement(_):
+                        return effects.observed_file_fields(receipt, file_approval)
                 elif coordination_post_hook is not None:
                     settled_fields = {"pending_coordination_post_hook": None}
                 elif coordination_action is not None:

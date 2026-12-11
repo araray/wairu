@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import select
 import shlex
 import subprocess
 import sys
@@ -613,7 +614,10 @@ main()
         assert f"Journal #{skipped['sequence']} · Post-tool hook skipped · agent_council · unknown" in timeline.stdout
 
 
-@pytest.mark.parametrize("boundary", ["post-image", "changed-after-write", "pre-tool-hook"])
+@pytest.mark.parametrize("boundary", [
+    "post-image", "observe-edit", "observe-settled-edit", "observe-after-post-hook",
+    "observe-corrected-edit", "observe-write-file", "observe-partial-edit", "changed-after-write", "pre-tool-hook",
+])
 def test_avui_recovers_a_darwin_patch_after_the_write_before_receipt(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -628,9 +632,20 @@ def test_avui_recovers_a_darwin_patch_after_the_write_before_receipt(tmp_path, m
     instructions.write_text("Keep LITERAL_ORIGINAL_SCOPE in the active guidance.\n")
     file = workspace / "candidate.txt"
     file.write_text("BEFORE\n")
+    observe_edit = boundary.startswith("observe-")
+    corrected = boundary == "observe-corrected-edit"
+    partial_edit = boundary == "observe-partial-edit"
+    native_tool = "edit_file" if partial_edit else "write_file" if boundary == "observe-write-file" else "patch_file"
+    native_settled = boundary in {"observe-settled-edit", "observe-after-post-hook", "observe-partial-edit"}
     barrier = tmp_path / "native-write"
     ledger = tmp_path / "checks"
     guard_ledger = tmp_path / "pre-tool"
+    post_ledger = tmp_path / "post-tool"
+    post = tmp_path / "post.py"
+    post.write_text(
+        "import os\nfrom pathlib import Path\n"
+        f"with Path({str(post_ledger)!r}).open('a') as log: print(os.environ['WAIRU_TOOL_NAME'], file=log)\n"
+    )
     guard = tmp_path / "guard.py"
     guard.write_text(
         "import os, time\n"
@@ -649,21 +664,47 @@ import asyncio
 from pathlib import Path
 from wairu.cli.main import main
 from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+from wairu.sessions.darwin_recording import DarwinRecording
 
 settle = DarwinEffectCheckpoint.settle
+checkpoint = DarwinRecording.checkpoint
+boundary = {boundary!r}
+tool = {native_tool!r}
+settled = {native_settled!r}
 
 async def stop_after_write(self, receipt, result):
-    if receipt["tool"] == "patch_file" and result["success"]:
+    native_edit = receipt["tool"] == tool and result["success"]
+    if native_edit and not settled:
         Path({str(barrier)!r}).touch()
         await asyncio.sleep(40)
-    return await settle(self, receipt, result)
+    await settle(self, receipt, result)
+    if native_edit and settled and boundary != "observe-after-post-hook":
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(40)
+
+async def stop_after_post_hook(self, *, extra, **kwargs):
+    hook = self.extra.get("pending_tool_hook") or {{}}
+    await checkpoint(self, extra=extra, **kwargs)
+    if (boundary == "observe-after-post-hook" and hook.get("phase") == "post_tool"
+            and hook.get("tool") == "patch_file" and "pending_tool_hook" in extra
+            and extra["pending_tool_hook"] is None):
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(40)
 
 DarwinEffectCheckpoint.settle = stop_after_write
+DarwinRecording.checkpoint = stop_after_post_hook
 main()
 """]
     provider = Script()
     proposals = []
-    patch = {"path": file.name, "old_string": "BEFORE", "new_string": "AFTER"}
+    phases = []
+    arguments = {"path": ("checkout/" if corrected else "") + file.name}
+    if native_tool == "write_file":
+        arguments["content"] = "AFTER\n"
+    elif partial_edit:
+        arguments["edits"] = [{"old": "BEFORE", "new": "AFTER"}, {"old": "MISSING", "new": "UNUSED"}]
+    else:
+        arguments.update(old_string="BEFORE", new_string="AFTER")
 
     def answer(body):
         messages = json.dumps(body["messages"])
@@ -671,18 +712,28 @@ main()
         if "strategic planning agent" in messages:
             return "1. Inspect the candidate.\n2. Repair it.\n3. Report."
         if "You are a reflective AI agent" in messages:
+            if partial_edit and proposals == ["read", "edit"]:
+                assert "saved_file_edit" in messages and "Only part of the approved edit applied" in messages
+                assert re.search(r'\bfailed[\\"]+:\s*1\b', messages)
+                phases.append("reflect-after-partial")
             return "STEP_COMPLETED: no\nPROGRESS: 0.25"
         if not proposals:
             proposals.append("read")
             return "before-read", "read_file_lines", {"path": file.name, "offset": 1, "limit": 1}
         if len(proposals) == 1:
-            proposals.append("patch")
-            return "approved-patch", "patch_file", patch
+            proposals.append("edit")
+            return "approved-edit", native_tool, arguments
+        if observe_edit:
+            assert "saved_file_edit" in messages and "candidate.txt" in messages
+            if corrected:
+                assert "edit_path_resolution" in messages and "checkout/candidate.txt" in messages
+            proposals.append("answer")
+            return "Final Answer: The earlier edit has been recovered."
         assert "approved post-image observed" in messages
         if len(proposals) == 2:
             assert "before-read" in messages or "BEFORE" in messages
             proposals.append("duplicate")
-            return "repeated-patch", "patch_file", patch
+            return "repeated-patch", native_tool, arguments
         proposals.append("answer")
         assert "covered by Darwin recovery" in messages
         return "Final Answer: The earlier edit has been recovered."
@@ -691,9 +742,13 @@ main()
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        observation = "false" if boundary == "post-image" else "true"
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+                           + f"repl_observe_file_edits = {observation}\n"
                            + "\n[wairu.hooks]\nrequire_pre_tool = true\n"
                            + "pre_tool = " + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
+                           + (f"post_tool = {json.dumps([sys.executable, '-B', str(post)])}\n"
+                              if boundary == "observe-after-post-hook" else "")
                            + "\n[wairu.project]\nscoped_instructions = true\n")
         traces = tmp_path / "traces"
         options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "edit-recovery",
@@ -707,7 +762,8 @@ main()
                 assert file.read_text() == "BEFORE\n" and not ledger.exists()
                 peer.send(b"/allow 1\r")
             while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
-                time.sleep(0.025)
+                if select.select([peer.output], [], [], 0.025)[0] and peer.process.poll() is None:
+                    peer.read("Darwin native edit crash barrier")
             assert barrier.is_file() and not ledger.exists()
             assert file.read_text() == ("BEFORE\n" if boundary == "pre-tool-hook" else "AFTER\n")
             peer.kill()
@@ -723,8 +779,12 @@ main()
             assert status["pending_tool_hook"] == {"phase": "pre_tool", "tool": "patch_file"}
             assert status["effect"] is None
         else:
-            assert status["effect"]["tool"] == "patch_file" and status["effect"]["state"] == "started"
+            assert status["effect"]["tool"] == native_tool
+            expected_state = ("failed" if partial_edit else "succeeded") if native_settled else "started"
+            assert status["effect"]["state"] == expected_state
             effect_id = status["effect"]["id"]
+            if observe_edit or boundary == "changed-after-write":
+                assert status["pending_file_observation"] == {"effect": effect_id, "tool": native_tool, "iteration": 2}
 
         instructions.write_text("NEW_SCOPE_AFTER_RESTART\n")
         if boundary == "changed-after-write":
@@ -735,10 +795,10 @@ main()
             if boundary == "pre-tool-hook":
                 peer.terminal(b"The pre_tool hook for patch_file")
             else:
-                peer.terminal(b"Last native effect patch_file")
+                peer.terminal(f"Last native effect {native_tool}".encode())
                 peer.terminal(b"/resume-turn")
             peer.send(b"/resume-turn\r")
-            if boundary != "post-image":
+            if boundary in {"changed-after-write", "pre-tool-hook"}:
                 peer.terminal(b"Darwin's pre_tool hook for patch_file" if boundary == "pre-tool-hook"
                               else b"has an unknown outcome")
                 assert len(provider.requests) == before and not ledger.exists()
@@ -755,7 +815,7 @@ main()
         shown = invoke(workspace, env, profile, "turn", "show", turn)
         assert shown.returncode == 0, shown.stderr
         status = json.loads(shown.stdout)
-        if boundary != "post-image":
+        if boundary in {"changed-after-write", "pre-tool-hook"}:
             assert status["state"] == "open"
             assert file.read_text() == ("BEFORE\n" if boundary == "pre-tool-hook" else "ANOTHER EDIT\n")
             assert not ledger.exists()
@@ -763,21 +823,37 @@ main()
             return
         assert status["state"] == "completed" and status["required_check"]["status"] == "passed"
         assert status["usage"]["model_attempts"] == len(provider.requests)
-        assert not provider.failures and proposals == ["read", "patch", "duplicate", "answer"]
+        assert not provider.failures
+        assert proposals == (["read", "edit", "answer"] if observe_edit else ["read", "edit", "duplicate", "answer"])
+        if partial_edit:
+            assert phases == ["reflect-after-partial"]
         trace = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn)
         assert trace.returncode == 0, trace.stderr
         timeline = json.loads(trace.stdout)
         assert len(timeline["captures"]) == 2 and all(segment["registered"] for segment in timeline["captures"])
-        assert [row for row in timeline["darwin"]["native_effects"] if row["tool"] == "patch_file"] == [
-            {"id": effect_id, "tool": "patch_file", "state": "succeeded", "recovered": True},
+        assert [row for row in timeline["darwin"]["native_effects"] if row["tool"] == native_tool] == [
+            {"id": effect_id, "tool": native_tool, "state": "failed" if partial_edit else "succeeded", "recovered": True},
         ]
+        if observe_edit:
+            watch = invoke(workspace, env, profile, "turn", "watch", turn, "--json", "--once")
+            assert watch.returncode == 0, watch.stderr
+            frames = [json.loads(line) for line in watch.stdout.splitlines()]
+            [recorded] = [event for row in frames for event in row.get("events", ())
+                          if event["type"] == "darwin.observation_committed"]
+            assert recorded["effect"] == effect_id and recorded["iteration"] == 2 and recorded["tool"] == native_tool
     assert ledger.read_text().splitlines() == ["verified"]
-    assert guard_ledger.read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert guard_ledger.read_text().splitlines() == ["read_file_lines", native_tool, "run_command"]
+    if boundary == "observe-after-post-hook":
+        assert post_ledger.read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     captures = [inspect_trace(path) for path in traces.glob("*.jsonl")]
     assert len(captures) == 2 and all(report["turn_id"] == turn for report in captures)
     [finished] = [report for report in captures if report["closed"]]
-    [duplicate] = [call for call in finished["tool_calls"] if call["tool"] == "patch_file"]
-    assert duplicate["last_observation"] == "call.blocked" and duplicate["approval_wait_ns"] is None
+    resumed_patches = [call for call in finished["tool_calls"] if call["tool"] == native_tool]
+    if observe_edit:
+        assert resumed_patches == []
+    else:
+        [duplicate] = resumed_patches
+        assert duplicate["last_observation"] == "call.blocked" and duplicate["approval_wait_ns"] is None
 
 
 def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tmp_path, monkeypatch):

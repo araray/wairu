@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from wairu.sessions.mutation_preview import MutationPreview
 
 EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_failed"})
+FILE_OBSERVATION = "pending_file_observation"
+OBSERVATION_KEYS = ("pending_shell_observation", FILE_OBSERVATION, "pending_coordination_observation")
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _RECOVERY_CONTEXT_LIMIT = 16
 _COMPILER_READ_GUIDANCE = ("Compiler output already captured. Use the focused workspace read suggestions "
@@ -76,6 +78,7 @@ class DarwinEffectCheckpoint:
         turn_id: str | None = None, record_tool_hooks: bool = False,
         safe_shell_text=None, shell_feedback_chars: int = 0,
         observe_shell_results: bool = False,
+        observe_file_edits: bool = False,
         observe_coordination_results: bool = False,
         bind_coordination_at_dispatch: bool = False,
         compiler_resolver=None, diagnostic_context_lines: int = DEFAULT_DIAGNOSTIC_CONTEXT_LINES,
@@ -89,6 +92,7 @@ class DarwinEffectCheckpoint:
         self._safe_shell_text = safe_shell_text
         self._shell_feedback_chars = shell_feedback_chars
         self.observe_shell_results = observe_shell_results
+        self.observe_file_edits = observe_file_edits
         self.observe_coordination_results = observe_coordination_results
         self.bind_coordination_at_dispatch = bind_coordination_at_dispatch
         self._compiler_resolver = compiler_resolver
@@ -148,7 +152,7 @@ class DarwinEffectCheckpoint:
             self._recovered[recorded["signature"]] = recorded
         if recorded is not None or history:
             await self._save(None, history={})
-        observing = {binding["effect"] for key in ("pending_shell_observation", "pending_coordination_observation")
+        observing = {binding["effect"] for key in OBSERVATION_KEYS
                      if (binding := self._observation_binding(extra, key)) is not None}
         receipts = [receipt for receipt in self._recovered.values() if receipt["id"] not in observing]
         if not receipts:
@@ -265,11 +269,46 @@ class DarwinEffectCheckpoint:
             ),
         )
 
+    def saved_file_observation(self, extra: dict):
+        if (binding := self._observation_binding(extra, FILE_OBSERVATION)) is None:
+            return None
+        from llmcore.agents.cognitive.models import ObserveResumeCheckpoint
+        from llmcore.models import ToolResult
+
+        action, effect = self._observation_action(binding)
+        proof = effect.get("file_edit")
+        if not self.observe_file_edits or not proof or not _confirmed_edit(effect, proof):
+            raise ValueError("The saved Darwin observation does not match a confirmed local edit.")
+        failed = proof.get("failed_edits", 0)
+        if effect["state"] != ("failed" if failed else "succeeded"):
+            raise ValueError("The saved Darwin edit outcome differs from its approved post-image.")
+        feedback = {"source": "saved_file_edit", "path": proof["path"],
+                    "revision": proof["after"], "size": proof["size"]}
+        if action.action.name == "edit_file":
+            edits = action.action.arguments.get("edits")
+            if not isinstance(edits, list) or not 0 <= failed < len(edits):
+                raise ValueError("The saved Darwin edit counts differ from the approved action.")
+            feedback.update(applied=len(edits) - failed, failed=failed)
+        if failed:
+            feedback["error"] = "Only part of the approved edit applied. Read the file at its current revision before repairing it."
+        if correction := binding.get("corrected_path"):
+            feedback["edit_path_resolution"] = {"requested_path": action.action.arguments["path"], "path": correction}
+        return ObserveResumeCheckpoint(
+            **action.model_dump(),
+            result=ToolResult(
+                tool_call_id=action.action.id, content=json.dumps(feedback, ensure_ascii=False), is_error=bool(failed),
+            ),
+        )
+
     @staticmethod
     def _observation_binding(extra: dict, key: str) -> dict | None:
         binding = extra.get(key)
-        if binding is not None and (not isinstance(binding, dict) or binding.keys() != {"effect", "act"}
-                                    or not isinstance(binding["effect"], str)):
+        if binding is None:
+            return None
+        allowed = ({"corrected_path"} if key == FILE_OBSERVATION else set())
+        if (not isinstance(binding, dict) or binding.keys() - allowed != {"effect", "act"}
+                or not isinstance(binding["effect"], str)
+                or ("corrected_path" in binding and not _relative_file_path(binding["corrected_path"]))):
             raise ValueError("Invalid Darwin observation binding.")
         return binding
 
@@ -277,7 +316,10 @@ class DarwinEffectCheckpoint:
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
 
         action = ActResumeCheckpoint.model_validate(binding["act"])
-        signature = contract_digest({"tool": action.action.name, "arguments": action.action.arguments})
+        arguments = action.action.arguments
+        if correction := binding.get("corrected_path"):
+            arguments = {**arguments, "path": correction}
+        signature = contract_digest({"tool": action.action.name, "arguments": arguments})
         effect = self._recovered.get(signature)
         if action.session_id != self.session_id or effect is None or effect["id"] != binding["effect"]:
             raise ValueError("The saved Darwin observation belongs to a different invocation.")
@@ -362,6 +404,22 @@ class DarwinEffectCheckpoint:
             return {}
         if pending := self._shell_observation(effect, approval):
             return {"pending_shell_observation": pending}
+        return {}
+
+    @staticmethod
+    def _file_observation_fields(effect: dict, approval: dict) -> dict:
+        if not effect.get("file_edit"):
+            return {}
+        observation = {"effect": effect["id"], "act": approval["act"]}
+        if correction := approval.get("path_correction"):
+            observation["corrected_path"] = correction["path"]
+        return {FILE_OBSERVATION: observation}
+
+    def observed_file_fields(self, receipt: dict, approval: dict) -> dict:
+        effect = self._effect
+        if (effect is not None and effect["id"] == receipt["id"]
+                and (proof := effect.get("file_edit")) and _confirmed_edit(effect, proof)):
+            return self._file_observation_fields(effect, approval)
         return {}
 
     def _shell_observation(self, effect: dict, approval) -> dict | None:
@@ -535,6 +593,7 @@ class DarwinEffectCheckpoint:
         self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
         reviewed_shell: bool = False, trace_call: dict | None = None, council_scope: dict | None = None,
         swarm_scope: dict | None = None, swarm_routes: str | None = None,
+        file_approval: dict | None = None,
         coordination_action: ActResumeCheckpoint | None = None,
         coordination_snapshot: dict | None = None, coordination_post_hook: str | None = None,
     ) -> dict:
@@ -580,9 +639,9 @@ class DarwinEffectCheckpoint:
             # that authorizes the next invocation. Live repeats still work.
             history.pop(previous["signature"], None)
             history[previous["signature"]] = previous
-        fields = None
+        fields = self._file_observation_fields(receipt, file_approval) if file_approval is not None else {}
         if coordination_action is not None:
-            fields = self._observation_fields("pending_coordination_observation", receipt, coordination_action)
+            fields.update(self._observation_fields("pending_coordination_observation", receipt, coordination_action))
             if coordination_snapshot is not None:
                 fields["state"] = coordination_snapshot
             if coordination_post_hook is not None:
@@ -621,6 +680,9 @@ class DarwinEffectCheckpoint:
             state = "succeeded"
         elif ("exit_code" in shell or shell.get("state") == "blocked"
               or (receipt.get("swarm") and self._coordination_outcome_known(receipt, execution))
+              or ((proof := receipt.get("file_edit")) and proof.get("failed_edits")
+                  and evidence.get("revision") == proof["after"] and execution.get("success") is True
+                  and payload.get("failed") == proof["failed_edits"])
               or execution.get("error_code") in {"invalid_args", "council_delivery_withheld", "swarm_not_admitted"}):
             state = "failed"
         else:
@@ -648,16 +710,21 @@ class DarwinEffectCheckpoint:
                 if locations:
                     settled["compiler_locations"] = locations
         if self._effect != settled:
+            fields = {}
             clear_coordination = (
                 (receipt.get("private_council") or receipt.get("swarm"))
                 and state == "failed"
                 and not self._coordination_outcome_known(receipt, execution)
                 and getattr(self._manager, "extra", {}).get("pending_coordination_observation")
             )
+            if clear_coordination:
+                fields.update(pending_coordination_observation=None, pending_coordination_post_hook=None)
+            if (state != "unknown" and (proof := settled.get("file_edit")) and not _confirmed_edit(settled, proof)
+                    and (getattr(self._manager, "extra", {}).get(FILE_OBSERVATION) or {}).get("effect") == receipt["id"]):
+                fields[FILE_OBSERVATION] = None
             await self._save(
                 settled, pending_observation=self._shell_observation(settled, shell_approval),
-                fields={"pending_coordination_observation": None, "pending_coordination_post_hook": None}
-                if clear_coordination else None,
+                fields=fields,
             )
         if state == "unknown":
             raise DarwinStop("effect_outcome_unknown", self.review_message(settled, turn_id=self.turn_id))

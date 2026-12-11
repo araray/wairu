@@ -205,6 +205,8 @@ repl_history_bytes = 8192
 # repl_cycle_timeout_seconds = 600
 # Pin the corrected path and diff before reviewing an unambiguous local edit.
 # repl_correct_edit_prefixes = true
+# Resume an approved native file edit in its original iteration on compatible llmcore.
+# repl_observe_file_edits = true
 
 # Allow the workspace's companion host to review exact local proposals.
 repl_share_approvals = false

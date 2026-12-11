@@ -353,6 +353,10 @@ class DarwinRecording:
                if (decision := self.extra.get("pending_native_decision")) else {}),
             **({"pending_shell_observation": observed["effect"]}
                if (observed := self.extra.get("pending_shell_observation")) else {}),
+            **({"pending_file_observation": {
+                "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
+                "iteration": observation["act"]["iteration"],
+            }} if (observation := self.extra.get("pending_file_observation")) else {}),
             **({"pending_coordination_observation": {
                 "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
                 "iteration": observation["act"]["iteration"],

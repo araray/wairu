@@ -132,6 +132,16 @@ async def start_recorded_darwin(
         if type(enabled) is not bool:
             raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
         darwin_config[name] = enabled
+    cycle = cognitive_cycle_of(manager)
+    observes_edits = all(getattr(cycle, capability, False) is True for capability in (
+        "supports_act_resume", "supports_native_decision_resume", "supports_observe_resume",
+    ))
+    observe_edits = cfg.get("repl_observe_file_edits", observes_edits)
+    if type(observe_edits) is not bool:
+        raise ValueError("[wairu.darwin].repl_observe_file_edits must be a boolean.")
+    if observe_edits and not observes_edits:
+        raise ValueError("The installed llmcore cannot continue a recorded file edit at OBSERVE.")
+    darwin_config["repl_observe_file_edits"] = observe_edits
     radius = cfg.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES)
     if type(radius) is not int or not 0 <= radius <= 20:
         raise ValueError("[wairu.darwin].repl_diagnostic_context_lines must be a whole number from 0 to 20.")
@@ -202,7 +212,6 @@ async def start_recorded_darwin(
         swarm = getattr(session, "_swarm", None)
         swarm_scope = swarm.recorded_scope() if swarm is not None else None
         version = DARWIN_COORDINATION_HOOK_VERSION if swarm_scope or council_scope else 1
-        cycle = cognitive_cycle_of(manager)
         if (version == DARWIN_COORDINATION_HOOK_VERSION
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):

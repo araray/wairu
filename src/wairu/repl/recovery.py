@@ -604,6 +604,8 @@ class TurnRecovery:
             lines.append(f"Saved decision {decision['tool']} from model attempt {decision['attempt']} · before review.")
         if status.get("pending_shell_observation"):
             lines.append("Saved shell exit · ready to continue from its tool result.")
+        if observation := status.get("pending_file_observation"):
+            lines.append(f"Saved {observation['tool']} call · check its edit result for iteration {observation['iteration']}.")
         if observation := status.get("pending_coordination_observation"):
             lines.append(f"Saved {observation['tool']} call · its result belongs to iteration {observation['iteration']}.")
             if observation.get("post_tool_pending"):

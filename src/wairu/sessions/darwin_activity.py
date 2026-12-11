@@ -102,11 +102,11 @@ class DarwinWatch:
             yield {"type": "darwin.approval", "state": state, "reopened": True, **review}
         if (saved := body.get("pending_shell_observation")) and saved != previous.get("pending_shell_observation"):
             yield {"type": "darwin.observation_ready", "effect": saved["effect"]}
-        if ("pending_coordination_observation" in body and body["pending_coordination_observation"] is None
-                and "iteration" in body and (saved := previous.get("pending_coordination_observation"))):
-            action = saved["act"]
-            yield {"type": "darwin.observation_committed", "effect": saved["effect"],
-                   "tool": _tool_name(action["action"]["name"]), "iteration": action["iteration"]}
+        for key in ("pending_coordination_observation", "pending_file_observation"):
+            if key in body and body[key] is None and "iteration" in body and (saved := previous.get(key)):
+                action = saved["act"]
+                yield {"type": "darwin.observation_committed", "effect": saved["effect"],
+                       "tool": _tool_name(action["action"]["name"]), "iteration": action["iteration"]}
         if (hook := body.get("pending_tool_hook")) and hook != previous.get("pending_tool_hook"):
             if hook["phase"] in ("pre_tool", "post_tool"):
                 yield {"type": "darwin.hook_started", "tool": _tool_name(hook["tool"]), "phase": hook["phase"]}

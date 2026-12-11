@@ -13332,6 +13332,7 @@ repl_record_turns = true
 # repl_diagnostic_read_hints = true
 # repl_correct_read_prefixes = true
 # repl_correct_edit_prefixes = true
+# repl_observe_file_edits = true
 ```
 
 With this profile, Darwin saves the task, original context, provider
@@ -13341,6 +13342,14 @@ Reopen the same launch directory and session with
 inspect the pending turn, then `/resume-turn` to continue. A verified
 post-image protects the matching approved edit from re-execution.
 The saved verifier still asks for separate shell approval.
+
+On compatible llmcore versions, Wairu can resume an approved local
+`patch_file`, `edit_file` or `write_file` in its original Darwin iteration.
+`/recovery` and `wairu turn show TURN_ID` identify the saved call. During
+resume, Wairu uses the saved native result or verifies the approved
+post-image before continuing. A partial edit carries its saved applied
+and failed counts. Set `repl_observe_file_edits = false` to use the earlier
+historical feedback for new turns. Each turn keeps the setting it opened with.
 
 New recorded Darwin turns carry recent settled prompt-and-reply pairs
 from the same workspace and conversation. Matching recorded Lite
