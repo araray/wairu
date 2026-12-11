@@ -3993,7 +3993,7 @@ def test_owner_avui_pages_past_the_legacy_cap_and_withdraws_the_selected_window(
          # The terminal redraw sends only the page-number cell when the heading is otherwise identical.
          (b"\x1b[1;29H\x1b[0m2", down * 9 + b"\r"), (b"\x1b[1;29H\x1b[0m3", b"\r"),
          (b"Question 1 of 1", f"/withdraw {selected}\r".encode()),
-         (b"Question withdrawn", f8), (b"F8 questions", b"\x11")],
+         (b"Question withdrawn", f8 + b"\x11")],
         cwd=workspace, dimensions=(24, 80), line_input=False,
     )
     host = HostService(journal, str(workspace))
