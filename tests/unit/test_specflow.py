@@ -243,7 +243,8 @@ def test_verifier_fingerprint_fails_closed_on_excess_or_linked_inputs(tmp_path):
     assert observe_check_inputs(root, scope, task_path) is None
 
 
-def test_verifier_fingerprint_checks_earlier_inputs_after_the_last_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("unchanged_stamp", [False, True], ids=["metadata-change", "same-metadata"])
+def test_verifier_fingerprint_checks_earlier_inputs_after_the_last_read(tmp_path, monkeypatch, unchanged_stamp):
     from wairu import spec_check_inputs
 
     source = tmp_path / "app.py"
@@ -253,15 +254,21 @@ def test_verifier_fingerprint_checks_earlier_inputs_after_the_last_read(tmp_path
     before = observe_check_inputs(tmp_path, scope, "tasks.md")
     assert before
     observe_file = spec_check_inputs._file_input
+    stamp = spec_check_inputs._stamp
+    pending_change = True
 
     def change_source_during_task_read(path, remaining, deadline):
+        nonlocal pending_change
         result = observe_file(path, remaining, deadline)
-        if path.name == "tasks.md":
+        if path.name == "tasks.md" and pending_change:
+            pending_change = False
             source.write_text("VALUE = 2\n")
         return result
 
     with monkeypatch.context() as patch:
         patch.setattr(spec_check_inputs, "_file_input", change_source_during_task_read)
+        if unchanged_stamp:
+            patch.setattr(spec_check_inputs, "_stamp", lambda info: (*stamp(info)[:4], 0, 0))
         assert observe_check_inputs(tmp_path, scope, "tasks.md") is None
 
     after = observe_check_inputs(tmp_path, scope, "tasks.md")

@@ -113,10 +113,21 @@ def observe_check_inputs(root: Path, scope: dict, required_paths: str | tuple[st
             remaining -= read
             mode = stat.S_IMODE(info.st_mode) if info is not None else None
             rows.append((path, mode, digest))
-            observed.append((source, _stamp(info) if info is not None else None))
+            observed.append((source, _stamp(info) if info is not None else None, digest))
+        # A same-size rewrite can share the original filesystem timestamps.
+        # Recheck the bytes under the same deadline and per-pass byte limit.
+        remaining = scope["max_bytes"]
+        for source, stamp, digest in observed:
+            if monotonic() >= deadline:
+                return None
+            info, current_digest, read = _file_input(source, remaining, deadline)
+            current_stamp = _stamp(info) if info is not None else None
+            if current_stamp != stamp or current_digest != digest:
+                return None
+            remaining -= read
         if not scope["paths"] and _git_paths(root, scope, deadline) | required != paths:
             return None
-        for source, stamp in observed:
+        for source, stamp, _ in observed:
             if monotonic() >= deadline or _visible_stamp(source) != stamp:
                 return None
         return contract_digest(rows) if monotonic() < deadline else None
