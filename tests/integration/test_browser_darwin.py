@@ -6,6 +6,7 @@ import os
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
+from urllib.parse import urldefrag
 from uuid import uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from aiohttp import ClientSession
 
 from benchmarks import replacement
 from tests.integration.test_browser_companion import browser_bridge, browser_expect, open_browser, request
+from tests.integration.test_browser_sharing import https_relay
 from tests.integration.test_companion_socket import local_host, ready_socket
 from tests.integration.test_darwin_background_questions import _ANSWER, _FOLLOWUP, _ORIGIN, _profile, _provider
 from tests.integration.test_recorded_darwin import invoke, profile_for
@@ -79,8 +81,11 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
             identifier = turn["id"]
             path = f"api/turns/{identifier}"
             with local_host(workspace, env["HOME"], endpoint, command=(launcher, "host"), env=env) as listener:
-                async with ready_socket(listener, endpoint, workspace), ClientSession() as session, AsyncExitStack() as browser:
-                    with browser_bridge(workspace, endpoint, "--control") as link:
+                async with (
+                    ready_socket(listener, endpoint, workspace), ClientSession() as session,
+                    https_relay(tmp_path) as (share_origin, _, relay, bind), AsyncExitStack() as browser,
+                ):
+                    with browser_bridge(workspace, endpoint, "--control", "--share-origin", share_origin, on_share=bind) as link:
                         index = await request(session, link, "api/turns")
                         assert [(row["id"], row["engine"]) for row in index["streams"]] == [(identifier, "darwin")]
                         activity = await request(session, link, path)
@@ -129,6 +134,19 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                         assert offer["file"]["path"] == "answer.py" and target.read_text() == "value = 1\n"
                         await request(session, link, approval, method="POST", headers=origin,
                                       data={"tag": submission["tag"], "approved": True}, status=409)
+
+                        grant = await request(session, link, "api/share/grants", method="POST", headers=origin,
+                                              data={"kind": "turn", "record_id": identifier,
+                                                    "role": "controller", "minutes": 5}, status=201)
+                        share = urldefrag(grant["link"])
+                        share_headers = {"Origin": share_origin}
+                        assert (await request(relay, share, path))["question_view"] is False
+                        await request(relay, share, address, status=404)
+                        shared = await request(relay, share, approval)
+                        assert shared["file"] == offer["file"] and shared["review"] != offer["review"]
+                        await request(relay, share, approval, method="POST", headers=share_headers,
+                                      data={**offer["review"], "approved": True}, status=409)
+
                         await asyncio.to_thread(evaluate, "[...document.querySelectorAll('#approval-detail button')]"
                                                 ".find(b => b.textContent.startsWith('Approve')).click()")
                         await browser_expect(evaluate, "document.querySelector('#notice').innerText.includes('Approval recorded')")
@@ -140,6 +158,9 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                         posted = await request(session, link, approval, method="POST", headers=origin,
                                                data={**offer["review"], "approved": True})
                         assert first == {**posted, "state": "decided"}
+                        shared_reply = await request(relay, share, approval, method="POST", headers=share_headers,
+                                                     data={**shared["review"], "approved": True})
+                        assert shared_reply == posted
                         await request(session, link, approval, method="POST", headers=origin,
                                       data={**offer["review"], "approved": False}, status=409)
                         saved = await request(session, link, address)
