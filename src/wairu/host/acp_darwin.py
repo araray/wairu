@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from collections import Counter
 
 from acp import RequestError
 from acp.schema import LoadSessionResponse, PromptResponse
@@ -14,8 +15,10 @@ from wairu.repl.darwin_recovery import resume_recorded_darwin
 from wairu.repl.session import REPLSession
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.darwin_approval import reviewed_arguments
-from wairu.sessions.darwin_recording import latest_interactive_darwin
+from wairu.sessions.darwin_dialogue import read_dialogue
+from wairu.sessions.darwin_recording import find_darwin_recording, latest_interactive_darwin
 from wairu.sessions.darwin_stream import DarwinStop
+from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.response_schema import ResponseSchema, response_failure_text
@@ -88,6 +91,8 @@ class DarwinAcp(WairuAcp):
     engine = "darwin"
     session_table = "acp_darwin_sessions"
     commands = {
+        "archive": "Close the reviewed interrupted turn (/archive TURN_ID SEQUENCE)",
+        "archive-review": "Review the settled dialogue and outstanding effects before archiving",
         "recovery": "Inspect the recorded Darwin turn and any unconfirmed request",
         "resume": "Resume the recorded Darwin turn",
         "retry-provider": "Authorize one resend of a saved attempt (/retry-provider TURN_ID NUMBER)",
@@ -134,6 +139,10 @@ class DarwinAcp(WairuAcp):
             page = await asyncio.to_thread(self.host.call, "conversation.transcript", params)
             for row in page["records"]:
                 kind = row["kind"]
+                if kind == "turn.archived" and row.get("engine") == self.engine:
+                    await bridge.send_text("Darwin turn archived. Its recorded effects remain in the workspace.",
+                                           message_id=f"{row['turn_id']}/{kind}")
+                    continue
                 if kind not in {"turn.opened", "turn.closed"}:
                     continue
                 text = row["text"]
@@ -155,11 +164,98 @@ class DarwinAcp(WairuAcp):
             elif read := status.get("pending_read_observation"):
                 message += f" Saved {read['tool']} result from iteration {read['iteration']}."
             message += " Send `/resume` to continue from the recorded boundary."
+        if turn.pending:
+            message += " Send `/archive-review` to inspect closing this turn."
         await bridge.send_text(message)
         fields = {"wairu.dev/turnId": turn.writer.id, "wairu.dev/darwinRecovery": status}
         if status.get("pending_editor_handoff"):
             fields["wairu.dev/editorHandoff"] = "editor_handoff_pending"
         return fields
+
+    def _darwin_coordinator(self, session_id):
+        return DarwinVerifierReceipts(session_id, journal=self.journal, workspace=self.workspace).writer
+
+    async def _inspect_archive(self, bridge, turn):
+        review = None
+        if turn is not None and turn.pending:
+            writer = turn.writer
+            source, owner = await asyncio.gather(
+                asyncio.to_thread(read_dialogue, writer.journal, writer.workspace, writer.parent,
+                                  limit=1, before_turn=writer.id),
+                asyncio.to_thread(self._darwin_coordinator(bridge.session_id).claimed),
+            )
+            status = turn.status()
+            checks = ("pending_provider_at", "pending_verifier", "pending_tool_hook", "pending_editor_handoff",
+                      "pending_approval", "pending_file_observation", "pending_shell_observation",
+                      "pending_coordination_observation")
+            outstanding = {key: status[key] for key in checks if status.get(key)}
+            if turn.extra.get("session_start") == "started":
+                outstanding["session_start"] = "unknown"
+            review = {
+                "engine": self.engine, "turn_id": writer.id, "state": "open", "sequence": writer.tail,
+                "owner_active": owner,
+                "settled_prefix": {key: source[0][key] for key in ("turn_id", "sequence")} if source else None,
+                "effect_counts": dict(Counter(effect["state"] for effect in turn.native_effects.values())),
+                "outstanding": outstanding,
+            }
+            lines = [f"Darwin turn {writer.id} · journal #{writer.tail}."]
+            if prefix := review["settled_prefix"]:
+                lines.append(f"Settled dialogue through {prefix['turn_id']} #{prefix['sequence']}.")
+            else:
+                lines.append("No earlier settled Darwin dialogue.")
+            if counts := review["effect_counts"]:
+                lines.append("Recorded effects · " + " · ".join(f"{count} {state}" for state, count in sorted(counts.items())))
+            if attempt := status["pending_provider_at"]:
+                lines.append(f"Provider attempt {attempt} is unconfirmed.")
+            if status["pending_verifier"]:
+                lines.append("The required check outcome is unknown.")
+            if "session_start" in outstanding:
+                lines.append("The session startup hook outcome is unknown.")
+            if hook := status.get("pending_tool_hook"):
+                lines.append(f"The {hook['phase']} hook outcome for {hook['tool']} is unknown.")
+            if handoff := status.get("pending_editor_handoff"):
+                lines.append(f"The editor's {handoff['tool']} acknowledgment is pending.")
+            if approval := status.get("pending_approval"):
+                lines.append(f"Approval for {approval['tool']} · {approval['decision']}.")
+            if status.get("pending_file_observation") or status.get("pending_shell_observation"):
+                lines.append("A recorded workspace effect awaits observation.")
+            if coordination := status.get("pending_coordination_observation"):
+                lines.append(f"The {coordination['tool']} result awaits observation.")
+            lines.append("Archiving preserves workspace effects and leaves uncertain outcomes unresolved.")
+            if owner:
+                lines.append("The coordinator is active. Cancel the turn or wait for it to stop, then review again.")
+            else:
+                lines.append(f"Send `/archive {writer.id} {writer.tail}` to close this turn.")
+        else:
+            lines = ["There is no pending Darwin turn to archive in this editor session."]
+        await bridge.send_text("\n".join(lines))
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/turnArchive": review})
+
+    async def _archive_darwin(self, bridge, turn_id, at):
+        try:
+            with self._darwin_coordinator(bridge.session_id).claim():
+                turn = await asyncio.to_thread(find_darwin_recording, turn_id, journal=self.journal,
+                                               workspace=self.workspace, include_interactive=True)
+                if turn is None or turn.writer.parent != bridge.session_id:
+                    raise ValueError("Choose the Darwin turn from this editor session's /archive-review.")
+                await asyncio.to_thread(turn.load)
+                writer = turn.writer
+                if not turn.opening.get("editor_buffer_guard"):
+                    raise ValueError("Choose the Darwin turn from this editor session's /archive-review.")
+                replayed = turn.abandoned and writer.tail == at + 1
+                if not replayed:
+                    if not turn.pending or writer.tail != at:
+                        raise ValueError("The reviewed Darwin journal position changed. Run /archive-review again.")
+                    await turn.abandon(turn.cursor)
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
+        review = {"engine": self.engine, "turn_id": turn_id, "state": "archived", "sequence": writer.tail}
+        if replayed:
+            await bridge.send_text(f"Darwin archive already recorded at journal #{writer.tail}.")
+        else:
+            await bridge.send_text("Darwin turn archived. Its recorded effects remain in the workspace.",
+                                   message_id=f"{turn_id}/turn.archived")
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/turnArchive": review})
 
     async def prompt(self, session_id, prompt, **kwargs):
         if self.closing or session_id not in self.sessions or session_id in self.active:
@@ -178,18 +274,27 @@ class DarwinAcp(WairuAcp):
         except ValueError as exc:
             raise _invalid(str(exc)) from exc
         fields = text.split()
-        command = fields[0] if fields[0].startswith("/") else "/resume" if fields == ["resume"] else None
+        command = fields[0] if fields[0].startswith("/") else None
+        if command is None:
+            name = fields[0]
+            if (len(fields) == 1 and name in {"archive-review", "recovery", "resume"}) or (
+                len(fields) == 3 and name in {"archive", "retry-provider"} and _TURN_ID.fullmatch(fields[1])
+            ):
+                command = f"/{name}"
         if command and attachments:
             raise _invalid("Send ACP commands separately from prompts with attachments")
         if command and (command[1:] not in self.commands or schema is not None):
-            raise _invalid("Choose /recovery, /resume, /retry-provider TURN_ID NUMBER or /status providers. "
+            raise _invalid("Use a command from the Darwin editor palette. "
                            "Schemas belong to fresh prompts.")
         attempt = None
         if command == "/retry-provider":
             if len(fields) != 3 or not _TURN_ID.fullmatch(fields[1]) or not re.fullmatch(r"[1-9][0-9]{0,17}", fields[2]):
                 raise _invalid("Use /retry-provider TURN_ID NUMBER from /recovery.")
             attempt = int(fields[2])
-        elif command in {"/resume", "/recovery"} and len(fields) != 1:
+        elif command == "/archive":
+            if len(fields) != 3 or not _TURN_ID.fullmatch(fields[1]) or not re.fullmatch(r"[1-9][0-9]{0,17}", fields[2]):
+                raise _invalid("Use /archive TURN_ID SEQUENCE from /archive-review.")
+        elif command in {"/resume", "/recovery", "/archive-review"} and len(fields) != 1:
             raise _invalid(f"Use {command} without arguments.")
 
         bridge = DarwinEditorTurn(self.connection, session_id, self.workspace, self.read_buffer,
@@ -199,7 +304,11 @@ class DarwinAcp(WairuAcp):
         try:
             if command == "/status":
                 return await self._provider_status(bridge, " ".join(fields[1:]))
+            if command == "/archive":
+                return await self._archive_darwin(bridge, fields[1], int(fields[2]))
             turn = await asyncio.to_thread(latest_interactive_darwin, session_id, prefer_pending=True)
+            if command == "/archive-review":
+                return await self._inspect_archive(bridge, turn)
             if command and turn is None:
                 raise _invalid("There is no recorded Darwin turn in this editor session")
             if attempt is not None and fields[1] != turn.writer.id:
@@ -207,8 +316,10 @@ class DarwinAcp(WairuAcp):
             if command == "/recovery":
                 meta.update(await self._show_recovery(bridge, turn))
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
+            if command and turn.abandoned:
+                raise _invalid("This Darwin turn is archived. Send a fresh prompt to continue the conversation.")
             if not command and turn and turn.pending:
-                raise _invalid("A Darwin turn is pending. Use /recovery or /resume before starting another prompt.")
+                raise _invalid("A Darwin turn is pending. Use /recovery, /resume or /archive-review.")
             images, model_prompt = (), None
             if attachments:
                 try:

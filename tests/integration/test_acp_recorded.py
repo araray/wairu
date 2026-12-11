@@ -2453,6 +2453,152 @@ async def test_acp_darwin_rechecks_an_approved_buffer_and_resumes_the_original_s
             assert settled["structured_response"] == turn_value
 
 
+async def test_acp_darwin_archives_reviewed_turn_and_keeps_settled_dialogue(tmp_path):
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_recording import find_darwin_recording
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    target = workspace / "answer.py"
+    target.write_text("value = 1\n")
+    original_prompt = "Remember the project code name alder."
+    interrupted_prompt = "Apply the edit for experiment juniper."
+    later_prompt = "Report the project code name and the current file state."
+    reply_blocked, release = Event(), Event()
+    provider = Script()
+    lose_archive_reply = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+abandon = DarwinRecording.abandon
+
+async def cut(self, cursor):
+    await abandon(self, cursor)
+    os._exit(71)
+
+DarwinRecording.abandon = cut
+main()
+"""
+
+    def hold_response():
+        reply_blocked.set()
+        release.wait(timeout=120)
+        return None
+
+    def answer(body):
+        history = json.dumps(body["messages"])
+        planning = "strategic planning agent" in history
+        if later_prompt in history:
+            assert interrupted_prompt not in history and "alder" in history
+            assert target.read_text() == "value = 2\n"
+            return "1. Report the known code name and file." if planning else "Final Answer: alder, value 2."
+        if interrupted_prompt in history:
+            if planning:
+                return "1. Apply the edit.\n2. Report the result."
+            if target.read_text() == "value = 1\n":
+                return "archive-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+            return hold_response
+        assert original_prompt in history
+        return "1. Save the name in a response." if planning else "Final Answer: The code name is alder."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        launcher = str(Path(sys.executable).with_name("wairu"))
+        args = (launcher, "--config", str(profile), "acp", "--engine", "darwin")
+
+        def launch(editor, *, lose_reply=False):
+            command = (sys.executable, "-B", "-c", lose_archive_reply, *args[1:]) if lose_reply else args
+            return acp.spawn_agent_process(editor, *command, cwd=workspace, env=env, use_unstable_protocol=True)
+
+        async def initialize(connection):
+            capabilities = schema.ClientCapabilities(fs=schema.FileSystemCapabilities(read_text_file=True))
+            await asyncio.wait_for(connection.initialize(protocol_version=1, client_capabilities=capabilities), 25)
+
+        async def load(connection):
+            await initialize(connection)
+            return await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+
+        owner = EditorClient(workspace)
+        async with launch(owner) as (connection, process):
+            await initialize(connection)
+            session = (await connection.new_session(cwd=str(workspace), mcp_servers=[])).session_id
+            prior = await _prompt(connection, session, original_prompt, timeout=60)
+            work = asyncio.create_task(_prompt(connection, session, interrupted_prompt, timeout=90))
+            try:
+                assert await asyncio.to_thread(reply_blocked.wait, 60)
+                assert len(owner.permissions) == 1 and target.read_text() == "value = 2\n"
+                async with launch(EditorClient(workspace)) as (observer, _):
+                    await load(observer)
+                    response = await _prompt(observer, session, "/archive-review")
+                    review = response.field_meta["wairu.dev/turnArchive"]
+                    assert review["owner_active"] is True
+                    turn, position = review["turn_id"], review["sequence"]
+                    command = f"/archive {turn} {position}"
+                    with pytest.raises(acp.RequestError) as occupied:
+                        await _prompt(observer, session, command)
+                    assert "coordinator owns" in occupied.value.data["message"]
+                process.kill()
+                await process.wait()
+            finally:
+                release.set()
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+
+        proof = target.stat().st_mtime_ns
+        calls = len(provider.requests)
+        replacement_editor = EditorClient(workspace)
+        async with launch(replacement_editor, lose_reply=True) as (connection, process):
+            await load(connection)
+            response = await _prompt(connection, session, "/archive-review")
+            review = response.field_meta["wairu.dev/turnArchive"]
+            assert review["owner_active"] is False and review["state"] == "open" and review["sequence"] == position
+            assert review["effect_counts"] == {"succeeded": 1}
+            assert review["settled_prefix"]["turn_id"] == prior.field_meta["wairu.dev/turnId"]
+            assert "pending_provider_at" in review["outstanding"]
+            foreign = (await connection.new_session(cwd=str(workspace), mcp_servers=[])).session_id
+            with pytest.raises(acp.RequestError):
+                await _prompt(connection, foreign, command)
+            with pytest.raises(acp.RequestError) as stale:
+                await _prompt(connection, session, f"/archive {turn} {position - 1}")
+            assert "journal position changed" in stale.value.data["message"]
+            work = asyncio.create_task(_prompt(connection, session, command))
+            try:
+                assert await asyncio.wait_for(process.wait(), timeout=30) == 71
+            finally:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+        assert target.stat().st_mtime_ns == proof and len(provider.requests) == calls
+        assert not replacement_editor.permissions and not replacement_editor.buffer_reads
+
+        reopened = EditorClient(workspace)
+        async with launch(reopened) as (connection, _):
+            await load(connection)
+            assert "Darwin turn archived" in _messages(reopened, "agent_message_chunk")
+            response = await _prompt(connection, session, command.removeprefix("/"))
+            archived = response.field_meta["wairu.dev/turnArchive"]
+            assert archived == {"engine": "darwin", "turn_id": turn, "state": "archived", "sequence": position + 1}
+            with pytest.raises(acp.RequestError) as refused:
+                await _prompt(connection, session, "/resume")
+            assert "archived" in refused.value.data["message"]
+            response = await _prompt(connection, session, later_prompt, timeout=60)
+            assert response.field_meta["wairu.dev/turnId"] != turn
+            assert "alder, value 2." in _messages(reopened, "agent_message_chunk")
+            calls = len(provider.requests)
+            recovered = await _prompt(connection, session, command)
+            assert recovered.field_meta["wairu.dev/turnArchive"] == archived
+        assert target.stat().st_mtime_ns == proof and len(provider.requests) == calls and not provider.failures
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        saved = find_darwin_recording(turn, journal=journal, workspace=str(workspace), include_interactive=True)
+        saved.load()
+        assert saved.abandoned and saved.writer.tail == archived["sequence"] and len(saved.native_effects) == 1
+
+
 async def test_acp_darwin_resumes_the_original_unsaved_editor_read(tmp_path):
     from benchmarks import replacement
     from tests.integration.test_recorded_darwin import profile_for

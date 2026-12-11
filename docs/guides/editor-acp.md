@@ -75,6 +75,15 @@ original request and continues the turn. Cancelling a Darwin prompt
 stops its coordinator and leaves its durable work available to resume.
 Reopen the session using the same Darwin agent entry.
 
+Use `/archive-review` to inspect the last settled exchange, recorded
+effects and outstanding work. If you want to continue with a fresh
+prompt, send the exact `/archive TURN_ID SEQUENCE` shown in the review.
+Wairu closes the interrupted turn and keeps its receipts and workspace
+effects. The fresh prompt can use the earlier settled dialogue. If a
+coordinator still owns the turn, cancel it or wait and review again.
+In editors that handle slash commands locally, enter `archive-review`
+and `archive TURN_ID SEQUENCE` in the composer.
+
 Optional launch flags: `--edit-handoff` (the editor applies and saves
 approved edits; Wairu verifies the saved bytes), `--trace-dir DIR` plus
 `--trace-context`, `--trace-http`, `--trace-http-bodies MINUTES`,
