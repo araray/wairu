@@ -5213,7 +5213,9 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
              (b"0 selected", down * 7 + b"\r"), (batch.encode(), b"\r"),
              (f"#{selected_read['sequence']}".encode(), down * position + b"\r"),
              (b"Verified native read", b"\r"), (b"Remove grant from reader", down * 3 + b"\r"),
-             (b"1 selected", down * 5 + b"\r"), (b"Worker evidence", down + b"\r"),
+             (b"1 selected", down * 5 + b"\r"),
+             (b"Tab to scroll the brief", b"\t\x1b[F"),
+             (b"Worker evidence", b"\x1b[Z" + down + b"\r"),
              (b"Recommendation", b"/quit\r")], cwd=config.parent, dimensions=(24, 80), line_input=False,
         )
         [picked] = [row for row in cli([*base, "list"]) if row["id"] != identifier]
