@@ -61,10 +61,13 @@ def attach_turn(
     turn_id: str,
     socket_path: Path = typer.Option(..., "--socket", help="Use this shared local Wairu host."),
     conversation: bool = typer.Option(False, "--conversation", help="Watch the whole recorded conversation."),
+    include_darwin: bool = typer.Option(False, "--include-darwin", help="Read a mixed Lite and Darwin conversation."),
 ) -> None:
     """Watch a recorded turn and review its approvals in an AVUI terminal."""
     from wairu.host.local_socket import require_peer_credentials
 
+    if include_darwin and not conversation:
+        raise typer.BadParameter("Use --include-darwin with --conversation.")
     try:
         from wairu.tui.turn_observer import TurnObserver
     except ImportError as exc:
@@ -72,7 +75,7 @@ def attach_turn(
     try:
         require_peer_credentials()
         observer = TurnObserver(socket_path, str(Path.cwd().resolve()), UUID(turn_id).hex, conversation=conversation,
-                                config_path=(ctx.obj or {}).get("config_path"))
+                                include_darwin=include_darwin, config_path=(ctx.obj or {}).get("config_path"))
         asyncio.run(observer.run())
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -103,25 +106,31 @@ def turn_text(
     turn_id: str,
     coordinate: int = typer.Argument(..., min=1, max=2**63 - 1, help="Turn sequence or conversation position."),
     conversation: bool = typer.Option(False, "--conversation", help="Use a conversation position under this anchor."),
+    include_darwin: bool = typer.Option(False, "--include-darwin", help="Use a mixed Lite and Darwin conversation position."),
     socket_path: ArtifactSocket = None,
 ) -> None:
     """Write the exact saved transcript text as UTF-8 bytes, suitable for redirection."""
     from wairu.host.client import attach_host
     from wairu.host.transcript import text_bytes, text_source
 
+    if include_darwin and not conversation:
+        raise typer.BadParameter("Use --include-darwin with --conversation.")
     workspace = Path.cwd().resolve()
     try:
         selected = UUID(turn_id).hex
         if socket_path is None:
             with default_journal().transaction() as db:
                 db.execute("BEGIN")
-                source, seq = text_source(db, str(workspace), selected, coordinate, conversation=conversation)
+                source, seq = text_source(db, str(workspace), selected, coordinate,
+                                          conversation=conversation, include_darwin=include_darwin)
                 data = text_bytes(db, source, seq, include_tool_text=True)
             sys.stdout.buffer.write(data)
         else:
             async def write_attached():
                 async with attach_host(socket_path, workspace=workspace) as client:
-                    async for data in client.transcript_text_chunks(selected, coordinate, conversation=conversation):
+                    async for data in client.transcript_text_chunks(
+                        selected, coordinate, conversation=conversation, include_darwin=include_darwin,
+                    ):
                         sys.stdout.buffer.write(data)
 
             asyncio.run(write_attached())

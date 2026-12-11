@@ -394,7 +394,8 @@ class HostService:
                         view.update(after=after, pending=window_approvals(db, self.workspace, turn, tail))
                 return self._open_view("coding", view) if snapshot else view
             case "conversation.transcript":
-                require_fields(params, ("anchor_turn_id",), ("after_position", "through_position", "limit", "include_tool_text"))
+                require_fields(params, ("anchor_turn_id",),
+                               ("after_position", "through_position", "limit", "include_tool_text", "include_darwin"))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
                 after = _number(params.get("after_position", 0), "after_position", 0)
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
@@ -407,16 +408,22 @@ class HostService:
                     return read_conversation(
                         db, self.workspace, anchor, after, through, limit,
                         include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
+                        include_darwin=_boolean(params.get("include_darwin", False), "include_darwin"),
                     )
             case "transcript.window":
-                require_fields(params, optional=("turn_id", "anchor_turn_id", "limit"))
+                require_fields(params, optional=("turn_id", "anchor_turn_id", "limit", "include_darwin"))
                 limit = _number(params.get("limit", TRANSCRIPT_WINDOW_LIMIT), "limit", 1, TRANSCRIPT_WINDOW_LIMIT)
                 scope = params.keys() & {"turn_id", "anchor_turn_id"}
                 if len(scope) != 1:
                     raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
                 field, = scope
                 selected = _stream_id(params[field], field)
-                return self._open_view("transcript window", self._transcript_window(field, selected, limit))
+                include_darwin = _boolean(params.get("include_darwin", False), "include_darwin")
+                if include_darwin and field != "anchor_turn_id":
+                    raise HostError("invalid_params", "Mixed transcript positions need a conversation anchor")
+                return self._open_view("transcript window", self._transcript_window(
+                    field, selected, limit, include_darwin=include_darwin,
+                ))
             case "transcript.window.page":
                 require_fields(params, ("snapshot_id", "offset"))
                 return self._view_page("transcript window", _stream_id(params["snapshot_id"], "snapshot_id"),
@@ -464,16 +471,21 @@ class HostService:
             case "session.transcript.text" | "conversation.transcript.text":
                 conversation = method == "conversation.transcript.text"
                 identity, index = ("anchor_turn_id", "position") if conversation else ("turn_id", "seq")
-                require_fields(params, (identity, index), ("offset", "limit", "include_tool_text"))
+                optional = ("offset", "limit", "include_tool_text")
+                require_fields(params, (identity, index), (*optional, "include_darwin") if conversation else optional)
                 selected = _stream_id(params[identity], identity)
                 coordinate = _number(params[index], index, 1)
                 offset = _number(params.get("offset", 0), "offset", 0)
                 limit = _number(params.get("limit", TRANSCRIPT_TEXT_LIMIT), "limit", 1, TRANSCRIPT_TEXT_LIMIT)
                 tools = _boolean(params.get("include_tool_text", False), "include_tool_text")
+                include_darwin = _boolean(params.get("include_darwin", False), "include_darwin")
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    turn, seq = text_source(db, self.workspace, selected, coordinate, conversation=conversation)
+                    turn, seq = text_source(db, self.workspace, selected, coordinate,
+                                            conversation=conversation, include_darwin=include_darwin)
                     page = read_text(db, turn, seq, offset, limit, include_tool_text=tools)
+                    if include_darwin:
+                        page["include_darwin"] = True
                     return {**page, identity: selected, index: coordinate} if conversation else page
             case "turn.receipt":
                 from wairu.sessions.tool_inventory_receipts import (
@@ -1332,21 +1344,22 @@ class HostService:
             raise HostError("not_found", "Unknown stream in this workspace")
         return row
 
-    def _transcript_window(self, field, selected, limit):
+    def _transcript_window(self, field, selected, limit, *, include_darwin=False):
         with self.journal.transaction() as db:
             db.execute("BEGIN")
             if field == "turn_id":
                 parent, turn = None, selected
                 through = direct_scope(db, self.workspace, selected)["tail"]
             else:
-                parent = conversation_parent(db, self.workspace, selected)
+                parent = conversation_parent(db, self.workspace, selected, include_darwin=include_darwin)
                 if parent is None:
                     raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
-                through = conversation_tail(db, self.workspace, parent)
-                turn = pending_interactive_in(db, self.workspace, parent) if through > limit else None
+                through = conversation_tail(db, self.workspace, parent, include_darwin=include_darwin)
+                turn = pending_interactive_in(db, self.workspace, parent) if through > limit and not include_darwin else None
             after = max(0, through - limit)
             pending = window_approvals(db, self.workspace, turn, after, parent=parent)
-        return {field: selected, "after": after, "through": through, "pending_approvals": pending}
+        return {field: selected, "after": after, "through": through, "pending_approvals": pending,
+                **({"include_darwin": True} if include_darwin else {})}
 
     def _conversation_history(self, method, params):
         from wairu.sessions.session_history import UnknownRecordedSession, browse_sessions, show_session

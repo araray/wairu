@@ -1,11 +1,15 @@
 """Append-order index over recorded interactive turns in a workspace."""
 
 _INDEX = "coding_conversation_events"
+_MIXED_INDEX = "mixed_conversation_events"
 INTERACTIVE_DARWIN_RECORDING = "darwin-interactive"
 INTERACTIVE_TURN = """
     s.category='coding' AND s.parent<>'' AND opening.kind='turn.opened'
     AND json_extract(opening.body,'$.parent_session')=s.parent
 """
+_MIXED_TURN = f"""(({INTERACTIVE_TURN}) OR (
+    s.category='{INTERACTIVE_DARWIN_RECORDING}' AND s.parent<>'' AND opening.kind='darwin.opened'
+))"""
 
 
 def pending_interactive_darwin_in(db, workspace, parent):
@@ -20,52 +24,61 @@ def pending_interactive_darwin_in(db, workspace, parent):
     return row["id"] if row else None
 
 
-def has_conversation_index(db):
+def has_conversation_index(db, *, include_darwin=False):
+    table = _MIXED_INDEX if include_darwin else _INDEX
     return db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (_INDEX,),
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,),
     ).fetchone() is not None
 
 
 def install_conversation_index(db):
     """Backfill once, then index admissions and appends in the writer's transaction."""
-    if has_conversation_index(db):
+    _install_index(db, include_darwin=False)
+    _install_index(db, include_darwin=True)
+
+
+def _install_index(db, *, include_darwin):
+    if has_conversation_index(db, include_darwin=include_darwin):
         return
+    table, predicate = (_MIXED_INDEX, _MIXED_TURN) if include_darwin else (_INDEX, INTERACTIVE_TURN)
+    trigger = "index_mixed_conversation_event" if include_darwin else "index_coding_conversation_event"
     db.execute(f"""
-        CREATE TABLE {_INDEX} (
+        CREATE TABLE {table} (
             workspace TEXT NOT NULL, parent TEXT NOT NULL, position INTEGER NOT NULL,
             stream TEXT NOT NULL, seq INTEGER NOT NULL,
             PRIMARY KEY (workspace,parent,position)
         ) WITHOUT ROWID
     """)
     db.execute(f"""
-        INSERT INTO {_INDEX} (workspace,parent,position,stream,seq)
+        INSERT INTO {table} (workspace,parent,position,stream,seq)
         SELECT s.workspace,s.parent,
                row_number() OVER (PARTITION BY s.workspace,s.parent ORDER BY e.rowid),
                e.stream,e.seq
         FROM streams s
         JOIN events opening ON opening.stream=s.id AND opening.seq=1
         JOIN events e ON e.stream=s.id
-        WHERE {INTERACTIVE_TURN}
+        WHERE {predicate}
     """)
     db.execute(f"""
-        CREATE TRIGGER index_coding_conversation_event AFTER INSERT ON events
+        CREATE TRIGGER {trigger} AFTER INSERT ON events
         BEGIN
-            INSERT INTO {_INDEX} (workspace,parent,position,stream,seq)
+            INSERT INTO {table} (workspace,parent,position,stream,seq)
             SELECT s.workspace,s.parent,
-                   COALESCE((SELECT max(i.position) FROM {_INDEX} i
+                   COALESCE((SELECT max(i.position) FROM {table} i
                              WHERE i.workspace=s.workspace AND i.parent=s.parent),0)+1,
                    new.stream,new.seq
             FROM streams s
             JOIN events opening ON opening.stream=s.id AND opening.seq=1
-            WHERE s.id=new.stream AND {INTERACTIVE_TURN};
+            WHERE s.id=new.stream AND {predicate};
         END
     """)
 
 
-def conversation_parent(db, workspace, anchor):
+def conversation_parent(db, workspace, anchor, *, include_darwin=False):
+    predicate = _MIXED_TURN if include_darwin else INTERACTIVE_TURN
     row = db.execute(
         f"""SELECT s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-            WHERE s.workspace=? AND s.id=? AND {INTERACTIVE_TURN}""",
+            WHERE s.workspace=? AND s.id=? AND {predicate}""",
         (workspace, anchor),
     ).fetchone()
     return row["parent"] if row else None
@@ -105,10 +118,11 @@ def coding_turn_choices(db, workspace, parent, prefix, *, limit):
     """, (workspace, prefix + "%", parent, limit)).fetchall()
 
 
-def conversation_positions(db, workspace, parent):
+def conversation_positions(db, workspace, parent, *, include_darwin=False):
     """Return the scoped query and bindings for the conversation's stable append order."""
-    if has_conversation_index(db):
-        return f"SELECT position,stream,seq FROM {_INDEX} WHERE workspace=? AND parent=?", (workspace, parent)
+    table, predicate = (_MIXED_INDEX, _MIXED_TURN) if include_darwin else (_INDEX, INTERACTIVE_TURN)
+    if has_conversation_index(db, include_darwin=include_darwin):
+        return f"SELECT position,stream,seq FROM {table} WHERE workspace=? AND parent=?", (workspace, parent)
     # A reader of an unmodified legacy file can derive the same positions the
     # first writer will materialize. Source receipts are append-only.
     return (
@@ -116,11 +130,11 @@ def conversation_positions(db, workspace, parent):
             FROM streams s
             JOIN events opening ON opening.stream=s.id AND opening.seq=1
             JOIN events e ON e.stream=s.id
-            WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}""",
+            WHERE s.workspace=? AND s.parent=? AND {predicate}""",
         (workspace, parent),
     )
 
 
-def conversation_tail(db, workspace, parent):
-    selection, scope = conversation_positions(db, workspace, parent)
+def conversation_tail(db, workspace, parent, *, include_darwin=False):
+    selection, scope = conversation_positions(db, workspace, parent, include_darwin=include_darwin)
     return db.execute(f"SELECT coalesce(max(position),0) FROM ({selection})", scope).fetchone()[0]

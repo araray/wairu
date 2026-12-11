@@ -375,15 +375,26 @@ class HostClient:
             raise HostConnectionError("Invalid recorded diff scope")
         return view
 
-    async def transcript_window(self, turn_id: str, *, conversation: bool = False,
+    def _mixed_transcript(self, conversation: bool, include_darwin: bool) -> dict[str, bool]:
+        if not include_darwin:
+            return {}
+        if not conversation:
+            raise ValueError("Mixed transcript positions need a conversation anchor")
+        if self.hello.get("transcript_mixed") != 1:
+            raise HostConnectionError("Mixed conversation transcripts are unavailable on this host")
+        return {"include_darwin": True}
+
+    async def transcript_window(self, turn_id: str, *, conversation: bool = False, include_darwin: bool = False,
                                 limit: int = TRANSCRIPT_WINDOW_LIMIT) -> dict[str, Any]:
         """Capture a recent interval and unresolved approval headers before it."""
         turn = UUID(turn_id).hex
         field = "anchor_turn_id" if conversation else "turn_id"
-        view = await self._read_view("transcript.window", "transcript.window.page", **{field: turn, "limit": limit})
+        mode = self._mixed_transcript(conversation, include_darwin)
+        view = await self._read_view("transcript.window", "transcript.window.page", **{field: turn, "limit": limit}, **mode)
         after, through, pending = view.get("after"), view.get("through"), view.get("pending_approvals")
         if (view.get(field) != turn or type(after) is not int or type(through) is not int or through < 0
-                or after != max(0, through - limit) or not isinstance(pending, list)):
+                or after != max(0, through - limit) or not isinstance(pending, list)
+                or view.get("include_darwin", False) is not include_darwin):
             raise HostConnectionError("Invalid transcript window")
         previous = 0
         for row in pending:
@@ -403,6 +414,7 @@ class HostClient:
     async def transcript_text_range(
         self, turn_id: str, coordinate: int, *, conversation: bool = False, offset: int = 0,
         limit: int = TRANSCRIPT_TEXT_LIMIT, expected: Mapping[str, Any] | None = None,
+        include_darwin: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         """Read visible journal text by turn sequence or conversation position."""
         selected = UUID(turn_id).hex
@@ -413,14 +425,16 @@ class HostClient:
             raise ValueError("Transcript byte range is outside the supported bounds")
         method, scope = "session.transcript.text", {"turn_id": selected, "seq": coordinate}
         capabilities = self.hello["capabilities"]
+        mode = self._mixed_transcript(conversation, include_darwin)
         if conversation and "conversation.transcript.text" in capabilities:
             method = "conversation.transcript.text"
-            scope = {"anchor_turn_id": selected, "position": coordinate}
+            scope = {"anchor_turn_id": selected, "position": coordinate, **mode}
         elif conversation:
             # An older host can resolve the conversation position through its
             # established replay method before opening that exact source row.
             records = [row async for page in self.conversation_pages(
                 selected, after_position=coordinate - 1, through_position=coordinate, limit=1, include_tool_text=True,
+                include_darwin=include_darwin,
             ) for row in page["records"]]
             if not records or "text_bytes" not in records[0]:
                 raise HostError("not_found", "No transcript text at this conversation position")
@@ -457,7 +471,7 @@ class HostClient:
         return page, data
 
     async def transcript_text_chunks(
-        self, turn_id: str, coordinate: int, *, conversation: bool = False,
+        self, turn_id: str, coordinate: int, *, conversation: bool = False, include_darwin: bool = False,
     ) -> AsyncIterator[bytes]:
         """Stream the complete visible UTF-8 bytes in order, checking the receipt between ranges."""
         offset, origin = 0, None
@@ -465,6 +479,7 @@ class HostClient:
         while True:
             page, data = await self.transcript_text_range(
                 turn_id, coordinate, conversation=conversation, offset=offset, expected=origin,
+                include_darwin=include_darwin,
             )
             if origin is None:
                 origin = page
@@ -478,7 +493,7 @@ class HostClient:
 
     async def read_structured_response(
         self, turn_id: str, coordinate: int, *, conversation: bool = False,
-        expected_schema_sha256: str | None = None,
+        expected_schema_sha256: str | None = None, include_darwin: bool = False,
     ) -> dict[str, Any]:
         """Read a settled structured result at a transcript sequence or position."""
         selected = UUID(turn_id).hex
@@ -488,8 +503,9 @@ class HostClient:
             not isinstance(expected_schema_sha256, str) or not _SHA256.fullmatch(expected_schema_sha256)
         ):
             raise ValueError("Expected schema digest must be a SHA-256 hex string")
+        self._mixed_transcript(conversation, include_darwin)
         pages = (self.conversation_pages(selected, after_position=coordinate - 1,
-                                         through_position=coordinate, limit=1)
+                                         through_position=coordinate, limit=1, include_darwin=include_darwin)
                  if conversation else self.transcript_pages(selected, after_seq=coordinate - 1,
                                                             through_seq=coordinate, limit=1))
         try:
@@ -501,8 +517,8 @@ class HostClient:
         if len(records) != 1 or records[0].get("kind") != "turn.closed" or "response_validation" not in records[0]:
             raise HostError("not_found", "No settled structured response at this transcript coordinate")
         record = records[0]
-        if not conversation and record.get("engine") == "darwin":
-            return await self._read_darwin_response(selected, coordinate, expected_schema_sha256)
+        if record.get("engine") == "darwin":
+            return await self._read_darwin_response(record.get("turn_id", selected), record["seq"], expected_schema_sha256)
         validation = self._structured_validation(record, expected_schema_sha256)
         if validation["status"] == "invalid_response":
             return {"response_validation": validation}
@@ -706,11 +722,11 @@ class HostClient:
     def conversation_pages(
         self, anchor_turn_id: str, *, after_position: int = 0, through_position: int | None = None,
         limit: int = 50, follow: bool = False,
-        include_tool_text: bool = False,
+        include_tool_text: bool = False, include_darwin: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Read or follow a recorded conversation across turn boundaries."""
         return self._transcript_pages(UUID(anchor_turn_id).hex, after_position, through_position, limit, follow,
-                                      conversation=True, include_tool_text=include_tool_text)
+                                      conversation=True, include_tool_text=include_tool_text, include_darwin=include_darwin)
 
     async def read_conversation_usage(self, anchor_turn_id: str) -> dict[str, Any]:
         """Read journaled usage for the conversation containing this interactive turn."""
@@ -1182,7 +1198,8 @@ class HostClient:
         return await self.call("question.background.withdraw", turn_id=turn_id, question_id=question_id,
                                command_id=command_id, at=at)
 
-    async def _transcript_pages(self, turn, after, through, limit, follow, *, conversation, include_tool_text):
+    async def _transcript_pages(self, turn, after, through, limit, follow, *, conversation, include_tool_text,
+                                include_darwin=False):
         method = "conversation.transcript" if conversation else "session.transcript"
         identity = "anchor_turn_id" if conversation else "turn_id"
         position = "position" if conversation else "seq"
@@ -1190,8 +1207,9 @@ class HostClient:
         include_headless = not conversation and self.hello.get("transcript_headless") == 1
         terminal = ("archived", "closed", "cancelled") if include_headless else ("archived", "closed")
         states = (*terminal, "open", "archiving", "paused") if include_headless else (*terminal, "open", "archiving")
+        mode = self._mixed_transcript(conversation, include_darwin)
         while True:
-            params = {identity: turn, after_field: after, "limit": limit}
+            params = {identity: turn, after_field: after, "limit": limit, **mode}
             if include_tool_text and self.hello.get("transcript_tool_text") == 1:
                 params["include_tool_text"] = True
             if include_headless:
@@ -1203,6 +1221,7 @@ class HostClient:
             records, state = page.get("records"), page.get("turn_state")
             if (
                 page.get(identity) != turn
+                or page.get("include_darwin", False) is not include_darwin
                 or type(cursor) is not int or type(tail) is not int
                 or not after <= cursor <= tail or (cursor == after and cursor < tail)
                 or (through is not None and tail != through)

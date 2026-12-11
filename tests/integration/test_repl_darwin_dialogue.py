@@ -17,6 +17,131 @@ from wairu.sessions.journal import SessionJournal
 DIALOGUE_TERMINAL_TIMEOUT = 100
 
 
+def test_companion_follows_a_mixed_conversation_through_host_replacement(tmp_path, monkeypatch):
+    import asyncio
+
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+    from wairu.sessions.response_schema import ResponseSchema
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    socket_path = tmp_path / "host.sock"
+    entry = str(Path(sys.executable).with_name("wairu"))
+    schema = ResponseSchema({"type": "object", "properties": {"finding": {"type": "string"}}, "required": ["finding"]})
+    schema_file = workspace / "answer.schema.json"
+    schema_file.write_text(schema.text)
+    value = {"finding": "The Darwin finding is cobalt."}
+    first_answer = "The first Lite handoff is settled."
+    last_answer = "The next Lite handoff is settled."
+    provider = Script()
+
+    def answer(body):
+        context = json.dumps(body["messages"])
+        if "strategic planning agent" in context:
+            return "1. Record the typed finding."
+        current = body["messages"][-1]["content"]
+        if current == "Record the first Lite handoff.":
+            return first_answer
+        if current == "Record the next Lite handoff.":
+            return last_answer
+        assert "Report the typed finding." in context
+        return f"Final Answer: {json.dumps(value)}"
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        workspace_id, parent = str(workspace), "mixed-companion-owner"
+        owner_flags = [entry, "--config", str(profile), "run", "--tui-backend", "avui", "--session", parent]
+
+        def settle(engine, prompt, visible, flag, *flags):
+            with Peer([*owner_flags, "--engine", engine, *flags], env, workspace, 90, tmp_path / f"{flag}.log") as owner:
+                owner.terminal(b"Enter sends")
+                owner.send(prompt.encode() + b"\r")
+                owner.terminal(visible.encode())
+                while time.monotonic() < owner.deadline and owner.process.poll() is None:
+                    rows = read_dialogue(journal, workspace_id, parent, limit=1, lite_session=parent)
+                    if rows and rows[0]["prompt"] == prompt and visible in rows[0]["response"]:
+                        break
+                    time.sleep(0.025)
+                else:
+                    pytest.fail(f"The {flag} reply did not settle")
+                owner.send(b"/quit\r")
+                assert owner.process.wait(timeout=15) == 0
+                return rows[0]
+
+        first = settle("lite", "Record the first Lite handoff.", first_answer, "first", "--record-turns")
+        anchor = first["turn_id"]
+
+        async def inspect(listener, selected, *, before=None):
+            async with ready_socket(listener, socket_path, workspace) as client:
+                mixed = await client.transcript_window(selected, conversation=True, include_darwin=True)
+                rows = [row async for page in client.conversation_pages(
+                    selected, include_darwin=True, limit=3, through_position=mixed["through"],
+                ) for row in page["records"]]
+                lite = [row async for page in client.conversation_pages(anchor) for row in page["records"]]
+                if before is not None:
+                    earlier = [row async for page in client.conversation_pages(
+                        selected, include_darwin=True, through_position=before,
+                    ) for row in page["records"]]
+                    assert earlier == [row for row in rows if row["position"] <= before]
+                if selected != anchor:
+                    [match] = [row for row in rows if row["turn_id"] == selected and row["kind"] == "turn.closed"]
+                    result = await client.read_structured_response(selected, match["position"], conversation=True,
+                                                                   include_darwin=True, expected_schema_sha256=schema.digest)
+                    assert result["structured_response"] == value
+                    _, raw = await client.transcript_text_range(selected, match["position"], conversation=True,
+                                                                include_darwin=True, expected=match)
+                    assert json.loads(raw) == value
+                return mixed["through"], rows, lite
+
+        attach = [entry, "turn", "attach", anchor, "--socket", str(socket_path), "--conversation", "--include-darwin"]
+        viewer_log = tmp_path / "companion.log"
+        with local_host(workspace, env["HOME"], socket_path, command=(entry, "host"), env=env) as host:
+            before, _, bookmarks = asyncio.run(inspect(host, anchor))
+            with Peer(attach, env, workspace, 150, viewer_log) as viewer:
+                viewer.terminal(b"Mixed transcript connected")
+                if first_answer.encode() not in viewer_log.read_bytes():
+                    viewer.terminal(first_answer.encode())
+                middle = settle("darwin", "Report the typed finding.", value["finding"], "middle",
+                                "--response-schema", str(schema_file))
+                viewer.terminal(value["finding"].encode())
+                pinned, prefix, unchanged = asyncio.run(inspect(host, middle["turn_id"], before=before))
+                assert unchanged == bookmarks
+                host.kill()
+                host.wait(timeout=10)
+                viewer.terminal(b"Shared host unavailable")
+                with local_host(workspace, env["HOME"], socket_path, command=(entry, "host"), env=env) as restarted:
+                    viewer.terminal(b"Mixed transcript connected")
+                    settle("lite", "Record the next Lite handoff.", last_answer, "last", "--record-turns")
+                    viewer.terminal(last_answer.encode())
+                    _, rows, lite = asyncio.run(inspect(restarted, middle["turn_id"], before=pinned))
+                    assert rows[:len(prefix)] == prefix and lite[:len(bookmarks)] == bookmarks
+                    assert [row["text"] for row in rows if row["kind"] == "turn.closed"] == [
+                        first_answer, prefix[-1]["text"], last_answer,
+                    ]
+                    position = prefix[-1]["position"]
+                    exported = invoke(workspace, env, profile, "turn", "text", middle["turn_id"], str(position),
+                                      "--conversation", "--include-darwin")
+                    assert exported.returncode == 0 and json.loads(exported.stdout) == value
+                    viewer.send(f"/text {position}\r".encode())
+                    viewer.terminal(f"position {position}".encode())
+                    viewer.terminal(value["finding"].encode())
+                    viewer.send(b"\x1b")
+                    viewer.terminal(b"/text POSITION")
+                    viewer.send(b"/allow 1\r")
+                    viewer.terminal(b"Mixed transcript is read-only")
+                    viewer.send(b"/quit\r")
+                    assert viewer.process.wait(timeout=15) == 0
+        assert not provider.failures
+
+
 @pytest.mark.parametrize("mode", ["live", "resume", "disabled"])
 def test_recorded_swarm_fork_includes_the_parent_darwin_dialogue(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")

@@ -79,11 +79,13 @@ def _review_details(title, arguments, diff):
 
 
 class TurnObserver:
-    def __init__(self, endpoint, workspace, turn_id, *, conversation=False, backend=None, config_path=None):
+    def __init__(self, endpoint, workspace, turn_id, *, conversation=False, include_darwin=False, backend=None,
+                 config_path=None):
         self.endpoint = endpoint
         self.workspace = workspace
         self.turn_id = turn_id
         self.conversation = conversation
+        self.include_darwin = include_darwin
         self.darwin = False if conversation else None
         self.darwin_transcript = False
         self.cursor = 0
@@ -143,6 +145,8 @@ class TurnObserver:
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(WidgetConfig("turn-transcript", tab_index=2), model=self.model)
         title = "Wairu conversation" if conversation else "Wairu recorded turn"
+        if include_darwin:
+            title = "Wairu mixed conversation"
         self.app = Application(id="wairu-turn", title=title, backend=backend)
         from wairu.tui.theme_view import ThemeController
 
@@ -151,7 +155,7 @@ class TurnObserver:
         self.composer = DraftComposer(
             WidgetConfig("turn-command", focusable=True, tab_index=1),
             suspend=getattr(self.app, "suspend_for", None), notice=lambda message: self.notices.announce(message),
-            steering=True,
+            steering=not include_darwin,
         )
         self.composer.set_submission_handler(self._submit)
         self.status = Label("Connecting to shared host…")
@@ -162,6 +166,8 @@ class TurnObserver:
         self.question_view.set_visibility(Visibility.HIDDEN)
         number = "position" if conversation else "sequence"
         self.approval_hint = f"/review [{number}] · /allow {number} · /deny {number} · /notices · Ctrl+Q"
+        if include_darwin:
+            self.approval_hint = "/history · /text POSITION · /notices · Ctrl+Q"
         self.help = Label(self.approval_hint)
         self.root = Stack(
             self.transcript, self.live_heading, self.live_body, self.question_view, self.status, self.help, self.composer,
@@ -306,6 +312,8 @@ class TurnObserver:
     def _pages(self, client, after, through, *, follow):
         options = {"follow": follow, "include_tool_text": True, "limit": TRANSCRIPT_WINDOW_LIMIT}
         if self.conversation:
+            if self.include_darwin:
+                options["include_darwin"] = True
             return client.conversation_pages(self.turn_id, after_position=after, through_position=through, **options)
         return client.transcript_pages(self.turn_id, after_seq=after, through_seq=through, **options)
 
@@ -313,7 +321,8 @@ class TurnObserver:
         if self.opened_transcript:
             return
         if "transcript.window" in client.hello["capabilities"]:
-            window = await client.transcript_window(self.turn_id, conversation=self.conversation)
+            mode = {"include_darwin": True} if self.include_darwin else {}
+            window = await client.transcript_window(self.turn_id, conversation=self.conversation, **mode)
             self.cursor, self.opening_through = window["after"], window["through"]
             self.pending.update((row.get("position", row["seq"]), row) for row in window["pending_approvals"])
             if self.cursor:
@@ -325,6 +334,9 @@ class TurnObserver:
         while True:
             try:
                 async with attach_host(self.endpoint, workspace=self.workspace, request_timeout=3) as client:
+                    if self.include_darwin:
+                        await self._follow_mixed(client)
+                        return
                     if self.darwin is not False and "darwin.turn.follow" in client.hello["capabilities"]:
                         await self._follow_darwin(client)
                     if self.darwin is True:
@@ -448,6 +460,21 @@ class TurnObserver:
             finally:
                 self.client = None
 
+    async def _follow_mixed(self, client):
+        if client.hello.get("transcript_mixed") != 1:
+            raise HostError("unavailable", "Shared host does not offer mixed conversation transcripts")
+        await self._open_transcript(client)
+        async for page in self._pages(client, self.cursor, self.opening_through, follow=True):
+            for row in page["records"]:
+                self._append_record(self.model, row, historical=True)
+            self.cursor = page["next_after"]
+            if not page["has_more"]:
+                self.opening_through = None
+                self.ready_position = self.cursor
+                if self.client is None:
+                    self.status.set_text("Mixed transcript connected · read-only")
+                    self.client = client
+
     async def _follow_darwin(self, client):
         try:
             page = await client.darwin_activity(self.turn_id, after=self.cursor)
@@ -535,6 +562,8 @@ class TurnObserver:
             if not words:
                 raise ValueError("Enter /review, /allow, or /deny")
             command, *rest = words
+            if self.include_darwin and (steer or command not in {"/history", "/text", "/theme", "/notices", "/quit"}):
+                raise ValueError("Mixed transcript is read-only. Use /history, /text POSITION, or attach to the source turn.")
             if steer:
                 await self._steer_turn(draft.strip())
             elif command == "/quit" and not rest:
@@ -884,15 +913,17 @@ class TurnObserver:
 
         async def read(offset, expected):
             async with attach_host(self.endpoint, workspace=self.workspace) as client:
+                mode = {"include_darwin": True} if self.include_darwin else {}
                 return await client.transcript_text_range(
                     self.turn_id, coordinate, conversation=self.conversation, offset=offset,
-                    limit=TEXT_PAGE_REQUEST, expected=expected,
+                    limit=TEXT_PAGE_REQUEST, expected=expected, **mode,
                 )
 
         page, data = await read(0, record)
         title = f"Transcript text · sequence {page['seq']}"
         if self.conversation:
-            title += f" · position {coordinate} · turn {page['turn_id'][:8]}"
+            source = page["turn_id"] if self.include_darwin else page["turn_id"][:8]
+            title += f" · position {coordinate} · turn {source}"
         view = TranscriptTextView(page, data, title, read, self._close_text)
         tree = self.surface.tree
         tree.mount(self.surface, view)

@@ -465,3 +465,56 @@ def test_conversation_positions_survive_legacy_upgrade_and_keep_scope(tmp_path):
     with sqlite3.connect(journal.path) as db:
         db.execute("DELETE FROM events WHERE stream=? AND seq=2", (one,))
     assert page(after_position=1)["error"]["code"] == "cursor_gone"
+
+
+def test_mixed_conversation_positions_survive_backfill_without_renumbering_lite(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    first, darwin, last, foreign, detached = (uuid4().hex for _ in range(5))
+    service = HostService(journal, workspace, read_only=True)
+
+    def add(turn, seq, kind, body, *, category="coding", parent="owner", root=workspace):
+        journal.append(stream=turn, workspace=root, category=category, parent=parent, expected_tail=seq - 1,
+                       command=str(seq), kind=kind, body=body)
+
+    add(first, 1, "turn.opened", {"parent_session": "owner", "display_prompt": "First Lite prompt"})
+    add(first, 2, "turn.closed", {"response": "First Lite answer"})
+    add(darwin, 1, "darwin.opened", {"display_prompt": "Darwin prompt"}, category="darwin-interactive")
+    add(darwin, 2, "darwin.checkpoint", {"draft": "PRIVATE_DRAFT"}, category="darwin-interactive")
+    add(darwin, 3, "darwin.completed", {"response": "Darwin answer"}, category="darwin-interactive")
+    add(foreign, 1, "darwin.opened", {"prompt": "FOREIGN"}, category="darwin-interactive", root=workspace + "/other")
+    add(detached, 1, "darwin.opened", {"prompt": "HEADLESS"}, category="darwin-headless", parent="")
+
+    # Simulate a journal from the previous installed wheel while keeping the Lite coordinate table.
+    with sqlite3.connect(journal.path) as db:
+        db.execute("DROP TRIGGER index_mixed_conversation_event")
+        db.execute("DROP TABLE mixed_conversation_events")
+    mixed = {"anchor_turn_id": darwin, "include_darwin": True}
+    prefix = service.call("conversation.transcript", mixed)
+    assert prefix["include_darwin"] and prefix["through_position"] == 5
+    assert [(row["position"], row["turn_id"], row["seq"]) for row in prefix["records"]] == [
+        (1, first, 1), (2, first, 2), (3, darwin, 1), (5, darwin, 3),
+    ]
+    assert prefix["records"][-1]["engine"] == "darwin"
+    assert all(word not in json.dumps(prefix) for word in ("PRIVATE_DRAFT", "FOREIGN", "HEADLESS"))
+    with sqlite3.connect(journal.path) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='mixed_conversation_events'").fetchone()
+
+    add(last, 1, "turn.opened", {"parent_session": "owner", "display_prompt": "Last Lite prompt"})
+    with sqlite3.connect(journal.path) as db:
+        db.execute("VACUUM")
+    assert service.call("conversation.transcript", {**mixed, "through_position": 5}) == prefix
+    suffix = service.call("conversation.transcript", {**mixed, "after_position": 5})
+    assert [(row["position"], row["text"]) for row in suffix["records"]] == [(6, "Last Lite prompt")]
+    lite = service.call("conversation.transcript", {"anchor_turn_id": first})
+    assert [(row["position"], row["text"]) for row in lite["records"]] == [
+        (1, "First Lite prompt"), (2, "First Lite answer"), (3, "Last Lite prompt"),
+    ]
+    result = service.call("conversation.transcript.text", {**mixed, "position": 5})
+    assert result["include_darwin"] and result["turn_id"] == darwin and result["seq"] == 3
+    assert b64decode(result["base64"]) == b"Darwin answer"
+    for rejected in (foreign, detached):
+        with pytest.raises(HostError, match="Unknown recorded interactive turn"):
+            service.call("conversation.transcript", {**mixed, "anchor_turn_id": rejected})
+    with pytest.raises(HostError, match="No transcript text"):
+        service.call("conversation.transcript.text", {**mixed, "position": 4})

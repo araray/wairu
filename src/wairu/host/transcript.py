@@ -38,14 +38,13 @@ _TURN_STATES = {
 }
 _HEADLESS_STATES = {"turn.paused": "paused", "turn.resumed": "open", "turn.cancelled": "cancelled"}
 _DARWIN_CATEGORIES = (DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING)
-_DIRECT_EVENTS = """
-    SELECT e.stream, e.seq, e.at, e.body,
-           CASE WHEN s.category IN (?,?) THEN
-                CASE e.kind WHEN 'darwin.opened' THEN 'turn.opened'
+_DARWIN_KIND = """CASE e.kind WHEN 'darwin.opened' THEN 'turn.opened'
                             WHEN 'darwin.completed' THEN 'turn.closed'
                             WHEN 'darwin.abandoned' THEN 'turn.archived'
-                            ELSE 'darwin.private' END
-                ELSE e.kind END AS kind
+                            ELSE 'darwin.private' END"""
+_DIRECT_EVENTS = f"""
+    SELECT e.stream, e.seq, e.at, e.body,
+           CASE WHEN s.category IN (?,?) THEN {_DARWIN_KIND} ELSE e.kind END AS kind
     FROM events e JOIN streams s ON s.id=e.stream
 """
 _TEXT_COLUMN = f"""
@@ -191,30 +190,36 @@ def read_page(db, workspace, turn, after, through, limit, *, include_tool_text=F
     }
 
 
-def read_conversation(db, workspace, anchor, after, through, limit, *, include_tool_text=False):
+def read_conversation(db, workspace, anchor, after, through, limit, *, include_tool_text=False, include_darwin=False):
     """Follow a recorded parent across turns, including after an archive."""
-    parent = conversation_parent(db, workspace, anchor)
+    parent = conversation_parent(db, workspace, anchor, include_darwin=include_darwin)
     if parent is None:
         raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
-    selection, scope = conversation_positions(db, workspace, parent)
-    tail = conversation_tail(db, workspace, parent)
+    selection, scope = conversation_positions(db, workspace, parent, include_darwin=include_darwin)
+    tail = conversation_tail(db, workspace, parent, include_darwin=include_darwin)
     if after > tail or (through is not None and through > tail):
         raise HostError("cursor_ahead", "Cursor is ahead of the committed conversation", through_position=tail)
     through = tail if through is None else through
     end = min(through, after + limit)
+    kind, category, streams, bindings = "e.kind", "NULL", "", ()
+    if include_darwin:
+        kind = f"CASE WHEN e.kind IS NOT NULL AND s.category=? THEN {_DARWIN_KIND} ELSE e.kind END"
+        category, streams, bindings = "s.category", "LEFT JOIN streams s ON s.id=p.stream", (INTERACTIVE_DARWIN_RECORDING,)
     rows = db.execute(
-        f"""SELECT position,stream AS turn_id,{_RECORD_COLUMNS}
+        f"""SELECT position,stream AS turn_id,category,{_RECORD_COLUMNS}
             FROM (
-                SELECT p.position,p.stream,e.seq,e.at,e.kind,e.body
+                SELECT p.position,p.stream,e.seq,e.at,{kind} AS kind,e.body,{category} AS category
                 FROM ({selection}) p
                 LEFT JOIN events e ON e.stream=p.stream AND e.seq=p.seq
+                {streams}
                 WHERE p.position>? AND p.position<=?
             ) e
             ORDER BY position""",
-        (*scope, after, end),
+        (*bindings, *scope, after, end),
     )
     return {
         "anchor_turn_id": anchor, "through_position": through,
+        **({"include_darwin": True} if include_darwin else {}),
         **_project(db, workspace, rows, after, end, through, include_tool_text=include_tool_text),
     }
 
@@ -275,7 +280,7 @@ def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_to
         if record is not None:
             if turn is None:
                 record.update(position=position, turn_id=turn_id)
-            if darwin:
+            if darwin or (turn is None and row["category"] == INTERACTIVE_DARWIN_RECORDING):
                 record["engine"] = "darwin"
             elif record["kind"] == "turn.closed":
                 if steering := delivered_steering(db, workspace, [turn_id]).get(turn_id):
@@ -292,15 +297,15 @@ def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_to
     return {"next_after": cursor, "has_more": cursor < through, "records": records}
 
 
-def text_source(db, workspace, selected, coordinate, *, conversation=False):
+def text_source(db, workspace, selected, coordinate, *, conversation=False, include_darwin=False):
     """Resolve a display coordinate through the same scope as transcript replay."""
     if not conversation:
         direct_scope(db, workspace, selected)
         return selected, coordinate
-    parent = conversation_parent(db, workspace, selected)
+    parent = conversation_parent(db, workspace, selected, include_darwin=include_darwin)
     if parent is None:
         raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
-    positions, scope = conversation_positions(db, workspace, parent)
+    positions, scope = conversation_positions(db, workspace, parent, include_darwin=include_darwin)
     row = db.execute(f"SELECT stream,seq FROM ({positions}) WHERE position=?", (*scope, coordinate)).fetchone()
     if row is None:
         raise HostError("not_found", "No transcript text at this conversation position")
