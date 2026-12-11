@@ -27,7 +27,7 @@ from wairu.host.protocol import (
     HostError,
     require_fields,
 )
-from wairu.host.transcript import read_conversation, read_text, text_source, window_approvals
+from wairu.host.transcript import direct_scope, read_conversation, read_text, text_source, window_approvals
 from wairu.host.transcript import read_page as read_transcript_page
 from wairu.sessions.background_questions import (
     MAX_VISIBLE_QUESTIONS,
@@ -378,7 +378,7 @@ class HostService:
                     raise HostError("invalid_params", "Choose a recent window or an explicit transcript interval")
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    scope = self._scope_in(db, "coding", turn)
+                    scope = direct_scope(db, self.workspace, turn)
                     tail = scope["tail"]
                     if after > tail or (through is not None and through > tail):
                         raise HostError("cursor_ahead", "Cursor is ahead of the committed stream", through_seq=tail)
@@ -388,6 +388,7 @@ class HostService:
                         db, self.workspace, turn, after, tail if through is None else through, limit,
                         include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
                         include_headless=_boolean(params.get("include_headless", False), "include_headless") and not scope["parent"],
+                        darwin=scope["category"] != "coding",
                     )
                     if snapshot:
                         view.update(after=after, pending=window_approvals(db, self.workspace, turn, tail))
@@ -1336,7 +1337,7 @@ class HostService:
             db.execute("BEGIN")
             if field == "turn_id":
                 parent, turn = None, selected
-                through = self._scope_in(db, "coding", selected)["tail"]
+                through = direct_scope(db, self.workspace, selected)["tail"]
             else:
                 parent = conversation_parent(db, self.workspace, selected)
                 if parent is None:

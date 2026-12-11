@@ -33,6 +33,44 @@ def _responses(service, *frames):
 HELLO = _request("hello", "hello", min_minor=0, max_minor=0)
 
 
+@pytest.mark.parametrize("category,finish", [
+    ("darwin-headless", "darwin.completed"),
+    ("darwin-interactive", "darwin.abandoned"),
+])
+def test_darwin_transcript_follows_public_bytes_and_native_cursors(tmp_path, category, finish):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, turn = str(tmp_path), uuid4().hex
+    answer = "é" * 5000
+    events = [
+        ("darwin.opened", {"prompt": "PRIVATE_AUGMENTED_PROMPT", "display_prompt": "Show the result"}),
+        ("darwin.checkpoint", {"response": "PRIVATE_DRAFT"}),
+        (finish, {"response": answer}),
+    ]
+    for index, (kind, body) in enumerate(events):
+        journal.append(stream=turn, workspace=workspace, category=category, parent="owner", expected_tail=index,
+                       command=str(index), kind=kind, body=body)
+
+    service = HostService(journal, workspace, read_only=True)
+    prefix = service.call("session.transcript", {"turn_id": turn, "through_seq": 2})
+    assert prefix["turn_state"] == "open" and prefix["next_after"] == 2
+    assert [(row["seq"], row["text"]) for row in prefix["records"]] == [(1, "Show the result")]
+    assert "PRIVATE_" not in json.dumps(prefix)
+    with pytest.raises(HostError, match="No transcript text at this sequence"):
+        service.call("session.transcript.text", {"turn_id": turn, "seq": 2})
+    page = service.call("session.transcript", {"turn_id": turn, "after_seq": 2})
+    [record] = page["records"]
+    assert record["seq"] == 3 and record["engine"] == "darwin"
+    if finish == "darwin.abandoned":
+        assert page["turn_state"] == "archived" and record["kind"] == "turn.archived" and "text" not in record
+        with pytest.raises(HostError, match="No transcript text at this sequence"):
+            service.call("session.transcript.text", {"turn_id": turn, "seq": 3})
+    else:
+        assert page["turn_state"] == "closed" and record["kind"] == "turn.closed"
+        chunk = service.call("session.transcript.text", {"turn_id": turn, "seq": 3, "offset": 8191, "limit": 10})
+        assert b64decode(chunk["base64"]) == answer.encode()[8191:8201]
+        assert record["text_bytes"] == len(answer.encode()) > len(record["text"].encode())
+
+
 def test_negotiation_and_nonfatal_malformed_frames(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     replies = _responses(

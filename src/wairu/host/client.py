@@ -501,6 +501,8 @@ class HostClient:
         if len(records) != 1 or records[0].get("kind") != "turn.closed" or "response_validation" not in records[0]:
             raise HostError("not_found", "No settled structured response at this transcript coordinate")
         record = records[0]
+        if not conversation and record.get("engine") == "darwin":
+            return await self._read_darwin_response(selected, coordinate, expected_schema_sha256)
         validation = self._structured_validation(record, expected_schema_sha256)
         if validation["status"] == "invalid_response":
             return {"response_validation": validation}

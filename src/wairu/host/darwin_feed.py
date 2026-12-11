@@ -4,7 +4,12 @@ from hashlib import sha256
 
 from wairu.host.protocol import HostError
 from wairu.sessions.darwin_activity import DarwinWatch
-from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording, find_darwin_recording
+from wairu.sessions.darwin_recording import (
+    DARWIN_RECORDING,
+    INTERACTIVE_DARWIN_RECORDING,
+    DarwinRecording,
+    find_darwin_recording,
+)
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.journal import JournalWriter
 
@@ -35,15 +40,16 @@ class DarwinFeed:
         self.projection = None
 
     def read(self, turn_id, *, after, limit):
-        category = INTERACTIVE_DARWIN_RECORDING
         with self.journal.transaction() as db:
             db.execute("BEGIN")
             scope = db.execute(
-                "SELECT parent, tail FROM streams WHERE id=? AND workspace=? AND category=?",
-                (turn_id, self.workspace, category),
+                "SELECT parent, tail, category FROM streams WHERE id=? AND workspace=? AND category IN (?,?)",
+                (turn_id, self.workspace, INTERACTIVE_DARWIN_RECORDING, DARWIN_RECORDING),
             ).fetchone()
             if scope is None:
-                raise HostError("not_found", "Unknown recorded interactive Darwin turn in this workspace")
+                raise HostError("not_found", "Unknown recorded Darwin turn in this workspace")
+            category = scope["category"]
+            interactive = category == INTERACTIVE_DARWIN_RECORDING
             through = scope["tail"]
             if after > through:
                 raise HostError("cursor_ahead", "The Darwin activity cursor is ahead of the turn")
@@ -69,13 +75,14 @@ class DarwinFeed:
         owner_active = None
         if not has_more and recording.pending:
             pending = recording.extra.get("pending_approval") or {}
-            if pending.get("decision") == "waiting":
+            if interactive and pending.get("decision") == "waiting":
                 if shared := pending.get("shared_review"):
                     review = {"seq": shared["at"], "request_id": shared["review_id"], "tool": shared["tool"]}
                 else:
                     local_review = True
-            coordinator = DarwinVerifierReceipts(scope["parent"], journal=self.journal, workspace=self.workspace)
-            owner_active = coordinator.writer.claimed()
+            writer = (DarwinVerifierReceipts(scope["parent"], journal=self.journal, workspace=self.workspace).writer
+                      if interactive else recording.writer)
+            owner_active = writer.claimed()
         return {"turn_id": turn_id, "through_seq": through, "next_after": next_after, "has_more": has_more,
                 "records": records, "state": state, "owner_active": owner_active, "review": review,
-                "local_review": local_review}
+                "local_review": local_review, "interactive": interactive}

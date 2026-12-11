@@ -86,6 +86,9 @@ headless_max_model_attempts = 12
 
 
 def test_recorded_darwin_resumes_exact_structured_repair_across_process_cuts(tmp_path):
+    import asyncio
+
+    from wairu.host.client import connect_host
     from wairu.sessions.darwin_recording import find_darwin_recording
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.response_schema import ResponseSchema
@@ -202,6 +205,19 @@ main()
     assert [row["name"] for row in payload["tool_calls"]] == ["read_file_lines", "run_command"]
     assert (tmp_path / "verifications").read_text() == "verified\n" and payload["required_check"]["status"] == "passed"
     assert not provider.failures
+    recording.load()
+    closing = recording.writer.tail
+    answer = invoke(workspace, env, profile, "turn", "text", turn_id, str(closing))
+    assert answer.returncode == 0 and json.loads(answer.stdout) == expected
+
+    async def read_saved():
+        async with connect_host(workspace, command=(*CLI, "host"), env=env, read_only=True, request_timeout=45) as client:
+            snapshot = await client.turn_transcript_snapshot(turn_id, after=closing - 1, through=closing, limit=1)
+            [reply] = snapshot["records"]
+            assert snapshot["turn_state"] == "closed" and reply["required_check"]["status"] == "passed"
+            assert reply["seq"] == closing and json.loads(reply["text"]) == expected
+
+    asyncio.run(read_saved())
 
 
 @pytest.mark.parametrize("case", ["valid-null", "still-invalid", "attempt-limit", "cutoff"])

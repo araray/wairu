@@ -113,6 +113,7 @@ class HostConnection:
                     "transcript_tool_text": 1,
                     "transcript_text_integrity": 1,
                     "transcript_headless": 1,
+                    "transcript_darwin": 1,
                     "response_schema": 1,
                 }
                 self.negotiated = True

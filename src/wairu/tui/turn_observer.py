@@ -85,6 +85,7 @@ class TurnObserver:
         self.turn_id = turn_id
         self.conversation = conversation
         self.darwin = False if conversation else None
+        self.darwin_transcript = False
         self.cursor = 0
         self.opened_transcript = False
         self.opening_through = None
@@ -251,7 +252,8 @@ class TurnObserver:
         role, status = TranscriptRole.SYSTEM, TranscriptStatus.COMPLETE
         if kind in ("turn.opened", "turn.closed", TOOL_TEXT_KIND):
             role = TranscriptRole.USER if kind == "turn.opened" else TranscriptRole.ASSISTANT
-            if (row.get("tool_stop") or required_check_failed(row.get("required_check"))
+            if (row.get("tool_stop") or (row.get("response_validation") or {}).get("status") == "invalid_response"
+                    or required_check_failed(row.get("required_check"))
                     or spec_completion_failed(row.get("spec_verification"))):
                 status = TranscriptStatus.FAILED
             for entry in row.get("steering", ()):
@@ -457,14 +459,29 @@ class TurnObserver:
         self.darwin = True
         self.client = client
         previous_status = None
+        interactive = page.get("interactive", True)
         writable = "darwin.review.decide" in client.hello["capabilities"]
-        self.help.set_text(self.approval_hint if writable else "Alt+R or /review · Read-only host · /notices · Ctrl+Q")
+        self.darwin_transcript = client.hello.get("transcript_darwin") == 1
+        hint = self.approval_hint if writable else "Alt+R or /review · Read-only host · /notices · Ctrl+Q"
+        if not interactive:
+            hint = "/notices · Ctrl+Q"
+        self.help.set_text(f"/history · /text SEQUENCE · {hint}" if self.darwin_transcript else hint)
         while True:
+            dialogue = {}
+            if self.darwin_transcript and any(event["type"] in {"darwin.opened", "darwin.completed"}
+                                              for row in page["records"] for event in row["events"]):
+                async for transcript in self._pages(client, self.cursor, page["next_after"], follow=False):
+                    dialogue.update((row["seq"], row) for row in transcript["records"]
+                                    if row["kind"] in {"turn.opened", "turn.closed"})
             for row in page["records"]:
+                if message := dialogue.get(row["seq"]):
+                    self._record(message)
+                    continue
                 text = format_darwin_receipt({**row, "sequence": row["seq"]})
                 stamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
                 self.model.append_block(TranscriptRole.SYSTEM, plain_output(text), stamp)
             self.cursor = page["next_after"]
+            self.ready_position = self.cursor
             if not page["has_more"]:
                 state = self.latest_state = page["state"]
                 review = page["review"]
@@ -532,8 +549,11 @@ class TurnObserver:
                     raise ValueError("Notification history unavailable")
             elif command == "/theme":
                 await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
-            elif self.darwin and command not in ("/review", "/allow", "/deny"):
-                raise ValueError("Use /review, /allow SEQUENCE, /deny SEQUENCE, or /quit")
+            elif self.darwin and command not in ("/review", "/allow", "/deny") and not (
+                self.darwin_transcript and command in ("/history", "/text")
+            ):
+                extra = ", /history, /text SEQUENCE" if self.darwin_transcript else ""
+                raise ValueError(f"Use /review, /allow SEQUENCE, /deny SEQUENCE{extra}, or /quit")
             elif command == "/history" and not rest:
                 await self._open_history()
             elif command == "/text":

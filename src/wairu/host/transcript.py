@@ -6,10 +6,12 @@ from hashlib import sha256
 
 from wairu.host.protocol import MAX_FRAME, HostError
 from wairu.sessions.conversation_index import (
+    INTERACTIVE_DARWIN_RECORDING,
     conversation_parent,
     conversation_positions,
     conversation_tail,
 )
+from wairu.sessions.darwin_recording import DARWIN_RECORDING
 from wairu.sessions.response_schema import response_failure_text
 from wairu.sessions.tool_outcomes import (
     TOOL_STOP_DIAGNOSTICS,
@@ -35,6 +37,17 @@ _TURN_STATES = {
     "turn.closed": "closed",
 }
 _HEADLESS_STATES = {"turn.paused": "paused", "turn.resumed": "open", "turn.cancelled": "cancelled"}
+_DARWIN_CATEGORIES = (DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING)
+_DIRECT_EVENTS = """
+    SELECT e.stream, e.seq, e.at, e.body,
+           CASE WHEN s.category IN (?,?) THEN
+                CASE e.kind WHEN 'darwin.opened' THEN 'turn.opened'
+                            WHEN 'darwin.completed' THEN 'turn.closed'
+                            WHEN 'darwin.abandoned' THEN 'turn.archived'
+                            ELSE 'darwin.private' END
+                ELSE e.kind END AS kind
+    FROM events e JOIN streams s ON s.id=e.stream
+"""
 _TEXT_COLUMN = f"""
     CASE WHEN kind='turn.opened' THEN
         COALESCE(json_extract(body,'$.display_prompt'), json_extract(body,'$.prompt'))
@@ -145,25 +158,36 @@ def _record(row, *, include_headless=False):
     return record
 
 
-def read_page(db, workspace, turn, after, through, limit, *, include_tool_text=False, include_headless=False):
+def direct_scope(db, workspace, turn):
+    scope = db.execute(
+        "SELECT parent, tail, category FROM streams WHERE workspace=? AND id=? AND category IN ('coding',?,?)",
+        (workspace, turn, *_DARWIN_CATEGORIES),
+    ).fetchone()
+    if scope is None:
+        raise HostError("not_found", "Unknown stream in this workspace")
+    return scope
+
+
+def read_page(db, workspace, turn, after, through, limit, *, include_tool_text=False, include_headless=False,
+              darwin=False):
     """Project a contiguous journal interval inside the host's read transaction."""
     state = db.execute(
-        "SELECT kind FROM events WHERE stream=? AND seq<=? "
-        "AND (kind IN ('turn.cancelled','archive.requested','turn.archived','turn.closed') "
+        f"SELECT kind FROM ({_DIRECT_EVENTS} WHERE e.stream=? AND e.seq<=?) "
+        "WHERE (kind IN ('turn.cancelled','archive.requested','turn.archived','turn.closed') "
         "OR (? AND kind IN ('turn.paused','turn.resumed'))) ORDER BY seq DESC LIMIT 1",
-        (turn, through, include_headless),
+        (*_DARWIN_CATEGORIES, turn, through, include_headless),
     ).fetchone()
     end = min(through, after + limit)
     rows = db.execute(
-        f"SELECT {_RECORD_COLUMNS} FROM events e WHERE stream=? AND seq>? AND seq<=? ORDER BY seq",
-        (turn, after, end),
+        f"SELECT {_RECORD_COLUMNS} FROM ({_DIRECT_EVENTS} WHERE e.stream=? AND e.seq>? AND e.seq<=?) e ORDER BY seq",
+        (*_DARWIN_CATEGORIES, turn, after, end),
     )
     states = {**_TURN_STATES, **_HEADLESS_STATES} if include_headless else _TURN_STATES
     return {
         "turn_id": turn, "through_seq": through,
         "turn_state": states[state["kind"]] if state else "open",
         **_project(db, workspace, rows, after, end, through, turn=turn, include_tool_text=include_tool_text,
-                   include_headless=include_headless),
+                   include_headless=include_headless, darwin=darwin),
     }
 
 
@@ -236,7 +260,8 @@ def _tool_text_record(row):
             "text_bytes": len(raw)}
 
 
-def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_tool_text=False, include_headless=False):
+def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_tool_text=False, include_headless=False,
+             darwin=False):
     records, used = [], 0
     position_key = "seq" if turn is not None else "position"
     for row in rows:
@@ -250,7 +275,9 @@ def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_to
         if record is not None:
             if turn is None:
                 record.update(position=position, turn_id=turn_id)
-            if record["kind"] == "turn.closed":
+            if darwin:
+                record["engine"] = "darwin"
+            elif record["kind"] == "turn.closed":
                 if steering := delivered_steering(db, workspace, [turn_id]).get(turn_id):
                     record["steering"] = steering
             size = len(json.dumps(record, separators=(",", ":"))) + 1
@@ -268,9 +295,7 @@ def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_to
 def text_source(db, workspace, selected, coordinate, *, conversation=False):
     """Resolve a display coordinate through the same scope as transcript replay."""
     if not conversation:
-        if db.execute("SELECT 1 FROM streams WHERE workspace=? AND category='coding' AND id=?",
-                      (workspace, selected)).fetchone() is None:
-            raise HostError("not_found", "Unknown stream in this workspace")
+        direct_scope(db, workspace, selected)
         return selected, coordinate
     parent = conversation_parent(db, workspace, selected)
     if parent is None:
@@ -284,8 +309,9 @@ def text_source(db, workspace, selected, coordinate, *, conversation=False):
 
 def text_bytes(db, turn, seq, *, include_tool_text=False):
     row = db.execute(
-        f"SELECT {_RECORD_COLUMNS} FROM events e WHERE stream=? AND seq=? "
-        f"AND (kind IN ('turn.opened','turn.closed') OR (? AND ({TOOL_TEXT_EVENT})))", (turn, seq, include_tool_text),
+        f"SELECT {_RECORD_COLUMNS} FROM ({_DIRECT_EVENTS} WHERE e.stream=? AND e.seq=?) e WHERE "
+        f"(kind IN ('turn.opened','turn.closed') OR (? AND ({TOOL_TEXT_EVENT})))",
+        (*_DARWIN_CATEGORIES, turn, seq, include_tool_text),
     ).fetchone()
     if row is None:
         raise HostError("not_found", "No transcript text at this sequence")

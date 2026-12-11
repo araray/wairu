@@ -14434,6 +14434,14 @@ For scripts, use `wairu turn text TURN_ID SEQUENCE` or
 `wairu turn text ANCHOR_ID POSITION --conversation --socket PATH`. The command
 writes just the saved UTF-8 bytes, preserving any final newline exactly. Check
 the exit status before using redirected output from a socket transfer.
+
+For recorded Darwin, use the turn ID and journal sequence. The companion
+transcript shows the prompt and settled answer or diagnostic. In `wairu turn
+attach TURN_ID --socket PATH`, `/history` opens the saved transcript and
+`/text SEQUENCE` opens the full text. That same view shows interactive Darwin
+activity and shared approval requests when the owner enables them. Headless
+Darwin attachments show activity and saved text with read access.
+
 `HostClient.conversation_pages(anchor_turn_id, after_position=cursor,
 follow=True)` continues across turns until cancelled. Save the latest
 `next_after` as a conversation cursor. Each record also carries its source

@@ -155,8 +155,24 @@ main()
 
     async def read_saved():
         command = (str(entry), "host")
+        turn, closing = recording.writer.id, recording.writer.tail
         async with connect_host(workspace, command=command, env=env, read_only=True, request_timeout=45) as client:
-            result = await client.read_structured_response(recording.writer.id, recording.writer.tail,
+            assert client.hello["transcript_darwin"] == 1
+            prefix = await client.turn_transcript_snapshot(turn, through=closing - 1)
+            assert prefix["turn_state"] == "open" and prefix["through_seq"] == closing - 1
+            assert [row["kind"] for row in prefix["records"]] == ["turn.opened"]
+            assert await client.transcript_window(turn, limit=1) == {
+                "turn_id": turn, "after": closing - 1, "through": closing, "pending_approvals": [],
+            }
+            pages = [page async for page in client.transcript_pages(turn, limit=1, follow=True)]
+            opened, answer = [row for page in pages for row in page["records"]]
+            assert opened["text"] == "Read the evidence and report a typed finding."
+            assert pages[-1]["turn_state"] == "closed" and answer["seq"] == closing
+            assert answer["engine"] == "darwin" and json.loads(answer["text"]) == value
+            assert all("ORIGINAL_DARWIN_EVIDENCE" not in json.dumps(page) for page in pages)
+            _, data = await client.transcript_text_range(turn, closing, limit=21, expected=answer)
+            assert data == answer["text"].encode()[:21]
+            result = await client.read_structured_response(turn, closing,
                                                           expected_schema_sha256=schema.digest)
             assert result == {"structured_response": value, "response_validation": recording.completed["response_validation"]}
             with pytest.raises(HostConnectionError, match="differs from the expected schema"):
@@ -167,6 +183,8 @@ main()
         async with connect_host(tmp_path, command=command, env=env, read_only=True, request_timeout=45) as other:
             with pytest.raises(HostError, match="No settled structured response"):
                 await other.read_structured_response(recording.writer.id, recording.writer.tail)
+            with pytest.raises(HostError, match="Unknown stream"):
+                await other.transcript_text_range(turn, closing)
 
     asyncio.run(read_saved())
 
@@ -209,7 +227,7 @@ def test_terminal_schema_command_publishes_only_valid_darwin_json(tmp_path, monk
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         profile.write_text(profile.read_text() + "repl_record_turns = true\n")
         backend = ["--tui-backend", "avui"] if terminal == "avui" else ["--no-tui"]
-        ready = b"Enter sends" if terminal == "avui" else b"Type /help for commands"
+        ready = b"Enter sends" if terminal == "avui" else b"wairu [schema-command]>"
         flags = ["--config", str(profile), "run", "--engine", "darwin", "--session", "schema-command", *backend]
         with Peer([str(entry), *flags], env, workspace, 120, tmp_path / "schema.log") as owner:
             owner.terminal(ready)
@@ -236,6 +254,9 @@ def test_terminal_schema_command_publishes_only_valid_darwin_json(tmp_path, monk
         async with connect_host(workspace, command=(str(entry), "host"), env=env, read_only=True, request_timeout=45) as client:
             result = await client.read_structured_response(failed["turn_id"], failed["sequence"])
             assert result.keys() == {"response_validation"} and result["response_validation"]["reason"] == "invalid_json"
+            _, data = await client.transcript_text_range(failed["turn_id"], failed["sequence"])
+            assert data.startswith(b"The model did not produce a valid structured response")
+            assert b"PRIVATE_INVALID" not in data
 
     asyncio.run(read_failure())
 
@@ -1613,6 +1634,7 @@ main()
                     viewer.kill()
 
         with Peer([*attach, str(socket_path)], companion_env, workspace, 55, tmp_path / "attachment.log") as viewer:
+            viewer.terminal(b"Apply the exact fixture edit")
             viewer.terminal(b"Approval waiting")
             viewer.send(b"\x1br")
             viewer.terminal(b"+AFTER")
@@ -1633,6 +1655,7 @@ main()
             else:
                 viewer.terminal(b"Decision recorded")
                 owner.terminal(b"The attached review settled.")
+                viewer.terminal(b"The attached review settled.")
                 owner.send(b"/quit\r")
                 assert owner.process.wait(timeout=10) == 0
             viewer.send(b"/quit\r")
