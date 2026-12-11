@@ -210,7 +210,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
         with Peer(command, env, tmp_path, 22, tmp_path / "owner-retry.log") as peer:
             peer.terminal(b"wairu [owner]>" if classic else b"Enter sends")
             peer.send(b"Read fixture.py and report its answer.\r")
-            peer.terminal(b"Check stream progress and the provider instance's timeout.")
+            peer.terminal(b"Provider read timed out.")
             [stream] = journal.streams(str(tmp_path), "coding")
             turn = CodingReceipts(journal, str(tmp_path), stream["id"], parent="owner")
             turn.load()
