@@ -1517,13 +1517,16 @@ class TestDispatcherStreaming:
         assert tokens == []
         assert llm.chat_count == 1
 
-    async def test_no_on_token_never_requests_streaming(self):
-        """Without a callback the stream= kwarg is never sent (legacy path)."""
+    @pytest.mark.parametrize("disabled_by_profile", [False, True])
+    async def test_text_chat_buffers_without_streaming_preferences(self, disabled_by_profile):
+        tokens = []
         llm = StreamingFakeLLMCore(chat_texts=["plain"], raw_seq=[None])
-        d = ToolDispatcher(llm, "sid", tools=[])
+        d = ToolDispatcher(llm, "sid", tools=[], stream_text=not disabled_by_profile,
+                           on_token=tokens.append if disabled_by_profile else None)
         result = await d.run_turn("hi", "SYS")
         assert result.response_text == "plain"
         assert llm.chat_calls[0]["stream"] is False
+        assert tokens == []
 
     async def test_on_token_exception_does_not_kill_turn(self):
         def bad_callback(delta: str) -> None:

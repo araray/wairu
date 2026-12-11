@@ -394,6 +394,10 @@ interactive_native_response_repair = false
 # Stream recorded interactive coding turns on supported direct native routes.
 stream_tools = true
 
+# Stream eligible Lite text replies. Both streaming preferences control new
+# direct Lite requests, while recorded resends retain their original transport.
+# stream_text = true
+
 # -----------------------------------------------------------------------------
 # Content moderation (SF-1): two-stage gateway on the tool dispatcher
 # -----------------------------------------------------------------------------

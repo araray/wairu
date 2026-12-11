@@ -124,7 +124,7 @@ def test_installed_recorded_jsonl_reports_per_request_usage_and_context(tmp_path
         profile = Path(flags[1])
         if buffered:
             with profile.open("a") as config:
-                config.write("stream_tools=false\n")
+                config.write("stream_tools=false\nstream_text=false\n")
         trace = tmp_path / "usage.jsonl"
         flags[flags.index("--trace-file") + 1] = str(trace)
 
@@ -201,8 +201,8 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
         profile = tmp_path / "wairu.toml"
         config = profile.read_text().replace('[wairu.protocol]\ntool_loop="coding"\n', "")
         assert "tool_loop" not in config
-        if transport == "buffered-profile":
-            config += '\n[wairu.protocol]\nstream_tools=false\n'
+        if transport.startswith("buffered"):
+            config += '\n[wairu.protocol]\nstream_tools=false\nstream_text=false\n'
         if provider == "openai":
             policy = "never" if transport.startswith("buffered") else "auto"
             config = config.replace('default_provider="deepseek"', 'default_provider="openai"').replace(
@@ -342,7 +342,7 @@ def test_installed_openai_records_a_buffered_text_reply_in_avui(tmp_path, monkey
         config = profile.read_text().replace(replacement.MODEL, model).replace(
             'default_provider="deepseek"', 'default_provider="openai"',
         ).replace('[providers.deepseek]', '[providers.openai]').replace('thinking="disabled"', 'responses_api="never"')
-        profile.write_text(config + '\n[wairu.personas.advice]\ntool_allow=[]\n')
+        profile.write_text(config + 'stream_text=false\n\n[wairu.personas.advice]\ntool_allow=[]\n')
         command = [str(entry), "--config", str(profile)]
         with Peer([*command, "run", "--tui-backend", "avui", "--record-turns",
                    "--session", "owner", "--persona", "advice"],

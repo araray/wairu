@@ -155,6 +155,7 @@ from wairu.sessions.tool_dispatch import (
     direct_output_token_options,
     keep_coding_journal_open_from_config,
     native_tool_feedback_supported,
+    stream_text_from_config,
     supports_retry_read_timeout,
     tool_outcome_ok,
     tool_role_mode_from_config,
@@ -504,6 +505,7 @@ def print_command(
     check_fields = {}
     try:
         keep_coding_journal_open = keep_coding_journal_open_from_config(protocol_section)
+        stream_text = stream_text_from_config(protocol_section)
         offload_policy = offload_shell_feedback_from_config(protocol_section)
         offload_shell_feedback = record_turn and offload_policy
         offload_file_feedback = record_turn and resume_turn is None and offload_file_feedback_from_config(
@@ -1135,6 +1137,7 @@ def print_command(
                 coding_loop=journaled or coding_loop_from_config(protocol_section, schema_budget=tool_schema_budget),
                 **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
                 stream_idle_seconds=stream_idle_seconds,
+                stream_text=stream_text,
                 keep_coding_journal_open=keep_coding_journal_open,
                 **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
                 **({"receipts": receipts} if receipts else {}),
@@ -1374,6 +1377,7 @@ async def _run_headless(
     key_from_dotenv: tuple[Path, str] | None = None,
     tool_catalog_permission: Callable[[Any], bool] | None = None,
     stream_idle_seconds: float | None = None,
+    stream_text: bool = True,
     council_preset: str | None = None,
     council_capture=None,
     council_budget: str | None = None,
@@ -1708,6 +1712,7 @@ async def _run_headless(
             max_tool_rounds=max_tool_rounds,
             tool_limit_synthesis=True,
             stream_tools=bool(stream and receipts and receipts.opened.get("output_limit_redraft")),
+            stream_text=stream_text,
             stream_idle_seconds=stream_idle_seconds,
             keep_coding_journal_open=keep_coding_journal_open,
             **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),

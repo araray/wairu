@@ -537,6 +537,13 @@ def keep_coding_journal_open_from_config(section: Any) -> bool:
     return value
 
 
+def stream_text_from_config(section: Any) -> bool:
+    value = section.get("stream_text", True) if isinstance(section, dict) else True
+    if type(value) is not bool:
+        raise ValueError("Set wairu.protocol.stream_text to true or false")
+    return value
+
+
 def _callback_accepts_context(callback: Callable[..., Any]) -> bool:
     """Whether an approval callback can take the third ``context`` argument.
 
@@ -2501,6 +2508,7 @@ class ToolDispatcher:
         tool_role: str = "auto",
         coding_loop: bool = False,
         stream_tools: bool = False,
+        stream_text: bool = True,
         stream_idle_seconds: float | None = DEFAULT_STREAM_IDLE_SECONDS,
         keep_coding_journal_open: bool = True,
         tool_schema_budget: int = 0,
@@ -2640,6 +2648,7 @@ class ToolDispatcher:
         # previous round's tool calls).
         self._last_response_streamed = False
         self._stream_tools = stream_tools
+        self._stream_text = stream_text
         self._stream_idle_seconds = stream_idle_seconds
         # [wairu.protocol] headless_retry_idle_once: nonempty output actually
         # drained this attempt — set immediately in ``_consume_stream`` so the
@@ -6379,7 +6388,7 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "The worker requires its admitted native stream")
         if original is None:
             tool_stream = native_worker or bool(receipts.budget_id) or self._can_stream_recorded_tools(options)
-            streams = tool_stream or self._can_stream_recorded_text(options, use_preferences=not prefer_text_stream)
+            streams = tool_stream or self._can_stream_recorded_text(options, prefer_text=prefer_text_stream)
         else:
             tool_stream = original.get("tool_stream") is True
             streams = original.get("stream") is True
@@ -6435,10 +6444,13 @@ class ToolDispatcher:
             and self._can_seal_direct_stream(options)
         )
 
-    def _can_stream_recorded_text(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
-        preview = self._stream_tools and self._on_stream_preview is not None
+    def _can_stream_recorded_text(
+        self, options: dict[str, Any], *, use_preferences: bool = True, prefer_text: bool = False,
+    ) -> bool:
+        preview = prefer_text or (self._stream_tools and self._on_stream_preview is not None)
         # llmcore prepares guidance and handoffs before opening a native stream.
-        return (self._can_stream_chat(options, use_preferences=use_preferences and not preview, recorded=True)
+        return ((not use_preferences or self._stream_text)
+                and self._can_stream_chat(options, use_preferences=use_preferences and not preview, recorded=True)
                 and self._can_seal_direct_stream(options))
 
     def _can_seal_direct_stream(self, options: dict[str, Any]) -> bool:
@@ -9942,7 +9954,7 @@ class ToolDispatcher:
         self, options: dict[str, Any], *, use_preferences: bool = True, recorded: bool = False,
     ) -> bool:
         return (
-            (not use_preferences or self._on_token is not None)
+            (not use_preferences or (self._stream_text and self._on_token is not None))
             and options["tools"] is None
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and not options.get("required_tool_result_ids")

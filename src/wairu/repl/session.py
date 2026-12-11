@@ -96,6 +96,7 @@ from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     coding_loop_from_config,
     keep_coding_journal_open_from_config,
+    stream_text_from_config,
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
@@ -1701,12 +1702,12 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback",
+            frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
                            "compact_tool_annotations", "interactive_native_response_repair", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
-                # These policies are admitted in turn.opened and reused by the dispatcher.
+                # These policies are bound by the turn or by its individual requests.
                 wairu = dict(settings)
                 other = {key: value for key, value in protocol.items() if key not in frozen_keys}
                 if other:
@@ -3270,6 +3271,7 @@ class REPLSession:
         from wairu.sessions.moderation import build_moderation_guard
 
         moderation = build_moderation_guard(self._wairu_config_section("moderation"))
+        stream_text = stream_text_from_config(self._wairu_config_section("protocol"))
         registry = None
         try:
             from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
@@ -3398,6 +3400,7 @@ class REPLSession:
                 skilldocs=self._require_grimoire_runtime().skilldocs,
                 tool_inventory_sources=self._tool_inventory_sources,
                 stream_tools=self._wairu_config_section("protocol").get("stream_tools") is True,
+                stream_text=stream_text,
                 stream_idle_seconds=stream_idle_seconds_from_config(
                     self._wairu_config_section("protocol"),
                 ),
