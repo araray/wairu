@@ -1899,9 +1899,18 @@ def test_avui_owner_finishes_its_local_draft_before_accepting_a_fresh_attached_p
     with TemporaryDirectory(prefix="wairu-submit-") as directory:
         endpoint = Path(directory) / "host.sock"
         with local_host(workspace, workspace, endpoint) as listener:
-            async def submit(command_id, text):
+            async def submit(command_id, text, *, after_local_close=False):
                 async with ready_socket(listener, endpoint, workspace) as client:
-                    pages = [page async for page in client.conversation_pages(anchor)]
+                    # The local answer can be drawn before its closing receipt commits.
+                    async with asyncio.timeout(5):
+                        while True:
+                            pages = [page async for page in client.conversation_pages(anchor)]
+                            if not after_local_close or any(
+                                row["kind"] == "turn.closed" and row["turn_id"] != anchor
+                                for page in pages for row in page["records"]
+                            ):
+                                break
+                            await asyncio.sleep(0.025)
                     return await client.submit_turn(anchor, command_id, at=pages[-1]["next_after"], text=text)
 
             async def status(command_id):
@@ -1918,7 +1927,7 @@ def test_avui_owner_finishes_its_local_draft_before_accepting_a_fresh_attached_p
 
             def submit_after_local_turn():
                 assert asyncio.run(status(first_command))["state"] == "superseded"
-                assert asyncio.run(submit(second_command, FRESH_ATTACHED))["state"] == "queued"
+                assert asyncio.run(submit(second_command, FRESH_ATTACHED, after_local_close=True))["state"] == "queued"
                 return b""
 
             command = [
@@ -1934,7 +1943,7 @@ def test_avui_owner_finishes_its_local_draft_before_accepting_a_fresh_attached_p
                     (b"Enter sends", LOCAL_DRAFT.encode()),
                     (LOCAL_DRAFT.encode(), submit_while_editing),
                     (b"Local draft completed.", submit_after_local_turn),
-                    (b"Fresh attached prompt completed.", b"\x11"),
+                    (b"Fresh attached prompt completed.", b"/quit --after-turn\r"),
                 ],
                 cwd=workspace, dimensions=(24, 80), line_input=False,
             )

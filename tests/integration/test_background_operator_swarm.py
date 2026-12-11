@@ -1753,13 +1753,13 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
         command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
         ready = b"Enter sends" if backend == "avui" else b"wairu ["
 
-        def result(request):
+        def result(request, *, exit_code=0):
             batch = OperatorSubmission.bind(workspace, request, {}, None).batch
             deadline = time.monotonic() + 35
             while True:
                 job = next((row for row in jobs.list() if row.get("swarm_batch") == batch), None)
                 if job and job["state"] not in ACTIVE_JOB_STATES:
-                    assert job["returncode"] == 0, jobs.read(job["id"], "stderr", 0, 4096)
+                    assert job["returncode"] == exit_code, jobs.read(job["id"], "stderr", 0, 4096)
                     return read_swarm(journal, workspace, batch)
                 assert time.monotonic() < deadline, job
                 time.sleep(0.025)
@@ -1783,7 +1783,7 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
             else:
                 peer.send(f'/swarm launch --task "Unfunded review A" --task "Unfunded review B" --request-id {request}\r'.encode())
             peer.terminal(b"Background swarm ")
-            denied = result(request)
+            denied = result(request, exit_code=1)
             assert denied["budget_id"] == limited and denied["state"] == "partial"
             assert [row["state"] for row in denied["members"]] == ["failed", "failed"]
             assert all(row["result"]["error"].startswith("budget_denied:") for row in denied["members"])
@@ -1794,8 +1794,8 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
             request = uuid4().hex
             if backend == "avui":
                 peer.send(f"/swarm launch --request-id {request}\r".encode())
-                peer.terminal(b"Launch review swarm")
                 peer.terminal(f"Workspace budget {limited}".encode())
+                peer.terminal(b"0 assignments")
                 peer.send(b"\x1b[200~Funded review A\n\nFunded review B\x1b[201~")
                 peer.terminal(b"Funded review B")
                 peer.send(b"\x1b[18~")  # F7
