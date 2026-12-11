@@ -570,7 +570,7 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     assert last["Last turn · serving route coverage"] == "3/4 calls"
     assert last["Last turn · cache write"] == "0 tokens · 1/4 calls"
     assert "Last turn · cache read" not in last
-    assert "1/3 priced · before cache adjustments" in last["Last turn · served:working"]
+    assert "1/3 priced · cache included where known" in last["Last turn · served:working"]
     assert last["Last turn · provider-reported fees"] == "$0.005000 USD · 2/4 reported"
     assert last["Last turn · served:working"].endswith("Provider fees $0.005000 USD · 2/3 reported")
     assert "beta:worker" not in str(last) and "requested" not in str(last)

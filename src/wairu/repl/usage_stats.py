@@ -336,7 +336,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     if isinstance(darwin, UsageTally) and (calls := darwin.calls + darwin.unmetered_calls):
         usage.append(("This run · Darwin", f"{darwin.total_tokens:,} tokens · "
                       f"{_calls(darwin.calls, darwin.unmetered_calls)} attempts · "
-                      f"{_live_cost(darwin.cost_usd, darwin.priced_calls, calls, cache_adjusted=True)}"))
+                      f"{_live_cost(darwin.cost_usd, darwin.priced_calls, calls)}"))
     if saved_id and saved_id != info.get("session_id"):
         rows.append(("Attached conversation", _display(saved_id)))
     if effort := _text(info.get("effort")) or _text(getattr(session, "reasoning_effort", None)):
@@ -2301,10 +2301,10 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
         rows.extend([
             ("This run · Darwin attempts", _calls(darwin.calls, darwin.unmetered_calls)),
             ("This run · Darwin input / output", f"{darwin.input_tokens:,} / {darwin.output_tokens:,} tokens"),
-            ("This run · Darwin estimate", _live_cost(darwin.cost_usd, darwin.priced_calls, calls, cache_adjusted=True)),
+            ("This run · Darwin estimate", _live_cost(darwin.cost_usd, darwin.priced_calls, calls)),
         ])
         rows.extend(_live_token_detail_rows("This run · Darwin", darwin.token_details, calls))
-        rows.extend(_live_route_rows("This run · Darwin", darwin.routes, calls, darwin.partial_calls, cache_adjusted=True))
+        rows.extend(_live_route_rows("This run · Darwin", darwin.routes, calls, darwin.partial_calls))
     if scope != "last":
         rows.extend(_probe_usage_rows(session))
     if scope != "run":
@@ -2316,9 +2316,9 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             total = darwin.turn_calls + darwin.turn_unmetered_calls
             rows.extend(_live_token_detail_rows(name, darwin.turn_token_details, total))
             rows.append((f"{name} · estimate", _live_cost(
-                darwin.turn_cost_usd, darwin.turn_priced_calls, total, cache_adjusted=True,
+                darwin.turn_cost_usd, darwin.turn_priced_calls, total,
             )))
-            rows.extend(_live_route_rows(name, darwin.turn_routes, total, darwin.turn_partial_calls, cache_adjusted=True))
+            rows.extend(_live_route_rows(name, darwin.turn_routes, total, darwin.turn_partial_calls))
         elif current_turn_meter is not False and tally is not None and (tally.turn_calls or tally.turn_unmetered_calls):
             name = "Current turn" if current_turn_meter else "Last turn"
             calls = tally.turn_calls + tally.turn_unmetered_calls
@@ -2376,17 +2376,17 @@ def _probe_usage_rows(session, *, compact=False) -> Rows:
     rows.append((f"{label} · tokens", counts(None, tally, requests)))
     if compact:
         return rows
-    rows.append((f"{label} · estimate", _live_cost(tally.cost_usd, tally.priced_calls, requests)))
+    rows.append((f"{label} · estimate", _live_cost(tally.cost_usd, tally.priced_calls, requests, cache_adjusted=False)))
     for identity, route in _route_labels(tally.routes):
         route_usage = tally.routes[route]
         total = route_usage.calls + route_usage.unmetered_calls
         detail = counts(route, route_usage, total)
-        estimate = _live_cost(route_usage.cost_usd, route_usage.priced_calls, total)
+        estimate = _live_cost(route_usage.cost_usd, route_usage.priced_calls, total, cache_adjusted=False)
         rows.append((f"Probe · {identity}", f"{detail} · {estimate}"))
     return rows
 
 
-def _live_route_rows(label, routes, calls, partial_calls, *, cache_adjusted=False) -> Rows:
+def _live_route_rows(label, routes, calls, partial_calls) -> Rows:
     rows: Rows = []
     if partial_calls:
         rows.append((f"{label} · token coverage", f"{partial_calls:,}/{calls:,} calls have only one token count"))
@@ -2399,7 +2399,7 @@ def _live_route_rows(label, routes, calls, partial_calls, *, cache_adjusted=Fals
             detail += f" · {usage.partial_calls:,} partial"
         if usage.calls:
             detail += (f" · {usage.input_tokens:,} in / {usage.output_tokens:,} out"
-                       f" · {_live_cost(usage.cost_usd, usage.priced_calls, total, cache_adjusted=cache_adjusted)}")
+                       f" · {_live_cost(usage.cost_usd, usage.priced_calls, total)}")
             if sources := format_token_sources(usage.token_sources):
                 detail += f" · {sources}"
         if fees := format_reported_fees(usage.reported_fees_usd, usage.fee_calls, total):
@@ -2411,7 +2411,7 @@ def _live_route_rows(label, routes, calls, partial_calls, *, cache_adjusted=Fals
     return rows
 
 
-def _live_cost(cost: float, priced: int, calls: int, *, cache_adjusted=False) -> str:
+def _live_cost(cost: float, priced: int, calls: int, *, cache_adjusted=True) -> str:
     if not priced or not math.isfinite(cost) or cost < 0:
         return "Unavailable"
     detail = "cache included where known" if cache_adjusted else "before cache adjustments"

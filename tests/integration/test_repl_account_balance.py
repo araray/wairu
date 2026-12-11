@@ -322,17 +322,22 @@ async def test_model_switch_prices_live_and_reopened_usage_on_the_actual_instanc
         assert set(totals) == {"deepseek-lab", "deepseek-alt"}
         for instance, rate in (("deepseek-lab", 10), ("deepseek-alt", 30)):
             usage = totals[instance]
-            assert usage.cost_usd == pytest.approx((usage.input_tokens + usage.output_tokens) * rate / 1_000_000)
             row = run[f"This run · {instance}:usage-fixture"]
             if hasattr(ChatUsage, "provider_usage"):
                 assert (usage.input_tokens, usage.output_tokens) == (100, 20)
                 assert usage.token_details.tokens["cached_tokens"] == 50
-                assert row.endswith("1/1 priced · before cache adjustments · 1 provider-reported")
+                expected_price = (50 * rate + 50 * rate * 0.4 + 20 * rate) / 1_000_000
+                assert usage.cost_usd == pytest.approx(expected_price)
+                assert row.endswith("1/1 priced · cache included where known · 1 provider-reported")
             else:
-                assert row.endswith("1/1 priced · before cache adjustments · 1 source unverified")
+                assert usage.cost_usd == pytest.approx((usage.input_tokens + usage.output_tokens) * rate / 1_000_000)
+                assert row.endswith("1/1 priced · cache included where known · 1 source unverified")
         last = dict(await usage_rows(active, "last"))
         assert "Last turn · deepseek-alt:usage-fixture" in last
         assert "Last turn · deepseek-lab:usage-fixture" not in last
+        if hasattr(ChatUsage, "provider_usage"):
+            assert run["This run · estimate"] == "$0.0036 USD · 2/2 priced · cache included where known"
+            assert last["Last turn · estimate"] == "$0.0027 USD · 1/1 priced · cache included where known"
     finally:
         await client.close()
 
