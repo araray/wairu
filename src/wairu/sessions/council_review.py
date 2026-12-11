@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from wairu.sessions.council_blind import (
     BLIND_SWARM_PROTOCOLS,
     CHECKED_BLIND_BALLOTS_PROTOCOLS,
+    CHECKED_RESULT_VALUES_PROTOCOL,
     LINKED_BLIND_SWARM_PROTOCOLS,
     finding_origins,
     passage_protocol,
@@ -35,7 +36,7 @@ from wairu.sessions.council_decision import (
     terminal_seal,
 )
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
-from wairu.sessions.council_findings import has_checked_grants, validate_checked_grants
+from wairu.sessions.council_findings import has_checked_grants, has_checked_values, validate_checked_grants
 from wairu.sessions.council_research import MIXED_RESEARCH_PROTOCOL, RESEARCH_PROTOCOL
 from wairu.sessions.council_sources import (
     CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY,
@@ -396,6 +397,8 @@ class CouncilReview:
                     raise ValueError("Linked blind findings require an admitted worker read grant")
                 if has_checked_grants(packet) != (wire_protocol in CHECKED_BLIND_BALLOTS_PROTOCOLS):
                     raise ValueError("The checked source grants differ from the recorded Council protocol")
+                if has_checked_values(packet) != (wire_protocol == CHECKED_RESULT_VALUES_PROTOCOL):
+                    raise ValueError("The checked result values differ from the recorded Council protocol")
                 if wire_protocol in CHECKED_BLIND_BALLOTS_PROTOCOLS:
                     validate_checked_grants(packet, finding_origins(self.opened["blind_swarm"]))
         if transport := self.stream_transport:

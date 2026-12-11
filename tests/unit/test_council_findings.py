@@ -1,5 +1,6 @@
 """Checked Swarm quotations remain inside their Council seat grants."""
 
+from copy import deepcopy
 from hashlib import sha256
 
 import pytest
@@ -54,6 +55,40 @@ def test_checked_grant_must_name_the_selected_saved_result():
     packet, origins, proof = _fixture()
     proof["checked_finding"]["result_sequence"] = 12
     with pytest.raises(ValueError, match="Invalid recorded checked finding"):
+        validate_checked_grants(packet, origins)
+
+
+@pytest.mark.parametrize("value", [False, 0, -42, "derived label"])
+def test_typed_checked_values_keep_their_type_and_seat_scope(value):
+    packet, origins, proof = _fixture()
+    check = proof["checked_finding"]
+    check.pop("value")
+    check["checked_value"] = value
+    validate_checked_grants(packet, origins)
+    [link] = checked_links(origins, packet, ["reader"], ["entry"], numbered=True)
+    assert link["verification"] == "expected_value" and link["passage_line"] == 1
+    assert type(link["value"]) is type(value) and link["value"] == value
+    assert not checked_links(origins, packet, ["reader", "peer"], ["entry"])
+    packet["worker_reads"]["peer"]["entry"] = [deepcopy(proof)]
+    assert checked_links(origins, packet, ["reader", "peer"], ["entry"], numbered=True) == [link]
+
+
+def test_equal_python_values_with_different_json_types_do_not_share_proof_or_ballots():
+    packet, origins, proof = _fixture()
+    proof["checked_finding"].pop("value")
+    proof["checked_finding"]["checked_value"] = False
+    other = deepcopy(proof)
+    other["checked_finding"]["checked_value"] = 0
+    packet["worker_reads"]["peer"]["entry"] = [other]
+    validate_checked_grants(packet, origins)
+    assert not checked_links(origins, packet, ["reader", "peer"], ["entry"])
+    ballot = {"seat": "reader", "status": "voted", "ballot": {"choice": "agree"},
+              "source_delivery": {"entries": ["entry"], "worker_reads": {"entry": [proof]}}}
+    material = {"finding_sources": {"finding-review": ["entry"]},
+                "checked_findings": checked_links(origins, packet, ["peer"], ["entry"])}
+    assert scoped_linked_ballots([ballot], origins, ["entry"], material)[0]["status"] == "withheld"
+    packet["worker_reads"]["reader"]["entry"].append(other)
+    with pytest.raises(ValueError, match="different sealed grants"):
         validate_checked_grants(packet, origins)
 
 

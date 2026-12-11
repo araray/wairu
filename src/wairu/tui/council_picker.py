@@ -1256,6 +1256,8 @@ class CouncilPicker:
                    _escape_terminal_controls(quote["quote"])]
         if quote["value"] is not None:
             details.extend(("", f"Checked literal · {json.dumps(quote['value'], ensure_ascii=True)}"))
+        elif "checked_value" in quote:
+            details.extend(("", f"Matched expected value · {json.dumps(quote['checked_value'], ensure_ascii=True)}"))
         self.menu(f"Checked quotation · {identifier}", choices, details="\n".join(details))
 
     def toggle_pause(self):

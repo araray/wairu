@@ -44,7 +44,12 @@ from wairu.sessions.council_decision import (
     quorum_diversity, terminal_seal, validate_council_rounds, validate_method_inputs,
 )
 from wairu.sessions.council_evidence_requests import read_requests
-from wairu.sessions.council_findings import checked_finding_grants, checked_quotation_rows, has_checked_grants
+from wairu.sessions.council_findings import (
+    checked_finding_grants,
+    checked_quotation_rows,
+    checked_verification,
+    has_checked_grants,
+)
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import (
     COMPLETION_ISSUES, context_rejection_lines, format_citation_entry_corrections,
@@ -387,8 +392,9 @@ def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm:
             result["sources"]["worker_reads"] = {
                 seat: {
                     entry: [
-                        {**origin, "checked_finding": {key: value for key, value in check.items() if key != "value"},
-                         "verification": "literal" if "value" in check else "citation"}
+                        {**origin, "checked_finding": {key: value for key, value in check.items()
+                                                       if key not in {"value", "checked_value"}},
+                         "verification": checked_verification(check)}
                         if (check := origin.get("checked_finding")) else origin
                         for origin in records
                     ]
@@ -2609,7 +2615,7 @@ def run(
         [], "--cite-required-reads", help="Grant the checked ranges of a selected SEAT=BATCH:MEMBER@GENERATION[#RECEIPT]."
     ),
     cite_finding: list[str] = typer.Option(
-        [], "--cite-finding", help="Grant the exact checked quote for SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID."
+        [], "--cite-finding", help="Grant the checked quote and verdict for SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID."
     ),
     cite_index: list[str] = typer.Option(
         [], "--cite-index", help="Send SEAT=INDEX_ID/CHUNK_ID from a registered exact generation."
@@ -3404,7 +3410,7 @@ async def council_command(
             "Use --spec-draft for an OpenSpec or Spec Kit task. "
             "Use --blind-swarm --finding BATCH:MEMBER@GENERATION to review exact saved reports across batches. "
             "Use --cite-required-reads SEAT=BATCH:MEMBER@GENERATION to grant the checked ranges of a selected finding. "
-            "Use --cite-finding SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID to grant one checked quotation. "
+            "Use --cite-finding SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID to grant one quotation and its check. "
             "Use --swarm-evidence BATCH with --member and optional --blind-swarm. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0].casefold() == "tool":

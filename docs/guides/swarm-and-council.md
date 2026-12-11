@@ -328,7 +328,7 @@ Evidence options:
 | `--cite SEAT=PATH:FIRST-LAST` | A line range from the selected Git commit (`--source-ref`) or, with `--source-workspace`, current bytes. |
 | `--cite-read SEAT=BATCH/READ_ID` | A worker's confirmed file read, verified against Git or the workspace. |
 | `--cite-required-reads SEAT=BATCH:MEMBER@GENERATION` | Only the checked ranges behind a required-read finding. |
-| `--cite-finding SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID` | The exact source quotation and any checked literal for one required finding. |
+| `--cite-finding SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID` | The exact source quotation and its verified check, including a matching typed answer when present. |
 | `--cite-index`, `--cite-search`, `--cite-receipt`, `--cite-json` | Indexed chunks, ranked search hits, code search receipts, JSON pointers. |
 
 For a completed review with a required finding named `pagination-default`,
@@ -345,7 +345,9 @@ wairu-next council run --preview-roster --blind-swarm \
 ```
 
 Both seats receive the anonymous worker summary. The reader alone receives
-the exact quotation and check details. Use `--source-workspace` from the
+the exact quotation and check details. A literal check verifies the quoted
+text. An expected-value check verifies that the worker's typed answer
+matches the value supplied by the operator. Use `--source-workspace` from the
 same workspace at the recorded revision, or `--source-ref COMMIT` to check
 the archived Git source. A citation in a returned ballot identifies the
 granted passage by entry ID. The memo keeps the source provenance with

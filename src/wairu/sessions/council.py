@@ -22,8 +22,10 @@ from wairu.sessions.council_blind import (
     BLIND_SWARM_PROTOCOL,
     CHECKED_BLIND_BALLOTS_PROTOCOLS,
     CHECKED_PASSAGE_LINES_PROTOCOL,
+    CHECKED_RESULT_VALUES_PROTOCOL,
     LINKED_BLIND_SWARM_PROTOCOL,
     LINKED_BLIND_SWARM_PROTOCOLS,
+    NUMBERED_CHECKED_PROTOCOLS,
     SCOPED_BLIND_BALLOTS_PROTOCOL,
     blind_material,
     finding_origins,
@@ -32,7 +34,13 @@ from wairu.sessions.council_blind import (
     validate_blind_swarm,
 )
 from wairu.sessions.council_catalog import VLLM_IDENTITY, VLLM_IDENTITY_POLICY, attach_vllm_identity, vllm_council_catalogs
-from wairu.sessions.council_findings import checked_links, has_checked_grants, validate_checked_grants
+from wairu.sessions.council_findings import (
+    checked_link_key,
+    checked_links,
+    has_checked_grants,
+    has_checked_values,
+    validate_checked_grants,
+)
 from wairu.sessions.council_memo import format_citation_rejection
 from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS,
@@ -1877,6 +1885,8 @@ async def deliberate(
         validate_blind_swarm(evidence, blind_swarm)
         if previous:
             blind_protocol = previous.opened["source_protocol"]
+        elif has_checked_values(source_packet):
+            blind_protocol = CHECKED_RESULT_VALUES_PROTOCOL
         elif has_checked_grants(source_packet):
             blind_protocol = CHECKED_PASSAGE_LINES_PROTOCOL
         else:
@@ -3155,7 +3165,7 @@ async def deliberate(
                         scoped["finding_sources"] = links
                     if checks := checked_links(
                         blind_origins, source_packet, (seat.name,), allowed,
-                        numbered=line_citations and blind_protocol == CHECKED_PASSAGE_LINES_PROTOCOL,
+                        numbered=line_citations and blind_protocol in NUMBERED_CHECKED_PROTOCOLS,
                     ):
                         scoped["checked_findings"] = checks
                     if prior_source_packet:
@@ -3165,11 +3175,11 @@ async def deliberate(
                             source_refresh["mapping"].get(entry) not in links.get(finding, ()) for entry in entries
                         )]
                         if blind_protocol in CHECKED_BLIND_BALLOTS_PROTOCOLS:
-                            current_checks = {(row["finding_id"], row["check_id"], row["entry_id"])
-                                              for row in scoped.get("checked_findings", ())}
+                            current_checks = {checked_link_key(row) for row in scoped.get("checked_findings", ())}
                             for row in checked_links(blind_origins, prior_source_packet, (seat.name,),
                                                      prior_source_packet["seats"][seat.name]):
-                                if (row["finding_id"], row["check_id"], source_refresh["mapping"].get(row["entry_id"])) not in current_checks:
+                                successor = source_refresh["mapping"].get(row["entry_id"])
+                                if checked_link_key({**row, "entry_id": successor}) not in current_checks:
                                     affected.append(row["finding_id"])
                         if affected:
                             scoped["findings_with_withdrawn_sources"] = list(dict.fromkeys(affected))

@@ -2051,7 +2051,8 @@ main()
             entry_id, = preview["sources"]["seats"]["reader"]
             assert not preview["sources"]["seats"]["peer"]
             evidence, = preview["sources"]["worker_reads"]["reader"][entry_id]
-            assert "value" not in evidence["checked_finding"]
+            assert {"value", "checked_value"}.isdisjoint(evidence["checked_finding"])
+            assert evidence["verification"] == ("expected_value" if computed else "literal")
             script.council_briefs = []
             code, expired, memo_out, error = replacement.invoke(
                 cli, [*council, "--expect-evidence", preview["sha256"]], env, workspace, 45,
@@ -2063,16 +2064,19 @@ main()
             assert received["checked_findings"] == [
                 {"check_id": "default", "entry_id": entry_id, "finding_id": received["review_evidence"]["findings"][0]["id"],
                  "source_line": 1, "passage_line": 1,
-                 **({"verification": "citation"} if computed else {"value": "100", "verification": "literal"})},
+                 **({"value": 108, "verification": "expected_value"} if computed
+                    else {"value": "100", "verification": "literal"})},
             ]
             assert "checked_findings" not in withheld and batch_id not in json.dumps(received)
             memo = json.loads(memo_out)
             assert all(seat["status"] == "voted" for seat in memo["seats"])
+            [opened] = journal.events(str(workspace), "council", memo["council_id"], limit=1)
+            assert opened["body"]["source_protocol"] == (19 if computed else 16)
             code, expired, _, error = replacement.invoke(
                 cli, [*flags[:2], "council", "show", memo["council_id"]], env, workspace, 35,
             )
             assert code == 0 and not expired and len(script.council_briefs) == 2, error
-            if not computed and importlib.util.find_spec("avui") is not None:
+            if (not computed or mode == "resume-settled-expected-value") and importlib.util.find_spec("avui") is not None:
                 monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
                 from replacement_interactive import Peer
 
@@ -2100,6 +2104,8 @@ main()
                     peer.send(b"\r")
                     peer.terminal(b"Grant to reader")
                     peer.terminal(b", 100)")
+                    if computed:
+                        peer.terminal("Matched expected value · 108".encode())
                     peer.send(b"\r")
                     peer.terminal(b"Remove grant from reader")
                     peer.send(down * 2 + b"\r")

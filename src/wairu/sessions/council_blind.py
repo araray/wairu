@@ -5,7 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from uuid import UUID
 
-from wairu.sessions.council_findings import ballot_check_links
+from wairu.sessions.council_findings import ballot_check_links, checked_link_key
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_evidence import valid_read_evidence
 
@@ -15,7 +15,9 @@ LINKED_BLIND_SWARM_PROTOCOL = 12
 SCOPED_BLIND_BALLOTS_PROTOCOL = 13
 CHECKED_BLIND_BALLOTS_PROTOCOL = 15
 CHECKED_PASSAGE_LINES_PROTOCOL = 16
-CHECKED_BLIND_BALLOTS_PROTOCOLS = (CHECKED_BLIND_BALLOTS_PROTOCOL, CHECKED_PASSAGE_LINES_PROTOCOL)
+CHECKED_RESULT_VALUES_PROTOCOL = 19
+NUMBERED_CHECKED_PROTOCOLS = (CHECKED_PASSAGE_LINES_PROTOCOL, CHECKED_RESULT_VALUES_PROTOCOL)
+CHECKED_BLIND_BALLOTS_PROTOCOLS = (CHECKED_BLIND_BALLOTS_PROTOCOL, *NUMBERED_CHECKED_PROTOCOLS)
 LINKED_BLIND_SWARM_PROTOCOLS = (LINKED_BLIND_SWARM_PROTOCOL, SCOPED_BLIND_BALLOTS_PROTOCOL, *CHECKED_BLIND_BALLOTS_PROTOCOLS)
 BLIND_SWARM_PROTOCOLS = (BLIND_SWARM_PROTOCOL, *LINKED_BLIND_SWARM_PROTOCOLS)
 _SCHEMA = "wairu.council.blind-swarm.v1"
@@ -284,7 +286,7 @@ def scoped_linked_ballots(records, origins, allowed, material, *, legacy_refresh
     """Forward a ballot only within its own recorded evidence scope."""
     entries = set(allowed)
     links = material.get("finding_sources", {})
-    checked = {(row["finding_id"], row["check_id"], row["entry_id"]) for row in material.get("checked_findings", ())}
+    checked = {checked_link_key(row) for row in material.get("checked_findings", ())}
     withdrawn = set(material.get("findings_with_withdrawn_sources", ()))
     visible = []
     for record in records:

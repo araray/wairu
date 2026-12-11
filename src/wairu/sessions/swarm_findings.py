@@ -29,7 +29,8 @@ def _text(value, maximum):
             and all(char.isprintable() or char == "\t" for char in value))
 
 
-def _expected_value(value):
+def valid_expected_value(value):
+    """Accept the scalar types supported by a typed finding contract."""
     if type(value) is int:
         return -(2**53 - 1) <= value <= 2**53 - 1
     return type(value) is bool or (type(value) is str and _text(value, MAX_QUOTE))
@@ -63,7 +64,7 @@ def validate_member_findings(value, reads):
                     or len(set(indices)) != len(indices)
                     or ("literal" in check and not _text(check["literal"], MAX_QUOTE))):
                 raise ValueError("Use a unique finding id, a question, and distinct one-based required read ranges")
-            if "expected_value" in check and ("literal" in check or not _expected_value(check["expected_value"])):
+            if "expected_value" in check and ("literal" in check or not valid_expected_value(check["expected_value"])):
                 raise ValueError("Use either a source literal or an expected JSON boolean, safe integer, or short string")
             seen.add(key)
     return value
