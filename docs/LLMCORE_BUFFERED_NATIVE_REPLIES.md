@@ -7,6 +7,22 @@ assistant message must retain those items so the next request can pair the
 original call and its result with the reasoning that preceded it.
 [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
 
+## Choose buffering for new Lite requests
+
+In the Wairu configuration, set `stream_text = false` to buffer text-only
+requests on a direct route. The setting defaults to `true`. Use `stream_tools`
+for requests that offer tools or send their feedback. Set both to `false` to
+buffer both kinds of new requests.
+
+```toml
+[wairu.protocol]
+stream_text = false
+stream_tools = false
+```
+
+Authorized replay uses the transport recorded for the original request.
+Provider settings such as `responses_api` control which API serves the request.
+
 ## Producer contract
 
 - When native tool retention is enabled, use the actual serving adapter's
