@@ -510,10 +510,12 @@ class HostClient:
         if validation.get("status") == "invalid_response" and isinstance(validation.get("reason"), str):
             return {"response_validation": validation}
         source, sequence, size = record.get("turn_id", selected), record["seq"], record.get("text_bytes")
+        digest = record.get("text_sha256")
         if (
             validation.get("status") != "valid" or "reason" in validation
             or not isinstance(source, str) or not _HANDLE.fullmatch(source)
             or type(size) is not int or not 0 < size <= MAX_VIEW_BYTES
+            or ("text_sha256" in record and (not isinstance(digest, str) or not _SHA256.fullmatch(digest)))
         ):
             raise HostConnectionError("Invalid structured response receipt")
         payload = bytearray()
@@ -523,6 +525,8 @@ class HostClient:
             payload.extend(chunk)
         if len(payload) != size:
             raise HostConnectionError("Structured response length differs from its receipt")
+        if digest is not None and hashlib.sha256(payload).hexdigest() != digest:
+            raise HostConnectionError("Structured response checksum differs from its transcript receipt")
         try:
             value = _json(payload.decode("utf-8"))
         except (ValueError, RecursionError) as exc:

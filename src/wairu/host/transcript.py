@@ -88,6 +88,8 @@ def _record(row, *, include_headless=False):
             record["background_reply"] = True
         if validation is not None:
             record["response_validation"] = validation
+            if validation.get("status") == "valid":
+                record["text_sha256"] = sha256(raw).hexdigest()
         if row["required_check"]:
             record["required_check"] = json.loads(row["required_check"])
         if row["spec_verification"] and (spec := spec_completion_summary(json.loads(row["spec_verification"]))):

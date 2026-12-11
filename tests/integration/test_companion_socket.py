@@ -9,6 +9,7 @@ import subprocess
 import sys
 from base64 import b64decode, b64encode
 from contextlib import asynccontextmanager, contextmanager, suppress
+from hashlib import sha256
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1058,7 +1059,7 @@ async def test_attachment_pages_older_history_without_replaying_live_controls(tm
     assert not (observer_home / ".local/share/wairu/journal").exists()
 
 
-async def test_companion_reads_structured_output_across_verified_pages(tmp_path):
+async def test_companion_reads_structured_output_across_verified_pages(tmp_path, monkeypatch):
     from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 
     workspace, home = tmp_path / "project", tmp_path / "home"
@@ -1093,6 +1094,23 @@ async def test_companion_reads_structured_output_across_verified_pages(tmp_path)
         for turn, coordinate in ((anchor, 2), (answer, 1)):
             with pytest.raises(HostError, match="No settled structured response"):
                 await client.read_structured_response(turn, coordinate)
+
+        # A consistent second fetch can still disagree with the selected record.
+        alternate = raw.replace(b"yyy", b"zzz", 1)
+        call = client.call
+
+        async def substitute_ranges(method, **params):
+            page = await call(method, **params)
+            if method == "session.transcript.text":
+                data = alternate[params["offset"]:params["offset"] + params["limit"]]
+                page.update(base64=b64encode(data).decode(), page_sha256=sha256(data).hexdigest(),
+                            text_sha256=sha256(alternate).hexdigest())
+            return page
+
+        with monkeypatch.context() as faults:
+            faults.setattr(client, "call", substitute_ranges)
+            with pytest.raises(HostConnectionError, match="checksum differs from its transcript receipt"):
+                await client.read_structured_response(anchor, 4, conversation=True)
 
 
 async def test_saved_transcript_text_opens_from_history_and_exports_exact_bytes(tmp_path, monkeypatch):
