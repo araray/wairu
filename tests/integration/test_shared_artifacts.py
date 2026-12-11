@@ -13,6 +13,7 @@ from base64 import b64decode, b64encode
 from contextlib import ExitStack
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote, urlencode
@@ -21,9 +22,9 @@ from uuid import uuid4
 import pytest
 
 from benchmarks import replacement
+from tests.fixtures.artifact_media import TWO_TONE_PNG
 from tests.integration.test_companion_socket import local_host, ready_socket
 from tests.integration.test_repl_route_picker import Script, setup_workspace
-from tests.unit.test_avui_app import run_terminal_case
 from tests.unit.test_workflows import plan, step
 from wairu.host.artifact_access import ArtifactAccess
 from wairu.host.protocol import HostError
@@ -120,7 +121,6 @@ async def test_readonly_artifact_pages_are_scoped_and_survive_host_restart(tmp_p
                 result = json.loads(output.stdout)
                 assert result["match_start"] == 4095 and b64decode(result["base64"]).decode() == "é second"
 
-            loop = asyncio.get_running_loop()
             replacement = None
 
             async def restart():
@@ -130,19 +130,29 @@ async def test_readonly_artifact_pages_are_scoped_and_survive_host_restart(tmp_p
                 async with ready_socket(replacement, endpoint, root):
                     pass
 
-            def search_after_restart():
-                asyncio.run_coroutine_threadsafe(restart(), loop).result(timeout=15)
-                return b"\x06"
+            if find_spec("avui") is None:
+                await restart()
+            else:
+                from tests.unit.test_avui_app import run_terminal_case
 
-            await asyncio.to_thread(
-                run_terminal_case,
-                [*CLI, "workflow", "artifacts", run, *flags, "--tui"],
-                env,
-                [(b"Reviewed report", b"\r"), (b"First verified page", search_after_restart),
-                 (b"Enter finds", "é second\r".encode()), ("é second verified page".encode(), b"\x1b")],
-                cwd=root, dimensions=(24, 80), line_input=False,
-            )
+                loop = asyncio.get_running_loop()
+
+                def search_after_restart():
+                    asyncio.run_coroutine_threadsafe(restart(), loop).result(timeout=15)
+                    return b"\x06"
+
+                await asyncio.to_thread(
+                    run_terminal_case,
+                    [*CLI, "workflow", "artifacts", run, *flags, "--tui"],
+                    env,
+                    [(b"Reviewed report", b"\r"), (b"First verified page", search_after_restart),
+                     (b"Enter finds", "é second\r".encode()), ("é second verified page".encode(), b"\x1b")],
+                    cwd=root, dimensions=(24, 80), line_input=False,
+                )
             async with ready_socket(replacement, endpoint, root, request_timeout=10) as host:
+                _, excerpt = await host.find_artifact("workflow", run, report_id, literal, limit=len(literal.encode()),
+                                                      expected=row["sha256"])
+                assert excerpt == literal.encode()
                 [retained] = home.rglob(f"{report_id}.bin")
                 retained.write_bytes(b"!" + original[1:])
                 with pytest.raises(HostError) as corrupt:
@@ -218,12 +228,15 @@ async def test_research_command_retains_exact_exports_for_cli_and_companion(tmp_
                 _, raw = await host.open_artifact("research", handle, evidence_row["artifact_id"],
                                                   expected=evidence_row["sha256"])
                 assert raw == evidence
-            await asyncio.to_thread(
-                run_terminal_case,
-                [*CLI, "artifact", "list", "research", handle, "--socket", str(endpoint), "--tui"],
-                env, [(b"Cited research report", b"\r"), (b"Research Report", b"\x1b")],
-                cwd=root, dimensions=(24, 100), line_input=False,
-            )
+            if find_spec("avui") is not None:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                await asyncio.to_thread(
+                    run_terminal_case,
+                    [*CLI, "artifact", "list", "research", handle, "--socket", str(endpoint), "--tui"],
+                    env, [(b"Cited research report", b"\r"), (b"Research Report", b"\x1b")],
+                    cwd=root, dimensions=(24, 100), line_input=False,
+                )
 
 
 @pytest.mark.parametrize("boundary", ["evidence", "artifact", "catalog"])
@@ -890,13 +903,15 @@ async def test_artifact_export_recovers_multichunk_binary_from_companion(tmp_pat
 
 @pytest.mark.parametrize("kind", ["media", "research"])
 async def test_avui_opens_a_verified_preview_on_a_companion_socket(tmp_path, kind):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
     workspace, home, viewer = (tmp_path / name for name in ("workspace", "owner", "viewer"))
     for directory in (workspace, home, viewer):
         directory.mkdir()
     if kind == "media":
-        from tests.unit.test_artifact_images import picture_bytes
-
-        media_type, data = "image/png", picture_bytes()
+        pytest.importorskip("PIL.Image")
+        media_type, data = "image/png", TWO_TONE_PNG
         checkpoints = [(b"verified image", b"\r"), (b"SHA-256", b"\x1b")]
     else:
         media_type = "text/markdown"

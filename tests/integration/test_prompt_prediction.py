@@ -5,9 +5,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.fixtures.interaction import wait_for
 from tests.integration.test_shared_spending import cli, create
 from tests.integration.test_shared_spending import routes as sdk_routes
-from tests.unit.test_avui_app import wait_for
 from wairu.repl.session import REPLSession
 
 routes = sdk_routes

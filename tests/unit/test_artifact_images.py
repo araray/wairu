@@ -4,6 +4,9 @@ import asyncio
 from io import BytesIO
 
 import pytest
+
+pytest.importorskip("avui")
+
 from avui import Application
 from avui.backend import (
     BackendInfo,
@@ -17,7 +20,8 @@ from avui.backend import (
 from avui.core import Point, Size, Visibility
 from avui.render import Color
 
-from tests.unit.test_avui_app import wait_for
+from tests.fixtures.artifact_media import TWO_TONE_PNG
+from tests.fixtures.interaction import wait_for
 from wairu.host.artifact_access import ArtifactAccess
 from wairu.sessions.journal import default_journal
 from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
@@ -27,20 +31,12 @@ from wairu.tui.artifact_images import ImagePreviewError, decode_artifact_image
 Image = pytest.importorskip("PIL.Image")
 
 
-def picture_bytes():
-    with Image.new("RGB", (32, 24), "red") as frame, BytesIO() as buffer:
-        frame.paste((0, 255, 255), (0, 12, 32, 24))
-        frame.save(buffer, format="PNG")
-        return buffer.getvalue()
-
-
 def test_image_preview_checks_mime_and_dimensions(monkeypatch):
-    payload = picture_bytes()
     with pytest.raises(ImagePreviewError, match="catalog image format"):
-        decode_artifact_image(payload, "image/jpeg")
+        decode_artifact_image(TWO_TONE_PNG, "image/jpeg")
     monkeypatch.setattr("wairu.tui.artifact_images.IMAGE_PREVIEW_PIXELS", 100)
     with pytest.raises(ImagePreviewError, match="dimensions"):
-        decode_artifact_image(payload, "image/png")
+        decode_artifact_image(TWO_TONE_PNG, "image/png")
 
 
 def test_image_preview_uses_the_first_animation_frame():
@@ -64,7 +60,7 @@ async def test_artifact_browser_paints_verified_pixels_and_can_return_to_bytes(t
     monkeypatch.setenv("HOME", str(tmp_path))
     stream, (valid, invalid) = await asyncio.to_thread(
         publish_artifact_batch, default_journal(), str(tmp_path), "media-fixture", kind="media",
-        outputs=(ProducedArtifact("Two tones", "image/png", picture_bytes()),
+        outputs=(ProducedArtifact("Two tones", "image/png", TWO_TONE_PNG),
                  ProducedArtifact("Bad PNG", "image/png", b"unexpected bytes")),
     )
     access = ArtifactAccess(str(tmp_path), "media", stream)

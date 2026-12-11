@@ -13,6 +13,7 @@ pytest.importorskip("avui")
 from avui.backend import HeadlessBackend, HeadlessConfig
 from avui.core import Size
 
+from tests.fixtures.interaction import wait_for as wait_for
 from wairu.plugins.swarm import LocalSwarm
 from wairu.tui.avui_app import WairuAvui
 
@@ -29,11 +30,6 @@ class ReviewSession:
         decision = await self.ui.approve(SimpleNamespace(name="patch_file"), {"path": prompt})
         self.ui.assistant_message("Approved." if decision else "Denied.")
 
-
-async def wait_for(check, *, timeout=4):
-    async with asyncio.timeout(timeout):
-        while not check():
-            await asyncio.sleep(0.01)
 
 async def test_dictation_keeps_the_previous_draft_and_never_submits_it():
     requests = asyncio.Queue()

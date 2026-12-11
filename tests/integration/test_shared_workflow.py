@@ -23,7 +23,6 @@ from tests.integration.test_browser_companion import (
     request,
 )
 from tests.integration.test_companion_socket import local_host, ready_socket
-from tests.unit.test_avui_app import run_terminal_case
 from tests.unit.test_workflows import plan, step
 from wairu.host.client import attach_host
 from wairu.host.protocol import HostError
@@ -99,6 +98,9 @@ def companion_child(root, home, run_id, step_id, child_id, *, sibling):
 
 
 async def test_workflow_terminal_follows_the_owner_and_recovers_a_lost_decision(shared_workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
     root, home, viewer, store = shared_workspace
     source = root / "report.md"
     source.write_text("Draft\n")

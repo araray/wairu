@@ -14,6 +14,7 @@ import pytest
 from aiohttp import ClientPayloadError, ClientSession
 from aiohttp.test_utils import TestServer
 
+from tests.fixtures.artifact_media import TWO_TONE_PNG
 from tests.integration.test_browser_companion import (
     browser_bridge,
     browser_expect,
@@ -22,7 +23,6 @@ from tests.integration.test_browser_companion import (
     request,
 )
 from tests.integration.test_companion_socket import local_host, ready_socket
-from tests.unit.test_artifact_images import picture_bytes
 from wairu.host.web import BrowserCompanion
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
@@ -48,11 +48,10 @@ async def test_browser_renders_native_deliverables_and_downloads_exact_bytes(tmp
 
     for number in range(21):
         publish("decision", ProducedArtifact(f"Decision {number}", "text/plain", b"Settled memo."))
-    png = picture_bytes()
     audio = audio_fixture()
     archive = (b"native artifact bytes\x00" * (2 * TRANSFER_CHUNK // 22 + 20)) + b"tail"
     media, media_items = publish("media",
-        ProducedArtifact("Verified image", "image/png", png),
+        ProducedArtifact("Verified image", "image/png", TWO_TONE_PNG),
         ProducedArtifact("Verified speech", "audio/wav", audio),
         ProducedArtifact("Exact archive", "application/octet-stream", archive),
         ProducedArtifact("Invalid image", "image/png", b"<svg onload='alert(1)'></svg>"),
