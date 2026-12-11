@@ -1570,9 +1570,13 @@ def test_budgeted_avui_resumes_an_unadmitted_request_under_the_original_budget(t
         [turn] = journal.streams(str(tmp_path), "coding")
         assert cli("turn", "show", turn["id"])["provider_admission"] == "not_recorded"
 
+        def turn_closed():
+            events = journal.events(str(tmp_path), "coding", turn["id"])
+            return bool(events and events[-1]["kind"] == "turn.closed")
+
         run_terminal_case(
             [*harness.exe, *argv, "--tui-backend", "avui", "--resume-turn", turn["id"]], harness.env,
-            [(b"/allow 1", b"/allow 1\r"), (b"Updated the fixture.", b""), (b"tokens: in", b"/quit\r")],
+            [(b"/allow 1", b"/allow 1\r"), (b"Updated the fixture.", b""), (turn_closed, b"/quit\r")],
             cwd=tmp_path, dimensions=(25, 100), line_input=False,
         )
         result = cli("turn", "show", turn["id"])
