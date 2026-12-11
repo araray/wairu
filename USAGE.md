@@ -2862,9 +2862,12 @@ stays available for inspection.
 Ask Wairu to review two files, with Kimi reviewing the first and DeepSeek the second.
 On the approval screen, the `agent_swarm` arguments should include
 `"member_models": ["kimi/modelA", "deepseek/modelB"]` alongside the two items. A single
-`"model": "kimi/modelA"` assigns all fresh workers to Kimi. Omitting both uses the usual
-parent settings. Add `--budget ID` to the enable command to check the selected tariffs
-and charge the workers to one ledger. Parent-history forks have their own inherited route.
+`"model": "kimi/modelA"` assigns all fresh workers to Kimi. If you omit both fields,
+fresh workers use the configured worker default or the parent route allowed by the grant.
+With `--budget ID` and a single `--route`, fresh independent workers use that granted
+route by default. The budget checks the selected tariffs and charges the workers to
+one ledger. Continued workers keep their admitted routes. Parent-history forks have
+their own inherited route.
 
 The roster and attached AVUI detail show the requested route and the last model receipt.
 `reported_model` is the identifier supplied by the provider when available. To resume,
