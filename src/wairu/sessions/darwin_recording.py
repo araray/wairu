@@ -10,7 +10,7 @@ from uuid import UUID
 from wairu.sessions.compiler_feedback import valid_compiler_locations
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pending_interactive_darwin_in
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
-from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, DarwinResponse
+from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_attempts import read_fly_attempts
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
@@ -119,6 +119,14 @@ class DarwinRecording:
     def cursor(self) -> str:
         return f"{self.writer.id[:8]}/{self.writer.tail}"
 
+    @property
+    def binds_coordination_at_dispatch(self) -> bool:
+        version = self.opening.get("version")
+        return version == DARWIN_COORDINATION_HOOK_VERSION or (
+            version == INTERACTIVE_DARWIN_RESPONSE_VERSION
+            and bool(self.opening.get("private_council_scope") or self.opening.get("swarm_scope"))
+        )
+
     def load(self):
         with self.writer.journal.transaction() as db:
             db.execute("BEGIN")
@@ -146,15 +154,15 @@ class DarwinRecording:
 
     def _apply(self, sequence: int, kind: str, body: dict):
         if kind == "darwin.opened" and not self.opening:
+            interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
+            schema_version = INTERACTIVE_DARWIN_RESPONSE_VERSION if interactive else DARWIN_RESPONSE_VERSION
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
-                          DARWIN_COORDINATION_HOOK_VERSION)
-                         if self.writer.category == INTERACTIVE_DARWIN_RECORDING else (1, DARWIN_RESPONSE_VERSION))
+                          DARWIN_COORDINATION_HOOK_VERSION, schema_version) if interactive else (1, schema_version))
             if body.get("version") not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
             if FlyDarwinRoute.from_extra(body) is None:
                 raise ValueError("The Darwin turn has no saved route.")
-            structured = self.writer.category == DARWIN_RECORDING and body["version"] == DARWIN_RESPONSE_VERSION
-            if structured:
+            if body["version"] == schema_version:
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
             elif "response_contract" in body:
                 raise ValueError("Unexpected response contract in a Darwin recording.")
@@ -292,7 +300,7 @@ class DarwinRecording:
     @property
     def coordination_hook_to_skip(self) -> dict | None:
         if (self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending
-                or self.opening.get("version") != DARWIN_COORDINATION_HOOK_VERSION):
+                or not self.binds_coordination_at_dispatch):
             return None
         post_hook = self.extra.get("pending_coordination_post_hook")
         observation = self.extra.get("pending_coordination_observation")
@@ -369,6 +377,7 @@ class DarwinRecording:
             ) else None,
             "pending_verifier": self.extra.get("pending_verifier", False),
             **({"response_schema_sha256": self.response_contract.schema.digest} if self.response_contract is not None else {}),
+            **({"response_repair_reason": repair["reason"]} if (repair := self.extra.get("response_repair")) else {}),
             **({"response_repair_format": "json_schema"}
                if self.extra.get("response_repair", {}).get("response_format") else {}),
             **({"response_validation": outcome["response_validation"]}

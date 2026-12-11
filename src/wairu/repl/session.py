@@ -3010,6 +3010,9 @@ class REPLSession:
         classic_images = not draft_images and submission is None and self._has_classic_images()
         if classic_images:
             draft_images = self.staged_images
+        structured_darwin = self.response_schema is not None and self.active_engine == "darwin"
+        if structured_darwin and (not self.can_admit_response_schema("darwin") or draft_images or spec_workflow_scope is not None):
+            return _UnavailableReply("A Darwin response schema requires a recorded text turn.")
         if draft_images:
             self._require_draft_image_route(route)
         if listed_effort is None:
@@ -3033,9 +3036,11 @@ class REPLSession:
                     **({"display_prompt": user_message} if task != user_message else {}),
                 )
         if darwin_response is not None:
-            if isinstance(darwin_response, _UnavailableReply):
+            if structured_darwin or isinstance(darwin_response, _UnavailableReply):
                 return darwin_response
             return clean_assistant_text(darwin_response)
+        if structured_darwin:
+            return _UnavailableReply("Could not prepare the recorded Darwin turn with its response schema.")
         if not self._record_coding_turns and self.required_check is not None:
             return _UnavailableReply("Required shell verification could not be prepared for this Darwin turn.")
         if (not self._record_coding_turns and self._llmcore is not None and submission is None
@@ -3838,6 +3843,12 @@ class REPLSession:
         """
         return self._llmcore is not None and not self._darwin_unavailable
 
+    def can_admit_response_schema(self, engine: str) -> bool:
+        if engine == "lite":
+            return self._record_coding_turns
+        return (engine == "darwin" and not self._record_coding_turns
+                and self._wairu_config_section("darwin").get("repl_record_turns") is True)
+
     def set_engine(self, engine: str) -> tuple[bool, str]:
         """Switch the runtime engine for subsequent turns (task, ``/engine``).
 
@@ -3858,6 +3869,8 @@ class REPLSession:
             )
         if self.required_check is not None and normalized != ("lite" if self._record_coding_turns else "darwin"):
             return False, "Clear the required shell check with /verify off before switching engines."
+        if self.response_schema is not None and not self.can_admit_response_schema(normalized):
+            return False, "Use /schema off before switching to an engine without recorded schema support."
         # darwin/auto both need a working Darwin manager; lite never does.
         if normalized in ("darwin", "auto") and not self.darwin_available:
             reason = (
@@ -5488,6 +5501,7 @@ class REPLSession:
             try:
                 prior_darwin = await asyncio.to_thread(
                     read_dialogue, default_journal(), workspace, self.session_id, limit=-1, before_turn=before_turn,
+                    include_darwin_diagnostics=True,
                 )
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.debug("Recorded Darwin display transcript unavailable (%s)", type(exc).__name__)

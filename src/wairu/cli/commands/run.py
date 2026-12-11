@@ -320,12 +320,16 @@ def run_command(
     if early_config is None:
         early_config = _load_config_early(config)
     record_turns = record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
-    if response_schema is not None and not record_turns:
-        raise ConfigurationError("Interactive response schemas require recorded Lite turns.")
     if response_schema is not None:
-        if engine is not None and normalize_engine(engine) != "lite":
-            raise ConfigurationError("Interactive response schemas require the Lite engine.")
-        engine = "lite"
+        if normalize_engine(engine) == "darwin":
+            darwin = early_config.get("wairu", {}).get("darwin", {})
+            if not isinstance(darwin, dict) or darwin.get("repl_record_turns") is not True:
+                raise ConfigurationError("Set [wairu.darwin] repl_record_turns = true to select a response schema in Darwin.")
+            record_turns = False
+        else:
+            if (engine is not None and normalize_engine(engine) != "lite") or not record_turns:
+                raise ConfigurationError("Interactive response schemas require recorded Lite or Darwin turns.")
+            engine = "lite"
     if next_profile and engine is None:
         engine = "lite"
     if budget is not None and (not record_turns or resume_turn is not None):

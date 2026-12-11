@@ -1191,8 +1191,8 @@ class REPLCommandHandler:
             if parts == ["off"]:
                 self.session.response_schema = None
             elif parts:
-                if getattr(self.session, "_record_coding_turns", False) is not True or self.session.active_engine != "lite":
-                    raise ValueError("Response schemas require recorded Lite. Start Wairu with --record-turns.")
+                if not self.session.can_admit_response_schema(self.session.active_engine):
+                    raise ValueError("Choose recorded Lite or enable [wairu.darwin] repl_record_turns for Darwin.")
                 self.session.response_schema = await asyncio.to_thread(ResponseSchema.read, Path(parts[0]).expanduser())
             schema = getattr(self.session, "response_schema", None)
             console.print(f"Response schema {schema.digest} for new turns" if schema else "Response schema off for new turns")

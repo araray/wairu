@@ -28,6 +28,7 @@ from wairu.sessions.darwin_recording import (
     latest_interactive_darwin,
     snapshot_limits,
 )
+from wairu.sessions.darwin_response import INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_shared_review import DEFAULT_REVIEW_BYTES
 from wairu.sessions.darwin_stream import (
     DARWIN_INTERRUPTED_MESSAGE,
@@ -42,6 +43,7 @@ from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary
+from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, response_failure_text
 from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
 from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
@@ -57,11 +59,18 @@ def _authority(session) -> str:
     })
 
 
-def _render(payload: dict) -> str:
+def _render(session, payload: dict) -> str:
     from wairu.repl.session import _UnavailableReply
 
     answer = payload["response"]
-    if (check := payload.get("required_check")) is None:
+    check = payload.get("required_check")
+    if validation := payload.get("response_validation"):
+        if check is not None:
+            session._recorded_notice(f"Required shell check {required_check_summary(check)}.")
+        if validation["status"] == "invalid_response":
+            return _UnavailableReply(response_failure_text(validation["reason"]))
+        return _UnavailableReply(answer) if required_check_failed(check) else answer
+    if check is None:
         return answer
     text = f"Required shell check {required_check_summary(check)}.\n\n{answer}"
     return _UnavailableReply(text) if required_check_failed(check) else text
@@ -117,6 +126,12 @@ async def start_recorded_darwin(
     display_prompt: str | None = None,
 ) -> str:
     cfg = session._wairu_config_section("darwin")
+    response_contract = None
+    if session.response_schema is not None:
+        native = session._wairu_config_section("protocol").get("interactive_native_response_repair", False)
+        if type(native) is not bool:
+            raise ValueError("[wairu.protocol].interactive_native_response_repair must be a boolean.")
+        response_contract = DarwinResponse.render(session.response_schema, session._require_grimoire_runtime(), native=native)
     history_turns, history_bytes = dialogue_limits(cfg)
     history_recall = DialogueRecall.from_config(cfg)
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
@@ -175,7 +190,7 @@ async def start_recorded_darwin(
         raise ValueError("The installed llmcore cannot record interactive Darwin model attempts.")
     if share_reviews and getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
         raise ValueError("The installed llmcore cannot restore shared Darwin approvals.")
-    if ((context or verifier is not None)
+    if ((context or verifier is not None or response_contract is not None)
             and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
         raise ValueError("The installed llmcore cannot carry saved workspace guidance into Darwin decisions.")
     route = FlyDarwinRoute.from_client(session._llmcore, provider, model)
@@ -220,8 +235,11 @@ async def start_recorded_darwin(
         council_scope = source.recorded_scope() if source is not None and source.remaining_calls else None
         swarm = getattr(session, "_swarm", None)
         swarm_scope = swarm.recorded_scope() if swarm is not None else None
-        version = DARWIN_COORDINATION_HOOK_VERSION if swarm_scope or council_scope else 1
-        if (version == DARWIN_COORDINATION_HOOK_VERSION
+        coordination = bool(swarm_scope or council_scope)
+        version = DARWIN_COORDINATION_HOOK_VERSION if coordination else 1
+        if response_contract is not None:
+            version = INTERACTIVE_DARWIN_RESPONSE_VERSION
+        if (coordination
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
             raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
@@ -236,6 +254,7 @@ async def start_recorded_darwin(
             **({"dialogue_lookup": lookup} if lookup is not None else {}),
             **({"private_council_scope": council_scope} if council_scope else {}),
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
+            **({"response_contract": response_contract.record} if response_contract is not None else {}),
         }, route, limits.timeout_seconds if limits else None, version=version, dialogue_scope=dialogue_scope)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
@@ -251,18 +270,15 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
         if retry_provider_at is not None or latest.completed is None:
             latest.assert_can_resume(retry_provider_at)
         if latest.completed is not None:
-            return _render(latest.completed)
+            return _render(session, latest.completed)
         if latest.opening.get("verify_after_edits"):
             gate = DarwinEditGate(latest)
-            if await gate.close_from_pass():
-                if (payload := latest.recover_completion()) is not None:
-                    await latest.complete(payload)
-                    return _render(payload)
-        if (payload := latest.recover_completion()) is not None:
-            if payload["termination_reason"] == "verified_edits":
+            if (not await gate.close_from_pass() and latest.extra.get("final_ready")
+                    and latest.extra["state"].get("termination_reason") == "verified_edits"):
                 raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
+        if (payload := latest.recover_completion()) is not None:
             await latest.complete(payload)
-            return _render(payload)
+            return _render(session, payload)
         if session._llmcore is None:
             raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
         saved = FlyDarwinRoute.from_extra(latest.opening)
@@ -364,6 +380,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 effort=opening["effort"], listed_effort=opening["listed_effort"], pin_route=True,
                 persona_tool_allow=session._darwin_tool_allow(manager, admitted_tools=admitted_tools),
                 required_check=check, limits=limits, trace=trace, recording=recording,
+                response_contract=recording.response_contract, moderation=session._moderation_guard,
                 interactive=DarwinInteractiveHost(
                     manager, session._show_darwin_update, session._darwin_usage_tally,
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
@@ -374,13 +391,18 @@ async def _drive(session, manager, recording, route, check) -> str:
                 **{key: opening["options"][key]
                    for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},
             )
-        if result.response and (payload := recording.recover_completion()) is not None:
+        if (result.response or result.structured_output is not None) and (payload := recording.recover_completion()) is not None:
+            if (recording.response_contract is not None and payload["termination_reason"] == "verified_edits"
+                    and not await DarwinEditGate(recording).close_from_pass()):
+                return _UnavailableReply("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
             await recording.complete(payload)
-            if required_check_failed(payload.get("required_check")):
+            if payload.get("response_validation", {}).get("status") == "invalid_response":
+                exit_code = EXIT_INVALID_RESPONSE
+            elif required_check_failed(payload.get("required_check")):
                 exit_code = EXIT_REQUIRED_CHECK_FAILED
             else:
                 exit_code = 0
-            return _render(payload)
+            return _render(session, payload)
         reason = result.termination_reason
         if trace is not None and reason in HOST_STOP_MESSAGES:
             trace.darwin_stop(reason)

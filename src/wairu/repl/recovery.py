@@ -592,6 +592,13 @@ class TurnRecovery:
             f"Recorded Darwin turn {turn.writer.id} · {status['state']} · {status['iterations']} completed iterations",
             f"Model {status['provider']}:{status['model']} · {status['usage']['model_attempts']} recorded attempts.",
         ]
+        if digest := status.get("response_schema_sha256"):
+            lines.append(f"Saved response schema {digest}.")
+        if reason := status.get("response_repair_reason"):
+            repair_format = "native JSON Schema" if status.get("response_repair_format") else "prompt"
+            lines.append(f"Saved {repair_format} correction · {reason}.")
+        if validation := status.get("response_validation"):
+            lines.append(f"Response validation · {validation['status']}.")
         if effect := status.get("effect"):
             lines.append(f"Last native effect {effect['tool']} · {effect['state']}.")
             if council := effect.get("council_id"):

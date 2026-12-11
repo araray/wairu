@@ -7,6 +7,7 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.response_schema import OUTPUT_LIMIT_REASON, AnswerCheck, ResponseSchema
 
 DARWIN_RESPONSE_VERSION = 2
+INTERACTIVE_DARWIN_RESPONSE_VERSION = 5
 
 
 def reply_choice(reply: dict) -> dict:

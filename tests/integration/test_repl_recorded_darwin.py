@@ -42,6 +42,116 @@ def _recorded_darwin_status(workspace, env, profile):
     return json.loads(invoke(workspace, env, profile, "turn", "show", turn["id"]).stdout)
 
 
+def test_avui_resumes_recorded_darwin_schema_on_the_original_route(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.response_schema import ResponseSchema
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("ORIGINAL_DARWIN_EVIDENCE\n")
+    schema = ResponseSchema({"type": "object", "properties": {"finding": {"type": "string"}}, "required": ["finding"]})
+    schema_file = workspace / "answer.schema.json"
+    schema_file.write_text(schema.text)
+    requested, release = Event(), Event()
+    provider = Script()
+    corrections = []
+    value = {"finding": "GOAL_COMPLETE belongs in this value."}
+
+    def drop_reply():
+        requested.set()
+        release.wait(COORDINATION_TERMINAL_TIMEOUT)
+        return None
+
+    def answer(body):
+        context = json.dumps(body["messages"])
+        if "strategic planning agent" in context:
+            return "1. Read the scoped evidence.\n2. Report the finding."
+        if "The previous final answer did not satisfy the JSON Schema" in context:
+            corrections.append(body)
+            assert "ORIGINAL_DARWIN_EVIDENCE" in context and "CHANGED_AFTER_READ" not in context
+            assert not body.get("tools") and body.get("response_format") == schema.native_repair_format()
+            return drop_reply if len(corrections) == 1 else json.dumps(value)
+        assert "validates against the following JSON Schema" in context
+        if "ORIGINAL_DARWIN_EVIDENCE" not in context:
+            return "read", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+        return 'Final Answer: {"finding": 7}'
+
+    provider.answer = answer
+    cut = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+base = DarwinRecording.checkpoint
+async def checkpoint(self, *, extra, **kwargs):
+    await base(self, extra=extra, **kwargs)
+    if os.environ['WAIRU_TEST_CUT'] in extra:
+        os._exit(72)
+DarwinRecording.checkpoint = checkpoint
+main()
+"""
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        settings = profile.read_text().replace('default_provider="deepseek"', 'default_provider="schema-peer"')
+        settings = settings.replace('[providers.deepseek]',
+                                    '[providers.schema-peer]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536')
+        settings = settings.replace('tool_loop="coding"', 'tool_loop="coding"\ninteractive_native_response_repair=true')
+        profile.write_text(settings + "repl_record_turns = true\nrepl_max_model_attempts = 8\n")
+        flags = ["--config", str(profile), "run", "--engine", "darwin", "--session", "schema-owner", "--tui-backend", "avui"]
+        start = [sys.executable, "-B", "-c", cut, *flags, "--response-schema", str(schema_file)]
+        with Peer(start, {**env, "WAIRU_TEST_CUT": "response_repair"}, workspace, 120, tmp_path / "opening.log") as owner:
+            owner.terminal(b"Enter sends")
+            owner.send(b"Read the evidence and report a typed finding.\r")
+            assert owner.process.wait(timeout=70) == 72
+        assert corrections == [] and len(provider.requests) == 3
+        schema_file.unlink()
+        (workspace / "evidence.txt").write_text("CHANGED_AFTER_READ\n")
+        profile.write_text(profile.read_text().replace("interactive_native_response_repair=true",
+                                                      "interactive_native_response_repair=false"))
+
+        try:
+            with Peer([str(entry), *flags], env, workspace, 120, tmp_path / "unconfirmed.log") as owner:
+                owner.terminal(b"Enter sends")
+                owner.send(b"/recovery\r")
+                owner.terminal(b"Saved native JSON Schema correction")
+                owner.send(b"/resume-turn\r")
+                assert requested.wait(timeout=65)
+                owner.kill()
+        finally:
+            release.set()
+        with Peer([sys.executable, "-B", "-c", cut, *flags], {**env, "WAIRU_TEST_CUT": "structured_outcome"},
+                  workspace, 120, tmp_path / "retried.log") as owner:
+            owner.terminal(b"Enter sends")
+            owner.send(b"/resume-turn\r")
+            owner.terminal(b"Darwin model attempt 4 is unconfirmed")
+            assert len(corrections) == 1
+            owner.send(b"/resume-turn --retry-provider-at 4\r")
+            assert owner.process.wait(timeout=65) == 72
+        assert len(corrections) == 2 and corrections[0] == corrections[1] and not provider.failures
+
+    with Peer([str(entry), *flags], env, workspace, 120, tmp_path / "offline.log") as owner:
+        owner.terminal(b"Enter sends")
+        owner.send(b"/resume-turn\r")
+        owner.terminal(b"GOAL_COMPLETE belongs in this value.")
+        owner.send(b"/quit\r")
+        assert owner.process.wait(timeout=16) == 0
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    [turn] = journal.streams(str(workspace), "darwin-interactive")
+    recording = find_darwin_recording(turn["id"], journal=journal, workspace=str(workspace), include_interactive=True)
+    recording.load()
+    assert recording.completed["structured_response"] == value
+    assert recording.completed["response_validation"] == {"status": "valid", "repair_attempts": 1, "schema_sha256": schema.digest}
+    assert len(recording.completed["tool_calls"]) == 1 and recording.completed["usage"]["model_attempts"] == 5
+
+
 @pytest.mark.parametrize("cut", [
     "live", "one-turn", "decision", "review", "parent", "partial", "seal", "worker-failure", "failed-post-hook",
     "failed-skip-hook",

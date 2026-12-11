@@ -306,7 +306,6 @@ async def run_headless_darwin_turn(
             read_observation_limit,
         )
         from wairu.sessions.darwin_recording import (
-            DARWIN_COORDINATION_HOOK_VERSION,
             DARWIN_COORDINATION_OBSERVATION_VERSION,
             SKIPPED_COORDINATION_HOOK_GUIDANCE,
             snapshot_limits,
@@ -353,7 +352,7 @@ async def run_headless_darwin_turn(
             raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin file edit.")
         if sum(earlier.get(key) is not None for key in OBSERVATION_KEYS) > 1:
             raise ValueError("Conflicting saved Darwin observation boundaries.")
-        binds_coordination_at_dispatch = recording.opening["version"] == DARWIN_COORDINATION_HOOK_VERSION
+        binds_coordination_at_dispatch = recording.binds_coordination_at_dispatch
         observes_coordination = binds_coordination_at_dispatch or recording.opening["version"] == DARWIN_COORDINATION_OBSERVATION_VERSION
         if ((observes_coordination or earlier.get("pending_coordination_observation"))
                 and getattr(cycle, "supports_unregistered_observe_resume", False) is not True):
@@ -681,7 +680,7 @@ async def run_headless_darwin_turn(
             if not finished and not exhausted:
                 async for update in updates:
                     iterations = max(iterations, prior_iterations + int(update.get("darwin_iteration", 0) or 0))
-                    if interactive is not None:
+                    if interactive is not None and (response_contract is None or not update["is_final"]):
                         interactive.show_update({**update, "darwin_iteration": iterations, "max_iterations": max_iterations})
                     if update.get("is_final"):
                         from wairu.sessions.trace_darwin import circuit_breaker_reason

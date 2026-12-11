@@ -41,6 +41,8 @@ def recorded_darwin_rows(turns: Iterable[dict]) -> Iterable[dict]:
     for turn in turns:
         yield {**_row("user", turn["prompt"], turn["asked_at"]), "turn_id": turn["turn_id"]}
         reply = {**_row("assistant", turn["response"], turn["answered_at"]), "turn_id": turn["turn_id"]}
+        if turn.get("outcome") == "invalid_response":
+            reply["kind"] = "diagnostic"
         if status := turn.get("verification"):
             reply["required_check"] = {"status": status}
             if status != "passed":

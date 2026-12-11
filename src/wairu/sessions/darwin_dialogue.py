@@ -59,14 +59,22 @@ def dialogue_limits(config: dict) -> tuple[int, int]:
 
 def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str | None = None,
                   before_turn: str | None = None, offset: int = 0, older_than: str | None = None,
-                  only_turn: str | None = None, all_native_sessions: bool = False) -> list[dict]:
+                  only_turn: str | None = None, all_native_sessions: bool = False,
+                  include_darwin_diagnostics: bool = False) -> list[dict]:
     """Get the most recent real exchanges, newest first, under the owner's journal scope."""
+    from wairu.sessions.response_schema import response_failure_text
+
     try:
         with journal.transaction() as db:
-            return [dict(row) for row in _read_dialogue_in(
+            rows = [dict(row) for row in _read_dialogue_in(
                 db, workspace, parent, limit=limit, lite_session=lite_session, before_turn=before_turn,
                 offset=offset, older_than=older_than, only_turn=only_turn, all_native_sessions=all_native_sessions,
+                include_darwin_diagnostics=include_darwin_diagnostics,
             )]
+        for row in rows:
+            if reason := row.pop("response_validation_reason"):
+                row.update(response=response_failure_text(reason), outcome="invalid_response")
+        return rows
     except (FileNotFoundError, UninitializedJournal):
         return []
 
@@ -109,7 +117,7 @@ def dialogue_refresh_retries(config: dict) -> int:
 
 
 def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before_turn=None, offset=0,
-                      older_than=None, only_turn=None, all_native_sessions=False):
+                      older_than=None, only_turn=None, all_native_sessions=False, include_darwin_diagnostics=False):
     return db.execute(f"""
         WITH boundary AS (
             SELECT opening.rowid AS cutoff FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
@@ -122,7 +130,8 @@ def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before
                             json_extract(opening.body, '$.prompt')) AS prompt,
                    json_extract(closing.body, '$.response') AS response,
                    json_extract(closing.body, '$.required_check.status') AS verification,
-                   json_extract(closing.body, '$.terminal_mode') AS outcome
+                   json_extract(closing.body, '$.terminal_mode') AS outcome,
+                   json_extract(closing.body, '$.response_validation.reason') AS response_validation_reason
             FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
             JOIN events closing ON closing.stream=s.id AND closing.seq=s.tail
             WHERE s.workspace=:workspace AND s.parent=:parent AND s.category=:darwin
@@ -134,7 +143,7 @@ def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before
                    coalesce(json_extract(closing.body, '$.required_check.status'),
                             json_extract(closing.body, '$.spec_verification.status')),
                    CASE WHEN json_type(closing.body, '$.output_truncated')='true'
-                        THEN 'incomplete' ELSE json_extract(closing.body, '$.tool_stop') END
+                        THEN 'incomplete' ELSE json_extract(closing.body, '$.tool_stop') END, NULL
             FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
             JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
             WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
@@ -145,14 +154,16 @@ def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before
         )
         SELECT * FROM settled
         WHERE typeof(prompt)='text' AND length(trim(prompt))>0
-          AND typeof(response)='text' AND length(trim(response))>0
+          AND ((response_validation_reason IS NULL AND typeof(response)='text' AND length(trim(response))>0)
+               OR (:include_darwin_diagnostics AND response_validation_reason IS NOT NULL))
           AND (:before_turn IS NULL OR position < (SELECT cutoff FROM boundary))
           AND (:older_than IS NULL OR position < (SELECT position FROM settled WHERE turn_id=:older_than))
           AND (:only_turn IS NULL OR turn_id=:only_turn)
         ORDER BY position DESC LIMIT :limit OFFSET :offset
     """, {"workspace": workspace, "parent": parent, "darwin": INTERACTIVE_DARWIN_RECORDING,
           "lite_session": lite_session, "limit": limit, "before_turn": before_turn, "offset": offset,
-          "older_than": older_than, "only_turn": only_turn, "all_native_sessions": all_native_sessions}).fetchall()
+          "older_than": older_than, "only_turn": only_turn, "all_native_sessions": all_native_sessions,
+          "include_darwin_diagnostics": include_darwin_diagnostics}).fetchall()
 
 
 def _json(value) -> str:

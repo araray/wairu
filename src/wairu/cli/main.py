@@ -1094,7 +1094,7 @@ def run(
         help="Override the profile setting for recording recoverable Lite conversation turns.",
     ),
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
-    response_schema: Path | None = typer.Option(None, "--response-schema", help="Require a JSON Schema for new recorded Lite turns."),
+    response_schema: Path | None = typer.Option(None, "--response-schema", help="Require a JSON Schema for new recorded Lite or Darwin turns."),
     require_check: str | None = typer.Option(
         None, "--require-check", metavar="COMMAND", help="Require this local verifier for new recorded Lite or interactive Darwin turns.",
     ),
@@ -1173,10 +1173,13 @@ def run(
     if response_schema is not None:
         from wairu.sessions.response_schema import ResponseSchema
 
-        if resume_turn is not None or record_turns is False or not (recording or reopening_conversation):
-            raise typer.BadParameter("Use --response-schema with new recorded Lite turns. A pending turn uses its saved schema.")
-        if engine is not None and normalize_engine(engine) != "lite":
-            raise typer.BadParameter("--response-schema requires the Lite engine.")
+        schema_engine = normalize_engine(engine) if engine is not None else "lite"
+        if resume_turn is not None or record_turns is False:
+            raise typer.BadParameter("Use --response-schema with new recorded turns. A pending turn uses its saved schema.")
+        if schema_engine not in {"lite", "darwin"}:
+            raise typer.BadParameter("--response-schema requires the Lite or Darwin engine.")
+        if schema_engine == "lite" and not (recording or reopening_conversation):
+            raise typer.BadParameter("Use --record-turns to select a response schema in Lite.")
         try:
             schema = ResponseSchema.read(response_schema.expanduser())
         except (OSError, ValueError) as exc:
