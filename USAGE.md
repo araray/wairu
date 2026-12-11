@@ -3753,11 +3753,20 @@ Wairu still verifies the reported source against the worker's confirmed
 reads. The result contains the checked findings. The full reply remains
 in its turn receipt.
 
+From the REPL, use `/swarm launch --task "Check the default limit" --require-workspace-read config.py:18-24 --findings checks.json`.
+Replace `--task` with `--draft` to write assignments in AVUI, then use
+**F2** and **F8** to inspect the selected worker's required ranges and
+questions before launch. For a captured Git review, use `--require-read
+head:config.py:18-24` with `--changes BASE..HEAD`. The draft keeps the
+contract it loaded when it opened. To load edited checks, open a new draft.
+
 If a read-only reviewer uses its last turn and its findings still fail,
 open `swarm recovery BATCH --member N` and use the displayed resume
 command. It gives that reviewer one correction turn on the original
 route and budget. Wairu supplies the failed checks and the saved source
 excerpts, so you can resume even after the local contract file changes.
+For an owned background batch in AVUI, open `/swarm watch BATCH`, select
+the reviewer, and press **r**.
 
 Writable worktrees keep the full numbered pages for their owned files inside
 rolling handoffs. The page includes its saved revision. A recorded write or

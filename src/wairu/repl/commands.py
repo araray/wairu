@@ -2622,6 +2622,8 @@ class REPLCommandHandler:
             "A verifier profile can select a writer check by default. --draft-check POSITION=CHECK overrides it.\n"
             "Use --member-role POSITION=ROLE_ID or POSITION=persona:ID for individual workers. Coding roles require a managed worktree.\n"
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
+            "For checked findings, add --findings FILE with --require-workspace-read PATH:FIRST-LAST "
+            "or --require-read SIDE:PATH:FIRST-LAST for captured Git changes.\n"
             "/swarm launch --reuse BATCH [--budget ID]    Open a fresh AVUI draft from a settled swarm\n"
             "In AVUI, F2 opens the worker list, F6 browses presets, and F5 reloads the selected preset. "
             "In the worker list, use F3 for roles and F4 for managed worktrees.\n"

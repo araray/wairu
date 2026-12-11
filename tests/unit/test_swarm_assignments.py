@@ -63,6 +63,19 @@ def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
             _inline_submission(flags, "deepseek:fixture", flags.task, {}, member_worktrees=worktrees)
 
 
+@pytest.mark.parametrize(("arguments", "message"), [
+    ("--draft --findings checks.json", "Use --findings with"),
+    ("--draft --changes HEAD --require-workspace-read src.py:1-2", "fresh read-only workspace assignments"),
+    ("--manifest reviews.json --require-workspace-read src.py:1-2", "fresh read-only workspace assignments"),
+    ("--task Review --worktree 1=writer --require-workspace-read src.py:1-2", "fresh read-only workspace assignments"),
+])
+def test_slash_launch_requires_an_explicit_read_only_scope_for_findings(arguments, message):
+    from wairu.repl.swarm_launch import _launch_flags
+
+    with pytest.raises(ValueError, match=message):
+        _launch_flags(arguments)
+
+
 def test_manifest_job_forwards_the_reviewed_worker_generation_budget(tmp_path):
     from types import SimpleNamespace
     from uuid import uuid4

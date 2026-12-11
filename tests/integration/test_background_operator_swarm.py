@@ -130,6 +130,128 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
     assert len(script.requests) == 3 and not script.failures
 
 
+@pytest.mark.parametrize("scope", ["workspace", "commit"])
+def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_path, monkeypatch, scope):
+    import re
+
+    from wairu.sessions.swarm_reads import read_receipts
+
+    pytest.importorskip("avui")
+    pytest.importorskip("semantiscan.indexing.passages")
+    entry = Path(sys.executable).with_name("wairu")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    source = tmp_path / "limits.txt"
+    text = "default = 100"
+    if scope == "commit":
+        source.write_text("default = 95\n")
+        replacement.git(tmp_path, "init", "-q")
+        replacement.git(tmp_path, "add", "limits.txt")
+        replacement.git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "base")
+    source.write_text(text + "\n")
+    if scope == "commit":
+        replacement.git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qam", "head")
+    contract = tmp_path / "checked findings.json"
+    question = "What is the default plus eight?"
+    check = {"id": "computed", "question": question, "ranges": [1], "expected_value": 108}
+    policy = {"correction_excerpt_bytes": 1024, "checks": [check]}
+    contract.write_text(json.dumps(policy))
+
+    class CheckedReviewer(DirectReviews):
+        def answer(self, body):
+            messages = body["messages"]
+            prompt = messages[-1]["content"]
+            step = len(self.requests)
+            if step == 1:
+                assert question in prompt and "Required findings for this assignment" in prompt
+                assert "limits.txt:1-1" in prompt
+                assert "expected_value" not in prompt and not re.search(r"\b108\b", prompt)
+                if scope == "commit":
+                    return "read-source", "read_review_file", {"path": "limits.txt", "side": "head"}
+                return "read-source", "read_file_lines", {"path": "limits.txt", "offset": 1, "limit": 1}
+            if step == 2:
+                assert text in replacement.native_feedback(messages, "read-source")[-1][1]
+            else:
+                assert step == 3 and "Correct the failed findings" in prompt
+                assert "expected_value_mismatch" in prompt and text in prompt
+                assert "new value" not in prompt and not re.search(r"\b108\b", prompt)
+            value = 50 if step == 2 else 108
+            return json.dumps({"findings": [{"id": "computed", "claim": "Computed the requested value", "value": value,
+                                            "citation": {"range": 1, "line": 1, "quote": text}}]}) + "\nGOAL_COMPLETE"
+
+    def finished(jobs, job):
+        deadline = time.monotonic() + 40
+        while (result := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
+            assert time.monotonic() < deadline
+            time.sleep(0.025)
+        return result
+
+    with replacement.serve(script := CheckedReviewer(False)) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as config:
+            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        jobs = ProcessJobs(journal, tmp_path, "owner")
+        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
+                   "--tui-backend", "avui"]
+        with Peer(command, env, tmp_path, 110, tmp_path / "checked-findings.log") as peer:
+            peer.terminal(b"Enter sends")
+            selectors = ("--changes HEAD~1..HEAD --together --require-read head:limits.txt:1-1" if scope == "commit"
+                         else "--draft --require-workspace-read limits.txt:1-1")
+            peer.send(f'/swarm launch {selectors} --model deepseek:{replacement.MODEL} --findings "{contract.name}"\r'.encode())
+            peer.terminal(b"Launch review swarm")
+            if scope == "workspace":
+                peer.send(b"Check the configured limit")
+            peer.send(b"\x1bOQ")  # F2
+            peer.terminal(b"F8 patch" if scope == "commit" else b"F8 required evidence")
+            peer.send(b"\x1b[19~")  # F8
+            peer.terminal(b"Required committed reads" if scope == "commit" else b"Required workspace reads")
+            peer.terminal(b"limits.txt:1-1")
+            peer.terminal(b"Required findings")
+            peer.terminal(question.encode())
+            assert not jobs.list() and not script.requests
+            contract.write_text(json.dumps({**policy, "checks": [{**check, "expected_value": 900}]}))
+            peer.send(b"\x1b")
+            peer.terminal(b"Review swarm workers")
+            peer.send(b"\x1b")
+            peer.terminal(b"Launch review swarm")
+            peer.send(b"\r")
+            peer.terminal(b"Background swarm")
+            [launch] = jobs.list()
+            batch = launch["swarm_batch"]
+            assert finished(jobs, launch)["state"] == "exited"
+            opening = operator_manifest(journal, jobs.workspace, batch)
+            assert opening["member_required_findings"] == [policy]
+            [first] = read_swarm(journal, jobs.workspace, batch)["members"]
+            assert first["state"] == "failed" and first["result"]["error"] == "required_findings_failed"
+            assert len(script.requests) == 2
+            source.write_text("new value = 900\n")
+            contract.unlink()
+            peer.send(f"/swarm watch {batch}\r".encode())
+            peer.terminal(b"r Retry workers")
+            peer.send(b"\x1b[Br")
+            peer.terminal(b"Background retry queued")
+            [retry] = [job for job in jobs.list() if job["id"] != launch["id"]]
+            result = finished(jobs, retry)
+            assert result["returncode"] == 0, jobs.read(retry["id"], "stderr", 0, 4096)
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=8) == 0
+        [corrected] = read_swarm(journal, jobs.workspace, batch)["members"]
+        assert corrected["agent_id"] == first["agent_id"] and corrected["generation"] == 2
+        assert corrected["result"]["session_id"] == first["result"]["session_id"]
+        [finding] = corrected["result"]["finding_evidence"]["findings"]
+        assert corrected["state"] == "completed" and finding["checked_value"] == 108
+        [read] = read_receipts(journal, jobs.workspace, batch, member=1)
+        assert read["confirmation"] and len(script.requests) == 3 and not script.failures
+
+
 def test_avui_reuses_a_settled_swarm_with_fresh_workers(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")

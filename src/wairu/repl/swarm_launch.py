@@ -34,6 +34,7 @@ from wairu.sessions.swarm_submissions import (
     check_inline_template,
     comparison_routes,
     draft_check_options,
+    read_manifest,
     read_submission,
     required_edit_options,
     role_options,
@@ -137,7 +138,7 @@ def _conversation_route(session) -> str | None:
 
 def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
                        reviewed_preset=None, member_workers=None, member_worktrees=None, expected_destinations=None,
-                       reviewed_checks=None, review_commits=None):
+                       reviewed_checks=None, review_commits=None, finding_contract=None):
     template = flags.template
     if template is not None:
         check_inline_template(template, tasks)
@@ -154,8 +155,10 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["check_base"] = True
     if review_commits:
         args["review_commits"] = review_commits
-        if flags.require_read:
-            args["member_required_reads"] = [flags.require_read] * len(tasks)
+    if flags.required_ranges:
+        args["member_required_reads"] = [flags.required_ranges] * len(tasks)
+    if finding_contract is not None:
+        args["member_required_findings"] = [finding_contract] * len(tasks)
     if flags.stream:
         args["stream"] = True
     if flags.member_timeout is not None:
@@ -304,6 +307,8 @@ LAUNCH_OPTIONS = {
     "--unstaged": (0, False, "Compare the tracked working tree with the Git index"),
     "--verification": (1, True, "Attach a recorded check as ASSIGNMENT/RUN_ID to a commit review"),
     "--require-read": (1, True, "Require each reviewer to read SIDE:PATH:FIRST-LAST in the reviewed commits"),
+    "--require-workspace-read": (1, True, "Require each reviewer to read PATH:FIRST-LAST in the workspace"),
+    "--findings": (1, False, "Check a JSON findings contract against the required read ranges"),
     "--together": (0, False, "Review the selected Git patch as one cross-file change"),
     "--change-path": (1, True, "Include a literal path or directory in a Git change review"),
     "--review": (1, False, "Set the review focus for a Git change review"),
@@ -335,7 +340,7 @@ LAUNCH_OPTIONS = {
 
 def _launch_flags(arguments):
     from wairu.sessions.swarm_changes import git_review_selector
-    from wairu.sessions.swarm_evidence import parse_committed_read_ranges
+    from wairu.sessions.swarm_evidence import parse_committed_read_ranges, parse_workspace_read_ranges
     from wairu.sessions.swarm_index import parse_review_index
 
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -358,8 +363,14 @@ def _launch_flags(arguments):
         flags.changes, staged=flags.staged, unstaged=flags.unstaged, verifications=flags.verification,
         required_reads=flags.require_read,
     )
-    flags.require_read = parse_committed_read_ranges(flags.require_read or ())
     manifest_selected = flags.manifest is not None
+    if flags.require_workspace_read and any((flags.changes is not None, manifest_selected, flags.reuse is not None,
+                                            flags.worktree, flags.continue_worker)):
+        raise ValueError("Use --require-workspace-read with fresh read-only workspace assignments.")
+    flags.required_ranges = (parse_workspace_read_ranges(flags.require_workspace_read) if flags.require_workspace_read
+                             else parse_committed_read_ranges(flags.require_read or ()))
+    if flags.findings is not None and not flags.required_ranges:
+        raise ValueError("Use --findings with --require-read or --require-workspace-read.")
     templated = flags.template is not None
     if flags.item and not templated:
         raise ValueError("--item requires --template with a literal {{item}} placeholder.")
@@ -454,6 +465,16 @@ class OperatorSwarmLaunch:
         self.change_assignments = {}
         self.review_commits = None
         self.reused = None
+        self.finding_contract = None
+        if self.flags.findings is not None:
+            from wairu.sessions.swarm_findings import validate_member_findings
+
+            path = self.workspace / Path(self.flags.findings).expanduser()
+            if not path.is_file():
+                raise ValueError("Choose a regular JSON file for --findings.")
+            contract = read_manifest(path, "Swarm finding")
+            validate_member_findings([contract], [self.flags.required_ranges])
+            self.finding_contract = contract
 
     @classmethod
     def for_session(cls, session, arguments):
@@ -637,6 +658,8 @@ class OperatorSwarmLaunch:
                 raise ValueError("The selected worktree changed. Restore it or choose another with F4.")
 
     def select_reviewer(self, reviewer, instruction, *, check=None):
+        if self.flags.required_ranges:
+            raise ValueError("Required source ranges apply to fresh read-only reviewers.")
         worker = reviewer.pin["agent_id"]
         continued = {**self.continued, worker: instruction}
         pins = {pin["agent_id"]: pin for pin in self.reviewed_sources or ()}
@@ -724,7 +747,7 @@ class OperatorSwarmLaunch:
                 member_models=member_models, member_roles=member_roles, member_workers=member_workers,
                 reviewed_preset=self.reviewed_preset, member_worktrees=member_worktrees,
                 expected_destinations=expected_destinations, reviewed_checks=self.reviewed_checks,
-                review_commits=self.review_commits,
+                review_commits=self.review_commits, finding_contract=self.finding_contract,
             )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         if args.get("resume_agent_ids"):
