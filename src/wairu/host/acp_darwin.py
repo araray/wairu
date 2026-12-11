@@ -15,8 +15,6 @@ from wairu.host.acp_prompt import prepare_attachments, prompt_caption
 from wairu.host.acp_questions import BACKGROUND_ADDRESS, background_address, background_page_cursors, background_page_token
 from wairu.host.job_access import plain_output
 from wairu.repl.command_input import is_credential_command
-from wairu.repl.darwin_recovery import resume_recorded_darwin
-from wairu.repl.session import REPLSession
 from wairu.sessions.background_questions import ConversationQuestions, background_answer_text, next_background_followup
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.darwin_approval import reviewed_arguments
@@ -548,6 +546,8 @@ class DarwinAcp(WairuAcp):
             if recording.completed is not None and attempt is None:
                 return
             bridge.requires_editor_edit_handoff = bool(recording.opening.get("editor_handoff"))
+        from wairu.repl.session import REPLSession
+
         route = FlyDarwinRoute.from_extra(recording.opening) if recording else None
         session = REPLSession(config_path=self.config, session_id=bridge.session_id, engine="darwin",
                               provider=route.provider if route else None, model=route.model if route else None,
@@ -563,6 +563,8 @@ class DarwinAcp(WairuAcp):
                     await bridge.send_text(background_answer_text(background_reply.text), user=True,
                                            message_id=f"{bridge.recording.writer.id}/turn.opened")
             elif recording:
+                from wairu.repl.darwin_recovery import resume_recorded_darwin
+
                 bridge.response = await resume_recorded_darwin(session, recording, retry_provider_at=attempt)
             else:
                 if images:

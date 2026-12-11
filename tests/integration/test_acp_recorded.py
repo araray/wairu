@@ -276,6 +276,20 @@ async def _wait_for_cut(work, path):
             await asyncio.sleep(0.05)
 
 
+@pytest.mark.parametrize("engine", ["lite", "darwin"])
+async def test_acp_opens_a_session_without_importing_the_model_runtime(tmp_path, engine):
+    launch = (
+        "import sys; sys.modules['wairu.repl.session'] = None; "
+        "from wairu.cli.main import main; main()"
+    )
+    env = {**os.environ, "HOME": str(tmp_path), "XDG_DATA_HOME": str(tmp_path / "data")}
+    async with acp.spawn_agent_process(
+        EditorClient(tmp_path), sys.executable, "-c", launch, "acp", "--engine", engine,
+        cwd=tmp_path, env=env, use_unstable_protocol=True,
+    ) as (connection, _):
+        assert await _new(connection, tmp_path)
+
+
 async def test_acp_provider_status_returns_local_metadata_without_starting_a_turn(workspace):
     client = EditorClient(workspace)
     async with _connection(workspace, client) as (connection, _):

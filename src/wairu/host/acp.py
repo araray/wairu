@@ -67,7 +67,6 @@ from wairu.host.protocol import HostError
 from wairu.host.service import HostService
 from wairu.plugins.patch_files import MAX_BYTES, PATCH_FILES
 from wairu.plugins.text_edits import byte_revision, file_revision
-from wairu.repl.session import REPLSession
 from wairu.sessions.background_questions import background_answer_text, next_background_followup
 from wairu.sessions.coding_archive import describe_archive, inspect_archive
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pending_interactive
@@ -1588,6 +1587,9 @@ class WairuAcp:
                     raise _invalid(str(exc)) from exc
                 if bridge.cancel_id:
                     return PromptResponse(stop_reason="cancelled")
+            # Keep SDK and provider imports out of the editor handshake and read-only requests.
+            from wairu.repl.session import REPLSession
+
             session = REPLSession(config_path=self.config, session_id=session_id, engine="lite", record_turns=True,
                                   resume_turn=receipt, provider=opening.get("provider"), model=opening.get("model"),
                                   persona=opening.get("persona"), router_enabled=False if receipt and receipt.pool else None,
