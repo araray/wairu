@@ -171,6 +171,10 @@ def _worker_action(roster, member, *, findings_required=False):
     ):
         action = "resume"
         reason = "Resume from the saved reply with a turn to collect the missing required reads."
+    elif (roster.get("submission") == "operator" and not member.get("worktree")
+          and result.get("error") == "required_findings_failed"):
+        action = "resume"
+        reason = "Resume the original reviewer with one turn to correct the failed findings from its saved evidence."
     elif member.get("dispatch_state") == SAVED_DRAFT_CHECK:
         action = "resume"
         reason = "The model reply is settled. Resume the isolated draft check and deliver its feedback."

@@ -41,7 +41,13 @@ from wairu.sessions.swarm_inbox import (
 )
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_evidence import check_required_reads, valid_read_evidence
-from wairu.sessions.swarm_findings import check_findings, finding_completion, member_finding_policy, valid_finding_report
+from wairu.sessions.swarm_findings import (
+    check_findings,
+    finding_completion,
+    findings_pass,
+    member_finding_policy,
+    valid_finding_report,
+)
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
 from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING, parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
@@ -306,8 +312,8 @@ class RecordedWorker:
     def turn(self, iteration: int) -> RecordedWorkerTurn:
         return RecordedWorkerTurn(self, iteration)
 
-    def read_repair_iteration(self) -> int:
-        """Recover the next turn index authorized by a settled read failure."""
+    def evidence_repair_iteration(self) -> int:
+        """Recover the next turn index authorized by a settled evidence failure."""
         if not self.required_reads or self.checkout or self.generation <= self.origin:
             return 0
         with self.journal.transaction() as db:
@@ -323,7 +329,8 @@ class RecordedWorker:
                      AND json_extract(opened.body,'$.operator_submission') IS NOT NULL
                      AND json_extract(result.body,'$.ordinal')=?
                      AND json_extract(started.body,'$.stream_origin')=?
-                     AND json_extract(result.body,'$.result.error')='required_read_evidence_missing'
+                     AND json_extract(result.body,'$.result.error') IN
+                         ('required_read_evidence_missing', 'required_findings_failed')
                    ORDER BY result.seq DESC LIMIT 1""",
                 (self.member, f"{self.generation}:resume", self.batch, self.member, self.origin),
             ).fetchone()
@@ -331,10 +338,11 @@ class RecordedWorker:
             return 0
         result = json.loads(failed["body"])["result"]
         iterations, evidence = result.get("iterations"), result.get("read_evidence")
+        finding_failure = result["error"] == "required_findings_failed"
         if (
             result.get("session_id") != self.session or result.get("ok") is not False
             or type(iterations) is not int or iterations <= 0
-            or not valid_read_evidence(evidence, self.required_reads) or evidence["verified"]
+            or not valid_read_evidence(evidence, self.required_reads) or evidence["verified"] != finding_failure
         ):
             raise ValueError("The failed worker result lacks its required read evidence")
         turn = self.turn(iterations - 1)
@@ -343,6 +351,12 @@ class RecordedWorker:
             or turn.closed.get("tool_stop") or finding_completion(turn.closed["response"], self.finding_policy) is None
         ):
             raise ValueError("The failed worker result differs from its sealed read evidence")
+        if finding_failure:
+            report = result.get("finding_evidence")
+            if (self.finding_policy is None or report != turn.closed.get("finding_evidence")
+                    or not valid_finding_report(report, self.finding_policy, turn.closed["response"])
+                    or findings_pass(report)):
+                raise ValueError("The failed worker result differs from its sealed finding evidence")
         return iterations
 
 

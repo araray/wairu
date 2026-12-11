@@ -1825,7 +1825,8 @@ main()
 
 @pytest.mark.parametrize("mode", [
     "reject-inaccurate", "recover-correction", "budget-exhausted", "prose-envelope",
-    "reject-expected-value", "recover-expected-value",
+    "reject-expected-value", "recover-expected-value", "resume-settled-expected-value",
+    "resume-settled-cut-expected-value", "resume-settled-budget-expected-value",
 ])
 def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, monkeypatch):
     from benchmarks import replacement
@@ -1834,7 +1835,10 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
 
     pytest.importorskip("semantiscan.indexing.passages")
     recover = not mode.startswith("reject-")
-    guarded = mode == "budget-exhausted"
+    settled = mode.startswith("resume-settled-")
+    repair_cut = mode == "resume-settled-cut-expected-value"
+    initial_cut = recover and not settled
+    guarded = mode in {"budget-exhausted", "resume-settled-budget-expected-value"}
     prose = mode == "prose-envelope"
     computed = mode.endswith("expected-value")
     question = "What is the default limit plus eight?" if computed else "What is the default limit?"
@@ -1923,7 +1927,7 @@ main()
     with replacement.serve(script := Review(False)) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
         with Path(flags[1]).open("a") as profile:
-            profile.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if recover else 1}\n")
+            profile.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if initial_cut else 1}\n")
         common = [*flags[:2], "swarm"]
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         budget = []
@@ -1938,19 +1942,31 @@ main()
         launch = [*common, "run", "--task", "Check the viewer's reported defaults", "--model",
                   f"deepseek:{replacement.MODEL}", "--findings", str(contract),
                   "--require-workspace-read", "api.txt:1-1", "--require-workspace-read", "api.txt:2-2", *budget]
-        args = ["-B", "-c", crash, *launch] if recover else launch
-        code, expired, output, error = replacement.invoke(sys.executable if recover else cli,
+        args = ["-B", "-c", crash, *launch] if initial_cut else launch
+        code, expired, output, error = replacement.invoke(sys.executable if initial_cut else cli,
                                                            args, env, workspace, 45)
-        assert code == (74 if recover else 0) and not expired, (output, error, script.failures)
+        assert code == (74 if initial_cut else 0) and not expired, (output, error, script.failures)
         assert len(script.requests) == 2
         [batch] = journal.streams(str(workspace), "swarm")
         batch_id = batch["id"]
         watch_args = [*common, "watch", batch_id, "--once", "--json"]
         if recover:
             [member] = read_swarm(journal, str(workspace), batch_id)["members"]
-            if not guarded:
+            previous_session = member.get("result", {}).get("session_id")
+            if settled:
+                assert member["state"] == "failed" and member["result"]["error"] == "required_findings_failed"
+                assert member["result"]["iterations"] == 1
+                code, expired, plan, error = replacement.invoke(cli, [*common, "recovery", batch_id], env, workspace, 30)
+                assert code == 0 and not expired, error
+                recovery = json.loads(plan)
+                [worker] = recovery["workers"]
+                [choice] = recovery["choices"]
+                assert worker["action"] == choice["action"] == "resume"
+                assert "one turn to correct the failed findings" in worker["reason"]
+                assert choice["members"] == [1] and not choice["retry_unknown"]
+            elif not guarded:
                 assert member["dispatch_state"] == SAVED_FINDING_CHECK
-            else:
+            if guarded:
                 available = ledger.status(budget_id)["available"]
                 ledger.reserve(budget_id, "fixture/hold", "fixture/hold",
                                SpendQuote("fixture", "fixture", "fixture", available, 1, 1, 0))
@@ -1960,15 +1976,22 @@ main()
                 [watched_member] = json.loads(watched)["members"]
                 assert watched_member["read_coverage"]["confirmed"] == 2
                 assert watched_member["finding_progress"] == {
-                    "state": "last_checked", "required": 3, "cited": 2, "verified": 1,
+                    "state": "settled" if settled else "last_checked", "required": 3, "cited": 2, "verified": 1,
                     "issue_counts": {"expected_value_mismatch": 1, "invalid_finding_or_scope": 1},
                 }
                 assert b'"checked_value"' not in watched and b'"claim"' not in watched and b'"expected_value"' not in watched
                 assert len(script.requests) == 2
             source.write_text("replacement source\n")
             contract.unlink()
+            resume = [*common, "resume", batch_id, "--generation", "1", "--member", "1"]
+            if repair_cut:
+                code, expired, output, error = replacement.invoke(
+                    sys.executable, ["-B", "-c", crash, *resume], env, workspace, 45,
+                )
+                assert code == 74 and not expired and len(script.requests) == 3, (output, error, script.failures)
+                resume = [*common, "resume", batch_id, "--generation", "2", "--member", "1"]
             code, expired, output, error = replacement.invoke(
-                cli, [*common, "resume", batch_id, "--generation", "1", "--member", "1"], env, workspace, 45,
+                cli, resume, env, workspace, 45,
             )
             assert code == (1 if guarded else 0) and not expired, (output, error, script.failures)
             assert len(script.requests) == (2 if guarded else 3)
@@ -1979,6 +2002,12 @@ main()
             assert member["state"] == "failed" and "budget_denied" in result["error"]
             assert "finding_evidence" not in result
             return
+        if settled:
+            assert result["session_id"] == previous_session
+            from wairu.sessions.swarm_reads import read_receipts
+
+            [read] = read_receipts(journal, str(workspace), batch_id, member=1)
+            assert read["confirmation"] is not None
         report = result["finding_evidence"]
         if computed:
             code, expired, watched, error = replacement.invoke(cli, watch_args, env, workspace, 30)

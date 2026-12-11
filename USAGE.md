@@ -3753,6 +3753,12 @@ Wairu still verifies the reported source against the worker's confirmed
 reads. The result contains the checked findings. The full reply remains
 in its turn receipt.
 
+If a read-only reviewer uses its last turn and its findings still fail,
+open `swarm recovery BATCH --member N` and use the displayed resume
+command. It gives that reviewer one correction turn on the original
+route and budget. Wairu supplies the failed checks and the saved source
+excerpts, so you can resume even after the local contract file changes.
+
 Writable worktrees keep the full numbered pages for their owned files inside
 rolling handoffs. The page includes its saved revision. A recorded write or
 a read of a newer revision retires the older pages from that selection.

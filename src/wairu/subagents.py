@@ -680,7 +680,7 @@ class SubagentRunner:
             if repair_turns := (self._recorded_worker.engine or {}).get("max_draft_repair_turns"):
                 iteration_limit = max(iteration_limit, repair_turns + 1)
             try:
-                repair_at = await asyncio.to_thread(self._recorded_worker.read_repair_iteration)
+                repair_at = await asyncio.to_thread(self._recorded_worker.evidence_repair_iteration)
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
             iteration_limit = max(iteration_limit, repair_at + 1)
