@@ -1658,6 +1658,20 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
         from wairu.cli.commands import print_cmd
 
         print_cmd.HEADLESS_CHECKPOINT_TURN_VERSION = 36
+        open_turn = print_cmd._open_headless_turn
+        digest = print_cmd.contract_digest
+
+        def legacy_fields(record):
+            return {key: value for key, value in record.items() if key != "reserved_check_guidance"}
+
+        async def open_legacy_checkpoint(receipts, opening):
+            await open_turn(receipts, legacy_fields(opening))
+
+        def legacy_binding(fields):
+            return digest(legacy_fields(fields))
+
+        print_cmd._open_headless_turn = open_legacy_checkpoint
+        print_cmd.contract_digest = legacy_binding
     if (workspace / "legacy-check-evidence").exists():
         add = CodingReceipts.add
 
@@ -4052,6 +4066,7 @@ def test_early_check_leaves_room_to_repair_and_recheck_after_reopen(workspace, c
     turn = CodingReceipts(journal, str(workspace), result["turn_id"])
     turn.load()
     assert turn.opened["version"] == (36 if mode == "legacy" else 38)
+    assert ("reserved_check_guidance" in turn.opened) is (mode != "legacy")
     assert turn.status()["check_checkpoint"] == {"after_rounds": 2, **turn.check_checkpoint}
     assert (turn.check_checkpoint_step, turn.check_reminder_step, turn.tool_round_limit) == (2, 4, 5)
     assert [step["calls"][0]["name"] if step["calls"] else "answer" for step in turn.steps.values()] == [
