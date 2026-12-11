@@ -3335,8 +3335,23 @@ main()
         source.write_text("different working copy\n")
         (workspace / "companion.txt").write_text("different companion\n")
         profile.write_text(profile.read_text().split("\n[wairu.swarm_compaction]\n", 1)[0])
+        resume = [*common, "resume", batch["id"], "--member", "1", "--generation"]
+        generation = 1
+        if steering == "inherited-cut":
+            with journal.transaction(write=True) as db:
+                [(original_digest,)] = db.execute("SELECT query_digest FROM swarm_input_occurrences WHERE turn=?", (turn["id"],))
+                db.execute("UPDATE swarm_input_occurrences SET query_digest=? WHERE turn=?", ("0" * 64, turn["id"]))
+            try:
+                refused = replacement.invoke(entry, [*resume, "1"], env, workspace, 70)
+                assert refused[:2] == (1, False) and len(script.requests) == prior_requests + 3, refused[3]
+                failed = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))[-1]
+                assert failed["kind"] == "recovery.blocked" and failed["body"]["state"] == "worker_input_changed"
+            finally:
+                with journal.transaction(write=True) as db:
+                    db.execute("UPDATE swarm_input_occurrences SET query_digest=? WHERE turn=?", (original_digest, turn["id"]))
+            generation = 2
         code, expired, output, error = replacement.invoke(
-            entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 70,
+            entry, [*resume, str(generation)], env, workspace, 70,
         )
         assert code == 0 and not expired and not script.failures, (error, script.failures)
         assert json.loads(output)["state"] == "completed" and len(script.requests) == prior_requests + 5
