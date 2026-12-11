@@ -21,6 +21,7 @@ from wairu.sessions.darwin_recording import (
 from wairu.sessions.context_retry_evidence import (
     format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
 )
+from wairu.sessions.darwin_retry import RETRY_AUTHORIZED_EVENT
 from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
 from wairu.sessions.council_memo import COMPLETION_ISSUES
@@ -160,6 +161,7 @@ _LABELS = {
     **_CODING_LABELS, **COUNCIL_LABELS,
     DARWIN_HOOK_SKIPPED: "Post-tool hook skipped",
     DARWIN_OPERATOR_INTERRUPTED: "Operator interrupted the turn",
+    RETRY_AUTHORIZED_EVENT: "Darwin resend authorized",
 }
 _OBSERVATIONS = {
     **_LABELS,

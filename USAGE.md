@@ -14349,6 +14349,16 @@ current journal cursor. On a writable host, enter the displayed
 client afterward. The Python companion exposes `provider_recovery` and
 `authorize_provider_retry` for the same actions.
 
+For a recorded Darwin turn, set `[wairu.darwin].repl_shared_provider_retry = true`
+before opening it to grant the same control to a writable companion. While the
+owner is offline, attach to the turn and use `/recovery` to inspect the
+unconfirmed attempt. `/retry-provider CURSOR` saves authorization at the
+reviewed sequence. Use `/resume-turn` in the original AVUI terminal or `/resume`
+in the original ACP session. Wairu checks the rebuilt model input against the
+saved fingerprint before sending it. The resend uses the saved provider settings
+and remaining attempt allowance. You can also inspect and authorize it locally
+with `wairu turn recovery TURN_ID` and `wairu turn retry-provider TURN_ID --at CURSOR`.
+
 Use `/archive-review` to inspect an interrupted turn and `/archive CURSOR`
 to continue from its verified pre-turn messages. Launch the writable companion
 host with the original Wairu profile, for example

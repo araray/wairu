@@ -4,6 +4,7 @@ import asyncio
 import json
 from functools import partial
 
+from wairu.sessions.darwin_retry import REQUEST_PIN, RESEND_OF, SHARED_PROVIDER_RETRY, provider_request_digest
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.turn_steering import (
     MAX_GUIDANCE_BYTES,
@@ -80,6 +81,13 @@ class DarwinSteering:
         self.retry_at = recording.retry_provider_at
         self.retry_phase = recording.attempts.get(self.retry_at, {}).get("phase")
         self.plan = recording.extra.get(STEERING_PLAN)
+        self._steering_enabled = recording.opening.get("darwin_steering") == 1
+        self._pins_requests = recording.opening.get(SHARED_PROVIDER_RETRY) is True
+        self._retry_pin = recording.provider_request_pins.get(self.retry_at)
+
+    @property
+    def matching_resend_pending(self) -> bool:
+        return self.retry_at is not None and self._retry_pin is not None
 
     @staticmethod
     def _plan_input(provider, model, wire, state):
@@ -152,9 +160,10 @@ class DarwinSteering:
 
         replacement = self.retry_at is not None and phase == self.retry_phase
         while True:
-            extra = guard = None
+            extra = {}
+            guard = None
             guided = wire
-            if phase in _GUIDANCE_PHASES:
+            if self._steering_enabled and phase in _GUIDANCE_PHASES:
                 try:
                     # Rebuilt prerequisite phases cannot consume new guidance or the reviewed retry.
                     selected, queued = ([], None) if self.retry_at is not None and not replacement else (
@@ -168,6 +177,14 @@ class DarwinSteering:
                                             "sha256": contract_digest(selected)}}
                 if queued is not None:
                     guard = partial(bind_steering, receipts=self.writer, step=attempt, selected=queued)
+            if self._pins_requests:
+                pin = provider_request_digest(provider, instance, model, phase, guided)
+                if self.matching_resend_pending and (not replacement or pin != self._retry_pin):
+                    raise DarwinStop("provider_resend_changed", "Restore the original request inputs and resume again.")
+                if pin is not None:
+                    extra[REQUEST_PIN] = pin
+                if self.matching_resend_pending:
+                    extra[RESEND_OF] = self.retry_at
             try:
                 number = await checkpoint.begin(provider, model, instance=instance, phase=phase, trace=trace,
                                                 extra=extra, before_insert=guard)

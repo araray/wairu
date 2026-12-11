@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from uuid import UUID
@@ -12,6 +13,7 @@ from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pend
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_attempts import read_fly_attempts
+from wairu.sessions.darwin_retry import REQUEST_PIN, RESEND_OF, RETRY_AUTHORIZATION, SHARED_PROVIDER_RETRY
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
@@ -103,6 +105,9 @@ class DarwinRecording:
         self.extra: dict = {}
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
+        self.provider_request_pins: dict[int, str] = {}
+        self.provider_resends: dict[int, int] = {}
+        self.provider_retry_authorizations: dict[int, dict] = {}
         self.native_effects: dict[str, dict] = {}
         self.shell_exits: dict[str, dict] = {}
         self.tool_lineage = DarwinToolLineage()
@@ -176,6 +181,8 @@ class DarwinRecording:
             editor = interactive and body["version"] in _EDITOR_VERSIONS
             if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
                 raise ValueError("Invalid recorded Darwin editor authority.")
+            if SHARED_PROVIDER_RETRY in body and (not interactive or body[SHARED_PROVIDER_RETRY] is not True):
+                raise ValueError("Invalid recorded Darwin provider recovery authority.")
             terminal_steering = {key for key in ("darwin_owner_steering", "darwin_attached_steering") if key in body}
             steering = body.get("darwin_steering")
             if "darwin_steering" in body and (
@@ -226,6 +233,16 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
+                if RETRY_AUTHORIZATION in body:
+                    attempt = self.unconfirmed_provider_attempt
+                    expected = {"at": sequence - 1, "attempt": attempt, "attempt_at": self.attempt_sequences.get(attempt)}
+                    if (body != {RETRY_AUTHORIZATION: expected} or not self.opening.get(SHARED_PROVIDER_RETRY)
+                            or attempt not in self.provider_request_pins or self.pending_shared_provider_retry):
+                        raise ValueError("Invalid recorded Darwin resend authorization.")
+                    self.provider_retry_authorizations[sequence - 1] = {
+                        "engine": "darwin", "turn_id": self.writer.id, "sequence": sequence, **expected,
+                    }
+                    return
                 if "operator_interrupted" in body:
                     if (self.writer.category != INTERACTIVE_DARWIN_RECORDING
                             or body.keys() != {"operator_interrupted"} or body["operator_interrupted"] is not True):
@@ -241,7 +258,23 @@ class DarwinRecording:
                         self.response_contract.check_repair(body["response_repair"])
                     if "structured_outcome" in body:
                         self.response_contract.check_outcome(body["structured_outcome"])
-                if saved := read_fly_attempts(body, self.writer.workspace, self.session_id):
+                saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
+                if RESEND_OF in body:
+                    original = body[RESEND_OF]
+                    if (type(original) is not int or original != self.unconfirmed_provider_attempt
+                            or original not in self.provider_request_pins or body.get(REQUEST_PIN) != self.provider_request_pins[original]):
+                        raise ValueError("Invalid recorded Darwin resend input fingerprint.")
+                if REQUEST_PIN in body:
+                    pin = body[REQUEST_PIN]
+                    recent = saved["recent"][-1] if saved and saved["recent"] else {}
+                    if (not self.opening.get(SHARED_PROVIDER_RETRY) or recent.get("outcome") != "started"
+                            or not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)
+                            or recent["number"] in self.attempts):
+                        raise ValueError("Invalid recorded Darwin provider input fingerprint.")
+                    self.provider_request_pins[recent["number"]] = pin
+                    if RESEND_OF in body:
+                        self.provider_resends[recent["number"]] = body[RESEND_OF]
+                if saved:
                     for row in saved["recent"]:
                         number = row["number"]
                         self.attempt_sequences.setdefault(number, sequence)
@@ -449,7 +482,6 @@ class DarwinRecording:
         from wairu.sessions.darwin_dialogue import dialogue_metadata
 
         route = FlyDarwinRoute.from_extra(self.opening)
-        latest = self.attempts.get(len(self.attempts))
         effect = self.extra.get("darwin_effect")
         last_shell_exit = next(reversed(self.shell_exits.values()), None)
         verifier = self.extra.get("edit_verdict") or {}
@@ -459,9 +491,8 @@ class DarwinRecording:
             **({"last_operator_interrupt": self.operator_interrupts[-1]} if self.operator_interrupts else {}),
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
-            "pending_provider_at": latest["number"] if latest and latest["outcome"] in (
-                "started", "interrupted", "unconfirmed",
-            ) else None,
+            "pending_provider_at": self.unconfirmed_provider_attempt,
+            **({"shared_provider_retry": receipt} if (receipt := self.pending_shared_provider_retry) else {}),
             "pending_verifier": self.extra.get("pending_verifier", False),
             **({"editor_images": {"count": len(images), "bytes": sum(item["bytes"] for item in images)}}
                if (images := self.opening.get("editor_images")) else {}),
@@ -515,7 +546,20 @@ class DarwinRecording:
             "native_effects_count": len(self.native_effects),
         }
 
-    def assert_can_resume(self, retry_provider_at: int | None):
+    @property
+    def unconfirmed_provider_attempt(self) -> int | None:
+        latest = self.attempts.get(len(self.attempts))
+        return latest["number"] if latest and latest["outcome"] in ("started", "interrupted", "unconfirmed") else None
+
+    @property
+    def pending_shared_provider_retry(self) -> dict | None:
+        if self.pending and self.provider_retry_authorizations:
+            latest = next(reversed(self.provider_retry_authorizations.values()))
+            if latest["attempt"] == self.unconfirmed_provider_attempt:
+                return latest
+        return None
+
+    def check_resume_boundary(self):
         if self.extra.get("session_start") == "started":
             raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
         if self.extra.get("pending_verifier"):
@@ -523,15 +567,17 @@ class DarwinRecording:
         if hook := self.extra.get("pending_tool_hook"):
             raise ValueError(f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects.")
         latest = self.attempts.get(len(self.attempts))
-        pending = latest if latest and latest.get("outcome") in ("started", "interrupted", "unconfirmed") else None
         if (latest and latest.get("phase") == "response_repair" and latest.get("outcome") == "failed"
                 and self.extra.get("response_repair") and not self.extra.get("structured_outcome")):
             raise ValueError("The recorded Darwin response correction failed. Inspect its provider attempt before starting a new turn.")
-        if pending is not None and retry_provider_at != pending["number"]:
+    def assert_can_resume(self, retry_provider_at: int | None):
+        self.check_resume_boundary()
+        pending = self.unconfirmed_provider_attempt
+        if pending is not None and retry_provider_at != pending:
             resume = ("/resume-turn" if self.writer.category == INTERACTIVE_DARWIN_RECORDING
                       else f"--resume-turn {self.writer.id}")
-            raise ValueError(f"Darwin model attempt {pending['number']} is unconfirmed. "
-                             f"Use {resume} --retry-provider-at {pending['number']} to continue.")
+            raise ValueError(f"Darwin model attempt {pending} is unconfirmed. "
+                             f"Use {resume} --retry-provider-at {pending} to continue.")
         if retry_provider_at is not None and pending is None:
             raise ValueError("No unconfirmed Darwin model attempt matches --retry-provider-at.")
         self.retry_provider_at = retry_provider_at

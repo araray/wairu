@@ -621,12 +621,23 @@ class HostService:
                 from wairu.sessions.turn_recovery import read_turn_recovery
 
                 turn = _stream_id(params["turn_id"], "turn_id")
+                if self._is_interactive_darwin(turn):
+                    from wairu.sessions.darwin_retry import inspect_darwin_provider_retry
+
+                    return inspect_darwin_provider_retry(self.journal, self.workspace, turn)
                 parent = self._scope("coding", turn)["parent"]
                 return read_turn_recovery(self.journal, self.workspace, turn, parent=parent)
             case "turn.provider_retry.authorize":
                 require_fields(params, ("turn_id", "at"), optional=("http_read_timeout",))
                 at = _number(params["at"], "at", 1)
-                turn = self._turn(params["turn_id"])
+                turn_id = _stream_id(params["turn_id"], "turn_id")
+                if self._is_interactive_darwin(turn_id):
+                    from wairu.sessions.darwin_retry import authorize_darwin_provider_retry
+
+                    if "http_read_timeout" in params:
+                        raise HostError("invalid_params", "A Darwin resend uses the saved provider configuration")
+                    return authorize_darwin_provider_retry(self.journal, self.workspace, turn_id, at)
+                turn = self._turn(turn_id)
                 if "http_read_timeout" in params:
                     from wairu.sessions.turn_recovery import authorize_retry_read_timeout
 
@@ -1101,6 +1112,11 @@ class HostService:
     def _scope(self, category, stream):
         with self.journal.transaction() as db:
             return self._scope_in(db, category, stream)
+
+    def _is_interactive_darwin(self, turn):
+        with self.journal.transaction() as db:
+            return db.execute("SELECT 1 FROM streams WHERE workspace=? AND category='darwin-interactive' AND id=?",
+                              (self.workspace, turn)).fetchone() is not None
 
     def _swarm_board(self, action, params):
         from wairu.sessions.swarm_task_proposals import decide_proposal, list_proposals, read_proposal

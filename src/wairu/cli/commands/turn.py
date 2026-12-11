@@ -305,14 +305,22 @@ def turn_diff(
 @app.command("recovery")
 def turn_recovery(turn_id: str, json_output: bool = typer.Option(False, "--json")) -> None:
     """Inspect the next recorded boundary, incomplete work, and spending holds."""
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
+    from wairu.sessions.darwin_retry import format_darwin_provider_retry, inspect_darwin_provider_retry
     from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recovery
 
     try:
-        snapshot = read_turn_recovery(default_journal(), str(Path.cwd().resolve()), UUID(turn_id).hex)
+        journal, workspace, turn = default_journal(), str(Path.cwd().resolve()), UUID(turn_id).hex
+        darwin = find_darwin_recording(turn, include_interactive=True, journal=journal, workspace=workspace)
+        if darwin and darwin.writer.category == INTERACTIVE_DARWIN_RECORDING:
+            snapshot = inspect_darwin_provider_retry(journal, workspace, turn)
+            detail = format_darwin_provider_retry(snapshot, can_authorize=True, surface="cli")
+        else:
+            snapshot = read_turn_recovery(journal, workspace, turn)
+            detail = format_turn_recovery(snapshot, surface="cli", can_authorize=True) if not json_output else ""
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(snapshot, ensure_ascii=False) if json_output
-               else format_turn_recovery(snapshot, surface="cli", can_authorize=True))
+    typer.echo(json.dumps(snapshot, ensure_ascii=False) if json_output else detail)
 
 
 @app.command("usage")
@@ -626,9 +634,16 @@ def retry_provider(
     at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from turn show."),
 ) -> None:
     """Authorize a resend with a pinned input if the attempt has no recoverable reply."""
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
+    from wairu.sessions.darwin_retry import authorize_darwin_provider_retry
+
     try:
-        turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
-        result = turn.authorize_provider_retry(at)
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        darwin = find_darwin_recording(turn_id, include_interactive=True, journal=journal, workspace=workspace)
+        if darwin and darwin.writer.category == INTERACTIVE_DARWIN_RECORDING:
+            result = authorize_darwin_provider_retry(journal, workspace, darwin.writer.id, at)
+        else:
+            result = CodingReceipts(journal, workspace, turn_id).authorize_provider_retry(at)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result))

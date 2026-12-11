@@ -645,8 +645,12 @@ class TurnRecovery:
                 if status.get("skippable_post_tool_hook"):
                     lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
             elif number := status["pending_provider_at"]:
-                lines.append(f"Model attempt {number} is unconfirmed. Use /resume-turn --retry-provider-at {number} "
-                             "to authorize another request.")
+                if saved := status.get("shared_provider_retry"):
+                    lines.append(f"Model attempt {number} is unconfirmed. Resend authorized at journal #{saved['sequence']}. "
+                                 "Use /resume-turn to rebuild and verify the request.")
+                else:
+                    lines.append(f"Model attempt {number} is unconfirmed. Use /resume-turn --retry-provider-at {number} "
+                                 "to authorize another request.")
             else:
                 lines.append("Use /resume-turn to continue with the saved route and remaining limits.")
             lines.append(f"Use /recovery abandon {turn.cursor} to release the conversation.")

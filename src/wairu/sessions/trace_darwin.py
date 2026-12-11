@@ -17,6 +17,8 @@ BREAKER_LABELS = {
     "manual_stop": "Stopped manually",
 }
 HOST_STOP_MESSAGES = {
+    "provider_resend_changed": "The rebuilt Darwin request differs from the reviewed attempt.",
+    "provider_resend_failed": "The authorized Darwin resend failed. Inspect the recorded attempt.",
     "approval_changed": "The saved Darwin approval could not be reopened.",
     "deadline": "Darwin reached its cycle deadline.",
     "image_unavailable": "Darwin could not deliver the required image. Select a direct model with known vision support.",

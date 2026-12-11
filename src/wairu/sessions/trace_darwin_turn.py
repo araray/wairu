@@ -8,6 +8,7 @@ from wairu.sessions.darwin_recording import (
     INTERACTIVE_DARWIN_RECORDING,
     DarwinRecording,
 )
+from wairu.sessions.darwin_retry import RETRY_AUTHORIZED_EVENT
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.tool_outcomes import shell_exit_label
 
@@ -40,6 +41,7 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
         entry = {
             "sequence": recording.attempt_sequences[number], "kind": "attempt.started",
             "attempt": number, "outcome": receipt["outcome"],
+            **({"resend_of": original} if (original := recording.provider_resends.get(number)) else {}),
             **({"phase": receipt["phase"], "model_call": number} if "phase" in receipt else {}),
         }
         if link := receipt.get("trace"):
@@ -60,6 +62,9 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
         lineage = recording.tool_lineage.coordinates(recording.tool_lineage.effects.get(skipped["effect"]))
         events.append({"kind": DARWIN_HOOK_SKIPPED, **skipped, **lineage})
     events.extend({"kind": DARWIN_OPERATOR_INTERRUPTED, "sequence": sequence} for sequence in recording.operator_interrupts)
+    events.extend({"kind": RETRY_AUTHORIZED_EVENT, "sequence": row["sequence"], "attempt": row["attempt"],
+                   "attempt_at": row["attempt_at"], "reviewed_at": row["at"]}
+                  for row in recording.provider_retry_authorizations.values())
     if recording.completed is not None:
         events.append({"sequence": recording.writer.tail, "kind": "turn.closed"})
 

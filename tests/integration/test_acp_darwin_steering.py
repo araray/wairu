@@ -24,7 +24,8 @@ _NOTICE = "wairu.dev/darwinActivity"
 _STEER = "wairu.dev/darwinSteer"
 
 
-async def test_acp_darwin_preserves_attempt_guidance_and_later_steering(tmp_path):
+@pytest.mark.parametrize("shared_retry", [False, True], ids=["editor-resend", "companion-resend"])
+async def test_acp_darwin_preserves_attempt_guidance_and_later_steering(tmp_path, shared_retry):
     workspace = tmp_path / "project"
     workspace.mkdir()
     target = workspace / "answer.py"
@@ -78,6 +79,9 @@ async def test_acp_darwin_preserves_attempt_guidance_and_later_steering(tmp_path
     script.answer = answer
     with replacement.serve(script) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        if shared_retry:
+            with profile.open("a") as config:
+                config.write("repl_shared_provider_retry = true\n")
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         launcher = str(Path(sys.executable).with_name("wairu"))
@@ -139,10 +143,20 @@ async def test_acp_darwin_preserves_attempt_guidance_and_later_steering(tmp_path
                     queued = await companion.steer_turn(turn, commands[1], at=status["through_seq"], text=notes[1])
                     assert queued["state"] == "queued" and queued["position"] == 2
                     assert await companion.turn_steering(turn, commands[0]) == admitted
-                with pytest.raises(acp.RequestError):
-                    await _prompt(connection, session, "/resume")
+                    with pytest.raises(acp.RequestError):
+                        await _prompt(connection, session, "/resume")
+                    if shared_retry:
+                        review = await companion.provider_recovery(turn)
+                        authorization = await companion.authorize_provider_retry(turn, at=review["retry_at"])
+                        assert authorization["attempt"] == 2
+                        reviewed = await _prompt(connection, session, "/recovery")
+                        assert reviewed.field_meta["wairu.dev/darwinRecovery"]["shared_provider_retry"] == authorization
+                    else:
+                        review = await companion.provider_recovery(turn)
+                        assert review["shared_retry"] is False and review["retry_at"] is None
                 assert len(requests) == 2
-                work = asyncio.create_task(_prompt(connection, session, f"/retry-provider {turn} 2", timeout=70))
+                command = "/resume" if shared_retry else f"/retry-provider {turn} 2"
+                work = asyncio.create_task(_prompt(connection, session, command, timeout=70))
                 try:
                     await asyncio.wait_for(recovered.patch_ready.wait(), 35)
                     assert target.read_text() == "value = 1\n" and len(recovered.permissions) == 1

@@ -1137,7 +1137,7 @@ class HostClient:
         return page
 
     async def provider_recovery(self, turn_id: str) -> dict[str, Any]:
-        """Inspect the reviewed cursor and unsettled attempt for a recorded turn."""
+        """Inspect the reviewed cursor and unsettled attempt for a recorded Lite or Darwin turn."""
         return await self.call("turn.provider_retry.inspect", turn_id=turn_id)
 
     async def authorize_provider_retry(

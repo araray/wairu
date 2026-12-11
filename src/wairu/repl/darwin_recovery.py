@@ -35,6 +35,7 @@ from wairu.sessions.darwin_recording import (
     snapshot_limits,
 )
 from wairu.sessions.darwin_response import INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
+from wairu.sessions.darwin_retry import SHARED_PROVIDER_RETRY
 from wairu.sessions.darwin_shared_review import DEFAULT_REVIEW_BYTES
 from wairu.sessions.darwin_stream import (
     DARWIN_INTERRUPTED_MESSAGE,
@@ -315,6 +316,9 @@ async def start_recorded_darwin(
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
             raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
         steering = _steering_admission(cfg, session._ui, editor=editor)
+        shared_provider_retry = cfg.get("repl_shared_provider_retry", False)
+        if type(shared_provider_retry) is not bool:
+            raise ValueError("[wairu.darwin].repl_shared_provider_retry must be a boolean.")
         opening = {
             "prompt": prompt, "context": context, "authority": _authority(session),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
@@ -329,6 +333,7 @@ async def start_recorded_darwin(
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
             **({"editor_buffer_guard": True} if editor else {}),
             **steering,
+            **({SHARED_PROVIDER_RETRY: True} if shared_provider_retry else {}),
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
             **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
             **({"editor_handoff": handoff} if handoff else {}),
@@ -372,6 +377,8 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
             raise ValueError("The recorded turn changed. Refresh /recovery before continuing.")
         if latest.abandoned:
             raise ValueError("This recorded Darwin turn was abandoned.")
+        if retry_provider_at is None and (authorization := latest.pending_shared_provider_retry):
+            retry_provider_at = authorization["attempt"]
         if retry_provider_at is not None or latest.completed is None:
             latest.assert_can_resume(retry_provider_at)
         if latest.completed is not None:
@@ -551,7 +558,7 @@ async def _drive(session, manager, recording, route, check) -> str:
         message = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
         if result.breaker_reason:
             message += f"\n{BREAKER_LABELS[result.breaker_reason]}."
-        if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed", "steering_changed",
+        if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed", "steering_changed", "provider_resend_changed",
                       "attempt_checkpoint_failed") and result.error:
             message += f"\n{result.error}"
         if result.provider_failure:

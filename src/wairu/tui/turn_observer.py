@@ -27,6 +27,7 @@ from wairu.host.protocol import INTERACTION_DENIAL_REASON, TRANSCRIPT_WINDOW_LIM
 from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.conversation_goals import format_conversation_goal, format_upcoming_goals, parse_upcoming_goal
 from wairu.sessions.darwin_activity import format_darwin_receipt
+from wairu.sessions.darwin_retry import format_darwin_provider_retry
 from wairu.sessions.goal_run_requests import format_goal_run_request, parse_goal_run_control
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.provider_replay import parse_retry_read_timeout
@@ -60,6 +61,7 @@ _APPROVAL_BYTES = 128 * 1024
 _BACKGROUND_PAGE_SIZE = 8
 _PAUSE_REPLY_UNAVAILABLE = "Pause reply unavailable. Retry /pause after reconnecting"
 _STEER_REPLY_UNAVAILABLE = "Steering reply unavailable. Retry the unchanged correction after reconnecting"
+_RESEND_REPLY_UNAVAILABLE = "Reply unavailable. Repeat the same /retry-provider command after reconnecting"
 
 
 def _question_method(question, action):
@@ -123,6 +125,7 @@ class TurnObserver:
         self.unconfirmed_steer = None
         self.darwin_steering_at = None
         self.provider_retry_review = None
+        self.provider_retry_unconfirmed = False
         self.archive_review = None
         self.question = None
         self.question_notice = None
@@ -451,6 +454,8 @@ class TurnObserver:
                     self.status.set_text(_PAUSE_REPLY_UNAVAILABLE)
                 elif self.unconfirmed_steer is not None:
                     self.status.set_text(_STEER_REPLY_UNAVAILABLE)
+                elif self.provider_retry_unconfirmed:
+                    self.status.set_text(_RESEND_REPLY_UNAVAILABLE)
                 else:
                     self.status.set_text(f"Shared host unavailable · {exc}")
                 await asyncio.sleep(0.5)
@@ -492,6 +497,8 @@ class TurnObserver:
             hint = "/notices · Ctrl+Q"
         if self.darwin_transcript:
             hint = f"/history · /text SEQUENCE · {hint}"
+        if client.hello.get("darwin_provider_retry") == 1:
+            hint = hint.replace("Ctrl+Q", "/recovery · Ctrl+Q")
         self.help.set_text(hint)
         while True:
             dialogue = {}
@@ -525,7 +532,11 @@ class TurnObserver:
                     status += " · review in the owning terminal"
                 if status != previous_status and not self.action:
                     message = self.approval_message or status
-                    self.status.set_text(_STEER_REPLY_UNAVAILABLE if self.unconfirmed_steer else message)
+                    if self.unconfirmed_steer:
+                        message = _STEER_REPLY_UNAVAILABLE
+                    elif self.provider_retry_unconfirmed:
+                        message = _RESEND_REPLY_UNAVAILABLE
+                    self.status.set_text(message)
                     previous_status = status
                 await self._refresh_steering(client)
                 await asyncio.sleep(0.5)
@@ -584,7 +595,7 @@ class TurnObserver:
                     raise ValueError("Notification history unavailable")
             elif command == "/theme":
                 await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
-            elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer") and not (
+            elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer", "/recovery", "/retry-provider") and not (
                 self.darwin_transcript and command in ("/history", "/text")
             ):
                 extra = ", /history, /text SEQUENCE" if self.darwin_transcript else ""
@@ -1147,8 +1158,9 @@ class TurnObserver:
         self._show_steering(receipt)
 
     async def _review_provider_recovery(self):
-        self.provider_retry_review = None
         client = self._connected("turn.provider_retry.inspect")
+        if self.darwin and client.hello.get("darwin_provider_retry") != 1:
+            raise ValueError("This host does not offer Darwin provider recovery")
         turn_id = self.turn_id
         if self.conversation:
             target = await client.cancellation_target(self.turn_id, conversation=True)
@@ -1157,16 +1169,21 @@ class TurnObserver:
                 review = await client.inspect_archive(self.turn_id, conversation=True)
                 turn_id = review["turn_id"] if review else None
         snapshot = await client.provider_recovery(turn_id) if turn_id else None
+        self.provider_retry_review = None
+        self.provider_retry_unconfirmed = False
         if not snapshot:
             self.status.set_text("No pending recorded turn in this conversation")
             return
         can_authorize = "turn.provider_retry.authorize" in client.hello["capabilities"]
-        if can_authorize:
+        if self.darwin:
+            plain_at, timeout_at = snapshot["retry_at"], None
+            detail = format_darwin_provider_retry(snapshot, can_authorize=can_authorize)
+        else:
             plain_at = resend_cursor(snapshot)
             timeout_at = retry_timeout_cursor(snapshot, require_verified_route=False)
-            if plain_at is not None or timeout_at is not None:
-                self.provider_retry_review = (turn_id, plain_at, timeout_at)
-        detail = format_turn_recovery(snapshot, surface="observer", can_authorize=can_authorize)
+            detail = format_turn_recovery(snapshot, surface="observer", can_authorize=can_authorize)
+        if can_authorize and (plain_at is not None or timeout_at is not None):
+            self.provider_retry_review = (turn_id, plain_at, timeout_at)
         self.model.append_block(TranscriptRole.SYSTEM, detail, int(datetime.now().timestamp() * 1000))
 
     async def _authorize_provider_retry(self, at, *, http_read_timeout=None):
@@ -1179,7 +1196,12 @@ class TurnObserver:
             async with attach_host(self.endpoint, workspace=self.workspace) as control:
                 receipt = await control.authorize_provider_retry(turn_id, at=at, http_read_timeout=http_read_timeout)
         except OSError as exc:
-            raise ValueError("Reply unavailable. Repeat the same /retry-provider command after reconnecting") from exc
+            self.provider_retry_unconfirmed = True
+            raise ValueError(_RESEND_REPLY_UNAVAILABLE) from exc
+        except HostError:
+            self.provider_retry_unconfirmed = False
+            raise
+        self.provider_retry_unconfirmed = False
         timeout = receipt.get("http_read_timeout")
         limit = f" · {timeout}s read timeout" if timeout is not None else ""
         self.status.set_text(f"Resend authorized · journal #{receipt['sequence']}{limit} · resume from the owner client")

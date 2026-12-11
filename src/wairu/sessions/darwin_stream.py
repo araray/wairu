@@ -286,6 +286,7 @@ class _MeteredDarwinProvider:
             wire_kwargs = {**kwargs, **(options() if callable(options) else {}), "stream": True}
         self._usage.admit_model_attempt()
         checkpoint = self._usage.fly_attempts
+        exact_resend = steering is not None and steering.matching_resend_pending
         number = None
         if checkpoint is not None:
             trace = self._usage.trace
@@ -319,6 +320,8 @@ class _MeteredDarwinProvider:
             return response
         except BaseException as exc:
             failure = exc
+            if exact_resend and isinstance(exc, Exception):
+                raise DarwinStop("provider_resend_failed") from exc
             raise
         finally:
             try:

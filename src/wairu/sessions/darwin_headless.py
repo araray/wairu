@@ -448,7 +448,9 @@ async def run_headless_darwin_turn(
         if observe_resume is not None and (act_resume is not None or decision_resume is not None):
             raise ValueError("Conflicting saved Darwin continuation boundaries.")
         attempts = recording.model_attempts()
-        if recording.opening.get("darwin_steering") == 1:
+        from wairu.sessions.darwin_retry import SHARED_PROVIDER_RETRY
+
+        if recording.opening.get("darwin_steering") == 1 or recording.opening.get(SHARED_PROVIDER_RETRY):
             from wairu.sessions.darwin_steering import DarwinSteering
 
             steering = DarwinSteering(recording)

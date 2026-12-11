@@ -3,6 +3,7 @@
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
 from wairu.sessions.darwin_effects import EDITOR_IDEMPOTENT_TOOL
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
+from wairu.sessions.darwin_retry import RETRY_AUTHORIZATION, RETRY_AUTHORIZED_EVENT
 from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED, DARWIN_OPERATOR_INTERRUPTED
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_steering import STEERING_BINDING
@@ -85,12 +86,15 @@ class DarwinWatch:
             yield {
                 "type": "darwin.model_started" if attempt["outcome"] == "started" else "darwin.model_settled",
                 "model_call": number, "attempt_at": self.recording.attempt_sequences[number],
+                **({"resend_of": original} if (original := self.recording.provider_resends.get(number)) else {}),
                 **({"steering_count": len(binding["commands"])} if (binding := body.get(STEERING_BINDING))
                    and binding["attempt"] == number and binding["commands"] else {}),
                 **{field: attempt[field] for field in fields if field in attempt},
             }
 
     def _boundaries(self, body, previous):
+        if retry := body.get(RETRY_AUTHORIZATION):
+            yield {"type": RETRY_AUTHORIZED_EVENT, "model_call": retry["attempt"], "attempt_at": retry["attempt_at"]}
         if body.get("operator_interrupted") is True:
             yield {"type": DARWIN_OPERATOR_INTERRUPTED}
         if (tool := body.get(EDITOR_IDEMPOTENT_TOOL)) and self.recording.opening.get("editor_buffer_guard"):
@@ -168,6 +172,8 @@ def format_darwin_receipt(record):
         parts = [f"#{record['sequence']} {event['type'].removeprefix('darwin.').replace('_', ' ')}"]
         if "model_call" in event:
             parts.append(f"call {event['model_call']}")
+        if "resend_of" in event:
+            parts.append(f"resends call {event['resend_of']}")
         parts.extend(str(event[key]) for key in ("phase", "tool", "state", "outcome") if key in event)
         if event["type"] in ("darwin.read_observation_ready", "darwin.read_observation_committed"):
             parts.extend((f"iteration {event['iteration']}", f"{event['bytes']} bytes"))
