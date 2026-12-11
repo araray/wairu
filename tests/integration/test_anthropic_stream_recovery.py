@@ -596,7 +596,7 @@ async def test_rejected_signed_calls_stay_out_of_the_next_request(tmp_path, stre
 @pytest.mark.parametrize(("transport", "statuses"), [
     ("httpx", (200,)), ("httpx", (400,)), ("sdk", (200,)), ("sdk", (400,)), ("sdk", (503, 200)), ("sdk", (429, 200)),
 ])
-async def test_buffered_messages_trace_records_status_and_separate_sdk_retries(tmp_path, transport, statuses):
+async def test_buffered_messages_trace_records_status_and_provider_retries(tmp_path, transport, statuses):
     pytest.importorskip("anthropic")
     from llmcore.exceptions import ProviderError
 
@@ -626,30 +626,41 @@ async def test_buffered_messages_trace_records_status_and_separate_sdk_retries(t
             await backend.close()
 
     assert not script.failures and [item["path"] for item in script.requests] == ["/v1/messages"] * len(statuses)
-    [attempt] = inspect_trace(capture)["provider_attempts"]
-    assert attempt["outcome"] == ("failed" if statuses[-1] == 400 else "returned")
-    exchanges = attempt["http"]["exchanges"]
-    assert [row["response"]["status_code"] for row in exchanges] == list(statuses)
-    for row, status in zip(exchanges, statuses, strict=True):
+    attempts = inspect_trace(capture)["provider_attempts"]
+    assert [attempt["outcome"] for attempt in attempts] == [
+        "failed" if status >= 400 else "returned" for status in statuses
+    ]
+    exchanges = []
+    for attempt, status in zip(attempts, statuses, strict=True):
+        [row] = attempt["http"]["exchanges"]
+        exchanges.append(row)
         expected = json.dumps({"error": failure}) if status >= 400 else buffered_completion({}, answer)[1]
         assert row["request"]["endpoint"] == "messages"
         assert row["request"]["state"] == "buffered" and row["request"]["byte_count"] > 0
+        assert row["response"]["status_code"] == status
         assert row["response"]["state"] == "eof" and row["response"]["byte_count"] == len(expected.encode())
     if len(exchanges) > 1:
         first, second = exchanges
         assert first["request"]["fingerprint"] == second["request"]["fingerprint"]
         portable = tmp_path / "shareable.jsonl"
         export_shareable_trace(capture, portable)
-        where = ["http-rate-limits" if statuses[0] == 429 else "exchange-status>=500", "outcome=returned"]
+        first_status = f"exchange-status={statuses[0]}"
+        where = [first_status, "outcome=failed"]
         report = find_trace_attempts([capture, portable], where)
         assert report["matched"] == 2 and report["undetermined"] == 0
+        assert [row["attempt"] for row in report["matches"]] == [1, 1]
         assert [row["matching_exchanges"] for row in report["matches"]] == [[1], [1]]
         assert [row["fields"]["exchange-status"]["value"] for row in report["matches"]] == [[
-            {"exchange": 1, "value": statuses[0]}, {"exchange": 2, "value": 200},
+            {"exchange": 1, "value": statuses[0]},
         ]] * 2
+        returned = find_trace_attempts([capture, portable], ["exchange-status=200", "outcome=returned"])
+        assert [row["attempt"] for row in returned["matches"]] == [2, 2]
+        assert find_trace_attempts([capture, portable], [first_status, "outcome=returned"])["matched"] == 0
+        if statuses[0] == 429:
+            assert find_trace_attempts([capture, portable], ["http-rate-limits", "outcome=failed"])["matched"] == 2
         constrained = find_trace_attempts([capture, portable], [*where, "request-bytes>0"])
         assert constrained["matched"] == 1 and constrained["undetermined"] == 1
-        assert constrained["coverage"]["request-bytes"] == {"observed": 1, "redacted": 1}
+        assert constrained["coverage"]["request-bytes"] == {"observed": 2, "redacted": 2}
         assert first["response"]["fingerprint"] != second["response"]["fingerprint"]
     raw = capture.read_bytes()
     assert all(value not in raw for value in (replacement.KEY.encode(), answer.encode(), b"fixture-private-error-detail"))
