@@ -164,6 +164,10 @@ class MCPCallUnconfirmed(RuntimeError):
     """No conclusive reply arrived for an MCP call that may have reached the server."""
 
 
+class MCPToolUnavailable(LookupError):
+    """The bound MCP tool failed a local availability check before dispatch."""
+
+
 def _load_sdk(transport: str = "stdio") -> SimpleNamespace | None:
     """Import the ``mcp`` SDK lazily for the given transport.
 
@@ -821,7 +825,7 @@ class MCPToolSource:
             if progress is not None:
                 progress.close()
         if value is None:
-            raise LookupError(
+            raise MCPToolUnavailable(
                 f"MCP server {self._server.name!r} is unavailable or reconnected. "
                 f"Start a new turn to call {tool_name!r}."
             )
@@ -1070,9 +1074,11 @@ class MCPToolSource:
         catalog = await self._refresh_catalog()
         tool = catalog.get(tool_name)
         if contract is not None and (tool is None or tool.contract != contract):
-            raise LookupError(f"MCP tool {tool_name!r} changed or is unavailable. Start a new turn to refresh its definition.")
+            raise MCPToolUnavailable(
+                f"MCP tool {tool_name!r} changed or is unavailable. Start a new turn to refresh its definition."
+            )
         if tool is None:
-            raise LookupError(f"Tool {tool_name!r} not found on MCP server {self._server.name!r}")
+            raise MCPToolUnavailable(f"Tool {tool_name!r} not found on MCP server {self._server.name!r}")
         return tool
 
     async def require_current(self, definition: ToolDefinition) -> None:
@@ -1081,7 +1087,7 @@ class MCPToolSource:
         tool = await self._run_on_worker(lambda: self._resolve_current(definition.name, contract),
                                          epoch=getattr(definition.handler, "mcp_epoch", None))
         if tool is None:
-            raise LookupError(f"MCP server {self._server.name!r} is unavailable or reconnected. Start a new turn.")
+            raise MCPToolUnavailable(f"MCP server {self._server.name!r} is unavailable or reconnected. Start a new turn.")
 
     async def _invoke_current(self, tool_name, arguments, contract, progress=None):
         tool = await self._resolve_current(tool_name, contract)

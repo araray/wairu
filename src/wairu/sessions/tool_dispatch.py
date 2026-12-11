@@ -71,7 +71,7 @@ from wairu.credentials import DetachedReviewCredentialsError
 from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL, LocalCouncilConsult
 from wairu.sessions.private_council import council_effect, recorded_council_result
 from wairu.plugins.line_reader import compact_line_page
-from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
+from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, MCPToolUnavailable, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import (
     PatchAnchorMismatch, PatchRevisionRequired, PatchSourceRevisions, guard_directory_retry, observe_write_images,
@@ -2019,6 +2019,8 @@ async def _run_tool_invocation(
             return {"success": True, "result": await invoke()}
         except RecordedOutputUnavailable:
             return tool_failure("unavailable", "Stored tool output is unavailable")
+        except MCPToolUnavailable as exc:
+            return tool_failure("unavailable", str(exc))
         except MCPCallUnconfirmed as exc:
             return tool_failure("outcome_unknown", str(exc))
 
@@ -7902,7 +7904,7 @@ class ToolDispatcher:
             if isinstance(tool_source, MCPToolSource):
                 try:
                     await tool_source.require_current(tool_def)
-                except LookupError as exc:
+                except MCPToolUnavailable as exc:
                     if recorder:
                         recorder.tool_event("call.blocked", ref)
                     await self._emit_tool_activity(call["name"], call["arguments"], "error")

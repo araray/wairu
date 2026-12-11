@@ -595,7 +595,9 @@ main()
             dispatcher = ToolDispatcher(first, "sid", sources=[source], approval_callback=approve)
             before = await dispatcher.run_turn("Record the message", "SYS")
             assert before.response_text == "final answer"
+            assert before.tools_executed[0]["error_code"] == "unavailable"
             assert "changed or is unavailable" in before.tools_executed[0]["error"]
+            assert "Start a new turn" in before.tools_executed[0]["error"]
             assert [json.loads(line) for line in calls.read_text().splitlines()] == [["advance", {}]]
             assert {tool.name for tool in first.chat_calls[0]["tools"]} == {"dynamic__advance", "dynamic__record_message"}
 
