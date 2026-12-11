@@ -14359,6 +14359,16 @@ saved fingerprint before sending it. The resend uses the saved provider settings
 and remaining attempt allowance. You can also inspect and authorize it locally
 with `wairu turn recovery TURN_ID` and `wairu turn retry-provider TURN_ID --at CURSOR`.
 
+To pause a recorded Darwin turn from a writable companion, set
+`[wairu.darwin].repl_shared_pause = true` before opening the turn.
+Attach to its full ID and use **Ctrl+C** or `/pause`. The request uses the
+current journal position and preserves the turn, including any pending review
+or unconfirmed effect. If the reply is lost, reconnect and repeat `/pause`
+to check its receipt. Resume from the original owner. An unconfirmed model
+attempt still requires its own resend authorization. The optional
+`repl_pause_poll_seconds` setting controls how often the owner checks for
+the request. Its default is 0.15 seconds.
+
 Use `/archive-review` to inspect an interrupted turn and `/archive CURSOR`
 to continue from its verified pre-turn messages. Launch the writable companion
 host with the original Wairu profile, for example

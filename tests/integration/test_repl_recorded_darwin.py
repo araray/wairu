@@ -1910,7 +1910,7 @@ main()
 
 
 @pytest.mark.parametrize("boundary", [
-    "provider-response", "waiting", "operator-waiting", "denied", "directory-changed", "admitted", "operator-admitted",
+    "provider-response", "waiting", "operator-waiting", "denied", "directory-changed", "admitted", "operator-admitted", "companion-admitted",
     "settled", "settled-success", "filtered-exit",
     "settled-post-hook", "settled-compiler", "live-compiler", "settled-compiler-tail",
 ])
@@ -1922,8 +1922,9 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
-    operator_stop = boundary.startswith("operator-")
-    boundary = boundary.removeprefix("operator-")
+    companion_pause = boundary.startswith("companion-")
+    operator_stop = companion_pause or boundary.startswith("operator-")
+    boundary = boundary.removeprefix("operator-").removeprefix("companion-")
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     barrier, ledger, guard_log = (tmp_path / name for name in ("cut", "runs", "guards"))
@@ -2068,6 +2069,7 @@ main()
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+                           + ("repl_shared_pause = true\n" if companion_pause else "")
                            + ("repl_diagnostic_context_lines = 1\n" if compiler else "")
                            + ("repl_diagnostic_prefix_bytes = 2048\n" if compiler_tail else "")
                            + "\n[wairu.hooks]\npre_tool = "
@@ -2124,10 +2126,17 @@ main()
             assert ledger.exists() == (boundary == "admitted" or saved_exit)
             assert guard_log.exists() == (boundary != "provider-response")
             if operator_stop:
-                peer.send(b"/cancel\r" if boundary == "waiting" else b"\x03")
-                peer.terminal(b"The turn is saved. Use /recovery")
+                if companion_pause:
+                    live = _recorded_darwin_status(workspace, env, profile)
+                    queued = invoke(workspace, env, profile, "turn", "pause", live["turn_id"], "--at", str(live["through_seq"]))
+                    assert json.loads(queued.stdout)["state"] in {"queued", "paused"}
+                    peer.terminal(b"Darwin turn paused. Use /recovery")
+                else:
+                    peer.send(b"/cancel\r" if boundary == "waiting" else b"\x03")
+                    peer.terminal(b"The turn is saved. Use /recovery")
                 stopped = _recorded_darwin_status(workspace, env, profile)
-                assert stopped["state"] == "open" and stopped["last_operator_interrupt"] == stopped["through_seq"]
+                interrupt_at = stopped["paused"]["sequence"] if companion_pause else stopped["last_operator_interrupt"]
+                assert stopped["state"] == "open" and interrupt_at == stopped["through_seq"]
                 assert stopped["pending_provider_at"] is None
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=12) == 0

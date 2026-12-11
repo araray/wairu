@@ -17,6 +17,7 @@ BREAKER_LABELS = {
     "manual_stop": "Stopped manually",
 }
 HOST_STOP_MESSAGES = {
+    "operator_pause": "Darwin paused at the operator's request.",
     "provider_resend_changed": "The rebuilt Darwin request differs from the reviewed attempt.",
     "provider_resend_failed": "The authorized Darwin resend failed. Inspect the recorded attempt.",
     "approval_changed": "The saved Darwin approval could not be reopened.",

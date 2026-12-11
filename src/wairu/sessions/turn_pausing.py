@@ -1,4 +1,4 @@
-"""Request a cooperative stop at the next admission boundary of a headless turn."""
+"""Request a pause at an exact recorded turn boundary."""
 
 import asyncio
 
@@ -7,6 +7,12 @@ from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, cancellation_
 
 EXIT_HEADLESS_PAUSED = 10
 PAUSE_FENCED = PROTECTED_ADMISSIONS - {"attempt.owner_retry"}
+SHARED_DARWIN_PAUSE = "darwin_shared_pause"
+DARWIN_PAUSED = "darwin_paused"
+DARWIN_RESUMED = "darwin_resumed"
+DARWIN_PAUSED_EVENT = "darwin.paused"
+DARWIN_RESUMED_EVENT = "darwin.resumed"
+DARWIN_PAUSE_FENCE = "A Darwin pause is queued for this turn"
 
 
 class HeadlessPauseQueued(JournalConflict):
@@ -39,7 +45,8 @@ def _record(db, workspace, turn_id, *, command_id=None, pending=False):
 
 
 def _terminal(db, turn_id):
-    return db.execute("SELECT 1 FROM events WHERE stream=? AND kind IN ('turn.closed','turn.cancelled') LIMIT 1",
+    return db.execute("SELECT 1 FROM events WHERE stream=? AND kind IN "
+                      "('turn.closed','turn.cancelled','darwin.completed','darwin.abandoned') LIMIT 1",
                       (turn_id,)).fetchone()
 
 
@@ -71,9 +78,11 @@ def require_effect_continuation(turn):
 
 def _scope(db, workspace, turn_id):
     return db.execute("""
-        SELECT s.tail FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-        WHERE s.workspace=? AND s.id=? AND s.category='coding' AND s.parent=''
-        AND e.kind='turn.opened' AND json_type(e.body,'$.headless_pause')='true'
+        SELECT s.tail,s.category,s.parent FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.workspace=? AND s.id=? AND (
+            (s.category='coding' AND s.parent='' AND e.kind='turn.opened' AND json_type(e.body,'$.headless_pause')='true')
+            OR (s.category='darwin-interactive' AND e.kind='darwin.opened' AND json_type(e.body,'$.darwin_shared_pause')='true')
+        )
     """, (workspace, turn_id)).fetchone()
 
 
@@ -85,11 +94,29 @@ def pause_target(db, workspace, turn_id):
     return {"turn_id": turn_id, "at": scope["tail"], "state": pending["state"] if pending else "ready"}
 
 
-def _queue(journal, workspace, turn_id, command_id, at):
+def _install_darwin_pause_fence(db):
+    db.execute(f"""
+        CREATE TRIGGER IF NOT EXISTS protect_darwin_pause BEFORE INSERT ON events
+        WHEN (NEW.kind='darwin.completed' OR (NEW.kind='darwin.checkpoint' AND (
+            json_extract(NEW.body,'$.darwin_model_attempts.recent[#-1].outcome')='started'
+            OR json_extract(NEW.body,'$.darwin_effect.state')='started'
+            OR json_extract(NEW.body,'$.darwin_editor_idempotent_tool.state')='started'
+            OR json_type(NEW.body,'$.pending_tool_hook')='object'
+            OR json_type(NEW.body,'$.pending_verifier')='true'
+            OR json_extract(NEW.body,'$.session_start')='started'
+        ))) AND EXISTS (
+            SELECT 1 FROM headless_turn_pauses p JOIN streams s ON s.id=p.turn_id
+            WHERE p.turn_id=NEW.stream AND p.workspace=s.workspace
+            AND s.category='darwin-interactive' AND p.resume_seq IS NULL
+        ) BEGIN SELECT RAISE(ABORT,'{DARWIN_PAUSE_FENCE}'); END
+    """)
+
+
+def queue_pause(journal, workspace, turn_id, command_id, at, *, darwin=False):
     with journal.transaction(write=True) as db:
         scope = _scope(db, workspace, turn_id)
-        if scope is None:
-            raise ValueError("Choose a recorded headless turn with pause support")
+        if scope is None or (scope["category"] == "darwin-interactive") != darwin:
+            raise ValueError("Choose a recorded turn with pause support enabled")
         prior = pause_receipt_in(db, workspace, turn_id, command_id=command_id)
         if prior:
             if prior["at"] != at:
@@ -101,6 +128,8 @@ def _queue(journal, workspace, turn_id, command_id, at):
         if _record(db, workspace, turn_id, pending=True):
             raise JournalConflict("A different pause is already recorded for this turn")
         _install(db)
+        if darwin:
+            _install_darwin_pause_fence(db)
         db.execute("INSERT INTO headless_turn_pauses VALUES (?,?,?,?,NULL,NULL)", (workspace, turn_id, command_id, at))
         return pause_receipt_in(db, workspace, turn_id, command_id=command_id)
 
@@ -111,15 +140,14 @@ def pending_pause(turn):
         return pause_receipt_in(db, turn.workspace, turn.id, pending=True)
 
 
-def _bind_transition(db, turn, expected):
-    require_no_cancel(db, turn.workspace, turn.id, "attempt.started")
-    current = pause_receipt_in(db, turn.workspace, turn.id, pending=True)
+def _bind_transition(db, workspace, turn_id, expected, sequence):
+    require_no_cancel(db, workspace, turn_id, "attempt.started")
+    current = pause_receipt_in(db, workspace, turn_id, pending=True)
     if current != expected:
         raise JournalConflict("The observed pause changed")
     prior = expected["pause_seq"]
     db.execute("UPDATE headless_turn_pauses SET pause_seq=?,resume_seq=? WHERE workspace=? AND turn_id=? AND command_id=?",
-               (prior or turn.tail + 1, turn.tail + 1 if prior is not None else None,
-                turn.workspace, turn.id, expected["command_id"]))
+               (prior or sequence, sequence if prior is not None else None, workspace, turn_id, expected["command_id"]))
 
 
 async def record_pause(turn):
@@ -128,7 +156,7 @@ async def record_pause(turn):
     pause = await asyncio.to_thread(pending_pause, turn)
     if pause and pause["state"] == "queued":
         await turn.add("turn.paused", pause["command_id"], command_id=pause["command_id"], at=pause["at"],
-                       before_insert=lambda db: _bind_transition(db, turn, pause))
+                       before_insert=lambda db: _bind_transition(db, turn.workspace, turn.id, pause, turn.tail + 1))
         pause = await asyncio.to_thread(pending_pause, turn)
     return pause
 
@@ -138,14 +166,14 @@ async def resume_paused_turn(turn):
     if not pause or pause["state"] != "paused" or pause["pause_seq"] != (turn.paused or {}).get("sequence"):
         raise JournalConflict("The saved pause changed before continuation")
     await turn.add("turn.resumed", pause["command_id"], command_id=pause["command_id"], pause_seq=pause["pause_seq"],
-                   before_insert=lambda db: _bind_transition(db, turn, pause))
+                   before_insert=lambda db: _bind_transition(db, turn.workspace, turn.id, pause, turn.tail + 1))
 
 
 async def pause_headless_turn(journal, workspace, turn_id, command_id, at):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_cancellation import CancellationQueued
 
-    pause = await asyncio.to_thread(_queue, journal, workspace, turn_id, command_id, at)
+    pause = await asyncio.to_thread(queue_pause, journal, workspace, turn_id, command_id, at)
     if pause["state"] == "queued":
         turn = CodingReceipts(journal, workspace, turn_id)
         try:
@@ -153,6 +181,46 @@ async def pause_headless_turn(journal, workspace, turn_id, command_id, at):
                 await record_pause(turn)
         except (CoordinatorBusy, CancellationQueued):
             pass  # The live coordinator or the durable cancellation owns this boundary.
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            pause = pause_receipt_in(db, workspace, turn_id, command_id=command_id)
+    return pause
+
+
+def advance_darwin_pause(journal, workspace, turn_id, *, resume=False):
+    """Record the transition under the original Darwin coordinator's lease."""
+    with journal.transaction(write=True) as db:
+        scope = _scope(db, workspace, turn_id)
+        if scope is None or scope["category"] != "darwin-interactive":
+            return None
+        pause = pause_receipt_in(db, workspace, turn_id, pending=True)
+        state = "paused" if resume else "queued"
+        if pause is None or pause["state"] != state:
+            return pause
+        key = DARWIN_RESUMED if resume else DARWIN_PAUSED
+        body = {"command_id": pause["command_id"], **({"pause_seq": pause["pause_seq"]} if resume else {"at": pause["at"]})}
+        tail = scope["tail"]
+        journal.append_in_transaction(
+            db, stream=turn_id, workspace=workspace, parent=scope["parent"], category=scope["category"],
+            expected_tail=tail, command=f"{key}/{pause['command_id']}", kind="darwin.checkpoint", body={key: body},
+        )
+        _bind_transition(db, workspace, turn_id, pause, tail + 1)
+        return pause_receipt_in(db, workspace, turn_id, command_id=pause["command_id"])
+
+
+def pause_darwin_turn(journal, workspace, turn_id, command_id, at):
+    from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+
+    pause = queue_pause(journal, workspace, turn_id, command_id, at, darwin=True)
+    if pause["state"] == "queued":
+        with journal.transaction() as db:
+            scope = _scope(db, workspace, turn_id)
+        owner = DarwinVerifierReceipts(scope["parent"], journal=journal, workspace=workspace).writer
+        try:
+            with owner.claim():
+                advance_darwin_pause(journal, workspace, turn_id)
+        except CoordinatorBusy:
+            pass
         with journal.transaction() as db:
             db.execute("BEGIN")
             pause = pause_receipt_in(db, workspace, turn_id, command_id=command_id)

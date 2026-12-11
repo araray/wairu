@@ -12,6 +12,7 @@ from wairu.sessions.darwin_recording import (
 )
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.turn_pausing import SHARED_DARWIN_PAUSE, pause_target
 
 
 def structured_response_view(journal, workspace, turn_id, sequence):
@@ -68,6 +69,8 @@ class DarwinFeed:
                     if frames:
                         records.append({"seq": entry["seq"], "at": entry["at"], "events": frames})
             next_after = recording.writer.tail
+            pause = (pause_target(db, self.workspace, turn_id)
+                     if recording.opening.get(SHARED_DARWIN_PAUSE) and next_after == scope["tail"] else None)
 
         has_more = next_after < through
         state = "abandoned" if recording.abandoned else "open" if recording.pending else "closed"
@@ -87,6 +90,7 @@ class DarwinFeed:
         return {"turn_id": turn_id, "through_seq": through, "next_after": next_after, "has_more": has_more,
                 "records": records, "state": state, "owner_active": owner_active, "review": review,
                 "local_review": local_review, "interactive": interactive,
+                **({"pause_target": pause} if pause else {}),
                 "steering_enabled": recording.opening.get("darwin_steering") == 1 and (
                     recording.opening.get("editor_buffer_guard") is True
                     or recording.opening.get("darwin_attached_steering") is True

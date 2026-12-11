@@ -18,6 +18,7 @@ from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
 from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest, default_journal
+from wairu.sessions.turn_pausing import DARWIN_PAUSED, DARWIN_PAUSED_EVENT, DARWIN_RESUMED, DARWIN_RESUMED_EVENT, SHARED_DARWIN_PAUSE
 
 DARWIN_RECORDING = "darwin-headless"
 DARWIN_COORDINATION_RECORDING_VERSION = 2
@@ -116,6 +117,8 @@ class DarwinRecording:
         self.shared_review_decisions: dict[str, dict] = {}
         self.skipped_coordination_hooks: dict[int, dict] = {}
         self.operator_interrupts: list[int] = []
+        self.paused: dict | None = None
+        self.pause_events: dict[int, str] = {}
         self.completed: dict | None = None
         self.abandoned = False
         self.retry_provider_at: int | None = None
@@ -183,6 +186,8 @@ class DarwinRecording:
                 raise ValueError("Invalid recorded Darwin editor authority.")
             if SHARED_PROVIDER_RETRY in body and (not interactive or body[SHARED_PROVIDER_RETRY] is not True):
                 raise ValueError("Invalid recorded Darwin provider recovery authority.")
+            if SHARED_DARWIN_PAUSE in body and (not interactive or body[SHARED_DARWIN_PAUSE] is not True):
+                raise ValueError("Invalid recorded Darwin pause authority.")
             terminal_steering = {key for key in ("darwin_owner_steering", "darwin_attached_steering") if key in body}
             steering = body.get("darwin_steering")
             if "darwin_steering" in body and (
@@ -233,6 +238,9 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
+                if DARWIN_PAUSED in body or DARWIN_RESUMED in body:
+                    self._apply_pause(sequence, body)
+                    return
                 if RETRY_AUTHORIZATION in body:
                     attempt = self.unconfirmed_provider_attempt
                     expected = {"at": sequence - 1, "attempt": attempt, "attempt_at": self.attempt_sequences.get(attempt)}
@@ -319,6 +327,25 @@ class DarwinRecording:
                 raise ValueError("Unknown Darwin turn receipt.")
         else:
             raise ValueError("Invalid Darwin turn receipt ordering.")
+
+    def _apply_pause(self, sequence, body):
+        if self.opening.get(SHARED_DARWIN_PAUSE) is not True or len(body) != 1:
+            raise ValueError("Invalid recorded Darwin pause boundary.")
+        if DARWIN_PAUSED in body:
+            pause = body[DARWIN_PAUSED]
+            if (self.paused or not isinstance(pause, dict) or pause.keys() != {"command_id", "at"}
+                    or not isinstance(pause["command_id"], str) or not re.fullmatch("[0-9a-f]{32}", pause["command_id"])
+                    or type(pause["at"]) is not int or not 0 < pause["at"] < sequence):
+                raise ValueError("Invalid recorded Darwin pause.")
+            self.paused = {**pause, "sequence": sequence}
+            self.pause_events[sequence] = DARWIN_PAUSED_EVENT
+        else:
+            if self.paused is None or body[DARWIN_RESUMED] != {
+                "command_id": self.paused["command_id"], "pause_seq": self.paused["sequence"],
+            }:
+                raise ValueError("The Darwin resume does not match its saved pause.")
+            self.paused = None
+            self.pause_events[sequence] = DARWIN_RESUMED_EVENT
 
     def _project_effect(self, effect: dict, *, recovered: bool) -> None:
         if effect.get("reviewed_shell") and effect["state"] == "started" and "shell_command" not in effect:
@@ -489,6 +516,7 @@ class DarwinRecording:
             "turn_id": self.writer.id, "engine": "darwin",
             "state": "abandoned" if self.abandoned else "open" if self.pending else "completed",
             **({"last_operator_interrupt": self.operator_interrupts[-1]} if self.operator_interrupts else {}),
+            **({"paused": self.paused} if self.paused and self.pending else {}),
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             "pending_provider_at": self.unconfirmed_provider_attempt,

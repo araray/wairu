@@ -104,7 +104,7 @@ from wairu.sessions.tool_outcomes import TOOL_SCHEMA_BOUND_RULES
 from wairu.sessions.turn_cancellation import (
     cancel_headless_turn, cancel_status, cancel_target, headless_cancel_target, queue_cancel,
 )
-from wairu.sessions.turn_pausing import pause_headless_turn, pause_receipt_in, pause_target
+from wairu.sessions.turn_pausing import pause_darwin_turn, pause_headless_turn, pause_receipt_in, pause_target
 from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
 from wairu.sessions.user_questions import question_status, resolve_question
@@ -577,13 +577,16 @@ class HostService:
                 require_fields(params, ("turn_id", *extra))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 command = _stream_id(params["command_id"], "command_id") if "command_id" in params else None
+                darwin = self._is_interactive_darwin(turn)
                 if method == "turn.pause":
+                    args = (self.journal, self.workspace, turn, command, _number(params["at"], "at", 1))
+                    if darwin:
+                        return pause_darwin_turn(*args)
                     self._scope("coding", turn)
-                    return asyncio.run(pause_headless_turn(self.journal, self.workspace, turn, command,
-                                                           _number(params["at"], "at", 1)))
+                    return asyncio.run(pause_headless_turn(*args))
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    self._scope_in(db, "coding", turn)
+                    self._scope_in(db, "darwin-interactive" if darwin else "coding", turn)
                     if method == "turn.pause.target":
                         return pause_target(db, self.workspace, turn)
                     receipt = pause_receipt_in(db, self.workspace, turn, command_id=command)

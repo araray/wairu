@@ -1093,11 +1093,11 @@ class HostClient:
         return await self.call("turn.cancel.status", turn_id=turn_id, command_id=command_id)
 
     async def pause_target(self, turn_id: str) -> dict[str, Any]:
-        """Read the current pause cursor for this exact headless turn."""
+        """Read the current pause cursor for this recorded turn."""
         return await self.call("turn.pause.target", turn_id=turn_id)
 
     async def pause_turn(self, turn_id: str, command_id: str, *, at: int) -> dict[str, Any]:
-        """Request a cooperative pause at the reviewed headless turn boundary."""
+        """Request a pause at the reviewed recorded turn boundary."""
         return await self.call("turn.pause", turn_id=turn_id, command_id=command_id, at=at)
 
     async def turn_pause(self, turn_id: str, command_id: str) -> dict[str, Any]:
@@ -1121,6 +1121,15 @@ class HostClient:
                 or not isinstance(page.get("records"), list) or type(page.get("local_review")) is not bool
                 or type(page.get("steering_enabled", False)) is not bool):
             raise HostConnectionError("The host returned inconsistent Darwin activity coordinates")
+        pause = page.get("pause_target")
+        if pause is not None and (
+            more or not isinstance(pause, dict)
+            or pause.get("state") not in ("ready", "queued", "paused", "idle")
+            or (pause["state"] == "idle" and (pause.get("turn_id") is not None or pause.get("at") is not None))
+            or (pause["state"] != "idle" and (pause.get("turn_id") != turn_id or type(pause.get("at")) is not int
+                                              or pause["at"] != through))
+        ):
+            raise HostConnectionError("The host returned invalid Darwin pause coordinates")
         position = after
         for row in page["records"]:
             if (not isinstance(row, dict) or type(row.get("seq")) is not int or not position < row["seq"] <= cursor

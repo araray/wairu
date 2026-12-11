@@ -10,6 +10,7 @@ from wairu.sessions.darwin_steering import STEERING_BINDING
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_darwin_turn import DARWIN_SHELL_EXIT, format_darwin_shell_exit
+from wairu.sessions.turn_pausing import DARWIN_PAUSED, DARWIN_PAUSED_EVENT, DARWIN_RESUMED, DARWIN_RESUMED_EVENT
 
 _CHECK_STATES = {"missing", "passed", "failed", "timed_out", "denied", "blocked", "unconfirmed", "inconsistent"}
 _EFFECT_STATES = {"started", "succeeded", "failed", "unknown", "skipped", "detached"}
@@ -93,6 +94,10 @@ class DarwinWatch:
             }
 
     def _boundaries(self, body, previous):
+        if DARWIN_PAUSED in body:
+            yield {"type": DARWIN_PAUSED_EVENT}
+        elif DARWIN_RESUMED in body:
+            yield {"type": DARWIN_RESUMED_EVENT}
         if retry := body.get(RETRY_AUTHORIZATION):
             yield {"type": RETRY_AUTHORIZED_EVENT, "model_call": retry["attempt"], "attempt_at": retry["attempt_at"]}
         if body.get("operator_interrupted") is True:

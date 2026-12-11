@@ -435,11 +435,7 @@ class TurnObserver:
                                 )
                                 if current != self.cancellation:
                                     self._show_cancellation(current)
-                            if ("turn.pause.status" in methods and self.pause_receipt and not self.action
-                                    and self.pause_receipt["state"] in ("queued", "paused")):
-                                current = await client.turn_pause(self.turn_id, self.pause_receipt["command_id"])
-                                if current != self.pause_receipt:
-                                    self._show_pause(current)
+                            await self._refresh_pause(client)
                             await self._refresh_steering(client)
                         # A lost decision reply may remain unconfirmed even
                         # after the original coordinator closes the turn.
@@ -519,9 +515,14 @@ class TurnObserver:
             if not page["has_more"]:
                 state = self.latest_state = page["state"]
                 steerable = state == "open" and page.get("steering_enabled") and "turn.steer" in client.hello["capabilities"]
-                if bool(steerable) != (self.darwin_steering_at is not None):
-                    self.help.set_text(f"Ctrl+S steer · {hint}" if steerable else hint)
                 self.darwin_steering_at = page["through_seq"] if steerable else None
+                pause = page.get("pause_target") or {}
+                self.pause_target = pause if client.hello.get("darwin_pause") == 1 and "turn.pause" in client.hello["capabilities"] else None
+                controls = f"Ctrl+S steer · {hint}" if steerable else hint
+                if self.pause_target and pause["state"] == "ready":
+                    controls = "Ctrl+C or /pause · " + controls
+                if controls != self.help.text:
+                    self.help.set_text(controls)
                 review = page["review"]
                 self.pending = {review["seq"]: review} if review else {}
                 self._sync_approval_notices()
@@ -530,14 +531,19 @@ class TurnObserver:
                     status += " · owner active" if page["owner_active"] else " · owner offline"
                 if page["local_review"]:
                     status += " · review in the owning terminal"
+                if pause.get("state") in ("queued", "paused"):
+                    status = self._pause_label(pause["state"])
                 if status != previous_status and not self.action:
                     message = self.approval_message or status
                     if self.unconfirmed_steer:
                         message = _STEER_REPLY_UNAVAILABLE
                     elif self.provider_retry_unconfirmed:
                         message = _RESEND_REPLY_UNAVAILABLE
+                    elif self.unconfirmed_pause:
+                        message = _PAUSE_REPLY_UNAVAILABLE
                     self.status.set_text(message)
                     previous_status = status
+                await self._refresh_pause(client)
                 await self._refresh_steering(client)
                 await asyncio.sleep(0.5)
             page = await client.darwin_activity(self.turn_id, after=self.cursor)
@@ -556,6 +562,9 @@ class TurnObserver:
             return True
         if self.approval_view is not None:
             asyncio.get_running_loop().call_soon(self.approval_view.back)
+            return True
+        if self.darwin and (self.unconfirmed_pause or (self.pause_target and self.pause_target["state"] == "ready")):
+            self._submit("/pause", self._interrupt_result)
             return True
         if not self.unconfirmed_cancel and (not self.cancel_target or self.cancel_target["state"] == "idle"):
             return False
@@ -595,7 +604,7 @@ class TurnObserver:
                     raise ValueError("Notification history unavailable")
             elif command == "/theme":
                 await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
-            elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer", "/recovery", "/retry-provider") and not (
+            elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer", "/pause", "/recovery", "/retry-provider") and not (
                 self.darwin_transcript and command in ("/history", "/text")
             ):
                 extra = ", /history, /text SEQUENCE" if self.darwin_transcript else ""
@@ -1085,27 +1094,39 @@ class TurnObserver:
 
     def _show_pause(self, receipt):
         self.pause_receipt = receipt
-        self.status.set_text({
-            "queued": "Pause queued · active work can settle",
-            "paused": "Headless turn paused · resume from the owner CLI",
-            "resumed": "Headless turn resumed",
+        self.status.set_text(self._pause_label(receipt["state"]))
+
+    def _pause_label(self, state):
+        return {
+            "queued": "Darwin pause queued" if self.darwin else "Pause queued · active work can settle",
+            "paused": "Darwin turn paused · resume from the original owner" if self.darwin else "Headless turn paused · resume from the owner CLI",
+            "resumed": "Darwin turn resumed" if self.darwin else "Headless turn resumed",
             "superseded": "Turn ended before continuation",
-        }[receipt["state"]])
+        }[state]
+
+    async def _refresh_pause(self, client):
+        if ("turn.pause.status" in client.hello["capabilities"] and self.pause_receipt and not self.action
+                and self.pause_receipt["state"] in ("queued", "paused")):
+            current = await client.turn_pause(self.turn_id, self.pause_receipt["command_id"])
+            if current != self.pause_receipt:
+                self._show_pause(current)
 
     async def _pause_turn(self):
         if self.conversation:
-            raise ValueError("Attach directly to a recorded headless turn to pause it")
+            raise ValueError("Attach directly to a recorded turn to pause it")
         client = self._connected("turn.pause")
         if self.unconfirmed_pause is not None:
             command, at = self.unconfirmed_pause
+        elif self.darwin and self.pause_receipt and self.pause_receipt["state"] == "queued":
+            command, at = self.pause_receipt["command_id"], self.pause_receipt["at"]
         else:
             target = self.pause_target
             if target and target["state"] == "queued":
                 raise ValueError("Pause is already queued for this turn")
             if target and target["state"] == "paused":
-                raise ValueError("Headless turn paused · resume from the owner CLI")
+                raise ValueError(self._pause_label("paused"))
             if not target or target["state"] != "ready":
-                raise ValueError("No recorded headless turn to pause")
+                raise ValueError("This turn cannot accept a pause now")
             command, at = uuid4().hex, target["at"]
         try:
             receipt = await client.pause_turn(self.turn_id, command, at=at)

@@ -1,6 +1,7 @@
 """Exercise the durable pause fence and draining of admitted reads."""
 
 import asyncio
+import sqlite3
 from uuid import uuid4
 
 import pytest
@@ -63,3 +64,49 @@ async def test_parallel_pause_drains_already_admitted_reads():
     with pytest.raises(HeadlessPauseQueued):
         await asyncio.wait_for(work, timeout=1)
     assert drained.is_set()
+
+
+async def test_darwin_pause_fences_old_admissions_and_reconciles_an_offline_owner(tmp_path):
+    from wairu.sessions.darwin_pause import move_darwin_pause
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.turn_pausing import pause_darwin_turn
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    writer = JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING)
+    turn = DarwinRecording(writer)
+    route = FlyDarwinRoute("deepseek", "deepseek-chat", "0" * 64)
+    await turn.open({"prompt": "Start", "darwin_shared_pause": True}, route, None)
+    verifier = DarwinVerifierReceipts(writer.parent, journal=journal, workspace=workspace).writer
+    command = uuid4().hex
+    with verifier.claim():
+        queued = pause_darwin_turn(journal, workspace, writer.id, command, 1)
+        assert queued["state"] == "queued"
+        for body in (
+            {"darwin_model_attempts": {"recent": [{"outcome": "started"}]}},
+            {"darwin_effect": {"state": "started"}},
+            {"pending_tool_hook": {"phase": "pre_tool"}},
+            {"pending_verifier": True},
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="Darwin pause is queued"):
+                await turn.checkpoint(session_id=turn.session_id, extra=body)
+        with pytest.raises(sqlite3.IntegrityError, match="Darwin pause is queued"):
+            await turn.complete({"response": "Premature completion"})
+        await turn.checkpoint(session_id=turn.session_id, extra={"pending_tool_hook": None})
+
+    paused = pause_darwin_turn(journal, workspace, writer.id, command, 1)
+    assert paused["state"] == "paused" and paused["pause_seq"] == 3
+    turn.load()
+    assert turn.paused == {"at": 1, "command_id": command, "sequence": 3}
+    with verifier.claim():
+        resumed = await move_darwin_pause(turn, resume=True)
+        assert resumed["state"] == "resumed" and resumed["resume_seq"] == 4
+        await turn.complete({"response": "Saved turn completed"})
+    assert pause_darwin_turn(journal, workspace, writer.id, command, 1) == resumed
+
+    private = DarwinRecording(JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING))
+    await private.open({"prompt": "Private"}, route, None)
+    with pytest.raises(ValueError, match="pause support enabled"):
+        pause_darwin_turn(journal, workspace, private.writer.id, uuid4().hex, 1)

@@ -62,6 +62,7 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
         lineage = recording.tool_lineage.coordinates(recording.tool_lineage.effects.get(skipped["effect"]))
         events.append({"kind": DARWIN_HOOK_SKIPPED, **skipped, **lineage})
     events.extend({"kind": DARWIN_OPERATOR_INTERRUPTED, "sequence": sequence} for sequence in recording.operator_interrupts)
+    events.extend({"kind": kind, "sequence": sequence} for sequence, kind in recording.pause_events.items())
     events.extend({"kind": RETRY_AUTHORIZED_EVENT, "sequence": row["sequence"], "attempt": row["attempt"],
                    "attempt_at": row["attempt_at"], "reviewed_at": row["at"]}
                   for row in recording.provider_retry_authorizations.values())

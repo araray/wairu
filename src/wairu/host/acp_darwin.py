@@ -216,6 +216,8 @@ class DarwinAcp(WairuAcp):
     async def _show_recovery(self, bridge, turn):
         status = turn.status()
         message = f"Darwin turn {turn.writer.id} · {status['state']}."
+        if pause := status.get("paused"):
+            message += f" Paused by a companion at journal #{pause['sequence']}."
         if saved := status.get("shared_provider_retry"):
             message += f" Resend for attempt {saved['attempt']} authorized at journal #{saved['sequence']}. Send `/resume` to continue."
         elif attempt := status["pending_provider_at"]:

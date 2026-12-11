@@ -24,8 +24,10 @@ _NOTICE = "wairu.dev/darwinActivity"
 _STEER = "wairu.dev/darwinSteer"
 
 
-@pytest.mark.parametrize("shared_retry", [False, True], ids=["editor-resend", "companion-resend"])
-async def test_acp_darwin_preserves_attempt_guidance_and_later_steering(tmp_path, shared_retry):
+@pytest.mark.parametrize("recovery_mode", ["editor-resend", "companion-resend", "companion-pause"])
+async def test_acp_darwin_preserves_attempt_guidance_and_later_steering(tmp_path, recovery_mode):
+    shared_retry = recovery_mode != "editor-resend"
+    shared_pause = recovery_mode == "companion-pause"
     workspace = tmp_path / "project"
     workspace.mkdir()
     target = workspace / "answer.py"
@@ -82,6 +84,8 @@ async def test_acp_darwin_preserves_attempt_guidance_and_later_steering(tmp_path
         if shared_retry:
             with profile.open("a") as config:
                 config.write("repl_shared_provider_retry = true\n")
+                if shared_pause:
+                    config.write("repl_shared_pause = true\n")
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         launcher = str(Path(sys.executable).with_name("wairu"))
@@ -122,8 +126,19 @@ async def test_acp_darwin_preserves_attempt_guidance_and_later_steering(tmp_path
                 assert await asyncio.to_thread(lost_ready.wait, 45)
                 started = await first.start(2)
                 assert started["steering_count"] == 1
-                process.kill()
-                await process.wait()
+                if shared_pause:
+                    async with connect_host(workspace, command=(launcher, "host"), env=env, read_only=False) as companion:
+                        pause_target = await companion.pause_target(turn)
+                        assert pause_target["state"] == "ready"
+                        queued = await companion.pause_turn(turn, uuid4().hex, at=pause_target["at"])
+                        stopped = await work
+                        paused = await companion.turn_pause(turn, queued["command_id"])
+                        assert paused["state"] == "paused"
+                        saved = stopped.field_meta["wairu.dev/darwinRecovery"]["paused"]
+                        assert saved["sequence"] == paused["pause_seq"] and len(requests) == 2
+                else:
+                    process.kill()
+                    await process.wait()
             finally:
                 plan_released.set()
                 lost_released.set()
@@ -151,6 +166,8 @@ async def test_acp_darwin_preserves_attempt_guidance_and_later_steering(tmp_path
                         assert authorization["attempt"] == 2
                         reviewed = await _prompt(connection, session, "/recovery")
                         assert reviewed.field_meta["wairu.dev/darwinRecovery"]["shared_provider_retry"] == authorization
+                        if shared_pause:
+                            assert status["paused"]["command_id"] == paused["command_id"]
                     else:
                         review = await companion.provider_recovery(turn)
                         assert review["shared_retry"] is False and review["retry_at"] is None

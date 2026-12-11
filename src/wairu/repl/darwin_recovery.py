@@ -1,6 +1,7 @@
 """Run and recover a recorded Darwin turn through the terminal tool bridge."""
 
 import asyncio
+import math
 import sqlite3
 from copy import copy
 from pathlib import Path
@@ -16,6 +17,7 @@ from wairu.sessions.darwin_dialogue import (
     validate_dialogue,
 )
 from wairu.sessions.darwin_edit_gate import DarwinEditGate
+from wairu.sessions.darwin_pause import DEFAULT_DARWIN_PAUSE_POLL_SECONDS, DarwinPauseMonitor, move_darwin_pause
 from wairu.sessions.darwin_headless import (
     DarwinHeadlessLimits,
     DarwinInteractiveHost,
@@ -53,6 +55,7 @@ from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, response_failure_text
 from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
+from wairu.sessions.turn_pausing import DARWIN_PAUSE_FENCE, SHARED_DARWIN_PAUSE, pending_pause
 from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
 
@@ -116,6 +119,26 @@ async def _operator_interrupt(session, recording, trace=None) -> tuple[str, int]
     if trace is not None:
         trace.darwin_stop("operator_interrupt")
     return _UnavailableReply("Darwin interrupted. The turn is saved. Use /recovery to inspect it."), 130
+
+
+def _paused_reply(recording) -> str:
+    from wairu.repl.session import _UnavailableReply
+
+    command = "/resume" if recording.opening.get("editor_buffer_guard") else "/resume-turn"
+    return _UnavailableReply(f"Darwin turn paused. Use /recovery to inspect it, then {command} from the owner.")
+
+
+async def _settle_shared_pause(recording, monitor, trace):
+    if monitor is None:
+        return None
+    await monitor.close()
+    receipt = await asyncio.to_thread(pending_pause, recording.writer)
+    if receipt is None or receipt["state"] not in ("queued", "paused"):
+        return None
+    await move_darwin_pause(recording)
+    if trace is not None:
+        trace.darwin_stop("operator_pause")
+    return _paused_reply(recording)
 
 
 def _live_council(session):
@@ -319,6 +342,12 @@ async def start_recorded_darwin(
         shared_provider_retry = cfg.get("repl_shared_provider_retry", False)
         if type(shared_provider_retry) is not bool:
             raise ValueError("[wairu.darwin].repl_shared_provider_retry must be a boolean.")
+        shared_pause = cfg.get("repl_shared_pause", False)
+        if type(shared_pause) is not bool:
+            raise ValueError("[wairu.darwin].repl_shared_pause must be a boolean.")
+        pause_poll = cfg.get("repl_pause_poll_seconds", DEFAULT_DARWIN_PAUSE_POLL_SECONDS)
+        if shared_pause and (type(pause_poll) not in (float, int) or not math.isfinite(pause_poll) or pause_poll <= 0):
+            raise ValueError("[wairu.darwin].repl_pause_poll_seconds must be positive and finite.")
         opening = {
             "prompt": prompt, "context": context, "authority": _authority(session),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
@@ -334,6 +363,7 @@ async def start_recorded_darwin(
             **({"editor_buffer_guard": True} if editor else {}),
             **steering,
             **({SHARED_PROVIDER_RETRY: True} if shared_provider_retry else {}),
+            **({SHARED_DARWIN_PAUSE: True, "pause_poll_seconds": pause_poll} if shared_pause else {}),
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
             **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
             **({"editor_handoff": handoff} if handoff else {}),
@@ -377,22 +407,35 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
             raise ValueError("The recorded turn changed. Refresh /recovery before continuing.")
         if latest.abandoned:
             raise ValueError("This recorded Darwin turn was abandoned.")
+        if latest.completed is None:
+            editor = getattr(session._ui, "requires_recorded_darwin", False) is True
+            if latest.opening.get("editor_buffer_guard", False) is not editor:
+                raise ValueError("Resume this recorded Darwin turn from its original editor or terminal surface.")
+        if latest.pending and latest.opening.get(SHARED_DARWIN_PAUSE) and not latest.paused:
+            if receipt := await move_darwin_pause(latest):
+                if receipt["state"] == "paused":
+                    return _paused_reply(latest)
         if retry_provider_at is None and (authorization := latest.pending_shared_provider_retry):
             retry_provider_at = authorization["attempt"]
         if retry_provider_at is not None or latest.completed is None:
             latest.assert_can_resume(retry_provider_at)
         if latest.completed is not None:
             return await _render(session, latest, latest.completed)
-        editor = getattr(session._ui, "requires_recorded_darwin", False) is True
-        if latest.opening.get("editor_buffer_guard", False) is not editor:
-            raise ValueError("Resume this recorded Darwin turn from its original editor or terminal surface.")
         if latest.opening.get("verify_after_edits"):
             gate = DarwinEditGate(latest)
             if (not await gate.close_from_pass() and latest.extra.get("final_ready")
                     and latest.extra["state"].get("termination_reason") == "verified_edits"):
                 raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
         if (payload := latest.recover_completion()) is not None:
-            await latest.complete(payload)
+            if latest.paused:
+                await move_darwin_pause(latest, resume=True)
+            try:
+                await latest.complete(payload)
+            except sqlite3.IntegrityError as exc:
+                if str(exc) != DARWIN_PAUSE_FENCE:
+                    raise
+                await move_darwin_pause(latest)
+                return _paused_reply(latest)
             return await _render(session, latest, payload)
         if session._llmcore is None:
             raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
@@ -406,6 +449,9 @@ async def resume_recorded_darwin(session, recording, *, retry_provider_at: int |
         check = DarwinCompletionCheck(arguments) if (arguments := latest.opening.get("verifier_arguments")) else None
         if check is not None:
             session._bind_darwin_verifier(check, manager)
+        if latest.paused:
+            await move_darwin_pause(latest, resume=True)
+            latest.assert_can_resume(retry_provider_at)
         session._recorded_notice(f"Resuming recorded Darwin turn {latest.writer.id}.")
         return await _drive(session, manager, latest, saved, check)
 
@@ -443,6 +489,12 @@ async def _drive(session, manager, recording, route, check) -> str:
     session._darwin_usage_tally.begin_turn()
     trace = None
     exit_code = 1
+    monitor = (DarwinPauseMonitor(recording.writer, opening.get("pause_poll_seconds", DEFAULT_DARWIN_PAUSE_POLL_SECONDS))
+               if opening.get(SHARED_DARWIN_PAUSE) else None)
+
+    def claim_interrupt():
+        return (monitor is not None and monitor.claim_interrupt()) or _claim_operator_interrupt(session)
+
     try:
         trace = await session._open_darwin_trace(turn_id=recording.writer.id)
         council = _live_council(session)
@@ -531,7 +583,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 required_check=check, limits=limits, trace=trace, recording=recording,
                 response_contract=recording.response_contract, moderation=session._moderation_guard,
                 inline_images=images,
-                claim_interrupt=lambda: _claim_operator_interrupt(session),
+                claim_interrupt=claim_interrupt,
                 interactive=DarwinInteractiveHost(
                     manager, session._show_darwin_update, session._darwin_usage_tally,
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
@@ -542,6 +594,9 @@ async def _drive(session, manager, recording, route, check) -> str:
                 **{key: opening["options"][key]
                    for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},
             )
+        if (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+            exit_code = 130
+            return paused
         if (result.response or result.structured_output is not None) and (payload := recording.recover_completion()) is not None:
             if (recording.response_contract is not None and payload["termination_reason"] == "verified_edits"
                     and not await DarwinEditGate(recording).close_from_pass()):
@@ -569,11 +624,21 @@ async def _drive(session, manager, recording, route, check) -> str:
     except DarwinUnavailable as exc:
         return _UnavailableReply(str(exc))
     except DarwinStop as exc:
+        if (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+            exit_code = 130
+            return paused
         message = HOST_STOP_MESSAGES.get(exc.reason, DARWIN_INTERRUPTED_MESSAGE)
         return _UnavailableReply(f"{message}\n{exc.detail}\nUse /recovery to inspect the recorded turn.")
+    except sqlite3.IntegrityError as exc:
+        if str(exc) == DARWIN_PAUSE_FENCE and (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+            exit_code = 130
+            return paused
+        raise
     except asyncio.CancelledError:
         exit_code = 130
-        if _claim_operator_interrupt(session):
+        if claim_interrupt():
+            if (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+                return paused
             response, exit_code = await _operator_interrupt(session, recording, trace)
             return response
         raise
@@ -581,6 +646,8 @@ async def _drive(session, manager, recording, route, check) -> str:
         exit_code = 130
         raise
     finally:
+        if monitor is not None:
+            await monitor.close()
         session._darwin_attempts = list(recording.attempts.values())
         if trace is not None:
             await trace.aclose(exit_code)

@@ -594,6 +594,8 @@ class TurnRecovery:
         ]
         if sequence := status.get("last_operator_interrupt"):
             lines.append(f"Last operator interruption recorded at #{sequence}.")
+        if pause := status.get("paused"):
+            lines.append(f"Paused by a companion at journal #{pause['sequence']}.")
         if turn.opening.get("darwin_steering"):
             from wairu.sessions.turn_steering import describe_steering, steering_receipts
 
