@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 DISTRIBUTIONS = ("avui", "confy", "grimoire", "llmcore", "semantiscan", "wairu")
+EDITABLE_DISTRIBUTIONS = ("confy", "grimoire", "llmcore", "wairu")
 
 
 def _roles() -> bool:
@@ -152,8 +154,8 @@ def _terminal() -> bool:
 
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.workflows import Workflows
-    from wairu.tui.workflow_inspector import WorkflowInspector
     from wairu.tui.theme_view import _palette_theme
+    from wairu.tui.workflow_inspector import WorkflowInspector
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -286,39 +288,40 @@ def _probe(check: Callable[[], bool]) -> dict[str, str]:
         return {"status": "unavailable", "reason": type(exc).__name__}
 
 
-def preview_report() -> dict:
+def preview_report(*, editable: bool = False) -> dict:
     packages = {}
-    for name in DISTRIBUTIONS:
+    for name in EDITABLE_DISTRIBUTIONS if editable else DISTRIBUTIONS:
         try:
             packages[name] = version(name)
         except PackageNotFoundError:
             packages[name] = None
-    capabilities = {
-        name: _probe(check)
-        for name, check in (
-            ("layered_config", _layered_config),
-            ("host_research", _host_research),
-            ("versioned_voter_role", _roles),
-            ("published_personas", _published_personas),
-            ("atomic_runtime_runes", _runtime_runes),
-            ("guarded_chat", _guarded_chat),
-            ("native_openai_sdk", _native_sdk),
-            ("native_tool_proposal_validation", _tool_proposal_validation),
-            ("recorded_openrouter_trailer", _recorded_openrouter_trailer),
-            ("recorded_tool_cutoff", _recorded_tool_cutoff),
-            ("recorded_request_observers", _recorded_request_observers),
-            ("darwin_act_resume", _darwin_act_resume),
-            ("darwin_native_decision_resume", _darwin_native_decision_resume),
-            ("darwin_observe_resume", _darwin_observe_resume),
-            ("avui_workflow", _terminal),
-            ("exact_index_apis", _indexed_evidence),
-            ("indexed_opening_context", _indexed_opening_context),
-            ("persona_memory", _persona_memory),
-            ("mcp_sdk", _mcp),
-            ("acp_editor", _acp_editor),
-            ("managed_docker", _managed_docker),
-        )
+    checks = {
+        "layered_config": _layered_config,
+        "host_research": _host_research,
+        "versioned_voter_role": _roles,
+        "published_personas": _published_personas,
+        "atomic_runtime_runes": _runtime_runes,
+        "guarded_chat": _guarded_chat,
+        "native_tool_proposal_validation": _tool_proposal_validation,
+        "recorded_openrouter_trailer": _recorded_openrouter_trailer,
+        "recorded_tool_cutoff": _recorded_tool_cutoff,
+        "recorded_request_observers": _recorded_request_observers,
+        "darwin_act_resume": _darwin_act_resume,
+        "darwin_native_decision_resume": _darwin_native_decision_resume,
+        "darwin_observe_resume": _darwin_observe_resume,
     }
+    if not editable:
+        checks.update(
+            native_openai_sdk=_native_sdk,
+            avui_workflow=_terminal,
+            exact_index_apis=_indexed_evidence,
+            indexed_opening_context=_indexed_opening_context,
+            persona_memory=_persona_memory,
+            mcp_sdk=_mcp,
+            acp_editor=_acp_editor,
+            managed_docker=_managed_docker,
+        )
+    capabilities = {name: _probe(check) for name, check in checks.items()}
     available = all(row["status"] == "available" for row in capabilities.values())
     return {
         "schema": "wairu.preview.check.v1",
@@ -329,7 +332,9 @@ def preview_report() -> dict:
 
 
 def main() -> int:
-    report = preview_report()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--editable", action="store_true", help="Check the four-repository editable profile")
+    report = preview_report(editable=parser.parse_args().editable)
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["ready"] else 1
 

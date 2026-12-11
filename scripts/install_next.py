@@ -91,6 +91,27 @@ def virtualenv_python(path: Path) -> Path:
     return executable
 
 
+def check_runtime(python: Path) -> None:
+    result = subprocess.run(
+        [str(python), "-I", "-m", "wairu.preview_check", "--editable"],
+        capture_output=True, encoding="utf-8", check=False,
+    )
+    try:
+        report = json.loads(result.stdout)
+        ready = report["ready"] is True
+        unavailable = [name for name, version in report["packages"].items() if version is None]
+        unavailable.extend(name for name, check in report["capabilities"].items()
+                           if check["status"] != "available")
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError("Could not run the editable runtime check. Use a Wairu branch that includes it.") from error
+    if result.returncode or not ready or unavailable:
+        missing = ", ".join(unavailable) or "probe failed"
+        raise ValueError(
+            f"The selected branches lack required Wairu capabilities ({missing}). "
+            "Choose compatible branches with the --NAME-branch options and rerun the installer."
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, nargs="?", default=Path("wairu-next"),
@@ -131,6 +152,7 @@ def main() -> int:
         launcher = python.with_name("wairu-next.exe" if os.name == "nt" else "wairu-next")
         if not launcher.is_file():
             raise ValueError(f"Wairu did not install its launcher at {launcher}.")
+        check_runtime(python)
         print(f"Wairu NEXT launcher: {launcher}")
         return 0
     except subprocess.CalledProcessError as error:

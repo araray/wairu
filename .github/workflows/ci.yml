@@ -68,10 +68,10 @@ jobs:
       - name: Install wairu
         run: pip install -e ".[test]"
 
-      # Hard deps must actually be importable — fail fast here rather than
-      # letting tests skip politely on a broken install.
-      - name: Guard hard dependencies importable
-        run: python -c "import grimoire, llmcore, typer, wairu; print('grimoire/llmcore/typer/wairu importable')"
+      - name: Check editable runtime capabilities
+        run: |
+          python -c "import typer"
+          python -m wairu.preview_check --editable
 
       - name: Version drift check (__version__ vs distribution metadata)
         run: |

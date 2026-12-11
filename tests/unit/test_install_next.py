@@ -1,12 +1,15 @@
 """The editable bootstrap can move older checkouts off the retired branch."""
 
+import json
 import os
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
-from scripts.install_next import checkout
+from scripts.install_next import check_runtime, checkout
 
 
 @pytest.fixture
@@ -80,3 +83,41 @@ def test_editable_bootstrap_preserves_local_work_on_migration(legacy_install, pr
     assert git(working, "branch", "--show-current") == "feature/wairu-next"
     assert git(working, "rev-parse", "HEAD") == previous_head
     assert git(working, "status", "--porcelain") == previous_status
+
+
+def test_editable_runtime_check_reports_missing_capabilities(monkeypatch):
+    def probe(command, **kwargs):
+        assert command == [sys.executable, "-I", "-m", "wairu.preview_check", "--editable"]
+        report = {
+            "ready": False,
+            "packages": {"llmcore": "0.53.0"},
+            "capabilities": {
+                "darwin_act_resume": {"status": "unavailable", "reason": "ImportError"},
+                "layered_config": {"status": "available"},
+            },
+        }
+        return subprocess.CompletedProcess(command, 1, json.dumps(report), "")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    with pytest.raises(ValueError, match="required Wairu capabilities \\(darwin_act_resume\\)"):
+        check_runtime(Path(sys.executable))
+
+
+def test_editable_preview_excludes_provider_and_interface_extras(monkeypatch):
+    from wairu import preview_check
+
+    def optional_dependency():
+        pytest.fail("The editable profile must not load optional packages")
+
+    monkeypatch.setattr(preview_check, "_native_sdk", optional_dependency)
+    monkeypatch.setattr(preview_check, "_terminal", optional_dependency)
+    monkeypatch.setattr(preview_check, "_indexed_evidence", optional_dependency)
+    monkeypatch.setattr(preview_check, "_mcp", optional_dependency)
+    monkeypatch.setattr(preview_check, "_acp_editor", optional_dependency)
+    monkeypatch.setattr(preview_check, "_managed_docker", optional_dependency)
+
+    report = preview_check.preview_report(editable=True)
+
+    assert set(report["packages"]) == {"confy", "grimoire", "llmcore", "wairu"}
+    assert "darwin_act_resume" in report["capabilities"]
+    assert "published_personas" in report["capabilities"]

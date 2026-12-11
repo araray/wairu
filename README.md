@@ -98,6 +98,11 @@ moves to `main` when its commits are already included there. The
 `--llmcore-extras openai,anthropic` to include Anthropic or
 `--llmcore-extras=` for a base install.
 
+The installer checks the runtime APIs used by recorded turns, research,
+and personas before it prints the launcher path. If a branch is too
+old, the installer lists the missing capabilities. Use `--help` for the
+per-repository branch options.
+
 **1. Use an existing virtual environment.** In this workspace, use
 `/av/venvs/wairu`. On other machines, choose a dedicated venv you already
 have.
