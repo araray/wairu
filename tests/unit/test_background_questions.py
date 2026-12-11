@@ -129,7 +129,13 @@ async def test_timed_background_question_keeps_a_foreground_answer_native(tmp_pa
     assert not background.next_background_followup(turn.journal, turn.workspace, turn.parent)
 
 
-async def test_background_offer_pages_fence_births_and_enforce_live_scope(tmp_path):
+async def test_background_offer_pages_fence_births_and_enforce_live_scope(tmp_path, monkeypatch):
+    # This fixture compares cursor boundaries across many writes. The separate
+    # expiry cases advance the clock explicitly.
+    stamp = questions.now_ms()
+    monkeypatch.setattr(questions, "now_ms", lambda: stamp)
+    monkeypatch.setattr(background, "now_ms", lambda: stamp)
+
     async def window(*, parent="owner"):
         turn, call, spec = await opened_question(tmp_path, parent=parent)
         payload = await questions.wait_for_question(turn, 0, call, spec, None)
