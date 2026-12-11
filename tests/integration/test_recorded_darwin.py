@@ -25,9 +25,8 @@ def cut(workspace, env, profile, args, stopped, *, cli=CLI):
     with subprocess.Popen([*cli, "--config", str(profile), *args], cwd=workspace, env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
         try:
-            for _ in range(300):
-                if stopped() or owner.poll() is not None:
-                    break
+            deadline = time.monotonic() + 60
+            while not stopped() and owner.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.07)
             reached = stopped() and owner.poll() is None
         finally:
@@ -165,14 +164,17 @@ main()
         profile.write_text(config.replace("headless_native_response_repair=true", "headless_native_response_repair=false"))
         (workspace / "evidence.txt").write_text("CHANGED_AFTER_APPROVED_READ\n")
         with subprocess.Popen([*CLI, *common, "--resume-turn", turn_id], cwd=workspace, env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
             try:
-                assert repair_dispatched.wait(timeout=100)
+                deadline = time.monotonic() + 100
+                while not repair_dispatched.is_set() and owner.poll() is None and time.monotonic() < deadline:
+                    repair_dispatched.wait(timeout=0.1)
             finally:
                 if owner.poll() is None:
                     owner.kill()
-                owner.communicate(timeout=8)
+                stdout, stderr = owner.communicate(timeout=8)
                 release_repair.set()
+        assert repair_dispatched.is_set(), stdout + stderr + repr(provider.failures)
         refused = invoke(workspace, env, profile, "--resume-turn", turn_id, "--output-format", "jsonl", timeout=100)
         assert refused.returncode == 1 and "Darwin model attempt 4 is unconfirmed" in refused.stderr
         assert len(wire) == 4
