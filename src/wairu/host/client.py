@@ -1112,12 +1112,14 @@ class HostClient:
         """Inspect admission and settlement of an existing steering command."""
         return await self.call("turn.steer.status", turn_id=turn_id, command_id=command_id)
 
-    async def darwin_activity(self, turn_id: str, *, after: int = 0) -> dict[str, Any]:
-        page = await self.call("darwin.turn.follow", turn_id=turn_id, after=after)
-        through, cursor, more = (page.get(key) for key in ("through_seq", "next_after", "has_more"))
-        if (page.get("turn_id") != turn_id or type(through) is not int or type(cursor) is not int
-                or not after <= cursor <= through or type(more) is not bool or more != (cursor < through)
-                or through > after and cursor == after or page.get("state") not in ("open", "closed", "abandoned")
+    async def darwin_activity(self, turn_id: str, *, after: int = 0, through: int | None = None) -> dict[str, Any]:
+        scope = {} if through is None else {"through": through}
+        page = await self.call("darwin.turn.follow", turn_id=turn_id, after=after, **scope)
+        end, cursor, more = (page.get(key) for key in ("through_seq", "next_after", "has_more"))
+        if (page.get("turn_id") != turn_id or type(end) is not int or type(cursor) is not int
+                or (through is not None and through != end)
+                or not after <= cursor <= end or type(more) is not bool or more != (cursor < end)
+                or end > after and cursor == after or page.get("state") not in ("open", "closed", "abandoned")
                 or not isinstance(page.get("records"), list) or type(page.get("local_review")) is not bool
                 or type(page.get("steering_enabled", False)) is not bool):
             raise HostConnectionError("The host returned inconsistent Darwin activity coordinates")
@@ -1127,7 +1129,7 @@ class HostClient:
             or pause.get("state") not in ("ready", "queued", "paused", "idle")
             or (pause["state"] == "idle" and (pause.get("turn_id") is not None or pause.get("at") is not None))
             or (pause["state"] != "idle" and (pause.get("turn_id") != turn_id or type(pause.get("at")) is not int
-                                              or pause["at"] != through))
+                                              or pause["at"] != end))
         ):
             raise HostConnectionError("The host returned invalid Darwin pause coordinates")
         position = after

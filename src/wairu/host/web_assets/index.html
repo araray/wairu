@@ -19,7 +19,7 @@
   <main>
     <aside id="workspace-rail" class="rail" aria-labelledby="turn-heading">
       <div id="scopes" class="row scope-switch" role="group" aria-label="Workspace views">
-        <button type="button" data-scope="turns" aria-pressed="true">Coding turns</button>
+        <button type="button" data-scope="turns" aria-pressed="true">Turns</button>
         <button type="button" data-scope="workflows" aria-pressed="false">Workflows</button>
         <button type="button" data-scope="deliverables" aria-pressed="false">Deliverables</button>
       </div>
@@ -85,6 +85,11 @@
         <h3>Pending approvals</h3>
         <div id="approval-list" class="row"></div>
         <div id="approval-detail"></div>
+      </section>
+      <section id="questions" class="panel" aria-labelledby="questions-heading" hidden>
+        <h3 id="questions-heading">Questions</h3>
+        <div id="question-list" class="row"></div>
+        <div id="question-detail"></div>
       </section>
       <section id="transcript" aria-label="Transcript" hidden>
         <button id="earlier" type="button" hidden>Load earlier events</button>

@@ -263,10 +263,18 @@ class HostService:
     def _dispatch(self, method, params):
         match method:
             case "session.list" | "swarm.list":
-                require_fields(params, optional=("limit",))
+                require_fields(params, optional=("limit", "include_darwin") if method == "session.list" else ("limit",))
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
                 category = "coding" if method == "session.list" else "swarm"
                 try:
+                    if _boolean(params.get("include_darwin", False), "include_darwin"):
+                        with self.journal.transaction() as db:
+                            rows = db.execute("""
+                                SELECT id,parent,created,tail,CASE category WHEN 'coding' THEN 'lite' ELSE 'darwin' END AS engine
+                                FROM streams WHERE workspace=? AND category IN ('coding','darwin-interactive','darwin-headless')
+                                ORDER BY created DESC,id LIMIT ?
+                            """, (self.workspace, limit)).fetchall()
+                            return {"streams": [dict(row) for row in rows]}
                     return {"streams": self.journal.streams(self.workspace, category, limit=limit)}
                 except (FileNotFoundError, UninitializedJournal):
                     return {"streams": []}
@@ -392,7 +400,8 @@ class HostService:
                         darwin=scope["category"] != "coding",
                     )
                     if snapshot:
-                        view.update(after=after, pending=window_approvals(db, self.workspace, turn, tail))
+                        view.update(after=after, pending=window_approvals(db, self.workspace, turn, tail),
+                                    engine="lite" if scope["category"] == "coding" else "darwin")
                 return self._open_view("coding", view) if snapshot else view
             case "conversation.transcript":
                 require_fields(params, ("anchor_turn_id",),
@@ -693,13 +702,14 @@ class HostService:
             case "darwin.turn.follow":
                 from wairu.host.darwin_feed import DarwinFeed
 
-                require_fields(params, ("turn_id",), ("after", "limit"))
+                require_fields(params, ("turn_id",), ("after", "limit", "through"))
                 turn_id = _stream_id(params["turn_id"], "turn_id")
                 after = _number(params.get("after", 0), "after", 0)
                 limit = _number(params.get("limit", 32), "limit", 1, 32)
+                through = _number(params["through"], "through", after) if "through" in params else None
                 if self._darwin_feed is None:
                     self._darwin_feed = DarwinFeed(self.journal, self.workspace)
-                return self._darwin_feed.read(turn_id, after=after, limit=limit)
+                return self._darwin_feed.read(turn_id, after=after, limit=limit, through=through)
             case "darwin.response":
                 from wairu.host.darwin_feed import structured_response_view
 

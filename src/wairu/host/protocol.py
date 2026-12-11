@@ -114,6 +114,7 @@ class HostConnection:
                     "transcript_text_integrity": 1,
                     "transcript_headless": 1,
                     "transcript_darwin": 1,
+                    "browser_darwin": 1,
                     "darwin_provider_retry": 1,
                     "darwin_pause": 1,
                     "darwin_questions": 1,

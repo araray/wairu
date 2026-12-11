@@ -78,7 +78,7 @@ class DarwinFeed:
         local_review = False
         owner_active = None
         questions = recording.opening.get("darwin_questions", {})
-        if not has_more and recording.pending:
+        if not has_more and next_after == scope["tail"] and recording.pending:
             pending = recording.extra.get("pending_approval") or {}
             if interactive and pending.get("decision") == "waiting":
                 if shared := pending.get("shared_review"):

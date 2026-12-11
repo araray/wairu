@@ -14605,12 +14605,11 @@ for this bridge, so keep it private. The browser removes the token from the
 address bar and keeps it in tab storage. Stop the bridge with Ctrl+C to end
 access. Use `--port PORT` for a fixed loopback port.
 
-Select a recorded turn or enter its full ID. The transcript follows committed
-events and can page back. Live model output and MCP tool progress appear below
-the saved transcript while the corresponding work is active. The other views
-open the saved conversation plan, reviewed file diffs, job output and verified
-artifact ranges. Pending tool requests include the recorded arguments and any
-saved patch.
+Select a recorded Lite or Darwin turn, or enter its full ID. The transcript
+follows committed events and can page back. Lite also shows live model output,
+MCP tool progress, the saved plan, reviewed diffs and job output. Darwin shows
+recorded model attempts, tool effects and approvals in its transcript. Both
+engines support opening verified artifacts.
 
 Switch to **Workflows** to follow a run's steps, dependencies and mapped work.
 Open a worker roster or a swarm or council timeline from its admitted step.
@@ -14628,9 +14627,20 @@ For generated media, set `retain_artifacts = true` in `[wairu.plugins.media]`.
 To approve or deny a reviewed proposal from the browser, start the bridge
 with `--control` and use a writable host. Decisions go to the same journal
 the terminal follows. The original turn or workflow runs the approved work.
+For an interactive Darwin turn, enable `repl_share_approvals = true` in
+`[wairu.darwin]` when recording that turn. Open the proposal to see the
+reviewed arguments and any file, shell or coordination preview.
 If the host disconnects, the browser keeps its transcript cursor and reconnects
 for reads. Check the transcript for a decision or reopen a still-pending
 proposal before acting again.
+
+The local **Questions** panel opens individual questions and forms. For
+Darwin, enable `repl_questions` and `repl_share_questions` for blocking
+questions, or `repl_background_questions` and `repl_share_questions` for
+background questions in `[wairu.darwin]`. A writable host and `--control`
+allow you to send a complete answer. If the turn has closed, an answer to an
+open background question queues a follow-up in the original conversation.
+The panel is available on the local browser link.
 
 #### Share one turn or workflow through an HTTPS tunnel
 

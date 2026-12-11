@@ -18,13 +18,17 @@ from wairu.host.artifact_document import MARKDOWN_PREVIEW_BYTES, MARKDOWN_TYPE, 
 from wairu.host.browser_grants import BrowserGrant, BrowserGrants, share_address
 from wairu.host.client import HostConnectionError, attach_host, interaction_arguments
 from wairu.host.protocol import INTERACTION_DENIAL_REASON, HostError, require_fields
+from wairu.sessions.darwin_activity import format_darwin_receipt
 from wairu.sessions.produced_artifacts import PRODUCED_KINDS
 from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
+from wairu.sessions.user_questions import ANSWER_JSON_BYTES
 
 _LOCAL = "127.0.0.1"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _GRANT = web.RequestKey("grant", BrowserGrant) if hasattr(web, "RequestKey") else "wairu_browser_grant"
 _WORKFLOW_DECIDE = "workflow.approval.decide"
+_DARWIN_DECIDE = "darwin.review.decide"
+_QUESTION_METHODS = {"choice": "question", "form": "question.form", "background": "question.background"}
 _MEDIA_PREVIEW_BYTES = 20 * 1024 * 1024
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/styles.css": ("styles.css", "text/css")}
@@ -164,11 +168,13 @@ class BrowserCompanion:
         for path, handler in (
             (turn, self.transcript), (turn + "/text/{seq}", self.transcript_text), (turn + "/diff", self.diff),
             (turn + "/approvals/{approval}", self.approval),
+            (turn + "/darwin-approvals/{approval}", self.darwin_approval),
             (workflow, self.workflow),
             (step + "/approvals/{approval}", self.workflow_approval), (step + "/children/{child}", self.workflow_timeline),
         ):
             app.router.add_get(path, handler, allow_head=False)
         app.router.add_post(turn + "/approvals/{approval}", self.decide)
+        app.router.add_post(turn + "/darwin-approvals/{approval}", self.decide_darwin)
         app.router.add_post(step + "/approvals/{approval}", self.decide_workflow)
         catalogs = (turn, workflow) if remote else (turn, workflow, "/api/deliverables/{kind}/{catalog}")
         for scope in catalogs:
@@ -181,9 +187,11 @@ class BrowserCompanion:
             for path, handler in (
                 ("/api/turns", self.turns), ("/api/workflows", self.workflows), (turn + "/plan", self.plan),
                 (turn + "/jobs", self.jobs), (turn + "/jobs/{job}", self.job),
+                (turn + "/questions", self.questions), (turn + "/questions/{kind}/{question}", self.question),
                 ("/api/deliverables", self.artifact_catalogs),
             ):
                 app.router.add_get(path, handler, allow_head=False)
+            app.router.add_post(turn + "/questions/{kind}/{question}", self.answer_question)
             if self.share:
                 app.router.add_get("/api/share/grants", self.list_grants, allow_head=False)
                 app.router.add_post("/api/share/grants", self.create_grant)
@@ -221,13 +229,18 @@ class BrowserCompanion:
             raise HostError("invalid_params", "Choose an exact turn or workflow and a share role")
         if type(minutes) is not int or not 1 <= minutes <= 1440:
             raise HostError("invalid_params", "Use a lifetime from one to 1440 minutes")
+        if role == "controller" and not self.approval_control(request):
+            raise HostError("forbidden", "Start the browser with --control and use a writable host")
         capability = "interaction.decide" if kind == "turn" else _WORKFLOW_DECIDE
         async with self.attach() as host:
+            view = None
+            if kind == "turn":
+                view = await host.turn_transcript_snapshot(record, limit=1)
+                if view.get("engine") == "darwin":
+                    capability = _DARWIN_DECIDE
             if role == "controller" and not self.can_decide(request, host, capability):
                 raise HostError("forbidden", "Start the browser with --control and use a writable host")
-            if kind == "turn":
-                await host.turn_transcript_snapshot(record, limit=1)
-            else:
+            if view is None:
                 await host.workflow_view(record)
         grant, secret = self.grants.issue(kind, record, role, minutes)
         return web.json_response({"grant": grant.view(), "link": f"{self.share[0]}/#{secret}"}, status=201)
@@ -242,18 +255,44 @@ class BrowserCompanion:
 
     async def turns(self, request):
         async with self.attach() as host:
-            result = await host.call("session.list", limit=60)
+            options = {"include_darwin": True} if host.hello.get("browser_darwin") == 1 else {}
+            result = await host.call("session.list", limit=60, **options)
             return web.json_response({**result, "workspace": str(self.workspace), "control": self.can_decide(request, host)})
 
     async def transcript(self, request):
         options = {key: _integer(request.query[key]) for key in ("after", "through") if key in request.query}
         async with self.attach() as host:
-            turn = request.match_info["turn"]
+            turn = UUID(request.match_info["turn"]).hex
             view = await host.turn_transcript_snapshot(turn, **options)
-            if "through" not in options and view["turn_state"] == "open" and "session.live" in host.hello["capabilities"]:
-                view["live"] = await host.read_live_response(turn)
-            view["control"] = self.can_decide(request, host)
+            if view.get("engine") == "darwin" and host.hello.get("browser_darwin") == 1:
+                await self.darwin_transcript(request, host, view, current="through" not in options)
+            else:
+                if "through" not in options and view["turn_state"] == "open" and "session.live" in host.hello["capabilities"]:
+                    view["live"] = await host.read_live_response(turn)
+                view["control"] = self.can_decide(request, host)
+                view["question_view"] = request.get(_GRANT) is None and "question.pending" in host.hello["capabilities"]
             return web.json_response(view)
+
+    async def darwin_transcript(self, request, host, view, *, current):
+        cursor, end = view["after"], view["next_after"]
+        entries = {row["seq"]: row for row in view["records"]}
+        while True:
+            activity = await host.darwin_activity(view["turn_id"], after=cursor, through=end)
+            for row in activity["records"]:
+                if row["seq"] not in entries:
+                    entries[row["seq"]] = {"seq": row["seq"], "at": row["at"], "kind": "darwin.activity",
+                                           "text": format_darwin_receipt({**row, "sequence": row["seq"]})}
+            cursor = activity["next_after"]
+            if cursor == end:
+                break
+        view["records"] = [entries[seq] for seq in sorted(entries)]
+        view["control"] = activity["interactive"] and self.can_decide(request, host, _DARWIN_DECIDE)
+        view["question_view"] = request.get(_GRANT) is None and bool(activity.get("questions_enabled"))
+        if current:
+            review = activity["review"]
+            view["pending"] = [review] if review else []
+            view["owner_active"] = activity["owner_active"]
+            view["local_review"] = activity["local_review"]
 
     async def transcript_text(self, request):
         seq = _integer(request.match_info["seq"], 1)
@@ -408,6 +447,102 @@ class BrowserCompanion:
             decision = await host.call("interaction.decide", turn_id=turn, request_id=approval, at=at,
                                        arguments_sha256=digest, approved=approved, **reason)
             return web.json_response(decision)
+
+    async def darwin_approval(self, request):
+        turn = UUID(request.match_info["turn"]).hex
+        review_id = _digest(request.match_info["approval"])
+        async with self.attach() as host:
+            record = await host.call("darwin.review.read", turn_id=turn, review_id=review_id)
+            if record.get("turn_id") != turn:
+                raise HostConnectionError("Unexpected Darwin review coordinates")
+            if decision := record.get("decision"):
+                if decision.get("turn_id") != turn or decision.get("review_id") != review_id:
+                    raise HostConnectionError("Unexpected Darwin decision coordinates")
+                return web.json_response({**decision, "state": "decided"})
+            offer = record.get("review")
+            if not offer or offer.get("review_id") != review_id:
+                raise HostError("not_found", "No shared Darwin review at this address")
+            view = {**offer, "state": "pending" if offer["decision"] == "waiting" else offer["decision"]}
+            if view["state"] == "pending" and self.can_decide(request, host, _DARWIN_DECIDE):
+                view["review"] = {"tag": self.review_tag(request, "darwin", turn, review_id)}
+            return web.json_response(view)
+
+    async def decide_darwin(self, request):
+        body = await self.decision_body(request)
+        turn = UUID(request.match_info["turn"]).hex
+        review_id = _digest(request.match_info["approval"])
+        if not hmac.compare_digest(_digest(body["tag"]), self.review_tag(request, "darwin", turn, review_id)):
+            return _error(409, "review_changed", "Open the exact Darwin approval before deciding")
+        async with self.attach() as host:
+            if not self.can_decide(request, host, _DARWIN_DECIDE):
+                raise HostError("forbidden", "The workspace host is read-only")
+            return web.json_response(await host.call(_DARWIN_DECIDE, turn_id=turn, review_id=review_id,
+                                                     approved=body["approved"]))
+
+    async def questions(self, request):
+        turn = UUID(request.match_info["turn"]).hex
+        after = _integer(request.query.get("after", "0"))
+        through = _integer(request.query["through"], after) if "through" in request.query else None
+        async with self.attach() as host:
+            methods = host.hello["capabilities"]
+            items = []
+            if not after:
+                for kind in ("choice", "form"):
+                    if f"{_QUESTION_METHODS[kind]}.pending" in methods:
+                        if item := await host.pending_question(turn, form=kind == "form"):
+                            title = item["question"] if kind == "choice" else item["questions"][0]["question"]
+                            items.append({"kind": kind, "question_id": item["question_id"], "at": item["at"],
+                                          "title": title.strip().splitlines()[0][:120]})
+            if "question.background.page" in methods:
+                page = await host.background_question_page(turn, after=after, through=through, limit=8)
+                windows = ([page["foreground"]] if page["foreground"] else []) + page["questions"]
+                items.extend({"kind": "background", **item} for item in windows)
+                through, next_after = page["through"], page["next_after"]
+            else:
+                next_after = None
+            return web.json_response({"questions": items, "through": through, "next_after": next_after})
+
+    @staticmethod
+    def question_coordinates(request):
+        turn = UUID(request.match_info["turn"]).hex
+        question = _digest(request.match_info["question"])
+        method = _QUESTION_METHODS.get(request.match_info["kind"])
+        if method is None:
+            raise HostError("not_found", "Unknown browser question type")
+        return turn, question, method
+
+    async def question(self, request):
+        turn, question, method = self.question_coordinates(request)
+        async with self.attach() as host:
+            record = await host.call(f"{method}.read", turn_id=turn, question_id=question)
+            if record.get("turn_id") != turn or record.get("question_id") != question:
+                raise HostConnectionError("Unexpected question coordinates")
+            if record["state"] in ("open", "pending") and self.can_decide(request, host, f"{method}.answer"):
+                at = record["at"]
+                record["review"] = {"at": at, "tag": self.review_tag(request, method, turn, question, at)}
+            return web.json_response(record)
+
+    async def answer_question(self, request):
+        turn, question, method = self.question_coordinates(request)
+        if not self.approval_control(request):
+            raise HostError("forbidden", "This browser companion is read-only")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(reason="Send a JSON question answer")
+        body = await request.clone(client_max_size=ANSWER_JSON_BYTES).json()
+        if not isinstance(body, dict):
+            raise ValueError("Invalid question answer")
+        require_fields(body, ("at", "tag", "command_id", "answer"))
+        at, tag = body["at"], _digest(body["tag"])
+        if type(at) is not int or not 0 < at < 2**63 or not isinstance(body["command_id"], str):
+            raise ValueError("Invalid question answer coordinates")
+        command = UUID(body["command_id"]).hex
+        if not hmac.compare_digest(tag, self.review_tag(request, method, turn, question, at)):
+            return _error(409, "review_changed", "Open the exact question before answering")
+        async with self.attach() as host:
+            if not self.can_decide(request, host, f"{method}.answer"):
+                raise HostError("forbidden", "The workspace host is read-only")
+            return web.json_response(await host.call(f"{method}.answer", turn_id=turn, question_id=question,
+                                                     at=at, command_id=command, answer=body["answer"]))
 
     async def workflows(self, request):
         async with self.attach() as host:

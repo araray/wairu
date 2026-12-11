@@ -117,6 +117,7 @@ function eventRow(row, turn) {
   const card = element("li", undefined, "event");
   const heading = element("header");
   const labels = {"turn.opened": "You", "turn.closed": "Wairu",
+    "darwin.activity": "Activity",
     "approval.requested": "Approval requested", "approval.decided": row.approved ? "Approved" : "Denied"};
   heading.append(element("strong", labels[row.kind] || row.kind.replace(".", " ")),
                  element("small", "#" + row.seq + (row.tool ? " · " + row.tool : "")));
@@ -157,7 +158,7 @@ async function listWorkspace() {
   state.control = result.control;
   byId("workspace").textContent = result.workspace;
   const list = byId("turns");
-  const key = JSON.stringify([scope, result.streams.map(row => [row.id, row.created, row.ritual])]);
+  const key = JSON.stringify([scope, result.streams.map(row => [row.id, row.created, row.ritual, row.engine])]);
   if (key !== list.dataset.key) {
     list.replaceChildren(...result.streams.map(row => {
       const item = element("li");
@@ -165,7 +166,9 @@ async function listWorkspace() {
       open.dataset.turn = row.id;
       open.title = row.id;
       const date = new Date(row.created);
-      if (!isNaN(date.valueOf())) open.append(element("small", date.toLocaleString()));
+      const details = [row.engine === "darwin" ? "Darwin" : row.engine === "lite" ? "Lite" : "",
+        isNaN(date.valueOf()) ? "" : date.toLocaleString()].filter(Boolean);
+      if (details.length) open.append(element("small", details.join(" · ")));
       item.append(open);
       return item;
     }));
@@ -208,7 +211,10 @@ async function reviewApproval(path) {
   }
   const {diff, ...request} = offer.request || {};
   card.append(element("pre", JSON.stringify(offer.arguments ?? request, null, 2)));
-  if (offer.diff || diff) card.append(element("pre", offer.diff || diff));
+  if (offer.file?.path) card.append(element("p", offer.file.path));
+  if (offer.diff || offer.file?.diff || diff) card.append(element("pre", offer.diff || offer.file.diff || diff));
+  if (offer.shell) card.append(element("pre", JSON.stringify(offer.shell, null, 2)));
+  if (offer.coordination) card.append(element("pre", JSON.stringify(offer.coordination, null, 2)));
   if (!offer.review) return;
   const choices = element("div", undefined, "row approval-actions");
   let reasonInput;
@@ -243,6 +249,112 @@ async function reviewApproval(path) {
   card.append(choices);
 }
 
+async function pollQuestions(turn, generation) {
+  const {questionAfter: after, questionThrough: through} = state;
+  const path = code(turn, "questions");
+  const page = await api(path + (after ? `?after=${after}&through=${through}` : ""));
+  if (generation !== state.generation || after !== state.questionAfter || through !== state.questionThrough) return;
+  const list = byId("question-list");
+  const detail = byId("question-detail");
+  const key = JSON.stringify([after, page.next_after, page.through, page.questions]);
+  byId("questions").hidden = !page.questions.length && !detail.firstChild && !after;
+  if (list.dataset.key === key) return;
+  list.dataset.key = key;
+  list.replaceChildren(...page.questions.map(item => button(item.title, () =>
+    openQuestion(`${path}/${item.kind}/${item.question_id}`))));
+  if (after) list.append(button("First questions", () => {
+    state.questionAfter = 0;
+    state.questionThrough = null;
+    return pollQuestions(turn, generation);
+  }));
+  if (page.next_after != null) list.append(button("Next questions", () => {
+    state.questionAfter = page.next_after;
+    state.questionThrough = page.through;
+    return pollQuestions(turn, generation);
+  }));
+}
+
+function questionField(item, index) {
+  const group = element("fieldset");
+  group.append(element("legend", item.question));
+  const choices = item.choices.map(choice => {
+    const control = element("input");
+    control.type = item.multi_select ? "checkbox" : "radio";
+    control.name = "question-" + index;
+    control.value = choice.id;
+    const label = element("label");
+    label.append(control, element("span", " " + choice.label));
+    if (choice.description) label.append(element("small", choice.description));
+    group.append(label);
+    return control;
+  });
+  let textInput;
+  if (item.allow_text) {
+    const label = element("label", choices.length ? "Write your own answer" : "Your answer");
+    textInput = element("textarea");
+    textInput.maxLength = 4096;
+    label.append(textInput);
+    group.append(label);
+  }
+  return {group, answer() {
+    const selected = choices.filter(choice => choice.checked).map(choice => choice.value);
+    const text = textInput?.value;
+    if (text?.trim()) {
+      if (selected.length) throw Error("Use either a listed choice or your written answer for each question.");
+      if (new TextEncoder().encode(text).length > 4096) throw Error("Keep each written answer within 4,096 bytes.");
+      return {text};
+    }
+    if (!selected.length) throw Error("Answer every question before submitting.");
+    return item.multi_select ? {choice_ids: selected} : {choice_id: selected[0]};
+  }};
+}
+
+async function openQuestion(path) {
+  const detail = byId("question-detail");
+  const marker = element("p", "Opening question");
+  detail.replaceChildren(marker);
+  const record = await api(path);
+  if (!marker.isConnected) return;
+  const card = element("div");
+  const close = button("Close question", () => detail.replaceChildren());
+  detail.replaceChildren(card, close);
+  if (!record.question && !record.questions?.length) {
+    card.append(element("p", "Question " + pretty(record.state) + "."));
+    return;
+  }
+  const deadline = new Date(record.answer_deadline_ms ?? record.deadline_ms);
+  if (!isNaN(deadline.valueOf())) card.append(element("p", "Answer by " + deadline.toLocaleString()));
+  const items = record.questions || [record];
+  const fields = items.map(questionField);
+  for (const field of fields) {
+    field.group.disabled = !record.review;
+    card.append(field.group);
+  }
+  if (!record.review) return;
+  let staged;
+  const send = button("Submit answer", async () => {
+    if (!staged) {
+      const answers = fields.map(field => field.answer());
+      const answer = record.questions ? {answers: items.map((item, index) => ({id: item.id, answer: answers[index]}))} : answers[0];
+      staged = {...record.review, command_id: crypto.randomUUID(), answer};
+      for (const field of fields) field.group.disabled = true;
+    }
+    try {
+      const receipt = await api(path, staged);
+      if (card.isConnected) {
+        notice(receipt.state === "queued" ? "Background answer queued." : "Answer recorded.");
+        send.remove();
+      }
+    } catch (error) {
+      if (card.isConnected) {
+        send.textContent = "Retry the same answer";
+        notice(error.message);
+      }
+    }
+  });
+  card.append(send);
+}
+
 async function pollTurn() {
   const {turn, cursor, generation} = state;
   if (!turn) return;
@@ -251,12 +363,21 @@ async function pollTurn() {
   state.start ??= page.after;
   state.cursor = page.next_after;
   state.control = page.control;
+  const darwin = page.engine === "darwin";
+  for (const item of byId("views").querySelectorAll('[data-view="plan"], [data-view="diff"], [data-view="jobs"]')) {
+    item.hidden = darwin;
+  }
+  if (darwin && byId("views").querySelector('button[hidden][aria-pressed="true"]')) await showView("transcript");
   byId("earlier").hidden = state.start === 0;
-  byId("turn-state").textContent = safe(page.turn_state + " · through #" + page.through_seq);
+  const presence = page.owner_active === true ? "owner active" : page.owner_active === false ? "owner offline" : "";
+  byId("turn-state").textContent = safe([darwin ? "Darwin" : "", page.turn_state, "through #" + page.through_seq,
+    presence, page.local_review ? "Approval in the owning client" : ""].filter(Boolean).join(" · "));
   byId("records").append(...page.records.map(row => eventRow(row, turn)));
-  approvals(page.pending.map(row => ({label: row.tool + " · #" + row.seq, path: code(turn, "approvals/" + row.request_id)})));
+  const reviewPath = darwin ? "darwin-approvals/" : "approvals/";
+  approvals(page.pending.map(row => ({label: row.tool + " · #" + row.seq, path: code(turn, reviewPath + row.request_id)})));
   updateShareTarget();
   renderLive(page.live);
+  if (page.question_view) await pollQuestions(turn, generation);
 }
 
 async function earlier() {
@@ -307,6 +428,12 @@ function selectRecord(id) {
   clearShareLink();
   notice();
   approvals([]);
+  state.questionAfter = 0;
+  state.questionThrough = null;
+  byId("questions").hidden = true;
+  byId("question-list").replaceChildren();
+  delete byId("question-list").dataset.key;
+  byId("question-detail").replaceChildren();
   renderLive(null);
   showView(id ? workflow ? "steps" : "transcript" : null);
 }
