@@ -8,6 +8,7 @@ import multiprocessing
 import re
 import shlex
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -22,6 +23,33 @@ from wairu.sessions.coding_handoff import CATEGORY
 routes = sdk_routes
 _OPENAI_MODEL = "gpt-4o-mini"
 _RESPONSES_MODEL = "gpt-6.2-sol"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_assignment", [False, True], ids=["restore", "deduplicate"])
+async def test_prepared_worker_retry_restores_the_pinned_assignment(prior_assignment):
+    from wairu.sessions.coding_archive import storage_binding
+    from wairu.sessions.coding_handoff import _handoff
+    from wairu.sessions.reactive_compaction import recovery_options
+
+    async def chat(*, context_recovery=None):
+        pytest.fail("Restoring request options must not dispatch")
+
+    client = SimpleNamespace(chat=chat, chat_with_usage=chat,
+                             get_runtime_config=lambda _: {"type": "json", "path": "saved-sessions"})
+    task = "Check the original source observations."
+    guidance = "Preserve the exact verifiable evidence."
+    expected_guidance = f"{guidance}\n\nOriginal worker assignment:\n{task}"
+    handoff = {"storage": storage_binding(client), "retain_assignment": True, "source_ids": ["opening-source"],
+               "source_digest": "sha256:" + "0" * 64, "text": "Saved conversation evidence."}
+    receipts = SimpleNamespace(opened={"prompt": task}, image_limits=None, last_context_rejection=None,
+                               context_retry={"step": 4, "handoff": handoff})
+
+    prepared = await recovery_options(client, receipts, 4, "saved-request", {}, worker_options={
+        "request_guidance": expected_guidance if prior_assignment else guidance,
+    })
+    assert prepared["request_guidance"] == expected_guidance
+    assert prepared["history_handoff"] == _handoff(handoff)
 
 
 class _ExitPrompt:

@@ -272,10 +272,10 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
         if handoff["storage"] != storage_binding(client):
             raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
         if worker_options is not None and handoff.get("retain_assignment"):
-            from wairu.sessions.headless_compaction import _assignment_guidance
+            from wairu.sessions.headless_compaction import worker_assignment_guidance
             from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
-            guidance = _assignment_guidance(worker_options.get("request_guidance"), receipts.opened["prompt"])
+            guidance = worker_assignment_guidance(worker_options.get("request_guidance"), receipts.opened["prompt"])
             if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
                 raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
             options = {**options, "request_guidance": guidance}
