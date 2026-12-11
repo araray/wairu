@@ -55,7 +55,16 @@ def _stamp(info: os.stat_result) -> tuple:
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _file_input(path: Path, remaining: int, deadline: float) -> tuple[int | None, str | None, int]:
+def _visible_stamp(path: Path) -> tuple | None:
+    if path.resolve() != path:
+        raise ValueError("Verifier input crosses a linked path")
+    try:
+        return _stamp(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
+def _file_input(path: Path, remaining: int, deadline: float) -> tuple[os.stat_result | None, str | None, int]:
     opened = False
     try:
         with open_canonical_file(path) as stream:
@@ -72,12 +81,12 @@ def _file_input(path: Path, remaining: int, deadline: float) -> tuple[int | None
                 digest.update(block)
             if (
                 read != before.st_size or _stamp(before) != _stamp(os.fstat(stream.fileno()))
-                or _stamp(before) != _stamp(path.lstat()) or path.resolve() != path
+                or _stamp(before) != _visible_stamp(path)
             ):
                 raise ValueError("Verifier input changed during observation")
-            return stat.S_IMODE(before.st_mode), digest.hexdigest(), read
+            return before, digest.hexdigest(), read
     except FileNotFoundError:
-        if opened or path.resolve() != path:
+        if opened or _visible_stamp(path) is not None:
             raise ValueError("Verifier input changed or crosses a linked path") from None
         return None, None, 0
 
@@ -93,16 +102,23 @@ def observe_check_inputs(root: Path, scope: dict, required_paths: str | tuple[st
             return None
         remaining = scope["max_bytes"]
         rows = []
+        observed = []
         for path in sorted(paths):
             if monotonic() >= deadline:
                 return None
-            mode, digest, read = _file_input(root / path, remaining, deadline)
-            if mode is None and path in scope["paths"]:
+            source = root / path
+            info, digest, read = _file_input(source, remaining, deadline)
+            if info is None and path in scope["paths"]:
                 return None
             remaining -= read
+            mode = stat.S_IMODE(info.st_mode) if info is not None else None
             rows.append((path, mode, digest))
+            observed.append((source, _stamp(info) if info is not None else None))
         if not scope["paths"] and _git_paths(root, scope, deadline) | required != paths:
             return None
+        for source, stamp in observed:
+            if monotonic() >= deadline or _visible_stamp(source) != stamp:
+                return None
         return contract_digest(rows) if monotonic() < deadline else None
     except (OSError, RuntimeError, ValueError, OverflowError):
         return None

@@ -243,6 +243,31 @@ def test_verifier_fingerprint_fails_closed_on_excess_or_linked_inputs(tmp_path):
     assert observe_check_inputs(root, scope, task_path) is None
 
 
+def test_verifier_fingerprint_checks_earlier_inputs_after_the_last_read(tmp_path, monkeypatch):
+    from wairu import spec_check_inputs
+
+    source = tmp_path / "app.py"
+    source.write_text("VALUE = 1\n")
+    (tmp_path / "tasks.md").write_text("- [x] Verified\n")
+    scope = {"version": 1, "paths": ["app.py"], "max_paths": 2, "max_bytes": 100, "seconds": 5}
+    before = observe_check_inputs(tmp_path, scope, "tasks.md")
+    assert before
+    observe_file = spec_check_inputs._file_input
+
+    def change_source_during_task_read(path, remaining, deadline):
+        result = observe_file(path, remaining, deadline)
+        if path.name == "tasks.md":
+            source.write_text("VALUE = 2\n")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spec_check_inputs, "_file_input", change_source_during_task_read)
+        assert observe_check_inputs(tmp_path, scope, "tasks.md") is None
+
+    after = observe_check_inputs(tmp_path, scope, "tasks.md")
+    assert after and after != before
+
+
 def test_stock_openspec_does_not_confuse_planning_and_implementation(tmp_path):
     (tmp_path / ".git").mkdir()
     write(tmp_path, "openspec/config.yaml", "schema: spec-driven\n")
