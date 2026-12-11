@@ -4301,19 +4301,19 @@ authorizes one resend if the original reply cannot be recovered. An
 approval saved before a crash can be used on the next ordinary resume.
 The timeline shows the authorizing generation and the original request.
 
-For a standalone buffered worker on a supported direct route, you can
-give the saved request a longer HTTP read timeout. Inspect the current
-generation with `wairu swarm status` first.
+For a standalone Lite worker on a supported direct route, you can give
+one saved buffered or streaming request a longer HTTP read timeout.
+Inspect the current generation with `wairu swarm status` first.
 
 ```sh
 wairu swarm resume BATCH_ID --generation 2 --member 1 \
   --retry-unknown --retry-read-timeout 420
 ```
 
-Wairu pins the timeout to the selected unanswered attempt. The request
-keeps its original model, provider configuration and tool feedback. The
-worker's other requests use the configured timeout. Inspect the saved
-override in `wairu swarm timeline BATCH_ID --member 1`.
+Wairu pins the timeout to the selected unanswered attempt and looks for
+a saved reply before it resends. The resend keeps its original model,
+provider configuration, streaming mode and tool feedback. Inspect the
+saved override in `wairu swarm timeline BATCH_ID --member 1`.
 
 #### Use OpenRouter for a budgeted swarm
 
