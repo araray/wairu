@@ -147,6 +147,8 @@ class DarwinAcp(WairuAcp):
         if attempt := status["pending_provider_at"]:
             message += f" Attempt {attempt} is unconfirmed. Send `/retry-provider {turn.writer.id} {attempt}` to authorize one resend."
         elif turn.pending:
+            if read := status.get("pending_read_observation"):
+                message += f" Saved {read['tool']} result from iteration {read['iteration']}."
             message += " Send `/resume` to continue from the recorded boundary."
         await bridge.send_text(message)
         return {"wairu.dev/turnId": turn.writer.id, "wairu.dev/darwinRecovery": status}

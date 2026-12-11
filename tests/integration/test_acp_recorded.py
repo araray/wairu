@@ -2453,6 +2453,124 @@ async def test_acp_darwin_rechecks_an_approved_buffer_and_resumes_the_original_s
             assert settled["structured_response"] == turn_value
 
 
+async def test_acp_darwin_resumes_the_original_unsaved_editor_read(tmp_path):
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_recording import find_darwin_recording
+
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "answer.py"
+    target.write_text("DISK_VALUE\n")
+    original, changed = "UNSAVED_ORIGINAL", "UNSAVED_AFTER_RESTART"
+    marker = tmp_path / "read-committed"
+    entry = f"""
+import asyncio
+from pathlib import Path
+from llmcore.agents.cognitive.phases import cycle
+from wairu.cli.main import main
+
+act = cycle.act_phase
+async def stop_after_read(*args, **kwargs):
+    output = await act(*args, **kwargs)
+    if kwargs["act_input"].tool_call.name == "read_editor_lines" and output.success:
+        Path({str(marker)!r}).touch()
+        await asyncio.sleep(120)
+    return output
+
+cycle.act_phase = stop_after_read
+main()
+"""
+    fixture = Script()
+    decisions = []
+    final = "Read the original editor buffer."
+
+    def answer(body):
+        text = json.dumps(body["messages"])
+        assert changed not in text and "DISK_VALUE" not in text
+        if "strategic planning agent" in text:
+            decisions.append("plan")
+            return "1. Read the editor buffer.\n2. Report the observed value."
+        if decisions == ["plan"]:
+            assert "read_editor_lines" in {tool["function"]["name"] for tool in body["tools"]}
+            decisions.append("read")
+            return "buffer", "read_editor_lines", {"path": target.name, "limit": 1}
+        assert original in text and "Executed read_editor_lines" in text
+        decisions.append("answer")
+        return f"Final Answer: {final}"
+
+    class BufferClient(EditorClient):
+        def __init__(self, value):
+            super().__init__(project)
+            self.value = value
+
+        async def read_text_file(self, session_id, path, **kwargs):
+            assert path == str(target)
+            self.buffer_reads.append(path)
+            return {"content": self.value + "\n"}
+
+    fixture.answer = answer
+    with replacement.serve(fixture) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(profile.read_text() + "repl_read_observation_bytes = 4096\n")
+        args = ("--config", str(profile), "acp", "--engine", "darwin")
+        launcher = str(Path(sys.executable).with_name("wairu"))
+
+        def launch(client, prefix=(launcher,)):
+            return acp.spawn_agent_process(client, *prefix, *args, cwd=project, env=env, use_unstable_protocol=True)
+
+        async def initialize(connection, *, read_buffer=True):
+            capabilities = schema.ClientCapabilities(fs=schema.FileSystemCapabilities(read_text_file=read_buffer))
+            init = await asyncio.wait_for(connection.initialize(protocol_version=1, client_capabilities=capabilities), 25)
+            assert init.agent_capabilities.field_meta["wairu.dev/engine"] == "darwin"
+
+        editor = BufferClient(original)
+        async with launch(editor, (sys.executable, "-B", "-c", entry)) as (connection, process):
+            await initialize(connection)
+            session = await connection.new_session(cwd=str(project), mcp_servers=[])
+            work = asyncio.create_task(_prompt(connection, session.session_id, "Read the unsaved editor buffer.", timeout=90))
+            try:
+                async with asyncio.timeout(45):
+                    while not marker.is_file():
+                        assert not work.done(), work.exception()
+                        await asyncio.sleep(0.05)
+                process.kill()
+                await process.wait()
+            finally:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+        assert editor.buffer_reads == [str(target)] and not editor.permissions
+        assert decisions == ["plan", "read"]
+
+        later = BufferClient(changed)
+        async with launch(later) as (connection, _):
+            await initialize(connection, read_buffer=False)
+            loaded = await connection.load_session(session_id=session.session_id, cwd=str(project), mcp_servers=[])
+            status = loaded.field_meta["wairu.dev/darwinRecovery"]
+            assert status["pending_read_observation"]["tool"] == "read_editor_lines"
+            assert original not in json.dumps(status)
+            with pytest.raises(acp.RequestError) as refused:
+                await _prompt(connection, session.session_id, "/resume")
+            assert "Reconnect with ACP file-read capability" in refused.value.data["message"]
+        assert decisions == ["plan", "read"] and later.buffer_reads == []
+
+        async with launch(later) as (connection, _):
+            await initialize(connection)
+            await connection.load_session(session_id=session.session_id, cwd=str(project), mcp_servers=[])
+            reply = await _prompt(connection, session.session_id, "/resume", timeout=60)
+        assert reply.stop_reason == "end_turn" and reply.field_meta["wairu.dev/turnId"] == status["turn_id"]
+        assert later.buffer_reads == [] and final in _messages(later, "agent_message_chunk")
+        assert decisions == ["plan", "read", "answer"] and not fixture.failures
+        assert target.read_text() == "DISK_VALUE\n"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        turn = find_darwin_recording(status["turn_id"], journal=journal, workspace=str(project), include_interactive=True)
+        turn.load()
+        assert turn.opening["editor_reader"] == 1 and turn.completed["response"] == final
+
+
 async def test_acp_companion_prompt_requires_opt_in_and_accepts_bare_resume(workspace):
     client = EditorClient(workspace)
     async with _connection(workspace, client) as (connection, _):

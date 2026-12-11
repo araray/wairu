@@ -24,6 +24,7 @@ from wairu.sessions.darwin_headless import (
 from wairu.sessions.darwin_read_observation import read_observation_limit
 from wairu.sessions.darwin_recording import (
     DARWIN_COORDINATION_HOOK_VERSION,
+    DARWIN_EDITOR_READER_VERSION,
     DARWIN_EDITOR_VERSION,
     DarwinRecording,
     latest_interactive_darwin,
@@ -41,6 +42,7 @@ from wairu.sessions.darwin_stream import (
     supports_native_decision_stream,
 )
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary
@@ -143,6 +145,9 @@ async def start_recorded_darwin(
     editor = getattr(session._ui, "requires_recorded_darwin", False) is True
     if editor and getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
         raise ValueError("The installed llmcore cannot restore recorded editor approvals.")
+    editor_reader = (
+        session._tool_dispatcher.darwin_editor_reader(Path.cwd()) if editor and session._tool_dispatcher else None
+    )
     if share_reviews:
         limit = cfg.get("repl_shared_approval_bytes", DEFAULT_REVIEW_BYTES)
         if type(limit) is not int or not 1 <= limit <= DEFAULT_REVIEW_BYTES:
@@ -244,7 +249,7 @@ async def start_recorded_darwin(
         if response_contract is not None:
             version = INTERACTIVE_DARWIN_RESPONSE_VERSION
         if editor:
-            version = DARWIN_EDITOR_VERSION
+            version = DARWIN_EDITOR_READER_VERSION if editor_reader is not None else DARWIN_EDITOR_VERSION
         if (coordination
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
@@ -262,6 +267,7 @@ async def start_recorded_darwin(
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
             **({"editor_buffer_guard": True} if editor else {}),
+            **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
         }, route, limits.timeout_seconds if limits else None, version=version, dialogue_scope=dialogue_scope)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
@@ -364,6 +370,15 @@ async def _drive(session, manager, recording, route, check) -> str:
         )
         coordination = {name for name in (council_name, swarm_name) if name is not None}
         admitted_tools = set(coordination)
+        if opening.get("editor_reader"):
+            definition = (
+                session._tool_dispatcher.darwin_editor_reader(recording.writer.workspace)
+                if session._tool_dispatcher else None
+            )
+            if definition is None or not (name := _register_repl_tool(session, manager, definition)):
+                raise ValueError("Reconnect with ACP file-read capability and the recorded editor tool permissions.")
+            admitted_tools.add(name)
+            tools = (*tools, definition)
         if lookup := opening.get("dialogue_lookup"):
             from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL, dialogue_lookup_definition
 

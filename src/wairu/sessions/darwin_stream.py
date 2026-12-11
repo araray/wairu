@@ -1285,7 +1285,7 @@ def build_darwin_tool_handler(
     from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope, repeated_workspace_path
     from wairu.sessions.batch_patch import bound_patch
     from wairu.sessions.coding_receipts import local_edit
-    from wairu.sessions.darwin_read_observation import SOURCE_READERS
+    from wairu.sessions.darwin_read_observation import is_observation_reader
     from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
@@ -1305,7 +1305,7 @@ def build_darwin_tool_handler(
     schema = deepcopy(tool_argument_schema(tool_def))
     metadata = darwin_tool_metadata(tool_def)
     native_edit = local_edit(tool_def)
-    source_read = name in SOURCE_READERS and workspace_read_resolver(tool_def) is not None
+    source_read = is_observation_reader(tool_def)
     native_batch = name == PATCH_FILES and tool_def.execution_target != "remote" and bound_patch(tool_def) is not None
     resolve_edit_path = None
     if native_edit and name in ("patch_file", "edit_file"):

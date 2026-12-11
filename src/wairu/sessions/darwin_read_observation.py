@@ -1,9 +1,19 @@
 """Checkpoint bounded native source reads before Darwin consumes their result."""
 
+from wairu.sessions.editor_line_reader import READ_EDITOR_TOOL, is_editor_line_reader
 from wairu.sessions.journal import contract_digest
 
 READ_OBSERVATION = "pending_read_observation"
 SOURCE_READERS = frozenset({"read_file_lines", "read_file_ranges"})
+_OBSERVATION_READERS = SOURCE_READERS | {READ_EDITOR_TOOL}
+
+
+def is_observation_reader(tool) -> bool:
+    from wairu.sessions.darwin_source_guidance import workspace_read_resolver
+
+    if tool.name == READ_EDITOR_TOOL:
+        return is_editor_line_reader(tool)
+    return tool.name in SOURCE_READERS and workspace_read_resolver(tool) is not None
 
 
 def read_observation_limit(config: dict) -> int:
@@ -32,7 +42,7 @@ class DarwinReadObservation:
         except ValueError:
             return  # A synthetic action has no native OBSERVE continuation.
         if (act.session_id != self._recording.session_id or act.action != call
-                or act.action.name not in SOURCE_READERS or result.tool_call_id != call.id):
+                or act.action.name not in _OBSERVATION_READERS or result.tool_call_id != call.id):
             raise DarwinStop("effect_checkpoint_failed", "The Darwin read result does not match the active action.")
         row = {"act": act.model_dump(mode="json"), "result": result.model_dump(mode="json"), "bytes": size}
         if not self._evidence_allowed(row):

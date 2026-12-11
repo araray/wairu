@@ -301,8 +301,8 @@ async def run_headless_darwin_turn(
         )
         from wairu.sessions.darwin_read_observation import (
             READ_OBSERVATION,
-            SOURCE_READERS,
             DarwinReadObservation,
+            is_observation_reader,
             read_observation_limit,
         )
         from wairu.sessions.darwin_recording import (
@@ -425,10 +425,8 @@ async def run_headless_darwin_turn(
             initial_context = "\n\n".join(filter(None, (initial_context, SKIPPED_COORDINATION_HOOK_GUIDANCE)))
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
         if earlier.get(READ_OBSERVATION) is not None:
-            from wairu.sessions.darwin_source_guidance import workspace_read_resolver
-
             eligible_readers = {
-                tool.name for tool in tools if tool.name in SOURCE_READERS and workspace_read_resolver(tool) is not None
+                tool.name for tool in tools if is_observation_reader(tool)
                 and (persona_tool_allow is None or tool.name in persona_tool_allow)
             }
             observe_resume = read_observation.load(earlier[READ_OBSERVATION], eligible_readers)

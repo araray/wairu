@@ -3093,8 +3093,8 @@ class ToolDispatcher:
         return {td.name: source for td, source in entries
                 if isinstance(source, MCPToolSource) and self._is_tool_allowed(td.name)}
 
-    def _editor_line_reader(self, entries, workspace):
-        if (not self.coding_loop or not callable(self.editor_document_reader)
+    def _editor_line_reader(self, entries, workspace, *, darwin=False):
+        if (not (self.coding_loop or darwin) or not callable(self.editor_document_reader)
                 or not self._is_tool_allowed("read_file_lines") or not self._is_tool_allowed(READ_EDITOR_TOOL)
                 or any(tool.name == READ_EDITOR_TOOL for tool, _ in entries)):
             return None
@@ -3111,6 +3111,11 @@ class ToolDispatcher:
             return None
         entries = self._aggregate_tools(local_only=True)
         return EDITOR_READER_VERSION if self._editor_line_reader(entries, workspace) else None
+
+    def darwin_editor_reader(self, workspace):
+        entries = self._aggregate_tools(local_only=True)
+        if reader := self._editor_line_reader(entries, workspace, darwin=True):
+            return reader.definition()
 
     def _uses_paired_flat_feedback(self) -> bool:
         return self.coding_loop and self._tool_role_mode != "legacy" and not self.supports_native_tool_feedback()

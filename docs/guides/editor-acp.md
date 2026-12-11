@@ -41,6 +41,15 @@ single-file change, Wairu checks that the editor buffer and disk still
 match the reviewed pre-image. Save or reconcile a conflicting buffer,
 then send `/resume` to continue the original reviewed operation.
 
+When the editor advertises ACP file reads, Darwin can use
+`read_editor_lines` to inspect unsaved workspace text. Numbered pages
+include an editor revision and a revision-pinned continuation. To recover
+the exact bounded tool result after an interruption, set
+`repl_read_observation_bytes = 4096` under `[wairu.darwin]`. This setting
+limits how many bytes per read can be saved in the private journal. The
+default of zero disables these read checkpoints. Resume with an editor
+that still advertises file reads.
+
 Use `/recovery` to see a pending approval or an unconfirmed provider
 attempt. `/retry-provider TURN_ID NUMBER` authorizes one resend of the
 original request and continues the turn. Cancelling a Darwin prompt
