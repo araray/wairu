@@ -43,6 +43,7 @@ def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_pat
         pytest.importorskip("avui")
     project = tmp_path / "project"
     if backend == "avui":
+        framework = "speckit"
         item = project / "specs/001-verified"
         item.mkdir(parents=True)
         (project / ".specify").mkdir()
@@ -50,6 +51,7 @@ def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_pat
         (item / "spec.md").write_text("# Verification\n")
         workflow = "/speckit.implement --item 001-verified"
     else:
+        framework = "openspec"
         item = project / "openspec/changes/verify-terminal"
         item.mkdir(parents=True)
         (project / "openspec/config.yaml").write_text("schema: spec-driven\n")
@@ -83,7 +85,8 @@ def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_pat
         env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
         with Path(flags[1]).open("a") as config:
             config.write('check_after_rounds=0\ncheck_checkpoint_command="touch unrelated-checkpoint"\n')
-        profile = [str(Path(sys.executable).with_name("wairu")), *flags[:2], "run", "--engine", "lite",
+        cli = Path(sys.executable).with_name("wairu")
+        profile = [str(cli), *flags[:2], "run", "--engine", "lite",
                    "--session", "owner", "--record-turns", "--provider", "deepseek", "--model", fixture.MODEL]
         profile += ["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -166,6 +169,20 @@ def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_pat
     recovery = read_turn_recovery(journal, str(project), turn.id)
     assert recovery["spec_verification"] == summary
     assert ("verification incomplete" in describe_recovery_phase(recovery)) == (backend == "classic")
+
+    for args in (("status", "--framework", framework), ("show", framework, item.name)):
+        code, expired, output, error = fixture.invoke(
+            cli, [*flags[:2], "spec", *args, "--json"], env, project, 30,
+        )
+        assert code == 0 and not expired, (output, error)
+        report = json.loads(output)
+        report = report["projects"][0] if "projects" in report else report
+        [item_status] = report["items"]
+        check = item_status["verification"]
+        assert check["turn_id"] == turn.id
+        assert check["status"] == "passed"
+        assert check["inputs_revision"] == check["tasks_revision"] == "matched"
+        assert check["task_completion"] == verdict["task_completion"]
 
 
 @pytest.mark.parametrize("framework,ids", [("openspec", ("1.1", "2.1")), ("speckit", ("T001", "T002"))])

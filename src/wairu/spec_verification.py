@@ -277,23 +277,23 @@ def attach_verifications(project: dict) -> None:
             db.execute("BEGIN")
             rows = db.execute("""
                 WITH matching AS (
-                    SELECT s.id, closing.seq, closing.rowid AS completion,
+                    SELECT s.id, s.parent, closing.seq, closing.rowid AS completion,
                            json_extract(opening.body,'$.spec_workflow_scope.verification_item.path') AS item
                     FROM streams s
                     JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='turn.opened'
                     JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
-                    WHERE s.workspace=? AND s.category='coding' AND s.parent=''
+                    WHERE s.workspace=? AND s.category='coding'
                       AND json_extract(opening.body,'$.spec_workflow_scope.verification_item.framework')=?
                       AND json_extract(opening.body,'$.spec_workflow_scope.verification_item.path')
                           IN (SELECT value FROM json_each(?))
                 )
-                SELECT id, seq, item FROM (
+                SELECT id, parent, seq, item FROM (
                     SELECT *, row_number() OVER (PARTITION BY item ORDER BY completion DESC) AS rank FROM matching
                 ) WHERE rank=1
             """, (workspace, project["framework"], json.dumps(list(items))))
             for row in rows:
                 item = items[row["item"]]
-                turn = CodingReceipts(journal, workspace, row["id"])
+                turn = CodingReceipts(journal, workspace, row["id"], parent=row["parent"])
                 try:
                     turn.load_in(db, through=row["seq"])
                     check, receipt = _verified_tasks(turn, item)
