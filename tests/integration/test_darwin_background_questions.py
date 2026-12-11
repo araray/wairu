@@ -80,7 +80,20 @@ def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, 
     launcher = str(Path(sys.executable).with_name("wairu"))
     provider, pending_seen, followup_seen = _provider()
 
-    async def submit(host, origin):
+    def submit_attached(env, origin, token):
+        args = [launcher, "turn", "attach", origin, "--socket", str(sock)]
+        with Peer(args, env, workspace, 80, tmp_path / "attached.log") as viewer:
+            viewer.terminal(b"/questions")
+            viewer.send(b"/questions\r")
+            viewer.terminal(b"Page 1")
+            viewer.send(f"/question {token}\r".encode())
+            viewer.terminal(b"Question 1 of 1")
+            viewer.send(f"/choose {token} region north\r".encode())
+            viewer.terminal(b"Draft answer saved")
+            viewer.send(f"/submit {token}\r".encode())
+            viewer.terminal(b"answer queued")
+
+    async def submit(host, origin, env):
         async with ready_socket(host, sock, workspace) as client:
             page = await client.background_question_page(origin)
             [question] = page["questions"]
@@ -93,9 +106,10 @@ def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, 
             with pytest.raises(HostError) as stale:
                 await client.answer_background_question(*identity, command, at=question["at"] - 1, answer=_ANSWER)
             assert stale.value.error["code"] == "conflict"
-            receipt = await client.answer_background_question(*identity, command, at=question["at"], answer=_ANSWER)
+            await asyncio.to_thread(submit_attached, env, origin, question["question_id"][:12])
+            receipt = await client.read_background_question(*identity)
             assert receipt["state"] == "queued" and not followup_seen
-            assert await client.answer_background_question(*identity, command, at=question["at"], answer=_ANSWER) == receipt
+            assert await client.answer_background_question(*identity, receipt["command_id"], at=question["at"], answer=_ANSWER) == receipt
             assert not (await client.background_question_page(origin))["questions"]
             return identity, receipt
 
@@ -115,7 +129,7 @@ def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, 
             assert pending_seen and not followup_seen and not provider.failures
             owner.kill()
         with local_host(workspace, env["HOME"], sock, command=(launcher, "host"), env=env) as host:
-            identity, receipt = asyncio.run(submit(host, origin["id"]))
+            identity, receipt = asyncio.run(submit(host, origin["id"], env))
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
             wrong_engine = JournalWriter(journal, str(workspace), "background-owner", "coding", receipt["followup_turn_id"])
             with pytest.raises(sqlite3.IntegrityError, match="original engine"):
