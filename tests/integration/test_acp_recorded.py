@@ -242,7 +242,8 @@ def _connection(workspace, client, *arguments):
                                    env={**os.environ, "HOME": str(workspace)}, use_unstable_protocol=True)
 
 
-async def _initialize(connection, *, forms=False, notices=False, versioned=False):
+async def _initialize(connection, *, forms=False, notices=False, versioned=False, timeout=30):
+    # Fault injection and provider fixtures can import the model runtime before serving ACP.
     init = await asyncio.wait_for(connection.initialize(
         protocol_version=1, client_capabilities=schema.ClientCapabilities(
             fs=schema.FileSystemCapabilities(read_text_file=True),
@@ -250,7 +251,7 @@ async def _initialize(connection, *, forms=False, notices=False, versioned=False
             session=schema.ClientSessionCapabilities(notices=schema.NoticeCapabilities()) if notices else None,
             field_meta={EDITOR_APPLY_CAPABILITY: 1} if versioned else None,
         ),
-    ), timeout=10)
+    ), timeout=timeout)
     assert init.protocol_version == 1 and init.agent_capabilities.load_session
     assert init.agent_capabilities.prompt_capabilities.image is True
     assert init.agent_capabilities.prompt_capabilities.embedded_context is True
@@ -287,7 +288,9 @@ async def test_acp_opens_a_session_without_importing_the_model_runtime(tmp_path,
         EditorClient(tmp_path), sys.executable, "-c", launch, "acp", "--engine", engine,
         cwd=tmp_path, env=env, use_unstable_protocol=True,
     ) as (connection, _):
-        assert await _new(connection, tmp_path)
+        await _initialize(connection, timeout=10)
+        session = await connection.new_session(cwd=str(tmp_path), mcp_servers=[])
+        assert session.session_id
 
 
 async def test_acp_provider_status_returns_local_metadata_without_starting_a_turn(workspace):
