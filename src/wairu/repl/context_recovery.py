@@ -149,6 +149,9 @@ def _turn_rows(turn):
         elif "feedback" in retry:
             count = len(retry["feedback"])
             change = f"shortened tool feedback · {count:,} {'result' if count == 1 else 'results'}"
+        elif "active_handoff" in retry:
+            counts = _counts(retry["active_handoff"], ("after_bytes", "projected bytes"), ("after_tokens", "estimated tokens"))
+            change = f"shorter active history · {counts}"
         else:
             change = "shorter history · " + _estimate(retry["handoff"].get("estimate", {}))
         yield (f"Context retry · {settled} · {change} · receipt {retry['sequence']}"

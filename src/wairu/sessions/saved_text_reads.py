@@ -321,6 +321,9 @@ def active_saved_evidence_cut(turn):
     """Find the exact historical projection bound to the current model attempt."""
     attempt = turn.provider_attempt or {}
     retry = getattr(turn, "context_retry", None) or {}
+    if ((active := retry.get("active_handoff")) and attempt.get("context_retry_sequence") == retry["sequence"]
+            and attempt.get("rolling_cut_sequence") == retry["sequence"]):
+        return {**active, "sequence": retry["sequence"]}, "context_retry_sequence"
     if (retry.get("handoff") and attempt.get("context_retry_sequence") == retry["sequence"]
             and (worker_saved_text_enabled(turn) or {"saved_text_reads", "saved_commands"} & retry.keys())):
         return {**retry, "source_digest": retry["handoff"]["source_digest"]}, "context_retry_sequence"

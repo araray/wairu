@@ -206,9 +206,9 @@ def valid_rolling_skip(body, policy, *, interactive=False):
     )
 
 
-def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False):
+def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False, reactive=False):
     watermarks = _rolling_watermarks(policy)
-    units = ("tokens", "bytes") if "bytes" in watermarks else ("tokens",)
+    units = ("tokens", "bytes") if reactive or "bytes" in watermarks else ("tokens",)
     fields = {"step", "store", "source_ids", "source_digest", "text", "outcome"}
     fields.update(f"{prefix}_{unit}" for unit in units for prefix in ("before", "after"))
     fields.update(f"watermark_{unit}" for unit in watermarks)
@@ -285,8 +285,9 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
         all(type(value) is int and 0 < value < 2**53 for value in (*before.values(), *after.values()))
         and all(type(body[f"watermark_{unit}"]) is int and body[f"watermark_{unit}"] == bound
                 for unit, bound in watermarks.items())
-        and _reduces_pressure(before, after, watermarks, refresh=refresh, reported=reported)
-        and isinstance(ids, list) and (len(old) < len(ids) or (refresh and old == ids))
+        and (all(after[unit] < before[unit] for unit in units) if reactive
+             else _reduces_pressure(before, after, watermarks, refresh=refresh, reported=reported))
+        and isinstance(ids, list) and bool(ids) and (len(old) < len(ids) or ((refresh or reactive) and old == ids))
         and body.get("exact_read_pages", 0) <= len(ids)
         and all(isinstance(ident, str) and ident for ident in ids) and len(set(ids)) == len(ids)
         and ids[:len(old)] == old
@@ -306,7 +307,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
 
     if not step:
         return options
-    current = receipts.rolling_cut
+    current = receipts.interactive_cut(step) if interactive else receipts.rolling_cut
     store = storage_binding(client)
     if current and current["store"] != store:
         raise UnsettledTurn("handoff_changed", "The rolling compaction session store changed")

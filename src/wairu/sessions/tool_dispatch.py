@@ -5722,6 +5722,7 @@ class ToolDispatcher:
                 prepared_options = self._project_feedback(prepared_options, feedback)
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
+            interactive_cut = receipts.interactive_cut(step, apply_retry=True) if interactive_compaction else None
             pressure_sequence = (receipts.pressure_sequence(step) if interactive_compaction else
                                  (receipts.rolling_cut or receipts.context_pressure or {}).get("sequence"))
             initial = await self._initial_provider_input(receipts) if step == 0 else None
@@ -5855,8 +5856,7 @@ class ToolDispatcher:
                     **({"headless_prompt_sequence": receipts.headless_prompt_sequence}
                        if receipts.headless_prompt_sequence is not None else {}),
                     **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
-                    **({"rolling_cut_sequence": receipts.rolling_cut["sequence"]}
-                       if interactive_compaction and receipts.rolling_cut else {}),
+                    **({"rolling_cut_sequence": interactive_cut["sequence"]} if interactive_cut else {}),
                     **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),

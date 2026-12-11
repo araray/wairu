@@ -228,6 +228,22 @@ async def _settled_candidate(client, receipts, step, request_text, options, *, w
     return projection
 
 
+async def _interactive_candidate(client, receipts, step, request_text, options):
+    from wairu.sessions.headless_compaction import _prepare_cut
+
+    session = await client.get_session(receipts.opened["llmcore_session_id"])
+    _require_rejected_history(client, receipts, session)
+    decision = await _prepare_cut(
+        session, receipts.opened["interactive_compaction"], receipts.rolling_cut, receipts.opened["prompt"],
+        request_text, options, interactive=True, receipts=receipts, reactive_step=step,
+    )
+    if decision is None:
+        return None
+    return {"active_handoff": {
+        **decision, "step": step, "store": storage_binding(client), "history": receipts.steps[step - 1]["history"],
+    }}
+
+
 async def recovery_options(client, receipts, step, request, options, *, compact_feedback=None,
                            worker_options=None, request_text=None):
     from llmcore.context import ChatInputRejection
@@ -262,7 +278,11 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                     ):
                         projection = await _settled_candidate(client, receipts, step, request_text, options)
                     else:
-                        projection = {"handoff": await _candidate(client, receipts, rejected, options.get("history_handoff"))}
+                        projection = None
+                        if step and receipts.opened.get("interactive_compaction") and not image_rejection:
+                            projection = await _interactive_candidate(client, receipts, step, request_text, options)
+                        if projection is None:
+                            projection = {"handoff": await _candidate(client, receipts, rejected, options.get("history_handoff"))}
                 except UnsettledTurn:
                     raise
                 except ValueError as exc:
@@ -307,6 +327,10 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                 raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
             options = {**options, "request_guidance": guidance}
         options = {**options, "history_handoff": _handoff(handoff)}
+    if retry and step == retry["step"] and (active := retry.get("active_handoff")):
+        if active["store"] != storage_binding(client):
+            raise UnsettledTurn("handoff_changed", "The active context retry's saved conversation store changed")
+        options = {**options, "active_history_handoff": _handoff(active)}
     target = retry.get("target") if retry else None
     return {**options, "context_recovery": policy(
         retry_after=proof, **policy_options, **({"target": target} if target else {}),

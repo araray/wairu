@@ -401,11 +401,15 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 previous = entries.get(rejection, {})
                 if previous.get("kind") == "attempt.context_rejected" and previous.get("step") == step:
                     entry["rejection_sequence"] = rejection
-                    if isinstance(handoff := body.get("handoff"), dict) and isinstance(ids := handoff.get("source_ids"), list):
-                        entry["context_retry"] = {"projection": "history", "source_messages": len(ids)}
-                        if isinstance(reads := body.get("saved_text_reads"), list) and len(reads) <= MAX_SAVED_TEXT_READS:
+                    active = body.get("active_handoff")
+                    handoff = active if isinstance(active, dict) else body.get("handoff")
+                    if isinstance(handoff, dict) and isinstance(ids := handoff.get("source_ids"), list):
+                        archive = active if isinstance(active, dict) else body
+                        projection = "active_history" if archive is active else "history"
+                        entry["context_retry"] = {"projection": projection, "source_messages": len(ids)}
+                        if isinstance(reads := archive.get("saved_text_reads"), list) and len(reads) <= MAX_SAVED_TEXT_READS:
                             entry["context_retry"]["saved_text_read_count"] = len(reads)
-                        if isinstance(commands := body.get("saved_commands"), list) and len(commands) <= MAX_SAVED_COMMANDS:
+                        if isinstance(commands := archive.get("saved_commands"), list) and len(commands) <= MAX_SAVED_COMMANDS:
                             entry["context_retry"]["saved_command_count"] = len(commands)
                     elif isinstance(body.get("feedback"), dict):
                         entry["context_retry"] = {"projection": "feedback", "tool_results": len(body["feedback"])}
@@ -501,8 +505,16 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             ):
                 entry["pressure_sequence"] = pressure
             active_cut = body.get("rolling_cut_sequence")
-            if type(active_cut) is int and entries.get(active_cut, {}).get("kind") == INTERACTIVE_COMPACTION_EVENT:
-                entry["rolling_cut_sequence"] = active_cut
+            if type(active_cut) is int and "step" in entry:
+                projection = entries.get(active_cut, {})
+                recovered = (projection.get("context_retry", {}).get("projection") == "active_history"
+                             and context_retry == active_cut and projection["step"] <= step)
+                if recovered or projection.get("kind") == INTERACTIVE_COMPACTION_EVENT:
+                    entry["rolling_cut_sequence"] = active_cut
+                if recovered:
+                    entry["context_retry_sequence"] = context_retry
+                    if pressure == active_cut:
+                        entry["pressure_sequence"] = pressure
             retry_sequence = body.get("owner_retry_sequence")
             if type(retry_sequence) is int:
                 retry = entries.get(retry_sequence, {})
@@ -1102,7 +1114,7 @@ def format_timeline_entry(entry):
                  ("context_window", "window tokens"), ("reserved_tokens", "reserved tokens"))
         lines.append("  Rejected input · " + " · ".join(f"{measured[key]:,} {label}" for key, label in units if key in measured))
     if retry := entry.get("context_retry"):
-        parts = [retry["projection"]]
+        parts = [retry["projection"].replace("_", " ")]
         if "source_messages" in retry:
             parts.append(f"{retry['source_messages']:,} source messages")
         if "tool_results" in retry:

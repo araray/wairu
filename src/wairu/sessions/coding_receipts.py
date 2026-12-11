@@ -28,6 +28,7 @@ from wairu.sessions.coding_program_contract import (
 )
 from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.context_retry_evidence import native_context_api
+from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
 from wairu.sessions.provider_failure import unconfirmed_buffered_failure
 from wairu.sessions.editor_edit import valid_editor_apply
@@ -1525,7 +1526,7 @@ class CodingReceipts(JournalWriter):
             if self.opened.get("interactive_compaction") and (
                 not body.get("completion")
                 or body.get("pressure_sequence") != self.pressure_sequence(body["step"])
-                or body.get("rolling_cut_sequence") != (self.rolling_cut or {}).get("sequence")
+                or body.get("rolling_cut_sequence") != (self.interactive_cut(body["step"], apply_retry=True) or {}).get("sequence")
             ):
                 raise ValueError("The interactive model request did not bind its rolling decision and saved input")
             if "rolling_cut_sequence" in body and (not self.opened.get("interactive_compaction")
@@ -1787,7 +1788,9 @@ class CodingReceipts(JournalWriter):
             proposal = body.get("handoff")
             authorized = self.opened.get("context_retry_target")
             if authorized and not (rejected and rejected.get("request_not_sent")):
-                valid = body.get("target") == authorized and not {"handoff", "feedback"} & body.keys()
+                valid = body.get("target") == authorized and not {"handoff", "active_handoff", "feedback"} & body.keys()
+            elif "active_handoff" in body:
+                valid = self._valid_active_context_retry(body)
             elif "feedback" in body:
                 valid = (
                     self.feedback_context_retry and not {"target", "handoff"} & body.keys()
@@ -1813,7 +1816,8 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded context retry")
             self.context_retry = {**body, "sequence": sequence}
-            self.saved_command_refs.update({entry["ref"]: entry["receipt"] for entry in body.get("saved_commands", ())})
+            archive = body.get("active_handoff", body)
+            self.saved_command_refs.update({entry["ref"]: entry["receipt"] for entry in archive.get("saved_commands", ())})
         elif kind == "context.retry.stopped" and self.reactive_context:
             step = body.get("step")
             retry = self.context_retry
@@ -3345,7 +3349,8 @@ class CodingReceipts(JournalWriter):
                     or not isinstance(route, MemberRoute) or not route.instance or not route.destination_revision):
                 return "Invalid worker tokenizer fallback receipt"
             return None
-        if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker, interactive=interactive)
+        previous = self.interactive_cut(step) if interactive else self.rolling_cut
+        if (not valid_rolling_cut(body, policy, previous, worker=worker, interactive=interactive)
                 or ("tokenizer_window" in body and tokenizer_fallback.get("step") == step)
                 or ("prior_provider_prompt_tokens" in body
                     and body["prior_provider_prompt_tokens"] != prior_worker_prompt_tokens(self, prior, policy))
@@ -3356,6 +3361,25 @@ class CodingReceipts(JournalWriter):
             return "Invalid rolling context compaction receipt"
         return None
 
+    def _valid_active_context_retry(self, body):
+        decision = body["active_handoff"]
+        step = body.get("step")
+        policy = self.opened.get("interactive_compaction")
+        rejected = self.last_context_rejection or {}
+        prior = self.steps.get(step - 1) if type(step) is int else None
+        return (
+            bool(policy and prior and rejected.get("step") == step and not rejected.get("request_not_sent"))
+            and body.keys() == {"step", "rejection_sequence", "active_handoff"}
+            and body["rejection_sequence"] == rejected["sequence"]
+            and isinstance(decision, dict) and decision.get("step") == step
+            and decision.get("store") == (self.provider_attempt or {}).get("completion", {}).get("store")
+            and decision.get("history") == prior.get("history")
+            and valid_rolling_cut(decision, policy, self.rolling_cut, interactive=True, reactive=True)
+            and decision["task_id"] not in decision["source_ids"]
+            and (not saved_text_reads_enabled(policy) or valid_saved_text_roster(self, decision))
+            and (not saved_commands_enabled(policy) or valid_saved_command_roster(self, decision))
+        )
+
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
 
@@ -3365,6 +3389,7 @@ class CodingReceipts(JournalWriter):
             raise RejectedRollingCut(error)
         if kind == "context.retry.prepared" and (
             not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)
+            or ("active_handoff" in body and not self._valid_active_context_retry(body))
         ):
             raise UnsettledTurn("context_recovery_stopped", "The prepared retry has invalid saved-evidence bindings")
         if kind == WORKER_TOKENIZER_FALLBACK_EVENT and (error := self._rolling_event_error(kind, body)):
@@ -3665,11 +3690,20 @@ class CodingReceipts(JournalWriter):
     def coding_rolling_policy(self):
         return self.opened.get("interactive_compaction") or self.opened.get("headless_compaction")
 
+    def interactive_cut(self, step, *, apply_retry=False):
+        """Bind a retry cut only after checking the original attempt's request."""
+        current = self.rolling_cut
+        retry = self.context_retry or {}
+        if ((decision := retry.get("active_handoff")) and (step > retry["step"] or (apply_retry and step == retry["step"]))
+                and (not current or current["sequence"] < retry["sequence"])):
+            return {**decision, "sequence": retry["sequence"]}
+        return current
+
     def pressure_sequence(self, step):
         skipped = self.rolling_skip or {}
         if self.opened.get("interactive_compaction") and skipped.get("step") == step:
             return skipped["sequence"]
-        return (self.rolling_cut or self.context_pressure or {}).get("sequence")
+        return (self.interactive_cut(step, apply_retry=True) or self.context_pressure or {}).get("sequence")
 
     @property
     def headless_program(self) -> bool:
@@ -4920,6 +4954,8 @@ class CodingReceipts(JournalWriter):
                 **{key: self.context_retry[key] for key in ("step", "sequence", "rejection_sequence")},
                 **({"target": self.context_retry["target"]} if "target" in self.context_retry else
                    {"feedback_calls": len(self.context_retry["feedback"])} if "feedback" in self.context_retry else
+                   {"projection": "active_history", **context_pressure_fields(self.context_retry["active_handoff"])}
+                   if "active_handoff" in self.context_retry else
                    {"estimate": self.context_retry["handoff"]["estimate"]}),
             }} if self.context_retry else {}),
             **({"context_retry_stop": self.context_retry_stop} if self.context_retry_stop else {}),

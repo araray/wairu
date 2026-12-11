@@ -2,6 +2,7 @@
 
 import inspect
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,175 @@ from wairu.sessions.headless_compaction import (
 )
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_steering import queue_steering
+
+
+@pytest.mark.parametrize("rolling", [False, True], ids=["first-cut", "after-rolling-cut"])
+def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, monkeypatch, rolling):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_handoff import CATEGORY
+    from wairu.sessions.trace_timeline import project_coding_timeline
+
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    archived = workspace / "archive.txt"
+    marker = "original active source evidence"
+    archived.write_text("Settled background.\n" * 70 + marker + "\n" + "More background.\n" * 70)
+    (workspace / "companion.txt").write_text("The other source.\n")
+    (workspace / "current.txt").write_text("Keep this active result unchanged.\n")
+    prompt = "Read the two saved sources and use the current observation."
+    final = "Reopened the original active source."
+    scope = str(workspace)
+
+    def quotes(messages):
+        return [row for message in messages if message["role"] == "assistant"
+                for line in (message.get("content") or "").splitlines() if line.startswith("{")
+                and "saved_text" in (row := json.loads(line))]
+
+    class Script(fixture.CodingScript):
+        prior = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                return super().answer(body)
+            if self.prior:
+                assert self.prior in [message["content"] for message in messages]
+            step = len(self.checks)
+            self.checks.append(step)
+            if step == 0:
+                return "archive", "read_file_ranges", {"ranges": [{"path": "archive.txt", "limit": 141},
+                                                                    {"path": "companion.txt", "limit": 1}]}
+            if step == 1:
+                self.archive = fixture.native_feedback(messages, "archive")[-1][1].encode()
+                self.offset = self.archive.index(marker.encode())
+                return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
+            if step == 2:
+                self.active = fixture.native_feedback(messages, "current")
+                self.before = len(json.dumps(messages).encode())
+                if rolling:
+                    [earlier] = quotes(messages)
+                    self.ref = earlier["saved_text"]
+                return fixture.HttpFailure(400, {
+                    "type": "BadRequestError", "param": "input_tokens", "code": 400,
+                    "message": "This model's maximum context length is 6144 tokens. However, your prompt contains "
+                               "6145 input tokens, which exceeds this limit even without any output tokens.",
+                })
+            if step == 3:
+                self.after = len(json.dumps(messages).encode())
+                assert self.after < self.before and fixture.native_feedback(messages, "current") == self.active
+                assert sum(m["role"] == "user" and m["content"] == prompt for m in messages) == 1
+                [quote] = quotes(messages)
+                assert not rolling or quote["saved_text"] == self.ref
+                self.ref = quote["saved_text"]
+                return "saved", "read_saved_text", {"ref": self.ref, "offset": self.offset, "limit": 128}
+            assert step == 4
+            assert self.ref in {quote["saved_text"] for quote in quotes(messages)}
+            page = json.loads(fixture.native_feedback(messages, "saved")[-1][1])
+            assert page["data"].startswith(marker) and page["data"].encode() == self.archive[page["start"]:page["end"]]
+            return final
+
+    crash = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.retry.prepared':
+        os._exit(74)
+
+CodingReceipts.add = stop
+next_main()
+"""
+    script = Script("wairu", workspace)
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        watermark = 6000 if rolling else 64000
+        with profile.open("a") as settings:
+            settings.write('\n[providers.retry-vllm]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\nfallback_context_length=32768\n'
+                           '\n[wairu.plugins.files]\nbatch_reads=true\n'
+                           '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
+                           f'interactive_threshold_bytes={watermark}\ninteractive_reopen_text_reads=true\n')
+        command = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui"]
+        launch = [*command, "--record-turns", "--model", f"retry-vllm:{fixture.MODEL}"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        existing = None
+        if rolling:
+            store = tmp_path / "sessions"
+            store.mkdir()
+            transcript = conversation_fixture.conversation()
+            (store / "owner.json").write_text(transcript.model_dump_json())
+            monkeypatch.setattr(conversation_fixture, "default_journal", lambda: journal)
+            existing = conversation_fixture._closed_turn(workspace, transcript.messages, "owner", "retry-vllm", fixture.MODEL).id
+            handoff = [*flags[:2], "turn", "handoff", existing, "--session", "owner", "--keep-recent", "2"]
+            code, expired, output, error = fixture.invoke(entry, handoff, env, workspace, 25)
+            assert code == 0 and not expired, error.decode(errors="replace")
+            draft = json.loads(output)
+            script.prior = draft["text"]
+            commit = fixture.invoke(entry, [*handoff, "--commit", draft["proposal"]], env, workspace, 25)
+            assert commit[:2] == (0, False), commit[2:]
+            launch.extend(("--session", "owner"))
+        with Peer([sys.executable, "-B", "-c", crash, *launch], env, workspace, 55, tmp_path / "before.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(prompt.encode() + b"\r")
+            try:
+                exited = peer.process.wait(timeout=22)
+            except subprocess.TimeoutExpired:
+                [item] = [row for row in journal.streams(scope, "coding") if row["id"] != existing]
+                failures = [row["body"].get("code") for row in journal.replay(scope, "coding", item["id"])
+                            if row["kind"] == "context.retry.stopped"]
+                pytest.fail(f"The retry was not saved before timeout. Stops: {failures}. Model steps: {script.checks}.")
+            assert exited == 74, script.failures
+        [item] = [row for row in journal.streams(scope, "coding") if row["id"] != existing]
+        archived.write_text("Changed after the interrupted retry.\n")
+        (workspace / "companion.txt").write_text("Changed companion source.\n")
+        profile.write_text(profile.read_text().replace(f"interactive_threshold_bytes={watermark}", "interactive_threshold_bytes=128000"))
+        with Peer([str(entry), *command, "--resume-turn", item["id"]], env, workspace, 55,
+                  tmp_path / "resumed.log") as peer:
+            peer.terminal(final.encode())
+            peer.send(b"/context --recovery\r")
+            peer.terminal(b"shorter active history")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert script.checks == [0, 1, 2, 3, 4] and not script.failures
+    rows = list(journal.replay(scope, "coding", item["id"]))
+    [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    decision = retry["body"]["active_handoff"]
+    [entry] = decision["saved_text_reads"]
+    earlier = [row["body"] for row in rows if row["kind"] == INTERACTIVE_COMPACTION_EVENT and row["seq"] < retry["seq"]]
+    assert bool(earlier) == rolling
+    if rolling:
+        assert decision["source_ids"] == earlier[-1]["source_ids"]
+    assert len([event for stream in journal.streams(scope, CATEGORY)
+                for event in journal.replay(scope, CATEGORY, stream["id"])]) == int(rolling)
+    timeline, _, _ = project_coding_timeline(rows)
+    assert timeline[retry["seq"]]["context_retry"] == {
+        "projection": "active_history", "source_messages": len(decision["source_ids"]), "saved_text_read_count": 1,
+    }
+    [resumed] = [row for row in rows if row["kind"] == "attempt.started" and row["seq"] > retry["seq"]
+                 and row["body"]["step"] == decision["step"]]
+    assert timeline[resumed["seq"]]["rolling_cut_sequence"] == retry["seq"]
+    turn = CodingReceipts(journal, scope, item["id"], parent=item["parent"])
+    turn.load()
+    [page] = turn.saved_text_pages.values()
+    assert page["context_retry_sequence"] == retry["seq"] and page["source_result_sequence"] == entry["receipt"]
+    (tmp_path / "retry-measurements.json").write_text(json.dumps({
+        "before_bytes": script.before, "after_bytes": script.after, "prior_rolling_cut": rolling,
+        "model_steps": len(script.checks), "saved_read_bytes": page["end"] - page["start"],
+    }))
 
 
 def test_reopened_approval_preserves_compaction_and_requires_a_fresh_edit_after_drift(tmp_path, monkeypatch):
