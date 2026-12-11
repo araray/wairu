@@ -2904,10 +2904,11 @@ main()
         assert [row["body"]["pressure_sequence"] for row in events() if row["kind"] == "attempt.started"][-1] == cut["seq"]
 
 
-@pytest.mark.parametrize(("managed", "guarded", "protected"), [
-    (False, False, False), (True, False, False), (False, True, False), (False, False, True),
-], ids=["reviewer", "worktree", "guarded", "required-excerpt"])
-def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected):
+@pytest.mark.parametrize(("managed", "guarded", "protected", "batch_read"), [
+    (False, False, False, False), (True, False, False, False), (False, True, False, False), (False, False, True, False),
+    (False, False, False, True), (True, False, False, True),
+], ids=["reviewer", "worktree", "guarded", "required-excerpt", "reviewer-batch", "worktree-batch"])
+def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected, batch_read):
     from benchmarks import replacement
 
     from wairu.plugins.text_edits import file_revision
@@ -2918,6 +2919,9 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
     old.write_text("background line\n" * 70 + "original answer 42\n" + "other background\n" * 70)
     revision = file_revision(old)
     (workspace / "current.txt").write_text("current evidence\n")
+    extra = workspace / "extra.txt"
+    if batch_read:
+        extra.write_text("companion answer 17\n")
     if managed:
         for args in (("init", "-b", "fixture-base"), ("add", "."), ("-c", "user.name=Test", "-c",
                      "user.email=test@example.invalid", "commit", "-m", "Seed sources")):
@@ -2925,6 +2929,7 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
 
     class Review(DirectReviews):
         awaiting_continuation = False
+        archive_bytes = b""
 
         def answer(self, body):
             messages = body["messages"]
@@ -2937,6 +2942,16 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                 return "Verified the required line in the next iteration. GOAL_COMPLETE"
             if feedback := replacement.native_feedback(messages, "opened-archive"):
                 page = json.loads(feedback[-1][1])
+                if batch_read:
+                    assert page["data"].startswith("original answer 42") and "changed answer" not in feedback[-1][1]
+                    assert page["data"].encode() == self.archive_bytes[page["start"]:page["end"]]
+                    if companion := replacement.native_feedback(messages, "opened-companion"):
+                        companion_page = json.loads(companion[-1][1])
+                        assert companion_page["data"].startswith("companion answer 17")
+                        assert companion_page["ref"] == page["ref"] and "changed companion" not in companion[-1][1]
+                        assert companion_page["data"].encode() == self.archive_bytes[companion_page["start"]:companion_page["end"]]
+                        return "Reopened both archived ranges. GOAL_COMPLETE"
+                    return "opened-companion", "read_saved_text", {"ref": page["ref"], "match": "companion answer 17", "limit": 128}
                 assert page["lines"] == ["71|original answer 42"]
                 assert page["first_line"] == page["last_line"] == 71
                 assert page["revision"] == revision and "changed answer" not in feedback[-1][1]
@@ -2954,9 +2969,17 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                     assert excerpt["revision"] == revision
                     self.awaiting_continuation = True
                     return "The required line survived the cut. Continue to verify the saved evidence."
-                return "opened-archive", "read_saved_text", {"ref": archive["saved_text"], "match": "ORIGINAL ANSWER", "limit": 27}
-            if replacement.native_feedback(messages, "archive"):
+                match = "original answer 42" if batch_read else "ORIGINAL ANSWER"
+                return "opened-archive", "read_saved_text", {"ref": archive["saved_text"], "match": match, "limit": 128 if batch_read else 27}
+            if feedback := replacement.native_feedback(messages, "archive"):
+                if batch_read:
+                    self.archive_bytes = feedback[-1][1].encode()
                 return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
+            if batch_read:
+                assert "read_file_ranges" in tools
+                return "archive", "read_file_ranges", {"ranges": [
+                    {"path": "archive.txt", "limit": 141}, {"path": "extra.txt", "limit": 1},
+                ]}
             return "archive", "read_file_lines", {"path": "archive.txt", "limit": 141}
 
     crash = """
@@ -2977,12 +3000,19 @@ main()
     script = Review(False)
     with replacement.serve(script) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
         original = profile.read_text()
-        if managed or protected:
+        if managed or protected or batch_read:
             original += f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+        if batch_read:
+            original += 'batch_reads=true\n'
+            if not managed:
+                original += '\n[wairu.subagents]\nallow_tools=["read_file_lines", "read_file_ranges"]\n'
         profile.write_text(original + '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\n'
                            'rolling_threshold_bytes=1850\nrolling_reopen_text_reads=true\n'
+                           + ('rolling_reopen_batch_reads=true\n' if batch_read else "")
                            + ("required_read_excerpt_bytes=1000\ncontinuation_threshold_tokens=400\n" if protected else ""))
         common = [*flags[:2], "swarm"]
         entry = Path(sys.executable).with_name("wairu")
@@ -3016,6 +3046,8 @@ main()
         [source] = cut["body"]["saved_text_reads"]
         if not managed:
             old.write_text("changed answer 99\n")
+            if batch_read:
+                extra.write_text("changed companion 100\n")
         profile.write_text(original)
         code, expired, output, error = replacement.invoke(
             entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
@@ -3023,7 +3055,7 @@ main()
         )
         assert code == 0 and not expired and not script.failures, (error.decode(), script.failures)
         result = json.loads(output)
-        assert result["state"] == "completed" and len(script.requests) == 4
+        assert result["state"] == "completed" and len(script.requests) == (5 if batch_read else 4)
         code, expired, output, error = replacement.invoke(
             entry, [*common, "timeline", batch["id"]], env, workspace, 70,
         )
@@ -3035,6 +3067,17 @@ main()
             [continuation] = [row for row in events if row["kind"] == "context.pressure" and row["iteration"] == 1]
             assert continuation["outcome"] == "compacted" and continuation["required_read_rows"] == 1
             assert result["members"][0]["result"]["read_evidence"]["verified"]
+        elif batch_read:
+            links = [row["saved_text_page"] for row in events if "saved_text_page" in row]
+            assert len(links) == 2 and links[0]["start"] < links[1]["start"]
+            assert all(link["source_result_sequence"] == source["receipt"]
+                       and link["context_cut_sequence"] == cut["seq"] for link in links)
+            projection = cut["body"]
+            assert projection["after_bytes"] < projection["before_bytes"]
+            assert projection["watermark_bytes"] <= projection["before_bytes"]
+            results = [row["body"]["result"]["tool_name"]
+                       for row in journal.replay(str(workspace), "swarm-turn", turn["id"]) if row["kind"] == "tool.result"]
+            assert results == ["read_file_ranges", "read_file_lines", "read_saved_text", "read_saved_text"]
         else:
             [link] = [row["saved_text_page"] for row in events if "saved_text_page" in row]
             assert link["first_line"] == link["last_line"] == 71

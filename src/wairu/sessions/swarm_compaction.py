@@ -41,6 +41,11 @@ def _base_policy(settings):
         raise ValueError("rolling_reopen_text_reads requires a boolean and an enabled Swarm rolling threshold")
     if reopen:
         policy["rolling_reopen_text_reads"] = True
+    reopen_batches = settings.get("rolling_reopen_batch_reads", False)
+    if type(reopen_batches) is not bool or (reopen_batches and not reopen):
+        raise ValueError("rolling_reopen_batch_reads requires a boolean and rolling_reopen_text_reads")
+    if reopen_batches:
+        policy["rolling_reopen_batch_reads"] = True
     if "research_reference_bytes" in settings:
         from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 

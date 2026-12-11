@@ -68,6 +68,10 @@ def worker_saved_text_enabled(turn):
     return "worker" in opened and (opened.get("compaction") or {}).get("rolling_reopen_text_reads") is True
 
 
+def worker_saved_batch_reads_enabled(turn):
+    return worker_saved_text_enabled(turn) and turn.opened["compaction"].get("rolling_reopen_batch_reads") is True
+
+
 def saved_text_root(turn):
     worktree = getattr(turn, "opened", {}).get("worker", {}).get("worktree")
     return worktree["path"] if worktree else turn.workspace
@@ -108,7 +112,7 @@ def _verified_result(turn, step, call_id):
     numbered = (name == "read_file_lines" and execution.get("file_page") is True
                 and (worker_saved_text_enabled(turn) or saved_numbered_reads_enabled(turn.coding_rolling_policy)))
     batch = (name == "read_file_ranges" and execution.get("compact_range_feedback") is True
-             and saved_batch_reads_enabled(turn.coding_rolling_policy))
+             and (worker_saved_batch_reads_enabled(turn) or saved_batch_reads_enabled(turn.coding_rolling_policy)))
     if saved.get("executed") is True and (whole or numbered or batch) and _source_paths(turn, execution):
         return execution
     return None
@@ -121,7 +125,7 @@ def _source_paths(turn, execution):
 
     # A selector returns the exact native batch. Every page in it must have a
     # proven workspace source so no bytes can bypass the current path checks.
-    workspace = PurePosixPath(turn.workspace)
+    root = PurePosixPath(saved_text_root(turn))
     sources = {}
     for page in execution["result"]["results"]:
         path = page.get("path")
@@ -129,10 +133,10 @@ def _source_paths(turn, execution):
         if ("error" in page or not isinstance(path, str)
                 or not isinstance(revision, str) or not revision.startswith("sha256:")
                 or not _DIGEST.fullmatch(revision[7:]) or not isinstance(page.get("lines"), list)
-                or not (target := PurePosixPath(path)).is_relative_to(workspace)):
+                or not (target := PurePosixPath(path)).is_relative_to(root)):
             return ()
-        source = target.relative_to(workspace).as_posix()
-        if not valid_saved_text_source(source) or path != (workspace / source).as_posix():
+        source = target.relative_to(root).as_posix()
+        if not valid_saved_text_source(source) or path != (root / source).as_posix():
             return ()
         sources[source] = None
     return tuple(sources)
@@ -456,7 +460,7 @@ def _text_page(execution, entry, offset, limit, match=None, searchable=False, *,
     text = _saved_feedback(execution).encode()
     if sha256(text).hexdigest() != entry["sha256"]:
         raise ValueError("Saved text differs from its recorded feedback")
-    if worker and (line is not None or match is not None):
+    if worker and execution["tool_name"] == "read_file_lines" and (line is not None or match is not None):
         if offset != 0 or (line is not None and match is not None):
             raise ValueError("Choose line or match without a byte offset for a saved numbered page")
         return {"ref": entry["ref"], "scope": "historical numbered lines", **_numbered_window(execution, line, limit, match)}
@@ -531,7 +535,7 @@ def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
 def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_feedback=False, searchable=False,
                                worker=False):
     if worker:
-        source = "read_file_lines"
+        source = "read_file_lines or read_file_ranges" if batches else "read_file_lines"
     elif batches:
         source = "read_file, read_file_lines or read_file_ranges"
     elif numbered:
@@ -541,8 +545,12 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
     selector_source = "this turn's history handoff or compact file feedback" if file_feedback else "this turn's handoff"
     description = f"Reopen bytes of historical {source} feedback using a saved_text selector from {selector_source}."
     if searchable:
-        description += (" Pass match for a case-insensitive literal search of the saved lines." if worker else
-                        " Pass match to seek the first literal occurrence in the saved feedback.")
+        if worker and batches:
+            description += " Pass match to search numbered lines without case or seek an exact literal in saved batch feedback."
+        elif worker:
+            description += " Pass match for a case-insensitive literal search of the saved lines."
+        else:
+            description += " Pass match to seek the first literal occurrence in the saved feedback."
     properties = {
         "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
         "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -554,7 +562,8 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
             "pattern": "^[^\\u0000-\\u001f]*$",
         }
     if worker:
-        description += " Pass line for an absolute file line. Limit is an encoded byte count."
+        numbered_example = "an absolute file line in a saved single-file page" if batches else "an absolute file line"
+        description += f" Pass line for {numbered_example}. Limit is an encoded byte count."
         properties["line"] = {"type": "integer", "minimum": 1, "description": "Absolute file line inside the saved page."}
     return ToolDefinition(
         name=SAVED_TEXT_READ_TOOL,
@@ -574,7 +583,7 @@ class SavedTextReader:
         worker = worker_saved_text_enabled(self.turn)
         return saved_text_tool_definition(
             self.read, numbered=saved_numbered_reads_enabled(self.turn.coding_rolling_policy),
-            batches=saved_batch_reads_enabled(self.turn.coding_rolling_policy),
+            batches=(worker_saved_batch_reads_enabled(self.turn) or saved_batch_reads_enabled(self.turn.coding_rolling_policy)),
             file_feedback=file_feedback_policy(self.turn.opened) is not None,
             searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)), worker=worker,
         )

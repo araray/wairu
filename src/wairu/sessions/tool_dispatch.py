@@ -117,7 +117,7 @@ from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, SavedTextReader,
     offloaded_file_feedback, searchable_file_feedback,
     retains_whole_file_source, saved_batch_reads_enabled, saved_numbered_reads_enabled, saved_text_reads_enabled,
-    saved_text_root, worker_saved_text_enabled,
+    saved_text_root, worker_saved_batch_reads_enabled, worker_saved_text_enabled,
     saved_text_tool_definition,
 )
 from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
@@ -3023,13 +3023,17 @@ class ToolDispatcher:
         reader_types = {} if worker else {"read_file": _is_builtin_whole_file_reader}
         if worker or saved_numbered_reads_enabled(policy):
             reader_types["read_file_lines"] = _is_builtin_file_reader
-        if saved_batch_reads_enabled(policy):
+        if worker_saved_batch_reads_enabled(receipts) or saved_batch_reads_enabled(policy):
             reader_types["read_file_ranges"] = _is_builtin_range_reader
         readers = {}
         for name, is_direct in reader_types.items():
             reader, source = self._resolve_tool(name, entries)
-            direct = (_direct_numbered_reader(reader, source, worker=True) if worker else
-                      source is None and reader is not None and is_direct(reader) and reader.execution_target != "remote")
+            if worker and name == "read_file_ranges":
+                direct = is_direct(reader) and self._local_read_eligible(reader, source, receipts)
+            elif worker:
+                direct = _direct_numbered_reader(reader, source, worker=True)
+            else:
+                direct = source is None and reader is not None and is_direct(reader) and reader.execution_target != "remote"
             if direct:
                 readers[name] = (reader, source)
         session, root = self._session_id, Path(saved_text_root(receipts))

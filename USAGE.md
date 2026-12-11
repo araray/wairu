@@ -3749,6 +3749,15 @@ window, or `match` to find a case-insensitive literal in those lines. The
 result identifies the historical revision. It requires the current
 reader grant, and the timeline links it to the source receipt and cut.
 
+Set `rolling_reopen_batch_reads = true` alongside `rolling_reopen_text_reads`
+to reopen a compacted `read_file_ranges` batch. Every path in the batch
+must remain within the worker's reader grants. For a batch selector,
+`read_saved_text` returns the original formatted feedback with byte
+`offset` paging or an exact, case-sensitive `match`. Enable
+`[wairu.plugins.files] batch_reads = true` to advertise the range tool.
+For standalone read-only workers, include `read_file_ranges` in
+`[wairu.subagents] allow_tools`.
+
 Set `research_reference_bytes = 1200` to retain reopening arguments for
 archived passages, report pages, findings, and job status when research feedback
 is covered by a handoff. The allowance applies at a follow-up's opening,
