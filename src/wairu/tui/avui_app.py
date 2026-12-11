@@ -4426,7 +4426,8 @@ class WairuAvui:
             # Transcript blocks follow the bottom. Keep the outcome visible with long reports.
             if self.streaming_block is None:
                 summary_labels = {
-                    "Local tool calls", "Tool round limit", "Tool stop", "Shell feedback offload", "File feedback offload",
+                    "Model requests", "Local tool calls", "Tool round limit", "Tool stop",
+                    "Shell feedback offload", "File feedback offload",
                 }
                 summary = [row for row in rows if row[0] in summary_labels]
                 if activity.current_turn_meter is not None:
