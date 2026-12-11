@@ -99,17 +99,22 @@ class DarwinSteering:
             raise DarwinStop("steering_changed", "The saved Darwin plan failed its integrity check.")
         if self.retry_at <= plan["attempt"] or plan["input"] != self._plan_input(provider, model, wire, state):
             return None
-        return {"choices": [{"message": {"content": plan["text"]}, "finish_reason": "stop"}]}
+        reply = {"choices": [{"message": {"content": plan["text"]}, "finish_reason": "stop"}]}
+        return reply if provider.extract_response_content(reply) == plan["text"] else None
 
     def record_plan(self, number, provider, model, wire, response, state):
-        from llmcore.agents.cognitive.hosted_replay import _portable_text
+        from llmcore.agents.cognitive.models import PlanInput
+        from llmcore.agents.cognitive.phases.plan import _parse_plan_response
 
         if state is None:
             return None
         content = provider.extract_response_content(response)
         if not content or len(content.encode()) > MAX_GUIDANCE_BYTES:
             return None
-        plan = _portable_text("cognitive.plan", content, state.goal, False)
+        parsed = _parse_plan_response(content, PlanInput(goal=state.goal))
+        plan = "PLAN:\n" + "\n".join(f"{index}. {step}" for index, step in enumerate(parsed.step_descriptions, 1))
+        if len(plan.encode()) > MAX_GUIDANCE_BYTES:
+            return None
         return {STEERING_PLAN: {"attempt": number, "input": self._plan_input(provider, model, wire, state),
                                 "text": plan, "sha256": contract_digest(plan)}}
 
