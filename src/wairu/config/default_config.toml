@@ -62,6 +62,9 @@ record_turns = false
 # Provider trace capture for recorded turns: "off", "metadata", or "http".
 trace_capture = "off"
 
+# Extra attempts to read a confirmed peer receipt after a temporary host error.
+peer_receipt_retries = 2
+
 # Show welcome banner on start
 show_banner = true
 

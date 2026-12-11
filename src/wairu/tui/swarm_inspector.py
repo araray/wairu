@@ -34,6 +34,7 @@ from avui.widgets import (
 )
 
 from wairu.host.client import HostConnectionError
+from wairu.host.protocol import HostError
 from wairu.host.service import HostService
 from wairu.repl.council_draft import checked_review_arguments, swarm_council_draft
 from wairu.sessions.journal import SessionJournal
@@ -203,7 +204,14 @@ class SwarmInspector(AgentTaskActionService):
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
                  stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
                  verifier_follow=None, hold_background_dispatch=None, reuse_roster=None, background_tasks=None, stage_retry=None,
-                 stage_read=None, review_checked_result=None):
+                 stage_read=None, review_checked_result=None, peer_receipt_retries=None):
+        if socket_path is not None:
+            if peer_receipt_retries is None:
+                from wairu.config import load_default_config
+
+                peer_receipt_retries = load_default_config()["wairu"]["interactive"]["peer_receipt_retries"]
+            if type(peer_receipt_retries) is not int or peer_receipt_retries < 0:
+                raise ValueError("wairu.interactive.peer_receipt_retries must be a non-negative integer")
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -234,6 +242,8 @@ class SwarmInspector(AgentTaskActionService):
         self.optional_actions = set()
         self._unconfirmed: dict[str, str] = {}
         self._unconfirmed_peer_plans: dict[str, tuple[dict, str | None]] = {}
+        self._peer_receipt_retries = peer_receipt_retries
+        self._peer_receipt_lookups: dict[str, int] = {}
         self.peer_review = None
         self.peer_picker = PeerPicker()
         self.graph = AgentGraph(WidgetConfig("roster", tab_index=1))
@@ -1428,7 +1438,12 @@ class SwarmInspector(AgentTaskActionService):
 
     async def _recover_peer_confirmations(self):
         try:
-            for key, (plan, draft) in tuple(self._unconfirmed_peer_plans.items()):
+            for key, retries in tuple(self._peer_receipt_lookups.items()):
+                self._peer_receipt_lookups.pop(key, None)
+                saved = self._unconfirmed_peer_plans.get(key)
+                if saved is None:
+                    continue
+                plan, draft = saved
                 params = self._peer_confirmation_args(plan)
                 command_key = json.dumps([_PEER_APPLY, params], sort_keys=True)
                 command_id = self._unconfirmed.get(command_key)
@@ -1439,6 +1454,13 @@ class SwarmInspector(AgentTaskActionService):
                 except OSError:
                     self.status.set_text("Shared host unavailable · action outcome unconfirmed")
                     return
+                except HostError as exc:
+                    if retries and exc.error["code"] in {"busy", "unavailable", "internal_error"}:
+                        self._peer_receipt_lookups[key] = retries - 1
+                        self.status.set_text(f"Peer confirmation pending · {exc}")
+                    else:
+                        self.status.set_text(f"Peer confirmation unconfirmed · {exc}")
+                    continue
                 except ValueError as exc:
                     self.status.set_text(str(exc))
                     continue
@@ -1850,13 +1872,18 @@ class SwarmInspector(AgentTaskActionService):
                     self.diff_view.hint.set_text(f"Shared host reconnected · ←/→ pages · Esc {target}")
                 elif self.result_view is not None:
                     self.result_view.show_hint("Shared host reconnected")
-                if (
-                    self.connection and self._unconfirmed_peer_plans and self._permits(_PEER_RECEIPT)
-                    and not self.peer_review and self.peer_picker.callback is None
-                    and not any(method in self.pending
-                                for method in (_PEER_PREVIEW, _PEER_APPLY, _PEER_CANDIDATES, _PEER_RECEIPT))
-                ):
-                    self.pending[_PEER_RECEIPT] = asyncio.create_task(self._recover_peer_confirmations())
+                if self.connection:
+                    self._peer_receipt_lookups = (
+                        dict.fromkeys(self._unconfirmed_peer_plans, self._peer_receipt_retries)
+                        if self._permits(_PEER_RECEIPT) else {}
+                    )
+            if (
+                self._peer_receipt_lookups and self._permits(_PEER_RECEIPT)
+                and not self.peer_review and self.peer_picker.callback is None
+                and not any(method in self.pending
+                            for method in (_PEER_PREVIEW, _PEER_APPLY, _PEER_CANDIDATES, _PEER_RECEIPT))
+            ):
+                self.pending[_PEER_RECEIPT] = asyncio.create_task(self._recover_peer_confirmations())
         if self.retry_job is not None:
             await self._update_retry_job()
 

@@ -3485,8 +3485,12 @@ You can also pass the stable worker IDs from the roster. A wake review shows
 the recipient budget, activation count and lifetime.
 
 A new group's ID appears after confirmation. Use it when admitting future
-batches. If the socket disconnects after confirmation, submit the same retained
-draft and confirm the recovery review to retrieve the saved receipt.
+batches. If the socket disconnects after confirmation, the terminal checks for
+the original receipt when it reconnects, including on a read-only host. The
+`[wairu.interactive]` setting `peer_receipt_retries` defaults to two extra
+lookups after temporary host errors. Set it to zero for one lookup. If the
+outcome is still unconfirmed, submit the retained draft on a writable host and
+confirm the recovery review to reuse the original command ID.
 
 ### Share observations between batches
 

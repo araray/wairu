@@ -1638,6 +1638,7 @@ def message(
 
 @app.command("attach")
 def attach(
+    ctx: typer.Context,
     batch_id: str,
     socket_path: Path | None = typer.Option(None, "--socket", help="Use a shared local Wairu host."),
 ) -> None:
@@ -1654,9 +1655,10 @@ def attach(
 
             require_peer_credentials()
         batch = uuid.UUID(batch_id).hex
+        interactive = (ctx.obj or {}).get("early_config", {}).get("wairu", {}).get("interactive", {})
         inspector = SwarmInspector(
             default_journal() if socket_path is None else None, str(Path.cwd().resolve()),
-            batch, socket_path=socket_path,
+            batch, socket_path=socket_path, peer_receipt_retries=interactive.get("peer_receipt_retries"),
         )
         asyncio.run(inspector.run())
     except (OSError, ValueError, sqlite3.Error) as exc:

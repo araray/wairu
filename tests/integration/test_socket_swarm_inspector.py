@@ -592,8 +592,10 @@ async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_
     assert read_swarm_usage(journal, str(workspace), batch.id)["held"] == 0
 
 
-@pytest.mark.parametrize("receipt_lookup", [True, False], ids=["read-only-lookup", "legacy-host"])
-async def test_socket_peer_permission_review_recovers_a_lost_grant_reply(tmp_path, receipt_lookup):
+@pytest.mark.parametrize(("receipt_lookup", "journal_busy", "retry_limit"),
+                         [(True, False, None), (True, True, None), (True, True, 0), (False, False, None)],
+                         ids=["read-only-lookup", "read-only-busy", "retries-disabled", "legacy-host"])
+async def test_socket_peer_permission_review_recovers_a_lost_grant_reply(tmp_path, receipt_lookup, journal_busy, retry_limit):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
     from tests.unit.test_swarm_peer_wakes import activate, branches, native
@@ -628,6 +630,7 @@ main()
     reconnect_actions = tmp_path / "reconnect-actions"
     audit_reconnect = f"""
 from pathlib import Path
+import sqlite3
 
 from wairu.cli.main import main
 from wairu.host.service import HostService
@@ -638,15 +641,19 @@ def setup(self, *args, **kwargs):
     if not {receipt_lookup!r}:
         self.capabilities = tuple(method for method in self.capabilities if method != "swarm.peer_authority.receipt")
 
-original = HostService.call
+original = HostService._dispatch
 def audit(self, method, params):
     if method in ("swarm.peer_authority.apply", "swarm.peer_authority.receipt"):
-        with Path({str(reconnect_actions)!r}).open("a") as log:
+        actions = Path({str(reconnect_actions)!r})
+        first_lookup = not actions.exists()
+        with actions.open("a") as log:
             print(method, file=log)
+        if {journal_busy!r} and first_lookup:
+            raise sqlite3.OperationalError("journal is temporarily busy")
     return original(self, method, params)
 
 HostService.__init__ = setup
-HostService.call = audit
+HostService._dispatch = audit
 main()
 """
     with TemporaryDirectory(prefix="wairu-sock-") as directory, ExitStack() as hosts:
@@ -672,8 +679,12 @@ main()
                                            command=(sys.executable, "-c", audit_reconnect, "host")))
             return b""
 
-        command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
-                   "swarm", "attach", source.id, "--socket", str(endpoint)]
+        command = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+        if retry_limit is not None:
+            config = tmp_path / "observer.toml"
+            config.write_text(f"[wairu.interactive]\npeer_receipt_retries = {retry_limit}\n")
+            command.extend(("--config", str(config)))
+        command.extend(("swarm", "attach", source.id, "--socket", str(endpoint)))
         manual_retry = [] if receipt_lookup else [
             (b"roster verified", b"\r"),
             (b"Recover confirmed peer permission", b"\t\r"),
@@ -690,12 +701,13 @@ main()
                 (b"Review peer permission", b"\t\r"),
                 (b"action outcome unconfirmed", reconnect),
                 *manual_retry,
-                (b"recorded", b"\x11"),
+                (b"Peer confirmation unconfirmed" if retry_limit == 0 else b"recorded", b"\x11"),
             ],
             cwd=workspace, dimensions=(26, 90), line_input=False,
         )
     method = "swarm.peer_authority.receipt" if receipt_lookup else "swarm.peer_authority.apply"
-    assert reconnect_actions.read_text().splitlines() == [method]
+    expected_lookups = 2 if journal_busy and retry_limit is None else 1
+    assert reconnect_actions.read_text().splitlines() == [method] * expected_lookups
     record = read_peer_group(*scope, group)
     assert record["links"] == [{"sender": sender, "recipient": recipient}]
     [saved] = record["wake_grants"]
