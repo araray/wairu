@@ -621,9 +621,12 @@ class LocalSwarm:
             properties.pop("member_roles", None)
         if self.route_grants and not profiles:
             choice = {"type": "string", "enum": list(self.route_grants)}
+            route_description = "Use this route for every fresh member."
+            if self.budget_id is not None and len(self.route_grants) == 1:
+                route_description += " Independent fresh members use the only granted route when no route is specified."
             properties["model"] = {
                 **choice,
-                "description": "Use this route for every fresh member.",
+                "description": route_description,
             }
             properties["member_models"] = {
                 "type": "array",
@@ -1276,6 +1279,8 @@ class LocalSwarm:
             return choices
         if count and not fork and self.worker_default:
             return [self.worker_default.grant] * count
+        if count and not fork and self.budget_id is not None and len(self.route_grants) == 1:
+            return [self.route_grants[0]] * count
         return []
 
     def _bind_worker_default(self, grant, routes, preset, budget, guarded, *, listed_effort=False) -> MemberRoute:
@@ -1713,9 +1718,7 @@ class LocalSwarm:
         budget_id = self.budget_id
         guarded = self.guarded_streams
         if guarded and items and not fork and not choices:
-            if len(self.route_grants) != 1:
-                return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}
-            choices = [self.route_grants[0]] * len(items)
+            return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}
         self._running = True
         inherited_route = None
         try:

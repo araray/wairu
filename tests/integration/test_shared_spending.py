@@ -5849,6 +5849,7 @@ async def test_granted_worker_roles_at_native_admission_and_mixed_continuation(p
         parent, old, new, feedback = [payload for _, payload in sends[offset:]]
         grant_schema = next(t["function"]["parameters"] for t in parent["tools"] if t["function"]["name"] == "agent_swarm")
         assert grant_schema["properties"]["role"]["enum"] == [latest]
+        assert grant_schema["properties"]["model"]["enum"] == [KIMI]
         assert any(m["role"] == "tool" for m in feedback["messages"]) and approve.await_count == 1
         roster = cli(["swarm", "status", result["batch_id"]])
         for member, body, expected in zip(roster["members"], [old, new], [pin, latest], strict=True):
@@ -5857,7 +5858,8 @@ async def test_granted_worker_roles_at_native_admission_and_mixed_continuation(p
             (system,) = [m["content"] for m in body["messages"] if m["role"] == "system"]
             assert hashlib.sha256(system.encode()).hexdigest() == role["system_sha256"]
             assert "GOAL_COMPLETE" in system and "NEEDS_ESCALATION" in system
-        assert old["model"] == "kimi-fixture" and new["model"] == "deepseek-fixture"
+        assert parent["model"] == feedback["model"] == "deepseek-fixture"
+        assert old["model"] == new["model"] == "kimi-fixture"
         assert old["tools"] == new["tools"]
         assert {t["function"]["name"] for t in old["tools"]} <= {"list_dir", "glob", "grep", "read_file", "read_file_lines"}
         assert old["messages"][0]["content"] == preview["system"]
