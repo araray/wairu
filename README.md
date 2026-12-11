@@ -80,6 +80,21 @@ that offer engine selection.
 
 ## Quickstart
 
+On Windows, run this from PowerShell with Python 3.11 or newer and Git
+available. The Wairu repository is private, so sign in to GitHub through
+your Git credential helper. If your GitHub access uses SSH, pass `--ssh`.
+
+```powershell
+py -3.11 .\scripts\install_next.py "C:\Dev\Wairu"
+& "C:\Dev\Wairu\.venv\Scripts\wairu-next.exe" --version
+```
+
+The script clones Wairu's `feature/wairu-next` branch and the `main`
+branches of Confy, Grimoire, and llmcore from GitHub. It installs all four
+checkouts in editable mode in the destination's `.venv`. Run it again to
+fast-forward existing checkouts and refresh the environment. For example,
+pass `--llmcore-extras openai,anthropic` to install those provider SDKs.
+
 **1. Use an existing virtual environment.** In this workspace, use
 `/av/venvs/wairu`. On other machines, choose a dedicated venv you already
 have.
