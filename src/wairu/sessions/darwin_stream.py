@@ -1410,6 +1410,9 @@ def build_darwin_tool_handler(
 
         # Run the local guard before remote moderation or an approval.
         runner = hooks() if hooks is not None else None
+        handoff = effects.editor_handoff if effects is not None and (native_edit or batch is not None) else None
+        if handoff and (getattr(runner, "has_pre_tool", False) or getattr(runner, "has_post_tool", False)):
+            raise PermissionError("Editor-applied edits require a profile without pre-tool or post-tool hooks.")
         if active_check is not None and getattr(runner, "has_pre_tool", False):
             # A configured pre-tool hook can have effects before shell review.
             await active_check.admit_effect()
@@ -1443,6 +1446,7 @@ def build_darwin_tool_handler(
         execution_arguments = arguments
         preview = None
         patch_plan = None
+        editor_offer = None
         active = _host_tool_outcome.get()
         if active is not None and active.name != name:
             active = None
@@ -1476,6 +1480,12 @@ def build_darwin_tool_handler(
                             raise DarwinStop("approval_changed", "The approved patch targets changed.")
                     else:
                         execution_arguments = await _bind_reviewed_edit(tool_def, arguments, preview)
+                    if handoff is not None:
+                        editor_offer = await asyncio.to_thread(
+                            handoff.prepare, name, arguments, preview, patch_plan, approvals.pending if approvals else None,
+                        )
+                elif handoff is not None:
+                    raise PermissionError("Editor handoff requires a complete reviewed file preview.")
             except PermissionError:
                 if active is not None:
                     active.event("approval.denied")
@@ -1510,7 +1520,8 @@ def build_darwin_tool_handler(
             if approvals is not None:
                 shell_cwd = approvals.shell_dispatch_cwd(tool_def, arguments)
                 pending = approvals.pending or {}
-                if ((native_edit or patch_plan is not None) and effects.observe_file_edits and preview is not None
+                if ((native_edit or patch_plan is not None) and (effects.observe_file_edits or editor_offer is not None)
+                        and preview is not None
                         and pending.get("kind") == "file" and pending.get("decision") in ("waiting", "approved")):
                     file_approval = pending
                 if source is not None and effects.observe_coordination_results:
@@ -1525,12 +1536,13 @@ def build_darwin_tool_handler(
             closes_approval = approvals is not None and approvals.pending is not None
             link = current_darwin_tool_link(effects.turn_id) if closes_approval and effects.turn_id else None
             receipt = await effects.begin(
-                name, arguments, None if tool_hooks and hook_checkpoint is None else preview,
+                name, arguments, None if editor_offer is not None or (tool_hooks and hook_checkpoint is None) else preview,
                 **({"closes_approval": True} if closes_approval else {}),
                 **({"reviewed_shell": True} if shell_cwd is not None else {}),
                 **({"trace_call": link} if link is not None else {}),
                 **({"file_approval": file_approval} if file_approval is not None and not has_post_hook else {}),
-                **({"patch_files": preview.files} if patch_plan is not None else {}),
+                **({"patch_files": preview.files} if patch_plan is not None and editor_offer is None else {}),
+                **({"editor_offer": editor_offer} if editor_offer is not None else {}),
                 **({"council_scope": coordination_scope} if private_council is not None else {}),
                 **({"swarm_scope": coordination_scope, "swarm_routes": swarm_routes} if swarm is not None else {}),
                 **({"coordination_action": coordination_action, "coordination_snapshot": coordination_snapshot,
@@ -1592,12 +1604,14 @@ def build_darwin_tool_handler(
                         if cwd_token is not None:
                             shell_execution_cwd.reset(cwd_token)
                         shell_exit_receipt.reset(token)
+                elif editor_offer is not None:
+                    result = await effects.acknowledge_editor_handoff(receipt)
                 elif patch_plan is not None:
                     payload = await effects.commit_editor_patch(receipt, patch_plan)
                     result = {"success": True, "result": payload}
                 else:
                     result = await execute_tool(tool_def, execution_arguments)
-            if receipt is not None:
+            if receipt is not None and editor_offer is None:
                 await effects.settle(receipt, result)
         except asyncio.CancelledError:
             _emit_outcome(on_outcome, name, True, False, unconfirmed=True)

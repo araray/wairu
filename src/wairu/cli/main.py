@@ -1024,8 +1024,6 @@ def acp_command(
     engine = engine.strip().lower()
     if engine not in {"lite", "darwin"}:
         raise typer.BadParameter("Choose lite or darwin.", param_hint="--engine")
-    if engine == "darwin" and edit_handoff:
-        raise typer.BadParameter("Editor-applied handoff requires --engine lite.", param_hint="--edit-handoff")
     try:
         from wairu.host.acp import serve_acp
     except ModuleNotFoundError as exc:

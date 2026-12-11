@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.batch_patch import valid_patch_proof
 from wairu.sessions.compiler_feedback import CompilerDiagnosticPrefix, compiler_error_locations, valid_compiler_locations
+from wairu.sessions.darwin_editor_handoff import HANDOFF_OUTCOMES
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION
 from wairu.sessions.darwin_tool_lineage import valid_trace_call
 from wairu.sessions.darwin_source_guidance import compiler_read_suggestions
@@ -102,7 +103,7 @@ class DarwinEffectCheckpoint:
         observe_coordination_results: bool = False,
         bind_coordination_at_dispatch: bool = False,
         compiler_resolver=None, diagnostic_context_lines: int = DEFAULT_DIAGNOSTIC_CONTEXT_LINES,
-        diagnostic_prefix_bytes: int = 0, editor_patch=None,
+        diagnostic_prefix_bytes: int = 0, editor_patch=None, editor_handoff=None,
     ):
         self._manager = manager
         self.workspace = str(workspace.resolve())
@@ -119,6 +120,7 @@ class DarwinEffectCheckpoint:
         self._diagnostic_context_lines = diagnostic_context_lines
         self._diagnostic_prefix_bytes = diagnostic_prefix_bytes
         self.editor_patch = editor_patch
+        self.editor_handoff = editor_handoff
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
@@ -161,6 +163,9 @@ class DarwinEffectCheckpoint:
                 if result is None:
                     raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
                 recorded = {**recorded, "state": "succeeded" if result["ok"] else "failed", "evidence": {}}
+            elif skip is None and recorded.get("editor_handoff"):
+                self._verify_editor_action(recorded, self._observation_binding(extra, FILE_OBSERVATION))
+                recorded, _ = await self._confirm_editor_handoff(recorded)
             elif skip is None and (patch := recorded.get("patch_files")):
                 try:
                     result = await asyncio.to_thread(self.editor_patch.recover, patch, self._manager.writer.journal)
@@ -311,6 +316,20 @@ class DarwinEffectCheckpoint:
         from llmcore.models import ToolResult
 
         action, effect = self._observation_action(binding)
+        if offer := effect.get("editor_handoff"):
+            if effect["state"] not in {"succeeded", "failed"}:
+                raise ValueError("The saved Darwin editor handoff is still awaiting acknowledgment.")
+            execution = self.editor_handoff.execution(effect["tool"], offer, effect["evidence"]["editor_outcome"])
+            ok = tool_outcome_ok(effect["tool"], execution)
+            feedback = execution["result"] if ok else {
+                "error": execution.get("error") or "The editor saved only the applicable replacements.",
+                "result": execution["result"],
+            }
+            return ObserveResumeCheckpoint(
+                **action.model_dump(),
+                result=ToolResult(tool_call_id=action.action.id, content=json.dumps(feedback, ensure_ascii=False),
+                                  is_error=not ok),
+            )
         if patch := effect.get("patch_files"):
             if not self.observe_file_edits or effect["state"] not in {"succeeded", "failed"}:
                 raise ValueError("The saved grouped patch does not have a confirmed image observation.")
@@ -458,7 +477,7 @@ class DarwinEffectCheckpoint:
 
     @staticmethod
     def _file_observation_fields(effect: dict, approval: dict) -> dict:
-        if not (effect.get("file_edit") or effect.get("patch_files")):
+        if not (effect.get("file_edit") or effect.get("patch_files") or effect.get("editor_handoff")):
             return {}
         observation = {"effect": effect["id"], "act": approval["act"]}
         if correction := approval.get("path_correction"):
@@ -539,6 +558,7 @@ class DarwinEffectCheckpoint:
         evidence = receipt.get("evidence", {})
         if not isinstance(evidence, dict) or evidence.keys() - {
             "exit_code", "timed_out", "job_id", "revision", "post_image_observed", "failed_edits", "patch_states",
+            "editor_outcome",
         }:
             raise ValueError("Invalid Darwin effect evidence.")
         if (
@@ -584,6 +604,24 @@ class DarwinEffectCheckpoint:
                 raise ValueError("Unexpected unsettled Darwin grouped patch observations.")
         elif "patch_states" in evidence:
             raise ValueError("Darwin grouped patch observations require an approved patch.")
+        if "editor_handoff" in receipt:
+            if self.editor_handoff is None or {"file_edit", "patch_files"} & receipt.keys():
+                raise ValueError("Invalid Darwin editor handoff authority.")
+            offer = receipt["editor_handoff"]
+            self.editor_handoff.validate(receipt["tool"], offer)
+            if receipt["signature"] != contract_digest({"tool": receipt["tool"], "arguments": offer["arguments"]}):
+                raise ValueError("The editor handoff arguments differ from the dispatch receipt.")
+            if receipt["state"] in {"succeeded", "failed"}:
+                outcome = evidence.get("editor_outcome")
+                if not isinstance(outcome, str) or outcome not in HANDOFF_OUTCOMES:
+                    raise ValueError("The Darwin editor handoff has no recorded acknowledgment outcome.")
+                execution = self.editor_handoff.execution(receipt["tool"], offer, outcome)
+                if (receipt["state"] == "succeeded") != tool_outcome_ok(receipt["tool"], execution):
+                    raise ValueError("The Darwin editor handoff outcome differs from its saved result.")
+            elif "editor_outcome" in evidence:
+                raise ValueError("Unexpected outcome on an unsettled Darwin editor handoff.")
+        elif "editor_outcome" in evidence:
+            raise ValueError("A Darwin editor outcome must belong to a recorded handoff.")
         if {"post_image_observed", "failed_edits"} & evidence.keys():
             proof = receipt.get("file_edit")
             if (evidence.get("post_image_observed") is not True or proof is None
@@ -660,7 +698,7 @@ class DarwinEffectCheckpoint:
         self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
         reviewed_shell: bool = False, trace_call: dict | None = None, council_scope: dict | None = None,
         swarm_scope: dict | None = None, swarm_routes: str | None = None,
-        file_approval: dict | None = None, patch_files: list[dict] | None = None,
+        file_approval: dict | None = None, patch_files: list[dict] | None = None, editor_offer: dict | None = None,
         coordination_action: ActResumeCheckpoint | None = None,
         coordination_snapshot: dict | None = None, coordination_post_hook: str | None = None,
     ) -> dict:
@@ -692,6 +730,11 @@ class DarwinEffectCheckpoint:
             receipt["shell_command"] = contract_digest({"command": arguments["command"]})
         if patch_files is not None:
             receipt["patch_files"] = {"files": patch_files, "token": receipt["id"]}
+        if editor_offer is not None:
+            if not closes_approval or (file_approval or {}).get("decision") != "approved":
+                raise ValueError("An editor handoff must settle its approved proposal at dispatch.")
+            receipt["editor_handoff"] = editor_offer
+            self._verify_editor_action(receipt, self._file_observation_fields(receipt, file_approval)[FILE_OBSERVATION])
         if review is not None and review.proposed_text is not None and review.revision != review.proposed_revision:
             path = Path(review.path)
             relative = str(path.relative_to(self.workspace)) if path.is_relative_to(self.workspace) else None
@@ -720,6 +763,33 @@ class DarwinEffectCheckpoint:
 
     async def commit_editor_patch(self, receipt: dict, plan):
         return await self.editor_patch.commit(plan, receipt["patch_files"]["token"], self._manager.writer.journal)
+
+    def _verify_editor_action(self, receipt, binding):
+        from llmcore.agents.cognitive.models import ActResumeCheckpoint
+
+        if not binding or binding["effect"] != receipt["id"]:
+            raise ValueError("The editor handoff is missing its recorded Darwin action.")
+        action = ActResumeCheckpoint.model_validate(binding["act"])
+        offer = receipt["editor_handoff"]
+        arguments = action.action.arguments
+        if path := binding.get("corrected_path"):
+            arguments = {**arguments, "path": path}
+        if (action.session_id, action.iteration, action.action.name, arguments) != (
+            self.session_id, offer["step"], receipt["tool"], offer["arguments"],
+        ):
+            raise ValueError("The editor handoff action changed before replay.")
+
+    async def _confirm_editor_handoff(self, receipt):
+        name, offer = receipt["tool"], receipt["editor_handoff"]
+        outcome = await self.editor_handoff.confirm(name, offer)
+        result = self.editor_handoff.execution(name, offer, outcome)
+        state = "succeeded" if tool_outcome_ok(name, result) else "failed"
+        return {**receipt, "state": state, "evidence": {"editor_outcome": outcome}}, result
+
+    async def acknowledge_editor_handoff(self, receipt):
+        settled, result = await self._confirm_editor_handoff(receipt)
+        await self._save(settled)
+        return result
 
     def compiler_prefix_capture(self) -> CompilerDiagnosticPrefix | None:
         if self._compiler_resolver is not None and self._safe_shell_text is not None and self._diagnostic_prefix_bytes:

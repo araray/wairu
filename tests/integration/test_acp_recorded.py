@@ -2717,6 +2717,163 @@ main()
         assert not list(project.glob(".wairu-patch-*"))
 
 
+@pytest.mark.parametrize("case", ["manual-group", "versioned-group", "versioned-file", "versioned-conflict"])
+async def test_acp_darwin_editor_handoff_preserves_its_exact_offer(tmp_path, case):
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.patch_undo import PatchUndo
+
+    project = tmp_path / "project"
+    project.mkdir()
+    grouped = case != "versioned-file"
+    manual = case == "manual-group"
+    conflict = case == "versioned-conflict"
+    target = project / "answer.py"
+    sibling = project / "sibling.py"
+    paths = (target, sibling) if grouped else (target,)
+    for path in paths:
+        path.write_text("value = 1\n")
+        path.chmod(0o640)
+    if grouped:
+        tool_name = "patch_files"
+        arguments = {"files": [{
+            "path": path.name, "expected_revision": byte_revision(path.read_bytes()),
+            "edits": [{"old": "value = 1", "new": "value = 2"}],
+        } for path in paths]}
+    else:
+        tool_name = "patch_file"
+        arguments = {"path": target.name, "old_string": "value = 1", "new_string": "value = 2"}
+    proposal_count = 0
+    feedback = []
+    final = "The editor reported a conflict." if conflict else "The editor saved the reviewed edit."
+    fixture = Script()
+
+    def answer(body):
+        nonlocal proposal_count
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Review the proposed edit.\n2. Report the editor outcome."
+        if not proposal_count:
+            assert tool_name in {item["function"]["name"] for item in body["tools"]}
+            proposal_count += 1
+            return "editor-change", tool_name, arguments
+        feedback.append(messages)
+        return f"Final Answer: {final}"
+
+    fixture.answer = answer
+    with replacement.serve(fixture) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        # Editor acknowledgments must survive even when local file OBSERVE snapshots are disabled.
+        profile.write_text(profile.read_text() + "repl_observe_file_edits = false\n")
+        launcher = str(Path(sys.executable).with_name("wairu"))
+        args = (launcher, "--config", str(profile), "acp", "--engine", "darwin")
+
+        def launch(client, *, handoff=False):
+            return acp.spawn_agent_process(client, *args, *(("--edit-handoff",) if handoff else ()),
+                                           cwd=project, env=env, use_unstable_protocol=True)
+
+        async def initialize(connection, versioned):
+            caps = schema.ClientCapabilities(
+                fs=schema.FileSystemCapabilities(read_text_file=True),
+                field_meta={EDITOR_APPLY_CAPABILITY: 1} if versioned else None,
+            )
+            init = await asyncio.wait_for(connection.initialize(protocol_version=1, client_capabilities=caps), 25)
+            assert init.agent_capabilities.field_meta["wairu.dev/engine"] == "darwin"
+            assert init.agent_capabilities.field_meta.get(EDITOR_APPLY_CAPABILITY) == (1 if versioned else None)
+
+        async def reopen(connection, versioned):
+            await initialize(connection, versioned)
+            return await connection.load_session(session_id=session.session_id, cwd=str(project), mcp_servers=[])
+
+        first = PatchHandoffClient(project, hold_handoff=True) if manual else VersionedEditClient(
+            project, hold_apply=conflict, hold_reply=not conflict,
+        )
+        async with launch(first, handoff=True) as (connection, process):
+            await initialize(connection, not manual)
+            session = await connection.new_session(cwd=str(project), mcp_servers=[])
+            work = asyncio.create_task(_prompt(connection, session.session_id, "Apply the change through the editor.", timeout=90))
+            try:
+                if conflict:
+                    await asyncio.wait_for(first.apply_ready.wait(), 45)
+                    first.buffers[str(sibling)] = "value = 'unsaved'\n"
+                    first.apply_now.set()
+                    answer_reply = await work
+                    assert first.buffers[str(sibling)] == "value = 'unsaved'\n"
+                else:
+                    await asyncio.wait_for((first.handoff_ready if manual else first.applied).wait(), 45)
+                    if manual:
+                        assert all(path.read_text() == "value = 1\n" for path in paths)
+                        target.write_text("value = 2\n")
+                    else:
+                        assert all(path.read_text() == "value = 2\n" for path in paths)
+                    process.kill()
+                    await process.wait()
+            finally:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+        assert len(first.permissions) == 1
+
+        if manual:
+            second = PatchHandoffClient(project)
+            async with launch(second) as (connection, _):
+                loaded = await reopen(connection, False)
+                status = loaded.field_meta["wairu.dev/darwinRecovery"]
+                assert loaded.field_meta["wairu.dev/editorHandoff"] == "editor_handoff_pending"
+                pending = status["pending_editor_handoff"]
+                assert pending["mode"] == "manual" and pending["tool"] == tool_name
+                parked = await _prompt(connection, session.session_id, "/resume", timeout=60)
+                assert parked.field_meta["wairu.dev/darwinRecovery"]["pending_editor_handoff"] == pending
+                assert feedback == [] and sibling.read_text() == "value = 1\n"
+                sibling.write_text("value = 2\n")
+                sibling.chmod(0o600)
+                parked = await _prompt(connection, session.session_id, "/resume", timeout=60)
+                assert parked.field_meta["wairu.dev/darwinRecovery"]["pending_editor_handoff"] == pending
+                assert feedback == [] and sibling.stat().st_mode & 0o777 == 0o600
+                sibling.chmod(0o640)
+                answer_reply = await _prompt(connection, session.session_id, "/resume", timeout=60)
+            original = first.handoffs[0]
+            assert len(second.handoffs) == 3 and not second.permissions
+            assert all(item.tool_call_id == original.tool_call_id and item.field_meta == original.field_meta
+                       for item in second.handoffs)
+        elif not conflict:
+            incapable = PatchHandoffClient(project)
+            async with launch(incapable) as (connection, _):
+                loaded = await reopen(connection, False)
+                pending = loaded.field_meta["wairu.dev/darwinRecovery"]["pending_editor_handoff"]
+                assert pending["mode"] == "versioned"
+                parked = await _prompt(connection, session.session_id, "/resume", timeout=60)
+                assert parked.field_meta["wairu.dev/darwinRecovery"]["pending_editor_handoff"] == pending
+            assert not incapable.handoffs and not incapable.permissions and feedback == []
+            second = VersionedEditClient(project, operations=first.operations)
+            images = [path.stat().st_mtime_ns for path in paths]
+            async with launch(second) as (connection, _):
+                await reopen(connection, True)
+                answer_reply = await _prompt(connection, session.session_id, "/resume", timeout=60)
+            assert first.apply_calls == second.apply_calls and len(second.apply_calls) == 1
+            assert second.apply_calls[0]["requestId"] == pending["request_id"]
+            assert not second.handoffs and not second.permissions
+            assert [path.stat().st_mtime_ns for path in paths] == images
+
+        assert answer_reply.stop_reason == "end_turn"
+        assert all(path.read_text() == ("value = 1\n" if conflict else "value = 2\n") for path in paths)
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o640 for path in paths)
+        assert proposal_count == 1 and not fixture.failures
+        assert any(("reported a revision conflict" if conflict else "editor_acknowledged") in item for item in feedback)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        turn = find_darwin_recording(answer_reply.field_meta["wairu.dev/turnId"], journal=journal,
+                                     workspace=str(project), include_interactive=True)
+        turn.load()
+        assert turn.opening["version"] == 9 and turn.completed["response"] == final
+        [effect] = [row for row in turn.native_effects.values() if row["tool"] == tool_name]
+        assert effect["state"] == ("failed" if conflict else "succeeded")
+        assert effect["recovered"] is not conflict
+        assert PatchUndo(journal, project).latest() is None
+
+
 async def test_acp_companion_prompt_requires_opt_in_and_accepts_bare_resume(workspace):
     client = EditorClient(workspace)
     async with _connection(workspace, client) as (connection, _):

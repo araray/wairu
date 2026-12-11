@@ -130,6 +130,7 @@ class DarwinInteractiveHost:
     coordination_tools: tuple[str, ...] = ()
     recovered_coordination: tuple[str, ...] = ()
     hook_runner: Any = None
+    editor_handoff: Any = None
 
 
 async def run_headless_darwin_turn(
@@ -345,7 +346,10 @@ async def run_headless_darwin_turn(
             )
         if earlier.get("pending_shell_observation") and not supports_observe_resume:
             raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin result.")
-        if (observe_file_edits or earlier.get(FILE_OBSERVATION)) and not (
+        handoff = interactive.editor_handoff if interactive is not None else None
+        if bool(handoff) != bool(recording.opening.get("editor_handoff")) or (handoff and not supports_observe_resume):
+            raise DarwinUnavailable("The recorded editor handoff needs its ACP session and Darwin observation support.")
+        if (observe_file_edits or (earlier.get(FILE_OBSERVATION) and not handoff)) and not (
             observe_file_edits and supports_observe_resume
             and getattr(cycle, "supports_native_decision_resume", False) is True
             and getattr(cycle, "supports_act_resume", False) is True
@@ -388,6 +392,7 @@ async def run_headless_darwin_turn(
             diagnostic_context_lines=darwin_config.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES),
             diagnostic_prefix_bytes=darwin_config.get("repl_diagnostic_prefix_bytes", 0),
             editor_patch=editor_patch,
+            editor_handoff=handoff,
         )
         if interactive is not None:
             supports_act_resume = getattr(cycle, "supports_act_resume", False) is True

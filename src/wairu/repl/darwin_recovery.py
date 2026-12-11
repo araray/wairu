@@ -24,6 +24,7 @@ from wairu.sessions.darwin_headless import (
 from wairu.sessions.darwin_read_observation import read_observation_limit
 from wairu.sessions.darwin_recording import (
     DARWIN_COORDINATION_HOOK_VERSION,
+    DARWIN_EDITOR_HANDOFF_VERSION,
     DARWIN_EDITOR_PATCH_VERSION,
     DARWIN_EDITOR_READER_VERSION,
     DARWIN_EDITOR_VERSION,
@@ -146,6 +147,11 @@ async def start_recorded_darwin(
     editor = getattr(session._ui, "requires_recorded_darwin", False) is True
     if editor and getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
         raise ValueError("The installed llmcore cannot restore recorded editor approvals.")
+    handoff = None
+    if editor and session._ui.requires_editor_edit_handoff:
+        if not session._ui.read_buffer:
+            raise ValueError("Editor-applied handoff requires ACP file-read support.")
+        handoff = "versioned" if session._ui.versioned_edit else "manual"
     editor_reader = (
         session._tool_dispatcher.darwin_editor_reader(Path.cwd()) if editor and session._tool_dispatcher else None
     )
@@ -254,12 +260,12 @@ async def start_recorded_darwin(
             version = INTERACTIVE_DARWIN_RESPONSE_VERSION
         if editor:
             version = DARWIN_EDITOR_READER_VERSION if editor_reader is not None else DARWIN_EDITOR_VERSION
-        if editor_patch is not None:
+        if editor_patch is not None or handoff:
             if not all(getattr(cycle, capability, False) is True for capability in (
                 "supports_act_resume", "supports_native_decision_resume", "supports_observe_resume",
             )):
-                raise ValueError("The installed llmcore cannot recover recorded grouped patches.")
-            version = DARWIN_EDITOR_PATCH_VERSION
+                raise ValueError("The installed llmcore cannot recover recorded editor patch and handoff results.")
+            version = DARWIN_EDITOR_HANDOFF_VERSION if handoff else DARWIN_EDITOR_PATCH_VERSION
         if (coordination
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
@@ -278,7 +284,8 @@ async def start_recorded_darwin(
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
             **({"editor_buffer_guard": True} if editor else {}),
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
-            **({"editor_patch": "buffer"} if editor_patch is not None else {}),
+            **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
+            **({"editor_handoff": handoff} if handoff else {}),
         }, route, limits.timeout_seconds if limits else None, version=version, dialogue_scope=dialogue_scope)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
@@ -412,6 +419,14 @@ async def _drive(session, manager, recording, route, check) -> str:
             )
             if name := _register_repl_tool(session, manager, definition):
                 admitted_tools.add(name)
+        handoff = None
+        if opening.get("editor_handoff"):
+            from wairu.sessions.darwin_editor_handoff import DarwinEditorHandoff
+
+            editor = session._ui
+            if not (getattr(editor, "read_buffer", False) and getattr(editor, "requires_editor_edit_handoff", False)):
+                raise ValueError("Reconnect to this Darwin turn with editor handoff and ACP file reads.")
+            handoff = DarwinEditorHandoff(recording, editor, tools)
         reviewed_coordination = tuple(name for name, reviewed in (
             (council_name, council_name is not None and not council_scope["automatic"]), (swarm_name, True),
         ) if name is not None and reviewed)
@@ -433,7 +448,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
                     verifier_post_hook=getattr(session._hook_runner, "has_post_tool", False),
                     coordination_tools=reviewed_coordination, recovered_coordination=recovered_coordination,
-                    hook_runner=session._hook_runner,
+                    hook_runner=session._hook_runner, editor_handoff=handoff,
                 ),
                 **{key: opening["options"][key]
                    for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},

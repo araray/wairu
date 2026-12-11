@@ -24,7 +24,9 @@ DARWIN_COORDINATION_HOOK_VERSION = 4
 DARWIN_EDITOR_VERSION = 6
 DARWIN_EDITOR_READER_VERSION = 7
 DARWIN_EDITOR_PATCH_VERSION = 8
-_EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION)
+DARWIN_EDITOR_HANDOFF_VERSION = 9
+_EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
+                    DARWIN_EDITOR_HANDOFF_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
 SKIPPED_COORDINATION_HOOK_GUIDANCE = (
     "The operator skipped an interrupted coordination post-tool hook. Its outcome remains unknown. "
@@ -171,7 +173,8 @@ class DarwinRecording:
             if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
                 raise ValueError("Invalid recorded Darwin editor authority.")
             if body["version"] == DARWIN_EDITOR_READER_VERSION or (
-                body["version"] == DARWIN_EDITOR_PATCH_VERSION and "editor_reader" in body
+                body["version"] in (DARWIN_EDITOR_PATCH_VERSION, DARWIN_EDITOR_HANDOFF_VERSION)
+                and "editor_reader" in body
             ):
                 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
 
@@ -182,8 +185,15 @@ class DarwinRecording:
             if body["version"] == DARWIN_EDITOR_PATCH_VERSION:
                 if body.get("editor_patch") != "buffer":
                     raise ValueError("Invalid recorded Darwin grouped patch authority.")
+            elif body["version"] == DARWIN_EDITOR_HANDOFF_VERSION:
+                if body.get("editor_handoff") not in ("manual", "versioned") or (
+                    "editor_patch" in body and body["editor_patch"] != "handoff"
+                ):
+                    raise ValueError("Invalid recorded Darwin editor handoff authority.")
             elif "editor_patch" in body:
                 raise ValueError("Unexpected grouped patch in a Darwin recording.")
+            if body["version"] != DARWIN_EDITOR_HANDOFF_VERSION and "editor_handoff" in body:
+                raise ValueError("Unexpected editor handoff in a Darwin recording.")
             if body["version"] == schema_version or (editor and "response_contract" in body):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
             elif "response_contract" in body:
@@ -419,6 +429,11 @@ class DarwinRecording:
                 "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
                 "iteration": observation["act"]["iteration"],
             }} if (observation := self.extra.get("pending_file_observation")) else {}),
+            **({"pending_editor_handoff": {
+                "request_id": effect["editor_handoff"]["request_id"], "tool": effect["tool"],
+                "mode": "versioned" if "versioned" in effect["editor_handoff"] else "manual",
+            }} if (effect := self.extra.get("darwin_effect")) and effect["state"] == "started"
+            and effect.get("editor_handoff") else {}),
             **({READ_OBSERVATION: read_observation_metadata(read)}
                if (read := self.extra.get(READ_OBSERVATION)) else {}),
             **({"pending_coordination_observation": {

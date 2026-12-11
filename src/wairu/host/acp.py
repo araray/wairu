@@ -515,7 +515,9 @@ class EditorTurn:
             if preview and preview.diff:
                 details += "\n" + preview.diff
             locations = [ToolCallLocation(path=preview.path)] if preview else None
-        if preview and self.receipts and self.receipts.opened.get("editor_edit_handoff"):
+        handoff = (self.receipts.opened.get("editor_edit_handoff") if self.receipts
+                   else self.requires_editor_edit_handoff)
+        if preview and handoff:
             automatic = self.versioned_edit if versioned is None else versioned
             if automatic:
                 details += "\n\nReview the proposed change. An approved edit can be applied by the editor."
@@ -776,7 +778,7 @@ class WairuAcp:
         metadata = (client_capabilities.field_meta or {}) if client_capabilities else {}
         version = metadata.get(EDITOR_APPLY_CAPABILITY)
         self.versioned_edit = (
-            self.engine == "lite" and self.read_buffer and type(version) is int and version == EDITOR_APPLY_VERSION
+            self.read_buffer and type(version) is int and version == EDITOR_APPLY_VERSION
         )
         elicitation = client_capabilities.elicitation if client_capabilities else None
         self.elicit_form = elicitation is not None and elicitation.form is not None

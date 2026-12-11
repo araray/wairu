@@ -3182,12 +3182,13 @@ class ToolDispatcher:
         return None
 
     def darwin_editor_patch(self, workspace):
-        if self._editor_patch_mode() != "buffer":
+        mode = self._editor_patch_mode()
+        if mode not in ("buffer", "handoff"):
             return None
         entries = self._aggregate_tools(local_only=True)
         if any(tool.name == PATCH_FILES for tool, _ in entries):
             return None
-        if patch := self._local_patch_binding(entries, workspace, editor_mode="buffer"):
+        if patch := self._local_patch_binding(entries, workspace, editor_mode=mode):
             return patch.definition()
 
     async def undo_last(self):

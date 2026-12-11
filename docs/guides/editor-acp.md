@@ -46,6 +46,14 @@ interruption, Wairu inspects each saved file image before reporting the
 result to Darwin. Review the reported paths if only part of the patch
 landed. Resume observes the recorded operation without replaying its writes.
 
+Add `--edit-handoff` to give the editor ownership of approved file changes.
+In standard ACP, apply and save the reviewed diff in the editor and choose
+**Verify saved edit** or **Verify saved patch**. An editor that negotiates
+`wairu.dev/versionedEdit` can compare the input revisions and apply the
+reviewed text directly. A lost reply keeps the same request ID and file
+images on resume. Wairu checks the editor buffers and saved files before
+reporting the outcome to Darwin.
+
 When the editor advertises ACP file reads, Darwin can use
 `read_editor_lines` to inspect unsaved workspace text. Numbered pages
 include an editor revision and a revision-pinned continuation. To recover
@@ -60,8 +68,7 @@ attempt. `/retry-provider TURN_ID NUMBER` authorizes one resend of the
 original request and continues the turn. Cancelling a Darwin prompt
 stops its coordinator and leaves its durable work available to resume.
 Reopen the session using the same Darwin agent entry. Use the Lite agent
-entry for images, embedded resources and editor-applied
-`--edit-handoff`.
+entry for images and embedded resources.
 
 Optional launch flags: `--edit-handoff` (the editor applies and saves
 approved edits; Wairu verifies the saved bytes), `--trace-dir DIR` plus

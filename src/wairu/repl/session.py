@@ -4460,7 +4460,7 @@ class REPLSession:
                 if saved is not None:
                     await deny_darwin_tool_approval(tool_def.name, arguments)
                 raise PermissionError(f"Tool '{tool_def.name}' denied by user")
-        if editor and preview is not None:
+        if editor and preview is not None and not self._ui.requires_editor_edit_handoff:
             problem = (await self._ui.check_editor_patch(preview.files, "before") if batch is not None
                        else await self._ui.check_editor_buffer(preview))
             if problem:

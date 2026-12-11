@@ -24,8 +24,9 @@ from wairu.sessions.turn_submissions import validate_prompt
 class DarwinEditorTurn(EditorTurn):
     requires_recorded_darwin = True
 
-    def __init__(self, connection, session_id, workspace, read_buffer):
-        super().__init__(connection, session_id, workspace, read_buffer)
+    def __init__(self, connection, session_id, workspace, read_buffer, *, edit_handoff=False, versioned_edit=False):
+        super().__init__(connection, session_id, workspace, read_buffer,
+                         edit_handoff=edit_handoff, versioned_edit=versioned_edit)
         self.recording = None
         self.operation = None
         self.response = None
@@ -76,7 +77,8 @@ class DarwinEditorTurn(EditorTurn):
         await self._publish_tool(identifier, definition.name, "pending")
         review = getattr(context, "review_arguments", None) or arguments
         try:
-            return await self._permission(identifier, definition, review, getattr(context, "preview", None))
+            return await self._permission(identifier, definition, review, getattr(context, "preview", None),
+                                          versioned=self.recording.opening.get("editor_handoff") == "versioned")
         except UnsettledTurn as exc:
             raise DarwinStop("approval_changed", str(exc)) from exc
 
@@ -147,11 +149,16 @@ class DarwinAcp(WairuAcp):
         if attempt := status["pending_provider_at"]:
             message += f" Attempt {attempt} is unconfirmed. Send `/retry-provider {turn.writer.id} {attempt}` to authorize one resend."
         elif turn.pending:
-            if read := status.get("pending_read_observation"):
+            if handoff := status.get("pending_editor_handoff"):
+                message += f" The reviewed {handoff['tool']} awaits editor acknowledgment."
+            elif read := status.get("pending_read_observation"):
                 message += f" Saved {read['tool']} result from iteration {read['iteration']}."
             message += " Send `/resume` to continue from the recorded boundary."
         await bridge.send_text(message)
-        return {"wairu.dev/turnId": turn.writer.id, "wairu.dev/darwinRecovery": status}
+        fields = {"wairu.dev/turnId": turn.writer.id, "wairu.dev/darwinRecovery": status}
+        if status.get("pending_editor_handoff"):
+            fields["wairu.dev/editorHandoff"] = "editor_handoff_pending"
+        return fields
 
     async def prompt(self, session_id, prompt, **kwargs):
         if self.closing or session_id not in self.sessions or session_id in self.active:
@@ -181,7 +188,8 @@ class DarwinAcp(WairuAcp):
         elif command in {"/resume", "/recovery"} and len(fields) != 1:
             raise _invalid(f"Use {command} without arguments.")
 
-        bridge = DarwinEditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
+        bridge = DarwinEditorTurn(self.connection, session_id, self.workspace, self.read_buffer,
+                                  edit_handoff=self.edit_handoff, versioned_edit=self.versioned_edit)
         self.active[session_id] = bridge
         meta = {"wairu.dev/engine": self.engine}
         try:
@@ -222,6 +230,7 @@ class DarwinAcp(WairuAcp):
             bridge.recording = recording
             if recording.completed is not None and attempt is None:
                 return
+            bridge.requires_editor_edit_handoff = bool(recording.opening.get("editor_handoff"))
         route = FlyDarwinRoute.from_extra(recording.opening) if recording else None
         session = REPLSession(config_path=self.config, session_id=bridge.session_id, engine="darwin",
                               provider=route.provider if route else None, model=route.model if route else None,
