@@ -5714,6 +5714,12 @@ preflight, missing observation or unverified link has its own status. The
 private trace contains the receipt links needed for offline inspection.
 Shareable exports keep their existing metadata profile.
 
+Recorded headless turns can capture the same check with `--trace-file FILE
+--trace-context`. For a worker, supply `--trace-dir DIR` to `swarm run` or
+`swarm resume` and inspect the selected worker's private trace. A headless
+or worker replacement uses the normal adapter history slot. The report
+links its local rolling cuts and rejections to the owning turn.
+
 <a id="inspect-a-council-voters-prepared-inputs"></a>
 
 ### Inspect a council participant's prepared inputs

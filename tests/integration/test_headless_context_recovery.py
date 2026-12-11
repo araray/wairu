@@ -709,6 +709,8 @@ main()
     script = Script()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
         if reactive:
             profile.write_text(profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"')
@@ -744,15 +746,21 @@ main()
             None, None, cut["at"], cut["at"],
         ]
         from wairu.sessions.trace import inspect_trace
+        from wairu.sessions.trace_ancestry import inspect_ancestry
         from wairu.sessions.trace_context import context_progression
         from wairu.sessions.trace_timeline import inspect_timeline
 
-        observed = context_progression(inspect_trace(trace, include_context=True))["attempts"]
+        capture = inspect_trace(trace, include_context=True)
+        observed = context_progression(capture)["attempts"]
         assert len(observed) == 2 and all(row["pressure_sequence"] == cut["at"] for row in observed)
         assert all(row["input"]["preparation"]["source_counts"]["compacted_history"] == 1 for row in observed)
         timeline = inspect_timeline([trace], journal=journal, workspace=str(workspace))
         [decision] = [row for row in timeline["events"] if row["kind"] == HEADLESS_COMPACTION_EVENT]
         assert decision["after_tokens"] == cut["after_tokens"]
+        ancestry = inspect_ancestry(capture, "1")
+        assert ancestry["state"] == "matched_at_adapter_input"
+        [watermark] = ancestry["cuts"]
+        assert (watermark["scope"], watermark["cause"], watermark["sequence"]) == ("local", "watermark", cut["at"])
         assert script.handoff not in trace.read_text()
 
 
@@ -1813,6 +1821,9 @@ def test_headless_context_retry_keeps_archived_reads_and_shell_feedback(tmp_path
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_ancestry import inspect_ancestry
+    from wairu.sessions.trace_export import export_shareable_trace
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -1922,7 +1933,10 @@ main()
         source.write_text("different working copy\n")
         (workspace / "companion.txt").write_text("different companion\n")
         profile.write_text(profile.read_text().split("\n[wairu.compaction]\n", 1)[0])
-        code, expired, output, error = fixture.invoke(entry, [*common, "--resume-turn", turn["id"]], env, workspace, 70)
+        trace_file = tmp_path / "resumed.jsonl"
+        code, expired, output, error = fixture.invoke(
+            entry, [*common, "--resume-turn", turn["id"], "--trace-context", "--trace-file", str(trace_file)], env, workspace, 70,
+        )
         assert code == 0 and not expired and not script.failures and len(script.requests) == 7, (error, script.failures)
         frames = [json.loads(line) for line in output.splitlines()]
         [projected] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
@@ -1932,10 +1946,25 @@ main()
     assert (workspace / "calls").read_text().splitlines() == ["once"]
     rows = list(journal.replay(str(workspace), "coding", turn["id"]))
     [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
-    cuts = [row["body"] for row in rows if row["kind"] == "context.headless_compacted" and row["seq"] < retry["seq"]]
+    cuts = [row for row in rows if row["kind"] == "context.headless_compacted" and row["seq"] < retry["seq"]]
     assert bool(cuts) == rolling
     if rolling:
-        assert retry["body"]["handoff"]["source_ids"] == cuts[-1]["source_ids"]
+        assert retry["body"]["handoff"]["source_ids"] == cuts[-1]["body"]["source_ids"]
+    trace = inspect_trace(trace_file, include_context=True)
+    for ordinal in (1, 2, 3):
+        ancestry = inspect_ancestry(trace, str(ordinal))
+        assert ancestry["state"] == "matched_at_adapter_input" and ancestry["history_coverage"] == "complete"
+        assert [(cut["scope"], cut["sequence"], cut["cause"]) for cut in ancestry["cuts"]] == [
+            ("local", retry["seq"], "rejection"),
+            *(("local", cut["seq"], "watermark") for cut in reversed(cuts)),
+        ]
+        assert ancestry["cuts"][0]["source_sequence"] == retry["body"]["rejection_sequence"]
+    assert verdict not in trace_file.read_text()
+    shareable = tmp_path / "shareable.jsonl"
+    export_shareable_trace(trace_file, shareable)
+    assert all(value not in shareable.read_text() for value in (
+        "local_history_ancestry", turn["id"], retry["body"]["handoff"]["source_digest"], verdict,
+    ))
     [source_entry] = retry["body"]["saved_text_reads"]
     [shell_entry] = retry["body"]["saved_commands"]
     receipts = CodingReceipts(journal, str(workspace), turn["id"])
@@ -1948,6 +1977,7 @@ main()
     (tmp_path / "retry-measurements.json").write_text(json.dumps({
         "rolling": rolling, "before_bytes": script.before, "after_bytes": script.after,
         "provider_requests": len(script.requests), "shell_runs": 1,
+        "matched_trace_attempts": 3, "ancestry_cuts": len(ancestry["cuts"]),
     }))
 
 

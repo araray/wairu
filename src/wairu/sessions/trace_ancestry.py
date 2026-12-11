@@ -13,6 +13,8 @@ MAX_CUTS = 6
 _KEY = re.compile(r"[a-f0-9]{32}")
 ACTIVE_ANCESTRY = "active_history_ancestry"
 ACTIVE_BINDINGS = "active_history_bindings"
+LOCAL_ANCESTRY = "local_history_ancestry"
+LOCAL_BINDINGS = "local_history_bindings"
 
 
 def _count(value, minimum=0):
@@ -23,7 +25,7 @@ def _identity(value):
     return isinstance(value, str) and _KEY.fullmatch(value) is not None
 
 
-def validate_ancestry(value, *, active=False):
+def validate_ancestry(value, *, local_scope=None):
     if not isinstance(value, dict) or value.keys() != {"version", "identity", "coverage", "cuts"}:
         raise ValueError("Invalid history ancestry shape")
     rows = value["cuts"]
@@ -53,25 +55,26 @@ def validate_ancestry(value, *, active=False):
             raise ValueError("Invalid history cut shape")
         scope = row["scope"]
         if (
-            scope not in (("active",) if active else ("handoff", "turn"))
+            scope not in ((local_scope,) if local_scope else ("handoff", "turn"))
             or (scope == "turn" and index != 0)
             or not all(
                 _count(row[field], 1)
                 for field in ("sequence", "source_sequence", "covered_messages")
             )
             or not _identity(row["source_turn"])
-            or row["cause"] not in ("owner", "watermark", "rejection")
+            or row["cause"] not in ("owner", "watermark", "rejection", "refresh")
             or row["projection"] not in ("literal", "model")
             or (
                 scope == "turn"
                 and (row["cause"] != "rejection" or row["source_sequence"] >= row["sequence"])
             )
-            or (active and (row["cause"] not in ("watermark", "rejection") or row["projection"] != "literal"
-                           or row["source_sequence"] >= row["sequence"]))
+            or (local_scope and (row["cause"] == "owner" or row["projection"] != "literal"
+                                 or row["source_sequence"] >= row["sequence"]))
+            or (row["cause"] == "refresh" and local_scope != "local")
             or (previous is not None and row["sequence"] >= previous)
         ):
             raise ValueError("Invalid history cut provenance")
-        previous = row["sequence"] if active or scope == "handoff" else None
+        previous = row["sequence"] if local_scope or scope == "handoff" else None
     return value
 
 
@@ -203,27 +206,38 @@ def record_ancestry(receipts, key: bytes) -> dict:
         return {"version": 1, "identity": None, "coverage": "unavailable", "cuts": []}
 
 
-def record_active_ancestry(receipts, key: bytes, cut, handoff) -> dict:
-    """Snapshot the active projection and its bounded predecessors in the owning turn."""
+def record_local_ancestry(receipts, key: bytes, cut, handoff, *, active=False) -> dict:
+    """Snapshot a projection and its bounded predecessors in the owning turn."""
     from wairu.sessions.coding_handoff import _handoff
-    from wairu.sessions.headless_compaction import INTERACTIVE_COMPACTION_EVENT
+    from wairu.sessions.headless_compaction import (
+        HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, WORKER_COMPACTION_EVENT,
+    )
 
     unavailable = {"version": 1, "identity": None, "coverage": "unavailable", "cuts": []}
+    category = receipts.stream_category
+    rolling_event = (INTERACTIVE_COMPACTION_EVENT if active else
+                     WORKER_COMPACTION_EVENT if category == "swarm-turn" else HEADLESS_COMPACTION_EVENT)
+    field = "active_handoff" if active else "handoff"
+    scope = "active" if active else "local"
     try:
         from llmcore.routing.context_manifest import handoff_context_identity
 
+        selected = cut if active else cut.get(field, cut)
+        store = selected.get("store", selected.get("storage"))
+        if not isinstance(store, str) or _handoff(selected) != handoff:
+            return unavailable
         with receipts.journal.transaction() as db:
             db.execute("BEGIN")
             if not db.execute(
-                "SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category='coding' AND tail>=?",
-                (receipts.id, receipts.workspace, receipts.parent, cut["sequence"]),
+                "SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category=? AND tail>=?",
+                (receipts.id, receipts.workspace, receipts.parent, category, cut["sequence"]),
             ).fetchone():
                 return unavailable
             events = db.execute(
                 """SELECT seq, kind, body FROM events WHERE stream=? AND seq<=? AND
-                   (kind=? OR (kind='context.retry.prepared' AND json_type(body, '$.active_handoff')='object'))
+                   (kind=? OR (kind='context.retry.prepared' AND json_type(body, ?)='object'))
                    ORDER BY seq DESC LIMIT ?""",
-                (receipts.id, cut["sequence"], INTERACTIVE_COMPACTION_EVENT, MAX_CUTS + 1),
+                (receipts.id, cut["sequence"], rolling_event, f"$.{field}", MAX_CUTS + 1),
             ).fetchall()
             rows = []
             newer = None
@@ -231,17 +245,19 @@ def record_active_ancestry(receipts, key: bytes, cut, handoff) -> dict:
                 sequence = event["seq"]
                 record = json.loads(event["body"])
                 retry = event["kind"] == "context.retry.prepared"
-                decision = record["active_handoff"] if retry else record
-                if newer is None and (sequence != cut["sequence"] or {**decision, "sequence": sequence} != cut
+                decision = record[field] if retry else record
+                if newer is None and (sequence != cut["sequence"] or record["step"] != cut["step"]
                                       or _handoff(decision) != handoff):
                     return unavailable
                 ids = decision["source_ids"]
-                if (not isinstance(ids, list) or not ids or decision["task_id"] != cut["task_id"]
-                        or decision["store"] != cut["store"] or (newer is not None and (
-                            newer[:len(ids)] != ids or (newer == ids and rows[-1]["cause"] != "rejection")
+                if (not isinstance(ids, list) or not ids
+                        or (active and decision["task_id"] != selected["task_id"])
+                        or decision.get("store", decision.get("storage")) != store
+                        or (newer is not None and (
+                            newer[:len(ids)] != ids or (newer == ids and rows[-1]["cause"] == "watermark")
                         ))):
                     return unavailable
-                step = decision["step"]
+                step = record["step"]
                 source = record["rejection_sequence"] if retry else receipts.step_sequences[step - 1]
                 proof = db.execute(
                     "SELECT kind, body FROM events WHERE stream=? AND seq=? AND seq<?",
@@ -253,19 +269,25 @@ def record_active_ancestry(receipts, key: bytes, cut, handoff) -> dict:
                 if retry:
                     if proof["kind"] != "attempt.context_rejected" or proof_body.get("step") != step:
                         return unavailable
+                    if not active and (decision.get("through_seq") != source or decision.get("source_turn") != receipts.id
+                                       or decision.get("source_session") != receipts.opened["llmcore_session_id"]):
+                        return unavailable
                 elif (proof["kind"] not in ("attempt.settled", "attempt.reconciled")
-                      or proof_body.get("step") != step - 1 or proof_body.get("history") != decision["history"]):
+                      or proof_body.get("step") != step - 1
+                      or proof_body.get("history") != receipts.steps[step - 1]["history"]
+                      or (active and proof_body.get("history") != decision["history"])):
                     return unavailable
                 rows.append({
-                    "scope": "active", "sequence": sequence, "source_turn": receipts.id,
+                    "scope": scope, "sequence": sequence, "source_turn": receipts.id,
                     "source_sequence": source, "covered_messages": len(ids),
-                    "cause": "rejection" if retry else "watermark", "projection": "literal",
+                    "cause": "rejection" if retry else "refresh" if decision.get("retired_read_sources") else "watermark",
+                    "projection": "literal",
                 })
                 newer = ids
         if rows:
             return validate_ancestry({"version": 1, "identity": handoff_context_identity(key, handoff),
                                       "coverage": "bounded" if len(events) > MAX_CUTS else "complete",
-                                      "cuts": rows}, active=True)
+                                      "cuts": rows}, local_scope=scope)
     except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError, sqlite3.Error, UninitializedJournal):
         pass
     return unavailable
@@ -273,10 +295,13 @@ def record_active_ancestry(receipts, key: bytes, cut, handoff) -> dict:
 
 def _inspect_binding(trace, attempt, *, active=False):
     source = "active_history_handoff" if active else "history_handoff"
+    bindings = trace.get(ACTIVE_BINDINGS, ()) if active else (
+        *trace.get(LOCAL_BINDINGS, ()), *trace.get("history_bindings", ()),
+    )
     binding = next(
         (
             row["ancestry"]
-            for row in trace.get(ACTIVE_BINDINGS if active else "history_bindings", ())
+            for row in bindings
             if row["attempt"] == attempt["attempt"]
         ),
         None,

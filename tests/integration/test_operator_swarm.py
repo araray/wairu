@@ -3193,6 +3193,8 @@ main()
 ], ids=["first-cut", "after-rolling-cut", "required-rows", "steered-opening", "steered-inherited-cut"])
 def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, required, steering):
     from benchmarks import replacement
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_ancestry import inspect_ancestry
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -3310,9 +3312,12 @@ main()
                 settings.write('continuation_threshold_tokens=600\n')
         common = [*flags[:2], "swarm"]
         required_args = ["--require-workspace-read", "archive.txt:71-71"] if required else []
+        initial_traces = tmp_path / "worker-before"
+        resumed_traces = tmp_path / "worker-resumed"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         launch = ["-B", "-c", cut, *common, "run", "--stream", "--task",
-                  "Keep the original batch and the latest observation.", "--model", f"retry-vllm:{replacement.MODEL}", *required_args]
+                  "Keep the original batch and the latest observation.", "--model", f"retry-vllm:{replacement.MODEL}",
+                  "--trace-dir", str(initial_traces), *required_args]
         if steering:
             with ThreadPoolExecutor(max_workers=1) as executor:
                 running = executor.submit(replacement.invoke, sys.executable, launch, env, workspace, 90)
@@ -3351,7 +3356,7 @@ main()
                     db.execute("UPDATE swarm_input_occurrences SET query_digest=? WHERE turn=?", (original_digest, turn["id"]))
             generation = 2
         code, expired, output, error = replacement.invoke(
-            entry, [*resume, str(generation)], env, workspace, 70,
+            entry, [*resume, str(generation), "--trace-dir", str(resumed_traces)], env, workspace, 70,
         )
         assert code == 0 and not expired and not script.failures, (error, script.failures)
         assert json.loads(output)["state"] == "completed" and len(script.requests) == prior_requests + 5
@@ -3364,6 +3369,16 @@ main()
         assert code == 0 and not expired, error
     rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
     [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    [capture_file] = resumed_traces.glob("*.jsonl")
+    capture = inspect_trace(capture_file, include_context=True)
+    assert capture["turn_id"] == turn["id"]
+    ancestry = inspect_ancestry(capture, "1")
+    assert ancestry["state"] == "matched_at_adapter_input" and ancestry["history_coverage"] == "complete"
+    current, *preceding = ancestry["cuts"]
+    assert (current["scope"], current["cause"], current["sequence"], current["source_sequence"]) == (
+        "local", "rejection", retry["seq"], retry["body"]["rejection_sequence"],
+    )
+    assert marker not in capture_file.read_text()
     if steering:
         assert rows[0]["body"]["prompt"] == ""
         assert retry["body"]["handoff"]["retain_assignment"] is (steering == "inherited-cut")
@@ -3380,6 +3395,13 @@ main()
         [rolling] = [row for row in rows if row["kind"] == "context.worker_compacted"]
         assert rolling["body"]["source_ids"] == retry["body"]["handoff"]["source_ids"]
         assert rolling["body"]["saved_text_reads"] == [entry]
+        [previous] = preceding
+        assert (previous["sequence"], previous["cause"]) == (rolling["seq"], "watermark")
+        [before_file] = initial_traces.glob("*.jsonl")
+        before = inspect_ancestry(inspect_trace(before_file, include_context=True), "3")
+        assert before["state"] == "matched_at_adapter_input" and before["cuts"] == [previous]
+    else:
+        assert not preceding
     from wairu.sessions.coding_handoff import CATEGORY
 
     [published] = journal.streams(str(workspace), CATEGORY)
