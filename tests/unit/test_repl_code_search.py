@@ -207,7 +207,8 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
         (b"ORIGINAL-SEARCH-EVIDENCE", change_and_select),
         (b"Source changed since the search", b"\x1bOR"),
         (b"Enter saves receipt", b"search receipt.json\r"),
-        ((b"Saved search receipt", b"wairu index verify"), b"\x1bOR"),
+        # AVUI can repaint just the changed suffix of the save status.
+        (b"wairu index verify", b"\x1bOR"),
         (b"Enter saves receipt", b"search receipt.json\r"),
         (b"Receipt path already exists", b"\x1b"),
         (b"Enter inspect", b"\x1b"),
