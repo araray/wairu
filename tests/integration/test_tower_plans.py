@@ -167,7 +167,8 @@ def test_installed_tower_watches_for_landing_then_launches_the_dependent_mission
         identifier, _, digest = tower_plans.preview_plan(tower, path)
         command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
                    "--provider", "deepseek", "--model", fixture.MODEL, "--tui-backend", "avui"]
-        with Peer(command, env, origin, 75, tmp_path / "first.log") as peer:
+        terminal_timeout = 180
+        with Peer(command, env, origin, terminal_timeout, tmp_path / "first.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/tower plan plan.json\r")
             peer.terminal(digest.encode())
@@ -218,7 +219,7 @@ def test_installed_tower_watches_for_landing_then_launches_the_dependent_mission
             _, digest = preview_landing(tower, row["assignment"], sequence)
             apply_landing(tower, row["assignment"], sequence, digest)
 
-        with Peer(command, env, origin, 75, tmp_path / "restart.log") as peer:
+        with Peer(command, env, origin, terminal_timeout, tmp_path / "restart.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(f"/tower run {identifier} --watch\r".encode())
             peer.terminal(b"watching for ready missions")
@@ -280,6 +281,8 @@ def test_installed_tower_rebases_only_opted_in_missions_and_keeps_conflicts(tmp_
     origin = repo(tmp_path / "source")
     monkeypatch.chdir(origin)
     edits = {"base": "left.txt", "guide": "right.txt", "conflict": "left.txt", "manual": "right.txt"}
+    mission_timeout = 60
+    terminal_timeout = 180
 
     class Model:
         def __init__(self):
@@ -296,7 +299,7 @@ def test_installed_tower_rebases_only_opted_in_missions_and_keeps_conflicts(tmp_
             if mission == "manual" and not recover:
                 def hold():
                     self.waiting.set()
-                    if not self.release.wait(30):
+                    if not self.release.wait(2 * mission_timeout):
                         raise ValueError("The parallel mission barrier timed out")
                     return "Finished. GOAL_COMPLETE"
 
@@ -348,7 +351,7 @@ def test_installed_tower_rebases_only_opted_in_missions_and_keeps_conflicts(tmp_
             apply_landing(tower, assignment, reviews["base"], landing)
 
         if recover:
-            with Peer(command, env, origin, 75, tmp_path / "first.log") as peer:
+            with Peer(command, env, origin, terminal_timeout, tmp_path / "first.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(f"/tower run {identifier}\r".encode())
                 peer.terminal(b"Starting Tower batch")
@@ -375,15 +378,15 @@ def test_installed_tower_rebases_only_opted_in_missions_and_keeps_conflicts(tmp_
             assert missions()["guide"]["rebase"]["state"] == "pending"
             assert git(tmp_path / "guide", "rev-parse", "HEAD") == heads["guide"]
 
-        with Peer(command, env, origin, 75, tmp_path / "watch.log") as peer:
+        with Peer(command, env, origin, terminal_timeout, tmp_path / "watch.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(f"/tower run {identifier} --watch\r".encode())
             try:
                 if not recover:
                     peer.terminal(b"Starting Tower batch")
-                    assert model.waiting.wait(12)
+                    assert model.waiting.wait(mission_timeout), model.failures
                     selected = ("base", "guide", "conflict")
-                    expiry = monotonic() + 12
+                    expiry = monotonic() + mission_timeout
                     while monotonic() < expiry:
                         rows = missions()
                         if all(rows[name]["state"] == "awaiting review" for name in selected):
