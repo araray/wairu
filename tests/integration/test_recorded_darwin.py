@@ -1655,6 +1655,52 @@ def test_headless_darwin_advertises_grouped_patches_only_when_allowed(tmp_path, 
         assert all("patch_files" not in names for names in advertised)
 
 
+@pytest.mark.parametrize("retention", ["paged", "disabled", "credential-context"])
+def test_headless_darwin_diff_retains_only_allowed_review_text(tmp_path, retention):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "input.txt"
+    credential = "synthetic-review-value-fixture"
+    context = credential if retention == "credential-context" else "padding " * 850
+    target.write_text(f"BEFORE\n{context}\n")
+    provider = Script()
+    proposed = False
+
+    def answer(body):
+        nonlocal proposed
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Update the first line.\n2. Report the edit."
+        if not proposed:
+            proposed = True
+            return "edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        return "Final Answer: Updated the first line."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env["WAIRU_REVIEW_FIXTURE_SECRET"] = credential
+        if retention == "disabled":
+            profile.write_text(profile.read_text() + "reviewed_edit_preview_bytes = 0\n")
+        result = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--allowed-tools", "patch_file",
+                        "--output-format", "json", "-p", "Change the first line and keep the rest.")
+        assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
+        turn = json.loads(result.stdout)["turn_id"]
+        assert target.read_text() == f"AFTER\n{context}\n"
+        target.write_text("Independent change\n")
+        options = ("turn", "diff", turn, "--json")
+        first = invoke(workspace, env, profile, *options)
+        assert first.returncode == 0 and credential not in first.stdout, first.stderr
+        original = json.loads(first.stdout)["selected"]
+        assert original["state"] == "applied" and original["files"][0]["state"] == "post-image confirmed"
+        if retention == "paged":
+            assert original["page_count"] == 2 and original["has_reviewed_diff"]
+            second = json.loads(invoke(workspace, env, profile, *options, "--page", "2").stdout)["selected"]
+            diff = original["reviewed_diff"] + second["reviewed_diff"]
+            assert "-BEFORE\n+AFTER\n" in diff and context in diff and "Independent change" not in diff
+        else:
+            assert original["reviewed_diff"] is None and not original["has_reviewed_diff"]
+
+
 def test_headless_darwin_stops_before_dispatch_when_a_native_stream_exceeds_its_limit(tmp_path):
     workspace = tmp_path / "checkout"
     workspace.mkdir()

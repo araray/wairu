@@ -6,6 +6,15 @@ from pathlib import Path
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, decide_shared_review, make_shared_review
 from wairu.sessions.journal import JournalConflict, contract_digest
 
+DEFAULT_EDIT_PREVIEW_BYTES = 65536
+
+
+def edit_preview_bytes(config: dict, *, default: int = DEFAULT_EDIT_PREVIEW_BYTES) -> int:
+    limit = config.get("reviewed_edit_preview_bytes", default)
+    if type(limit) is not int or not 0 <= limit <= DEFAULT_EDIT_PREVIEW_BYTES:
+        raise ValueError(f"reviewed_edit_preview_bytes must be an integer from 0 to {DEFAULT_EDIT_PREVIEW_BYTES}.")
+    return limit
+
 
 class StaleDarwinFileReview(PermissionError):
     """A previously reviewed file proposal can no longer dispatch."""
@@ -336,11 +345,21 @@ class DarwinApprovalRecorder:
         shared = (make_shared_review(self._recording.writer, name, arguments, digest, preview, shell_review,
                                      self._shared_review_bytes, coordination_review=coordination_review)
                   if self._shared_review_bytes is not None and share_allowed else None)
+        retained = None
+        limit = edit_preview_bytes(self._recording.opening.get("darwin_config", {}), default=0)
+        check = self._native_tool_evidence or self._safe_approval_evidence
+        if (kind == "file" and preview is not None and not preview.error and isinstance(preview.diff, str)
+                and limit and len(preview.diff.encode("utf-8")) <= limit
+                and check is not None and check({"arguments": arguments, "diff": preview.diff})):
+            files = preview.files or [{"path": preview.path, "before": preview.revision, "after": preview.proposed_revision}]
+            if all(Path(file["path"]).is_relative_to(self._recording.writer.workspace) for file in files):
+                retained = {"files": files, "diff": preview.diff}
         await self._save({
             "state": state.to_resume_snapshot(**self._limits),
             "pending_approval": {"act": action.model_dump(mode="json"), "preview": digest, "decision": "waiting",
                                  "kind": kind, **({"path_correction": correction} if correction is not None else {}),
                                  **({"patch_images": patch_images} if patch_images else {}),
+                                 **({"reviewed_edit": retained} if retained is not None else {}),
                                  **({"shared_review": shared} if shared is not None else {})},
             **({"darwin_review_trace": trace_call} if trace_call is not None else {}),
             **({"pending_native_decision": None} if self.decision else {}),

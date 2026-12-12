@@ -10,6 +10,7 @@ from uuid import UUID
 from wairu.plugins.patch_files import inspect_patch_files
 from wairu.sessions.batch_patch import PATCH_FILES
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.mutation_preview import workspace_patch_diff
 from wairu.sessions.patch_undo import PatchUndo
@@ -42,8 +43,24 @@ def parse_turn_undo(args: str) -> tuple[str, dict]:
 
 
 def _bound_patch(journal, workspace, turn_id, operation):
-    turn = CodingReceipts(journal, str(workspace), turn_id)
-    turn.load()
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        stream = db.execute("SELECT category, parent FROM streams WHERE workspace=? AND id=?",
+                            (str(workspace), turn_id)).fetchone()
+        if stream and stream["category"] in {INTERACTIVE_DARWIN_RECORDING, "darwin-headless"}:
+            from wairu.sessions.darwin_edit_views import load_darwin_edit_history
+
+            _, history = load_darwin_edit_history(db, journal, str(workspace), turn_id, stream)
+            selected = len(history.rows) if operation is None else operation
+            if not 1 <= selected <= len(history.rows):
+                raise ValueError("No edit at that operation number")
+            entry, _ = history.rows[selected - 1]
+            if not (proof := history.proofs.get(selected)):
+                raise ValueError("Select a settled local Darwin patch with confirmed file effects")
+            return proof, {"turn": turn_id, "operation": selected, "effect": entry["effect_sequence"],
+                           "result": entry["result_sequence"], "tool": PATCH_FILES}
+        turn = CodingReceipts(journal, str(workspace), turn_id)
+        turn.load_in(db)
     edits = recorded_file_edits(turn)
     selected = len(edits) if operation is None else operation
     if not 1 <= selected <= len(edits):
@@ -71,7 +88,7 @@ def _bound_patch(journal, workspace, turn_id, operation):
 
 
 def _prepare(store, proof, source, resolve):
-    plan = store.inverse_plan(proof["token"], resolve, approved=proof["files"])
+    plan = store.inverse_plan(proof["token"], resolve, approved=proof["files"], applied_paths=proof.get("applied_paths"))
     if (store.writer_tool(proof["token"]) or PATCH_FILES) != source["tool"]:
         raise ValueError("The retained undo images belong to another tool")
     observed = inspect_patch_files([edit.receipt() for edit in plan], None, resolve)

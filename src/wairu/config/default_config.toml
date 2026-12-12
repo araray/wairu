@@ -221,6 +221,8 @@ repl_history_bytes = 8192
 # Zero disables this. Each surface pins its byte limit when a recorded turn opens.
 repl_read_observation_bytes = 0
 headless_read_observation_bytes = 0
+# Save the exact diff of a durable Darwin file review. Zero disables local diff capture.
+reviewed_edit_preview_bytes = 65536
 # Carry the admitted run context into model reflection on compatible llmcore.
 # reflect_initial_context = true
 

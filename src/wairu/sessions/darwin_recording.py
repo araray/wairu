@@ -233,13 +233,15 @@ class DarwinRecording:
             db.execute("BEGIN")
             self.load_in(db)
 
-    def load_in(self, db):
+    def load_in(self, db, *, on_receipt=None):
         self._reset()
         self.writer.tail = 0
         while page := self.writer.journal.events_in(db, self.writer.workspace, self.writer.category,
                                                     self.writer.id, after=self.writer.tail):
             for event in page:
                 self.apply_receipt(event)
+                if on_receipt is not None:
+                    on_receipt(event, self)
         if not self.opening:
             raise ValueError("Darwin turn has no admission record.")
         if provenance := self.opening.get("background_reply"):
@@ -281,6 +283,10 @@ class DarwinRecording:
             if version == DARWIN_HEADLESS_STREAM_RESEND_VERSION:
                 headless_stream_retry_limit(body["darwin_config"])
             config = body.get("darwin_config", {})
+            if "reviewed_edit_preview_bytes" in config:
+                from wairu.sessions.darwin_approval import edit_preview_bytes
+
+                edit_preview_bytes(config)
             if "headless_grouped_patches" in config:
                 grouped = config["headless_grouped_patches"]
                 if interactive or type(grouped) is not bool or (grouped and config.get("headless_observe_file_edits") is not True):

@@ -1954,6 +1954,54 @@ main()
             assert [row["tool"] for row in summaries] == ["patch_files", "run_command"]
             assert all(row["success"] for row in summaries)
 
+        inspected = invoke(workspace, env, profile, "turn", "diff", turn, "--operation", "1", "--json")
+        assert inspected.returncode == 0, inspected.stderr
+        history = json.loads(inspected.stdout)
+        selected = history["selected"]
+        assert selected["reviewed_diff"].count("+READY") == 2
+        assert selected["state"] == {
+            "partial": "patch stopped", "stale": "stale target", "denied": "denied",
+            "local": "post-images observed", "post-hook": "post-images observed",
+        }[boundary]
+        if boundary in {"local", "partial"}:
+            async def shared_diff(host):
+                async with ready_socket(host, socket_path, workspace) as client:
+                    return await client.turn_diff(turn, operation=1 if shared else None)
+
+            with local_host(workspace, env["HOME"], socket_path, "--read-only", command=(str(entry), "host")) as host:
+                attached = asyncio.run(shared_diff(host))
+                assert attached == (history if shared else {**history, "operations": [], "selected": None})
+            second_mtime = second.stat().st_mtime_ns
+            with Peer([str(entry), *options], env, workspace, 70, tmp_path / "undo.log", screen=True) as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/diff {turn} --operation 1\r".encode())
+                peer.terminal(b"u undo preview")
+                peer.send(b"u")
+                peer.terminal(b"a applies undo")
+                if boundary == "local":
+                    second.write_text("NEW OWNER EDIT\n")
+                    peer.send(b"a")
+                    peer.terminal(b"Run the preview again.")
+                    assert first.read_text() == "READY\n" and second.read_text() == "NEW OWNER EDIT\n"
+                    second.write_text("READY\n")
+                    peer.send(b"u")
+                    peer.terminal(b"a applies undo")
+                peer.send(b"a")
+                peer.terminal(b"Restored the selected patch.")
+                peer.send(b"\x1b")
+                peer.terminal(b"u undo preview")
+                peer.send(b"\x1b")
+                peer.visible("Enter sends")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            assert first.read_text() == "BEFORE\n"
+            if boundary == "partial":
+                assert second.read_text() == "READY\n" and second.stat().st_mtime_ns == second_mtime
+            else:
+                assert second.read_text() == "BEFORE\n"
+            assert json.loads(invoke(workspace, env, profile, "turn", "diff", turn,
+                                     "--operation", "1", "--json").stdout) == history
+
 
 @pytest.mark.parametrize("cut_listener", [False, True], ids=["live", "lost-decision-reply"])
 def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_listener):

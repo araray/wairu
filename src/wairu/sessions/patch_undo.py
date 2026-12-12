@@ -98,7 +98,7 @@ class PatchUndo:
                 WHERE token=? AND workspace=?""", (token, self.workspace)).fetchone()
             return row["tool"] if row is not None else None
 
-    def inverse_plan(self, token: str, resolve, *, approved=None) -> tuple[PreparedFile, ...]:
+    def inverse_plan(self, token: str, resolve, *, approved=None, applied_paths=None) -> tuple[PreparedFile, ...]:
         with self.journal.transaction() as db:
             tables = {row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             rows = []
@@ -119,6 +119,16 @@ class PatchUndo:
         inverse = [PreparedFile(Path(row["path"]), row["post_image"], row["pre_image"], row["post_mode"],
                                 installed_mode=row["pre_mode"] if row["post_image"] is None else None,
                                 move_to=move_sources.get(row["path"])) for row in rows]
+        if applied_paths is not None:
+            selected = {Path(path) for path in applied_paths}
+            if not selected or not selected <= {edit.path for edit in inverse}:
+                raise ValueError("The confirmed undo paths differ from the recorded patch")
+            # A partially applied move retains its counterpart as a precondition.
+            # An unchanged guard checks the original image without rewriting it.
+            guarded = {edit.move_to for edit in inverse if edit.path in selected and edit.move_to is not None}
+            inverse = [edit if edit.path in selected else
+                       PreparedFile(edit.path, edit.after, edit.after, edit.post_mode)
+                       for edit in inverse if edit.path in selected or edit.path in guarded]
         plan = tuple(sorted(inverse, key=lambda edit: edit.move_to is not None))
         for edit in plan:
             if resolve(str(edit.path), write=True) != edit.path:

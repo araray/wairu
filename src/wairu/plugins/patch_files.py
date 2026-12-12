@@ -598,12 +598,12 @@ def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_li
                 limit = size_limits.get(receipt["path"], MAX_BYTES) if size_limits else MAX_BYTES
                 data, mode = (None, None) if target is None else target.read(max_bytes=limit)
                 revision = "absent" if data is None else byte_revision(data)
-                if revision == receipt["before"] and (data is None or receipt["mode"] is None or mode == receipt["mode"]):
-                    state = "before"
-                elif revision == receipt["after"] and (
+                if revision == receipt["after"] and (
                     data is None or (expected_mode := receipt.get("post_mode", receipt["mode"])) is None or mode == expected_mode
                 ):
                     state = "after"
+                elif revision == receipt["before"] and (data is None or receipt["mode"] is None or mode == receipt["mode"]):
+                    state = "before"
                 if token is not None and target is not None:
                     staged = _stage_name(token, index)
                     candidate, _ = target.read(staged)

@@ -151,6 +151,37 @@ def test_reverse_move_rechecks_restored_source_before_removing_destination(histo
     assert undo.undo_last(resolve_patch=resolve).ok and not destination.exists()
 
 
+def test_selected_undo_of_partial_move_checks_but_does_not_rewrite_source(history, monkeypatch):
+    from wairu.plugins.patch_files import _Target
+
+    store, undo, resolve = history
+    source, destination = undo.workspace / "source", undo.workspace / "dest"
+    source.write_bytes(b"original\r\n")
+    plan = prepare_files([{"path": str(source), "move_to": str(destination),
+                          "expected_revision": byte_revision(source.read_bytes())}], resolve)
+    token = uuid4().hex
+    install = _Target.install
+
+    def interrupt(self, staged, edit):
+        if self.path == source:
+            raise OSError("stopped before deleting the source")
+        return install(self, staged, edit)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Target, "install", interrupt)
+        stopped = store.apply(plan, token, resolve, Event())
+    assert stopped["status"] == "stopped"
+    assert [row["state"] for row in stopped["files"]] == ["after", "before"]
+    inverse = store.inverse_plan(token, resolve, approved=[edit.receipt() for edit in plan], applied_paths=[str(destination)])
+    source.write_bytes(b"unrelated human change\r\n")
+    assert store.reverse(token, resolve, plan=inverse)[1]["status"] == "stopped"
+    assert destination.read_bytes() == b"original\r\n" and source.read_bytes() == b"unrelated human change\r\n"
+    source.write_bytes(b"original\r\n")
+    unchanged = source.stat().st_mtime_ns
+    assert store.reverse(token, resolve, plan=inverse)[1]["status"] == "applied"
+    assert not destination.exists() and source.stat().st_mtime_ns == unchanged
+
+
 @pytest.mark.skipif(os.name != "posix", reason="exercise a hard stop on a POSIX workspace")
 def test_repeat_after_process_exits_during_reverse_install(history):
     store, undo, resolve = history

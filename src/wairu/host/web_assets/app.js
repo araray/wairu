@@ -500,7 +500,7 @@ async function pollTurn() {
   state.control = page.control;
   const darwin = page.engine === "darwin";
   for (const item of byId("views").querySelectorAll('[data-view="plan"], [data-view="diff"], [data-view="jobs"]')) {
-    item.hidden = darwin || (state.shared === true && item.dataset.view !== "diff");
+    item.hidden = (darwin || state.shared === true) && item.dataset.view !== "diff";
   }
   byId("views").querySelector('[data-view="recovery"]').hidden = !page.provider_recovery;
   if (byId("views").querySelector('button[hidden][aria-pressed="true"]')) await showView("transcript");
@@ -814,7 +814,7 @@ async function showDiff(panel, turn, operation, page = 1) {
   if (current.page > 1) actions.append(button("Previous", () => showDiff(panel, turn, current.operation, page - 1)));
   if (page < current.page_count) actions.append(button("Next", () => showDiff(panel, turn, current.operation, page + 1)));
   actions.append(element("small", "Page " + page + " / " + current.page_count));
-  panel.append(actions, element("p", current.files.map(file => file.path).join(", ")),
+  panel.append(actions, ...current.files.map(file => element("p", file.path + " · " + file.state)),
     current.reviewed_diff == null ? element("p", "No reviewed patch for this operation.") : element("pre", current.reviewed_diff));
 }
 

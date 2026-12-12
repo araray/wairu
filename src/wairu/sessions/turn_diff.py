@@ -9,7 +9,7 @@ from uuid import UUID
 
 from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 
@@ -96,14 +96,17 @@ def _latest_edit_turn(db, workspace, parent):
     placeholders = ", ".join("?" for _ in _EDIT_TOOLS)
     row = db.execute(f"""
         SELECT s.id FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-        WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
-          AND EXISTS (
+        WHERE s.workspace=? AND s.parent=? AND (({INTERACTIVE_TURN} AND EXISTS (
               SELECT 1 FROM events reply JOIN json_each(reply.body,'$.calls') AS c
               WHERE reply.stream=s.id AND reply.kind IN ('attempt.settled','attempt.reconciled')
                 AND json_extract(c.value,'$.name') IN ({placeholders})
-          )
+          )) OR (s.category=? AND EXISTS (
+              SELECT 1 FROM events review WHERE review.stream=s.id AND review.kind='darwin.checkpoint'
+                AND json_extract(review.body,'$.pending_approval.kind')='file'
+                AND json_extract(review.body,'$.pending_approval.act.action.name') IN ({placeholders})
+          )))
         ORDER BY opening.rowid DESC LIMIT 1
-    """, (workspace, parent, *_EDIT_TOOLS)).fetchone()
+    """, (workspace, parent, *_EDIT_TOOLS, INTERACTIVE_DARWIN_RECORDING, *_EDIT_TOOLS)).fetchone()
     return row["id"] if row else None
 
 
@@ -135,7 +138,7 @@ def select_edit_page(rows, operation, page):
 
 
 def read_turn_diff(journal, workspace: str, turn_id: str | None = None, *, parent: str | None = None,
-                   operation: int | None = None, page: int = 1) -> dict:
+                   operation: int | None = None, page: int = 1, shared: bool = False) -> dict:
     """Select one bounded reviewed diff from the local journal, including interrupted turns."""
     try:
         with journal.transaction() as db:
@@ -143,11 +146,20 @@ def read_turn_diff(journal, workspace: str, turn_id: str | None = None, *, paren
             ident = UUID(turn_id).hex if turn_id is not None else _latest_edit_turn(db, workspace, parent)
             if ident is None:
                 return {"turn_id": None, "operations": [], "selected": None}
-            if parent is not None and not db.execute(
-                "SELECT 1 FROM streams WHERE workspace=? AND parent=? AND id=? AND category='coding'",
-                (workspace, parent, ident),
-            ).fetchone():
+            stream = db.execute("SELECT category, parent FROM streams WHERE workspace=? AND id=?",
+                                (workspace, ident)).fetchone()
+            if stream is None:
+                raise ValueError("No recorded turn in this workspace")
+            if parent is not None and (stream["parent"] != parent or stream["category"] not in {"coding", INTERACTIVE_DARWIN_RECORDING}):
                 raise ValueError("The turn is outside this recorded conversation")
+            if stream["category"] in {INTERACTIVE_DARWIN_RECORDING, "darwin-headless"}:
+                from wairu.sessions.darwin_edit_views import load_darwin_edit_history
+
+                turn, history = load_darwin_edit_history(db, journal, workspace, ident, stream, shared_only=shared)
+                rows = history.rows
+                return {"turn_id": ident, "through_seq": turn.writer.tail,
+                        "state": "abandoned" if turn.abandoned else "open" if turn.pending else "closed",
+                        "operations": [entry for entry, _ in rows], "selected": select_edit_page(rows, operation, page)}
             turn = CodingReceipts(journal, workspace, ident, parent=parent)
             turn.load_in(db)
     except (FileNotFoundError, UninitializedJournal):

@@ -304,10 +304,12 @@ class HostService:
 
                 require_fields(params, ("turn_id",), ("operation", "page"))
                 turn = _stream_id(params["turn_id"], "turn_id")
-                self._scope("coding", turn)
+                if not self._is_interactive_darwin(turn):
+                    self._scope("coding", turn)
                 operation = _number(params["operation"], "operation", 1) if "operation" in params else None
                 page = _number(params.get("page", 1), "page", 1)
-                return self._open_view("coding", read_turn_diff(self.journal, self.workspace, turn, operation=operation, page=page))
+                return self._open_view("coding", read_turn_diff(self.journal, self.workspace, turn,
+                                                               operation=operation, page=page, shared=True))
             case "coding.view.page":
                 require_fields(params, ("snapshot_id", "offset"))
                 return self._view_page("coding", _stream_id(params["snapshot_id"], "snapshot_id"),
