@@ -2177,8 +2177,9 @@ def test_attached_cancel_reuses_receipt_after_lost_reply_during_live_model(works
 
 
 @pytest.mark.parametrize("finish", ["settle", "kill"])
+@pytest.mark.parametrize("mixed", [False, True], ids=["lite", "mixed"])
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
-def test_avui_live_response_reconnects_without_confusing_preview_and_commit(workspace, monkeypatch, finish):
+def test_avui_live_response_reconnects_without_confusing_preview_and_commit(workspace, monkeypatch, finish, mixed):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
@@ -2207,6 +2208,15 @@ def test_avui_live_response_reconnects_without_confusing_preview_and_commit(work
                 "state": "streaming", "offset": 0, "text": "Response in progress.",
             }
 
+            if mixed:
+                async def mixed_live():
+                    async with ready_socket(listener, endpoint, workspace) as client:
+                        return await client.read_live_response(turn.id, conversation=True, include_darwin=True)
+
+                assert asyncio.run(mixed_live()) == {
+                    **first, "anchor_turn_id": turn.id, "position": first["attempt_seq"], "engine": "lite",
+                }
+
             def stop_listener():
                 listener.kill()
                 assert listener.wait(timeout=5) < 0 and owner.is_alive()
@@ -2233,7 +2243,9 @@ def test_avui_live_response_reconnects_without_confusing_preview_and_commit(work
                 sys.executable, "-c", "from wairu.cli.main import main; main()",
                 "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation",
             ]
-            marker = b"partial" if finish == "kill" else b"Final saved answer."
+            if mixed:
+                command.append("--include-darwin")
+            marker = b"partial" if finish == "kill" else (b"assistant [COMPLETE]", b"Final saved answer.")
             run_terminal_case(
                 command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
                 [
@@ -2242,7 +2254,7 @@ def test_avui_live_response_reconnects_without_confusing_preview_and_commit(work
                     (b"Another visible fragment.", end_owner),
                     (marker, b"\x11"),
                 ],
-                cwd=workspace, dimensions=(24, 80), line_input=False,
+                cwd=workspace, dimensions=(24, 80), line_input=False, visible=True,
             )
             live = asyncio.run(read_live(successor))
             assert "text" not in live

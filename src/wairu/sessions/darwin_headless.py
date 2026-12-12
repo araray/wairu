@@ -707,7 +707,8 @@ async def run_headless_darwin_turn(
         steering=steering,
         parent_spend=parent_spend,
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
-            "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
+            "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish,
+            "interactive_recording": recording} if interactive else {}),
     )
     usage.answer_truncated = earlier.get("answer_truncated", False)
     convergence = getattr(getattr(cognitive_cycle_of(manager), "agents_config", None), "convergence", None)

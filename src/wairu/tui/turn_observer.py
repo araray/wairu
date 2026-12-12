@@ -67,6 +67,14 @@ _STEER_REPLY_UNAVAILABLE = "Steering reply unavailable. Retry the unchanged corr
 _RESEND_REPLY_UNAVAILABLE = "Reply unavailable. Repeat the same /retry-provider command after reconnecting"
 _ANSWER_REPLY_UNAVAILABLE = "Answer reply unavailable. Repeat the unchanged answer after reconnecting"
 _DECISION_REPLY_UNAVAILABLE = "Decision reply unavailable. Repeat the same decision after reconnecting"
+_DARWIN_PHASE_LABEL = {
+    "plan": "Planning",
+    "think": "Choosing the next action",
+    "think_activity": "Choosing the next activity",
+    "reflect": "Reviewing tool results",
+    "finalize": "Writing the final answer",
+    "response_repair": "Checking the structured response",
+}
 
 
 @dataclass(frozen=True)
@@ -158,6 +166,7 @@ class TurnObserver:
         self.live_offset = 0
         self.live_visible = False
         self.live_progress = None
+        self.live_darwin = None
         self.artifact_browser = None
         self.job_output = None
         self.attempt_view = None
@@ -205,15 +214,20 @@ class TurnObserver:
 
     def _layout_live(self, visible):
         self.root.set_tracks([
-            Length.fill(), Length.cells(1 if visible or self.live_progress else 0), Length.cells(5 if visible else 0),
+            Length.fill(), Length.cells(1 if visible or self.live_progress or self.live_darwin else 0),
+            Length.cells(5 if visible else 0),
             Length.cells(11 if self.question_form else 0), Length.cells(1), Length.cells(1), Length.cells(3),
         ])
 
     def _show_live(self, snapshot=None, *, disconnected=False):
         state = snapshot["state"] if snapshot else "idle"
         progress = snapshot.get("tool_progress") if snapshot else None
-        progress_changed = bool(progress) != bool(self.live_progress)
+        darwin = self.live_darwin if disconnected else (
+            snapshot if snapshot and snapshot.get("engine") == "darwin" and state != "idle" else None
+        )
+        progress_changed = bool(progress or darwin) != bool(self.live_progress or self.live_darwin)
         self.live_progress = progress
+        self.live_darwin = darwin
         if not disconnected:
             key = (snapshot["turn_id"], snapshot["attempt_seq"]) if state != "idle" else None
             if key != self.live_key:
@@ -241,11 +255,17 @@ class TurnObserver:
             self.live_heading.set_text(heading)
         elif progress:
             self.live_heading.set_text(tool_activity_label(progress["name"], progress, "progress"))
+        elif darwin:
+            phase = _DARWIN_PHASE_LABEL.get(darwin["phase"], "Model request")
+            if disconnected or state == "unavailable":
+                detail = " · progress unavailable"
+            elif frames := darwin["frames"]:
+                detail = f" · {frames} stream {'frame' if frames == 1 else 'frames'}"
+            else:
+                detail = ""
+            self.live_heading.set_text(f"Darwin · {phase}{detail}")
 
-    def _record(self, row):
-        kind, position = row["kind"], row.get("position", row["seq"])
-        if kind == "recovery.blocked" and row.get("state") == "turn_cancelled":
-            kind = "turn.cancelled"
+    def _clear_settled_preview(self, row, kind):
         turn_id = row.get("turn_id", self.turn_id)
         if kind == TOOL_TEXT_KIND and self.live_key == (turn_id, row["attempt_seq"]):
             self._show_live()
@@ -254,6 +274,13 @@ class TurnObserver:
             and kind in ("turn.closed", "turn.cancelled", "turn.paused", "archive.requested", "turn.archived", "recovery.blocked")
         ):
             self._show_live()
+
+    def _record(self, row):
+        kind, position = row["kind"], row.get("position", row["seq"])
+        if kind == "recovery.blocked" and row.get("state") == "turn_cancelled":
+            kind = "turn.cancelled"
+        turn_id = row.get("turn_id", self.turn_id)
+        self._clear_settled_preview(row, kind)
         if kind in ("turn.closed", "turn.cancelled", "archive.requested", "turn.archived"):
             self.pending = {key: request for key, request in self.pending.items()
                             if request.get("turn_id", self.turn_id) != turn_id}
@@ -484,6 +511,7 @@ class TurnObserver:
         questions = client.hello.get("question_conversation_mixed") == 1
         methods = client.hello["capabilities"]
         approvals = "conversation.approvals" in methods
+        live = client.hello.get("darwin_live") == 1 and "session.live" in methods
         hint = self.approval_hint
         if approvals:
             hint = f"Alt+R or /review · {hint}"
@@ -492,6 +520,7 @@ class TurnObserver:
         self.help.set_text(hint)
         async for page in self._pages(client, self.cursor, self.opening_through, follow=True):
             for row in page["records"]:
+                self._clear_settled_preview(row, row["kind"])
                 self._append_record(self.model, row, historical=True)
             self.cursor = page["next_after"]
             if not page["has_more"]:
@@ -516,6 +545,12 @@ class TurnObserver:
                     self.status.set_text(self.approval_message or f"Mixed transcript connected · {label}")
                     self.client = client
                 self._mixed_control_targets(page.get("controls"), methods, hint)
+                if live:
+                    preview = await client.read_live_response(self.turn_id, conversation=True, include_darwin=True)
+                    if preview["position"] is None or preview["position"] <= self.cursor:
+                        self._show_live(preview)
+                elif connected:
+                    self._show_live()
                 if not self.action:
                     pending = await client.mixed_pending_approvals(self.turn_id) if approvals else ()
                     self.pending = {row["position"]: row for row in pending if row["position"] <= self.cursor}
@@ -558,6 +593,7 @@ class TurnObserver:
         self.client = client
         previous_status = None
         interactive = page.get("interactive", True)
+        live = interactive and client.hello.get("darwin_live") == 1 and "session.live" in client.hello["capabilities"]
         writable = "darwin.review.decide" in client.hello["capabilities"]
         self.darwin_transcript = client.hello.get("transcript_darwin") == 1
         hint = self.approval_hint if writable else "Alt+R or /review · Read-only host · /notices · Ctrl+Q"
@@ -620,6 +656,10 @@ class TurnObserver:
                     previous_status = status
                 await self._refresh_pause(client)
                 await self._refresh_steering(client)
+                if live:
+                    preview = await client.read_live_response(self.turn_id, include_darwin=True)
+                    if preview["attempt_seq"] is None or preview["attempt_seq"] <= self.cursor:
+                        self._show_live(preview)
                 if page.get("questions_enabled") and client.hello.get("darwin_questions") == 1 and not self.action:
                     await self._refresh_question(client)
                 await asyncio.sleep(0.5)

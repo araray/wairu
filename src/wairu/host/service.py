@@ -60,7 +60,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
 )
 from wairu.sessions.live_response import (
-    LIVE_BOUNDARY, LIVE_MCP_EFFECT, live_response_supported, read_live_snapshot, read_mcp_progress,
+    LIVE_BOUNDARY, LIVE_MCP_EFFECT, live_response_supported, read_darwin_progress, read_live_snapshot, read_mcp_progress,
 )
 from wairu.sessions.process_jobs import (
     COMPLETION_LIMIT,
@@ -547,11 +547,15 @@ class HostService:
                         raise HostError("not_found", str(exc)) from exc
                     return {**report, identity: selected, index: coordinate} if conversation else report
             case "session.live" if live_response_supported():
-                require_fields(params, optional=("turn_id", "anchor_turn_id"))
-                if len(params) != 1:
+                require_fields(params, optional=("turn_id", "anchor_turn_id", "include_darwin"))
+                selectors = [field for field in ("turn_id", "anchor_turn_id") if field in params]
+                if len(selectors) != 1:
                     raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
-                field, value = next(iter(params.items()))
-                return self._live(_stream_id(value, field), conversation=field == "anchor_turn_id")
+                field, = selectors
+                return self._live(
+                    _stream_id(params[field], field), conversation=field == "anchor_turn_id",
+                    include_darwin=_boolean(params.get("include_darwin", False), "include_darwin"),
+                )
             case "turn.submit":
                 from wairu.sessions.response_schema import ResponseSchema
 
@@ -1427,33 +1431,69 @@ class HostService:
             raise HostError("rejected", str(exc)) from exc
         return self._open_view("schedule", {"workspace": self.workspace, "operation": operation, "view": view})
 
-    def _live(self, target, *, conversation):
+    def _live(self, target, *, conversation, include_darwin=False):
+        from wairu.host.darwin_feed import DarwinFeed
+
+        phase, attempt, effect, position = None, None, None, None
+        darwin = False
         with self.journal.transaction() as db:
             db.execute("BEGIN")
             if conversation:
-                parent = conversation_parent(db, self.workspace, target)
+                parent = conversation_parent(db, self.workspace, target, include_darwin=include_darwin)
                 if parent is None:
                     raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
                 turn = pending_interactive_in(db, self.workspace, parent)
+                if turn is None and include_darwin:
+                    turn = pending_interactive_darwin_in(db, self.workspace, parent)
+                    darwin = turn is not None
             else:
-                self._scope_in(db, "coding", target)
                 turn = target
-            row = db.execute(LIVE_BOUNDARY, (turn,)).fetchone() if turn is not None else None
-            effect = (
-                db.execute(LIVE_MCP_EFFECT, (turn, row["seq"])).fetchone()
-                if row is not None and row["kind"] in ("attempt.settled", "attempt.reconciled") else None
-            )
-        if row is None or row["kind"] != "attempt.started" or row["streaming"] != 1:
-            idle = {"turn_id": turn, "attempt_seq": None, "state": "idle"}
+                if include_darwin:
+                    scope = direct_scope(db, self.workspace, turn)
+                    parent, darwin = scope["parent"], scope["category"] == "darwin-interactive"
+                    if not darwin and scope["category"] != "coding":
+                        raise HostError("not_found", "No interactive live publisher for this Darwin turn")
+                else:
+                    self._scope_in(db, "coding", turn)
+            if darwin:
+                if self._darwin_feed is None:
+                    self._darwin_feed = DarwinFeed(self.journal, self.workspace)
+                attempt, phase = self._darwin_feed.live_attempt_in(db, parent, turn)
+            elif turn and (row := db.execute(LIVE_BOUNDARY, (turn,)).fetchone()):
+                if row["kind"] == "attempt.started" and row["streaming"] == 1:
+                    attempt = row["seq"]
+                elif row["kind"] in ("attempt.settled", "attempt.reconciled"):
+                    effect = db.execute(LIVE_MCP_EFFECT, (turn, row["seq"])).fetchone()
+            if include_darwin and conversation and (attempt is not None or effect is not None):
+                position = self._mixed_position(db, parent, turn, attempt if attempt is not None else effect["seq"])
+
+        result = {"turn_id": turn, "attempt_seq": attempt}
+        if include_darwin:
+            result["engine"] = ("darwin" if darwin else "lite") if turn else None
+            if conversation:
+                result.update(anchor_turn_id=target, position=position)
+        if attempt is None:
+            idle = {**result, "state": "idle"}
             if effect is not None and (progress := read_mcp_progress(self.journal.path, turn, effect["seq"])):
                 idle["tool_progress"] = {"effect_at": effect["seq"], **progress}
+            elif include_darwin and conversation:
+                idle["position"] = None
             return idle
-        attempt = row["seq"]
-        result = {"turn_id": turn, "attempt_seq": attempt}
+        if darwin:
+            progress = read_darwin_progress(self.journal.path, turn, attempt)
+            return {**result, "phase": phase, "state": "running" if progress is not None else "unavailable", **(progress or {})}
         snapshot = read_live_snapshot(self.journal.path, turn, attempt)
         if snapshot is None:
             return {**result, "state": "unavailable"}
         return {**result, "state": "streaming", **snapshot}
+
+    def _mixed_position(self, db, parent, turn, sequence):
+        selection, scope = conversation_positions(db, self.workspace, parent, include_darwin=True)
+        row = db.execute(f"SELECT position FROM ({selection}) WHERE stream=? AND seq=?",
+                         (*scope, turn, sequence)).fetchone()
+        if row is None:
+            raise HostError("unavailable", "The recorded event has no mixed conversation position")
+        return row["position"]
 
     def _scope_in(self, db, category, stream):
         row = db.execute(
@@ -1484,12 +1524,8 @@ class HostService:
                 if self._darwin_feed is None:
                     self._darwin_feed = DarwinFeed(self.journal, self.workspace)
                 if header := self._darwin_feed.pending_approval_in(db, parent, turn):
-                    selection, scope = conversation_positions(db, self.workspace, parent, include_darwin=True)
-                    row = db.execute(f"SELECT position FROM ({selection}) WHERE stream=? AND seq=?",
-                                     (*scope, turn, header["seq"])).fetchone()
-                    if row is None:
-                        raise HostError("unavailable", "The saved approval has no conversation position")
-                    approvals = [{**header, "turn_id": turn, "position": row["position"], "engine": "darwin"}]
+                    position = self._mixed_position(db, parent, turn, header["seq"])
+                    approvals = [{**header, "turn_id": turn, "position": position, "engine": "darwin"}]
             return {"anchor_turn_id": anchor, "through_position": through, "approvals": approvals}
 
     def _transcript_window(self, field, selected, limit, *, include_darwin=False):

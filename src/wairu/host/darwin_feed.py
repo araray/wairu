@@ -48,22 +48,34 @@ class DarwinFeed:
         self.journal = journal
         self.workspace = workspace
         self.projection = None
-        self.approval_recording = None
+        self.current_recording = None
 
-    def pending_approval_in(self, db, parent, turn_id):
+    def _recording_in(self, db, parent, turn_id, category):
         """Advance only the active turn's native reducer inside the caller's snapshot."""
         tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn_id,)).fetchone()[0]
-        recording = self.approval_recording
+        recording = self.current_recording
         if recording is None or recording.writer.id != turn_id or recording.writer.tail > tail:
-            writer = JournalWriter(self.journal, self.workspace, parent, INTERACTIVE_DARWIN_RECORDING, turn_id)
+            writer = JournalWriter(self.journal, self.workspace, parent, category, turn_id)
             recording = DarwinRecording(writer)
-            self.approval_recording = recording
+            self.current_recording = recording
         for event in self.journal.replay_in(
-            db, self.workspace, INTERACTIVE_DARWIN_RECORDING, turn_id, after=recording.writer.tail, through=tail,
+            db, self.workspace, category, turn_id, after=recording.writer.tail, through=tail,
         ):
             recording.apply_receipt(event)
+        return recording
+
+    def pending_approval_in(self, db, parent, turn_id):
+        recording = self._recording_in(db, parent, turn_id, INTERACTIVE_DARWIN_RECORDING)
         header, _ = _pending_shared_header(recording)
         return header
+
+    def live_attempt_in(self, db, parent, turn_id):
+        recording = self._recording_in(db, parent, turn_id, INTERACTIVE_DARWIN_RECORDING)
+        number = len(recording.attempts)
+        attempt = recording.attempts.get(number)
+        if recording.pending and attempt and attempt["outcome"] == "started":
+            return recording.attempt_sequences[number], attempt.get("phase", "request")
+        return None, None
 
     def read(self, turn_id, *, after, limit, through=None):
         with self.journal.transaction() as db:

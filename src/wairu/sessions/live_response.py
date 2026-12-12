@@ -175,6 +175,19 @@ def record_live_text(fragment):
 
 
 @asynccontextmanager
+async def publish_darwin_progress(journal_path, turn_id, attempt_seq):
+    """Publish liveness and validated frame counts for the native phase."""
+    snapshot = {"frames": 0}
+
+    def advance():
+        snapshot["frames"] += 1
+
+    address = _address(journal_path, turn_id, attempt_seq, label="darwin")
+    async with _serve_snapshot(address, snapshot.copy) as serving:
+        yield advance if serving else None
+
+
+@asynccontextmanager
 async def publish_mcp_progress(journal_path, turn_id, effect_at, name):
     """Expose only the latest numeric update during the exact admitted effect."""
     snapshot = {}
@@ -239,3 +252,12 @@ def read_live_snapshot(journal_path, turn_id, attempt_seq):
 def read_mcp_progress(journal_path, turn_id, effect_at):
     snapshot = _read_snapshot(_address(journal_path, turn_id, effect_at, label="mcp"), _TOOL_FRAME)
     return snapshot if valid_mcp_progress(snapshot) else None
+
+
+def read_darwin_progress(journal_path, turn_id, attempt_seq):
+    address = _address(journal_path, turn_id, attempt_seq, label="darwin")
+    snapshot = _read_snapshot(address, _TOOL_FRAME)
+    if (isinstance(snapshot, dict) and snapshot.keys() == {"frames"}
+            and type(snapshot["frames"]) is int and 0 <= snapshot["frames"] < 2**63):
+        return snapshot
+    return None

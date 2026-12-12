@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from threading import Event
 
@@ -1666,6 +1666,119 @@ def test_avui_fences_unconfirmed_darwin_native_stream(tmp_path, monkeypatch, fai
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         assert not provider.failures
+
+
+@pytest.mark.parametrize("finish", ["settle", "kill"])
+def test_mixed_avui_tracks_darwin_stream_activity_without_sharing_content(tmp_path, monkeypatch, finish):
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+    from tests.integration.test_guarded_coding_recovery import guarded_coding
+    from tests.unit.test_session_history import add_turn
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.live_response import live_response_supported
+
+    if not live_response_supported():
+        pytest.skip("requires Linux peer credentials")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    accepted, release = Event(), Event()
+    private = "Private model draft that must never reach the companion."
+    final = "The saved Darwin answer."
+
+    def respond(request, wire):
+        if not wire.get("stream"):
+            assert "strategic planning agent" in json.dumps(wire["messages"])
+            mime, payload = replacement.completion(wire, "1. Inspect the task.\n2. Return the answer.")
+            encoded = payload.encode()
+            request.send_response(200)
+            request.send_header("Content-Type", mime)
+            request.send_header("Content-Length", str(len(encoded)))
+            request.end_headers()
+            request.wfile.write(encoded)
+            return
+
+        mime, payload = replacement.completion(wire, f"Thought: {private}\nFinal Answer: {final}")
+        first, end = payload.split("\n\n", 1)
+        frame = json.loads(first.removeprefix("data: "))
+        frame["choices"][0]["delta"]["content"] = f"Thought: {private}\n"
+        prefix = f"data: {json.dumps(frame)}\n\n".encode()
+        frame["choices"][0]["delta"] = {"content": f"Final Answer: {final}"}
+        remainder = f"data: {json.dumps(frame)}\n\n{end}".encode()
+        request.send_response(200)
+        request.send_header("Content-Type", mime)
+        request.send_header("Content-Length", str(len(prefix) + len(remainder)))
+        request.end_headers()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            request.wfile.write(prefix)
+            request.wfile.flush()
+            accepted.set()
+            assert release.wait(90)
+            request.wfile.write(remainder)
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", respond=respond) as fixture, ExitStack() as stack:
+        with fixture.config.open("a") as profile:
+            profile.write(
+                '\n[agents.reflection]\nmode="on_failure"\n'
+                '[wairu.darwin]\nrepl_record_turns=true\nrepl_stream_native_decisions=true\n'
+            )
+        env = fixture.env
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        anchor = add_turn(journal, "mixed-live", "Earlier Lite task.", "Earlier Lite answer.", workspace=str(tmp_path))
+        command = [*fixture.exe, "run", "--engine", "darwin", "--session", "mixed-live", "--tui-backend", "avui"]
+        if finish == "settle":
+            budget = fixture.cli("budget", "create", "--usd", "1", "--max-output-tokens", "1024")["budget_id"]
+            command += ["--budget", budget]
+        entry = str(Path(sys.executable).with_name("wairu"))
+        endpoint = tmp_path / "host.sock"
+        viewer_log = tmp_path / "observer.log"
+        viewer_home = tmp_path / "observer"
+        attach = [entry, "turn", "attach", anchor, "--conversation", "--include-darwin", "--socket", str(endpoint)]
+
+        async def read(host, *, turn=None):
+            async with ready_socket(host, endpoint, tmp_path, request_timeout=5) as client:
+                return await client.read_live_response(turn or anchor, conversation=turn is None, include_darwin=True)
+
+        try:
+            host = stack.enter_context(local_host(tmp_path, tmp_path, endpoint, "--read-only", env=env))
+            owner = stack.enter_context(Peer(command, env, tmp_path, 95, tmp_path / "owner.log", screen=True))
+            owner.visible("Enter sends")
+            owner.send(b"Report the result of the fixture task.\r")
+            assert accepted.wait(25)
+            follower = stack.enter_context(Peer(attach, {**env, "HOME": str(viewer_home)}, tmp_path, 95, viewer_log, screen=True))
+            follower.visible("Choosing the next action", "1 stream frame")
+            first = asyncio.run(read(host))
+            assert first["state"] == "running" and first["engine"] == "darwin" and first["phase"] == "think"
+            assert first["position"] > first["attempt_seq"] and first["turn_id"] != anchor
+            direct = asyncio.run(read(host, turn=first["turn_id"]))
+            assert direct == {key: value for key, value in first.items() if key not in ("anchor_turn_id", "position")}
+            assert private not in json.dumps(first) and "text" not in first
+            host.kill()
+            assert host.wait(timeout=5) < 0
+            follower.visible("progress unavailable")
+            host = stack.enter_context(local_host(tmp_path, tmp_path, endpoint, "--read-only", env=env))
+            follower.visible("Choosing the next action", "1 stream frame")
+            assert asyncio.run(read(host)) == first
+            if finish == "kill":
+                owner.kill()
+                follower.visible("progress unavailable")
+                cut = asyncio.run(read(host))
+                assert cut == {key: ("unavailable" if key == "state" else value)
+                               for key, value in first.items() if key != "frames"}
+            else:
+                release.set()
+                follower.visible(final)
+                owner.visible(final)
+                assert asyncio.run(read(host))["state"] == "idle"
+                owner.send(b"/quit\r")
+                assert owner.process.wait(timeout=10) == 0
+            follower.send(b"\x11")
+            assert follower.process.wait(timeout=10) == 0
+        finally:
+            release.set()
+        assert len(fixture.calls) == 2
+        assert private.encode() not in viewer_log.read_bytes()
+        assert not (viewer_home / ".local/share/wairu/journal").exists()
 
 
 @pytest.mark.parametrize("boundary", ["live-file", "cold-file", "cold-shell", "cold-denial", "stale-file", "stale-cut"])

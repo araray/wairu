@@ -812,16 +812,24 @@ class HostClient:
             raise HostConnectionError("Invalid settled conversation transcript")
         return view
 
-    async def read_live_response(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
+    async def read_live_response(self, turn_id: str, *, conversation: bool = False,
+                                 include_darwin: bool = False) -> dict[str, Any]:
         """Inspect transient response text or tool progress separately from the committed cursor."""
         identity = "anchor_turn_id" if conversation else "turn_id"
         turn = UUID(turn_id).hex
-        reply = await self.call("session.live", **{identity: turn})
+        options = {}
+        if include_darwin:
+            if self.hello.get("darwin_live") != 1 or "session.live" not in self.hello["capabilities"]:
+                raise HostConnectionError("Mixed live activity is unavailable on this host")
+            options["include_darwin"] = True
+        reply = await self.call("session.live", **{identity: turn}, **options)
         state, attempt, source = reply.get("state"), reply.get("attempt_seq"), reply.get("turn_id")
+        darwin = include_darwin and reply.get("engine") == "darwin"
+        allowed = ("idle", "unavailable", "running") if darwin else ("idle", "unavailable", "streaming")
         if (
             (not conversation and source != turn)
-            or (source is not None and (not isinstance(source, str) or len(source) != 32))
-            or state not in ("idle", "unavailable", "streaming")
+            or (source is not None and (not isinstance(source, str) or not _HANDLE.fullmatch(source)))
+            or state not in allowed
             or (state == "idle" and attempt is not None)
             or (state != "idle" and (source is None or type(attempt) is not int or attempt < 1))
             or (state == "streaming" and (
@@ -830,6 +838,21 @@ class HostClient:
             ))
         ):
             raise HostConnectionError("Invalid live response snapshot")
+        if include_darwin:
+            engine, position = reply.get("engine"), reply.get("position")
+            active = state != "idle" or "tool_progress" in reply
+            if (engine not in (("lite", "darwin") if source is not None else (None,))
+                    or (conversation and reply.get("anchor_turn_id") != turn)
+                    or (conversation and active and (type(position) is not int or position < (attempt or 1)))
+                    or (conversation and not active and position is not None)):
+                raise HostConnectionError("Invalid live activity scope")
+        if darwin:
+            phase, frames = reply.get("phase"), reply.get("frames")
+            if ({"text", "offset", "tool_progress"} & reply.keys()
+                    or (state != "idle" and (not isinstance(phase, str) or not re.fullmatch("[a-z_]{1,40}", phase)))
+                    or (state == "running" and (type(frames) is not int or not 0 <= frames < 2**63))
+                    or (state != "running" and "frames" in reply)):
+                raise HostConnectionError("Invalid Darwin model activity")
         if "tool_progress" in reply:
             progress = reply["tool_progress"]
             if (

@@ -14870,6 +14870,12 @@ Darwin retains the turn for `/resume-turn` in the owning terminal.
 After a lost reply, repeat the same control or unchanged correction.
 A read-only listener can confirm an already recorded receipt.
 
+On Linux, a mixed attachment also follows the active turn. It displays
+filtered text for streamed Lite replies and the current phase for recorded
+Darwin. Darwin shows the number of checked frames when the phase uses a
+native stream. The live panel pauses when the listener or producer goes
+away. The committed answer appears in history when the owner settles it.
+
 In Python, pass `include_darwin=True` to `conversation_pages` and to text
 or structured-response reads that use these positions. For question
 discovery, use `pending_question(ANCHOR_ID, conversation=True, include_darwin=True)`.

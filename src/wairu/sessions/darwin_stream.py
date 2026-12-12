@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
     from wairu.sessions.darwin_read_observation import DarwinReadObservation
+    from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.darwin_steering import DarwinSteering
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
@@ -209,7 +210,7 @@ def supports_native_decision_stream(client: Any, provider: Any, model: str) -> b
 
 
 async def _collect_native_decision(provider: Any, stream: AsyncIterator, observation: Any, byte_limit: int,
-                                   *, guarded=False) -> dict:
+                                   *, guarded=False, progress=None) -> dict:
     """Drain and verify a native stream before exposing a decision to Darwin."""
     from llmcore.routing.reservations import SpendError, reported_token_counts
     from llmcore.sessions.completion import NativeStreamEvidence, StreamCompletionUnconfirmed
@@ -238,6 +239,8 @@ async def _collect_native_decision(provider: Any, stream: AsyncIterator, observa
                     size += len(text.encode("utf-8"))
                     if size > byte_limit:
                         raise StreamCompletionUnconfirmed("Native decision exceeds its byte limit")
+                    if progress is not None:
+                        progress()
                     if text:
                         content.append(text)
                     if counts is not None:
@@ -314,53 +317,55 @@ class _MeteredDarwinProvider:
         started = monotonic_ns()
         response = None
         failure = None
-        try:
-            if self._request is None:
-                reply = await self._provider.chat_completion(model=model, **wire_kwargs)
-            else:
-                from llmcore.routing.scheduling import call_provider
-
-                reply = await call_provider(
-                    self._provider, schedule=None, model=model, instance=self._instance,
-                    observations=self._request, **wire_kwargs,
-                )
-            response = reply if native_budget is None else await _collect_native_decision(
-                self._provider, reply, self._request.latest if self._request is not None else None, native_budget,
-            )
-            if self._phase in {"think", "think.activity", "finalize"} and isinstance(response, dict):
-                self._usage.answer_truncated = reply_choice(response).get("finish_reason") == "length"
-            return response
-        except BaseException as exc:
-            failure = exc
-            if exact_resend and isinstance(exc, Exception):
-                raise DarwinStop("provider_resend_failed") from exc
-            raise
-        finally:
+        async with self._usage.live_phase(number) as progress:
             try:
-                record = self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
-                                             phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure,
-                                             usage_currency=getattr(self._provider, "usage_cost_currency", None))
-                if checkpoint is not None:
-                    extra = None
-                    if response is not None and failure is None:
-                        if self._checkpoint_result is not None:
-                            extra = self._checkpoint_result(response)
-                            if isawaitable(extra):
-                                extra = await extra
-                        elif (self._phase == "think" and kwargs.get("stream", False) is False
-                              and kwargs.get("tools") and self._usage.approvals is not None):
-                            extra = self._usage.approvals.stage_response(_workspace_state.get(), response, number)
-                        elif steering is not None and self._phase == "plan":
-                            extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get())
-                    guard = (steering.finish_stream(number, record["outcome"])
-                             if steering is not None and native_budget is not None else None)
-                    await checkpoint.finish(number, record, extra=extra, **({"before_insert": guard} if guard else {}))
-                    self._usage.checkpointed = len(self._usage.records)
-                await self._usage.save_attempts()
-            except Exception as exc:
-                if checkpoint is not None:
-                    raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the Darwin model attempt.") from exc
-                logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
+                if self._request is None:
+                    reply = await self._provider.chat_completion(model=model, **wire_kwargs)
+                else:
+                    from llmcore.routing.scheduling import call_provider
+
+                    reply = await call_provider(
+                        self._provider, schedule=None, model=model, instance=self._instance,
+                        observations=self._request, **wire_kwargs,
+                    )
+                response = reply if native_budget is None else await _collect_native_decision(
+                    self._provider, reply, self._request.latest if self._request is not None else None,
+                    native_budget, progress=progress,
+                )
+                if self._phase in {"think", "think.activity", "finalize"} and isinstance(response, dict):
+                    self._usage.answer_truncated = reply_choice(response).get("finish_reason") == "length"
+                return response
+            except BaseException as exc:
+                failure = exc
+                if exact_resend and isinstance(exc, Exception):
+                    raise DarwinStop("provider_resend_failed") from exc
+                raise
+            finally:
+                try:
+                    record = self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
+                                                 phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure,
+                                                 usage_currency=getattr(self._provider, "usage_cost_currency", None))
+                    if checkpoint is not None:
+                        extra = None
+                        if response is not None and failure is None:
+                            if self._checkpoint_result is not None:
+                                extra = self._checkpoint_result(response)
+                                if isawaitable(extra):
+                                    extra = await extra
+                            elif (self._phase == "think" and kwargs.get("stream", False) is False
+                                  and kwargs.get("tools") and self._usage.approvals is not None):
+                                extra = self._usage.approvals.stage_response(_workspace_state.get(), response, number)
+                            elif steering is not None and self._phase == "plan":
+                                extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get())
+                        guard = (steering.finish_stream(number, record["outcome"])
+                                 if steering is not None and native_budget is not None else None)
+                        await checkpoint.finish(number, record, extra=extra, **({"before_insert": guard} if guard else {}))
+                        self._usage.checkpointed = len(self._usage.records)
+                    await self._usage.save_attempts()
+                except Exception as exc:
+                    if checkpoint is not None:
+                        raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the Darwin model attempt.") from exc
+                    logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
 
     async def _guarded_chat(self, model, kwargs, wire, native_budget):
         while True:
@@ -444,23 +449,25 @@ class _MeteredDarwinProvider:
         failure = None
         response = None
         rejected = False
-        try:
-            reply = await call_provider(adapter, schedule=spend.schedule, model=model, instance=instance,
-                                        observations=self._request, guarded_attempt=spend.attempt(binding), **wire)
-            if native_budget is not None:
-                await _collect_native_decision(
-                    adapter, reply, self._request.latest if self._request is not None else None, native_budget, guarded=True,
-                )
-            response = await spend.confirmed(binding, recover=False)
-        except BaseException as exc:
-            failure = exc
-            rejected = spend.pool is not None and pooled_fallback_error(exc) is not None
-            if not rejected and isinstance(exc, Exception):
-                self._stop_guarded_request(exc)
-            raise
-        finally:
-            await self._finish_guarded(checkpoint, binding, response, kwargs, failure=failure,
-                                       elapsed=monotonic_ns() - started, rejected=rejected)
+        async with self._usage.live_phase(binding["number"]) as progress:
+            try:
+                reply = await call_provider(adapter, schedule=spend.schedule, model=model, instance=instance,
+                                            observations=self._request, guarded_attempt=spend.attempt(binding), **wire)
+                if native_budget is not None:
+                    await _collect_native_decision(
+                        adapter, reply, self._request.latest if self._request is not None else None, native_budget,
+                        guarded=True, progress=progress,
+                    )
+                response = await spend.confirmed(binding, recover=False)
+            except BaseException as exc:
+                failure = exc
+                rejected = spend.pool is not None and pooled_fallback_error(exc) is not None
+                if not rejected and isinstance(exc, Exception):
+                    self._stop_guarded_request(exc)
+                raise
+            finally:
+                await self._finish_guarded(checkpoint, binding, response, kwargs, failure=failure,
+                                           elapsed=monotonic_ns() - started, rejected=rejected)
         return response
 
     @staticmethod
@@ -800,6 +807,7 @@ class DarwinUsage:
         native_decision_stream_bytes: int | None = None,
         steering: DarwinSteering | None = None,
         parent_spend: Any = None,
+        interactive_recording: DarwinRecording | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -821,9 +829,20 @@ class DarwinUsage:
         self.native_decision_stream_bytes = native_decision_stream_bytes
         self.steering = steering
         self.parent_spend = parent_spend
+        self.interactive_recording = interactive_recording
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
+
+    def live_phase(self, number):
+        from wairu.sessions.live_response import live_response_supported, publish_darwin_progress
+
+        recording = self.interactive_recording
+        if recording is not None and live_response_supported():
+            if at := recording.attempt_sequences.get(number):
+                writer = recording.writer
+                return publish_darwin_progress(writer.journal.path, writer.id, at)
+        return nullcontext()
 
     @property
     def parent_pool_name(self) -> str | None:
