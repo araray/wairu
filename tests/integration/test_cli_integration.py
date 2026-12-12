@@ -7,6 +7,9 @@ and minimal mocking.
 """
 
 import json
+import os
+import subprocess
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -15,6 +18,29 @@ from typer.testing import CliRunner
 from wairu.cli.main import app
 
 runner = CliRunner()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows redirected standard streams")
+@pytest.mark.parametrize("override", [None, "utf-16-le"])
+def test_windows_cli_redirected_output(override):
+    env = os.environ.copy()
+    env.pop("PYTHONIOENCODING", None)
+    if override:
+        env["PYTHONIOENCODING"] = override
+
+    child = """
+import sys
+from wairu.cli import main as cli
+cli.app = lambda **kwargs: (sys.stdout.write("Caf\u00e9 \U0001f680"), sys.stderr.write("Caf\u00e9 \U0001f680"))
+cli.main()
+"""
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-c", child], env=env, capture_output=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    expected = "Café 🚀".encode(override or "utf-8")
+    assert result.stdout == expected
+    assert result.stderr.endswith(expected)
 
 
 class TestStatusIntegration:

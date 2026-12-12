@@ -22,6 +22,7 @@ import logging
 import os
 import sys
 from contextlib import nullcontext
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, Optional
 
@@ -2175,6 +2176,12 @@ def web_command(
 
 def _main(*, next_profile: bool = False) -> None:
     """Run the packaged CLI with the selected interactive defaults."""
+    # CPython may use an ANSI code page for Windows pipes and redirected files.
+    if os.name == "nt" and (sys.flags.ignore_environment or not os.environ.get("PYTHONIOENCODING")):
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, TextIOWrapper) and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors=stream.errors)
+
     # A prepared virtual environment can provide tokenizers without a
     # download on the first provider selection. Respect explicit overrides.
     tokenizer_cache = Path(sys.prefix) / "share" / "tiktoken"

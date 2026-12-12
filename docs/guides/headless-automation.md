@@ -4,6 +4,11 @@
 exits. This guide shows safe patterns; the exact output contract is in
 [Headless output and exit codes](../reference/headless-output.md).
 
+On Windows, both Wairu launchers write UTF-8 to pipes and redirected
+output files by default. Set `PYTHONIOENCODING` to use an explicit
+encoding. When capturing Wairu from a Python script, use
+`encoding="utf-8"` to read the default output.
+
 ## Pick a tool policy first
 
 Nobody is present to approve tools, so `--permission-mode` decides gated tools:
