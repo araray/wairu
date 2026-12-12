@@ -4380,15 +4380,16 @@ class REPLSession:
 
     def _darwin_tool_allow(self, manager, *, admitted_tools=frozenset()):
         from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL
+        from wairu.plugins.patch_files import PATCH_FILES
         from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL
 
         allowed = getattr(self._active_persona, "tool_allow", None)
         registry = getattr(manager, "_tool_manager", None)
         unavailable = {COUNCIL_CONSULT_TOOL, "agent_swarm", DIALOGUE_LOOKUP_TOOL} - admitted_tools
-        if getattr(self._ui, "requires_recorded_darwin", False) is True:
-            from wairu.plugins.patch_files import PATCH_FILES
-
-            if PATCH_FILES not in admitted_tools:
+        if PATCH_FILES not in admitted_tools:
+            editor = getattr(self._ui, "requires_recorded_darwin", False) is True
+            plugins = self._plugin_registry.get_all_tools() if self._plugin_registry is not None else ()
+            if editor or not any(tool.name == PATCH_FILES for tool in plugins):
                 unavailable.add(PATCH_FILES)
         if unavailable and callable(names := getattr(registry, "get_tool_names", None)):
             loaded = names()
@@ -4449,7 +4450,7 @@ class REPLSession:
 
         native_edit = local_edit(tool_def)
         editor = getattr(self._ui, "requires_recorded_darwin", False) is True
-        batch = bound_patch(tool_def) if editor and tool_def.name == PATCH_FILES else None
+        batch = bound_patch(tool_def) if tool_def.name == PATCH_FILES else None
         if editor and (tool_def.name in MUTATING_FILE_TOOLS or tool_def.name == PATCH_FILES) and not (native_edit or batch):
             raise PermissionError("Use a native file tool for the recorded Darwin editor buffer check.")
 

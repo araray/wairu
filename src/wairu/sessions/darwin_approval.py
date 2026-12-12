@@ -328,15 +328,17 @@ class DarwinApprovalRecorder:
         correction = decision.get("path_correction")
         if correction is not None and (kind != "file" or digest != correction["preview"]):
             raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.")
+        patch_images = preview.files if preview is not None and self._recording.workspace_grouped_patches else None
+        share_allowed = not patch_images or (self._safe_approval_evidence is not None
+                                              and self._safe_approval_evidence(arguments, preview.diff))
         shared = (make_shared_review(self._recording.writer, name, arguments, digest, preview, shell_review,
                                      self._shared_review_bytes, coordination_review=coordination_review)
-                  if self._shared_review_bytes is not None else None)
+                  if self._shared_review_bytes is not None and share_allowed else None)
         await self._save({
             "state": state.to_resume_snapshot(**self._limits),
             "pending_approval": {"act": action.model_dump(mode="json"), "preview": digest, "decision": "waiting",
                                  "kind": kind, **({"path_correction": correction} if correction is not None else {}),
-                                 **({"patch_images": preview.files} if preview is not None and preview.files
-                                    and self._recording.headless_grouped_patches else {}),
+                                 **({"patch_images": patch_images} if patch_images else {}),
                                  **({"shared_review": shared} if shared is not None else {})},
             **({"darwin_review_trace": trace_call} if trace_call is not None else {}),
             **({"pending_native_decision": None} if self.decision else {}),
@@ -348,7 +350,8 @@ class DarwinApprovalRecorder:
         shared = (self.pending or {}).get("shared_review")
         if shared is None:
             approved = await prompt()
-            if self.pending and (self.pending.get("kind") == "coordination" or self._recording.opening.get("editor_buffer_guard")):
+            if self.pending and (self.pending.get("kind") == "coordination" or self.pending.get("patch_images")
+                                 or self._recording.opening.get("editor_buffer_guard")):
                 await self._save({"pending_approval": {**self.pending, "decision": "approved" if approved else "denied"}})
             return approved
         from wairu.sessions.darwin_stream import DarwinStop

@@ -212,6 +212,8 @@ repl_history_bytes = 8192
 # repl_correct_edit_prefixes = true
 # Resume an approved native file edit in its original iteration on compatible llmcore.
 # repl_observe_file_edits = true
+# Advertise grouped patches in recorded Darwin terminal turns. Defaults to repl_observe_file_edits.
+# repl_grouped_patches = true
 # Advertise revision-pinned patch_files in recorded headless Darwin when its tool policy approves it.
 # Defaults to headless_observe_file_edits. Set false to disable grouped edits on new turns.
 # headless_grouped_patches = true

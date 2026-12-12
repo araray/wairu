@@ -29,7 +29,7 @@ class DarwinEditGate:
         proofs = self.recording.file_edit_receipts
         images = net_native_edits(root, self.paths, (
             ({**image, "path": str(root / image["path"])}, effect_id, image.get("size"))
-            for effect_id, (image, _) in proofs.items()
+            for effect_id, (images, _) in proofs.items() for image in images
         ))
         if (list(images) != self.paths or any(proofs[effect_id][1] != "succeeded"
                                                for _, effect_id, _ in images.values())):

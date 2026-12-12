@@ -218,9 +218,6 @@ async def start_recorded_darwin(
     editor_reader = (
         session._tool_dispatcher.darwin_editor_reader(Path.cwd()) if editor and session._tool_dispatcher else None
     )
-    editor_patch = (
-        session._tool_dispatcher.darwin_editor_patch(Path.cwd()) if editor and session._tool_dispatcher else None
-    )
     if share_reviews:
         limit = cfg.get("repl_shared_approval_bytes", DEFAULT_REVIEW_BYTES)
         if type(limit) is not int or not 1 <= limit <= DEFAULT_REVIEW_BYTES:
@@ -263,6 +260,14 @@ async def start_recorded_darwin(
     if observe_edits and not observes_edits:
         raise ValueError("The installed llmcore cannot continue a recorded file edit at OBSERVE.")
     darwin_config["repl_observe_file_edits"] = observe_edits
+    grouped = cfg.get("repl_grouped_patches", observe_edits)
+    if type(grouped) is not bool or (grouped and not observe_edits):
+        raise ValueError("repl_grouped_patches requires a boolean and repl_observe_file_edits.")
+    patch = (session._tool_dispatcher.darwin_patch(Path.cwd(), editor=editor)
+             if session._tool_dispatcher and (editor or grouped) else None)
+    editor_patch = editor and patch is not None
+    if not editor and patch is not None:
+        darwin_config["repl_grouped_patches"] = True
     radius = cfg.get("repl_diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES)
     if type(radius) is not int or not 0 <= radius <= 20:
         raise ValueError("[wairu.darwin].repl_diagnostic_context_lines must be a whole number from 0 to 20.")
@@ -360,7 +365,7 @@ async def start_recorded_darwin(
             version = INTERACTIVE_DARWIN_RESPONSE_VERSION
         if editor:
             version = DARWIN_EDITOR_READER_VERSION if editor_reader is not None else DARWIN_EDITOR_VERSION
-        if editor_patch is not None or handoff:
+        if editor_patch or handoff:
             if not all(getattr(cycle, capability, False) is True for capability in (
                 "supports_act_resume", "supports_native_decision_resume", "supports_observe_resume",
             )):
@@ -402,7 +407,7 @@ async def start_recorded_darwin(
             **({SHARED_DARWIN_PAUSE: True, "pause_poll_seconds": pause_poll} if shared_pause else {}),
             **({DARWIN_QUESTION_POLICY: question_policy} if question_policy is not None else {}),
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
-            **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch is not None else {}),
+            **({"editor_patch": "handoff" if handoff else "buffer"} if editor_patch else {}),
             **({"editor_handoff": handoff} if handoff else {}),
         }
         if preparing := getattr(session._ui, "darwin_turn_preparing", None):
@@ -577,13 +582,15 @@ async def _drive(session, manager, recording, route, check) -> str:
                 raise ValueError("Reconnect with ACP file-read capability and the recorded editor tool permissions.")
             admitted_tools.add(name)
             tools = (*tools, definition)
-        if opening.get("editor_patch"):
+        if opening.get("editor_patch") or recording.repl_grouped_patches:
+            editor = bool(opening.get("editor_patch"))
+            actual_editor = getattr(session._ui, "requires_recorded_darwin", False) is True
             definition = (
-                session._tool_dispatcher.darwin_editor_patch(recording.writer.workspace)
-                if session._tool_dispatcher else None
+                session._tool_dispatcher.darwin_patch(recording.writer.workspace, editor=editor)
+                if session._tool_dispatcher and editor == actual_editor else None
             )
             if definition is None or not (name := _register_repl_tool(session, manager, definition)):
-                raise ValueError("Reconnect to this Darwin turn with the recorded editor patch permissions.")
+                raise ValueError("Reconnect to this Darwin turn with the original grouped patch permissions and client.")
             admitted_tools.add(name)
             tools = (*tools, definition)
         if lookup := opening.get("dialogue_lookup"):

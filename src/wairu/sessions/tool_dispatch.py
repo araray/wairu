@@ -3247,11 +3247,11 @@ class ToolDispatcher:
             return patch.definition()
         return None
 
-    def _local_patch_binding(self, entries, workspace, *, editor_mode=None):
+    def _local_patch_binding(self, entries, workspace, *, editor_mode=None, recorded_terminal=False):
         from wairu.plugins.builtin.files import FilesPlugin
 
         if (not self._is_tool_allowed(PATCH_FILES) or not self._is_tool_allowed("edit_file")
-                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                or (not recorded_terminal and self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
             return None
         if editor_mode is None and (self.editor_buffer_check is not None or self.editor_handoff is not None):
             return None
@@ -3261,7 +3261,7 @@ class ToolDispatcher:
         files = edit.handler.__self__
         if type(files) is not FilesPlugin or getattr(files, "worker_checkout", None):
             return None
-        return BatchPatch(files, Path(workspace), workspace_only=editor_mode is not None)
+        return BatchPatch(files, Path(workspace), workspace_only=recorded_terminal or editor_mode is not None)
 
     def _editor_patch_mode(self):
         if callable(getattr(self.program_editor, "check_editor_patch", None)):
@@ -3274,14 +3274,14 @@ class ToolDispatcher:
             return mode
         return None
 
-    def darwin_editor_patch(self, workspace):
-        mode = self._editor_patch_mode()
-        if mode not in ("buffer", "handoff"):
+    def darwin_patch(self, workspace, *, editor: bool):
+        mode = self._editor_patch_mode() if editor else None
+        if editor and mode not in ("buffer", "handoff"):
             return None
         entries = self._aggregate_tools(local_only=True)
         if any(tool.name == PATCH_FILES for tool, _ in entries):
             return None
-        if patch := self._local_patch_binding(entries, workspace, editor_mode=mode):
+        if patch := self._local_patch_binding(entries, workspace, editor_mode=mode, recorded_terminal=not editor):
             return patch.definition()
 
     async def undo_last(self):

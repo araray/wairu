@@ -152,7 +152,7 @@ class DarwinRecording:
         self.shell_owner_observations: dict[str, tuple[dict, dict]] = {}
         self.inflight_shell_action: dict | None = None
         self.tool_lineage = DarwinToolLineage()
-        self.file_edit_receipts: dict[str, tuple[dict, str]] = {}
+        self.file_edit_receipts: dict[str, tuple[tuple[dict, ...], str]] = {}
         self.reviewed_shell_commands: dict[str, str] = {}
         self.shared_review_decisions: dict[str, dict] = {}
         self.skipped_post_tool_hooks: dict[int, dict] = {}
@@ -195,6 +195,15 @@ class DarwinRecording:
     def headless_grouped_patches(self) -> bool:
         return (self.writer.category == DARWIN_RECORDING
                 and self.opening.get("darwin_config", {}).get("headless_grouped_patches") is True)
+
+    @property
+    def repl_grouped_patches(self) -> bool:
+        return (self.writer.category == INTERACTIVE_DARWIN_RECORDING
+                and self.opening.get("darwin_config", {}).get("repl_grouped_patches") is True)
+
+    @property
+    def workspace_grouped_patches(self) -> bool:
+        return self.headless_grouped_patches or self.repl_grouped_patches
 
     @property
     def pins_headless_stream_requests(self) -> bool:
@@ -276,6 +285,11 @@ class DarwinRecording:
                 grouped = config["headless_grouped_patches"]
                 if interactive or type(grouped) is not bool or (grouped and config.get("headless_observe_file_edits") is not True):
                     raise ValueError("Invalid recorded headless Darwin grouped patch policy.")
+            if "repl_grouped_patches" in config and (
+                not interactive or body.get("editor_buffer_guard") or config["repl_grouped_patches"] is not True
+                or config.get("repl_observe_file_edits") is not True
+            ):
+                raise ValueError("Invalid recorded terminal Darwin grouped patch policy.")
             if version != body["version"]:
                 from wairu.sessions.required_check import valid_check_command
 
@@ -420,7 +434,7 @@ class DarwinRecording:
                 if "darwin_effect" in body:
                     self.inflight_shell_action = self._shell_action_at_dispatch(body.get("darwin_effect"))
                 if effect := body.get("darwin_effect"):
-                    if self.headless_grouped_patches and effect.get("patch_files") and effect["state"] == "started":
+                    if self.workspace_grouped_patches and effect.get("patch_files") and effect["state"] == "started":
                         self._require_grouped_patch_review(effect, body)
                     self._project_effect(effect, recovered=False)
                     self._project_shell_exit(effect, sequence)
@@ -512,7 +526,8 @@ class DarwinRecording:
         act = approval.get("act", {})
         action = act.get("action", {})
         patch = effect["patch_files"]
-        if (approval.get("kind") != "file" or approval.get("decision") != "waiting"
+        decision = "approved" if self.repl_grouped_patches else "waiting"
+        if (approval.get("kind") != "file" or approval.get("decision") != decision
                 or approval.get("invalidated") or effect.get("tool") != PATCH_FILES
                 or act.get("session_id") != self.session_id or action.get("name") != PATCH_FILES
                 or not isinstance(action.get("arguments"), dict)
@@ -520,7 +535,7 @@ class DarwinRecording:
                 or not valid_patch_proof(patch) or patch["token"] != effect["id"]
                 or patch["files"] != approval.get("patch_images")
                 or effect.get("signature") != contract_digest({"tool": PATCH_FILES, "arguments": action["arguments"]})):
-            raise ValueError("The grouped dispatch does not match its recorded headless review.")
+            raise ValueError("The grouped dispatch does not match its recorded workspace review.")
 
     def _project_effect(self, effect: dict, *, recovered: bool) -> None:
         if effect.get("patch_files") and self.writer.category == DARWIN_RECORDING and not self.headless_grouped_patches:
@@ -535,7 +550,15 @@ class DarwinRecording:
                 self.reviewed_shell_commands[effect["id"]] = contract_digest({"command": command})
         if ((image := effect.get("file_edit")) and effect["state"] in ("succeeded", "failed")
                 and effect.get("evidence", {}).get("revision") == image["after"]):
-            self.file_edit_receipts[effect["id"]] = (image, effect["state"])
+            self.file_edit_receipts[effect["id"]] = ((image,), effect["state"])
+        elif self.repl_grouped_patches and effect.get("patch_files"):
+            from wairu.sessions.darwin_effects import confirmed_grouped_patch
+
+            if confirmed_grouped_patch(effect):
+                images = tuple(image for image, state in zip(effect["patch_files"]["files"],
+                               effect["evidence"]["patch_states"], strict=True) if state == "after")
+                if images:
+                    self.file_edit_receipts[effect["id"]] = (images, "succeeded")
         self.native_effects[effect["id"]] = {
             **{key: effect[key] for key in ("id", "tool", "state")},
             **({"council_id": council["child"]} if (council := effect.get("private_council")) else {}),
@@ -774,7 +797,7 @@ class DarwinRecording:
         if receipt is None or receipt["tool"] != name:
             return None
         confirmed = self.shell_exits if name == "run_command" else self.file_edit_receipts
-        if receipt["id"] not in confirmed and not (self.headless_grouped_patches and confirmed_grouped_patch(receipt)):
+        if receipt["id"] not in confirmed and not (self.workspace_grouped_patches and confirmed_grouped_patch(receipt)):
             return None
         if receipt["state"] not in {"succeeded", "failed"}:
             return None

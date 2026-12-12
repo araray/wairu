@@ -1764,6 +1764,176 @@ main()
         assert not provider.failures
 
 
+@pytest.mark.parametrize("boundary", ["partial", "stale", "denied", "local"])
+def test_avui_recorded_darwin_reviews_and_recovers_grouped_edits(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+    from wairu.plugins.text_edits import byte_revision
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    first, second = (workspace / name for name in ("first.txt", "second.txt"))
+    for target in (first, second):
+        target.write_text("BEFORE\n")
+    note = "OWNER NOTE\n" if boundary == "stale" else ""
+    ready = "READY\n"
+    marker, verified, socket_path = (tmp_path / name for name in ("cut", "verified", "host.sock"))
+    verifier = tmp_path / "verify.py"
+    verifier.write_text("from pathlib import Path\nassert Path('first.txt').read_text() == 'READY\\n'\n"
+                        f"assert Path('second.txt').read_text() == {ready + note!r}\n"
+                        f"with Path({str(verified)!r}).open('a') as log: print('pass', file=log)\n")
+    provider = Script()
+    calls = []
+    completed = b"Verified native edits to first.txt, second.txt."
+    denied = b"The grouped review was denied."
+
+    def edit(call, targets):
+        calls.append(call)
+        return call, "patch_files", {"files": [{
+            "path": target.name, "expected_revision": byte_revision(target.read_bytes()),
+            "edits": [{"old": "BEFORE", "new": "READY"}],
+        } for target in targets]}
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            assert not calls
+            return "1. Update both reviewed files together.\n2. Deliver their verified revisions."
+        if not calls:
+            if "patch_files" not in {item["function"]["name"] for item in body.get("tools", ())}:
+                return "Final Answer: The grouped writer is missing."
+            return edit("original-group", (first, second))
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.4"
+        if boundary == "denied":
+            assert "denied" in messages.lower()
+            return "Final Answer: The grouped review was denied."
+        if calls == ["original-group"]:
+            evidence = "stale_target" if boundary == "stale" else "saved_patch_files"
+            assert evidence in messages
+            calls.append("read-current")
+            return "read-current", "read_file_lines", {"path": second.name, "offset": 1, "limit": 2}
+        assert calls == ["original-group", "read-current"] and byte_revision(second.read_bytes()) in messages
+        return edit("replacement-group", (first, second) if boundary == "stale" else (second,))
+
+    provider.answer = answer
+    cut_launcher = [sys.executable, "-B", "-c", f"""
+from pathlib import Path
+import time
+from wairu.cli.main import main
+from wairu.plugins.patch_files import _Target
+
+install = _Target.install
+def install_one(self, *args, **options):
+    install(self, *args, **options)
+    if self.path.name == {'first.txt' if boundary == 'partial' else 'second.txt'!r}:
+        Path({str(marker)!r}).touch()
+        time.sleep(120)
+_Target.install = install_one
+main()
+"""]
+
+    def wait_for_cut(peer):
+        while not marker.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+            time.sleep(0.025)
+        assert marker.is_file() and peer.process.poll() is None
+        peer.kill()
+
+    async def socket_ready(host):
+        async with ready_socket(host, socket_path, workspace):
+            pass
+
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
+            monkeypatch.setenv(key, env[key])
+        shared = boundary != "local"
+        profile.write_text(profile.read_text() + "repl_record_turns = true\n"
+                           + f"repl_share_approvals = {str(shared).lower()}\n"
+                           + ('repl_finish_on_verified_edits = ["first.txt", "second.txt"]\n' if boundary != "denied" else ""))
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "grouped-review"]
+        original = [*(cut_launcher if boundary == "local" else [str(entry)]), *options]
+        if boundary != "denied":
+            original.extend(("--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py"))
+        with Peer(original, env, workspace, 60, tmp_path / "original.log", screen=True) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Update both files and verify the result.\r")
+            assert peer.terminal(b"/allow 1", b"The grouped writer is missing.") == b"/allow 1"
+            peer.visible("first.txt", "second.txt", "+READY")
+            status = _recorded_darwin_status(workspace, env, profile)
+            turn = status["turn_id"]
+            assert status["pending_approval"] == {"tool": "patch_files", "decision": "waiting"}
+            if boundary == "local":
+                peer.send(b"/allow 1\r")
+                wait_for_cut(peer)
+            else:
+                peer.kill()
+        if shared:
+            with local_host(workspace, env["HOME"], socket_path, command=(str(entry), "host")) as host:
+                asyncio.run(socket_ready(host))
+                command = ("turn", "review", turn, "--socket", str(socket_path))
+                view = json.loads(invoke(workspace, env, profile, *command).stdout)["review"]
+                assert view["decision"] == "waiting" and [file["path"] for file in view["files"]] == [first.name, second.name]
+                assert view["diff"].count("+READY") == 2
+                review_id = view["review_id"]
+                decision = invoke(workspace, env, profile, *command, "--deny" if boundary == "denied" else "--approve", review_id)
+                assert decision.returncode == 0, decision.stderr
+                assert json.loads(decision.stdout)["approved"] == (boundary != "denied")
+        if boundary == "partial":
+            with Peer([*cut_launcher, *options], env, workspace, 60, tmp_path / "partial.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                wait_for_cut(peer)
+            assert first.read_text() == "READY\n" and second.read_text() == "BEFORE\n"
+        if boundary == "stale":
+            second.write_text("BEFORE\n" + note)
+        if boundary == "local":
+            profile.write_text(profile.read_text() + "repl_grouped_patches = false\n")
+        first_mtime = first.stat().st_mtime_ns
+        assert len(provider.requests) == 2 and not verified.exists()
+        with Peer([str(entry), *options], env, workspace, 70, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/resume-turn\r")
+            if boundary == "denied":
+                assert peer.terminal(b"/allow 1", denied) == denied
+            else:
+                peer.terminal(b"/allow 1")
+                if boundary in {"partial", "stale"}:
+                    assert calls == ["original-group", "read-current", "replacement-group"]
+                    assert not verified.exists()
+                    peer.send(b"/allow 1\r")
+                    peer.terminal(b"/allow 2")
+                peer.terminal(b"verify.py")
+                attempts = len(provider.requests)
+                peer.send(b"/allow 2\r" if boundary in {"partial", "stale"} else b"/allow 1\r")
+                peer.terminal(completed)
+                assert len(provider.requests) == attempts
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert not provider.failures, provider.failures
+        final = _recorded_darwin_status(workspace, env, profile)
+        assert final["state"] == "completed"
+        assert final["native_effects_count"] == {"partial": 2, "stale": 1, "denied": 0, "local": 1}[boundary]
+        if boundary == "denied":
+            assert first.read_text() == second.read_text() == "BEFORE\n"
+            assert not verified.exists()
+        else:
+            assert verified.read_text() == "pass\n" and final["required_check"]["status"] == "passed"
+            assert first.read_text() == "READY\n" and second.read_text() == "READY\n" + note
+        if boundary in {"local", "partial"}:
+            assert first.stat().st_mtime_ns == first_mtime
+        if boundary == "stale":
+            assert final["last_stale_file_review"]["previous_decision"] == "approved"
+
+
 @pytest.mark.parametrize("cut_listener", [False, True], ids=["live", "lost-decision-reply"])
 def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_listener):
     pytest.importorskip("avui")

@@ -18,6 +18,14 @@ def make_shared_review(writer, name, arguments, digest, preview, shell_review, l
         detail = {"coordination": coordination_review}
     elif shell_review is not None:
         detail = {"shell": shell_review}
+    elif preview is not None and preview.files and not preview.error:
+        files = []
+        for image in preview.files:
+            if any(not Path(image[key]).is_relative_to(writer.workspace) for key in ("path", "move_to") if key in image):
+                return None
+            files.append({**image, **{key: Path(image[key]).relative_to(writer.workspace).as_posix()
+                                     for key in ("path", "move_to") if key in image}})
+        detail = {"files": files, "diff": preview.diff}
     elif preview is not None and not preview.error:
         target = Path(preview.path)
         if not target.is_relative_to(writer.workspace):

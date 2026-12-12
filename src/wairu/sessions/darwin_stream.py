@@ -1617,7 +1617,7 @@ def build_darwin_tool_handler(
                 shell_approval = approvals.saved_action()
             closes_approval = approvals is not None and approvals.pending is not None
             link = current_darwin_tool_link(effects.turn_id) if closes_approval and effects.turn_id else None
-            file_post_hook = local_post_hook if file_approval is not None and records_headless_edit else None
+            file_post_hook = local_post_hook if file_approval is not None and (records_headless_edit or grouped_patch) else None
             receipt = await effects.begin(
                 name, arguments, None if editor_offer is not None or (tool_hooks and hook_checkpoint is None) else preview,
                 **({"closes_approval": True} if closes_approval else {}),

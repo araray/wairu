@@ -404,12 +404,12 @@ async def run_headless_darwin_turn(
                     compiler_resolver = workspace_read_resolver(reader)
         grouped_patch = None
         editor_group = recording.opening.get("editor_patch")
-        if editor_group or recording.headless_grouped_patches:
+        if editor_group or recording.workspace_grouped_patches:
             grouped_patch = next((bound_patch(tool) for tool in tools if tool.name == PATCH_FILES), None)
             if grouped_patch is not None and (not grouped_patch.workspace_only or not supports_observe_resume
                     or (persona_tool_allow is not None and PATCH_FILES not in persona_tool_allow)):
                 raise DarwinUnavailable("The recorded Darwin grouped patch requires its original workspace tool.")
-            if editor_group and grouped_patch is None:
+            if (editor_group or recording.repl_grouped_patches) and grouped_patch is None:
                 raise DarwinUnavailable("The recorded Darwin grouped patch requires its original editor tool.")
         effects = DarwinEffectCheckpoint(
             recording, Path(recording.writer.workspace), session_id,
@@ -490,7 +490,7 @@ async def run_headless_darwin_turn(
         if "darwin_effect" in earlier:
             recovered = await effects.restore(earlier)
             initial_context = "\n\n".join(filter(None, (initial_context, recovered)))
-            if policy_file_review and recording.extra.get(DUE_LOCAL_POST_HOOK):
+            if (policy_file_review or recording.repl_grouped_patches) and recording.extra.get(DUE_LOCAL_POST_HOOK):
                 recording.check_resume_boundary()
         if guidance := recording.skipped_hook_guidance():
             initial_context = "\n\n".join(filter(None, (initial_context, guidance)))
@@ -772,7 +772,8 @@ async def run_headless_darwin_turn(
                         evidence = {"exit_code": shell_exit["exit_code"], "timed_out": shell_exit["timed_out"]}
                     executed.append({"name": "run_command", "approved": True, "ok": not observe_resume.result.is_error,
                                      "effect": effect, "recovered": True, **evidence})
-            if policy_file_review and observe_resume is not None and (pending_edit := recording.extra.get(FILE_OBSERVATION)):
+            if (observe_resume is not None and (pending_edit := recording.extra.get(FILE_OBSERVATION))
+                    and (policy_file_review or (recording.repl_grouped_patches and observe_resume.action.name == PATCH_FILES))):
                 if not any(call.get("effect") == pending_edit["effect"] for call in executed):
                     executed.append({"name": observe_resume.action.name, "approved": True,
                                      "ok": not observe_resume.result.is_error,
