@@ -64,7 +64,7 @@ class DarwinWatch:
             return [{"type": "darwin.approval", "tool": _tool_name(approval["act"]["action"]["name"]),
                      "state": approval["decision"], **lineage.coordinates(lineage.pending_review)}]
         if event["kind"] == DARWIN_HOOK_SKIPPED:
-            skipped = recording.skipped_coordination_hooks[body["reviewed_at"]]
+            skipped = recording.skipped_post_tool_hooks[body["reviewed_at"]]
             return [{"type": "darwin.hook_skipped", **{key: skipped[key] for key in (
                 "tool", "phase", "effect", "state", "outcome", "reviewed_at",
             )}}]

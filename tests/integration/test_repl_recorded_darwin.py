@@ -835,7 +835,7 @@ main()
             "darwin.hook_started", "darwin.hook_skipped" if skipping else "darwin.hook_settled",
         ]
     if skipping:
-        [skipped] = parent.skipped_coordination_hooks.values()
+        [skipped] = parent.skipped_post_tool_hooks.values()
         assert skipped["effect"] == effect["invocation"] and skipped["reviewed_at"] == reviewed_at
         assert parent.status()["last_skipped_post_tool_hook"] == skipped
         [frame] = [event for event in events if event["type"] == "darwin.hook_skipped"]
@@ -965,7 +965,7 @@ main()
 
 
 @pytest.mark.parametrize("boundary", [
-    "post-image", "observe-edit", "observe-settled-edit", "observe-after-post-hook",
+    "post-image", "observe-edit", "observe-settled-edit", "observe-after-post-hook", "observe-skip-post-hook",
     "observe-corrected-edit", "observe-write-file", "observe-partial-edit", "changed-after-write", "pre-tool-hook",
 ])
 def test_avui_recovers_a_darwin_patch_after_the_write_before_receipt(tmp_path, monkeypatch, boundary):
@@ -984,9 +984,11 @@ def test_avui_recovers_a_darwin_patch_after_the_write_before_receipt(tmp_path, m
     file.write_text("BEFORE\n")
     observe_edit = boundary.startswith("observe-")
     corrected = boundary == "observe-corrected-edit"
+    skip_hook = boundary == "observe-skip-post-hook"
+    post_hook = skip_hook or boundary == "observe-after-post-hook"
     partial_edit = boundary == "observe-partial-edit"
     native_tool = "edit_file" if partial_edit else "write_file" if boundary == "observe-write-file" else "patch_file"
-    native_settled = boundary in {"observe-settled-edit", "observe-after-post-hook", "observe-partial-edit"}
+    native_settled = post_hook or boundary in {"observe-settled-edit", "observe-partial-edit"}
     barrier = tmp_path / "native-write"
     ledger = tmp_path / "checks"
     guard_ledger = tmp_path / "pre-tool"
@@ -1021,6 +1023,8 @@ checkpoint = DarwinRecording.checkpoint
 boundary = {boundary!r}
 tool = {native_tool!r}
 settled = {native_settled!r}
+post_hook = {post_hook!r}
+skip_hook = {skip_hook!r}
 
 async def stop_after_write(self, receipt, result):
     native_edit = receipt["tool"] == tool and result["success"]
@@ -1028,16 +1032,19 @@ async def stop_after_write(self, receipt, result):
         Path({str(barrier)!r}).touch()
         await asyncio.sleep(40)
     await settle(self, receipt, result)
-    if native_edit and settled and boundary != "observe-after-post-hook":
+    if native_edit and settled and not post_hook:
         Path({str(barrier)!r}).touch()
         await asyncio.sleep(40)
 
 async def stop_after_post_hook(self, *, extra, **kwargs):
     hook = self.extra.get("pending_tool_hook") or {{}}
+    settling_edit = (post_hook and hook == {{"phase": "post_tool", "tool": "patch_file"}}
+                     and "pending_tool_hook" in extra and extra["pending_tool_hook"] is None)
+    if settling_edit and skip_hook:
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(40)
     await checkpoint(self, extra=extra, **kwargs)
-    if (boundary == "observe-after-post-hook" and hook.get("phase") == "post_tool"
-            and hook.get("tool") == "patch_file" and "pending_tool_hook" in extra
-            and extra["pending_tool_hook"] is None):
+    if settling_edit and not skip_hook:
         Path({str(barrier)!r}).touch()
         await asyncio.sleep(40)
 
@@ -1074,6 +1081,8 @@ main()
             return "approved-edit", native_tool, arguments
         if observe_edit:
             assert "saved_file_edit" in messages and "candidate.txt" in messages
+            if skip_hook:
+                assert "skipped an interrupted local post-tool hook" in messages
             if corrected:
                 assert "edit_path_resolution" in messages and "checkout/candidate.txt" in messages
             proposals.append("answer")
@@ -1090,6 +1099,8 @@ main()
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         observation = "false" if boundary == "post-image" else "true"
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
@@ -1098,7 +1109,7 @@ main()
                            + "\n[wairu.hooks]\nrequire_pre_tool = true\n"
                            + "pre_tool = " + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
                            + (f"post_tool = {json.dumps([sys.executable, '-B', str(post)])}\n"
-                              if boundary == "observe-after-post-hook" else "")
+                              if post_hook else "")
                            + "\n[wairu.project]\nscoped_instructions = true\n")
         traces = tmp_path / "traces"
         options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "edit-recovery",
@@ -1127,13 +1138,17 @@ main()
         assert status["state"] == "open" and status["iterations"] == 1
         if boundary == "pre-tool-hook":
             assert status["pending_tool_hook"] == {"phase": "pre_tool", "tool": "patch_file"}
-            assert status["effect"] is None
+            assert status["effect"] is None and "skippable_post_tool_hook" not in status
         else:
             assert status["effect"]["tool"] == native_tool
             expected_state = ("failed" if partial_edit else "succeeded") if native_settled else "started"
             assert status["effect"]["state"] == expected_state
             effect_id = status["effect"]["id"]
-            if observe_edit or boundary == "changed-after-write":
+            if skip_hook:
+                assert status["skippable_post_tool_hook"] == {
+                    "effect": effect_id, "tool": native_tool, "phase": "post_tool",
+                }
+            elif observe_edit or boundary == "changed-after-write":
                 assert status["pending_file_observation"] == {"effect": effect_id, "tool": native_tool, "iteration": 2}
 
         instructions.write_text("NEW_SCOPE_AFTER_RESTART\n")
@@ -1150,13 +1165,21 @@ main()
                 peer.terminal(b"The pre_tool hook for patch_file")
             else:
                 peer.terminal(f"Last native effect {native_tool}".encode())
-                peer.terminal(b"/resume-turn")
+                if skip_hook:
+                    peer.terminal(b"/recovery skip-hook")
+                else:
+                    peer.terminal(b"/resume-turn")
             peer.send(b"/resume-turn\r")
             if boundary in {"changed-after-write", "pre-tool-hook"}:
                 peer.terminal(b"Darwin's pre_tool hook for patch_file" if boundary == "pre-tool-hook"
                               else b"has an unknown outcome")
                 assert len(provider.requests) == before and not ledger.exists()
             else:
+                if skip_hook:
+                    peer.terminal(b"Darwin's post_tool hook for patch_file has an unknown outcome")
+                    assert len(provider.requests) == before and not ledger.exists()
+                    cursor = f"{turn[:8]}/{status['through_seq']}"
+                    peer.send(f"/recovery skip-hook {cursor} --resume\r".encode())
                 # The only approval after recovery is the saved terminal verifier.
                 peer.terminal(b"/allow 1")
                 assert file.read_text() == "AFTER\n" and not ledger.exists()
@@ -1176,6 +1199,9 @@ main()
             assert guard_ledger.read_text().splitlines() == ["read_file_lines", "patch_file"]
             return
         assert status["state"] == "completed" and status["required_check"]["status"] == "passed"
+        if skip_hook:
+            assert status["last_skipped_post_tool_hook"]["effect"] == effect_id
+            assert status["last_skipped_post_tool_hook"]["outcome"] == "unknown"
         assert status["usage"]["model_attempts"] == len(provider.requests)
         assert not provider.failures
         assert proposals == (["read", "edit", "answer"] if observe_edit else ["read", "edit", "duplicate", "answer"])
@@ -1207,7 +1233,7 @@ main()
             assert recorded["effect"] == effect_id and recorded["iteration"] == 2 and recorded["tool"] == native_tool
     assert ledger.read_text().splitlines() == ["verified"]
     assert guard_ledger.read_text().splitlines() == ["read_file_lines", native_tool, "run_command"]
-    if boundary == "observe-after-post-hook":
+    if post_hook:
         assert post_ledger.read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     captures = [inspect_trace(path) for path in traces.glob("*.jsonl")]
     assert len(captures) == 2 and all(report["turn_id"] == turn for report in captures)
@@ -1913,7 +1939,7 @@ main()
     "provider-response", "waiting", "operator-waiting", "companion-waiting", "denied",
     "directory-changed", "admitted", "operator-admitted", "companion-admitted",
     "settled", "settled-success", "filtered-exit",
-    "settled-post-hook", "settled-compiler", "live-compiler", "settled-compiler-tail",
+    "settled-post-hook", "skip-post-hook", "settled-compiler", "live-compiler", "settled-compiler-tail",
 ])
 def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
@@ -1926,6 +1952,8 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     companion_pause = boundary.startswith("companion-")
     operator_stop = companion_pause or boundary.startswith("operator-")
     boundary = boundary.removeprefix("operator-").removeprefix("companion-")
+    skip_hook = boundary == "skip-post-hook"
+    post_hook = skip_hook or boundary == "settled-post-hook"
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     barrier, ledger, guard_log = (tmp_path / name for name in ("cut", "runs", "guards"))
@@ -1995,7 +2023,7 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
         "settled-compiler-tail": 'bool(extra.get("pending_shell_observation"))',
     }.get(boundary)
     first = [str(entry)]
-    if condition:
+    if condition or skip_hook:
         first = [sys.executable, "-c", f"""
 import asyncio
 from pathlib import Path
@@ -2003,8 +2031,12 @@ from wairu.cli.main import main
 from wairu.sessions.darwin_recording import DarwinRecording
 checkpoint = DarwinRecording.checkpoint
 async def pause(self, *, extra, **kwargs):
+    if ({skip_hook!r} and self.extra.get("pending_tool_hook") == {{"phase": "post_tool", "tool": "run_command"}}
+            and "pending_tool_hook" in extra and extra["pending_tool_hook"] is None):
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(35)
     await checkpoint(self, extra=extra, **kwargs)
-    if {condition}:
+    if {condition or False}:
         Path({str(barrier)!r}).touch()
         await asyncio.sleep(35)
 DarwinRecording.checkpoint = pause
@@ -2013,7 +2045,7 @@ main()
     provider = Script()
     proposals = []
     phases = []
-    saved_exit = boundary in {
+    saved_exit = skip_hook or boundary in {
         "settled", "settled-success", "filtered-exit", "settled-post-hook", "settled-compiler", "settled-compiler-tail",
     }
 
@@ -2054,6 +2086,8 @@ main()
             assert "outside page" not in messages
             return "Final Answer: Shell turn settled."
         if saved_exit:
+            if skip_hook:
+                assert "skipped an interrupted local post-tool hook" in messages
             if boundary != "settled" or proposals == ["native"]:
                 assert_saved_feedback(messages)
             if boundary == "settled" and proposals == ["native"]:
@@ -2076,7 +2110,7 @@ main()
                            + "\n[wairu.hooks]\npre_tool = "
                            + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
                            + (f"post_tool = {json.dumps([sys.executable, '-B', str(post)])}\n"
-                              if boundary == "settled-post-hook" else ""))
+                              if post_hook else ""))
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "shell-recovery"]
         if traced_review:
@@ -2092,10 +2126,15 @@ main()
                     peer.send(b"/allow 1\r")
                 elif boundary == "denied":
                     peer.send(b"/deny 1\r")
-            if condition or boundary == "admitted":
+            if condition or skip_hook or boundary == "admitted":
                 while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                     time.sleep(0.025)
                 assert barrier.is_file()
+            if skip_hook:
+                live = _recorded_darwin_status(workspace, env, profile)
+                blocked = invoke(workspace, env, profile, "turn", "skip-hook", live["turn_id"],
+                                 "--at", str(live["through_seq"]))
+                assert blocked.returncode != 0 and "coordinator owns" in blocked.stderr
             if traced_review:
                 from wairu.sessions.darwin_recording import latest_interactive_darwin
 
@@ -2157,6 +2196,20 @@ main()
         if boundary == "directory-changed":
             workspace.rename(tmp_path / "prior-checkout")
             workspace.mkdir()
+        if skip_hook:
+            status = _recorded_darwin_status(workspace, env, profile)
+            assert status["skippable_post_tool_hook"] == {
+                "effect": status["effect"]["id"], "tool": "run_command", "phase": "post_tool",
+            }
+            args = ["turn", "skip-hook", status["turn_id"], "--at"]
+            refused = invoke(workspace, env, profile, *args, str(status["through_seq"] - 1))
+            assert refused.returncode != 0
+            saved = invoke(workspace, env, profile, *args, str(status["through_seq"]))
+            assert saved.returncode == 0, saved.stdout + saved.stderr
+            assert json.loads(saved.stdout)["outcome"] == "unknown"
+            repeated = invoke(workspace, env, profile, *args, str(status["through_seq"]))
+            assert json.loads(repeated.stdout) == json.loads(saved.stdout)
+            assert len(provider.requests) == before
         with Peer([str(entry), *options], env, workspace, timeout, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
@@ -2259,7 +2312,7 @@ main()
     if compiler:
         assert proposals == ["native", "read"]
         assert phases.count("reflect") == 1
-    if boundary == "settled-post-hook":
+    if post_hook:
         assert post_log.read_text().splitlines() == ["post"]
     if boundary in ("provider-response", "waiting", "admitted") or saved_exit:
         assert ledger.read_text().splitlines() == [str(workspace)]

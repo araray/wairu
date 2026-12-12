@@ -1676,22 +1676,27 @@ def build_darwin_tool_handler(
         try:
             payload = {**result, "success": ok}
             if hook_checkpoint is not None and has_post_hook:
+                from wairu.sessions.darwin_effects import LOCAL_POST_HOOK
+
+                local_observation = {}
                 settlement = None
+                started_fields = None
                 settled_fields = None
                 if shell_approval is not None:
-                    def settlement(_):
-                        return effects.observed_shell_fields(receipt, shell_approval)
+                    local_observation = effects.observed_shell_fields(receipt, shell_approval)
                 elif file_approval is not None:
-                    def settlement(_):
-                        return effects.observed_file_fields(receipt, file_approval)
+                    local_observation = effects.observed_file_fields(receipt, file_approval)
                 elif coordination_post_hook is not None:
                     settled_fields = {"pending_coordination_post_hook": None}
                 elif coordination_action is not None:
                     def settlement(_):
                         return effects.observed_coordination_fields(receipt, coordination_action, result)
+                if local_observation:
+                    started_fields = {LOCAL_POST_HOOK: local_observation}
+                    settled_fields = {**local_observation, LOCAL_POST_HOOK: None}
                 post_tool = await hook_checkpoint.run_tool_hook(
                     "post_tool", name, observe_post_tool_hook, runner, name, risk, payload,
-                    settlement=settlement, settled_fields=settled_fields,
+                    settlement=settlement, started_fields=started_fields, settled_fields=settled_fields,
                 )
             else:
                 post_tool = await observe_post_tool_hook(runner, name, risk, payload)

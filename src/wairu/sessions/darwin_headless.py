@@ -310,7 +310,6 @@ async def run_headless_darwin_turn(
         )
         from wairu.sessions.darwin_recording import (
             DARWIN_COORDINATION_OBSERVATION_VERSION,
-            SKIPPED_COORDINATION_HOOK_GUIDANCE,
             snapshot_limits,
         )
         from wairu.sessions.darwin_stream import darwin_tool_metadata
@@ -437,8 +436,8 @@ async def run_headless_darwin_turn(
         if "darwin_effect" in earlier:
             recovered = await effects.restore(earlier)
             initial_context = "\n\n".join(filter(None, (initial_context, recovered)))
-        if recording.skipped_coordination_hooks:
-            initial_context = "\n\n".join(filter(None, (initial_context, SKIPPED_COORDINATION_HOOK_GUIDANCE)))
+        if guidance := recording.skipped_hook_guidance():
+            initial_context = "\n\n".join(filter(None, (initial_context, guidance)))
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
         if earlier.get(READ_OBSERVATION) is not None:
             eligible_readers = {

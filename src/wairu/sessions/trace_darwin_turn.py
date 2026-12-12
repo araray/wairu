@@ -58,7 +58,7 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
             "outcome": "failed" if exit_receipt["exit_code"] or exit_receipt["timed_out"] else "succeeded",
             "shell_exit": exit_receipt, "recovered": effect["recovered"], **lineage,
         })
-    for skipped in recording.skipped_coordination_hooks.values():
+    for skipped in recording.skipped_post_tool_hooks.values():
         lineage = recording.tool_lineage.coordinates(recording.tool_lineage.effects.get(skipped["effect"]))
         events.append({"kind": DARWIN_HOOK_SKIPPED, **skipped, **lineage})
     events.extend({"kind": DARWIN_OPERATOR_INTERRUPTED, "sequence": sequence} for sequence in recording.operator_interrupts)

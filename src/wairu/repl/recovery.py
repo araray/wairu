@@ -531,7 +531,7 @@ class TurnRecovery:
                 raise ValueError("Use /recovery skip-hook CURSOR [--resume] from the recorded turn report.")
             if turn is None or cursor[1] != turn.writer.id[:8]:
                 raise ValueError("Recorded turn changed. Refresh /recovery before skipping the hook.")
-            result = await turn.skip_coordination_hook(int(cursor[2]))
+            result = await turn.skip_post_tool_hook(int(cursor[2]))
             notice = f"Skipped the interrupted post-tool hook for {result['tool']}. Its outcome remains unknown."
             if len(fields) == 3:
                 self._session._recorded_notice(notice)

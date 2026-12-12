@@ -35,9 +35,14 @@ _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
 DARWIN_OPERATOR_INTERRUPTED = "darwin.operator_interrupted"
-SKIPPED_COORDINATION_HOOK_GUIDANCE = (
+_COORDINATION_CHILD_IDS = {"agent_council": "council_id", "agent_swarm": "swarm_id"}
+_SKIPPED_COORDINATION_HOOK_GUIDANCE = (
     "The operator skipped an interrupted coordination post-tool hook. Its outcome remains unknown. "
     "Continue from the saved child result and check any work that depends on the hook."
+)
+_SKIPPED_LOCAL_HOOK_GUIDANCE = (
+    "The operator skipped an interrupted local post-tool hook. Its outcome remains unknown. "
+    "Continue from the saved tool result and check any work that depends on the hook."
 )
 
 
@@ -125,7 +130,7 @@ class DarwinRecording:
         self.file_edit_receipts: dict[str, tuple[dict, str]] = {}
         self.reviewed_shell_commands: dict[str, str] = {}
         self.shared_review_decisions: dict[str, dict] = {}
-        self.skipped_coordination_hooks: dict[int, dict] = {}
+        self.skipped_post_tool_hooks: dict[int, dict] = {}
         self.operator_interrupts: list[int] = []
         self.paused: dict | None = None
         self.pause_events: dict[int, str] = {}
@@ -359,14 +364,14 @@ class DarwinRecording:
                 self.extra["pending_approval"] = {**pending, "decision": "approved" if body["approved"] else "denied"}
                 self.shared_review_decisions[review_id] = {"turn_id": self.writer.id, "sequence": sequence, **body}
             elif kind == DARWIN_HOOK_SKIPPED:
-                target = self.coordination_hook_to_skip
-                if target is None or body != {**target, "reviewed_at": sequence - 1}:
+                recovery = self._post_tool_hook_recovery()
+                if recovery is None or body != {**recovery[0], "reviewed_at": sequence - 1}:
                     raise ValueError("The Darwin hook skip does not match its interrupted invocation.")
-                self.skipped_coordination_hooks[body["reviewed_at"]] = {
+                self.skipped_post_tool_hooks[body["reviewed_at"]] = {
                     **body, "turn_id": self.writer.id, "sequence": sequence,
                     "state": "skipped", "outcome": "unknown",
                 }
-                self.extra.update(pending_tool_hook=None, pending_coordination_post_hook=None)
+                self.extra.update(recovery[1], pending_tool_hook=None)
             elif kind in ("question.requested", "question.resolved", "question.form.requested", "question.form.resolved",
                           "question.background.requested", "question.background.resolved"):
                 from wairu.sessions.darwin_questions import apply_question_receipt
@@ -538,26 +543,65 @@ class DarwinRecording:
             raise ValueError("Recorded turn changed. Use /recovery to review the current cursor.")
         await self._append("darwin.abandoned", {})
 
-    @property
-    def coordination_hook_to_skip(self) -> dict | None:
-        if (self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending
-                or not self.binds_coordination_at_dispatch):
+    def _post_tool_hook_recovery(self) -> tuple[dict, dict] | None:
+        if self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending:
+            return None
+        hook = self.extra.get("pending_tool_hook") or {}
+        if hook.get("phase") != "post_tool":
+            return None
+        name = hook["tool"]
+        if name not in _COORDINATION_CHILD_IDS:
+            return self._local_post_tool_hook_recovery(name)
+        if not self.binds_coordination_at_dispatch:
             return None
         post_hook = self.extra.get("pending_coordination_post_hook")
         observation = self.extra.get("pending_coordination_observation")
         if not post_hook or not observation or post_hook["effect"] != observation["effect"]:
             return None
-        name = observation["act"]["action"]["name"]
         effect = self.native_effects.get(observation["effect"], {})
-        child_field = {"agent_council": "council_id", "agent_swarm": "swarm_id"}.get(name)
-        if (self.extra.get("pending_tool_hook") != {"phase": "post_tool", "tool": name}
+        if (observation["act"]["action"]["name"] != name
                 or effect.get("tool") != name or effect.get("state") not in ("succeeded", "failed")
-                or child_field is None or not effect.get(child_field)):
+                or not effect.get(_COORDINATION_CHILD_IDS[name])):
             return None
-        return {"effect": observation["effect"], "tool": name, "phase": "post_tool"}
+        target = {"effect": observation["effect"], "tool": name, "phase": "post_tool"}
+        return target, {"pending_coordination_post_hook": None}
 
-    async def skip_coordination_hook(self, at: int) -> dict:
-        """Keep the child effect and allow observation after an explicit owner decision."""
+    def _local_post_tool_hook_recovery(self, name: str) -> tuple[dict, dict] | None:
+        from wairu.sessions.darwin_effects import FILE_OBSERVATION, LOCAL_POST_HOOK, DarwinEffectCheckpoint
+
+        draft = self.extra.get(LOCAL_POST_HOOK)
+        key = "pending_shell_observation" if name == "run_command" else FILE_OBSERVATION
+        if not isinstance(draft, dict) or draft.keys() != {key} or self.extra.get(key):
+            return None
+        binding = DarwinEffectCheckpoint._observation_binding(draft, key)
+        receipt = self.extra.get("darwin_effect")
+        if binding is None or receipt is None or receipt["id"] != binding["effect"] or receipt["tool"] != name:
+            return None
+        confirmed = self.shell_exits if name == "run_command" else self.file_edit_receipts
+        if receipt["id"] not in confirmed or receipt["state"] not in {"succeeded", "failed"}:
+            return None
+        act = binding["act"]
+        action = act["action"]
+        arguments = action["arguments"]
+        if corrected := binding.get("corrected_path"):
+            arguments = {**arguments, "path": corrected}
+        if (act["session_id"] != self.session_id or action["name"] != name
+                or receipt["signature"] != contract_digest({"tool": name, "arguments": arguments})):
+            return None
+        target = {"effect": receipt["id"], "tool": name, "phase": "post_tool"}
+        return target, {key: binding, LOCAL_POST_HOOK: None}
+
+    def skipped_hook_guidance(self) -> str:
+        tools = {entry["tool"] for entry in self.skipped_post_tool_hooks.values()}
+        guidance = []
+        if tools.intersection(_COORDINATION_CHILD_IDS):
+            guidance.append(_SKIPPED_COORDINATION_HOOK_GUIDANCE)
+        if tools.difference(_COORDINATION_CHILD_IDS):
+            guidance.append(_SKIPPED_LOCAL_HOOK_GUIDANCE)
+        return "\n\n".join(guidance)
+
+    async def skip_post_tool_hook(self, at: int) -> dict:
+        """Keep the settled tool result after the owner skips its interrupted hook."""
         from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 
         if type(at) is not int or at < 1:
@@ -566,14 +610,16 @@ class DarwinRecording:
         coordinator = DarwinVerifierReceipts(writer.parent, journal=writer.journal, workspace=writer.workspace).writer
         with coordinator.claim():
             await asyncio.to_thread(self.load)
-            if saved := self.skipped_coordination_hooks.get(at):
+            if saved := self.skipped_post_tool_hooks.get(at):
                 return saved
             if writer.tail != at:
                 raise ValueError("Recorded turn changed. Refresh recovery before skipping the hook.")
-            if (target := self.coordination_hook_to_skip) is None:
-                raise ValueError("This turn has no interrupted coordination post-tool hook to skip.")
+            recovery = self._post_tool_hook_recovery()
+            if recovery is None:
+                raise ValueError("This turn has no interrupted post-tool hook with a settled tool result.")
+            target, _ = recovery
             await self._append(DARWIN_HOOK_SKIPPED, {**target, "reviewed_at": at})
-            return self.skipped_coordination_hooks[at]
+            return self.skipped_post_tool_hooks[at]
 
     def recover_completion(self) -> dict | None:
         from wairu.repl.session import clean_assistant_text
@@ -656,9 +702,9 @@ class DarwinRecording:
             }} if (observation := self.extra.get("pending_coordination_observation")) else {}),
             **({"last_shell_exit": last_shell_exit} if last_shell_exit else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
-            **({"skippable_post_tool_hook": target} if (target := self.coordination_hook_to_skip) else {}),
-            **({"last_skipped_post_tool_hook": next(reversed(self.skipped_coordination_hooks.values()))}
-               if self.skipped_coordination_hooks else {}),
+            **({"skippable_post_tool_hook": recovery[0]} if (recovery := self._post_tool_hook_recovery()) else {}),
+            **({"last_skipped_post_tool_hook": next(reversed(self.skipped_post_tool_hooks.values()))}
+               if self.skipped_post_tool_hooks else {}),
             "required_check": self.extra.get("check_report"),
             **({"edit_gate": {"paths": paths, "status": verifier.get("report", {}).get("status", "waiting"),
                              "candidate_sha256": verifier.get("candidate_sha256")}}

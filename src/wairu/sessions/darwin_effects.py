@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_failed"})
 EDITOR_IDEMPOTENT_TOOL = "darwin_editor_idempotent_tool"
 FILE_OBSERVATION = "pending_file_observation"
+LOCAL_POST_HOOK = "pending_local_post_hook"
 _EFFECT_OBSERVATIONS = ("pending_shell_observation", FILE_OBSERVATION, "pending_coordination_observation")
 OBSERVATION_KEYS = (*_EFFECT_OBSERVATIONS, READ_OBSERVATION)
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
@@ -707,7 +708,9 @@ class DarwinEffectCheckpoint:
 
         return save
 
-    async def run_tool_hook(self, phase: str, tool: str, action, *args, settlement=None, settled_fields=None):
+    async def run_tool_hook(
+        self, phase: str, tool: str, action, *args, settlement=None, started_fields=None, settled_fields=None,
+    ):
         """Commit before a configured hook can start its own effects."""
         from wairu.sessions.darwin_stream import DarwinStop
 
@@ -719,7 +722,7 @@ class DarwinEffectCheckpoint:
             except Exception as exc:
                 raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin tool hook boundary.") from exc
 
-        await save({"phase": phase, "tool": tool})
+        await save({"phase": phase, "tool": tool}, started_fields)
         result = await action(*args)
         fields = dict(settled_fields or {})
         if settlement is not None and result is not None:

@@ -136,6 +136,18 @@ wairu-next turn resolve-mcp --help
 Inspect the workspace, then attach what you observed so the turn can
 continue without repeating the effect.
 
+### A post-tool hook was interrupted after an edit or command
+
+For a recorded Darwin turn, inspect the hook's effects and open
+`/recovery`. If the report offers `skip-hook`, use its cursor with
+`/recovery skip-hook CURSOR --resume`. Darwin continues from the
+original tool result and records the hook outcome as unknown.
+
+From another terminal in the same workspace, use
+`wairu turn show TURN_ID` to read `through_seq`, then run
+`wairu turn skip-hook TURN_ID --at SEQUENCE`. The conversation can
+then continue with `/resume-turn`.
+
 ### Give up on the turn but keep the conversation
 
 ```sh

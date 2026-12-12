@@ -677,14 +677,14 @@ def skip_hook(
     turn_id: str,
     at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from turn show."),
 ) -> None:
-    """Skip an interrupted coordination post-tool hook and keep its outcome unknown."""
+    """Skip an interrupted post-tool hook after its tool result has settled."""
     from wairu.sessions.darwin_recording import find_darwin_recording
 
     try:
         turn = find_darwin_recording(UUID(turn_id).hex, include_interactive=True)
         if turn is None:
             raise ValueError("No recorded Darwin turn in this workspace.")
-        receipt = asyncio.run(turn.skip_coordination_hook(at))
+        receipt = asyncio.run(turn.skip_post_tool_hook(at))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))
