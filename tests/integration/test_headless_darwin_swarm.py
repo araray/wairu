@@ -5,6 +5,7 @@ import os
 import shlex
 import sys
 import uuid
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -13,6 +14,7 @@ from benchmarks import replacement
 from tests.integration.test_recorded_darwin import cut, invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_receipts import read_swarm
 
 
@@ -165,3 +167,169 @@ main()
         assert list(entered.values()) == [2, 2]
         calls = len(provider.requests)
         assert json.loads(run(*resume[:4]).stdout) == final and len(provider.requests) == calls
+
+
+@pytest.mark.parametrize("mode", ["direct", "budgeted", "parent-route", "insufficient-budget"])
+def test_headless_darwin_pins_the_reviewer_route_and_budget(tmp_path, mode):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    findings = {"alpha.txt": "PINNED-ALPHA-559", "beta.txt": "PINNED-BETA-706"}
+    for name, finding in findings.items():
+        (workspace / name).write_text(f"{finding}\n")
+    prompt = "Check both receipts through the admitted reviewers."
+    denied = mode == "insufficient-budget"
+    final = "The budget blocked both reviewer requests." if denied else "Both receipts were independently verified."
+    budgeted = mode != "direct"
+    inherits = mode == "parent-route"
+    reviewed = dict.fromkeys(findings, 0)
+    proposed = False
+    parent = Script()
+    reviewer = Script()
+    reassigned = Script()
+    reassigned.answer = lambda body: pytest.fail("A changed reviewer endpoint received a model request.")
+
+    def review(body):
+        messages = body["messages"]
+        wire = json.dumps(messages)
+        assert prompt not in wire and body["model"] == replacement.MODEL
+        assert bool(body.get("stream")) is budgeted
+        assert {tool["function"]["name"] for tool in body.get("tools", ())} <= {"read_file_lines"}
+        [name] = [name for name in findings if f"Inspect only {name}" in wire]
+        reviewed[name] += 1
+        if reviewed[name] == 1:
+            return "read-receipt", "read_file_lines", {"path": name, "limit": 1}
+        assert reviewed[name] == 2 and findings[name] in json.dumps(replacement.native_feedback(messages, "read-receipt"))
+        assert all(finding not in wire for other, finding in findings.items() if other != name)
+        return f"Verified {findings[name]}\nGOAL_COMPLETE"
+
+    def respond(body):
+        nonlocal proposed
+        wire = json.dumps(body["messages"])
+        if prompt not in wire:
+            assert inherits
+            return review(body)
+        if "strategic planning agent" in wire:
+            return "1. Ask both reviewers.\n2. Return their findings."
+        if not proposed:
+            proposed = True
+            return "review-receipts", "agent_swarm", {
+                "description": "Confirm both receipts", "items": list(findings), "prompt_template": "Inspect only {{item}}.",
+            }
+        if denied:
+            assert "workspace budget could not reserve the reviewer requests" in wire and "budget_denied" in wire
+        else:
+            assert all(finding in wire for finding in findings.values())
+        if "You are a reflective AI agent" in wire:
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+        return f"Final Answer: {final}"
+
+    parent.answer = respond
+    reviewer.answer = review
+    marker = tmp_path / "interrupted"
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+
+async def checkpoint(self, command, kind, body, **kwargs):
+    sequence = await record(self, command, kind, body, **kwargs)
+    effect = body.get('darwin_effect') or {{}}
+    if ({budgeted!r} and kind == 'member.result' and body['ordinal'] == 1
+            or not {budgeted!r} and kind == 'darwin.checkpoint' and effect.get('swarm') and effect['state'] == 'started'):
+        Path({str(marker)!r}).touch()
+        await asyncio.Event().wait()
+    return sequence
+
+JournalWriter.record = checkpoint
+main()
+"""]
+    with replacement.serve(parent) as parent_url, replacement.serve(reviewer) as reviewer_url, \
+            replacement.serve(reassigned) as changed_url:
+        env, profile = profile_for(tmp_path, parent_url)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(1_000_000 if denied else 500_000_000, 256) if budgeted else None
+        with profile.open("a") as config:
+            config.write(f"""
+[providers.reviewer]
+type="deepseek"
+base_url="{reviewer_url}/v1"
+api_key="{replacement.KEY}"
+default_model="{replacement.MODEL}"
+thinking="disabled"
+[wairu.subagents]
+max_parallel=1
+allow_tools=["read_file_lines"]
+""")
+        args = ["--engine", "darwin", "--swarm", "-p", prompt,
+                "--allowed-tools", "agent_swarm", "--output-format", "jsonl"]
+        if not inherits:
+            args.extend(("--swarm-route", f"reviewer:{replacement.MODEL}?effort=none"))
+        if budgeted:
+            args.extend(("--swarm-budget", budget))
+        def run(*options):
+            return invoke(workspace, env, profile, *options, timeout=90)
+
+        if denied:
+            args[args.index("jsonl")] = "json"
+            answer = run(*args)
+            assert answer.returncode == 0 and not parent.failures, (answer.stdout, answer.stderr, parent.failures)
+            assert json.loads(answer.stdout)["response"] == final
+            assert not ledger.status(budget, attempts=True)["attempts"] and not reviewer.requests
+            return
+
+        turn = cut(workspace, env, profile, args, marker.is_file, cli=launcher, timeout=120)
+        assert list(reviewed.values()) == ([2, 0] if budgeted else [0, 0])
+        calls = len(parent.requests), len(reviewer.requests)
+        report = json.loads(run("turn", "recovery", turn, "--json").stdout)
+        instance = "deepseek" if inherits else "reviewer"
+        suffix = "" if inherits else "?effort=none"
+        assert report["swarm_reviewer"] == {
+            "route": f"{instance}/{replacement.MODEL}{suffix}", "budget_id": budget, "guarded": budgeted,
+        }
+        batch = report["swarm_batch"]
+        resume = ["--resume-turn", turn, "--output-format", "json"]
+        if budgeted:
+            assert report["recovery"]["kind"] == "review_swarm"
+            details = json.loads(run("swarm", "recovery", batch).stdout)
+            [choice] = [row for row in details["choices"] if row["action"] == "resume" and not row["retry_unknown"]]
+            assert choice["members"] == [2]
+            resume.extend(shlex.split(choice["command"])[3:])
+            original_charges = ledger.status(budget, attempts=True)["attempts"]
+            assert len(original_charges) == 2 and all(charge["state"] == "settled" for charge in original_charges)
+        else:
+            assert report["recovery"]["kind"] == "recover_swarm"
+            resume.extend(("--swarm-retry", batch))
+
+        if not inherits:
+            original = profile.read_text()
+            profile.write_text(original.replace(reviewer_url, changed_url))
+            refused = run(*resume)
+            assert refused.returncode != 0 and "recorded default worker route changed" in refused.stderr.lower()
+            assert calls == (len(parent.requests), len(reviewer.requests)) and not reassigned.requests
+            profile.write_text(original)
+        answer = run(*resume)
+        assert answer.returncode == 0 and not (parent.failures or reviewer.failures), (
+            answer.stdout, answer.stderr, parent.failures, reviewer.failures,
+        )
+        result = json.loads(answer.stdout)
+        assert result["response"] == final and list(reviewed.values()) == [2, 2]
+        assert len(reviewer.requests) == (0 if inherits else 4)
+        saved = read_swarm(journal, str(workspace), batch)
+        assert all(member["state"] == "completed" for member in saved["members"])
+        [manifest] = journal.events(str(workspace), "swarm", batch, limit=1)
+        opening = manifest["body"]
+        assert opening.get("budget_id") == budget
+        assert all(route["instance"] == instance and route["destination_revision"] for route in opening["member_routes"])
+        if budgeted:
+            charges = ledger.status(budget, attempts=True)["attempts"]
+            assert charges[:2] == original_charges
+            assert len(charges) == 4 and all(charge["state"] == "settled" for charge in charges)
+        calls = len(parent.requests), len(reviewer.requests)
+        assert json.loads(run(*resume[:4]).stdout) == result
+        assert calls == (len(parent.requests), len(reviewer.requests)) and not reassigned.requests

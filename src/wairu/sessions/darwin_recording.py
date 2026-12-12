@@ -298,11 +298,11 @@ class DarwinRecording:
             if not interactive:
                 if version in _HEADLESS_SWARM_VERSIONS or (version == DARWIN_HEADLESS_COUNCIL_VERSION
                                                           and {"swarm_scope", "swarm_session_id"} & body.keys()):
-                    from wairu.sessions.swarm_parent import validate_headless_swarm_scope
+                    from wairu.sessions.swarm_parent import validate_headless_darwin_swarm_scope
 
                     if not isinstance(body.get("swarm_scope"), dict) or body.get("swarm_session_id") != self.session_id:
                         raise ValueError("Invalid recorded headless Darwin Swarm authority.")
-                    validate_headless_swarm_scope(body["swarm_scope"], None, None)
+                    validate_headless_darwin_swarm_scope(body["swarm_scope"])
                 elif {"swarm_scope", "swarm_session_id"} & body.keys():
                     raise ValueError("Unexpected Swarm authority in this headless Darwin recording.")
                 if version == DARWIN_HEADLESS_COUNCIL_VERSION:
@@ -926,6 +926,9 @@ class DarwinRecording:
         effect = self.extra.get("darwin_effect")
         last_shell_exit = next(reversed(self.shell_exits.values()), None)
         verifier = self.extra.get("edit_verdict") or {}
+        headless = self.writer.category == DARWIN_RECORDING
+        worker_scope = self.opening.get("swarm_scope", {}) if headless else {}
+        stream_bytes = headless_stream_decision_limit(self.opening.get("darwin_config", {})) if headless else 0
         return {
             "turn_id": self.writer.id, "engine": "darwin",
             "state": "abandoned" if self.abandoned else "open" if self.pending else "completed",
@@ -934,8 +937,10 @@ class DarwinRecording:
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             "pending_provider_at": self.unconfirmed_provider_attempt,
-            **({"native_decision_stream_bytes": self.opening["darwin_config"]["headless_stream_decision_bytes"]}
-               if self.base_version in _HEADLESS_STREAM_VERSIONS else {}),
+            **({"native_decision_stream_bytes": stream_bytes} if stream_bytes else {}),
+            **({"swarm_reviewer": {"route": worker["grant"], "budget_id": worker_scope["budget_id"],
+                                   "guarded": worker_scope["guarded_streams"]}}
+               if (worker := worker_scope.get("worker_default")) else {}),
             **({"exact_provider_retry": True}
                if self.unconfirmed_provider_attempt in self.provider_request_pins else {}),
             **({"shared_provider_retry": receipt} if (receipt := self.pending_shared_provider_retry) else {}),

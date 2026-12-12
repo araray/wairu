@@ -437,6 +437,7 @@ class LocalSwarm:
             default_route = self._bind_worker_default(
                 grant, routes or (), worker_preset, budget_id, guarded_streams,
                 listed_effort=isinstance(saved, MemberRoute) and saved.listed_effort,
+                pin_destination=isinstance(saved, MemberRoute) and saved.destination_revision is not None,
             )
             if saved is not None and default_route != saved:
                 raise ValueError("The recorded default worker route changed after admission")
@@ -1283,7 +1284,9 @@ class LocalSwarm:
             return [self.route_grants[0]] * count
         return []
 
-    def _bind_worker_default(self, grant, routes, preset, budget, guarded, *, listed_effort=False) -> MemberRoute:
+    def _bind_worker_default(
+        self, grant, routes, preset, budget, guarded, *, listed_effort=False, pin_destination=False,
+    ) -> MemberRoute:
         grant = canonical_worker_route(grant)
         instance, _, _ = split_worker_route(grant)
         if preset:
@@ -1291,7 +1294,8 @@ class LocalSwarm:
         if routes and grant not in routes:
             raise ValueError("The current swarm grants exclude this route. Re-enable the swarm with a matching --route.")
         limit = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget)["output_token_limit"] if budget else None
-        route = self._preview_route(grant, limit, guarded, pin_destination=guarded, listed_effort=listed_effort)
+        route = self._preview_route(grant, limit, guarded, pin_destination=guarded or pin_destination,
+                                    listed_effort=listed_effort)
         if not isinstance(route, MemberRoute) or route.instance != instance:
             raise ValueError("The worker requires an exact configured model instance")
         return route

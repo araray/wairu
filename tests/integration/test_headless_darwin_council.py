@@ -171,6 +171,8 @@ allow_tools=["read_file_lines"]
         state = run("turn", "recovery", turn, "--json")
         assert state.returncode == 0, state.stderr
         status = json.loads(state.stdout)
+        if mixed:
+            assert status["native_decision_stream_bytes"] == 4096
         resume = ["--resume-turn", turn, "--output-format", "json"]
         if boundary in ("parent", "seat"):
             child = status["council_child"]

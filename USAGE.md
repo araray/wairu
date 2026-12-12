@@ -13383,13 +13383,28 @@ keeps worker receipt coordinates and does no model or tool work. Use
 
 A budgeted Lite Swarm uses the same budget as the parent and the selected
 route or pool. Use a profile without pre-tool or post-tool hooks for a Lite
-headless Swarm. A headless Darwin Swarm uses the parent's direct provider
-instance and model and follows the saved Darwin tool approval policy.
+headless Swarm. A headless Darwin Swarm uses the parent's direct
+provider instance and model by default. It follows the saved Darwin
+tool approval policy.
 
 ```sh
 wairu-next --engine darwin --swarm --allowed-tools agent_swarm \
   -p 'Delegate independent checks of the parser and its tests.'
 ```
+
+Pin reviewers to a separate configured instance with
+`--swarm-route 'INSTANCE:MODEL?effort=LEVEL'`. The effort suffix is
+optional. Use `--swarm-budget ID` to put review requests on a workspace
+budget through a supported guarded stream. With a budget alone, the
+reviewers use the parent's model. Give Council seats a different
+budget ID if you want separate balances. The Darwin parent keeps
+its direct route.
+
+Wairu saves the reviewer destination before the first parent request.
+Resume uses the same destination, model, effort and budget. If the
+endpoint has changed, restore the original reviewer provider settings.
+The recovery view shows the saved route and budget. Its command
+supplies the original batch and generation.
 
 Use `[wairu.swarm_compaction]` to compact settled history in the recorded
 reviewers. For example, set `auto = "literal"` and

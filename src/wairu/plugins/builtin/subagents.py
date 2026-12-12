@@ -451,31 +451,35 @@ class SubagentsPlugin(WairuPlugin):
         return route
 
     def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> WorkerRoute:
+        if name := pool_grant(grant):
+            if not guarded_stream or output_limit is None or not self.supports_guarded_worker_pools():
+                raise ValueError("A swarm pool requires a budget and llmcore guarded pool streaming")
+            return CodingPool.preview(self._llmcore, name, output_limit)
+        return self.preview_direct_member_route(self._llmcore, grant, output_limit, guarded_stream=guarded_stream)
+
+    @staticmethod
+    def preview_direct_member_route(client, grant: str, output_limit: int | None, *, guarded_stream=False) -> MemberRoute:
         from llmcore.exceptions import ConfigError
 
         from wairu.credentials import unavailable_route_error
         from wairu.repl.model_catalog import openrouter_policy_scope
 
-        if name := pool_grant(grant):
-            if not guarded_stream or output_limit is None or not self.supports_guarded_worker_pools():
-                raise ValueError("A swarm pool requires a budget and llmcore guarded pool streaming")
-            return CodingPool.preview(self._llmcore, name, output_limit)
         instance, model, effort = split_worker_route(grant)
-        preview = getattr(self._llmcore, "preview_chat_target", None)
+        preview = getattr(client, "preview_chat_target", None)
         if not callable(preview):
             raise ValueError("Model selection requires llmcore configured-target preview support")
         target_spec = f"{instance}:{model}#{instance}"
-        policy_scope = openrouter_policy_scope(self._llmcore, instance)
+        policy_scope = openrouter_policy_scope(client, instance)
         try:
-            get_provider = getattr(self._llmcore, "get_provider", None)
+            get_provider = getattr(client, "get_provider", None)
             if guarded_stream and callable(get_provider):
                 candidate = get_provider(instance)
                 if getattr(candidate, "requires_explicit_managed_quote", False) is True:
                     if output_limit is None:
                         raise ValueError("Managed OpenRouter workers need a budget with an output token limit")
-                    if getattr(self._llmcore, "supports_saved_managed_openrouter_streams", False) is not True:
+                    if getattr(client, "supports_saved_managed_openrouter_streams", False) is not True:
                         raise ValueError("This llmcore build cannot save managed OpenRouter worker replies")
-                    destination = self._llmcore.preview_chat_destination(target_spec)
+                    destination = client.preview_chat_destination(target_spec)
                     if not destination.revision:
                         raise ValueError(
                             f'Budgeted Swarm on OpenRouter instance {instance} needs backend = "openai" '
@@ -495,7 +499,7 @@ class SubagentsPlugin(WairuPlugin):
                 **({"guarded_stream": True} if guarded_stream else {}),
             )
         except ConfigError as exc:
-            if problem := unavailable_route_error(self._llmcore, instance, exc):
+            if problem := unavailable_route_error(client, instance, exc):
                 raise problem from None
             raise ValueError(str(exc)) from exc
         from llmcore.usage import ChatUsage
@@ -505,12 +509,12 @@ class SubagentsPlugin(WairuPlugin):
             from wairu.repl.model_catalog import native_openrouter_catalog_settings
             from wairu.repl.route_picker import model_effort_choices
 
-            choices = model_effort_choices(self._llmcore, instance, model)
+            choices = model_effort_choices(client, instance, model)
             if effort not in choices:
-                candidate = self._llmcore.get_provider(instance)
+                candidate = client.get_provider(instance)
                 listed_effort = (
                     native_openrouter_catalog_settings(candidate) is not None
-                    and effort in model_effort_choices(self._llmcore, instance, model, advertised=(effort,))
+                    and effort in model_effort_choices(client, instance, model, advertised=(effort,))
                 )
                 if not listed_effort:
                     raise ValueError(f"Choose a worker effort supported by {instance}:{model} ({', '.join(choices)}).")

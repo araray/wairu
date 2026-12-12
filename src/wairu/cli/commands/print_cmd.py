@@ -258,6 +258,8 @@ def print_command(
     scoped_instructions_default: bool = False,
     batch_reads_default: bool = False,
     swarm: bool = False,
+    swarm_route: str | None = None,
+    swarm_budget: str | None = None,
     swarm_retry: str | None = None,
     council_preset: str | None = None,
     council_budget: str | None = None,
@@ -680,6 +682,9 @@ def print_command(
 
     recorded_darwin = darwin_recording is not None or (record_turn and effective_engine == "darwin")
     journaled = (record_turn or resume_turn is not None) and not recorded_darwin
+    if (swarm_route is not None or swarm_budget is not None) and (not recorded_darwin or not swarm or resume_turn is not None):
+        print("Error: Use --swarm-route and --swarm-budget on a new recorded Darwin prompt with --swarm.", file=sys.stderr)
+        return EXIT_FATAL
     program_opt_in = (
         journaled and isinstance(protocol_section, dict) and protocol_section.get("program_tools") is True
         and permission_mode != "deny-all"
@@ -786,6 +791,7 @@ def print_command(
                 "request_guidance": (workspace_instructions or {}).get("text"), "key_from_dotenv": key_from_dotenv,
                 "response_schema": response_schema, "native_response_repair": native_response_repair,
                 "darwin_swarm_scope": swarm_scope, "swarm_retry": swarm_recovery,
+                "darwin_swarm_route": swarm_route, "darwin_swarm_budget": swarm_budget,
                 "council_preset": council_preset, "council_budget": council_budget,
                 "council_settings": wairu_config.get("council", {}),
                 "coordination_settings": wairu_config.get("coordination", {}),
@@ -1426,6 +1432,8 @@ async def _run_headless(
     darwin_recording: Any = None,
     darwin_opening: dict | None = None,
     darwin_swarm_scope: dict | None = None,
+    darwin_swarm_route: str | None = None,
+    darwin_swarm_budget: str | None = None,
     validate_config: Callable[[Any], None] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
@@ -1679,6 +1687,13 @@ async def _run_headless(
                     and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False))
                 )
                 route = FlyDarwinRoute.from_client(llmcore, provider, model)
+                if darwin_swarm_route is not None or darwin_swarm_budget is not None:
+                    from wairu.sessions.darwin_swarm import prepare_headless_darwin_swarm
+
+                    darwin_swarm_scope = await prepare_headless_darwin_swarm(
+                        llmcore, darwin_recording.writer, route, darwin_swarm_scope,
+                        selector=darwin_swarm_route, budget=darwin_swarm_budget,
+                    )
                 await darwin_recording.open({
                     **(darwin_opening or {}), "prompt": prompt, "attachments": attachments,
                     "request_guidance": request_guidance, "darwin_config": recorded_config,
@@ -1744,7 +1759,8 @@ async def _run_headless(
             )
             if worker_capture is not None and source.plugin.buffered_worker_store() is None:
                 raise ValueError("Worker tracing requires a persistent session store with native feedback recording.")
-            darwin_swarm = DarwinSwarm(source, FlyDarwinRoute.from_extra(darwin_recording.opening))
+            darwin_swarm = DarwinSwarm(source, FlyDarwinRoute.from_extra(darwin_recording.opening),
+                                      show_default_route="worker_default" in scope)
             [definition] = source.get_tool_definitions()
             tools = [*tools, definition]
 

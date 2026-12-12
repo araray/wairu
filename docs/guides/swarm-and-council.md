@@ -322,6 +322,11 @@ command. A pending Council keeps its original brief and seat receipts.
 Once its memo is sealed, `wairu --resume-turn TURN_ID` returns it to the
 waiting assistant.
 
+Use `--swarm-route 'INSTANCE:MODEL?effort=LEVEL'` to choose a different
+route for the reviewers. Choose `--swarm-budget ID` to meter the
+reviewers separately on a supported guarded route. The parent and
+Council keep their own route and spending settings.
+
 ## 3. Hand swarm evidence to the council
 
 Preview first. Nothing is sent to a model:

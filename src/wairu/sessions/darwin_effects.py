@@ -283,10 +283,18 @@ class DarwinEffectCheckpoint:
         return await asyncio.to_thread(darwin_council_result, self._manager, receipt)
 
     async def swarm_result(self, receipt: dict):
+        from wairu.sessions.darwin_recording import DARWIN_RECORDING
         from wairu.sessions.swarm_parent import darwin_swarm_feedback, darwin_swarm_result
 
         admitted, result = await asyncio.to_thread(darwin_swarm_result, self._manager, receipt)
-        return admitted, darwin_swarm_feedback(result, self._shell_feedback_chars) if result is not None else None
+        if result is None:
+            return admitted, None
+        scope = self._manager.opening["swarm_scope"]
+        return admitted, darwin_swarm_feedback(
+            result, self._shell_feedback_chars,
+            report_budget_denials=(self._manager.writer.category == DARWIN_RECORDING
+                                   and "worker_default" in scope and scope["guarded_streams"]),
+        )
 
     def _shell_feedback(self, receipt: dict) -> dict:
         return {name: text for name, text in receipt.get("shell_feedback", {}).items()

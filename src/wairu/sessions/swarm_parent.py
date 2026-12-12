@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
@@ -47,6 +48,19 @@ def validate_headless_swarm_scope(scope, budget, pool):
             or (not pool and route and route.startswith("pool:"))
             or scope != headless_swarm_scope(budget, route, compaction=scope.get("worker_compaction"))):
         raise ValueError("Invalid headless swarm reader or spending scope")
+
+
+def validate_headless_darwin_swarm_scope(scope):
+    if "worker_default" not in scope:
+        validate_headless_swarm_scope(scope, None, None)
+        return
+    validate_swarm_scope(scope, None)
+    route = read_member_route(scope["worker_default"])
+    if not isinstance(route, MemberRoute) or not route.destination_revision or route.openrouter_quote is not None:
+        raise ValueError("Headless Darwin Swarm requires an exact recorded reviewer destination")
+    base = headless_swarm_scope(scope["budget_id"], route.grant, compaction=scope.get("worker_compaction"))
+    if scope != {**base, "worker_default": route.record()}:
+        raise ValueError("Invalid recorded headless Darwin Swarm route or budget")
 
 
 def validate_swarm_scope(scope, session):
@@ -114,7 +128,7 @@ def validate_swarm_scope(scope, session):
         default = read_member_route(scope["worker_default"])
         if (not isinstance(default, MemberRoute) or not pinned_route(default) or "worker_preset" in scope
                 or (scope["routes"] and default.grant not in scope["routes"])
-                or bool(default.destination_revision) != scope["guarded_streams"]):
+                or (scope["guarded_streams"] and not default.destination_revision)):
             raise ValueError("Invalid recorded default worker route")
     if any(scope[key] is not None and (not isinstance(scope[key], str) or not scope[key]) for key in selectors):
         raise ValueError("Invalid recorded swarm group or budget")
@@ -359,7 +373,7 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
     from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 
     rows = db.execute(
-        """SELECT e.seq, e.kind, e.body FROM streams AS s JOIN events AS e ON e.stream=s.id
+        """SELECT e.seq, e.kind, e.body, s.category FROM streams AS s JOIN events AS e ON e.stream=s.id
            WHERE s.id=? AND s.workspace=? AND s.category IN (?, ?) AND (
                e.seq=1 OR (e.kind='darwin.checkpoint' AND json_extract(e.body, '$.darwin_effect.id')=?
                    AND json_extract(e.body, '$.darwin_effect.state')='started'))
@@ -400,6 +414,16 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
                     or {"model", "member_models"} & arguments.keys() or arguments.get("fork")
                     or "worker_default" in scope or "worker_preset" in scope or scope["guarded_streams"]):
                 raise ValueError("Inherited worker route differs from the recorded Darwin grant")
+        if rows[0]["category"] == DARWIN_RECORDING and (binding := scope.get("worker_default")) is not None:
+            from wairu.sessions.swarm_streams import GUARDED_WORKER_TRANSPORT
+
+            admitted = read_member_route(binding)
+            routes = manifest_routes(opened)
+            transport = GUARDED_WORKER_TRANSPORT if scope["guarded_streams"] else None
+            if (opened.get("worker_transport") != transport or not routes or any(
+                not isinstance(route, MemberRoute) or replace(route, openrouter_quote=None) != admitted for route in routes
+            )):
+                raise ValueError("The opened reviewers differ from the recorded Darwin route or transport")
         _require_scope_manifest(scope, receipt, effect, opened)
     return rows[1]["seq"]
 
@@ -532,15 +556,25 @@ def darwin_swarm_result(recording, receipt):
 def darwin_swarm_tool_return(report: dict) -> dict:
     if report["ok"]:
         return report
+    if report.get("budget_denied"):
+        return {"error": "The workspace budget could not reserve the reviewer requests.",
+                "ok": False, "result": report}
     return {"error": "Tool 'agent_swarm' reported failure", "ok": False, "result": report}
 
 
-def darwin_swarm_feedback(result, max_chars):
+def darwin_swarm_feedback(result, max_chars, *, report_budget_denials=False):
     """Keep the roster address and useful sibling findings in the parent context."""
     if result.get("status") == "owner_review":
         return result
     feedback = {key: result[key] for key in ("batch_id", "generation", "ok", "count") if key in result}
     members = result.get("members", ())
+    if report_budget_denials:
+        denied = sum(
+            member.get("ok") is False and isinstance(error := member.get("error"), str)
+            and error.startswith("budget_denied:") for member in members
+        )
+        if denied:
+            feedback["budget_denied"] = denied
     feedback["members"] = []
     feedback["omitted_members"] = len(members)
     for member in members:

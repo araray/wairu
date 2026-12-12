@@ -312,6 +312,13 @@ def main_callback(
     ),
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose an independent reviewer Swarm to a new recorded prompt."),
+    swarm_route: str | None = typer.Option(
+        None, "--swarm-route", metavar="INSTANCE:MODEL[?effort=LEVEL]",
+        help="Pin the reviewer model for a new headless Darwin Swarm.",
+    ),
+    swarm_budget: str | None = typer.Option(
+        None, "--swarm-budget", metavar="ID", help="Meter headless Darwin reviewers against a separate workspace budget.",
+    ),
     council_preset: str | None = typer.Option(
         None, "--council-preset", metavar="PRESET", help="Expose a private Council preset to a recorded headless prompt.",
     ),
@@ -517,6 +524,8 @@ def main_callback(
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if swarm and print_prompt is None:
         raise typer.BadParameter("--swarm requires a new --print prompt.")
+    if (swarm_route is not None or swarm_budget is not None) and not swarm:
+        raise typer.BadParameter("--swarm-route and --swarm-budget require --swarm on a new Darwin prompt.")
     if council_budget is not None and council_preset is None:
         raise typer.BadParameter("--council-budget requires --council-preset.")
     if council_preset is not None and (print_prompt is None or (council_budget is None and budget is None)):
@@ -607,6 +616,8 @@ def main_callback(
                 **({"review_only": review_only} if review_only is not None else {}),
                 **({"allow_questions": True} if allow_questions else {}),
                 **({"swarm": True} if swarm else {}),
+                **({"swarm_route": swarm_route} if swarm_route is not None else {}),
+                **({"swarm_budget": swarm_budget} if swarm_budget is not None else {}),
                 **({"council_preset": council_preset} if council_preset is not None else {}),
                 **({"council_budget": council_budget} if council_budget is not None else {}),
                 **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),

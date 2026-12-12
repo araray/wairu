@@ -101,6 +101,10 @@ def format_headless_darwin_recovery(snapshot):
         f"Model {snapshot['provider']}:{snapshot['model']}",
         recovery["detail"],
     ]
+    if reviewer := snapshot.get("swarm_reviewer"):
+        budget = reviewer["budget_id"]
+        scope = f" · budget {budget}" if budget else ""
+        lines.append(f"Swarm reviewers · {reviewer['route']}{scope}")
     if check := snapshot["required_check"]:
         lines.append(f"Required shell check · {required_check_summary(check)}")
     command = recovery["command"]
