@@ -6,6 +6,7 @@ import asyncio
 from copy import copy
 from dataclasses import replace
 
+from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.swarm_parent import darwin_swarm_result, headless_swarm_scope, validate_headless_darwin_swarm_scope
 from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, verify_worker_efforts, worker_grant
@@ -15,24 +16,27 @@ from wairu.sessions.tool_routes import ToolRoute
 async def prepare_headless_darwin_swarm(client, writer, parent_route, scope, *, selector, budget):
     """Bind the worker route before the new parent can issue a request."""
     from wairu.plugins.builtin.subagents import SubagentsPlugin
-    from wairu.sessions.coding_pool import checked_destination
     from wairu.sessions.spending import BudgetLedger
 
     grant = canonical_worker_route(selector) if selector is not None else worker_grant(
         parent_route.provider, parent_route.model, None,
     )
-    if pool_grant(grant):
-        raise ValueError("Select an exact INSTANCE:MODEL for --swarm-route.")
+    pool = pool_grant(grant)
     guarded = budget is not None
+    if pool and (not guarded or getattr(client, "supports_guarded_chat_pools", False) is not True):
+        raise ValueError("A reviewer pool requires --swarm-budget and llmcore guarded pool streaming.")
     limit = (await asyncio.to_thread(BudgetLedger(writer.journal, writer.workspace).status, budget))[
         "output_token_limit"
     ] if guarded else None
-    route = await asyncio.to_thread(SubagentsPlugin.preview_direct_member_route, client, grant, limit, guarded_stream=guarded)
-    if route.instance != split_worker_route(grant)[0]:
-        raise ValueError("Headless Darwin Swarm needs an exact configured reviewer instance.")
-    destination = await asyncio.to_thread(checked_destination, client, route.target)
-    route = replace(route, destination_revision=destination)
-    await verify_worker_efforts(client, [route])
+    if pool:
+        route = await asyncio.to_thread(CodingPool.preview, client, pool, limit, bind_destinations=True)
+    else:
+        route = await asyncio.to_thread(SubagentsPlugin.preview_direct_member_route, client, grant, limit, guarded_stream=guarded)
+        if route.instance != split_worker_route(grant)[0]:
+            raise ValueError("Headless Darwin Swarm needs an exact configured reviewer instance.")
+        destination = await asyncio.to_thread(checked_destination, client, route.target)
+        route = replace(route, destination_revision=destination)
+        await verify_worker_efforts(client, [route])
     saved = {**headless_swarm_scope(budget, grant, compaction=scope.get("worker_compaction")),
              "worker_default": route.record()}
     validate_headless_darwin_swarm_scope(saved)
@@ -52,7 +56,11 @@ class DarwinSwarm:
         rows, digest = routes if routes is not None else (None, None)
         default = source.worker_default
         route = None
-        if self.show_default_route and default:
+        if self.show_default_route and isinstance(default, CodingPool):
+            route = {"pool": default.name, "members": [
+                {"instance": offer["instance"], "model": offer["model"]} for offer in default.offers
+            ]}
+        elif self.show_default_route and default:
             instance, model, effort = split_worker_route(default.grant)
             route = {"instance": instance, "model": model, **({"effort": effort} if effort else {})}
         review = {

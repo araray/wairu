@@ -13406,6 +13406,15 @@ endpoint has changed, restore the original reviewer provider settings.
 The recovery view shows the saved route and budget. Its command
 supplies the original batch and generation.
 
+For reviewers that need provider failover, choose a configured
+`[routing.pools.NAME]` with `--swarm-route pool:NAME --swarm-budget ID`.
+The turn pins the pool's members, destinations, tariffs and routing
+policy. While completing a reviewed assignment, Wairu may use another
+member allowed by that policy. Use `wairu swarm status BATCH` to check
+which configured instances served a worker and which reservations are
+still held. Changing a pool's membership, destination, tariff or
+routing policy requires a fresh grant on a new turn.
+
 Use `[wairu.swarm_compaction]` to compact settled history in the recorded
 reviewers. For example, set `auto = "literal"` and
 `rolling_threshold_tokens = 8000` to use local extractive handoffs. Wairu

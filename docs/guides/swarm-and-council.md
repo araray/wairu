@@ -327,6 +327,10 @@ route for the reviewers. Choose `--swarm-budget ID` to meter the
 reviewers separately on a supported guarded route. The parent and
 Council keep their own route and spending settings.
 
+To give Darwin's reviewers a configured failover pool, use
+`--swarm-route pool:NAME --swarm-budget ID`. The recovery command
+keeps the original pool members and their destinations.
+
 ## 3. Hand swarm evidence to the council
 
 Preview first. Nothing is sent to a model:

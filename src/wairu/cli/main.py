@@ -313,8 +313,8 @@ def main_callback(
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose an independent reviewer Swarm to a new recorded prompt."),
     swarm_route: str | None = typer.Option(
-        None, "--swarm-route", metavar="INSTANCE:MODEL[?effort=LEVEL]",
-        help="Pin the reviewer model for a new headless Darwin Swarm.",
+        None, "--swarm-route", metavar="INSTANCE:MODEL[?effort=LEVEL]|pool:NAME",
+        help="Pin the reviewer model or budgeted pool for a new headless Darwin Swarm.",
     ),
     swarm_budget: str | None = typer.Option(
         None, "--swarm-budget", metavar="ID", help="Meter headless Darwin reviewers against a separate workspace budget.",

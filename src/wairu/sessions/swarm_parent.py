@@ -6,6 +6,7 @@ import json
 from dataclasses import replace
 from uuid import uuid4
 
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_index import parse_review_index, reviewed_index
 from wairu.sessions.swarm_member_limits import check_member_timeout
@@ -56,7 +57,7 @@ def validate_headless_darwin_swarm_scope(scope):
         return
     validate_swarm_scope(scope, None)
     route = read_member_route(scope["worker_default"])
-    if not isinstance(route, MemberRoute) or not route.destination_revision or route.openrouter_quote is not None:
+    if not route.destination_bindings() or (isinstance(route, MemberRoute) and route.openrouter_quote is not None):
         raise ValueError("Headless Darwin Swarm requires an exact recorded reviewer destination")
     base = headless_swarm_scope(scope["budget_id"], route.grant, compaction=scope.get("worker_compaction"))
     if scope != {**base, "worker_default": route.record()}:
@@ -126,9 +127,11 @@ def validate_swarm_scope(scope, session):
         raise ValueError("Recorded worker routes have no swarm preset")
     if "worker_default" in scope:
         default = read_member_route(scope["worker_default"])
-        if (not isinstance(default, MemberRoute) or not pinned_route(default) or "worker_preset" in scope
+        guarded = scope["guarded_streams"]
+        if (not pinned_route(default) or "worker_preset" in scope
                 or (scope["routes"] and default.grant not in scope["routes"])
-                or (scope["guarded_streams"] and not default.destination_revision)):
+                or (guarded and not default.destination_bindings())
+                or (isinstance(default, CodingPool) and (not guarded or not scope["budget_id"]))):
             raise ValueError("Invalid recorded default worker route")
     if any(scope[key] is not None and (not isinstance(scope[key], str) or not scope[key]) for key in selectors):
         raise ValueError("Invalid recorded swarm group or budget")
@@ -421,7 +424,8 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
             routes = manifest_routes(opened)
             transport = GUARDED_WORKER_TRANSPORT if scope["guarded_streams"] else None
             if (opened.get("worker_transport") != transport or not routes or any(
-                not isinstance(route, MemberRoute) or replace(route, openrouter_quote=None) != admitted for route in routes
+                (replace(route, openrouter_quote=None) if isinstance(route, MemberRoute) else route) != admitted
+                for route in routes
             )):
                 raise ValueError("The opened reviewers differ from the recorded Darwin route or transport")
         _require_scope_manifest(scope, receipt, effect, opened)

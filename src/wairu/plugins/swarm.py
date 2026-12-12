@@ -327,7 +327,7 @@ class LocalSwarm:
         self._wake_parent: LocalSwarm | None = None
         self._active_peers = False
         self.route_grants: tuple[str, ...] = ()
-        self.worker_default: MemberRoute | None = None
+        self.worker_default: WorkerRoute | None = None
         self.budget_id: str | None = None
         self.guarded_streams = False
         self._history: ParentHistory | None = None
@@ -754,7 +754,9 @@ class LocalSwarm:
             lines.append(f"Reviewer time limit {self.member_timeout_seconds:,} seconds after start.")
         if self.worker_preset:
             lines.append(f"Worker preset {self.worker_preset['name']} (default {self.worker_preset['default']}).")
-        if self.worker_default:
+        if isinstance(self.worker_default, CodingPool):
+            lines.append(f"Default worker route · {self.worker_default.grant}")
+        elif self.worker_default:
             lines.append(f"Default worker route · {self.worker_default.instance}:{self.worker_default.model}")
         if self.role_grants:
             lines.append("Granted roles: " + ", ".join(self.role_grants))
@@ -1181,6 +1183,8 @@ class LocalSwarm:
                 grant, limit, guarded_stream, pin_destination=bool(native and expected.destination_revision),
                 listed_effort=native and expected.listed_effort,
             )
+            if isinstance(route, CodingPool) and isinstance(expected, CodingPool) and expected.destination_bindings():
+                route = route.bind_destinations(self.dispatcher._llmcore)
             if expected is not None and route != expected:
                 raise ValueError(f"The admitted worker route changed for {grant}")
             resolved[grant] = route
@@ -1286,9 +1290,8 @@ class LocalSwarm:
 
     def _bind_worker_default(
         self, grant, routes, preset, budget, guarded, *, listed_effort=False, pin_destination=False,
-    ) -> MemberRoute:
+    ) -> WorkerRoute:
         grant = canonical_worker_route(grant)
-        instance, _, _ = split_worker_route(grant)
         if preset:
             raise ValueError("This swarm uses the default profile from its preset. Set /swarm off to change it.")
         if routes and grant not in routes:
@@ -1296,12 +1299,17 @@ class LocalSwarm:
         limit = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget)["output_token_limit"] if budget else None
         route = self._preview_route(grant, limit, guarded, pin_destination=guarded or pin_destination,
                                     listed_effort=listed_effort)
+        if isinstance(route, CodingPool):
+            return route.bind_destinations(self.dispatcher._llmcore)
+        instance, _, _ = split_worker_route(grant)
         if not isinstance(route, MemberRoute) or route.instance != instance:
             raise ValueError("The worker requires an exact configured model instance")
         return route
 
     def prepare_worker_default(self, grant: str) -> MemberRoute:
         """Inspect an operator selection under the current swarm grant."""
+        if pool_grant(grant):
+            raise ValueError("Choose an exact configured model instance.")
         enabled = self.enabled
         return self._bind_worker_default(
             grant, self.route_grants if enabled else (), self.worker_preset if enabled else None,
@@ -1325,7 +1333,7 @@ class LocalSwarm:
             output_cap=output_cap,
         )
         if isinstance(route, CodingPool):
-            if isinstance(resolved, CodingPool) and route.destination_bindings():
+            if isinstance(resolved, CodingPool) and route.destination_bindings() and not resolved.destination_bindings():
                 resolved = resolved.bind_destinations(self.dispatcher._llmcore)
             if route != resolved:
                 raise ValueError("The guarded worker pool membership, destinations, tariffs or routing policy changed")
