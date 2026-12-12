@@ -5,7 +5,7 @@ from pathlib import Path
 from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest
 from wairu.sessions.darwin_effects import confirmed_grouped_patch
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
-from wairu.sessions.file_publication import UNCONFIRMED_PUBLICATION
+from wairu.sessions.file_publication import PUBLICATION_LABELS
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 from wairu.sessions.patch_undo import PatchUndo
@@ -146,10 +146,11 @@ class DarwinEditHistory:
             if effect["id"] in self.undo_tokens and entry["tool"] == effect["tool"] and _within_workspace([file], self.workspace):
                 self.proofs[entry["operation"]] = {"token": effect["id"], "files": [file]}
                 entry["single_file_undo"] = True
-        elif evidence.get(UNCONFIRMED_PUBLICATION):
-            entry["state"] = "publication unconfirmed"
+        elif observed := PUBLICATION_LABELS.keys() & evidence.keys():
+            error, = observed
+            entry["state"] = PUBLICATION_LABELS[error]
             for file in entry["files"]:
-                file["state"] = "publication unconfirmed"
+                file["state"] = entry["state"]
         elif (offer := effect.get("editor_handoff")) and evidence.get("editor_outcome") == "acknowledged":
             if files := offer.get("files"):
                 entry["files"] = [{**file, "state": "post-image confirmed"} for file in files]

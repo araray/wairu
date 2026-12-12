@@ -12,6 +12,16 @@ UNCONFIRMED_PUBLICATION_MESSAGE = (
     "The target matches the proposed bytes, but Wairu could not confirm that its staged file was installed. "
     "Re-read the target before making another edit."
 )
+PRE_IMAGE_OBSERVED = "pre_image_observed"
+PUBLICATION_FAILURES = {
+    UNCONFIRMED_PUBLICATION: UNCONFIRMED_PUBLICATION_MESSAGE,
+    PRE_IMAGE_OBSERVED: (
+        "The target still matches the approved original revision. Publication remains unconfirmed. "
+        "Re-read the target before proposing a fresh edit."
+    ),
+}
+PUBLICATION_OUTCOMES = {"unconfirmed": UNCONFIRMED_PUBLICATION, "before": PRE_IMAGE_OBSERVED}
+PUBLICATION_LABELS = {UNCONFIRMED_PUBLICATION: "publication unconfirmed", PRE_IMAGE_OBSERVED: "pre-image observed"}
 
 
 class FilePublication:
@@ -23,10 +33,12 @@ class FilePublication:
         self.path = Path(self.workspace, proof["path"])
         self.before = proof["before"]
         self.after = proof["after"]
+        self.after_bytes = proof.get("size")
         self.binding = contract_digest({"path": str(self.path), "before": self.before, "after": self.after})
 
-    def record(self, path, before, after, identity):
-        if (path, before, after) != (self.path, self.before, self.after):
+    def record(self, path, before, after, identity, *, before_bytes, after_bytes):
+        if ((path, before, after) != (self.path, self.before, self.after)
+                or self.after_bytes not in (None, after_bytes)):
             raise ValueError("The staged single-file image differs from its recorded approval")
         try:
             with self.journal.transaction(write=True) as db:
@@ -37,6 +49,12 @@ class FilePublication:
                 )""")
                 db.execute("INSERT INTO single_file_publications VALUES (?, ?, ?, ?, ?)",
                            (self.token, self.workspace, self.turn, self.binding, json.dumps(identity)))
+                db.execute("""CREATE TABLE IF NOT EXISTS single_file_publication_sizes (
+                    token TEXT PRIMARY KEY REFERENCES single_file_publications(token) ON DELETE CASCADE,
+                    before_bytes INTEGER, after_bytes INTEGER NOT NULL
+                )""")
+                db.execute("INSERT INTO single_file_publication_sizes VALUES (?, ?, ?)",
+                           (self.token, before_bytes, after_bytes))
         except sqlite3.Error as exc:
             raise ValueError("Could not save the single-file publication evidence") from exc
 
@@ -55,7 +73,21 @@ class FilePublication:
     def inspect(self):
         with self.journal.transaction() as db:
             row = self._row(db, self.workspace, self.token)
+            sizes = None
+            if row is not None and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='single_file_publication_sizes'"
+            ).fetchone():
+                sizes = db.execute("SELECT before_bytes, after_bytes FROM single_file_publication_sizes WHERE token=?",
+                                   (self.token,)).fetchone()
         identity = None
+        before = before_bytes = None
+        after_bytes = self.after_bytes
+        if sizes is not None:
+            before_bytes, after_bytes = sizes
+            if (not self._valid_size(after_bytes) or self.after_bytes not in (None, after_bytes)
+                    or (before_bytes is not None if self.before == "absent" else not self._valid_size(before_bytes))):
+                raise ValueError("Invalid recorded single-file image sizes")
+            before = self.before
         if row is not None:
             value = json.loads(row["identity"])
             if (row["turn"] != self.turn or row["binding"] != self.binding
@@ -66,4 +98,9 @@ class FilePublication:
                 raise ValueError("The saved single-file publication differs from the dispatch")
             if value is not None:
                 identity = tuple(value)
-        return inspect_single_publication(self.path, self.after, self.token, identity)
+        return inspect_single_publication(self.path, self.after, self.token, identity,
+                                          before=before, before_bytes=before_bytes, after_bytes=after_bytes)
+
+    @staticmethod
+    def _valid_size(value):
+        return type(value) is int and value >= 0

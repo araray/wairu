@@ -1468,8 +1468,12 @@ def build_darwin_tool_handler(
             checkpoint is not None and checkpoint.record_tool_hooks
             and (not (policy_shell_review or policy_file_review or policy_read_observation) or records_headless_hooks)
         ) else None
-        if effects is not None:
-            effects.check(name, arguments)
+        reproposal = effects is not None and effects.check(
+            name, arguments, reviewed_file_reproposal=(
+                native_edit and approvals is not None and metadata["requires_approval"]
+                and (restored_review or pending_decision)
+            ),
+        )
 
         # Run the local guard before remote moderation or an approval.
         runner = hooks() if hooks is not None else None
@@ -1618,6 +1622,9 @@ def build_darwin_tool_handler(
             closes_approval = approvals is not None and approvals.pending is not None
             link = current_darwin_tool_link(effects.turn_id) if closes_approval and effects.turn_id else None
             file_post_hook = local_post_hook if file_approval is not None and (records_headless_edit or grouped_patch) else None
+            if reproposal and (file_approval is None or not approved_file_image(effects.workspace, preview)
+                               or (has_post_hook and file_post_hook is None)):
+                raise PermissionError("A fresh edit after recovery requires its own recorded file review.")
             receipt = await effects.begin(
                 name, arguments, None if editor_offer is not None or (tool_hooks and hook_checkpoint is None) else preview,
                 **({"closes_approval": True} if closes_approval else {}),

@@ -1309,6 +1309,18 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 [verifier_tool] = tools
                 assert verifier_tool.name == name and verifier_tool.parameters["properties"]["command"]["enum"] == [args["command"]]
                 assert context[-1].content.startswith("The required check has no current passing result.")
+            elif last.tool_call_id == "inspect-unpublished":
+                assert "value = 1" in last.content
+                return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "repair-unpublished", "type": "function", "function": {
+                        "name": "patch_file", "arguments": json.dumps({
+                            "path": "answer.py", "old_string": "value = 1", "new_string": "value = 2",
+                        }),
+                    },
+                }]}}
+            elif last.tool_call_id == "repair-unpublished":
+                assert '"replaced": 1' in last.content
+                return {"message": {"role": "assistant", "content": "Applied the newly reviewed edit."}}
             elif names[-1] == "read_file_lines":
                 assert "value = 1" in last.content
                 name = handoff_tool or "patch_file"
@@ -1319,6 +1331,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 else:
                     args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
             elif names[-1] == (handoff_tool or "patch_file"):
+                if Path("interrupted-before-publication").is_file():
+                    assert "pre_image_observed" in last.content and "Publication remains unconfirmed" in last.content
+                    return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "inspect-unpublished", "type": "function",
+                        "function": {"name": "read_file_lines", "arguments": '{"path":"answer.py","limit":1}'},
+                    }]}}
                 if Path("independent-native-write").exists():
                     assert "publication_unconfirmed" in last.content and "Re-read the target" in last.content
                     return {"message": {"role": "assistant", "content": "Kept the independent file change."}}
@@ -5610,6 +5628,28 @@ def test_fallback_snapshot_restores_a_confirmed_single_file_publication(workspac
     code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "Verified the edit.", stderr
     assert undo.undo_last().ok and target.read_bytes() == b"value = 1\n"
+
+
+def test_single_edit_recovers_original_bytes_and_accepts_a_fresh_repair(workspace):
+    from wairu.sessions.turn_diff import read_turn_diff
+
+    turn = interrupted(workspace, "single-before-publication")
+    target = workspace / "answer.py"
+    assert target.read_bytes() == b"value = 1\n"
+    (workspace / "interrupted-before-publication").touch()
+    trace = workspace / "preimage.jsonl"
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(trace)])
+    assert code == 0 and result["response"] == "Applied the newly reviewed edit.", (result, stderr)
+    turn.load()
+    original = turn.call_key(1, "patch_file")
+    repair = turn.call_key(3, "repair-unpublished")
+    assert turn.results[original]["result"]["error_code"] == "pre_image_observed"
+    assert turn.results[repair]["result"]["success"] and turn.approvals[repair]["approved"]
+    selected = read_turn_diff(turn.journal, turn.workspace, turn.id, operation=1)["selected"]
+    assert selected["state"] == "pre-image observed" and not selected["single_file_undo"]
+    link = select_effect_link(inspect_trace(trace), str(turn.result_sequences[original]))
+    assert inspect_effect_link(turn.journal, turn.workspace, turn.id, link)["disposition"] == "Approved pre-image observed"
+    assert not list(workspace.glob(".wairu-patch-*")) and target.read_bytes() == b"value = 2\n"
 
 
 @pytest.mark.parametrize("legacy_feedback", [False, True])

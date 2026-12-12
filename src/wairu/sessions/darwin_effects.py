@@ -21,7 +21,7 @@ from wairu.sessions.darwin_editor_handoff import HANDOFF_OUTCOMES
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION
 from wairu.sessions.darwin_tool_lineage import valid_trace_call
 from wairu.sessions.darwin_source_guidance import compiler_read_suggestions
-from wairu.sessions.file_publication import FilePublication, UNCONFIRMED_PUBLICATION, UNCONFIRMED_PUBLICATION_MESSAGE
+from wairu.sessions.file_publication import PRE_IMAGE_OBSERVED, PUBLICATION_FAILURES, PUBLICATION_OUTCOMES, FilePublication
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision
 from wairu.sessions.tool_outcomes import shell_exit_details, shell_result_summary, tool_failure, tool_outcome_ok
@@ -388,9 +388,10 @@ class DarwinEffectCheckpoint:
         proof = effect.get("file_edit")
         if not self.observe_file_edits or not proof:
             raise ValueError("The saved Darwin observation does not match a recorded local edit.")
-        if effect.get("evidence", {}).get(UNCONFIRMED_PUBLICATION):
-            feedback = {"source": "saved_file_edit", "path": proof["path"], "error_code": UNCONFIRMED_PUBLICATION,
-                        "error": UNCONFIRMED_PUBLICATION_MESSAGE}
+        if failures := PUBLICATION_FAILURES.keys() & effect.get("evidence", {}).keys():
+            error, = failures
+            feedback = {"source": "saved_file_edit", "path": proof["path"], "error_code": error,
+                        "error": PUBLICATION_FAILURES[error]}
             return ObserveResumeCheckpoint(
                 **action.model_dump(),
                 result=ToolResult(tool_call_id=action.action.id, content=json.dumps(feedback, ensure_ascii=False), is_error=True),
@@ -451,7 +452,7 @@ class DarwinEffectCheckpoint:
         return observation
 
     def _recover_file_hook(self, extra: dict, receipt: dict | None) -> dict:
-        """A verified post-image proves the edit but supplies no original hook input."""
+        """A filesystem observation supplies no original post-hook input."""
         hook = extra[FILE_EFFECT_HOOK]
         if (not self.record_due_local_hooks or not isinstance(hook, dict)
                 or hook.keys() != {"effect", "risk", "scope", "observation"}
@@ -628,8 +629,8 @@ class DarwinEffectCheckpoint:
                 observed = await asyncio.to_thread(self.file_publication(receipt).inspect)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 raise ValueError("Could not check the recorded single-file publication.") from exc
-            if observed == "unconfirmed" and self.observe_file_edits:
-                return {**receipt, "state": "failed", "evidence": {UNCONFIRMED_PUBLICATION: True}}
+            if self.observe_file_edits and (error := PUBLICATION_OUTCOMES.get(observed)):
+                return {**receipt, "state": "failed", "evidence": {error: True}}
             matched = observed == "confirmed"
         else:
             path = Path(self.workspace, proof["path"])
@@ -690,7 +691,7 @@ class DarwinEffectCheckpoint:
         evidence = receipt.get("evidence", {})
         if not isinstance(evidence, dict) or evidence.keys() - {
             "exit_code", "timed_out", "job_id", "revision", "post_image_observed", "failed_edits", "patch_states",
-            "editor_outcome", UNCONFIRMED_PUBLICATION,
+            "editor_outcome", *PUBLICATION_FAILURES,
         }:
             raise ValueError("Invalid Darwin effect evidence.")
         if (
@@ -720,12 +721,10 @@ class DarwinEffectCheckpoint:
                     or (receipt["tool"] == "edit_file") != ("failed_edits" in proof)
                     or ("failed_edits" in proof and (type(proof["failed_edits"]) is not int or proof["failed_edits"] < 0))):
                 raise ValueError("Invalid Darwin file edit proof.")
-        if UNCONFIRMED_PUBLICATION in evidence and (
-            evidence.keys() != {UNCONFIRMED_PUBLICATION} or evidence[UNCONFIRMED_PUBLICATION] is not True
-            or receipt["state"] != "failed"
-            or not (receipt.get("file_edit") or {}).get("publication")
-        ):
-            raise ValueError("Invalid Darwin publication outcome.")
+        if PUBLICATION_FAILURES.keys() & evidence.keys():
+            if (len(evidence) != 1 or next(iter(evidence.values())) is not True or receipt["state"] != "failed"
+                    or not (receipt.get("file_edit") or {}).get("publication")):
+                raise ValueError("Invalid Darwin publication outcome.")
         if "patch_files" in receipt:
             patch = receipt["patch_files"]
             if (self.grouped_patch is None or receipt["tool"] != PATCH_FILES or not valid_patch_proof(patch)
@@ -782,7 +781,11 @@ class DarwinEffectCheckpoint:
             return f"{issue} Use wairu turn show {turn_id} --events to inspect the saved invocation."
         return f"{issue} To skip it, use --resume --skip-unknown-effect {receipt['id']}."
 
-    def check(self, name: str, arguments: dict) -> None:
+    def file_pre_image_observed(self, name: str, arguments: dict) -> bool:
+        signature = contract_digest({"tool": name, "arguments": arguments})
+        return self._recovered.get(signature, {}).get("evidence", {}).get(PRE_IMAGE_OBSERVED) is True
+
+    def check(self, name: str, arguments: dict, *, reviewed_file_reproposal: bool = False) -> bool | None:
         signature = contract_digest({"tool": name, "arguments": arguments})
         same = self._recovered.get(signature)
         if self._recovered and name == "run_command" and isinstance(command := arguments.get("command"), str):
@@ -804,6 +807,8 @@ class DarwinEffectCheckpoint:
                         detail += " " + self._compiler_guidance(reads)
                     raise PermissionError(detail)
         if same is not None:
+            if reviewed_file_reproposal and same.get("evidence", {}).get(PRE_IMAGE_OBSERVED):
+                return True
             raise PermissionError("This exact invocation was covered by Darwin recovery.")
 
     def ensure_resolved(self) -> None:

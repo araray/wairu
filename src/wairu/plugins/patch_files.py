@@ -269,8 +269,19 @@ def _copy_file_metadata(source: int, destination: int) -> None:
             os.setxattr(destination, name, value)
 
 
-def _stream_revision(stream) -> str:
-    return "absent" if stream is None else "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+def _stream_revision(stream, *, size: int | None = None) -> str:
+    if stream is None:
+        return "absent"
+    if size is None:
+        return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+    digest = hashlib.sha256()
+    while size:
+        data = stream.read(min(size, 128 * 1024))
+        if not data:
+            raise ValueError("Patch file changed during read")
+        digest.update(data)
+        size -= len(data)
+    return "sha256:" + digest.hexdigest()
 
 
 def _open_write_parents(paths: set[Path], cleanup: ExitStack, *, create: bool = False,
@@ -439,7 +450,9 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
                 if _stream_revision(image) != revision or stat.S_IMODE(staged_info.st_mode) != staged_mode:
                     raise ValueError(f"Staged patch image changed: {path}")
             if publication is not None:
-                publication.record(path, expected, revision, _publication_identity(staged_info))
+                publication.record(path, expected, revision, _publication_identity(staged_info),
+                                   before_bytes=before.st_size if before is not None else None,
+                                   after_bytes=staged_info.st_size)
             observer = _WRITE_IMAGES.get()
             remaining = MAX_BYTES - len(data)
             if observer is not None and expected != revision and remaining >= (before.st_size if before else 0):
@@ -611,25 +624,32 @@ def _publication_identity(info: os.stat_result | None) -> tuple[int, int, int, i
     return info.st_dev, info.st_ino, info.st_mtime_ns, stat.S_IMODE(info.st_mode)
 
 
-def inspect_single_publication(path: Path, revision: str, token: str, identity):
+def inspect_single_publication(path: Path, revision: str, token: str, identity, *,
+                               before: str | None = None, before_bytes: int | None = None,
+                               after_bytes: int | None = None):
     """Inspect an interrupted single-file publication through stable file handles."""
     with _PATCH_WRITER, _open_target(path, allow_missing_parent=True) as target:
         if target is None:
-            return None
+            return "before" if before == "absent" else None
         target.check_parent()
         with target.open_file() as (file, info):
-            matched = _stream_revision(file) == revision
-            published = identity is not None and identity == _publication_identity(info)
+            size = info.st_size if info is not None else None
+            observed = None
+            if file is None or after_bytes is None or size in (before_bytes, after_bytes):
+                observed = _stream_revision(file, size=size)
+            state = None
+            if observed == revision:
+                state = "confirmed" if identity is not None and identity == _publication_identity(info) else "unconfirmed"
+            elif before is not None and observed == before:
+                state = "before"
         stage = _stage_name(token, 0)
         with target.open_file(stage) as (file, info):
             cleanup = (file is not None and (identity is None or identity == _publication_identity(info))
-                       and _stream_revision(file) == revision)
+                       and after_bytes in (None, info.st_size) and _stream_revision(file, size=info.st_size) == revision)
         target.check_parent()
         if cleanup:
             target.remove_stage(stage, info)
-        if not matched:
-            return None
-        return "confirmed" if published else "unconfirmed"
+        return state
 
 
 def inspect_patch_files(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None) -> list[dict]:

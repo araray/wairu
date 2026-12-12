@@ -7782,10 +7782,10 @@ class ToolDispatcher:
         elif details := shell_activity_details(call["name"], saved_result["result"]):
             status = "success" if tool_outcome_ok(call["name"], saved_result["result"]) else "error"
             await self._emit_tool_activity(call["name"], details, status)
-        from wairu.sessions.file_publication import UNCONFIRMED_PUBLICATION
+        from wairu.sessions.file_publication import PUBLICATION_FAILURES
 
         reconciled = saved_result["result"].get("recovery") in (
-            "post_image_observed", UNCONFIRMED_PUBLICATION, PATCH_OBSERVED, TERMINAL_ADOPTED, TERMINAL_CONTROL_ADOPTED,
+            "post_image_observed", *PUBLICATION_FAILURES, PATCH_OBSERVED, TERMINAL_ADOPTED, TERMINAL_CONTROL_ADOPTED,
             MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED, RESEARCH_JOB_RECOVERED, RESEARCH_CLAIM_RECOVERED,
         )
         hook = await self._run_tool_hook(

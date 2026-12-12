@@ -758,6 +758,10 @@ async def run_headless_darwin_turn(
             if recover_local_hook:
                 check_deadline()
                 observe_resume = await effects.saved_local_hook_observation(earlier, hook_runner=hook_runner, state=state)
+            if effects is not None and observe_resume is not None and effects.file_pre_image_observed(
+                observe_resume.action.name, observe_resume.action.arguments,
+            ):
+                state.scope_file_pre_image(observe_resume)
             if (policy_shell_review and observe_resume is not None
                     and (pending_shell := recording.extra.get("pending_shell_observation"))):
                 effect = pending_shell["effect"]

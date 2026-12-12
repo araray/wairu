@@ -10,7 +10,7 @@ from uuid import UUID
 from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, INTERACTIVE_TURN
-from wairu.sessions.file_publication import UNCONFIRMED_PUBLICATION
+from wairu.sessions.file_publication import PUBLICATION_LABELS
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 
@@ -39,8 +39,8 @@ def _edit_outcome(files, request, approval, effect, saved):
         state = "stale target" if saved["result"].get("error_code") == "stale_target" else "blocked"
         return state, ["unknown" if effect else "not started"] * len(files)
     result = saved["result"]
-    if result.get("error_code") == UNCONFIRMED_PUBLICATION:
-        return "publication unconfirmed", ["publication unconfirmed"] * len(files)
+    if state := PUBLICATION_LABELS.get(result.get("error_code")):
+        return state, [state] * len(files)
     proof = effect.get("proof") or {}
     payload = result.get("result")
     if not result.get("success") or not isinstance(payload, dict):

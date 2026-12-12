@@ -1163,7 +1163,8 @@ main()
 
 @pytest.mark.parametrize("boundary", [
     "post-image", "diverged", "partial", "create", "review", "due-hook", "started-hook", "post-image-hook",
-    "stream-decision", "matching-external", "matching-no-undo",
+    "stream-decision", "matching-external", "matching-no-undo", "before-publication", "before-creation",
+    "before-reproposal",
 ])
 def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundary):
     from wairu.sessions.journal import SessionJournal
@@ -1172,12 +1173,14 @@ def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundar
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     target = workspace / "candidate.txt"
-    if boundary != "create":
+    before_publication = boundary.startswith("before-")
+    repropose = boundary == "before-reproposal"
+    if boundary not in {"create", "before-creation"}:
         target.write_bytes(b"BEFORE\r\n" if boundary == "post-image" else b"BEFORE\n")
         target.chmod(0o640)
     barrier, hook_ledger, release = (tmp_path / name for name in ("edit", "hook-calls", "release-hook"))
     tool, arguments = "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
-    if boundary == "create":
+    if boundary in {"create", "before-creation"}:
         tool, arguments = "write_file", {"path": target.name, "content": "AFTER\n"}
     elif boundary == "partial":
         tool, arguments = "edit_file", {"path": target.name, "atomic": False, "edits": [
@@ -1213,7 +1216,7 @@ def stop_after_observation(self):
     Path({str(tmp_path / 'publication-observed')!r}).write_text(state or "missing")
     time.sleep(120)
 
-if {matching!r}:
+if {matching or before_publication!r}:
     _Target.publish = stop_before_publish
     FilePublication.inspect = stop_after_observation
 
@@ -1275,8 +1278,10 @@ main()
             profile.write_text(profile.read_text() + "headless_observe_shell_results = false\n\n[wairu.hooks]\npost_tool = "
                                + json.dumps([sys.executable, "-B", str(hook)]) + "\n")
         allowed_tools = f"{tool},run_command" if boundary == "post-image" else tool
+        if repropose:
+            allowed_tools += ",read_file_lines,run_command"
         options = ["--engine", "darwin", "--record-turn", "--allowed-tools", allowed_tools, "--output-format", "jsonl"]
-        if boundary == "post-image":
+        if boundary == "post-image" or repropose:
             verifier, verifier_ledger = tmp_path / "verify.py", tmp_path / "verified"
             verifier.write_text("from pathlib import Path\nassert Path('candidate.txt').read_text() == 'AFTER\\n'\n"
                                 f"with Path({str(verifier_ledger)!r}).open('a') as log: print('verified', file=log)\n")
@@ -1297,7 +1302,9 @@ main()
         finally:
             release.touch()
         assert len(provider.requests) == 2 and not provider.failures
-        assert target.read_text() == ("BEFORE\n" if during_review or stream_decision or matching else "AFTER\n")
+        original = None if boundary == "before-creation" else b"BEFORE\n"
+        after_cut = target.read_bytes() if target.exists() else None
+        assert after_cut == (original if during_review or stream_decision or matching or before_publication else b"AFTER\n")
         shown = run("turn", "show", turn)
         assert shown.returncode == 0, shown.stderr
         status = json.loads(shown.stdout)
@@ -1329,22 +1336,22 @@ main()
         if matching:
             target.write_bytes(b"AFTER\n")
             independent_mtime = target.stat().st_mtime_ns
-            if boundary == "matching-external":
-                observed = tmp_path / "publication-observed"
-                with subprocess.Popen([*launcher, "--config", str(profile), *resume], cwd=workspace, env=env,
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-                    try:
-                        deadline = time.monotonic() + 60
-                        while not observed.is_file() and process.poll() is None and time.monotonic() < deadline:
-                            time.sleep(0.05)
-                        reached = observed.is_file() and process.poll() is None
-                    finally:
-                        if process.poll() is None:
-                            process.kill()
-                        _, stderr = process.communicate(timeout=6)
-                    assert reached, stderr.decode()
-                assert observed.read_text() == "unconfirmed"
-                assert not list(workspace.glob(".wairu-patch-*")) and len(provider.requests) == 2
+        if boundary in {"matching-external", "before-publication"}:
+            observed = tmp_path / "publication-observed"
+            with subprocess.Popen([*launcher, "--config", str(profile), *resume], cwd=workspace, env=env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    deadline = time.monotonic() + 60
+                    while not observed.is_file() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    reached = observed.is_file() and process.poll() is None
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    _, stderr = process.communicate(timeout=6)
+                assert reached, stderr.decode()
+            assert observed.read_text() == ("unconfirmed" if matching else "before")
+            assert not list(workspace.glob(".wairu-patch-*")) and len(provider.requests) == 2
         if boundary == "diverged":
             target.write_text("EXTERNAL CHANGE\n")
             refused = run(*resume)
@@ -1363,6 +1370,8 @@ main()
             expected = "unknown" if boundary == "started-hook" else "not_run"
             assert skipped.returncode == 0 and json.loads(skipped.stdout)["outcome"] == expected, skipped.stderr
 
+        repair = []
+
         def finish(body):
             messages = json.dumps(body["messages"])
             assert "strategic planning agent" not in messages and target.name in messages
@@ -1370,10 +1379,23 @@ main()
                 assert "saved_file_edit" in messages
             if matching:
                 assert "publication_unconfirmed" in messages
+            if before_publication:
+                assert "pre_image_observed" in messages and "Re-read the target" in messages
+                assert "Publication remains unconfirmed" in messages
             if boundary == "partial":
                 assert "Only part of the approved edit applied" in messages
             if "You are a reflective AI agent" in messages:
+                if repropose and repair != ["read", "patch"]:
+                    return "STEP_COMPLETED: no\nPROGRESS: 0.25"
                 return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+            if repropose and not repair:
+                assert target.read_bytes() == original
+                repair.append("read")
+                return "read-unpublished", "read_file_lines", {"path": target.name, "limit": 1}
+            if repropose and repair == ["read"]:
+                assert "1|BEFORE" in messages
+                repair.append("patch")
+                return "review-again", tool, arguments
             return "Final Answer: The original file edit was observed."
 
         provider.answer = finish
@@ -1383,10 +1405,11 @@ main()
         assert resumed.returncode == 0 and not provider.failures, resumed.stdout + resumed.stderr
         outcome = json.loads(resumed.stdout)
         assert outcome["response"] == "The original file edit was observed."
-        [call] = [row for row in outcome["tool_calls"] if row["name"] == tool]
-        assert call["name"] == tool and call["approved"] and call["ok"] == (boundary != "partial" and not matching)
-        [effect] = outcome["native_effects"]
-        assert effect["tool"] == tool and effect["state"] == ("failed" if boundary == "partial" or matching else "succeeded")
+        call, *replacements = [row for row in outcome["tool_calls"] if row["name"] == tool]
+        failed = boundary == "partial" or matching or before_publication
+        assert call["name"] == tool and call["approved"] and call["ok"] is not failed
+        effect, *later_effects = [row for row in outcome["native_effects"] if row["tool"] == tool]
+        assert effect["tool"] == tool and effect["state"] == ("failed" if failed else "succeeded")
         if boundary != "review" and not stream_decision:
             assert call["effect"] == status["effect"]["id"] and call["recovered"]
         if stream_decision:
@@ -1399,7 +1422,26 @@ main()
             assert not hook_ledger.exists()
         elif during_review:
             assert hook_ledger.read_text() == "guard\n"
-        assert target.read_text() == "AFTER\n"
+        if repropose:
+            [replacement_call], [replacement_effect] = replacements, later_effects
+            assert replacement_call["approved"] and replacement_call["ok"]
+            assert replacement_effect["state"] == "succeeded" and replacement_effect["id"] != effect["id"]
+            assert outcome["required_check"]["status"] == "passed" and verifier_ledger.read_text() == "verified\n"
+        else:
+            assert not replacements and not later_effects
+        assert (target.read_bytes() if target.exists() else None) == (original if before_publication and not repropose
+                                                                      else b"AFTER\n")
+        if before_publication:
+            saved = run("turn", "diff", turn, "--operation", "1", "--json")
+            assert saved.returncode == 0, saved.stderr
+            edit = json.loads(saved.stdout)["selected"]
+            assert edit["state"] == "pre-image observed" and not edit["single_file_undo"]
+            if repropose:
+                fresh = json.loads(run("turn", "diff", turn, "--operation", "2", "--json").stdout)["selected"]
+                assert fresh["state"] == "applied" and fresh["single_file_undo"]
+            assert not list(workspace.glob(".wairu-patch-*"))
+            calls = len(provider.requests)
+            assert json.loads(run(*resume).stdout) == outcome and len(provider.requests) == calls
         if matching:
             saved = run("turn", "diff", turn, "--json")
             assert saved.returncode == 0, saved.stderr
