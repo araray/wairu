@@ -2255,9 +2255,9 @@ async def test_guarded_worker_retains_delivered_steering_outside_trimmed_history
             return [body for _, body in calls if body["model"] == "kimi-fixture"]
 
         async def omit_optional_history(manager, session, *args, **kwargs):
-            if len(worker_calls()) == 2:
+            if len(worker_calls()) >= 2:
                 older = {message.id: False for message in session.messages
-                         if message.role == "user" and first in message.content}
+                         if message.role == "user" and (first in message.content or latest in message.content)}
                 trimmed.extend(older)
                 kwargs["message_inclusion_map"] = {**(kwargs.get("message_inclusion_map") or {}), **older}
             return await prepare(manager, session, *args, **kwargs)
@@ -2295,6 +2295,27 @@ async def test_guarded_worker_retains_delivered_steering_outside_trimmed_history
             assert mandatory.index(first) < mandatory.index(latest)
         member, _ = cli(["swarm", "status", result["batch_id"]])["members"]
         assert [delivery["state"] for delivery in member["messages"]] == ["delivered", "delivered"]
+        continued = await swarm.run(
+            "follow-up", "Inspect {{item}}", ["unrelated fresh review"], member_models=[DEEP],
+            resume_agent_ids={result["members"][0]["agent_id"]: "Continue the comparison with gamma."},
+        )
+        assert continued["ok"], continued
+        assert len(worker_calls()) == 4
+        opening = worker_calls()[-1]["messages"]
+        assert "Continue the comparison with gamma." in opening[-1]["content"]
+        assert first not in "\n".join(row["content"] or "" for row in opening[:-1] if row["role"] != "system")
+        mandatory = "\n".join(row["content"] for row in opening if row["role"] == "system")
+        mandatory += "\n" + opening[-1]["content"]
+        assert mandatory.count(first) == mandatory.count(latest) == int(retain)
+        if retain:
+            assert mandatory.index(first) < mandatory.index(latest) < mandatory.index("Continue the comparison with gamma.")
+        fresh_wire = [body for _, body in calls if body["model"] == "deepseek-fixture"][-1]
+        assert "unrelated fresh review" in json.dumps(fresh_wire)
+        assert first not in json.dumps(fresh_wire) and latest not in json.dumps(fresh_wire)
+        timeline = cli(["swarm", "timeline", continued["batch_id"], "--member", "1"])
+        assert [row["inherited_operator_instruction_count"] for row in timeline["worker_events"]
+                if "inherited_operator_instruction_count" in row] == ([2] if retain else [])
+        assert first not in json.dumps(timeline) and latest not in json.dumps(timeline)
     finally:
         await client.close()
 

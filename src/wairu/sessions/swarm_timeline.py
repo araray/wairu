@@ -442,10 +442,13 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     reopens_text = manifest.get("worker_compaction", {}).get("policy", {}).get("rolling_reopen_text_reads")
     previous_cut = None
     legacy_roster = False
+    inherited_instructions = 0
 
     def bound_rows():
-        nonlocal previous_cut, legacy_roster
+        nonlocal previous_cut, legacy_roster, inherited_instructions
         for row in rows:
+            if row["kind"] == "turn.opened" and isinstance(selection := row["body"].get("inherited_operator_instructions"), list):
+                inherited_instructions = len(selection)
             if reopens_text and row["kind"] == WORKER_COMPACTION_EVENT:
                 legacy_roster = legacy_roster or inherited_saved_text_roster(previous_cut, row["body"]) is not None
                 previous_cut = row["body"]
@@ -500,6 +503,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     from wairu.sessions.swarm_index import INDEX_READER
 
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed, extra_tool_labels=(INDEX_READER,))
+    if inherited_instructions:
+        entries[1]["inherited_operator_instruction_count"] = inherited_instructions
     for sequence, reason in limit_reasons.items():
         entries[sequence]["darwin_limit_reason"] = reason
     for sequence, body in phases.items():
@@ -1098,6 +1103,8 @@ def format_swarm_worker_entry(entry):
     text = format_timeline_entry(entry)
     heading, sep, details = text.partition("\n")
     prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
+    if inherited := entry.get("inherited_operator_instruction_count"):
+        details += ("\n" if details else "") + f"  Inherited operator instructions · {inherited}"
     if generation := entry.get("retry_generation"):
         details += ("\n" if details else "") + f"  Resend authorized in generation {generation}"
     if phase := entry.get("darwin_phase"):

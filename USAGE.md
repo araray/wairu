@@ -3974,6 +3974,11 @@ A resumed worker can keep its original stream origin. An explicit restart
 opens a new origin and leaves the old attempt visible. A native request start
 links to the batch start for its generation. Retry authorization and adoption
 of a saved reply point back to the original request in the same worker turn.
+A guarded Lite worker carries confirmed operator corrections into its next
+iteration or an approved follow-up of the same worker. The timeline shows
+the number of inherited corrections. Set
+`[wairu.protocol] retain_delivered_worker_steering = false` to disable this
+behavior for new turns.
 
 Enter `/swarm timeline BATCH_ID [--member N]` from the lite composer. In AVUI,
 use the arrow keys and Enter to inspect a receipt, Tab to read the detail and

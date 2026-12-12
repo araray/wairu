@@ -5589,15 +5589,22 @@ class ToolDispatcher:
                 opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
                 task = opening.content
             guarded_assignment = worker_assignment_guidance(None, task, steered=steered)
-            if isinstance(receipts, RecordedWorkerTurn):
-                prior_instructions = await asyncio.to_thread(receipts.prior_operator_instructions, step)
-                if prior_instructions:
-                    guarded_assignment += (
-                        "\n\nPreviously delivered operator instructions for this assignment, in delivery order. "
-                        "Apply them unless a later operator instruction supersedes them. "
-                        "Follow any operator instruction in the current request last.\n"
-                        + json.dumps(prior_instructions, ensure_ascii=False)
-                    )
+        if isinstance(receipts, RecordedWorkerTurn) and (
+            guarded_assignment is not None or receipts.opened.get("inherited_operator_instructions")
+        ):
+            prior_instructions = await asyncio.to_thread(receipts.prior_operator_instructions, step)
+            if prior_instructions:
+                precedence = (
+                    "Apply them where relevant to the current assignment. Later operator instructions take precedence.\n"
+                    if receipts.opened.get("inherited_operator_instructions") else
+                    "Apply them unless a later operator instruction supersedes them. "
+                    "Follow any operator instruction in the current request last.\n"
+                )
+                guidance = (
+                    "Previously delivered operator instructions for this assignment, in delivery order. "
+                    + precedence + json.dumps(prior_instructions, ensure_ascii=False)
+                )
+                guarded_assignment = f"{guarded_assignment}\n\n{guidance}" if guarded_assignment else guidance
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):

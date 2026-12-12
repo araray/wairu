@@ -23,7 +23,9 @@ from wairu.sessions.coding_receipts import (
     GUARDED_WORKER_CONTEXT_VERSIONS,
     GUARDED_WORKER_CONTEXT_TURN_VERSION,
     GUARDED_WORKER_FEEDBACK_TURN_VERSION,
+    GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION,
     GUARDED_WORKER_STEERING_TURN_VERSION,
+    GUARDED_WORKER_STEERING_VERSIONS,
     POOLED_CODING_RECEIPT_VERSION,
     CodingReceipts,
     UnsettledTurn,
@@ -446,9 +448,22 @@ class RecordedWorkerTurn(CodingReceipts):
                     assignment = body.get("guarded_feedback_assignment")
                     if not isinstance(assignment, str) or bool(assignment) != bool(body.get("prompt")):
                         raise ValueError("Invalid guarded worker feedback assignment")
-                if version == GUARDED_WORKER_STEERING_TURN_VERSION and not self.worker.steering:
+                if version in GUARDED_WORKER_STEERING_VERSIONS and not self.worker.steering:
                     raise ValueError("Retained steering requires a worker input inbox")
+                if version == GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION:
+                    last = 0
+                    inherited = body.get("inherited_operator_instructions")
+                    if not isinstance(inherited, list) or not inherited:
+                        raise ValueError("The inherited worker instructions are unavailable")
+                    for item in inherited:
+                        if (not isinstance(item, dict) or item.keys() != {"sequence", "text"}
+                                or type(item["sequence"]) is not int or item["sequence"] <= last
+                                or not isinstance(item["text"], str) or not item["text"].strip()):
+                            raise ValueError("Invalid inherited worker instruction")
+                        last = item["sequence"]
                 version = body.get("guarded_worker_profile_version")
+            if "inherited_operator_instructions" in body and body.get("version") != GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION:
+                raise ValueError("Unsupported inherited worker steering policy")
             if (
                 version != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
                 or type(body.get("rounds")) is not int or body["rounds"] <= 0
@@ -1000,25 +1015,40 @@ class RecordedWorkerTurn(CodingReceipts):
         if focused_revision_read_retry and focused_edits and self.worker.engine is None and self.worker.checkout is not None:
             validation_policy = BATCH_PATCH_REVISION_POLICY if focused_batch_revision_read_retry else FOCUSED_PATCH_REVISION_POLICY
         context = {}
-        if self.worker.compaction:
+        inherit_steering = guarded_context and version == GUARDED_WORKER_STEERING_TURN_VERSION and (
+            self.iteration > 0 or self.worker.forked
+        )
+        if self.worker.compaction or inherit_steering:
             from wairu.sessions.coding_handoff import handoff_pin
+            from wairu.sessions.swarm_history_inputs import earlier_operator_instructions
 
-            def read_pin(db):
-                return handoff_pin(db, self.workspace, self.parent, self.worker.session)
+            def read_context(db):
+                pin = handoff_pin(db, self.workspace, self.parent, self.worker.session) if self.worker.compaction else None
+                try:
+                    inherited = earlier_operator_instructions(db, self.worker, self.iteration) if inherit_steering else []
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise UnsettledTurn("worker_input_changed", "A prior worker instruction could not be verified") from exc
+                return pin, inherited
 
             def read():
                 with self.journal.transaction() as db:
-                    return read_pin(db)
+                    db.execute("BEGIN")
+                    return read_context(db)
 
-            pin = await asyncio.to_thread(read)
+            pin, inherited = await asyncio.to_thread(read)
 
             def admit(db):
-                if read_pin(db) != pin:
-                    raise JournalConflict("The worker handoff changed during turn admission")
+                if read_context(db) != (pin, inherited):
+                    raise JournalConflict("The worker history changed during turn admission")
 
-            context = {"compaction": self.worker.compaction["policy"], "before_insert": admit}
+            context["before_insert"] = admit
+            if self.worker.compaction:
+                context["compaction"] = self.worker.compaction["policy"]
             if pin:
                 context["history_handoff"] = pin
+            if inherited:
+                version = GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION
+                context["inherited_operator_instructions"] = inherited
         await self.add(
             "turn.opened", "", version=version if guarded_context else self._receipt_version(),
             **({"guarded_worker_profile_version": self._receipt_version()} if guarded_context else {}),
@@ -1159,10 +1189,12 @@ class RecordedWorkerTurn(CodingReceipts):
         return bool(self._step_inputs.get(step))
 
     def prior_operator_instructions(self, step):
-        """Recover confirmed instructions for the current task from settled provider steps."""
-        if self.opened.get("version") != GUARDED_WORKER_STEERING_TURN_VERSION:
+        """Return admitted historical instructions and the current turn's confirmed corrections."""
+        if self.opened.get("version") not in GUARDED_WORKER_STEERING_VERSIONS:
             return []
-        retained = []
+        retained = list(self.opened.get("inherited_operator_instructions", ()))
+        if not step:
+            return retained
         with self.journal.transaction() as db:
             db.execute("BEGIN")
             for previous, settled in sorted(self.steps.items()):

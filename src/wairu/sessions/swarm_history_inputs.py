@@ -2,10 +2,12 @@
 
 import json
 from collections import Counter
+from itertools import pairwise
 
 from wairu.sessions.coding_handoff import POLICY, _event
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_continuations import continuation_records, stable_worker_chain
+from wairu.sessions.swarm_inbox import _cross_peer_fields, message_source
 
 MAX_ARCHIVED_INPUTS = 32
 
@@ -105,13 +107,12 @@ def _handoff_queries(body):
     return queries
 
 
-def _lineage_positions(db, worker, manifest):
+def _worker_lineage(db, worker, manifest):
     sources = continuation_records(manifest)
     here = f"{worker.batch}/{worker.member}"
     stable = sources[worker.member - 1]["agent_id"] if worker.member <= len(sources) else here
     chain = stable_worker_chain(db, worker.workspace, worker.parent, stable)
-    scope = [location.id for location in chain]
-    return scope[:scope.index(here) + 1]
+    return chain[:[location.id for location in chain].index(here) + 1]
 
 
 def _original_delivery(db, worker, row):
@@ -131,11 +132,55 @@ def _original_delivery(db, worker, row):
         or opening["llmcore_session_id"] != original.session or original.turn_id(iteration) != row["turn"]
     ):
         raise ValueError("The archived delivery differs from its worker turn")
-    proof = original.turn(iteration).trace_input_delivery(db, start, limit=MAX_ARCHIVED_INPUTS)
+    limit = len(start["guarded_input"].get("sequences", ())) or 1
+    proof = original.turn(iteration).trace_input_delivery(db, start, limit=limit)
     [entry] = [item for item in proof["entries"] if item["sequence"] == row["message"] and item["state"] == "delivered"]
     return {
         **entry, "batch_id": batch, "member": member, "turn_id": row["turn"], "attempt_sequence": row["attempt"],
     }
+
+
+def earlier_operator_instructions(db, worker, iteration):
+    """Read confirmed owner instructions from closed turns of this worker's lineage."""
+    if not _has_occurrences(db):
+        return []
+    opening = db.execute(
+        "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (worker.batch,),
+    ).fetchone()
+    lineage = _worker_lineage(db, worker, json.loads(opening["body"]))
+    positions = [
+        [previous.batch, previous.member, successor.source["history"]["session_id"], successor.source["generation"]]
+        for previous, successor in pairwise(lineage)
+    ]
+    positions.append([worker.batch, worker.member, worker.session, worker.generation])
+    fields, join = _cross_peer_fields(db)
+    rows = db.execute(
+        f"""SELECT x.*,m.*,o.body AS opening,b.body AS manifest,e.body AS start{fields}
+            FROM json_each(?) p
+            JOIN swarm_input_occurrences x ON x.session=json_extract(p.value,'$[2]')
+              AND x.generation<=json_extract(p.value,'$[3]')
+            JOIN swarm_messages m ON m.seq=x.message AND m.batch=json_extract(p.value,'$[0]')
+              AND m.member=json_extract(p.value,'$[1]') {join}
+            JOIN streams s ON s.id=x.turn AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+            JOIN events o ON o.stream=x.turn AND o.seq=1 AND o.kind='turn.opened'
+            JOIN events b ON b.stream=m.batch AND b.seq=1 AND b.kind='batch.opened'
+            JOIN events e ON e.stream=x.turn AND e.seq=x.attempt AND e.kind='attempt.started'
+            WHERE x.session=json_extract(o.body,'$.llmcore_session_id')
+            AND (m.batch<>? OR json_extract(o.body,'$.worker.iteration')<?)
+            AND (json_extract(e.body,'$.step')>0 OR json_extract(o.body,'$.prompt')<>'')
+            AND EXISTS(SELECT 1 FROM events c WHERE c.stream=x.turn AND c.kind='turn.closed')
+            ORDER BY x.message""",
+        (json.dumps(positions), worker.workspace, worker.parent, worker.batch, iteration),
+    )
+    retained = []
+    for row in rows:
+        if message_source(row):
+            continue
+        proof = _original_delivery(db, worker, row)
+        if proof.get("source") or (retained and row["message"] <= retained[-1]["sequence"]):
+            raise ValueError("A prior worker instruction differs from its confirmed delivery")
+        retained.append({"sequence": row["message"], "text": row["text"]})
+    return retained
 
 
 def _input_rows(db, worker, lineage, occurrence_keys, *, copied=False):
@@ -169,7 +214,8 @@ def inspect_copied_inputs(db, worker, manifest, positions):
     ).fetchone():
         return None
     prefix = sources[worker.member - 1]["history"]
-    rows = _input_rows(db, worker, _lineage_positions(db, worker, manifest)[:-1], positions, copied=True)
+    lineage = [position.id for position in _worker_lineage(db, worker, manifest)[:-1]]
+    rows = _input_rows(db, worker, lineage, positions, copied=True)
     if not rows:
         return None
     entries, unavailable = [], False
@@ -198,7 +244,8 @@ def inspect_handoff_inputs(db, worker, manifest, pin, *, publishing_turn=None):
     queries = _handoff_queries(body)
     if not queries:
         return None
-    rows = _input_rows(db, worker, _lineage_positions(db, worker, manifest), queries)
+    lineage = [position.id for position in _worker_lineage(db, worker, manifest)]
+    rows = _input_rows(db, worker, lineage, queries)
     if not rows:
         return None
     entries, unavailable = [], False
