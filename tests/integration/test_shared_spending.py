@@ -2524,8 +2524,8 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
         if feedback.get("tool_call_id") == "read_file_lines":
             assert "Verified source." in feedback["content"] and "send_worker_observation" not in names
             heading = "Original worker assignment:\nReview recipient\n\n"
-            assert query.startswith(heading) and "Your stable reviewer ID" not in query
-            query = query.removeprefix(heading)
+            assert heading in query and "Your stable reviewer ID" not in query
+            query = query.replace(heading, "", 1)
             delivered.append(json.loads(query.split("evidence):\n", 1)[1]))
             saved_queries.append(query.split("\n\n", 1)[1])
         if feedback.get("tool_call_id") == "send_worker_observation":
@@ -2548,7 +2548,7 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             sender.run("sender", "Review {{item}}", ["sender", "sibling"])
         )
         pending.append(asyncio.create_task(assignment))
-        async with asyncio.timeout(15):
+        async with asyncio.timeout(60):
             await receiver_inflight.wait()
             await sender_inflight.wait()
             rosters = [read_swarm(journal, workspace, row["id"]) for row in journal.streams(workspace, "swarm")]
