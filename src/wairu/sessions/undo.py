@@ -103,7 +103,8 @@ class UndoManager:
     # Recording
     # ------------------------------------------------------------------
 
-    def record(self, tool_name: str, target_path: str, *, expected_post: str | None = None) -> Optional[Path]:
+    def record(self, tool_name: str, target_path: str, *, expected_post: str | None = None,
+               publication_token: str | None = None) -> Optional[Path]:
         """Snapshot ``target_path``'s pre-image before a mutation.
 
         Args:
@@ -115,12 +116,12 @@ class UndoManager:
             was skipped/failed (never raises).
         """
         try:
-            return self._record(tool_name, Path(target_path), expected_post)
+            return self._record(tool_name, Path(target_path), expected_post, publication_token)
         except Exception as e:
             logger.warning("Undo snapshot failed for %s(%s): %s", tool_name, target_path, e)
             return None
 
-    def _record(self, tool_name: str, target: Path, expected_post: str | None) -> Optional[Path]:
+    def _record(self, tool_name: str, target: Path, expected_post: str | None, publication_token: str | None) -> Optional[Path]:
         existed = target.is_file()
         if not existed and target.exists():
             logger.debug("Undo snapshot skipped: %s is not a regular file", target)
@@ -139,6 +140,7 @@ class UndoManager:
             shutil.copy2(target, snapshot / "pre_image")
         (snapshot / "meta.json").write_text(
             json.dumps({"tool": tool_name, "path": str(target), "existed": existed,
+                        **({"publication": publication_token} if publication_token is not None else {}),
                         **({"expected_post": expected_post} if expected_post is not None else {})}),
             encoding="utf-8",
         )
@@ -230,6 +232,12 @@ class UndoManager:
             if not str(target):
                 raise ValueError("snapshot meta has no target path")
 
+            if token := meta.get("publication"):
+                from wairu.sessions.turn_undo import verify_snapshot_publication
+
+                journal = self._patches.journal if self._patches else None
+                before = file_revision(snapshot / "pre_image") if existed else "absent"
+                verify_snapshot_publication(journal, self.workspace, token, target, before, meta.get("expected_post"))
             if "expected_post" in meta and (
                 target.resolve() != target or file_revision(target) != meta["expected_post"]
             ):

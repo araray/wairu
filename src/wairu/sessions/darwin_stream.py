@@ -1699,11 +1699,11 @@ def build_darwin_tool_handler(
                 elif patch_plan is not None:
                     payload = await effects.commit_grouped_patch(receipt, patch_plan)
                     result = {"success": True, "result": payload}
-                elif receipt is not None and file_approval is not None and native_edit and not tool_hooks:
-                    from wairu.plugins.patch_files import observe_write_images
+                elif receipt is not None and file_approval is not None and native_edit:
+                    from wairu.plugins.patch_files import observe_file_publication, observe_write_images
 
-                    capture = effects.file_undo_capture(receipt, preview)
-                    with observe_write_images(capture) if capture is not None else nullcontext():
+                    capture = effects.file_undo_capture(receipt, preview) if not tool_hooks else None
+                    with observe_file_publication(effects.file_publication(receipt)), observe_write_images(capture):
                         result = await execute_tool(tool_def, execution_arguments)
                 else:
                     result = await execute_tool(tool_def, execution_arguments)

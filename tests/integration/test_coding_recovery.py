@@ -1319,6 +1319,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 else:
                     args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
             elif names[-1] == (handoff_tool or "patch_file"):
+                if Path("independent-native-write").exists():
+                    assert "publication_unconfirmed" in last.content and "Re-read the target" in last.content
+                    return {"message": {"role": "assistant", "content": "Kept the independent file change."}}
                 if Path("stale-approval").exists():
                     assert "[stale_target]" in last.content and "Re-read" in last.content
                     return {"message": {"role": "assistant", "content": "The original edit is stale."}}
@@ -1557,6 +1560,29 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             Event().wait()
 
         _Target.install = checkpoint_install
+    elif crash == "single-before-publication":
+        from threading import Event
+
+        from wairu.plugins.patch_files import _Target
+
+        def checkpoint_publication(target, name, *, create):
+            reached.set()
+            Event().wait()
+
+        _Target.publish = checkpoint_publication
+
+    if (workspace / "legacy-undo-snapshot").exists():
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.undo import UndoManager
+
+        tool_dispatch.MAX_UNDO_IMAGE_BYTES = 0
+        configure_dispatcher = tool_dispatch.ToolDispatcher.__init__
+
+        def configure_undo(self, *args, **kwargs):
+            configure_dispatcher(self, *args, **kwargs)
+            self._undo_manager = UndoManager(workspace, journal=default_journal())
+
+        tool_dispatch.ToolDispatcher.__init__ = configure_undo
 
     def load(manager):
         manager._providers["fixture"] = provider
@@ -5532,6 +5558,58 @@ def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(works
         assert memory_text not in json.dumps(turn.status()) and memory_text not in capture.read_text()
         assert memory_text not in json.dumps(timeline)
         assert asyncio.run(update_memory()) == 1
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["journal-images", "fallback-snapshot"])
+def test_single_edit_recovery_preserves_an_independent_matching_write(workspace, fallback):
+    from wairu.plugins.workspace import resolve_workspace_path
+    from wairu.sessions.turn_diff import read_turn_diff
+    from wairu.sessions.undo import UndoManager
+
+    if fallback:
+        (workspace / "legacy-undo-snapshot").touch()
+    turn = interrupted(workspace, "single-before-publication")
+    target = workspace / "answer.py"
+    assert target.read_bytes() == b"value = 1\n"
+    target.write_bytes(b"value = 2\n")
+    mtime = target.stat().st_mtime_ns
+    (workspace / "independent-native-write").touch()
+    undo = UndoManager(workspace, journal=turn.journal)
+
+    def resolve(tool):
+        assert tool == "patch_file"
+        return lambda path, *, write: resolve_workspace_path(path, [str(workspace)])
+
+    if fallback:
+        assert undo.list_snapshots()
+    assert not undo.undo_last(resolve_single=resolve).ok and target.stat().st_mtime_ns == mtime
+    trace = workspace / "publication.jsonl"
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(trace)])
+    assert code == 0 and result["response"] == "Kept the independent file change.", stderr
+    turn.load()
+    key = turn.call_key(1, "patch_file")
+    assert turn.results[key]["result"]["error_code"] == "publication_unconfirmed"
+    assert not (workspace / "checks").exists() and not list(workspace.glob(".wairu-patch-*"))
+    diff = read_turn_diff(turn.journal, turn.workspace, turn.id)["selected"]
+    assert diff["state"] == "publication unconfirmed" and not diff["single_file_undo"]
+    link = select_effect_link(inspect_trace(trace), str(turn.result_sequences[key]))
+    assert inspect_effect_link(turn.journal, turn.workspace, turn.id, link)["disposition"] == "Single-file publication unconfirmed"
+    assert not undo.undo_last(resolve_single=resolve).ok
+    assert target.read_bytes() == b"value = 2\n" and target.stat().st_mtime_ns == mtime
+
+
+def test_fallback_snapshot_restores_a_confirmed_single_file_publication(workspace):
+    from wairu.sessions.undo import UndoManager
+
+    (workspace / "legacy-undo-snapshot").touch()
+    turn = interrupted(workspace, "patch_file")
+    undo = UndoManager(workspace, journal=turn.journal)
+    target = workspace / "answer.py"
+    assert undo.list_snapshots() and not undo.undo_last().ok
+    assert target.read_bytes() == b"value = 2\n"
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Verified the edit.", stderr
+    assert undo.undo_last().ok and target.read_bytes() == b"value = 1\n"
 
 
 @pytest.mark.parametrize("legacy_feedback", [False, True])

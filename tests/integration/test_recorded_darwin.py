@@ -1163,7 +1163,7 @@ main()
 
 @pytest.mark.parametrize("boundary", [
     "post-image", "diverged", "partial", "create", "review", "due-hook", "started-hook", "post-image-hook",
-    "stream-decision",
+    "stream-decision", "matching-external", "matching-no-undo",
 ])
 def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundary):
     from wairu.sessions.journal import SessionJournal
@@ -1187,14 +1187,35 @@ def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundar
     settled = boundary in {"due-hook", "partial", "create"}
     during_review = boundary == "review"
     stream_decision = boundary == "stream-decision"
+    matching = boundary.startswith("matching-")
     launcher = [sys.executable, "-c", f"""
 import asyncio
+import time
 from pathlib import Path
 from wairu.cli.main import main
+from wairu.plugins.patch_files import _Target
 from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
 from wairu.sessions.darwin_recording import DarwinRecording
+from wairu.sessions.file_publication import FilePublication
 original_settle = DarwinEffectCheckpoint.settle
 original_checkpoint = DarwinRecording.checkpoint
+publish = _Target.publish
+observe = FilePublication.inspect
+
+def stop_before_publish(self, stage, **options):
+    if self.path.name == {target.name!r}:
+        Path({str(barrier)!r}).touch()
+        time.sleep(120)
+    return publish(self, stage, **options)
+
+def stop_after_observation(self):
+    state = observe(self)
+    Path({str(tmp_path / 'publication-observed')!r}).write_text(state or "missing")
+    time.sleep(120)
+
+if {matching!r}:
+    _Target.publish = stop_before_publish
+    FilePublication.inspect = stop_after_observation
 
 async def stop():
     Path({str(barrier)!r}).touch()
@@ -1233,6 +1254,8 @@ main()
             env["PYTHONPATH"] = pythonpath
         if stream_decision:
             profile.write_text(profile.read_text() + "headless_stream_decision_bytes = 4096\n")
+        if boundary == "matching-no-undo":
+            profile.write_text(profile.read_text() + "reviewed_file_undo_bytes = 0\n")
         if during_review:
             guard = tmp_path / "guard.py"
             guard.write_text("from pathlib import Path\n"
@@ -1274,7 +1297,7 @@ main()
         finally:
             release.touch()
         assert len(provider.requests) == 2 and not provider.failures
-        assert target.read_text() == ("BEFORE\n" if during_review or stream_decision else "AFTER\n")
+        assert target.read_text() == ("BEFORE\n" if during_review or stream_decision or matching else "AFTER\n")
         shown = run("turn", "show", turn)
         assert shown.returncode == 0, shown.stderr
         status = json.loads(shown.stdout)
@@ -1298,11 +1321,30 @@ main()
                 assert status["effect"]["state"] == "started" and not hook_ledger.exists()
         else:
             assert status["pending_file_observation"] == {"effect": status["effect"]["id"], "tool": tool, "iteration": 1}
-        if boundary in {"post-image", "diverged"}:
+        if boundary in {"post-image", "diverged", "matching-external"}:
             unresolved = undo.undo_last(resolve_single=lambda _: resolve)
             assert not unresolved.ok and "Settle the recorded Darwin edit" in unresolved.message
 
         resume = ("--resume-turn", turn, "--output-format", "json")
+        if matching:
+            target.write_bytes(b"AFTER\n")
+            independent_mtime = target.stat().st_mtime_ns
+            if boundary == "matching-external":
+                observed = tmp_path / "publication-observed"
+                with subprocess.Popen([*launcher, "--config", str(profile), *resume], cwd=workspace, env=env,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                    try:
+                        deadline = time.monotonic() + 60
+                        while not observed.is_file() and process.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        reached = observed.is_file() and process.poll() is None
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                        _, stderr = process.communicate(timeout=6)
+                    assert reached, stderr.decode()
+                assert observed.read_text() == "unconfirmed"
+                assert not list(workspace.glob(".wairu-patch-*")) and len(provider.requests) == 2
         if boundary == "diverged":
             target.write_text("EXTERNAL CHANGE\n")
             refused = run(*resume)
@@ -1326,6 +1368,8 @@ main()
             assert "strategic planning agent" not in messages and target.name in messages
             if boundary != "review" and not stream_decision:
                 assert "saved_file_edit" in messages
+            if matching:
+                assert "publication_unconfirmed" in messages
             if boundary == "partial":
                 assert "Only part of the approved edit applied" in messages
             if "You are a reflective AI agent" in messages:
@@ -1340,9 +1384,9 @@ main()
         outcome = json.loads(resumed.stdout)
         assert outcome["response"] == "The original file edit was observed."
         [call] = [row for row in outcome["tool_calls"] if row["name"] == tool]
-        assert call["name"] == tool and call["approved"] and call["ok"] == (boundary != "partial")
+        assert call["name"] == tool and call["approved"] and call["ok"] == (boundary != "partial" and not matching)
         [effect] = outcome["native_effects"]
-        assert effect["tool"] == tool and effect["state"] == ("failed" if boundary == "partial" else "succeeded")
+        assert effect["tool"] == tool and effect["state"] == ("failed" if boundary == "partial" or matching else "succeeded")
         if boundary != "review" and not stream_decision:
             assert call["effect"] == status["effect"]["id"] and call["recovered"]
         if stream_decision:
@@ -1356,6 +1400,16 @@ main()
         elif during_review:
             assert hook_ledger.read_text() == "guard\n"
         assert target.read_text() == "AFTER\n"
+        if matching:
+            saved = run("turn", "diff", turn, "--json")
+            assert saved.returncode == 0, saved.stderr
+            edit = json.loads(saved.stdout)["selected"]
+            assert edit["state"] == "publication unconfirmed" and not edit["single_file_undo"]
+            assert not undo.undo_last(resolve_single=lambda _: resolve).ok
+            with pytest.raises(ValueError, match="confirmed effects"):
+                undo.undo_patch_at(turn, resolve_tool=lambda _: resolve, operation=1)
+            assert target.read_bytes() == b"AFTER\n" and target.stat().st_mtime_ns == independent_mtime
+            assert not list(workspace.glob(".wairu-patch-*"))
         if boundary == "post-image":
             assert outcome["required_check"]["status"] == "passed" and verifier_ledger.read_text() == "verified\n"
             calls = len(provider.requests)

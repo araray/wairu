@@ -11,9 +11,10 @@ from wairu.plugins.patch_files import inspect_patch_files
 from wairu.sessions.batch_patch import PATCH_FILES, patch_file_states
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING
+from wairu.sessions.file_publication import FilePublication
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.mutation_preview import workspace_patch_diff
-from wairu.sessions.patch_undo import PatchUndo
+from wairu.sessions.patch_undo import PatchUndo, single_edit_undo_token
 from wairu.sessions.turn_diff import recorded_file_edits
 
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -69,7 +70,10 @@ def _bound_patch(journal, workspace, turn_id, operation, *, token=None):
     if token is not None:
         for index, (step, call) in enumerate(edits, 1):
             effect = turn.effects.get(turn.call_key(step, call["id"]), {})
-            if ((effect.get("proof") or {}).get("patch_files") or {}).get("token") == token:
+            source = effect.get("proof") or {}
+            recorded_token = (source.get("patch_files") or {}).get("token") or source.get("undo_token")
+            if (recorded_token == token
+                    or (source.get("publication") and single_edit_undo_token(turn.id, step, call["id"]) == token)):
                 operation = index
                 break
         else:
@@ -81,7 +85,7 @@ def _bound_patch(journal, workspace, turn_id, operation, *, token=None):
     key = turn.call_key(step, call["id"])
     original = turn.effects.get(key, {}).get("proof") or {}
     proof = original.get("patch_files")
-    if proof is None and "undo_token" not in original:
+    if proof is None and "undo_token" not in original and not (token is not None and original.get("publication")):
         raise ValueError("Select a recorded local edit with saved undo images")
     if key not in turn.results:
         raise ValueError("Settle the interrupted patch before undoing it")
@@ -92,7 +96,7 @@ def _bound_patch(journal, workspace, turn_id, operation, *, token=None):
         if (not saved["executed"] or not result.get("success") or not isinstance(payload, dict)
                 or payload.get("path") != original["path"] or payload.get("revision") != original["after"]):
             raise ValueError("The single-file edit does not have a confirmed post-image")
-        proof = {"token": original["undo_token"], "files": [
+        proof = {"token": original.get("undo_token", token), "files": [
             {field: original[field] for field in ("path", "before", "after")}
         ]}
     elif proof.get("publication"):
@@ -105,10 +109,25 @@ def _bound_patch(journal, workspace, turn_id, operation, *, token=None):
                    "result": turn.result_sequences[key], "tool": call["name"]}
 
 
+def verify_snapshot_publication(journal, workspace, token, target, before, after):
+    if journal is None:
+        raise ValueError("The snapshot's publication evidence is unavailable")
+    with journal.transaction() as db:
+        turn = FilePublication.owner(db, str(workspace), token)
+    if turn is None:
+        raise ValueError("The saved single-file write has no publication evidence")
+    proof, source = _bound_patch(journal, workspace, turn, None, token=token)
+    if (source["tool"] == PATCH_FILES or len(proof["files"]) != 1
+            or proof["files"][0] != {"path": str(target), "before": before, "after": after}):
+        raise ValueError("The snapshot differs from the confirmed single-file write")
+
+
 def recorded_patch_inverse(store, workspace, token, resolve, *, grouped=False):
     """Bind retained images to the settled native effect before undo."""
     with store.journal.transaction() as db:
         turn = store.darwin_sources(db, store.workspace).get(token)
+        if turn is None and not grouped:
+            turn = FilePublication.owner(db, store.workspace, token)
         if turn is None and grouped:
             turn = store.coding_source(db, store.workspace, token)
         if turn is None and grouped:

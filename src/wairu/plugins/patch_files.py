@@ -39,6 +39,7 @@ _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _REVISION_REQUIRED = "Each patch file requires its exact expected_revision or absent"
 _PATCH_WRITER = Lock()
 _WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
+_FILE_PUBLICATION = ContextVar("wairu_file_publication", default=None)
 _DIRECTORY_RETRY_GUARD = ContextVar("wairu_directory_retry_guard", default=None)
 _FILE_STAGE_GATE = ContextVar("wairu_file_stage_gate", default=None)
 
@@ -317,6 +318,15 @@ def observe_write_images(observer):
 
 
 @contextmanager
+def observe_file_publication(publication):
+    token = _FILE_PUBLICATION.set(publication)
+    try:
+        yield
+    finally:
+        _FILE_PUBLICATION.reset(token)
+
+
+@contextmanager
 def guard_directory_retry(check):
     token = _DIRECTORY_RETRY_GUARD.set(check)
     try:
@@ -401,7 +411,7 @@ async def write_revision_when_ready(path: Path, data: bytes, expected: str, *, c
 def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bool = False, stop: Event | None = None) -> str:
     """Publish a complete image after rechecking the pinned file revision."""
     if not expected:
-        if _FILE_STAGE_GATE.get() is not None:
+        if _FILE_STAGE_GATE.get() is not None or _FILE_PUBLICATION.get() is not None:
             raise ValueError("The approved file write requires its original revision")
         if create_parents:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -415,7 +425,8 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
         parents = _open_write_parents({path.parent}, cleanup, create=create and create_parents)
         revision = byte_revision(data)
         target = _Target(path, parents[path.parent])
-        staged = _stage_name(uuid4().hex, 0)
+        publication = _FILE_PUBLICATION.get()
+        staged = _stage_name(publication.token if publication is not None else uuid4().hex, 0)
         with target.open_file() as (source, before):
             if _stream_revision(source) != expected:
                 raise StalePatchTarget(f"Stale file revision: {path}")
@@ -424,6 +435,11 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
                 target.require_writable(before)
             _enter_file_stage(stop)
             staged_mode = stat.S_IMODE(target.stage_bytes(staged, data, mode, cleanup, source=source).st_mode)
+            with target.open_file(staged) as (image, staged_info):
+                if _stream_revision(image) != revision or stat.S_IMODE(staged_info.st_mode) != staged_mode:
+                    raise ValueError(f"Staged patch image changed: {path}")
+            if publication is not None:
+                publication.record(path, expected, revision, _publication_identity(staged_info))
             observer = _WRITE_IMAGES.get()
             remaining = MAX_BYTES - len(data)
             if observer is not None and expected != revision and remaining >= (before.st_size if before else 0):
@@ -435,8 +451,9 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
                         raise StalePatchTarget(f"Stale file revision: {path}")
                 observer(PreparedFile(path, original, data, mode, installed_mode=staged_mode if create else None))
 
-        with target.open_file(staged) as (image, staged_info):
-            if _stream_revision(image) != revision or stat.S_IMODE(staged_info.st_mode) != staged_mode:
+        with target.open_file(staged) as (image, current_stage):
+            if (image is None or not os.path.samestat(staged_info, current_stage)
+                    or _stamp(staged_info) != _stamp(current_stage)):
                 raise ValueError(f"Staged patch image changed: {path}")
 
         with target.open_file() as (current, observed):
@@ -592,6 +609,27 @@ def _publication_identity(info: os.stat_result | None) -> tuple[int, int, int, i
     if info is None or info.st_ino <= 0:
         return None
     return info.st_dev, info.st_ino, info.st_mtime_ns, stat.S_IMODE(info.st_mode)
+
+
+def inspect_single_publication(path: Path, revision: str, token: str, identity):
+    """Inspect an interrupted single-file publication through stable file handles."""
+    with _PATCH_WRITER, _open_target(path, allow_missing_parent=True) as target:
+        if target is None:
+            return None
+        target.check_parent()
+        with target.open_file() as (file, info):
+            matched = _stream_revision(file) == revision
+            published = identity is not None and identity == _publication_identity(info)
+        stage = _stage_name(token, 0)
+        with target.open_file(stage) as (file, info):
+            cleanup = (file is not None and (identity is None or identity == _publication_identity(info))
+                       and _stream_revision(file) == revision)
+        target.check_parent()
+        if cleanup:
+            target.remove_stage(stage, info)
+        if not matched:
+            return None
+        return "confirmed" if published else "unconfirmed"
 
 
 def inspect_patch_files(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None) -> list[dict]:

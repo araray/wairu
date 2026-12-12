@@ -132,6 +132,7 @@ from wairu.sessions.shell_grants import (
     valid_shell_grant_proof,
 )
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision, mutation_target_path
+from wairu.sessions.file_publication import UNCONFIRMED_PUBLICATION, UNCONFIRMED_PUBLICATION_MESSAGE
 from wairu.sessions.patch_undo import single_edit_undo_token
 from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_patch_proof
 from wairu.sessions.managed_jobs import START_MANAGED_JOB, valid_admission, valid_review
@@ -554,7 +555,7 @@ def _shell_grant_review(turn, request, grant) -> bool:
 
 
 def reconcile_edit(
-    call: dict[str, Any], definition: Any, proof: dict[str, Any] | None
+    call: dict[str, Any], definition: Any, proof: dict[str, Any] | None, *, publication=None,
 ) -> dict[str, Any]:
     detail = f"Tool {call['name']} ({call['id']}) has no settled result"
     if not proof or not local_edit(definition):
@@ -562,7 +563,18 @@ def reconcile_edit(
     target = mutation_target_path(call["name"], call["arguments"], definition=definition)
     if target != proof["path"]:
         raise UnsettledTurn("outcome_unknown", detail + " and its authorized target changed")
-    if not matches_mutation_revision(Path(target), proof["after"]):
+    if proof.get("publication"):
+        try:
+            state = publication.inspect() if publication is not None else None
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise UnsettledTurn("outcome_unknown", detail + " and its publication evidence could not be checked") from exc
+        if state == "unconfirmed":
+            return {"call_id": call["id"], "tool_name": call["name"], "recovery": UNCONFIRMED_PUBLICATION,
+                    **tool_failure(UNCONFIRMED_PUBLICATION, UNCONFIRMED_PUBLICATION_MESSAGE)}
+        matched = state == "confirmed"
+    else:
+        matched = matches_mutation_revision(Path(target), proof["after"])
+    if not matched:
         raise UnsettledTurn("outcome_unknown", detail + " and its approved post-image is absent")
     observed = {"path": target, "revision": proof["after"], "recovery": "post_image_observed"}
     if call["name"] == "edit_file":
@@ -2431,7 +2443,7 @@ class CodingReceipts(JournalWriter):
                 and set(proof) == {"patch_files"}
             ):
                 raise ValueError("Participant advice requires an owner-approved scoped patch.")
-            if isinstance(proof, dict) and ("undo_token" in proof or "patch_files" in proof):
+            if isinstance(proof, dict) and {"undo_token", "patch_files", "publication"} & proof.keys():
                 self.check_native_file_effect(body)
             if (self.opened.get("editor_edit_handoff") and request.get("tool") in MUTATING_FILE_TOOLS
                     and not (isinstance(proof, dict) and "editor_handoff" in proof)):
@@ -2710,6 +2722,12 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Provider tool usage has no matching effect")
             if "error_code" in result and not tool_error_summary(result):
                 raise ValueError("Invalid recorded tool error code")
+            if result.get("error_code") == UNCONFIRMED_PUBLICATION and (
+                result.get("recovery") != UNCONFIRMED_PUBLICATION or body.get("executed") is not True
+                or result.get("tool_name") not in MUTATING_FILE_TOOLS
+                or ((self.effects.get(key) or {}).get("proof") or {}).get("publication") is not True
+            ):
+                raise ValueError("Unconfirmed publication has no matching single-file dispatch")
             if patch := (self.effects.get(key, {}).get("proof") or {}).get("patch_files"):
                 payload = result.get("result")
                 rows = payload.get("files") if isinstance(payload, dict) else None
@@ -3506,10 +3524,13 @@ class CodingReceipts(JournalWriter):
                     or (self.interactive and self.requests.get(key, {}).get("files") != patch["files"])):
                 raise ValueError("Recorded patch differs from its approved file images")
             return
-        if (proof.keys() - {"path", "before", "after", "failed_edits", "undo_token"}
+        if (proof.keys() - {"path", "before", "after", "failed_edits", "undo_token", "publication"}
                 or {field: proof.get(field) for field in ("path", "before", "after")} != approval.get("file")
                 or not any(call["id"] == call_id and call["name"] in MUTATING_FILE_TOOLS for call in calls)):
             raise ValueError("Recorded file images differ from the approved edit")
+        if "publication" in proof and (self.stream_category != "coding" or self.opened.get("editor_buffer_guard")
+                                       or proof["before"] == proof["after"] or proof["publication"] is not True):
+            raise ValueError("Invalid single-file publication policy")
         if "undo_token" in proof and (self.stream_category != "coding" or proof["before"] == proof["after"]
                                      or proof["undo_token"] != single_edit_undo_token(self.id, step, call_id)):
             raise ValueError("Single-file undo images differ from the recorded edit")

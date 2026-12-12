@@ -11,6 +11,7 @@ from wairu.sessions.coding_receipts import (
     valid_editor_patch_offer,
     valid_single_editor_offer,
 )
+from wairu.sessions.file_publication import UNCONFIRMED_PUBLICATION
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.managed_jobs import MANAGED_ADOPTED, START_MANAGED_JOB
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
@@ -167,6 +168,9 @@ def _reconciled(kind, body, sequence):
                     or tool != "run_command" or result.get("recovery") != SHELL_OWNER_RESULT):
                 raise ValueError("Recovery receipt lacks an operator-observed shell result")
             disposition = "Operator-observed shell exit reused" if result["success"] else "Operator marked shell outcome unknown"
+        elif (tool in MUTATING_FILE_TOOLS and result.get("recovery") == UNCONFIRMED_PUBLICATION
+              and result.get("error_code") == UNCONFIRMED_PUBLICATION and result["success"] is False):
+            disposition = "Single-file publication unconfirmed"
         elif result["success"] is not True:
             raise ValueError("Invalid recovered tool result")
         elif tool in ("patch_file", "edit_file", "write_file") and result.get("recovery") == "post_image_observed":

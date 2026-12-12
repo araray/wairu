@@ -21,6 +21,7 @@ from wairu.sessions.darwin_editor_handoff import HANDOFF_OUTCOMES
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION
 from wairu.sessions.darwin_tool_lineage import valid_trace_call
 from wairu.sessions.darwin_source_guidance import compiler_read_suggestions
+from wairu.sessions.file_publication import FilePublication, UNCONFIRMED_PUBLICATION, UNCONFIRMED_PUBLICATION_MESSAGE
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision
 from wairu.sessions.tool_outcomes import shell_exit_details, shell_result_summary, tool_failure, tool_outcome_ok
@@ -385,7 +386,16 @@ class DarwinEffectCheckpoint:
                                   is_error=failed),
             )
         proof = effect.get("file_edit")
-        if not self.observe_file_edits or not proof or not _confirmed_edit(effect, proof):
+        if not self.observe_file_edits or not proof:
+            raise ValueError("The saved Darwin observation does not match a recorded local edit.")
+        if effect.get("evidence", {}).get(UNCONFIRMED_PUBLICATION):
+            feedback = {"source": "saved_file_edit", "path": proof["path"], "error_code": UNCONFIRMED_PUBLICATION,
+                        "error": UNCONFIRMED_PUBLICATION_MESSAGE}
+            return ObserveResumeCheckpoint(
+                **action.model_dump(),
+                result=ToolResult(tool_call_id=action.action.id, content=json.dumps(feedback, ensure_ascii=False), is_error=True),
+            )
+        if not _confirmed_edit(effect, proof):
             raise ValueError("The saved Darwin observation does not match a confirmed local edit.")
         failed = proof.get("failed_edits", 0)
         if effect["state"] != ("failed" if failed else "succeeded"):
@@ -613,8 +623,18 @@ class DarwinEffectCheckpoint:
         proof = receipt.get("file_edit")
         if proof is None:
             return None
-        path = Path(self.workspace, proof["path"])
-        if not await asyncio.to_thread(matches_mutation_revision, path, proof["after"], size=proof["size"]):
+        if proof.get("publication"):
+            try:
+                observed = await asyncio.to_thread(self.file_publication(receipt).inspect)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise ValueError("Could not check the recorded single-file publication.") from exc
+            if observed == "unconfirmed" and self.observe_file_edits:
+                return {**receipt, "state": "failed", "evidence": {UNCONFIRMED_PUBLICATION: True}}
+            matched = observed == "confirmed"
+        else:
+            path = Path(self.workspace, proof["path"])
+            matched = await asyncio.to_thread(matches_mutation_revision, path, proof["after"], size=proof["size"])
+        if not matched:
             return None
         evidence = {"revision": proof["after"], "post_image_observed": True}
         if "failed_edits" in proof:
@@ -670,7 +690,7 @@ class DarwinEffectCheckpoint:
         evidence = receipt.get("evidence", {})
         if not isinstance(evidence, dict) or evidence.keys() - {
             "exit_code", "timed_out", "job_id", "revision", "post_image_observed", "failed_edits", "patch_states",
-            "editor_outcome",
+            "editor_outcome", UNCONFIRMED_PUBLICATION,
         }:
             raise ValueError("Invalid Darwin effect evidence.")
         if (
@@ -689,7 +709,8 @@ class DarwinEffectCheckpoint:
         if "file_edit" in receipt:
             proof = receipt["file_edit"]
             if (not isinstance(proof, dict) or not {"path", "before", "after", "size"} <= proof.keys()
-                    or proof.keys() - {"path", "before", "after", "size", "failed_edits"}
+                    or proof.keys() - {"path", "before", "after", "size", "failed_edits", "publication"}
+                    or ("publication" in proof and proof["publication"] is not True)
                     or receipt["tool"] not in MUTATING_FILE_TOOLS
                     or not _relative_file_path(proof["path"])
                     or type(proof["size"]) is not int or proof["size"] < 0
@@ -699,6 +720,12 @@ class DarwinEffectCheckpoint:
                     or (receipt["tool"] == "edit_file") != ("failed_edits" in proof)
                     or ("failed_edits" in proof and (type(proof["failed_edits"]) is not int or proof["failed_edits"] < 0))):
                 raise ValueError("Invalid Darwin file edit proof.")
+        if UNCONFIRMED_PUBLICATION in evidence and (
+            evidence.keys() != {UNCONFIRMED_PUBLICATION} or evidence[UNCONFIRMED_PUBLICATION] is not True
+            or receipt["state"] != "failed"
+            or not (receipt.get("file_edit") or {}).get("publication")
+        ):
+            raise ValueError("Invalid Darwin publication outcome.")
         if "patch_files" in receipt:
             patch = receipt["patch_files"]
             if (self.grouped_patch is None or receipt["tool"] != PATCH_FILES or not valid_patch_proof(patch)
@@ -871,6 +898,8 @@ class DarwinEffectCheckpoint:
             receipt["editor_handoff"] = editor_offer
             self._verify_editor_action(receipt, self._file_observation_fields(receipt, file_approval)[FILE_OBSERVATION])
         if proof := approved_file_image(self.workspace, review):
+            if self.turn_id and file_approval is not None and not self._manager.opening.get("editor_buffer_guard"):
+                proof["publication"] = True
             receipt["file_edit"] = proof
         self._validate(receipt)
         history = self._history.copy()
@@ -898,6 +927,12 @@ class DarwinEffectCheckpoint:
         return await self.grouped_patch.commit(
             plan, receipt["patch_files"]["token"], self._manager.writer.journal, darwin_turn=self.turn_id,
         )
+
+    def file_publication(self, receipt):
+        proof = receipt.get("file_edit") or {}
+        if proof.get("publication"):
+            return FilePublication(self._manager.writer.journal, self.workspace, self.turn_id, receipt["id"], proof)
+        return None
 
     def file_undo_capture(self, receipt, preview):
         from wairu.sessions.patch_undo import record_single_edit, reviewed_file_undo_bytes

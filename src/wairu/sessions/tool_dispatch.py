@@ -75,7 +75,8 @@ from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, MCPToolUnavailable, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import (
-    PatchAnchorMismatch, PatchRevisionRequired, PatchSourceRevisions, guard_directory_retry, observe_write_images,
+    PatchAnchorMismatch, PatchRevisionRequired, PatchSourceRevisions, guard_directory_retry, observe_file_publication,
+    observe_write_images,
 )
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, StaleProposalRevision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
@@ -7678,7 +7679,14 @@ class ToolDispatcher:
                 result = {"tool_name": PATCH_FILES, "call_id": call_id, "success": True, "result": observed,
                           "recovery": PATCH_OBSERVED}
             else:
-                result = await asyncio.to_thread(reconcile_edit, call, definition, proof)
+                publication = None
+                if proof and proof.get("publication"):
+                    from wairu.sessions.file_publication import FilePublication
+                    from wairu.sessions.patch_undo import single_edit_undo_token
+
+                    token = single_edit_undo_token(receipts.id, step, call_id)
+                    publication = FilePublication(receipts.journal, receipts.workspace, receipts.id, token, proof)
+                result = await asyncio.to_thread(reconcile_edit, call, definition, proof, publication=publication)
             executed.append(result)
         elif moderation_reason is not None:
             (result,) = await self._moderation_blocked_round([call], moderation_reason)
@@ -7774,8 +7782,10 @@ class ToolDispatcher:
         elif details := shell_activity_details(call["name"], saved_result["result"]):
             status = "success" if tool_outcome_ok(call["name"], saved_result["result"]) else "error"
             await self._emit_tool_activity(call["name"], details, status)
+        from wairu.sessions.file_publication import UNCONFIRMED_PUBLICATION
+
         reconciled = saved_result["result"].get("recovery") in (
-            "post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, TERMINAL_CONTROL_ADOPTED,
+            "post_image_observed", UNCONFIRMED_PUBLICATION, PATCH_OBSERVED, TERMINAL_ADOPTED, TERMINAL_CONTROL_ADOPTED,
             MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED, RESEARCH_JOB_RECOVERED, RESEARCH_CLAIM_RECOVERED,
         )
         hook = await self._run_tool_hook(
@@ -8778,6 +8788,7 @@ class ToolDispatcher:
                 and _recorded_job_store(tool_def, receipts, READ_SWARM_RESULT)
             )
             capture_edit = None
+            publication = None
             file_effect = None
             if receipts and not (
                 pure_output_read or pure_catalog_read or pure_worker_read or pure_managed_read or planning_read or repeat_read
@@ -8855,6 +8866,14 @@ class ToolDispatcher:
                     }
                     if preview is not None and preview.failed_edits is not None:
                         proof["failed_edits"] = preview.failed_edits
+                    if (receipts.step_scoped and receipts.stream_category == "coding"
+                            and not receipts.opened.get("editor_buffer_guard") and proof["before"] != proof["after"]):
+                        from wairu.sessions.file_publication import FilePublication
+                        from wairu.sessions.patch_undo import single_edit_undo_token
+
+                        proof["publication"] = True
+                        publication = FilePublication(receipts.journal, receipts.workspace, receipts.id,
+                                                      single_edit_undo_token(receipts.id, step, call["id"]), proof)
                     if (receipts.step_scoped and receipts.stream_category == "coding"
                             and proof["before"] != proof["after"] and preview is not None
                             and preview.image_bytes is not None and preview.image_bytes <= MAX_UNDO_IMAGE_BYTES):
@@ -8963,7 +8982,8 @@ class ToolDispatcher:
             # mutation can be reverted (/undo).  Best-effort — a failed
             # snapshot never blocks execution.
             undo_snapshot = (
-                await self._record_undo_snapshot(tool_def, execution_arguments, expected_post)
+                await self._record_undo_snapshot(tool_def, execution_arguments, expected_post,
+                                                 publication_token=publication.token if publication is not None else None)
                 if tool_source is None and capture_edit is None else None
             )
             if batch is not None:
@@ -9045,7 +9065,7 @@ class ToolDispatcher:
             elif tool_source is None and local_edit(tool_def):
                 retry_guard = partial(_can_retry_patch_directory, receipts) if receipts else None
                 images = observe_write_images(capture_edit) if capture_edit is not None else nullcontext()
-                with guard_directory_retry(retry_guard), images, file_stage:
+                with guard_directory_retry(retry_guard), images, file_stage, observe_file_publication(publication):
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif self.reference_dirs and tool_source is None and (
                 _foreground_file_read(tool_def) or _is_builtin_range_reader(tool_def)
@@ -9538,6 +9558,7 @@ class ToolDispatcher:
         tool_def: Any,
         arguments: dict[str, Any],
         expected_post: str | None = None,
+        *, publication_token: str | None = None,
     ) -> Optional[Any]:
         """Snapshot the pre-image of a mutating file tool call (F3 /undo).
 
@@ -9553,7 +9574,8 @@ class ToolDispatcher:
             return None
         try:
             return await asyncio.to_thread(self._undo_manager.record, tool_name, target,
-                                           expected_post=expected_post)
+                                           expected_post=expected_post,
+                                           **({"publication_token": publication_token} if publication_token is not None else {}))
         except Exception as e:
             logger.warning("Undo snapshot failed for %s: %s", tool_name, e)
             return None

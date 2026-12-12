@@ -7,6 +7,7 @@ from typing import Any
 from wairu.plugins.patch_files import DIRECTORY_BUSY, PATCH_FILES
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, byte_revision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX
+from wairu.sessions.file_publication import UNCONFIRMED_PUBLICATION
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import ShellTestPolicy, required_check_summary
 from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
@@ -238,7 +239,7 @@ TOOL_APPROVAL_PENDING = "approval_pending"
 TOOL_ERROR_CODES = frozenset({
     "batch_predecessor_failed",
     "invalid_args", "unknown_tool", "denied", "approval_expired", "stale_target", "unavailable", "timeout", "execution_failed",
-    "outcome_unknown", DIRECTORY_BUSY, SOURCE_READ_SUGGESTED, WORKSPACE_PATH_PREFIX,
+    "outcome_unknown", UNCONFIRMED_PUBLICATION, DIRECTORY_BUSY, SOURCE_READ_SUGGESTED, WORKSPACE_PATH_PREFIX,
     "preview_unavailable", "preview_too_large", FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ, TOOL_APPROVAL_PENDING,
 })
 
@@ -913,6 +914,8 @@ def recorded_tool_result_state(tool: str, result: dict, *, executed: bool, denie
         return "denied" if denied or error == "denied" else "skipped"
     if error == "outcome_unknown":
         return "outcome unconfirmed"
+    if error == UNCONFIRMED_PUBLICATION:
+        return "publication unconfirmed"
     if shell_detached(tool, result):
         return "detached"
     return "succeeded" if tool_outcome_ok(tool, result) else "failed"
