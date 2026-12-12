@@ -66,10 +66,7 @@ class TestWindowsToolOutput(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bytes differ"):
             output.read_artifact(self.directory, record, 0, 4)
 
-    def test_reader_refuses_a_broader_access_list(self):
-        records, _ = self.publish()
-        stdout = records["stdout"]
-        blob = self.directory / (stdout["artifact_id"] + ".bin")
+    def allow_other_readers(self, path):
         from wairu.sessions import windows_output
 
         kernel, security = windows_output._api()
@@ -82,11 +79,33 @@ class TestWindowsToolOutput(unittest.TestCase):
             f"D:P(A;;FA;;;{principal})(A;;FR;;;WD)", 1, ctypes.byref(descriptor), None,
         ))
         try:
-            windows_output._check(set_security(str(blob), 0x80000004, descriptor))
+            windows_output._check(set_security(str(path), 0x80000004, descriptor))
         finally:
             kernel.LocalFree(descriptor)
+
+    def test_reader_refuses_a_broader_access_list(self):
+        records, _ = self.publish()
+        stdout = records["stdout"]
+        blob = self.directory / (stdout["artifact_id"] + ".bin")
+        self.allow_other_readers(blob)
         with self.assertRaisesRegex(OSError, "permissions must be restricted"):
             output.read_artifact(self.directory, stdout, 0, 4)
+
+    def test_empty_store_from_an_older_install_is_recreated_privately(self):
+        self.directory.parent.mkdir()
+        self.allow_other_readers(self.directory.parent)
+        records, data = self.publish()
+        self.assertEqual(output.read_artifact(self.directory, records["stdout"], 0, 64), data[:64])
+
+    def test_existing_shared_output_is_preserved_without_accepting_new_bytes(self):
+        self.directory.parent.mkdir()
+        self.allow_other_readers(self.directory.parent)
+        legacy = self.directory.parent / "existing.bin"
+        legacy.write_bytes(b"existing data")
+        records, _ = self.publish()
+        self.assertEqual(records["stdout"]["gap"], "storage_error")
+        self.assertEqual(legacy.read_bytes(), b"existing data")
+        self.assertEqual(list(self.directory.parent.iterdir()), [legacy])
 
     def test_reader_refuses_a_directory_junction(self):
         records, _ = self.publish()

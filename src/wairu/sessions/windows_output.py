@@ -12,12 +12,14 @@ _INVALID_HANDLE = ctypes.c_void_p(-1).value
 _READ = 0x80000000
 _WRITE = 0x40000000
 _READ_CONTROL = 0x20000
+_DELETE = 0x10000
 _OPEN_EXISTING = 3
 _CREATE_NEW = 1
 _SHARE_READ_WRITE = 3
 _OPEN_REPARSE_POINT = 0x00200000
 _BACKUP_SEMANTICS = 0x02000000
 _FILE_ATTRIBUTE_TAG_INFO = 9
+_FILE_DISPOSITION_INFO = 4
 _SE_FILE_OBJECT = 1
 _OWNER_AND_DACL = 5
 _TOKEN_QUERY = 8
@@ -44,6 +46,10 @@ class _AllowedAce(ctypes.Structure):
     )
 
 
+class _SharedOutput(OSError):
+    """An owned artifact or directory has an access list that is too broad."""
+
+
 @lru_cache(maxsize=1)
 def _api():
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -59,6 +65,7 @@ def _api():
         (kernel, "CreateDirectoryW", boolean, (string, ptr)),
         (kernel, "CreateFileW", handle, (string, dword, dword, ptr, dword, dword, handle)),
         (kernel, "GetFileInformationByHandleEx", boolean, (handle, ctypes.c_int, ptr, dword)),
+        (kernel, "SetFileInformationByHandle", boolean, (handle, ctypes.c_int, ptr, dword)),
         (kernel, "SetFileTime", boolean, (handle, ptr, ptr, ptr)),
         (security, "OpenProcessToken", boolean, (handle, dword, out)),
         (security, "GetTokenInformation", boolean, (handle, ctypes.c_int, ptr, dword, out_dword)),
@@ -140,22 +147,24 @@ def _verify(handle, *, directory):
     if result:
         raise ctypes.WinError(result)
     try:
-        if not owner or not acl or not security.EqualSid(owner, _user_sid()):
+        if not owner or not security.EqualSid(owner, _user_sid()):
             raise OSError("Tool output must be owned by the current Windows user")
+        if not acl:
+            raise _SharedOutput("Tool output has no private access list")
         for index in range(_AclHeader.from_address(acl.value).count):
             entry = ctypes.c_void_p()
             _check(security.GetAce(acl, index, ctypes.byref(entry)))
             ace = _AllowedAce.from_address(entry.value)
             if ace.kind != 0 or ace.size < ctypes.sizeof(_AllowedAce):
-                raise OSError("Unexpected tool output access control entry")
+                raise _SharedOutput("Unexpected tool output access control entry")
             principal = entry.value + _AllowedAce.sid_start.offset
             if not security.EqualSid(principal, _user_sid()) and _sid_string(principal) != "S-1-5-18":
-                raise OSError("Tool output permissions must be restricted to the current Windows user and SYSTEM")
+                raise _SharedOutput("Tool output permissions must be restricted to the current Windows user and SYSTEM")
     finally:
         kernel.LocalFree(descriptor)
 
 
-def _open_handle(path, access, *, directory=False, create=None):
+def _open_handle(path, access, *, directory=False, create=None, replace_empty=False):
     kernel, _ = _api()
     flags = _OPEN_REPARSE_POINT | (_BACKUP_SEMANTICS if directory else 0)
     handle = kernel.CreateFileW(
@@ -166,26 +175,49 @@ def _open_handle(path, access, *, directory=False, create=None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         _verify(handle, directory=directory)
+    except _SharedOutput:
+        try:
+            if not replace_empty:
+                raise
+            # The kernel refuses to mark a populated directory for deletion.
+            # The opened handle already proved current ownership and type.
+            delete = ctypes.c_ubyte(1)
+            _check(kernel.SetFileInformationByHandle(handle, _FILE_DISPOSITION_INFO, ctypes.byref(delete), 1))
+            return None
+        finally:
+            kernel.CloseHandle(handle)
     except BaseException:
         kernel.CloseHandle(handle)
         raise
     return handle
 
 
+def _create_directory(path):
+    kernel, _ = _api()
+    with _private_attributes(directory=True) as attributes:
+        try:
+            _check(kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)))
+        except FileExistsError:
+            pass
+
+
 @contextmanager
 def private_directory(path, *, create=False):
-    kernel, _ = _api()
     if create:
-        with _private_attributes(directory=True) as attributes:
-            try:
-                _check(kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)))
-            except FileExistsError:
-                pass
-    handle = _open_handle(path, _READ_CONTROL, directory=True)
+        _create_directory(path)
+    try:
+        handle = _open_handle(path, _READ_CONTROL, directory=True)
+    except _SharedOutput:
+        if not create:
+            raise
+        handle = _open_handle(path, _READ_CONTROL | _DELETE, directory=True, replace_empty=True)
+        if handle is None:
+            _create_directory(path)
+            handle = _open_handle(path, _READ_CONTROL, directory=True)
     try:
         yield
     finally:
-        kernel.CloseHandle(handle)
+        _api()[0].CloseHandle(handle)
 
 
 def _stream(handle, *, writable):
