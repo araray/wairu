@@ -7016,9 +7016,10 @@ council's settled charges, holds and known tokens by route, with the same
 breakdown for each voting seat or facilitator. A held quote identifies the
 reserved route. Add `--attempts` to see the states of individual requests.
 Council memos show the serving route for replies with a recorded identity.
-For recorded unmetered replies, provider reasoning counts appear as a
-subset of output tokens with their own sample count. Missing counts
-reduce coverage. An explicitly reported zero is a measured sample.
+Provider reasoning counts appear as a subset of output tokens. The report
+also shows provider cache reads and the sample coverage of each count.
+On a metered council, Wairu matches those details to the original charge.
+An explicitly reported zero is a measured sample.
 [Spending contract](docs/COUNCIL_USAGE.md)
 
 `/usage session` totals the councils recorded by the open conversation. It

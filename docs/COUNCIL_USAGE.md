@@ -19,11 +19,20 @@ The state counts distinguish settled usage from held or released quotes.
 | `held` | Reserved, started and unknown attempt ceilings still held in the ledger. |
 | `unconfirmed_hold` | Portion of `held` attributable to started or unknown attempts. |
 | `input_tokens`, `output_tokens`, `usage_samples` | Tokens and sample count from the usage receipts available for the selected scope. |
+| `reasoning_tokens`, `reasoning_samples` | Provider-reported reasoning within those output tokens and the number of charges with that measurement. |
+| `cached_input_tokens`, `cached_input_samples` | Provider-reported cache reads within those input tokens and the number of charges with that measurement. |
 | `states` | Counts by current ledger state. A released reservation has no remaining hold. |
 
 An interrupted request can still have a hold after a retry settles. The retry
 occupies its own receipt, while both receipts remain linked to the same seat
 and round. Provider invoices and discounts may use their own accounting.
+
+Wairu joins optional provider counts to the recorded attempt ID, seat or
+facilitator, route, brief revision, round and host retry. The metered totals
+must equal the provider's input and output counts. Older replies can supply
+the breakdown when one charge and its recorded route identify the request
+unambiguously. The ledger remains the source of billable totals. A missing
+measurement reduces coverage, while a measured zero counts as a sample.
 
 Every new metered memo includes `spend` as observed when its closing round
 sealed or when an operator ended a paused run. The existing `budget` field
