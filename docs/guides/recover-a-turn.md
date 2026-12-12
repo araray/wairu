@@ -153,12 +153,19 @@ From another terminal in the same workspace, use
 `wairu turn skip-hook TURN_ID --at SEQUENCE`. The conversation can
 then continue with `/resume-turn`.
 
-For a recorded headless Darwin shell call, use `wairu --resume-turn
-TURN_ID` to continue. A saved and unstarted post-tool hook runs before
-the turn observes the original shell exit. If the CLI asks for a
+For a recorded headless Darwin shell call or file edit, use
+`wairu --resume-turn TURN_ID` to continue. A saved and unstarted
+post-tool hook runs before the turn observes the original result. If the CLI asks for a
 reviewed skip, use the same `turn show` and `turn skip-hook` commands
 after inspecting the hook's effects. An interrupted pre-tool hook or
 a shell command with no confirmed exit still requires inspection.
+
+For a policy-approved built-in single-file edit, Wairu can resume when
+the edit receipt is saved or the file matches the exact approved
+post-image. If the file differs and the receipt is missing, Wairu stops
+for inspection. A verified post-image can recover the edit after a cut
+before tool settlement. In that case a configured post-tool hook needs
+a reviewed skip because its original input was never saved.
 
 ### Give up on the turn but keep the conversation
 
