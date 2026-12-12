@@ -12,6 +12,7 @@ Covers:
 - G10 wiring: Graceful degradation when llmcore.autonomous.state unavailable
 """
 
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -21,6 +22,72 @@ import pytest
 pytest.importorskip("wairu", reason="wairu not installed")
 
 from llmcore.autonomous.state import StateManager
+
+
+def test_fly_checkpoint_preserves_completed_state_when_a_successor_cannot_publish(tmp_path, monkeypatch):
+    from wairu.sessions import darwin_effects
+    from wairu.sessions.fly_checkpoint import read_fly_checkpoint
+
+    path = tmp_path.resolve() / "state with spaces.json"
+    first = {"session_id": "saved", "iteration": 1, "extra": {"text": "kept ✓"}}
+    second = {**first, "iteration": 2}
+    darwin_effects.save_fly_checkpoint(path, first)
+    assert read_fly_checkpoint(path) == first
+    with pytest.raises(ValueError, match="exceeds"):
+        darwin_effects.save_fly_checkpoint(path, second, max_bytes=1)
+
+    def blocked(*_args, **_kwargs):
+        raise PermissionError("replacement unavailable")
+
+    with monkeypatch.context() as local:
+        if os.name == "nt":
+            from wairu.plugins import windows_paths
+
+            local.setattr(windows_paths, "replace_windows_file", blocked)
+        else:
+            local.setattr(darwin_effects.os, "replace", blocked)
+        with pytest.raises(PermissionError, match="replacement unavailable"):
+            darwin_effects.save_fly_checkpoint(path, second)
+    assert read_fly_checkpoint(path) == first
+    assert not list(path.parent.glob(".fly-state-*"))
+    darwin_effects.save_fly_checkpoint(path, second)
+    assert read_fly_checkpoint(path) == second
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows file sharing")
+def test_fly_checkpoint_publish_retries_after_a_windows_reader_releases_the_file(tmp_path, monkeypatch):
+    import ctypes
+    from contextlib import ExitStack
+
+    from wairu.plugins import windows_paths
+    from wairu.sessions.darwin_effects import save_fly_checkpoint
+    from wairu.sessions.fly_checkpoint import read_fly_checkpoint
+
+    path = tmp_path.resolve() / "state.json"
+    first, second = {"iteration": 1}, {"iteration": 2}
+    save_fly_checkpoint(path, first)
+    kernel = windows_paths.kernel_file_api()
+    replace = kernel.MoveFileExW
+    failures = []
+    with ExitStack() as held:
+        handle = windows_paths.open_path_handle(path, windows_paths.GENERIC_READ, share=windows_paths.SHARE_READ)
+        held.enter_context(windows_paths.handle_stream(handle))
+
+        def release_after_denial(*args):
+            result = replace(*args)
+            if not result:
+                error = ctypes.get_last_error()
+                failures.append(error)
+                held.close()
+                ctypes.set_last_error(error)
+            return result
+
+        monkeypatch.setattr(kernel, "MoveFileExW", release_after_denial)
+        save_fly_checkpoint(path, second, replace_wait_seconds=1)
+    assert len(failures) == 1
+    assert read_fly_checkpoint(path) == second
+    assert not list(path.parent.glob(".fly-state-*"))
+
 
 # =============================================================================
 # Fly Integration: _create_state_manager

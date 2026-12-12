@@ -73,11 +73,13 @@ def fly_checkpoint_lease(path: Path) -> JournalWriter:
     return JournalWriter(SessionJournal(path.parent), str(path.parent), path.name, "fly-state", owner)
 
 
-def save_fly_checkpoint(path: Path, data: dict, *, max_bytes: int | None = None) -> None:
+def save_fly_checkpoint(
+    path: Path, data: dict, *, max_bytes: int | None = None, replace_wait_seconds: float = 0,
+) -> None:
     """Commit the private checkpoint while the Fly state lease is held."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = None
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    directory = None if os.name == "nt" else os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                 prefix=".fly-state-", delete=False) as stream:
@@ -87,10 +89,16 @@ def save_fly_checkpoint(path: Path, data: dict, *, max_bytes: int | None = None)
             if max_bytes is not None and os.fstat(stream.fileno()).st_size > max_bytes:
                 raise ValueError("Fly checkpoint exceeds the reader's size limit.")
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        os.fsync(directory)
+        if directory is None:
+            from wairu.plugins.windows_paths import replace_windows_file
+
+            replace_windows_file(temporary, path, wait_seconds=replace_wait_seconds)
+        else:
+            os.replace(temporary, path)
+            os.fsync(directory)
     finally:
-        os.close(directory)
+        if directory is not None:
+            os.close(directory)
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 

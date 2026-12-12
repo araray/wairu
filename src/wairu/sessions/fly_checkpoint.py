@@ -112,7 +112,14 @@ def _open_nonblocking(path, flags):
 
 
 def read_fly_checkpoint(path: Path) -> dict:
-    with open(path, "rb", opener=_open_nonblocking) as stream:
+    if os.name == "nt":
+        from wairu.plugins.windows_paths import GENERIC_READ, SHARE_DELETE, SHARE_READ, handle_stream, open_path_handle
+
+        handle = open_path_handle(path, GENERIC_READ, share=SHARE_READ | SHARE_DELETE)
+        source = handle_stream(handle)
+    else:
+        source = open(path, "rb", opener=_open_nonblocking)
+    with source as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError(errno.EINVAL, "Fly checkpoint must be a regular file", path)
         content = stream.read(MAX_FLY_CHECKPOINT_BYTES + 1)

@@ -19,6 +19,7 @@ Features:
 import asyncio
 import json
 import logging
+import os
 import re
 import signal
 from contextlib import ExitStack, aclosing
@@ -1985,6 +1986,13 @@ def _create_state_manager(
     workspace = str(workspace_path)
     primary, legacy = fly_checkpoint_paths(config_path, workspace_path)
     path = select_fly_checkpoint(primary, legacy, workspace, leases=leases)
+    replace_wait_ms = None
+    if os.name == "nt":
+        autonomous = read_fly_config(config_path).get("autonomous")
+        state = autonomous.get("state") if isinstance(autonomous, dict) else None
+        replace_wait_ms = state.get("replace_wait_ms", 500) if isinstance(state, dict) else 500
+        if type(replace_wait_ms) is not int or not 0 <= replace_wait_ms < 2**31:
+            raise ValueError("autonomous.state.replace_wait_ms must be an integer from 0 to 2147483647.")
 
     class FlyStateManager(StateManager):
         def start_fresh(self) -> None:
@@ -2004,7 +2012,18 @@ def _create_state_manager(
             self.state.extra["checkpoint_workspace"] = workspace
             if goal_digest is not None and self.state.extra.setdefault(_GOAL_DIGEST, goal_digest) != goal_digest:
                 raise ValueError("Resume this Fly checkpoint with its original goal.")
-            save_fly_checkpoint(self.path, self.state.to_dict(), max_bytes=MAX_FLY_CHECKPOINT_BYTES)
+            snapshot = self.state.to_dict()
+            if replace_wait_ms is None:
+                save_fly_checkpoint(self.path, snapshot, max_bytes=MAX_FLY_CHECKPOINT_BYTES)
+            else:
+                from wairu.sessions.journal import drain_write
+
+                _, cancelled = await drain_write(asyncio.to_thread(
+                    save_fly_checkpoint, self.path, snapshot, max_bytes=MAX_FLY_CHECKPOINT_BYTES,
+                    replace_wait_seconds=replace_wait_ms / 1_000,
+                ))
+                if cancelled:
+                    raise cancelled
 
     return FlyStateManager(state_path=path)
 

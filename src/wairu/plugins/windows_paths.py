@@ -3,6 +3,7 @@
 import ctypes
 import os
 import stat
+import time
 from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 from functools import lru_cache
@@ -12,6 +13,7 @@ GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 SHARE_READ = 1
 SHARE_WRITE = 2
+SHARE_DELETE = 4
 _READ_DIRECTORY = 0x0081  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
 _CREATE_NEW = 1
 _OPEN_EXISTING = 3
@@ -19,6 +21,10 @@ _BACKUP_SEMANTICS = 0x02000000
 _OPEN_REPARSE_POINT = 0x00200000
 _FILE_ATTRIBUTE_TAG_INFO = 9
 _FILE_TYPE_DISK = 1
+_REPLACE_EXISTING = 0x1
+_MOVE_WRITE_THROUGH = 0x8
+# Some filesystems report access denied when a reader pins the target name.
+_RETRYABLE_REPLACE_ERRORS = frozenset({5, 32, 33})
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 
 
@@ -31,6 +37,7 @@ def kernel_file_api():
         ("CloseHandle", boolean, (handle,)),
         ("GetFileInformationByHandleEx", boolean, (handle, ctypes.c_int, pointer, dword)),
         ("GetFileType", dword, (handle,)),
+        ("MoveFileExW", boolean, (wintypes.LPCWSTR, wintypes.LPCWSTR, dword)),
     ):
         function = getattr(kernel, name)
         function.restype, function.argtypes = result, args
@@ -74,6 +81,19 @@ def handle_stream(handle, *, writable=False):
     except BaseException:
         os.close(fd)
         raise
+
+
+def replace_windows_file(source, destination, *, wait_seconds=0):
+    """Publish a staged file on the destination volume with write-through."""
+    kernel = kernel_file_api()
+    source, destination = str(source), str(destination)
+    deadline = time.monotonic() + wait_seconds
+    while not kernel.MoveFileExW(source, destination, _REPLACE_EXISTING | _MOVE_WRITE_THROUGH):
+        error = ctypes.get_last_error()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or error not in _RETRYABLE_REPLACE_ERRORS:
+            raise ctypes.WinError(error)
+        time.sleep(min(remaining, 0.05))
 
 
 @contextmanager
