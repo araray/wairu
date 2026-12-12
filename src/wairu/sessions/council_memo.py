@@ -118,6 +118,21 @@ def context_refit_line(refit):
             f"{refit['refitted_output_tokens']:,} tokens after a local refusal")
 
 
+TOKENIZER_PREFLIGHT_ISSUES = {
+    "seat_budget_expired": "Serving tokenizer exceeded its share of the seat deadline. Used the local estimate.",
+    "skipped_by_seat_budget": "Skipped the serving tokenizer under the seat deadline. Used the local estimate.",
+}
+
+
+def recorded_tokenizer_preflight(record):
+    context = record.get("request_context")
+    if isinstance(context, dict) and context.get("basis") == "local_estimate":
+        status = context.get("tokenizer_preflight")
+        if isinstance(status, str) and status in TOKENIZER_PREFLIGHT_ISSUES:
+            return status
+    return None
+
+
 COMPLETION_ISSUES = {
     "output_limit": "Provider reported a token limit before returning a valid reply",
     "output_budget_exceeded": "Provider-reported generation exceeded the admitted token budget",
@@ -686,6 +701,8 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
             vote["context_rejection"] = rejection
         if refit := recorded_context_refit(row):
             vote["context_refit"] = refit
+        if tokenizer := recorded_tokenizer_preflight(row):
+            vote["tokenizer_preflight"] = tokenizer
         if failure := _provider_failure(row):
             vote["provider_failure"] = failure
         if (issue := row.get("completion_issue")) in COMPLETION_ISSUES:
@@ -921,6 +938,8 @@ def format_council_memo(report: dict) -> str:
             lines.extend(f"  - {line}" for line in context_rejection_lines(vote.get("context_rejection")))
             if refit := vote.get("context_refit"):
                 lines.append(f"  - {context_refit_line(refit)}")
+            if tokenizer := TOKENIZER_PREFLIGHT_ISSUES.get(vote.get("tokenizer_preflight")):
+                lines.append(f"  - {tokenizer}")
             if message := COMPLETION_ISSUES.get(vote.get("completion_issue")):
                 lines.append(f"  - {message}")
             if missing := vote.get("missing_rationale_citations"):

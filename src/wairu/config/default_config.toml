@@ -614,6 +614,8 @@ output_budget_fit = "answer_first"
 # Reject replies whose provider-reported tokens exceed the effective generation budget.
 enforce_output_budget = true
 context_preflight = true
+# Serving tokenizer cutoff as a fraction of the seat deadline. Zero skips measurement.
+tokenizer_seat_time_fraction = 0.25
 # Reserve the fitted generation allowance in direct seat context preparation.
 reserve_output_context = true
 # Refit the generation allowance once if direct request preparation proves a local context refusal.

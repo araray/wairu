@@ -11,7 +11,9 @@ from wairu.host.job_access import plain_output
 from wairu.sessions.council_decision import (
     COUNCIL_STOP_TEXT, active_seats, quorum_diversity, terminal_seal, voting_support,
 )
-from wairu.sessions.council_memo import COMPLETION_ISSUES, context_refit_line, context_rejection_lines
+from wairu.sessions.council_memo import (
+    COMPLETION_ISSUES, TOKENIZER_PREFLIGHT_ISSUES, context_refit_line, context_rejection_lines,
+)
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.journal import JournalWriter
@@ -111,6 +113,8 @@ def _participant_activity(entries, providers, times, number, revision, active):
             row["context_rejection"] = rejection
         if refit := entry.get("context_refit"):
             row["context_refit"] = refit
+        if tokenizer := entry.get("tokenizer_preflight"):
+            row["tokenizer_preflight"] = tokenizer
         saved = providers.get(row.get("start_sequence"))
         if summary := entry.get("provider_diagnostics") or saved:
             row.update(_watch_provider_fields(summary))
@@ -396,4 +400,6 @@ def format_council_watch(snapshot):
         lines.extend(f"  {line}" for line in context_rejection_lines(row.get("context_rejection")))
         if refit := row.get("context_refit"):
             lines.append(f"  {context_refit_line(refit)}")
+        if tokenizer := TOKENIZER_PREFLIGHT_ISSUES.get(row.get("tokenizer_preflight")):
+            lines.append(f"  {tokenizer}")
     return plain_output("\n".join(lines))

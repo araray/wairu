@@ -8,6 +8,7 @@ from wairu.sessions.council_memo import (
     recorded_citation_offset_corrections,
     recorded_context_rejection,
     recorded_context_refit,
+    recorded_tokenizer_preflight,
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.recorded_provider import valid_provider_summary
@@ -175,6 +176,8 @@ class CouncilTimeline:
                 entry["preflight_context_rejection"] = rejection
             if refit := recorded_context_refit(record):
                 entry["context_refit"] = refit
+            if tokenizer := recorded_tokenizer_preflight(record):
+                entry["tokenizer_preflight"] = tokenizer
             if valid_provider_summary(diagnostics := record.get("provider_diagnostics")):
                 entry["provider_diagnostics"] = diagnostics
             if (finish := record.get("finish_reason")) in ("stop", "length"):

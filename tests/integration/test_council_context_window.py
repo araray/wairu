@@ -32,6 +32,8 @@ import pytest
         ("rejects_after_dispatch", "provider_catalog", "advertised", 8192),
         ("tokenizer_available", "provider_tokenizer", "advertised", 16384),
         ("tokenizer_stalled", "provider_catalog", "advertised", 16384),
+        ("tokenizer_seat_bound", "provider_catalog", "advertised", 16384),
+        ("tokenizer_seat_disabled", "provider_catalog", "advertised", 16384),
         ("tokenizer_overflow", "provider_tokenizer", "advertised", 8192),
         ("wide", "configured_fallback", "unavailable", 16384),
         ("shared_catalog", "provider_cache", "advertised", 32768),
@@ -58,8 +60,10 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
     shared = mode == "shared_catalog"
     shrinks = mode.startswith("catalog_shrinks")
     remote_rejection = mode == "rejects_after_dispatch"
-    stalled_tokenizer = mode == "tokenizer_stalled"
-    question = "Review the evidence." + " independent evidence item" * (700 if shrinks or remote_rejection else 2100)
+    short_seat = mode.startswith("tokenizer_seat_")
+    stalled_tokenizer = mode == "tokenizer_stalled" or short_seat
+    count = 80 if short_seat else 700 if shrinks or remote_rejection else 2100
+    question = "Review the evidence." + " independent evidence item" * count
     requests = []
     release_tokenizer = threading.Event()
     response_text = json.dumps({
@@ -131,8 +135,11 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
         tokenizer = json.dumps("auto" if mode.startswith("tokenizer_") else mode == "tokenizer")
         if stalled_tokenizer:
             tokenizer = "true"
+        if mode == "tokenizer_stalled":
             settings += "rendered_chat_tokenizer_timeout_ms=150\n"
         overrides = '\n[wairu.council]\nrefit_output_on_context_refusal=false\n' if mode == "catalog_shrinks_opt_out" else ""
+        if mode == "tokenizer_seat_disabled":
+            overrides = '\n[wairu.council]\ntokenizer_seat_time_fraction=0.0\n'
         profile.write_text(
             '[llmcore]\ndefault_provider="serving"\n[providers.serving]\ntype="vllm"\n'
             f'base_url="http://127.0.0.1:{server.server_port}/v1"\n'
@@ -166,7 +173,7 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             elif shrinks:
                 seat_options.extend(("--max-parallel", "1", "--structured-ballots"))
             elif stalled_tokenizer:
-                seat_options.extend(("--seat-timeout", "5", "--structured-ballots"))
+                seat_options.extend(("--seat-timeout", "4" if short_seat else "5", "--structured-ballots"))
             run = json.loads(cli(
                 "run", "--question", question, "--option", "A", "--option", "B", *seat_options,
                 "--context-preflight", "--max-output-tokens", str(answer), "--record", *rescue_options,
@@ -175,10 +182,13 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             ))
             if mode == "tokenizer_proportional":
                 assert run["status"] == "awaiting_owner"
-                profile.write_text(profile.read_text() + '\n[wairu.council]\noutput_budget_fit="answer_first"\n')
+                deadline_fraction = run["generation_policy"]["tokenizer_seat_time_fraction"]
+                profile.write_text(profile.read_text() + '\n[wairu.council]\noutput_budget_fit="answer_first"\n'
+                                   'tokenizer_seat_time_fraction=0.0\n')
                 run = json.loads(cli("review", run["council_id"], "pass", "--seal",
                                      str(run["boundary"]["seal_seq"]), "--revision", "1"))
                 assert run["generation_policy"]["output_budget_fit"] == "proportional"
+                assert run["generation_policy"]["tokenizer_seat_time_fraction"] == deadline_fraction
         finally:
             release_tokenizer.set()
             server.shutdown()
@@ -188,9 +198,23 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
     assert "/v1/models" in observed
     expected = {"tokens": window, "source": source, "discovery": discovery}
     if stalled_tokenizer:
-        assert observed.count("/tokenize") == observed.count("/v1/chat/completions") == 2
+        disabled = mode == "tokenizer_seat_disabled"
+        assert observed.count("/tokenize") == (0 if disabled else 2)
+        assert observed.count("/v1/chat/completions") == 2
         assert all(row["status"] == "voted" and row["request_context"]["basis"] == "local_estimate"
                    for row in run["seats"])
+        if short_seat:
+            status = "skipped_by_seat_budget" if disabled else "seat_budget_expired"
+            assert all(row["request_context"]["tokenizer_preflight"] == status for row in run["seats"])
+            assert run["generation_policy"]["tokenizer_seat_time_fraction"] == (0.0 if disabled else 0.25)
+        if mode == "tokenizer_seat_bound":
+            council_id = run["council_id"]
+            watch = json.loads(cli("watch", council_id, "--once", "--json"))
+            assert all(row["tokenizer_preflight"] == status for row in watch["seats"])
+            label = "Serving tokenizer exceeded its share of the seat deadline."
+            assert label in cli("memo", council_id)
+            assert label in cli("timeline", council_id, "--tree")
+            assert label not in cli("memo", council_id, "--shareable")
         assert all(question in body["messages"][-1]["content"] and "response_format" in body
                    for path, body in requests if path == "/v1/chat/completions")
         return

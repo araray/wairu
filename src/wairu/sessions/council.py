@@ -377,6 +377,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
                               constrain_line_citations=None, strict_numbered_ballots=None,
                               reserve_output_context=None, refit_output_on_context_refusal=None,
+                              tokenizer_seat_time_fraction=None,
                               prior_ballot_field_bytes=None,
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
@@ -413,6 +414,12 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     reasoning = configured["reasoning_tokens"] if reasoning_tokens is None else reasoning_tokens
     count = configured["count_reasoning_tokens"] if count_reasoning_tokens is None else count_reasoning_tokens
     preflight = configured["context_preflight"] if context_preflight is None else context_preflight
+    if tokenizer_seat_time_fraction is None and settings is not None:
+        tokenizer_seat_time_fraction = configured["tokenizer_seat_time_fraction"]
+    if tokenizer_seat_time_fraction is not None and (
+        type(tokenizer_seat_time_fraction) not in (int, float) or not 0 <= tokenizer_seat_time_fraction < 1
+    ):
+        raise ValueError("Council tokenizer_seat_time_fraction must be a number from zero up to, but excluding, one")
     structured = structured_ballots
     if structured is None:
         # Callers without settings also validate saved policies. A missing
@@ -518,6 +525,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
             **({"correct_citation_entries": True} if not lines and correct_entries else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
+            **({"tokenizer_seat_time_fraction": tokenizer_seat_time_fraction}
+               if preflight and tokenizer_seat_time_fraction is not None else {}),
             **({"refit_output_on_context_refusal": True} if preflight and reserve and refit else {}),
             **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {}),
             **({"include_prior_ballot_tally": True} if tally else {}),
@@ -635,7 +644,7 @@ def _fit_model_generation(generation, card, policy):
 
 
 async def _size_seat_generation(llm, seat, brief, system, generation, *, response_format=None, reserve_output=False,
-                                output_budget_fit=None):
+                                output_budget_fit=None, tokenizer_deadline=None):
     """Check the independently prepared brief and fit native generation to the remaining window."""
     from llmcore.exceptions import ContextLengthError, ProviderError, RequiredContextOverflow
     from llmcore.models import Message, Role
@@ -665,14 +674,30 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
     )
     can_bind_input = can_bind_window and "response_format" in preview_parameters
 
-    async def measured_window(messages, *, near_limit):
+    tokenizer_preflight = None
+
+    async def measure_before_cutoff(count, *args, **kwargs):
+        nonlocal tokenizer_preflight
+        if tokenizer_deadline is not None and asyncio.get_running_loop().time() >= tokenizer_deadline:
+            tokenizer_preflight = "skipped_by_seat_budget"
+            return None
+        timeout = asyncio.timeout_at(tokenizer_deadline)
         try:
-            return await probe(
-                messages, provider_name=instance, model_name=seat.model, response_format=response_format,
-                reasoning_effort=seat.effort, near_limit=near_limit,
-            )
+            async with timeout:
+                return await count(*args, **kwargs)
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+            tokenizer_preflight = "seat_budget_expired"
+            return None
         except ProviderError:
             return None
+
+    async def measured_window(messages, *, near_limit):
+        return await measure_before_cutoff(
+            probe, messages, provider_name=instance, model_name=seat.model, response_format=response_format,
+            reasoning_effort=seat.effort, near_limit=near_limit,
+        )
 
     rendered_window = None
     rejected_window = None
@@ -743,10 +768,7 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
         if not options or supports_format:
             if "near_limit" in params and reserve_output:
                 options["near_limit"] = generation["max_output_tokens"] >= local_remaining
-            try:
-                exact = await measure(messages, seat.model, reasoning_effort=seat.effort, **options)
-            except ProviderError:
-                exact = None
+            exact = await measure_before_cutoff(measure, messages, seat.model, reasoning_effort=seat.effort, **options)
     if exact is not None:
         discovery = (rejected_window or selection or {}).get("discovery", "not_requested")
         evidence = {"basis": "provider_tokenizer", "input_tokens": exact.input_tokens,
@@ -769,6 +791,8 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
         error.council_window_evidence = limiting.get("window_evidence")
         raise error
     generation = _fit_generation(generation, remaining, output_budget_fit)
+    if tokenizer_preflight is not None:
+        evidence["tokenizer_preflight"] = tokenizer_preflight
     if reserve_output:
         evidence["response_token_reserve"] = generation["max_output_tokens"]
         if measured_input:
@@ -1315,11 +1339,14 @@ async def _ask(
                     card, tariff = _council_cards(llm, seat)
                     generation = _fit_model_generation(generation, tariff if guard is not None else card, generation_policy)
                 if generation_policy and generation_policy["context_preflight"]:
+                    fraction = generation_policy.get("tokenizer_seat_time_fraction")
+                    tokenizer_deadline = None if fraction is None else deadline.when() - seat_seconds * (1 - fraction)
                     prepare = partial(
                         _size_seat_generation, llm, seat, brief, system, generation,
                         response_format=response_format,
                         reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
                         output_budget_fit=generation_policy.get("output_budget_fit"),
+                        tokenizer_deadline=tokenizer_deadline,
                     )
                     try:
                         generation, context, rendered_window = await prepare()
@@ -1849,6 +1876,7 @@ async def deliberate(
     verified_reply_max_bytes: int | None = None,
     reserve_output_context: bool | None = None,
     refit_output_on_context_refusal: bool | None = None,
+    tokenizer_seat_time_fraction: float | None = None,
     prior_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
     include_prior_citation_feedback: bool | None = None,
@@ -2030,7 +2058,7 @@ async def deliberate(
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, output_budget_fit, context_preflight,
         structured_ballots, line_citations,
         constrain_line_citations, strict_numbered_ballots, constrain_finding_lines, constrain_question_quotes,
-        reserve_output_context, refit_output_on_context_refusal,
+        reserve_output_context, refit_output_on_context_refusal, tokenizer_seat_time_fraction,
         verified_reply_max_bytes,
         prior_ballot_field_bytes, include_prior_ballot_tally,
         include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback, output_feedback_version,
@@ -2057,6 +2085,7 @@ async def deliberate(
                                                    verified_reply_max_bytes=verified_reply_max_bytes,
                                                    reserve_output_context=reserve_output_context,
                                                    refit_output_on_context_refusal=refit_output_on_context_refusal,
+                                                   tokenizer_seat_time_fraction=tokenizer_seat_time_fraction,
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
                                                    include_prior_citation_feedback=include_prior_citation_feedback,

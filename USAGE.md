@@ -6144,6 +6144,12 @@ against the seat's measured prompt and sends the fitted thinking budget.
 If measurement exceeds the provider instance's
 `rendered_chat_tokenizer_timeout_ms` deadline, Wairu uses local estimates
 when the full brief and instructions fit. The default is 5,000 ms.
+Council also stops remote tokenizer measurement after the first quarter of
+the seat's allotted time. Set `[wairu.council] tokenizer_seat_time_fraction`
+to a number from zero up to one (exclusive). Zero skips serving measurement.
+New recorded Councils keep the value on resume. The Python API accepts the
+same setting. A tokenizer cutoff or skip appears in the private memo, watch,
+timeline and `request_context.tokenizer_preflight` on the JSON seat receipt.
 For direct seats without a spending guard, Wairu uses the fitted total as
 llmcore's context reserve and keeps the complete persona instructions and
 brief together. Set `reserve_output_context = false` under `[wairu.council]`
