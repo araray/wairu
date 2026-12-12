@@ -1766,6 +1766,7 @@ async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
     sort_brief_keys, ordinals, source_seal_sequence, output_limit, generation_policy, choose_order=False,
     trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, writer=None, blind_swarm=None, recovered=None,
+    verified_reply_limit=0, check_reply_authority=None,
 ) -> dict:
     prior = material["previous_round"]
     brief = _facilitator_brief(material, number - 1, sort_brief_keys)
@@ -1779,7 +1780,9 @@ async def _facilitate(
         if choose_order:
             receipt["voting_order"] = _voting_order(ordinals, "no_source_ballots")
         return {**receipt, "status": "no_source_ballots", "challenges": []}
-    if guarded_stream or facilitator.openrouter_quote:
+    retain_reply = bool(verified_reply_limit and writer and guard and facilitator.destination_revision
+                        and not (facilitator.pool or facilitator.openrouter_quote))
+    if guarded_stream or facilitator.openrouter_quote or retain_reply:
         receipt["budget_owner"] = guard.owner
     opening = dict(receipt)
     if source_seal_sequence is not None:
@@ -1790,6 +1793,11 @@ async def _facilitate(
         started = await publish(f"facilitator-start-{number}", "facilitator.started", opening)
         if not started:
             return None
+        if retain_reply and type(started) is int:
+            from wairu.sessions.council_text_recovery import retain_council_reply
+
+            retain_council_reply(guard, writer, started, facilitator.record(), verified_reply_limit,
+                                 start_kind="facilitator.started", check=check_reply_authority)
         if schedule is not None and type(started) is int:
             schedule = replace(schedule, request_start_seq=started, track_dispatch=True)
         trace_inputs = None
@@ -1811,7 +1819,7 @@ async def _facilitate(
             started_at=started if writer else None,
             trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
         )
-    if reply["status"] == "accounting_pending":
+    if reply["status"] in {"accounting_pending", "verified_reply_pending"}:
         return None
     receipt.update(reply)
     receipt["challenges"] = []
@@ -2586,6 +2594,7 @@ async def deliberate(
                 ledger.discard_text_completions(db, budget_id, owner)
 
     retain_verified_reply = (generation_policy or {}).get("verified_reply_max_bytes", 0) if budget_id and writer else 0
+    check_reply_authority = partial(private_call.require_current, workspace=writer.workspace) if private_call else None
 
     def original_billed_vote(record):
         if not record.get("carried_from"):
@@ -2638,7 +2647,8 @@ async def deliberate(
                 record = body.get("record", body)
                 seat = voting_seats[record["seat"]] if kind == "seat.returned" else facilitator
                 before_insert = partial(record_managed_return, record=record, seat=seat)
-            if retain_verified_reply and kind == "seat.returned" and (owner := body["record"].get("budget_owner")):
+            if (retain_verified_reply and kind in {"seat.returned", "facilitator.returned"}
+                    and (owner := body.get("record", body).get("budget_owner"))):
                 previous_check = before_insert
 
                 def cleanup_verified_reply(db):
@@ -2992,13 +3002,10 @@ async def deliberate(
                 if started is False:
                     return None
                 if retain_reply and type(started) is int:
-                    from wairu.sessions.council_text_recovery import retain_seat_reply
+                    from wairu.sessions.council_text_recovery import retain_council_reply
 
-                    def check_authority(db):
-                        if private_call:
-                            private_call.require_current(db, writer.workspace)
-
-                    retain_seat_reply(guard, writer, started, seat.record(), retain_verified_reply, check=check_authority)
+                    retain_council_reply(guard, writer, started, seat.record(), retain_verified_reply,
+                                         start_kind="seat.started", check=check_reply_authority)
                 seat_system = system + "\n\n" + role["instructions"] if role else system
                 trace_inputs = None
                 if trace and not memory and trace.captures_council_inputs and type(started) is int:
@@ -3376,6 +3383,8 @@ async def deliberate(
                 writer=writer,
                 blind_swarm=blind_swarm,
                 recovered=recovered_agenda,
+                verified_reply_limit=retain_verified_reply,
+                check_reply_authority=check_reply_authority,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()

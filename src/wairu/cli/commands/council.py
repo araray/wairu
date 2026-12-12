@@ -2123,13 +2123,13 @@ async def _continue_council(
             if (saved.opened.get("budget_id") and (saved.opened.get("generation_policy") or {}).get("verified_reply_max_bytes")
                     and not review_unknown and continuing_brief
                     and ((control is None and saved.pause is None) or continuing_pause)):
-                from wairu.sessions.council_text_recovery import recover_seat_replies
+                from wairu.sessions.council_text_recovery import recover_council_replies
 
                 def check_authority(db):
                     if private_call:
                         private_call.require_current(db, writer.workspace)
 
-                await asyncio.to_thread(recover_seat_replies, saved, check=check_authority)
+                await asyncio.to_thread(recover_council_replies, saved, check=check_authority)
             if (managed_budget and not review_unknown and continuing_brief
                     and ((control is None and saved.pause is None) or continuing_pause)):
                 from wairu.sessions.openrouter_recovery import recover_openrouter_council

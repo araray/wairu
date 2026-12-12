@@ -579,6 +579,131 @@ main()
         assert [row["usage"]["cached_tokens"] for row in report["attempts"]] == [4, 4]
 
 
+@pytest.mark.parametrize("streamed", [False, True], ids=["before-settlement", "after-settlement"])
+def test_guarded_facilitator_reuses_saved_agenda_without_live_route(tmp_path, streamed):
+    import os
+    from types import SimpleNamespace
+
+    from wairu.sessions.spending import BudgetLedger
+
+    left, right, moderator = "fixture/left", "fixture/right", "fixture/moderator"
+    ballot = json.dumps({"choice": "A", "rationale": "Keep the existing cache.",
+                         "strongest_objection": "The cache can go stale.", "verification": "Check expiry."})
+    plan = json.dumps({
+        "order": ["right", "left"], "reason": "Start with the challenged voter.",
+        "challenges": [{"source": "left", "target": "right", "field": "strongest_objection",
+                        "question": "How do we detect stale data?"}],
+    })
+    def answer(body):
+        if body["model"] == moderator:
+            return plan
+        brief = json.loads(body["messages"][-1]["content"])
+        if "facilitator_question" in brief:
+            with journal.transaction() as db:
+                assert db.execute("SELECT count(*) FROM council_verified_text_replies").fetchone()[0] == 0
+        return ballot
+
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=answer)
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.spending import BudgetLedger
+
+finish = BudgetLedger.finish
+def stop(self, budget, owner, *args, **kwargs):
+    if owner.endswith('/facilitator'):
+        if __SETTLE__:
+            finish(self, budget, owner, *args, **kwargs)
+        os._exit(73)
+    return finish(self, budget, owner, *args, **kwargs)
+
+BudgetLedger.finish = stop
+main()
+""".replace("__SETTLE__", repr(streamed))
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        cards = tmp_path / "cards"
+        cards.mkdir()
+        for provider, model in (("review", left), ("review", right), ("kimi", moderator)):
+            (cards / (model.split("/")[1] + ".json")).write_text(json.dumps({
+                "provider": provider, "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": 8192, "max_output_tokens": 150},
+                "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+            }))
+        profile = tmp_path / "facilitator.toml"
+        voter_config = (
+            '[llmcore]\ndefault_provider="review"\n[providers.review]\ntype="vllm"\ntransport="httpx"\n'
+            f'base_url="{endpoint}/v1"\ndefault_model="{left}"\nfallback_context_length=8192\n'
+            f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        )
+        profile.write_text(voter_config + f'[providers.kimi]\napi_key="{replacement.KEY}"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{moderator}"\n')
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(tmp_path))
+        budget = ledger.create(1_000_000, 150)
+
+        def invoke(*args, stop=False):
+            entry = [sys.executable, "-B", "-c", cut] if stop else [str(Path(sys.executable).with_name("wairu"))]
+            return subprocess.run([*entry, "--config", str(profile), "council", *args], cwd=tmp_path,
+                                  env=env, capture_output=True, text=True, timeout=50)
+
+        args = ("run", "--question", "Which cache policy?", "--option", "A", "--option", "B", "--max-rounds", "2",
+                "--seat", f"left=review:{left}", "--seat", f"right=review:{right}", "--facilitator", f"kimi:{moderator}",
+                "--order", "facilitator", "--min-votes", "2", "--record", "--prompt-ballots", "--budget", budget,
+                "--max-output-tokens", "150", *(("--guarded-stream",) if streamed else ()))
+        preview = invoke(*args, "--preview-roster")
+        assert preview.returncode == 0, (preview.stdout, preview.stderr)
+        roster = json.loads(preview.stdout)["roster_preview"]
+        running = invoke(*args, "--expect-roster", roster["sha256"], stop=True)
+        assert running.returncode == 73, (running.stdout, running.stderr, script.failures)
+        assert [row["body"]["model"] for row in script.requests] == [left, right, moderator]
+        [council] = journal.streams(str(tmp_path), "council")
+        [charge] = [row for row in ledger.status(budget, attempts=True)["attempts"]
+                    if row["owner"].endswith("/facilitator")]
+        assert charge["state"] == ("settled" if streamed else "started")
+        assert charge.get("completion_saved") is True
+        status = invoke("show", council["id"])
+        assert status.returncode == 0, status.stderr
+        [pending] = json.loads(status.stdout)["unconfirmed"]
+        assert pending["role"] == "facilitator" and pending["completion_saved"] is True
+
+        profile.write_text(voter_config)
+        if not streamed:
+            with journal.transaction(write=True) as db:
+                [original] = db.execute(
+                    "SELECT reply FROM council_verified_text_replies WHERE attempt=?", (charge["id"],),
+                ).fetchone()
+                db.execute("UPDATE council_verified_text_replies SET reply=json_set(reply,'$.text','changed') "
+                           "WHERE attempt=?", (charge["id"],))
+            denied = invoke("resume", council["id"])
+            diagnostic = " ".join(denied.stderr.replace("│", " ").split())
+            assert denied.returncode == 2 and "matches its spending attempt" in diagnostic, denied.stderr
+            assert len(script.requests) == 3 and ledger.status(budget)["settled"] == 50
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE council_verified_text_replies SET reply=? WHERE attempt=?", (original, charge["id"]))
+        finished = invoke("resume", council["id"])
+        assert finished.returncode == 0 and not script.failures, (finished.stdout, finished.stderr, script.failures)
+        memo = json.loads(finished.stdout)
+        agenda = memo["rounds"][1]["facilitation"]
+        assert agenda["status"] == "published" and agenda["completion_recovered"] is True
+        assert agenda["spend_attempt"] == charge["id"]
+        assert agenda["voting_order"]["seats"] == ["right", "left"]
+        [challenge] = agenda["challenges"]
+        assert challenge["source_text"] == "The cache can go stale."
+        assert [row["body"]["model"] for row in script.requests] == [left, right, moderator, right, left]
+        brief = json.loads(script.requests[-2]["body"]["messages"][-1]["content"])
+        assert brief["facilitator_question"] == challenge
+        balance = ledger.status(budget, attempts=True)
+        assert balance["held"] == 0 and balance["settled"] == 125
+        assert len(balance["attempts"]) == 5 and all(row["state"] == "settled" for row in balance["attempts"])
+        with journal.transaction() as db:
+            assert db.execute("SELECT count(*) FROM council_verified_text_replies").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize(("admit_common", "prepared_only"), [
     (True, False), (False, False), (True, True),
 ], ids=["wire-substitution", "empty-grant", "prepared-substitution"])

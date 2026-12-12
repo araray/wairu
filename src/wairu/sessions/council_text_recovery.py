@@ -1,4 +1,4 @@
-"""Keep a provider-confirmed Council vote across a crash in local settlement."""
+"""Keep a provider-confirmed Council reply across a crash in local settlement."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def _fingerprint(budget, owner, attempt, start_seq, quote, reply):
                             "quote": quote, "reply": reply})
 
 
-def _stage(guard, writer, start_seq, seat, check, attempt, proof):
+def _stage(guard, writer, start_seq, start_kind, seat, check, attempt, proof):
     ledger, budget, owner = guard.ledger, guard.budget, guard.owner
     if ledger.journal.path.stat().st_mode & 0o077:
         return False
@@ -62,10 +62,10 @@ def _stage(guard, writer, start_seq, seat, check, attempt, proof):
         row = ledger._dispatched_attempt(db, budget, owner, attempt)
         quote = json.loads(row["quote"])
         _check_reply(reply, quote, seat)
-        start = db.execute("SELECT body FROM events WHERE stream=? AND seq=? AND kind='seat.started'",
-                           (writer.id, start_seq)).fetchone()
+        start = db.execute("SELECT body FROM events WHERE stream=? AND seq=? AND kind=?",
+                           (writer.id, start_seq, start_kind)).fetchone()
         if start is None or json.loads(start["body"]).get("budget_owner") != owner or row["state"] != "started":
-            raise ValueError("The verified reply has no matching Council seat start")
+            raise ValueError("The verified reply has no matching Council request start")
         if check is not None:
             try:
                 check(db)
@@ -87,10 +87,10 @@ def _stage(guard, writer, start_seq, seat, check, attempt, proof):
     return True
 
 
-def retain_seat_reply(guard, writer, start_seq, seat, limit, *, check=None):
+def retain_council_reply(guard, writer, start_seq, seat, limit, *, start_kind, check=None):
     async def stage(attempt, proof):
         saved, cancelled = await drain_write(writer.journal.run_write(
-            _stage, guard, writer, start_seq, seat, check, attempt, proof,
+            _stage, guard, writer, start_seq, start_kind, seat, check, attempt, proof,
         ))
         guard.verified_text_reply_staged = saved
         if cancelled:
@@ -121,8 +121,8 @@ def _read(ledger, budget, start, seat):
         return attempt, reply, row["state"]
 
 
-def recover_seat_replies(review, *, check=None):
-    """Commit only the original verified usage before admitting a recovered seat result."""
+def recover_council_replies(review, *, check=None):
+    """Commit the original verified usage before admitting a recovered reply."""
     writer = review.writer
     boundary = review.active_boundary()
     if boundary is None:
@@ -132,14 +132,16 @@ def recover_seat_replies(review, *, check=None):
     starts = {event["seq"]: event for event in review.eligible_events()}
     seats = {seat["name"]: seat for seat in review.opened["pinned_seats"]}
     for item in review.unconfirmed():
-        name = item["seat"]
-        if item["role"] != "seat" or name not in seats or not seats[name].get("destination_revision"):
+        role, name = item["role"], item["seat"]
+        seat = seats.get(name) if role == "seat" else review.opened["pinned_facilitator"]
+        if not seat or not seat.get("destination_revision"):
             continue
         start = starts.get(item["started_seq"])
         if start is None:
             continue
-        body, seat = start["body"], seats[name]
-        if (body.get("round") != boundary["round"] or body.get("brief_revision") != boundary["brief_revision"]
+        body = start["body"]
+        number = body.get("round" if role == "seat" else "for_round")
+        if (number != boundary["round"] or body.get("brief_revision") != boundary["brief_revision"]
                 or not body.get("budget_owner") or "memory_selection" in body):
             continue
         saved = _read(ledger, budget, start, seat)
@@ -159,7 +161,7 @@ def recover_seat_replies(review, *, check=None):
         if (cached := reply.get("cached_prompt_tokens")) is not None:
             measured_usage["cached_tokens"] = cached
         output_evidence = _output_evidence(reply, measured_usage, review.opened.get("generation_policy") or {})
-        review.recovered[("seat", name)] = RecoveredCouncilReply(start, {
+        review.recovered[(role, name)] = RecoveredCouncilReply(start, {
             "requested": body["requested"], "resolved": f"{seat['adapter']}:{model}",
             "configured_instance": seat["instance"], "reported_model": model, "budget_owner": owner,
             "spend_attempt": attempt,

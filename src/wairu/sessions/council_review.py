@@ -1255,10 +1255,11 @@ class CouncilReview:
             event["body"]["record"]["seat"] for event in events
             if event["kind"] in {"seat.returned", "seat.carried"} and event["body"]["round"] == current
         }
+        settled.update(name for role, name in self.recovered if role == "seat")
         facilitator = (current_round_only and current == 1) or (
-            final == current and any(
+            final == current and (("facilitator", None) in self.recovered or any(
                 event["kind"] == "facilitator.returned" and event["body"]["for_round"] == current for event in events
-            )
+            ))
         )
         return settled - later_voters, facilitator
 
