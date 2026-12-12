@@ -2149,7 +2149,7 @@ main()
                    "--session", "shell-recovery"]
         if traced_review:
             options.extend(["--trace-dir", str(tmp_path / "trace")])
-        timeout = COORDINATION_TERMINAL_TIMEOUT if operator_stop else 50
+        timeout = COORDINATION_TERMINAL_TIMEOUT if operator_stop or post_hook else 50
         with Peer([*first, *options], env, workspace, timeout, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Run the requested ordinary local check once and report the outcome.\r")

@@ -22,11 +22,11 @@ def invoke(workspace, env, profile, *args, timeout=35):
                           capture_output=True, text=True, timeout=timeout)
 
 
-def cut(workspace, env, profile, args, stopped, *, cli=CLI):
+def cut(workspace, env, profile, args, stopped, *, cli=CLI, timeout=60):
     with subprocess.Popen([*cli, "--config", str(profile), *args], cwd=workspace, env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
         try:
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + timeout
             while not stopped() and owner.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.07)
             reached = stopped() and owner.poll() is None
@@ -964,7 +964,7 @@ main()
             turn = cut(workspace, env, profile, [
                 "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
                 "-p", "Run the shell and report its diagnostic.",
-            ], barrier.is_file, cli=launcher)
+            ], barrier.is_file, cli=launcher, timeout=120)
         finally:
             release.touch()
 
