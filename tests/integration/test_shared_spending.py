@@ -304,6 +304,11 @@ def routes(tmp_path, monkeypatch, request):
         )
 
     monkeypatch.setattr(ProviderManager, "_load_configured_providers", register)
+    if hasattr(ProviderManager, "create"):
+        async def create_offline(cls, config, *args, **kwargs):
+            return cls(config, *args, **kwargs)
+
+        monkeypatch.setattr(ProviderManager, "create", classmethod(create_offline))
     monkeypatch.setattr(LLMCore, "get_model_card", card)
     config = tmp_path / "local.toml"
     config.write_text(
@@ -2221,6 +2226,76 @@ async def test_steer_pinned_worker_after_file_read_with_shared_budget(pinned_rou
         release.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        await client.close()
+
+
+@pytest.mark.parametrize("retain", [True, False], ids=["default", "opt-out"])
+async def test_guarded_worker_retains_delivered_steering_outside_trimmed_history(pinned_routes, monkeypatch, retain):
+    from llmcore.memory.manager import MemoryManager
+
+    config, calls = pinned_routes
+    (config.parent / "example.py").write_text("first evidence\n")
+    (config.parent / "replacement.py").write_text("replacement evidence\n")
+    if not retain:
+        with config.open("a") as stream:
+            stream.write("\n[wairu.protocol]\nretain_delivered_worker_steering=false\n")
+    first = "Use the alpha label and quote the read result."
+    latest = "Rename alpha to beta and still quote the result."
+    budget = create("0.0002")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, default_journal(), budget, "parent", "deepseek")
+        swarm.set_enabled(True, routes=[KIMI, DEEP], budget_id=budget, guarded_streams=True)
+        calls.stream_workers = True
+        calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+        trimmed = []
+        prepare = MemoryManager.prepare_context
+
+        def worker_calls():
+            return [body for _, body in calls if body["model"] == "kimi-fixture"]
+
+        async def omit_optional_history(manager, session, *args, **kwargs):
+            if len(worker_calls()) == 2:
+                older = {message.id: False for message in session.messages
+                         if message.role == "user" and first in message.content}
+                trimmed.extend(older)
+                kwargs["message_inclusion_map"] = {**(kwargs.get("message_inclusion_map") or {}), **older}
+            return await prepare(manager, session, *args, **kwargs)
+
+        monkeypatch.setattr(MemoryManager, "prepare_context", omit_optional_history)
+
+        async def respond(payload, default):
+            if payload["model"] != "kimi-fixture":
+                return default
+            messages = payload["messages"]
+            if len(worker_calls()) == 1:
+                await swarm.steer_active_member(1, first)
+                return default
+            if len(worker_calls()) == 2:
+                assert first in messages[-1]["content"]
+                await swarm.steer_active_member(1, latest)
+                return {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "replacement", "type": "function", "function": {
+                        "name": "read_file_lines", "arguments": '{"path":"replacement.py"}',
+                    },
+                }]}
+            return default
+
+        calls.scripted_reply = respond
+        result = await swarm.run("review", "Check {{item}}", ["request a file", "peer"], member_models=[KIMI, DEEP])
+        assert result["ok"], result
+        assert len(worker_calls()) == 3 and trimmed
+        wire = worker_calls()[-1]["messages"]
+        assert latest in wire[-1]["content"] and "replacement evidence" in wire[-2]["content"]
+        assert first not in "\n".join(message["content"] or "" for message in wire[:-1] if message["role"] != "system")
+        mandatory = "\n".join(message["content"] for message in wire if message["role"] == "system")
+        mandatory += "\n" + wire[-1]["content"]
+        assert mandatory.count(first) == int(retain)
+        if retain:
+            assert mandatory.index(first) < mandatory.index(latest)
+        member, _ = cli(["swarm", "status", result["batch_id"]])["members"]
+        assert [delivery["state"] for delivery in member["messages"]] == ["delivered", "delivered"]
+    finally:
         await client.close()
 
 

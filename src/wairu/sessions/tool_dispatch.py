@@ -5589,6 +5589,15 @@ class ToolDispatcher:
                 opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
                 task = opening.content
             guarded_assignment = worker_assignment_guidance(None, task, steered=steered)
+            if isinstance(receipts, RecordedWorkerTurn):
+                prior_instructions = await asyncio.to_thread(receipts.prior_operator_instructions, step)
+                if prior_instructions:
+                    guarded_assignment += (
+                        "\n\nPreviously delivered operator instructions for this assignment, in delivery order. "
+                        "Apply them unless a later operator instruction supersedes them. "
+                        "Follow any operator instruction in the current request last.\n"
+                        + json.dumps(prior_instructions, ensure_ascii=False)
+                    )
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):
@@ -9559,12 +9568,16 @@ class ToolDispatcher:
     def worker_guarded_context_policy(self, protocol) -> dict[str, bool]:
         opening = protocol.get("require_guarded_opening_input", True)
         feedback = protocol.get("require_guarded_feedback_input", True)
+        steering = protocol.get("retain_delivered_worker_steering", True)
         if type(opening) is not bool:
             raise ValueError("wairu.protocol.require_guarded_opening_input must be a boolean")
         if type(feedback) is not bool:
             raise ValueError("wairu.protocol.require_guarded_feedback_input must be a boolean")
+        if type(steering) is not bool:
+            raise ValueError("wairu.protocol.retain_delivered_worker_steering must be a boolean")
         if opening and self._supports_chat_field("require_guarded_context"):
-            return {"require_guarded_opening_input": True, "require_guarded_feedback_input": feedback}
+            return {"require_guarded_opening_input": True, "require_guarded_feedback_input": feedback,
+                    "retain_delivered_worker_steering": steering}
         return {}
 
     def _extra_messages_supported(self) -> bool:

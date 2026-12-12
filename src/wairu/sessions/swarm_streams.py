@@ -23,6 +23,7 @@ from wairu.sessions.coding_receipts import (
     GUARDED_WORKER_CONTEXT_VERSIONS,
     GUARDED_WORKER_CONTEXT_TURN_VERSION,
     GUARDED_WORKER_FEEDBACK_TURN_VERSION,
+    GUARDED_WORKER_STEERING_TURN_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
     CodingReceipts,
     UnsettledTurn,
@@ -441,10 +442,12 @@ class RecordedWorkerTurn(CodingReceipts):
             if version in GUARDED_WORKER_CONTEXT_VERSIONS:
                 if not self.worker.guarded or self.worker.engine is not None:
                     raise ValueError("Mandatory worker context requires a guarded Lite worker")
-                if version == GUARDED_WORKER_FEEDBACK_TURN_VERSION:
+                if version != GUARDED_WORKER_CONTEXT_TURN_VERSION:
                     assignment = body.get("guarded_feedback_assignment")
                     if not isinstance(assignment, str) or bool(assignment) != bool(body.get("prompt")):
                         raise ValueError("Invalid guarded worker feedback assignment")
+                if version == GUARDED_WORKER_STEERING_TURN_VERSION and not self.worker.steering:
+                    raise ValueError("Retained steering requires a worker input inbox")
                 version = body.get("guarded_worker_profile_version")
             if (
                 version != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
@@ -957,10 +960,13 @@ class RecordedWorkerTurn(CodingReceipts):
                    required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False,
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
                    compact_tool_annotations=None, require_guarded_opening_input=False,
-                   require_guarded_feedback_input=False, feedback_assignment="") -> None:
+                   require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
+                   feedback_assignment="") -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
         version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
+        if require_guarded_feedback_input and retain_delivered_worker_steering and self.worker.steering:
+            version = GUARDED_WORKER_STEERING_TURN_VERSION
         focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
         if type(feedback_assignment_bytes) is not int or not 0 <= feedback_assignment_bytes <= MAX_GUIDANCE_BYTES:
             raise ValueError(f"wairu.protocol.worker_feedback_assignment_bytes must be an integer from 0 to {MAX_GUIDANCE_BYTES}")
@@ -1154,6 +1160,36 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def has_step_input(self, step: int) -> bool:
         return bool(self._step_inputs.get(step))
+
+    def prior_operator_instructions(self, step):
+        """Recover confirmed instructions for the current task from settled provider steps."""
+        if self.opened.get("version") != GUARDED_WORKER_STEERING_TURN_VERSION:
+            return []
+        retained = []
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            for previous, settled in sorted(self.steps.items()):
+                binding = self._step_inputs.get(previous)
+                # An opening composed entirely from steering is already pinned as the assignment.
+                if previous >= step or not binding or (previous == 0 and not self.opened["prompt"]):
+                    continue
+                actual, instructions = self._read_input(db, previous, binding)
+                if actual != binding:
+                    raise UnsettledTurn("worker_input_changed", "A delivered worker instruction changed")
+                generation = self._attempt_generations[self._spend_keys[settled["spend"]["attempt"]]]
+                checkpoint = self._input_checkpoint(previous, binding)
+                for instruction in instructions:
+                    if instruction.get("source"):
+                        continue
+                    sequence = instruction["sequence"]
+                    row = db.execute(
+                        "SELECT delivered,checkpoint FROM swarm_deliveries WHERE message=? AND generation=?",
+                        (sequence, generation),
+                    ).fetchone()
+                    if row is None or row["delivered"] != 1 or json.loads(row["checkpoint"]) != checkpoint:
+                        raise UnsettledTurn("worker_input_changed", "A delivered worker instruction lost its receipt")
+                    retained.append({"sequence": sequence, "text": instruction["text"]})
+        return retained
 
     def steering_input(self, step):
         """Select the admitted wake cohort or the oldest queued instruction."""
