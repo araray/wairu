@@ -56,6 +56,11 @@ def _base_policy(settings):
         raise ValueError("rolling_reopen_partial_batches requires a boolean and rolling_reopen_batch_pages")
     if partial_batches:
         policy["rolling_reopen_partial_batches"] = True
+    batch_bytes = settings.get("rolling_reopen_batch_bytes", False)
+    if type(batch_bytes) is not bool or (batch_bytes and not partial_batches):
+        raise ValueError("rolling_reopen_batch_bytes requires a boolean and rolling_reopen_partial_batches")
+    if batch_bytes:
+        policy["rolling_reopen_batch_bytes"] = True
     reuse = settings.get("reuse_required_source_feedback", False)
     if type(reuse) is not bool or (reuse and (policy is None or policy["auto"] != "literal")):
         raise ValueError("reuse_required_source_feedback requires literal Swarm compaction and a boolean")
@@ -153,6 +158,8 @@ def worker_compaction_policy(settings):
         settings = {**settings, "rolling_reopen_batch_pages": True}
     if settings.get("rolling_reopen_batch_pages") is True and "rolling_reopen_partial_batches" not in settings:
         settings = {**settings, "rolling_reopen_partial_batches": True}
+    if settings.get("rolling_reopen_partial_batches") is True and "rolling_reopen_batch_bytes" not in settings:
+        settings = {**settings, "rolling_reopen_batch_bytes": True}
     policy = _base_policy(settings)
     share_cursors = settings.get("worktree_coalesce_batch_cursors", True)
     if type(share_cursors) is not bool or (

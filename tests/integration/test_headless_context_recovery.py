@@ -1781,9 +1781,9 @@ async def test_invalid_rolling_cut_is_rejected_before_journaling(tmp_path, kind)
 @pytest.mark.parametrize(("reopen", "reader", "indexed"), [
     (False, "read_file", False), (True, "read_file", False), (True, "read_file_lines", False),
     (True, "read_file_ranges", False), (True, "read_file_ranges", True), (True, "read_file_ranges", "mixed"),
-    (True, "read_file_ranges", "legacy"),
+    (True, "read_file_ranges", "legacy"), (True, "read_file_ranges", "mixed-v8"),
 ], ids=["live-only", "whole-file", "numbered-page", "batch-pages", "indexed-batch-page", "mixed-batch-page",
-        "legacy-indexed-batch-page"])
+        "legacy-indexed-batch-page", "version-eight-mixed-batch"])
 def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader, indexed):
     from benchmarks import replacement as fixture
     from benchmarks.chess_observations import report_trial
@@ -1801,7 +1801,7 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
     middle = "ORIGINAL-MIDDLE"
     original = "archived page " * 340 + middle + "-κ" + " archived page" * 330
     batched = reader == "read_file_ranges"
-    mixed = indexed == "mixed"
+    mixed = indexed in ("mixed", "mixed-v8")
     notes_index = 3 if mixed else 2
     archived_row = "3|Original second α field."
     notes_range = {"path": "notes.txt", "limit": 1}
@@ -1882,6 +1882,7 @@ main()
                         definition, = [tool["function"]["parameters"] for tool in body["tools"]
                                        if tool["function"]["name"] == "read_saved_text"]
                         assert "batch_index" in definition["properties"]
+                        assert ("batch_byte_offset" in definition["properties"]) is (indexed not in ("legacy", "mixed-v8"))
                     if reader == "read_file_lines":
                         original_page = json.loads(self.archived)
                         assert original_page["lines"] == [f"1|{original}"]
@@ -1913,6 +1914,7 @@ main()
         profile.write_text(profile.read_text() + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
                            f'headless_reopen_text_reads={str(reopen).lower()}\n'
                            + ('headless_reopen_partial_batches=false\n' if indexed == "legacy" else '')
+                           + ('headless_reopen_batch_bytes=false\n' if indexed == "mixed-v8" else '')
                            + ('\n[wairu.plugins.files]\nbatch_reads=true\n' if batched else ''))
         common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--max-tool-rounds", "7"]
 
@@ -2006,6 +2008,9 @@ main()
             saved_reader = SavedTextReader(turn, lambda name, path: path in (None, "notes.txt"))
             reopened = asyncio.run(saved_reader.read(script.selector, batch_index=notes_index, line=3, limit=160))
             assert reopened["lines"] == [archived_row]
+            if indexed == "mixed-v8":
+                with pytest.raises(ValueError, match="batch_byte_offset requires"):
+                    asyncio.run(saved_reader.read(script.selector, batch_index=notes_index, batch_byte_offset=0))
             for index, error in ((None, "Select a verified batch range"), (2, "no verified saved page"),
                                  (1, "access was withdrawn")):
                 with pytest.raises(ValueError, match=error):
@@ -2019,6 +2024,148 @@ main()
             byte_page = asyncio.run(SavedTextReader(turn, lambda *_: True).read(script.selector, unicode_tail, 1))
             assert byte_page["encoding"] == "base64" and byte_page["next_offset"] == unicode_tail + 1
             assert b64decode(byte_page["data"]) == script.archived.encode()[unicode_tail:unicode_tail + 1]
+
+
+def test_headless_reassembles_one_oversized_saved_batch_row_across_restart(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.saved_text_reads import (
+        MODEL_RANGE_LIMIT,
+        SavedTextReader,
+        format_saved_text_range,
+    )
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory, valid_tool_execution
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    row = "\N{GREEK SMALL LETTER ALPHA}" * 3000
+    original = f"3|{row}\n".encode()
+    (workspace / "wide.txt").write_text(f"one\ntwo\n{row}\n", encoding="utf-8")
+    (workspace / "other.txt").write_text("Independent sibling.\n")
+    chunk_size = MODEL_RANGE_LIMIT - 1
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await original(self, kind, *args, **kwargs)
+    if kind == 'tool.result' and kwargs['result']['call_id'] == 'first-piece':
+        os._exit(74)
+
+CodingReceipts.add = stop
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            feedback = fixture.native_feedback
+            if current := feedback(messages, "fresh"):
+                assert json.loads(current[-1][1])["lines"] == ["1|Replacement file."]
+                return "Recovered and checked the original row."
+            if second := feedback(messages, "second-piece"):
+                page = json.loads(second[-1][1])
+                assert page["encoding"] == "base64" and page["next_offset"] is None
+                assert self.prefix + b64decode(page["data"]) == original
+                assert page["start"] == chunk_size and page["end"] == len(original)
+                assert page["revision"] == self.revision and page["batch_index"] == 3
+                return "fresh", "read_file_lines", {"path": "wide.txt", "limit": 1}
+            if first := feedback(messages, "first-piece"):
+                page = json.loads(first[-1][1])
+                assert page["scope"] == "historical numbered range bytes" and page["encoding"] == "base64"
+                assert page["start"] == 0 and page["end"] == page["next_offset"] == chunk_size
+                assert page["revision"] == self.revision and page["path"] == str(workspace / "wide.txt")
+                assert page["batch_index"] == 3 and page["available_bytes"] == len(original)
+                assert page["column_offset"] == 0 and page["source_page_truncated"] is False
+                self.prefix = b64decode(page["data"])
+                return "second-piece", "read_saved_text", {
+                    "ref": self.ref, "batch_index": 3, "batch_byte_offset": page["next_offset"], "limit": chunk_size,
+                }
+            if oversized := feedback(messages, "whole-row"):
+                assert "batch_byte_offset" in oversized[-1][1]
+                return "first-piece", "read_saved_text", {
+                    "ref": self.ref, "batch_index": 3, "batch_byte_offset": 0, "limit": chunk_size,
+                }
+            if feedback(messages, "trigger"):
+                assert not feedback(messages, "batch")
+                self.ref, = [quote["saved_text"] for message in messages if message["role"] == "assistant"
+                             for line in (message["content"] or "").splitlines() if line.startswith("{")
+                             and (quote := json.loads(line)).get("result_for") == "batch"]
+                definition, = [tool["function"] for tool in body["tools"] if tool["function"]["name"] == "read_saved_text"]
+                assert "batch_byte_offset" in definition["parameters"]["properties"]
+                return "whole-row", "read_saved_text", {"ref": self.ref, "batch_index": 3, "line": 3,
+                                                        "limit": MODEL_RANGE_LIMIT}
+            if batch := feedback(messages, "batch"):
+                sibling, missing, saved = json.loads(batch[-1][1])["results"]
+                assert sibling["lines"] and "error" in missing and (saved["lines"][0] + "\n").encode() == original
+                self.revision = saved["revision"]
+                return "trigger", "read_file_lines", {"path": "other.txt", "limit": 1}
+            return "batch", "read_file_ranges", {"ranges": [
+                {"path": "other.txt", "limit": 1}, {"path": "missing.txt", "limit": 1},
+                {"path": "wide.txt", "offset": 3, "limit": 1},
+            ]}
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
+                           'headless_reopen_text_reads=true\n[wairu.plugins.files]\nbatch_reads=true\n')
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--max-tool-rounds", "8"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-B", "-c", crash, *common, "--record-turn", "-p", "Recover the exact wide source."],
+            env, workspace, 50,
+        )
+        assert (code, expired) == (74, False), (error.decode(), script.failures)
+        opened = [json.loads(line) for line in output.splitlines()]
+        turn_id = next(frame["turn_id"] for frame in opened if frame["type"] == "turn.opened")
+        (workspace / "wide.txt").write_text("Replacement file.\n")
+        (workspace / "missing.txt").write_text("Appeared after the cut.\n")
+        profile.write_text(profile.read_text().replace("headless_reopen_text_reads=true",
+                           "headless_reopen_text_reads=true\nheadless_reopen_batch_bytes=false"))
+        code, expired, output, error = fixture.invoke(entry, [*common, "--resume-turn", turn_id], env, workspace, 50)
+        assert (code, expired) == (0, False) and not script.failures, (error.decode(), script.failures)
+        assert json.loads(output.splitlines()[-1])["result"]["response"] == "Recovered and checked the original row."
+
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    turn = CodingReceipts(journal, str(workspace), turn_id)
+    turn.load()
+    first, second = sorted(turn.saved_text_pages.values(), key=lambda link: link["start"])
+    source = turn.result_sequences[turn.call_key(0, "batch")]
+    assert [(link["start"], link["end"], link["available_bytes"]) for link in (first, second)] == [
+        (0, chunk_size, len(original)), (chunk_size, len(original), len(original)),
+    ]
+    assert all(link["batch_index"] == 3 and link["source_result_sequence"] == source for link in (first, second))
+    assert format_saved_text_range(first).startswith(f"Historical bytes 0\N{EN DASH}{chunk_size:,} · batch range 3")
+    inventory = read_tool_inventory(journal, str(workspace), turn_id)
+    for step, link in ((3, first), (4, second)):
+        attempt, = [item["sequence"] for item in inventory["attempts"] if item["step"] == step]
+        view = read_tool_inventory(journal, str(workspace), turn_id, attempt)
+        execution = view["tool_execution"]
+        assert execution["calls"][0]["saved_text_page"] == link
+        assert valid_tool_execution(execution, proposal=view["outcome_sequence"], through=view["through_seq"])
+    reader = SavedTextReader(turn, lambda name, source: source in (None, "wide.txt"))
+    with pytest.raises(ValueError, match="no verified saved page"):
+        asyncio.run(reader.read(script.ref, batch_index=2, batch_byte_offset=0))
+    for args in ({"offset": 1}, {"line": 3}, {"match": "alpha"}):
+        with pytest.raises(ValueError, match="batch_byte_offset"):
+            asyncio.run(reader.read(script.ref, batch_index=3, batch_byte_offset=0, **args))
+    checks = iter((True, True, False))
+    revoked = SavedTextReader(turn, lambda *_: next(checks))
+    with pytest.raises(ValueError, match="access was withdrawn"):
+        asyncio.run(revoked.read(script.ref, batch_index=3, batch_byte_offset=0))
 
 
 @pytest.mark.parametrize("rolling", [False, True], ids=["first-cut", "after-rolling-cut"])

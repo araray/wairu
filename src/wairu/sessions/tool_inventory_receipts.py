@@ -498,7 +498,7 @@ def _valid_saved_text_page(row, proposal):
             and page["result_sequence"] == row["receipts"].get("result")
             and 0 < page["source_result_sequence"] < page[origin] < proposal
             and (not numbered or 1 <= page["first_line"] <= page["last_line"] < 2**53)
-            and ("batch_index" not in page or (numbered and 1 <= page["batch_index"] <= READ_FILE_RANGES_LIMIT))
+            and ("batch_index" not in page or 1 <= page["batch_index"] <= READ_FILE_RANGES_LIMIT)
             and 0 <= page["start"] <= page["end"] <= page["available_bytes"] < 2**63
             and page["end"] - page["start"] <= MODEL_RANGE_LIMIT)
 

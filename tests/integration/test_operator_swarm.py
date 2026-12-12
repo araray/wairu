@@ -3014,11 +3014,17 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                     assert page["revision"] == revision and "changed answer" not in feedback[-1][1]
                     if companion := replacement.native_feedback(messages, "opened-companion"):
                         companion_page = json.loads(companion[-1][1])
-                        assert companion_page["lines"] == ["1|companion answer 17"]
+                        if mixed:
+                            assert companion_page["data"] == "1|companion answer 17\n"
+                            assert companion_page["scope"] == "historical numbered range bytes"
+                        else:
+                            assert companion_page["lines"] == ["1|companion answer 17"]
                         assert companion_page["batch_index"] == companion_index
                         assert companion_page["ref"] == page["ref"]
                         return "Reopened both archived ranges. GOAL_COMPLETE"
-                    return "opened-companion", "read_saved_text", {"ref": page["ref"], "batch_index": companion_index, "line": 1}
+                    coordinate = {"batch_byte_offset": 0} if mixed else {"line": 1}
+                    return "opened-companion", "read_saved_text", {"ref": page["ref"], "batch_index": companion_index,
+                                                                    **coordinate}
                 if batch_read:
                     assert page["data"].startswith("original answer 42") and "changed answer" not in feedback[-1][1]
                     assert page["data"].encode() == self.archive_bytes[page["start"]:page["end"]]
@@ -3226,7 +3232,12 @@ main()
         elif batch_read:
             links = [row["saved_text_page"] for row in events if "saved_text_page" in row]
             assert len(links) == 2
-            if indexed:
+            if mixed:
+                first, second = links
+                assert (first["batch_index"], first["first_line"], first["last_line"]) == (1, 71, 71)
+                assert second["batch_index"] == companion_index and "first_line" not in second
+                assert second["start"] == 0 and second["end"] == len(b"1|companion answer 17\n")
+            elif indexed:
                 assert [(link["batch_index"], link["first_line"], link["last_line"]) for link in links] == [
                     (1, 71, 71), (companion_index, 1, 1),
                 ]

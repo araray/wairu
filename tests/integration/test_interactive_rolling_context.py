@@ -644,15 +644,15 @@ next_main()
                     failed, saved, companion = json.loads(self.archived)["results"]
                     assert "error" in failed and secret_middle in saved["lines"][0] and companion["lines"]
                     return "saved-history", "read_saved_text", {
-                        "ref": reference["ref"], "batch_index": 2, "match": secret_middle, "limit": 4096,
+                        "ref": reference["ref"], "batch_index": 2, "batch_byte_offset": 0, "limit": 4096,
                     }
                 offset = self.archived.encode().index(secret_middle.encode())
                 return "saved-history", "read_saved_text", {"ref": reference["ref"], "offset": offset, "limit": 120}
             if step == 3:
                 result = json.loads(fixture.native_feedback(messages, "saved-history")[-1][1])
                 if mixed:
-                    assert result["scope"] == "historical numbered lines" and result["batch_index"] == 2
-                    assert result["lines"] == [f"1|{historical}"]
+                    assert result["scope"] == "historical numbered range bytes" and result["batch_index"] == 2
+                    assert result["data"] == f"1|{historical}\n" and result["next_offset"] is None
                 else:
                     assert result["data"].startswith(secret_middle)
                     assert result["scope"] == f"historical {reader} feedback"

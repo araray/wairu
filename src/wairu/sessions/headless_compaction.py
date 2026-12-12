@@ -20,6 +20,7 @@ from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS,
     PARTIAL_SAVED_BATCH_POLICY,
     RETAIN_SAVED_TEXT_PAGES_POLICY,
+    SAVED_BATCH_BYTE_POLICY,
     SAVED_BATCH_PAGE_POLICY,
     SAVED_BATCH_READ_POLICY,
     SAVED_NUMBERED_READ_POLICY,
@@ -79,6 +80,10 @@ def _coding_compaction_policy(settings, scope):
     partial_batches = settings.get(partial_setting, batch_pages)
     if type(partial_batches) is not bool or (partial_batches and not batch_pages):
         raise ValueError(f"{partial_setting} requires a boolean and {page_setting}")
+    byte_setting = f"{scope}_reopen_batch_bytes"
+    batch_bytes = settings.get(byte_setting, partial_batches)
+    if type(batch_bytes) is not bool or (batch_bytes and not partial_batches):
+        raise ValueError(f"{byte_setting} requires a boolean and {partial_setting}")
     shell_setting = f"{scope}_reopen_shell_commands"
     shell = settings.get(shell_setting, False)
     if type(shell) is not bool or (shell and not thresholds):
@@ -90,6 +95,8 @@ def _coding_compaction_policy(settings, scope):
     read_evidence = RETAIN_SAVED_TEXT_PAGES_POLICY if reopen else ROLLING_READ_EVIDENCE
     if batch_pages:
         read_evidence = PARTIAL_SAVED_BATCH_POLICY if partial_batches else SAVED_BATCH_PAGE_POLICY
+    if batch_bytes:
+        read_evidence = SAVED_BATCH_BYTE_POLICY
     policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
               "rolling_read_evidence": read_evidence,
               **({"reopen_shell_commands": True} if shell else {})}
@@ -109,7 +116,7 @@ def valid_headless_compaction_policy(policy):
     return (type(version) is int and version in (
                 ROLLING_READ_EVIDENCE, SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY,
                 RETAIN_SAVED_TEXT_PAGES_POLICY,
-                SAVED_BATCH_PAGE_POLICY, PARTIAL_SAVED_BATCH_POLICY,
+                SAVED_BATCH_PAGE_POLICY, PARTIAL_SAVED_BATCH_POLICY, SAVED_BATCH_BYTE_POLICY,
             )
             and "keep_recent" in base and bool(thresholds) and thresholds <= {"threshold_tokens", "threshold_bytes"}
             and all(type(value) is int and 0 < value < 2**53 for value in base.values()))
