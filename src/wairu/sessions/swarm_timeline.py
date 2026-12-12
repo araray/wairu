@@ -8,6 +8,7 @@ import sqlite3
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -56,6 +57,7 @@ from wairu.sessions.trace_worker_inputs import (
     worker_history_positions,
     worker_input_origin,
 )
+from wairu.sessions.trace_worker_handoff import prepared_handoff_sources
 
 _BATCH_LABELS = {
     "batch.opened": "Roster admitted",
@@ -242,6 +244,8 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
         worker_turn = worker.turn(iteration)
         entries, receipts, tail = _project_worker(rows, starts, needed, db, receipt, worker_turn, manifest)
+        root = Path(worktrees[ordinal - 1]["path"] if worktrees[ordinal - 1] else receipt.workspace)
+        sources = partial(prepared_handoff_sources, db, worker, root, receipts, cache={})
         for number, report, marks in selected:
             scope = report["worker"]
             start = starts.get((ordinal, scope["generation"]), {})
@@ -252,7 +256,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
                 raise ValueError("Worker capture differs from the admitted turn or generation")
             summary = project_timeline_capture(
                 number, report, marks, entries, receipts, input_origin=trace_inputs,
-                source_root=Path(worktrees[ordinal - 1]["path"] if worktrees[ordinal - 1] else receipt.workspace),
+                source_root=root, handoff_sources=sources,
             )
             summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"]})
         events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration, "turn_id": stream}

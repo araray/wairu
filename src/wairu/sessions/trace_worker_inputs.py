@@ -261,45 +261,48 @@ def verify_worker_input_basis(basis, entry, entries, start, origin, iteration):
     }
 
 
+def source_span(path, root: Path, revision, first, last):
+    if first > last:
+        return None
+    path = Path(path)
+    if not path.is_relative_to(root):
+        return None
+    relative = path.relative_to(root)
+    if not relative.parts or any(part.lower() in {"..", ".git"} or "\x00" in part for part in relative.parts):
+        return None
+    return {"path": relative.as_posix(), "revision": revision, "lines": [first, last]}
+
+
+def numbered_source_span(page, root: Path):
+    """Project only complete rows of a revision-bound native file page."""
+    if (checked := numbered_page_handoff(page)) is None:
+        return None
+    read = checked["read_again"]
+    first = read["offset"]
+    last = first + read["limit"] - 1
+    cursor = checked.get("next_read")
+    if cursor:
+        tail_count = page.get("tail_lines")
+        tail_prefix = (
+            type(tail_count) is int and tail_count > read["limit"] and last == page["total_lines"]
+            and cursor["offset"] == max(1, last - tail_count + 1)
+            and cursor["offset"] + cursor["limit"] == first and cursor["column_offset"] == 0
+        )
+        if cursor["offset"] == last and cursor["column_offset"] > 0:
+            last -= 1
+        elif (cursor["offset"], cursor["column_offset"]) != (last + 1, 0) and not tail_prefix:
+            return None
+    return source_span(read["path"], root, read["expected_revision"], first + bool(read["column_offset"]), last)
+
+
 def worker_source_ranges(basis, receipts, root: Path) -> dict[int, list[dict]]:
-    """Project complete lines from the exact feedback selected by the worker."""
     ranges = {}
     for sequence in basis.get("source_read_sequences", ()):
         kind, body = receipts.get(sequence, (None, {}))
-        if kind != "tool.result":
-            continue
-        lines = []
-        for page in _source_pages(body):
-            if (checked := numbered_page_handoff(page)) is None:
-                continue
-            read = checked["read_again"]
-            path = Path(read["path"])
-            if not path.is_relative_to(root):
-                continue
-            relative = path.relative_to(root)
-            if not relative.parts or any(part.lower() in {"..", ".git"} or "\x00" in part for part in relative.parts):
-                continue
-            first = read["offset"]
-            last = first + read["limit"] - 1
-            cursor = checked.get("next_read")
-            if cursor:
-                tail_count = page.get("tail_lines")
-                tail_prefix = (
-                    type(tail_count) is int and tail_count > read["limit"] and last == page["total_lines"]
-                    and cursor["offset"] == max(1, last - tail_count + 1)
-                    and cursor["offset"] + cursor["limit"] == first and cursor["column_offset"] == 0
-                )
-                if cursor["offset"] == last and cursor["column_offset"] > 0:
-                    last -= 1
-                elif (cursor["offset"], cursor["column_offset"]) != (last + 1, 0) and not tail_prefix:
-                    continue
-            if read["column_offset"]:
-                first += 1
-            if first <= last:
-                lines.append({"path": relative.as_posix(), "revision": read["expected_revision"],
-                              "lines": [first, last]})
-        if lines:
-            ranges[sequence] = lines
+        if kind == "tool.result" and (
+            spans := [span for page in _source_pages(body) if (span := numbered_source_span(page, root)) is not None]
+        ):
+            ranges[sequence] = spans
     return ranges
 
 

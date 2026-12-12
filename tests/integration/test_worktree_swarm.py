@@ -3920,6 +3920,7 @@ main()
         monkeypatch.setattr(fixture, "completion", completion)
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = Path(flags[1])
         settings = f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
         if policy == "configured":
@@ -3950,8 +3951,10 @@ main()
         elif policy == "reported":
             assert cut["body"]["before_tokens"] < cut["body"]["watermark_tokens"] == 24_000
             assert cut["body"]["prior_provider_prompt_tokens"] == 25_000
+        trace_dir = tmp_path / "worker-traces"
         code, expired, output, error = fixture.invoke(
-            cli, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
+            cli, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown",
+                  "--trace-dir", str(trace_dir)],
             env, origin, 45,
         )
         assert code == 0 and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
@@ -3967,8 +3970,9 @@ main()
             assert refresh["before_tokens"] < refresh["watermark_tokens"]
         assert (checkout / "owned.txt").read_text() == source.replace(anchor, anchor.replace("old", "new"))
         assert (origin / "owned.txt").read_text() == source
+        [capture] = trace_dir.glob("swarm-*.jsonl")
         code, expired, output, error = fixture.invoke(
-            cli, [*flags[:2], "swarm", "timeline", batch["id"]], env, origin, 45,
+            cli, [*flags[:2], "swarm", "timeline", batch["id"], "--capture", str(capture)], env, origin, 45,
         )
         assert code == 0 and not expired, error
         timeline = json.loads(output)["worker_events"]
@@ -3979,6 +3983,16 @@ main()
         if policy == "reported":
             assert cut_entry["prior_provider_prompt_tokens"] == 25_000
         assert sum(row.get("retired_read_count", 0) for row in timeline) == 1
+        [first_edit] = [row for row in timeline if row["kind"] == "attempt.started" and row["step"] == 3]
+        [observed] = first_edit["observed_in"]
+        [route] = observed["routes"]
+        handoff = route["prepared_handoff"]
+        assert handoff["scope"] == "local" and handoff["sequence"] == cut["seq"]
+        assert handoff["status"] == "verified"
+        assert handoff["source_ranges"] == [{
+            "path": "owned.txt", "revision": saved_page["numbered_read"]["revision"],
+            "lines": [1, len(source.splitlines())],
+        }]
         assert anchor not in output.decode()
 
 
@@ -4219,19 +4233,24 @@ main()
             config.write_text(base_profile)
             script.following = True
             agent = recovered["members"][0]["agent_id"]
+            trace_dir = tmp_path / "follow-traces"
             code, expired, output, error = fixture.invoke(
-                cli, [*flags[:2], "swarm", "follow", agent, "Check the owned page at its current revision."],
+                cli, [*flags[:2], "swarm", "follow", agent, "Check the owned page at its current revision.",
+                      "--trace-dir", str(trace_dir)],
                 env, origin, 45,
             )
             assert code == 0 and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
             followed = json.loads(output)
             assert followed["state"] == "completed" and script.worker_calls == 11
             assert followed["members"][0]["agent_id"] == agent
+            [capture] = trace_dir.glob("swarm-*.jsonl")
             code, expired, output, error = fixture.invoke(
-                cli, [*flags[:2], "swarm", "timeline", followed["batch_id"]], env, origin, 45,
+                cli, [*flags[:2], "swarm", "timeline", followed["batch_id"], "--capture", str(capture)],
+                env, origin, 45,
             )
             assert code == 0 and not expired, error
-            [pressure] = [row for row in json.loads(output)["worker_events"] if row["kind"] == "context.pressure"]
+            events = json.loads(output)["worker_events"]
+            [pressure] = [row for row in events if row["kind"] == "context.pressure"]
             if mode == "literal-relative":
                 assert pressure["outcome"] == "below_watermark"
                 assert pressure["watermark_tokens"] > DEFAULT_CONTINUATION_TOKENS
@@ -4241,6 +4260,18 @@ main()
                 target = 6000 if mode == "literal-tuned" else 16384
                 assert pressure["continuation_handoff_limit_bytes"] == target
                 assert 0 < pressure["handoff_bytes"] <= target
+                [opening] = [row for row in events if row["kind"] == "attempt.started"]
+                [observed] = opening["observed_in"]
+                [route] = observed["routes"]
+                handoff = route["prepared_handoff"]
+                from wairu.plugins.text_edits import file_revision
+
+                assert handoff["scope"] == "handoff" and handoff["status"] == "verified"
+                assert handoff["source_ranges"] == [{
+                    "path": "owned.txt", "revision": file_revision(checkout / "owned.txt"),
+                    "lines": [1, len(source.splitlines())],
+                }]
+                assert anchor not in output.decode()
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])

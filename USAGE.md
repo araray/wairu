@@ -4117,6 +4117,11 @@ lines that reached the adapter. Find them under `source_ranges` in the matched
 feedback entry in JSON. Older captures may only have the feedback match.
 Use the original result receipt to inspect the saved content.
 
+When a private capture verifies a prepared history handoff, the same
+timeline shows the complete source ranges carried by its saved quotes.
+Find them under the route's `prepared_handoff` in JSON. The handoff and
+the current native feedback may both contain the same lines.
+
 ### Follow one worker across batches
 
 Copy the worker's stable `agent_id` from `wairu swarm status BATCH_ID`. This

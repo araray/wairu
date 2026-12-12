@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from wairu.sessions.trace_ancestry import projection_digest
+from wairu.sessions.trace_worker_handoff import prepared_handoff_sources
 from wairu.sessions.trace_worker_inputs import (
     validate_worker_input_basis,
     validate_worker_input_matches,
@@ -132,6 +134,45 @@ def test_source_ranges_keep_complete_tail_and_individual_batched_pages(tmp_path)
     assert worker_source_ranges({"source_read_sequences": [5]}, {5: ("tool.result", body)}, tmp_path) == {
         5: [{"path": "tail.txt", "revision": revision, "lines": [6, 7]}],
     }
+
+
+def test_handoff_source_ranges_require_the_observed_projection_and_original_receipt(tmp_path):
+    path = str(tmp_path / "test.py")
+    revision = "sha256:" + "b" * 64
+    body = {"source_ids": ["request", "tool", "alias", "user"], "source_digest": "sha256:" + "c" * 64}
+    excerpt = {
+        "path": path, "revision": revision, "offset": 4, "column_offset": 0, "lines": ["4|private source"],
+        "read_again": {"path": path, "expected_revision": revision, "offset": 3, "limit": 3},
+    }
+    rows = [
+        {"source": "request", "role": "assistant", "calls": [
+            {"id": "read", "name": "read_file_lines"}, {"id": "alias", "name": "read_file_lines"},
+        ]},
+        {"source": "tool", "result_for": "read", "numbered_excerpt": excerpt},
+        {"source": "alias", "result_for": "alias", "numbered_read_from": "tool"},
+        {"source": "user", "role": "user", "numbered_excerpt": excerpt},
+    ]
+    body["text"] = "\n".join(json.dumps(row) for row in rows)
+    ancestry = {"identity": "a" * 32, "projection_sha256": projection_digest(body), "cuts": [
+        {"sequence": 6, "scope": "local", "covered_messages": 4, "projection": "literal"},
+    ]}
+    provider = {"identity": ancestry["identity"], "start": 2, "end": 6, "position": 3}
+
+    def inspect(projection, producer=provider, host=ancestry):
+        return prepared_handoff_sources(
+            None, None, tmp_path, {6: ("context.worker_compacted", projection)}, host, producer, {},
+        )
+
+    assert inspect(body) == {
+        "scope": "local", "sequence": 6, "status": "verified", "position": 3, "omitted_ranges": 0,
+        "source_ranges": [{"path": "test.py", "revision": revision, "lines": [4, 4]}],
+    }
+    assert inspect({**body, "text": body["text"] + "\nchanged"})["status"] == "receipt_unavailable"
+    assert inspect(body, {**provider, "end": 7})["status"] == "projection_mismatch"
+    assert inspect(body, None)["status"] == "adapter_evidence_unavailable"
+    assert inspect(body, host={"identity": ancestry["identity"], "cuts": ancestry["cuts"]})["status"] == (
+        "source_evidence_unavailable"
+    )
 
 
 def test_prefix_selection_is_bound_to_admission_and_replacement_to_the_observed_handoff():

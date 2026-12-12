@@ -90,6 +90,7 @@ from wairu.sessions.trace_council_timeline import (
 )
 from wairu.sessions.trace_darwin_turn import DARWIN_SHELL_EXIT, format_darwin_shell_exit, inspect_darwin_turn_timeline
 from wairu.sessions.trace_export import read_trace_report
+from wairu.sessions.trace_ancestry import LOCAL_ANCESTRY
 from wairu.sessions.trace_feedback import feedback_route, format_feedback_route, verify_feedback_basis
 from wairu.sessions.trace_follow import open_capture
 from wairu.sessions.trace_links import effect_link, model_start_link, verify_effect_link
@@ -187,6 +188,9 @@ _OBSERVATIONS = {
 
 def read_timeline_capture(path, *, binding=None):
     def observe(row):
+        if row["kind"] == "provider.observation" and row["phase"] == "adapter_entered":
+            if handoff := row.get("context_manifest", {}).get("history_handoff"):
+                prepared_handoffs[row["provider_attempt"]] = handoff
         if "journal_seq" not in row:
             return
         link = council_mark(row) or model_start_link(row, turn_bound=True) or effect_link(row, turn_bound=True)
@@ -196,6 +200,8 @@ def read_timeline_capture(path, *, binding=None):
         if link is None and row["kind"] in _RECEIPT_TARGETS:
             link = {"kind": row["kind"], "journal_seq": row["journal_seq"]}
         if link is not None:
+            if ancestry := row.get(LOCAL_ANCESTRY) or row.get("history_ancestry"):
+                link["handoff_ancestry"] = ancestry
             if "headless_prompt_sequence" in row:
                 link["headless_prompt_sequence"] = row["headless_prompt_sequence"]
             if "feedback_basis" in row:
@@ -207,7 +213,7 @@ def read_timeline_capture(path, *, binding=None):
                                                    "history_positions": row["worker_history_positions"]}
             marks.append({**link, "trace_sequence": row["seq"]})
 
-    marks = []
+    marks, prepared_handoffs = [], {}
     try:
         path = path.expanduser()
     except RuntimeError as exc:
@@ -216,6 +222,8 @@ def read_timeline_capture(path, *, binding=None):
         report = read_trace_report(stream, on_record=observe, extent=info.st_size)
     if "turn_id" not in report and "council_id" not in report:
         raise ValueError("Timeline requires private traces of a recorded coding turn, swarm worker or council")
+    if report.get("worker") and prepared_handoffs:
+        report["prepared_handoffs"] = prepared_handoffs
     reconciled = {
         link["journal_seq"]: link for link in report.get("effect_links", ())
         if "legacy_completion_kind" in link
@@ -247,6 +255,8 @@ def timeline_sequences(marks):
                   for field in ("result_sequence", "projection_sequence") if row[field] is not None)
     needed.update(sequence for mark in marks
                   for sequence in mark.get("worker_input_basis", {}).get("source_read_sequences", ()))
+    needed.update(cuts[0]["sequence"] for mark in marks
+                  if (cuts := mark.get("handoff_ancestry", {}).get("cuts")) and cuts[0]["scope"] != "handoff")
     return needed
 
 
@@ -651,7 +661,8 @@ def _project_tool_hook(entry, body, entries):
     return True
 
 
-def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None, source_root=None):
+def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None, source_root=None,
+                             handoff_sources=None):
     def event(sequence):
         if sequence not in receipts:
             raise ValueError("Receipt outside the captured journal snapshot")
@@ -705,6 +716,12 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                 model_attempts.add(mark["attempt"])
                 model_cursors.add(sequence)
                 observation["routes"] = routes.pop(mark["attempt"], [])
+                if handoff_sources is not None and (ancestry := mark.get("handoff_ancestry")):
+                    handoffs = report.get("prepared_handoffs", {})
+                    for route in observation["routes"]:
+                        provider = attempts[route["number"] - 1]["provider_attempt"]
+                        if handoff := handoff_sources(ancestry, handoffs.get(provider)):
+                            route["prepared_handoff"] = handoff
                 if cursor := mark.get("headless_prompt_sequence"):
                     if event(sequence)[1].get("headless_prompt_sequence") == cursor and event(cursor)[0] == HEADLESS_PROMPT_EVENT:
                         observation["headless_prompt_sequence"] = cursor
@@ -976,6 +993,16 @@ def _format_route(route):
             text += "\n      HTTP exchange limit reached"
     if prepared := route.get("prepared_inputs"):
         text += "\n" + "\n".join(format_worker_route_inputs(prepared))
+    if handoff := route.get("prepared_handoff"):
+        text += (f"\n      Handoff #{handoff['sequence']} ({handoff['scope']}) · "
+                 f"{handoff['status'].replace('_', ' ')}")
+        if "position" in handoff:
+            text += f" · message {handoff['position']}"
+        for span in handoff.get("source_ranges", ()):
+            first, last = span["lines"]
+            text += f"\n        Source {span['path']!r} · lines {first}–{last} · {span['revision']}"
+        if omitted := handoff.get("omitted_ranges"):
+            text += f"\n        Additional source ranges · {omitted}"
     if feedback := route.get("prepared_feedback"):
         text += "\n" + "\n".join(format_feedback_route(feedback))
     if system := route.get("prepared_system"):

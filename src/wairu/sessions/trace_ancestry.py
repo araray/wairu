@@ -11,6 +11,7 @@ from wairu.sessions.trace_context import _select_attempt
 
 MAX_CUTS = 6
 _KEY = re.compile(r"[a-f0-9]{32}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
 ACTIVE_ANCESTRY = "active_history_ancestry"
 ACTIVE_BINDINGS = "active_history_bindings"
 LOCAL_ANCESTRY = "local_history_ancestry"
@@ -25,8 +26,13 @@ def _identity(value):
     return isinstance(value, str) and _KEY.fullmatch(value) is not None
 
 
+def projection_digest(body):
+    """Bind the exact projected text and its original transcript interval."""
+    return contract_digest({key: body[key] for key in ("text", "source_ids", "source_digest")})
+
+
 def validate_ancestry(value, *, local_scope=None):
-    if not isinstance(value, dict) or value.keys() != {"version", "identity", "coverage", "cuts"}:
+    if not isinstance(value, dict) or value.keys() - {"projection_sha256"} != {"version", "identity", "coverage", "cuts"}:
         raise ValueError("Invalid history ancestry shape")
     rows = value["cuts"]
     coverage = value["coverage"]
@@ -39,6 +45,10 @@ def validate_ancestry(value, *, local_scope=None):
         or len(rows) > MAX_CUTS
         or (not rows and (coverage != "unavailable" or value["identity"] is not None))
         or (coverage == "bounded" and len(rows) != MAX_CUTS)
+        or ("projection_sha256" in value and (
+            value["identity"] is None or not isinstance(value["projection_sha256"], str)
+            or _SHA256.fullmatch(value["projection_sha256"]) is None
+        ))
     ):
         raise ValueError("Invalid history ancestry coverage")
     previous = None
@@ -126,6 +136,7 @@ def record_ancestry(receipts, key: bytes) -> dict:
 
     rows = []
     identity = None
+    projection = {}
     coverage = "unavailable"
     try:
         from llmcore.routing.context_manifest import handoff_context_identity
@@ -175,6 +186,8 @@ def record_ancestry(receipts, key: bytes) -> dict:
                 row = _row(db, receipts, scope, sequence, body)
                 if not rows and handoff_context_identity is not None:
                     identity = handoff_context_identity(key, _handoff(body))
+                    if identity is not None and receipts.stream_category == "swarm-turn":
+                        projection["projection_sha256"] = projection_digest(body)
                 previous = body["previous_sequence"]
                 digest = body["previous"]
                 if (
@@ -200,7 +213,7 @@ def record_ancestry(receipts, key: bytes) -> dict:
         pass
     try:
         return validate_ancestry(
-            {"version": 1, "identity": identity, "coverage": coverage, "cuts": rows}
+            {"version": 1, "identity": identity, "coverage": coverage, "cuts": rows, **projection}
         )
     except ValueError:
         return {"version": 1, "identity": None, "coverage": "unavailable", "cuts": []}
@@ -285,7 +298,10 @@ def record_local_ancestry(receipts, key: bytes, cut, handoff, *, active=False) -
                 })
                 newer = ids
         if rows:
-            return validate_ancestry({"version": 1, "identity": handoff_context_identity(key, handoff),
+            identity = handoff_context_identity(key, handoff)
+            projection = ({"projection_sha256": projection_digest(selected)}
+                          if identity is not None and category == "swarm-turn" else {})
+            return validate_ancestry({"version": 1, "identity": identity, **projection,
                                       "coverage": "bounded" if len(events) > MAX_CUTS else "complete",
                                       "cuts": rows}, local_scope=scope)
     except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError, sqlite3.Error, UninitializedJournal):

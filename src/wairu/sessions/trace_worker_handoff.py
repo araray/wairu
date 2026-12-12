@@ -1,0 +1,156 @@
+"""Source ranges in the exact handoff retained at a worker's adapter entry."""
+
+from __future__ import annotations
+
+import json
+import re
+
+from wairu.sessions.coding_handoff import _event
+from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+from wairu.sessions.trace_ancestry import projection_digest
+from wairu.sessions.trace_worker_inputs import MAX_HISTORY, numbered_source_span, source_span
+
+_REVISION = re.compile(r"sha256:[a-f0-9]{64}")
+_READS = {"read_file_lines", "read_file_ranges", "read_review_file"}
+
+
+def _object(text):
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _numbered_rows(rows, first):
+    return (
+        type(first) is int and first > 0 and isinstance(rows, list) and bool(rows)
+        and all(isinstance(row, str) and row.startswith(f"{n}|") for n, row in enumerate(rows, first))
+    )
+
+
+def _excerpt_span(excerpt, root, *, required=False):
+    if not isinstance(excerpt, dict):
+        return None
+    path, revision, rows = (excerpt.get(field) for field in ("path", "revision", "lines"))
+    if not isinstance(path, str) or not isinstance(revision, str) or not _REVISION.fullmatch(revision):
+        return None
+    if required:
+        start, end = excerpt.get("start"), excerpt.get("end")
+        if any(not isinstance(pair, list) or len(pair) != 2 or any(type(value) is not int or value < 0 for value in pair)
+               for pair in (start, end)):
+            return None
+        first, column = start
+        path = root / path
+        cursor = {"offset": end[0], "column_offset": end[1]}
+    else:
+        first, column = excerpt.get("offset"), excerpt.get("column_offset")
+        if type(column) is not int or column < 0:
+            return None
+        cursor = excerpt.get("next_read")
+    if not _numbered_rows(rows, first):
+        return None
+    last = first + len(rows) - 1
+    if not required:
+        read = excerpt.get("read_again")
+        if (
+            not isinstance(read, dict) or read.get("path") != path or read.get("expected_revision") != revision
+            or type(start := read.get("offset")) is not int or type(count := read.get("limit")) is not int
+            or not 1 <= start <= first <= last < start + count
+        ):
+            return None
+        if cursor is None and count == 1:
+            # Legacy excerpts can omit a cursor for a clipped first row.
+            return None
+    if cursor is not None:
+        if not isinstance(cursor, dict):
+            return None
+        positions = (cursor.get("offset"), cursor.get("column_offset"))
+        if any(type(value) is not int for value in positions):
+            return None
+        if positions[0] == last and positions[1] > 0:
+            last -= 1
+        elif required and positions != (last + 1, 0):
+            return None
+    return source_span(path, root, revision, first + bool(column), last)
+
+
+def _read_ranges(quote, tool, root):
+    full = quote.get("numbered_read")
+    if full is not None:
+        yield numbered_source_span(full, root)
+    if "numbered_excerpt" in quote:
+        yield _excerpt_span(quote["numbered_excerpt"], root)
+    for item in quote.get("required_read_excerpts", ()):
+        yield _excerpt_span(item, root, required=True)
+    for item in quote.get("numbered_ranges", ()):
+        if "numbered_read" in item:
+            yield numbered_source_span(item["numbered_read"], root)
+        if "numbered_excerpt" in item:
+            yield _excerpt_span(item["numbered_excerpt"], root)
+    if tool == "read_file_lines" and isinstance(quote.get("text"), str):
+        yield numbered_source_span(_object(quote["text"]), root)
+    if tool == "read_file_ranges" and isinstance(quote.get("text"), str):
+        for item in _object(quote["text"]).get("results", ()):
+            yield numbered_source_span(item, root)
+
+
+def handoff_source_ranges(body, root):
+    """Read source rows from literal tool occurrences, omitting cursors and aliases."""
+    admitted = set(body["source_ids"])
+    calls, spans = {}, []
+    for line in body["text"].split("\n"):
+        if not line.startswith("{"):
+            continue
+        quote = _object(line)
+        if quote.get("source") not in admitted:
+            continue
+        if quote.get("role") == "assistant":
+            calls = {call["id"]: call["name"] for call in quote.get("calls", ())}
+        elif quote.get("role", "tool") == "tool" and (tool := calls.pop(quote.get("result_for"), None)) in _READS:
+            spans.extend(span for span in _read_ranges(quote, tool, root) if span)
+        else:
+            calls.clear()
+    return spans
+
+
+def _saved_projection(db, worker, cut, receipts):
+    if cut["scope"] == "handoff":
+        _, body = _event(db, worker.workspace, worker.parent, worker.session, sequence=cut["sequence"])
+        return body if body and body["source_turn"] == cut["source_turn"] else None
+    kind, body = receipts.get(cut["sequence"], (None, {}))
+    if kind == WORKER_COMPACTION_EVENT and cut["scope"] == "local":
+        return body
+    if kind == "context.retry.prepared":
+        return body.get("handoff")
+    return None
+
+
+def prepared_handoff_sources(db, worker, root, receipts, ancestry, provider, cache):
+    """Join the private projection identity and the matching saved cut."""
+    if not ancestry or not (cuts := ancestry["cuts"]):
+        return None
+    cut = cuts[0]
+    cursor = {"scope": cut["scope"], "sequence": cut["sequence"]}
+    if provider is None:
+        return {"status": "adapter_evidence_unavailable", **cursor}
+    if provider["identity"] != ancestry["identity"] or provider["end"] - provider["start"] != cut["covered_messages"]:
+        return {"status": "projection_mismatch", **cursor}
+    observed = {**cursor, "position": provider["position"]}
+    if cut["projection"] != "literal" or not (digest := ancestry.get("projection_sha256")):
+        return {"status": "source_evidence_unavailable", **observed}
+    key = (cut["scope"], cut["sequence"], digest)
+    if key not in cache:
+        try:
+            body = _saved_projection(db, worker, cut, receipts)
+            cache[key] = (
+                handoff_source_ranges(body, root) if body and projection_digest(body) == digest
+                and len(body["source_ids"]) == cut["covered_messages"] else None
+            )
+        except (KeyError, TypeError, ValueError):
+            cache[key] = None
+    spans = cache[key]
+    if spans is None:
+        return {"status": "receipt_unavailable", **observed}
+    return {"status": "verified", **observed, "source_ranges": spans[:MAX_HISTORY],
+            "omitted_ranges": max(0, len(spans) - MAX_HISTORY)}
