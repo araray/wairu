@@ -1386,6 +1386,11 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
             view.editor.set_text(draft)
         expected = {"model": "openrouter/thinkingmachines/inkling-2-mini", "role": "reviewers/regression"}
         if worker_choices:
+            async def open_provider_picker():
+                key("Enter")
+                await wait_for(lambda: view.model_picker is not None and view.model_picker.provider_page is not None
+                               and view.model_picker.pending is None)
+
             key("F2")
             await wait_for(lambda: host.surface.tree.focused_widget is view.roster)
             if templated:
@@ -1394,8 +1399,7 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
                 assert "Keep {{item}} literal." in backend.plain_text()
                 key("Esc")
                 await wait_for(lambda: host.surface.tree.focused_widget is view.roster)
-            key("Enter")
-            await wait_for(lambda: "Choose a worker provider" in backend.plain_text())
+            await open_provider_picker()
             key("Enter")
             await asyncio.wait_for(provider_opening.wait(), 4)
             provider_ready.set()
@@ -1405,8 +1409,7 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
             assert view.editor.value == draft and not view.model_overrides
             await view._picker_cleanup
 
-            key("Enter")
-            await wait_for(lambda: "Choose a worker provider" in backend.plain_text())
+            await open_provider_picker()
             key("Enter")
             await wait_for(lambda: "Choose a model on review" in backend.plain_text())
             key("Enter")
