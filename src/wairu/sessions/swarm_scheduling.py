@@ -468,7 +468,7 @@ class RouteScheduler:
         return set()
 
     def waits_on_capacity(self, token, owner, provider, model) -> bool:
-        """Defer a queued ticket while a read snapshot proves it cannot be granted."""
+        """Keep an enrolled ticket waiting during a capacity block or transient read contention."""
         [outcome] = self._check_wait_group([_WaitCheck(token, owner, provider, model, copy_context())])
         if isinstance(outcome, Exception):
             raise outcome
@@ -524,10 +524,12 @@ class RouteScheduler:
         except OperationalError as exc:
             if not _is_contention(exc):
                 raise
-            return [False] * len(checks)
+            now = self.clock()
+            return [now < check.owner.deadline for check in checks]
         # Probe foreign leases only after releasing the read snapshot.
+        leases: dict[tuple[str, str], bool | Exception] = {}
         return [
-            self._still_waiting(check, blockers)
+            self._still_waiting(check, blockers, leases)
             for check, blockers in zip(checks, blockers_by_check, strict=True)
         ]
 
@@ -568,19 +570,25 @@ class RouteScheduler:
                 return exc
         return blockers
 
-    def _still_waiting(self, check: _WaitCheck, blockers: set[tuple[str, str]] | None | Exception) -> bool | Exception:
+    def _still_waiting(
+        self, check: _WaitCheck, blockers: set[tuple[str, str]] | None | Exception,
+        leases: dict[tuple[str, str], bool | Exception],
+    ) -> bool | Exception:
         if isinstance(blockers, Exception):
             return blockers
         if blockers is None or self.clock() >= check.owner.deadline:
             return False
-        try:
-            return all(
-                (workspace, batch) == (self.workspace, check.owner.batch)
-                or JournalWriter(self.journal, workspace, "", "swarm", batch).claimed()
-                for workspace, batch in blockers
-            )
-        except Exception as exc:
-            return False if _is_contention(exc) else exc
+        for workspace, batch in blockers - {(self.workspace, check.owner.batch)}:
+            key = (workspace, batch)
+            if key not in leases:
+                try:
+                    leases[key] = JournalWriter(self.journal, workspace, "", "swarm", batch).claimed()
+                except Exception as exc:
+                    # A contended read cannot distinguish a live lease from a released one.
+                    leases[key] = True if _is_contention(exc) else exc
+            if leases[key] is not True:
+                return leases[key]
+        return self.clock() < check.owner.deadline
 
     def poll(self, token, owner, provider, model) -> float | None:
         """Return the wait in seconds or zero after atomically claiming a slot."""
@@ -893,7 +901,7 @@ class MemberSchedule:
                 await asyncio.sleep(delay)
                 if delay <= POLL_SECONDS:
                     while await self.scheduler.check_capacity_wait(token, self, provider, model):
-                        await asyncio.sleep(POLL_SECONDS)
+                        await asyncio.sleep(min(POLL_SECONDS, max(0.0, self.deadline - self.scheduler.clock())))
             self._delay_managed_error = None
             yield
             state = "completed"

@@ -340,6 +340,83 @@ async def test_read_snapshot_preserves_fifo_and_keeps_foreign_lease_recovery(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wait_batch_size", [1, 4])
+@pytest.mark.parametrize("source", ["snapshot", "lease"])
+async def test_waiters_defer_on_read_contention(tmp_path, monkeypatch, wait_batch_size, source):
+    now = 1000
+    journal = SessionJournal(tmp_path)
+    holder = RouteScheduler(journal, "first", clock=lambda: now)
+    scheduler = RouteScheduler(journal, "second", clock=lambda: now, wait_batch_size=wait_batch_size)
+    holder.set_capacity("shared", 1, ["primary", "alternate"], account=True)
+    foreign = JournalWriter(journal, "first", "parent", "swarm")
+    local = JournalWriter(journal, "second", "parent", "swarm")
+    with foreign.claim(), local.claim():
+        holder.start_generation(foreign.id, 1)
+        scheduler.start_generation(local.id, 1)
+        route = ("alternate", "text")
+        owner = scheduler.bind(local.id, 1, 1, 1200)
+        assert holder.poll("held", holder.bind(foreign.id, 1, 1, 1300), "primary", "text") == 0
+        assert scheduler.poll("waiter", owner, *route) > 0
+
+        def busy(*args, **kwargs):
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+
+        with monkeypatch.context() as patch:
+            if source == "snapshot":
+                patch.setattr(journal, "_acquire_read_transaction", busy)
+            else:
+                patch.setattr(JournalWriter, "claimed", busy)
+            assert await scheduler.check_capacity_wait("waiter", owner, *route)
+            now = owner.deadline
+            assert not await scheduler.check_capacity_wait("waiter", owner, *route)
+            with pytest.raises(ScheduleDeadline):
+                scheduler.poll("waiter", owner, *route)
+
+        now = 1000
+        assert await scheduler.check_capacity_wait("waiter", owner, *route)
+        holder.finish("held", "completed")
+        assert not await scheduler.check_capacity_wait("waiter", owner, *route)
+        assert scheduler.poll("waiter", owner, *route) == 0
+
+
+@pytest.mark.asyncio
+async def test_grouped_wait_checks_probe_each_foreign_lease_once(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, wait_batch_size=60)
+    route = ("primary", "text")
+    scheduler.set_route_limit(*route, 1)
+    holder = JournalWriter(journal, "repo", "parent", "swarm")
+    local = JournalWriter(journal, "repo", "parent", "swarm")
+    observed = []
+    claimed = JournalWriter.claimed
+
+    def observe_claim(writer):
+        observed.append(writer.id)
+        return claimed(writer)
+
+    monkeypatch.setattr(JournalWriter, "claimed", observe_claim)
+    with holder.claim(), local.claim():
+        scheduler.start_generation(holder.id, 1)
+        scheduler.start_generation(local.id, 1)
+        assert scheduler.poll("holder", scheduler.bind(holder.id, 1, 1, 1200), *route) == 0
+        owners = [scheduler.bind(local.id, 1, member, 1200) for member in range(1, 61)]
+        for owner in owners:
+            assert scheduler.poll(str(owner.member), owner, *route) > 0
+
+        assert all(await asyncio.gather(*(
+            scheduler.check_capacity_wait(str(owner.member), owner, *route) for owner in owners
+        )))
+        assert observed == [holder.id]
+
+        scheduler.finish("holder", "completed")
+        assert await asyncio.gather(*(
+            scheduler.check_capacity_wait(str(owner.member), owner, *route) for owner in owners
+        )) == [False, *([True] * 59)]
+
+
+@pytest.mark.asyncio
 async def test_grouped_wait_checks_share_one_snapshot_with_individual_authority(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, wait_batch_size=8)

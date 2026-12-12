@@ -3106,7 +3106,10 @@ transaction per check. Control simultaneous provider requests with
 
 Set `route_wait_batch_size` under `[wairu.subagents]` to let queued
 tickets share a read-only capacity snapshot. The default of `1` opens a
-snapshot per check. Grants still use the scheduler's write transaction.
+snapshot per check. Tickets in one snapshot also share probes of the same
+blocking coordinator lease. If a read hits temporary SQLite contention,
+an enrolled ticket retries the read within its existing deadline. Grants
+still use the scheduler's write transaction.
 
 Set `journal_append_batch_size` under `[wairu.subagents]` to commit
 several ready Swarm journal events together. The default is `1`.
