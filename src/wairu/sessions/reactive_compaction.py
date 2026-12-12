@@ -50,18 +50,22 @@ def require_reactive_context(client, *, targeted=False, image_limits=False, guar
 
 def require_worker_context_recovery(client, turn):
     require_reactive_context(client, guarded=turn.worker.guarded, pooled=bool(turn.pool))
-    if not (turn.worker.guarded or turn.worker.native_stream):
-        raise UnsettledTurn("context_recovery_unavailable", "Worker context recovery requires recorded native streaming")
     route = turn.worker.route
     if route is None:
         raise UnsettledTurn("context_recovery_unavailable", "Worker context recovery needs an exact admitted route")
-    if not turn.worker.guarded and callable(preview := getattr(client, "can_record_context_stream", None)):
-        if not preview(target=route.target):
-            raise UnsettledTurn("context_recovery_unavailable", "An admitted worker route cannot report a definitive context rejection")
-        return
-    instances = {offer["instance"] for offer in turn.pool.offers} if turn.pool else {route.instance}
-    capability = "supports_guarded_context_recovery" if turn.worker.guarded else "supports_native_stream_context_recovery"
-    if any(getattr(client.get_provider(instance), capability, False) is not True for instance in instances):
+    if turn.worker.guarded:
+        instances = {offer["instance"] for offer in turn.pool.offers} if turn.pool else {route.instance}
+        supported = all(getattr(client.get_provider(instance), "supports_guarded_context_recovery", False) is True
+                        for instance in instances)
+    elif turn.worker.native_stream and callable(preview := getattr(client, "can_record_context_stream", None)):
+        supported = preview(target=route.target)
+    else:
+        from llmcore.context.recovery import supports_recovery_dispatch
+
+        supported = route.instance is not None and supports_recovery_dispatch(
+            client.get_provider(route.instance), route.model, stream=turn.worker.native_stream,
+        )
+    if not supported:
         raise UnsettledTurn("context_recovery_unavailable", "An admitted worker route cannot report a definitive context rejection")
 
 

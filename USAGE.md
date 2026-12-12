@@ -3878,6 +3878,12 @@ Mid-turn cuts use local extracts in both modes. In `wairu swarm timeline BATCH`,
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.
 
+Set `reactive = true` to allow one retry after a definitive context
+rejection on a recorded Lite worker whose route supports it. This applies
+to direct buffered and native streaming requests. Wairu saves the reduced
+history before retrying and keeps the assignment and active tool feedback.
+Use `wairu swarm timeline BATCH` to inspect the rejection and retry.
+
 Set `continuation_threshold_tokens` to also check an absolute watermark at
 the start of a worker's second and later iterations or the first request of a
 followed writable worker. Wairu uses the lower of that setting and the

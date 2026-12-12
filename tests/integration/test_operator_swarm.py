@@ -3187,11 +3187,11 @@ main()
             assert link["source_result_sequence"] == source["receipt"] and link["context_cut_sequence"] == cut["seq"]
 
 
-@pytest.mark.parametrize(("prior_cut", "required", "steering"), [
-    (False, False, None), (True, False, None), (False, True, None),
-    (False, False, "opening"), (False, False, "inherited-cut"),
-], ids=["first-cut", "after-rolling-cut", "required-rows", "steered-opening", "steered-inherited-cut"])
-def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, required, steering):
+@pytest.mark.parametrize(("prior_cut", "required", "steering", "buffered"), [
+    (False, False, None, False), (True, False, None, False), (False, True, None, False),
+    (False, False, "opening", False), (False, False, "inherited-cut", False), (False, False, None, True),
+], ids=["first-cut", "after-rolling-cut", "required-rows", "steered-opening", "steered-inherited-cut", "buffered-first-cut"])
+def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, required, steering, buffered):
     from benchmarks import replacement
     from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_ancestry import inspect_ancestry
@@ -3203,6 +3203,7 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
     source.write_text("archived background\n" * 70 + marker + "\n" + "older background\n" * 70)
     (workspace / "companion.txt").write_text("companion evidence\n")
     (workspace / "current.txt").write_text("keep this exact active feedback\n")
+    task = "Keep the original batch and the latest observation."
     instruction = 'Check the "café" field against the original batch and keep the latest observation.'
     prior_requests = 2 if steering else 0
     if steering:
@@ -3220,7 +3221,7 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
         def answer(self, body):
             step = len(self.requests) - 1 - prior_requests
             messages = body["messages"]
-            assert body["stream"] is True
+            assert body.get("stream", False) is (not buffered)
             if step == -2:
                 return "previous", "read_file_lines", {"path": "previous.txt", "limit": 1}
             if step == -1:
@@ -3259,6 +3260,8 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
                 assert len(json.dumps(messages).encode()) < len(json.dumps(rejected).encode())
                 assert replacement.native_feedback(messages, "current") == self.active
                 assert not replacement.native_feedback(messages, "archive")
+                if buffered:
+                    assert sum((message.get("content") or "").count(task) for message in messages) == 1
                 quote = saved_quote(messages)
                 ref = quote["saved_text"]
                 assert not prior_cut or ref == saved_quote(rejected)["saved_text"]
@@ -3315,8 +3318,8 @@ main()
         initial_traces = tmp_path / "worker-before"
         resumed_traces = tmp_path / "worker-resumed"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        launch = ["-B", "-c", cut, *common, "run", "--stream", "--task",
-                  "Keep the original batch and the latest observation.", "--model", f"retry-vllm:{replacement.MODEL}",
+        launch = ["-B", "-c", cut, *common, "run", *([] if buffered else ["--stream"]), "--task", task,
+                  "--model", f"retry-vllm:{replacement.MODEL}",
                   "--trace-dir", str(initial_traces), *required_args]
         if steering:
             with ThreadPoolExecutor(max_workers=1) as executor:
