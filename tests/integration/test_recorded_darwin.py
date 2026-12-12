@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -828,7 +829,8 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
         f"with Path({str(ledger)!r}).open('a') as log: print('ran', file=log)\n"
         + hold + f"print({private!r})\nprint({marker!r}, file=sys.stderr)\nraise SystemExit({exit_code})\n"
     )
-    command = f"{Path(sys.executable).name} -B script.py"
+    executable = shlex.quote(sys.executable) if exit_code and os.name == "posix" else Path(sys.executable).name
+    command = f"{executable} -B script.py"
     provider = Script()
 
     def propose(body):

@@ -3,6 +3,9 @@
 import json
 import os
 import re
+import shlex
+import sys
+from pathlib import Path
 
 from wairu.credentials import _provider_entries, provider_command_environment
 from wairu.plugins.base import ToolDefinition
@@ -48,6 +51,31 @@ def _configured_secrets(client):
 def shell_evidence_allowed(client, *texts):
     secrets = _configured_secrets(client)
     return all(command_text_allowed(text, secrets) for text in texts)
+
+
+def shell_command_evidence_allowed(client, command: str) -> bool:
+    """Check the active Python executable as a path in a reviewed shell command."""
+    secrets = _configured_secrets(client)
+    if command_text_allowed(command, secrets):
+        return True
+    if os.name != "posix" or not sys.executable or not Path(sys.executable).is_absolute():
+        return False
+    # The bridge's opaque-token pattern includes `/`. In the exact host
+    # executable prefix, inspect components independently of their separators.
+    # Keep explicit credential checks against the complete command.
+    if _SECRET_FLAG.search(command) or not approval_evidence_allowed(client, command):
+        return False
+    executable = sys.executable
+    words = [shlex.quote(executable)]
+    if not any(char in executable for char in '"\\$`\r\n'):
+        words.append(f'"{executable}"')
+    text = command.lstrip(" \t")
+    for word in words:
+        if text.startswith(word) and text[len(word):len(word) + 1] in ("", " ", "\t"):
+            return all(command_text_allowed(part, secrets) for part in Path(executable).parts) and (
+                command_text_allowed(text[len(word):], secrets)
+            )
+    return False
 
 
 def approval_evidence_allowed(client, *values):

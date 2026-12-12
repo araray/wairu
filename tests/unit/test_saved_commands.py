@@ -1,6 +1,8 @@
 """Check recorded shell selectors, result provenance, and the read boundary."""
 
 import json
+import os
+import sys
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -32,6 +34,7 @@ from wairu.sessions.saved_commands import (
     approval_evidence_allowed,
     command_text_allowed,
     saved_command_roster,
+    shell_command_evidence_allowed,
     shell_evidence_allowed,
     valid_saved_command_roster,
 )
@@ -46,6 +49,26 @@ def test_coordination_review_accepts_receipt_ids_and_rejects_credential_fields(m
     assert not approval_evidence_allowed(client, {"options": ["Use fixture-opaque-credential"]})
     assert not approval_evidence_allowed(client, {"question": "Use Authorization: Bearer b8261da4"})
     assert not approval_evidence_allowed(client, {"api_key": "unknown"})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX executable path recovery")
+def test_reviewed_shell_admits_only_the_exact_active_executable_prefix(monkeypatch):
+    executable = "/mnt/workspace/runtime/buildagents/primary/wairu/python"
+    monkeypatch.setattr(sys, "executable", executable)
+    command = f"{executable} -B script.py"
+    assert not shell_evidence_allowed(None, command)
+    assert shell_command_evidence_allowed(None, command)
+    assert shell_command_evidence_allowed(None, f'"{executable}" -B script.py')
+    assert not shell_command_evidence_allowed(None, f"{executable}-other script.py")
+    assert not shell_command_evidence_allowed(None, f"echo {executable}")
+    assert not shell_command_evidence_allowed(None, f"{executable} --token private")
+    assert not shell_command_evidence_allowed(None, f"{executable} {'A' * 40}")
+    with monkeypatch.context() as scoped:
+        scoped.setenv("FIXTURE_TOKEN", "primary/wairu")
+        assert not shell_command_evidence_allowed(None, command)
+    opaque_part = f"/mnt/workspace/{'A' * 40}/python"
+    monkeypatch.setattr(sys, "executable", opaque_part)
+    assert not shell_command_evidence_allowed(None, f"{opaque_part} script.py")
 
 
 def recorded_commands(commands):

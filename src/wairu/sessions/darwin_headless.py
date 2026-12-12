@@ -382,13 +382,15 @@ async def run_headless_darwin_turn(
         if ((observes_coordination or earlier.get("pending_coordination_observation"))
                 and getattr(cycle, "supports_unregistered_observe_resume", False) is not True):
             raise DarwinUnavailable("The installed llmcore cannot observe saved Darwin coordination results.")
-        safe_shell_text = safe_hook_evidence = compiler_resolver = None
+        safe_shell_command = safe_shell_text = safe_hook_evidence = compiler_resolver = None
         if interactive is not None or policy_effect_review:
             from wairu.sessions.saved_commands import (
                 approval_evidence_allowed,
+                shell_command_evidence_allowed,
                 shell_evidence_allowed,
             )
 
+            safe_shell_command = partial(shell_command_evidence_allowed, llmcore)
             safe_shell_text = partial(shell_evidence_allowed, llmcore)
             safe_hook_evidence = partial(approval_evidence_allowed, llmcore)
         if interactive is not None:
@@ -453,7 +455,7 @@ async def run_headless_darwin_turn(
                 shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if supports_decision_resume else None
                 approvals = DarwinApprovalRecorder(
                     recording, checkpoint_limits, native_tools=(*native_tools, *interactive.question_tools),
-                    shell=shell, safe_shell_text=safe_shell_text, shared_review_bytes=shared_review_bytes,
+                    shell=shell, safe_shell_command=safe_shell_command, shared_review_bytes=shared_review_bytes,
                     coordination_tools=interactive.coordination_tools,
                     recovered_coordination=interactive.recovered_coordination,
                     safe_approval_evidence=partial(approval_evidence_allowed, llmcore),
@@ -472,7 +474,7 @@ async def run_headless_darwin_turn(
             shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if policy_shell_review else None
             native_edits = tuple(tool.name for tool in tools if local_edit(tool) and tool.requires_approval and not tool.idempotent)
             approvals = DarwinApprovalRecorder(
-                recording, checkpoint_limits, shell=shell, safe_shell_text=safe_shell_text,
+                recording, checkpoint_limits, shell=shell, safe_shell_command=safe_shell_command,
                 native_tools=native_edits if policy_file_review else (),
                 native_tool_evidence=safe_hook_evidence if policy_file_review else None,
             )

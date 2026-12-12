@@ -30,14 +30,14 @@ def recorded_local_shell(tool) -> bool:
 
 
 class DarwinApprovalRecorder:
-    def __init__(self, recording, snapshot_limits: dict, *, native_tools=(), shell=None, safe_shell_text=None,
+    def __init__(self, recording, snapshot_limits: dict, *, native_tools=(), shell=None, safe_shell_command=None,
                  coordination_tools=(), recovered_coordination=(), safe_approval_evidence=None, shared_review_bytes=None,
                  native_tool_evidence=None):
         self._recording = recording
         self._limits = snapshot_limits
         self._native_tools = frozenset(native_tools)
         self._shell = shell
-        self._safe_shell_text = safe_shell_text
+        self._safe_shell_command = safe_shell_command
         self._coordination_tools = frozenset(coordination_tools)
         self._recovered_coordination = frozenset(recovered_coordination)
         self._safe_approval_evidence = safe_approval_evidence
@@ -87,7 +87,7 @@ class DarwinApprovalRecorder:
         return (arguments.keys() <= {"command", "timeout", "output_tail_lines"}
                 and isinstance(command := arguments.get("command"), str) and bool(command) and "\0" not in command
                 and all(type(arguments.get(key, 0)) is int for key in ("timeout", "output_tail_lines"))
-                and self._safe_shell_text(command))
+                and self._safe_shell_command(command))
 
     def matches_decision(self, state, name, arguments) -> bool:
         if (saved := self.saved_decision()) is None:
