@@ -962,12 +962,17 @@ main()
 """
 
 
-@pytest.mark.parametrize("cut", ["review", "uncommitted", "committed", "opposing", "committed-denial"])
+@pytest.mark.parametrize("cut", [
+    "review", "uncommitted", "committed", "opposing", "committed-denial",
+    "mixed-review", "mixed-opposing", "mixed-committed-denial",
+])
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypatch, cut):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
+    mixed = cut.startswith("mixed-")
+    cut = cut.removeprefix("mixed-")
     monkeypatch.setenv("HOME", str(workspace))
     viewer = workspace / "viewer-home"
     viewer.mkdir()
@@ -985,7 +990,6 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
         turn = _eventually(owner, output, lambda: _pending(workspace))
         [pending] = turn.status()["pending_approvals"]
         target = {"turn_id": turn.id, "request_id": pending["request_id"]}
-        decide = (f"/deny {pending['sequence']} {reason}\r" if reason else f"/allow {pending['sequence']}\r").encode()
         with TemporaryDirectory(prefix="wairu-approval-") as directory:
             endpoint = Path(directory) / "host.sock"
             server = (sys.executable, "-c", _CUT_APPROVAL_CONNECTION, "committed" if reason else cut, "host")
@@ -998,8 +1002,22 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
                 assert reviewed["state"] == "pending" and "+value = 2" in reviewed["diff"]
                 command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
                            "turn", "attach", turn.id, "--socket", str(endpoint)]
+                position = pending["sequence"]
+                if mixed:
+                    async def mixed_header():
+                        async with ready_socket(listener, endpoint, workspace) as client:
+                            [header] = await client.mixed_pending_approvals(turn.id)
+                            return header
+
+                    header = asyncio.run(mixed_header())
+                    assert header["engine"] == "lite" and header["turn_id"] == turn.id
+                    assert header["seq"] == position and header["request_id"] == pending["request_id"]
+                    position = header["position"]
+                    command += ["--conversation", "--include-darwin"]
+                decide = (f"/deny {position} {reason}\r" if reason else f"/allow {position}\r").encode()
                 env = {**os.environ, "HOME": str(viewer), "TERM": "xterm-256color"}
-                opening = [(b"patch_file requires approval", b"/review\r")]
+                waiting = b"Approval waiting" if mixed else b"patch_file requires approval"
+                opening = [(waiting, b"/review\r")]
 
                 def check_pending():
                     assert listener.poll() is None and owner.is_alive()
@@ -1010,7 +1028,7 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
 
                 if cut == "review":
                     run_terminal_case(command, env, [*opening, (b"+value = 2", b"\x11")],
-                                      cwd=workspace, dimensions=(24, 80), line_input=False)
+                                      cwd=workspace, dimensions=(24, 80), line_input=False, visible=True)
                     check_pending()
                 actions = [*opening, (b"+value = 2", decide)]
                 if cut == "opposing":
@@ -1031,7 +1049,8 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
                 if cut == "committed":
                     actions = [(b"patch_file requires approval", b"\x1br"), (b"+value = 2", b"\x1ba")]
                 actions.append((confirmation.get(cut, b"Approval confirmed"), b"\x11"))
-                run_terminal_case(command, env, actions, cwd=workspace, dimensions=(24, 80), line_input=False)
+                run_terminal_case(command, env, actions, cwd=workspace, dimensions=(24, 80),
+                                  line_input=False, visible=True)
                 assert listener.poll() is None
                 final_instance, receipt = asyncio.run(inspect())
                 assert final_instance == instance and receipt["state"] == "decided" and receipt["approved"] is approved

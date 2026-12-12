@@ -34,11 +34,36 @@ def structured_response_view(journal, workspace, turn_id, sequence):
     return view
 
 
+def _pending_shared_header(recording):
+    pending = (recording.extra.get("pending_approval") or {}) if recording.pending else {}
+    if pending.get("decision") != "waiting" or pending.get("invalidated"):
+        return None, False
+    if shared := pending.get("shared_review"):
+        return {"seq": shared["at"], "request_id": shared["review_id"], "tool": shared["tool"]}, False
+    return None, True
+
+
 class DarwinFeed:
     def __init__(self, journal, workspace):
         self.journal = journal
         self.workspace = workspace
         self.projection = None
+        self.approval_recording = None
+
+    def pending_approval_in(self, db, parent, turn_id):
+        """Advance only the active turn's native reducer inside the caller's snapshot."""
+        tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn_id,)).fetchone()[0]
+        recording = self.approval_recording
+        if recording is None or recording.writer.id != turn_id or recording.writer.tail > tail:
+            writer = JournalWriter(self.journal, self.workspace, parent, INTERACTIVE_DARWIN_RECORDING, turn_id)
+            recording = DarwinRecording(writer)
+            self.approval_recording = recording
+        for event in self.journal.replay_in(
+            db, self.workspace, INTERACTIVE_DARWIN_RECORDING, turn_id, after=recording.writer.tail, through=tail,
+        ):
+            recording.apply_receipt(event)
+        header, _ = _pending_shared_header(recording)
+        return header
 
     def read(self, turn_id, *, after, limit, through=None):
         with self.journal.transaction() as db:
@@ -79,12 +104,8 @@ class DarwinFeed:
         owner_active = None
         questions = recording.opening.get("darwin_questions", {})
         if not has_more and next_after == scope["tail"] and recording.pending:
-            pending = recording.extra.get("pending_approval") or {}
-            if interactive and pending.get("decision") == "waiting":
-                if shared := pending.get("shared_review"):
-                    review = {"seq": shared["at"], "request_id": shared["review_id"], "tool": shared["tool"]}
-                else:
-                    local_review = True
+            if interactive:
+                review, local_review = _pending_shared_header(recording)
             writer = (DarwinVerifierReceipts(scope["parent"], journal=self.journal, workspace=self.workspace).writer
                       if interactive else recording.writer)
             owner_active = writer.claimed()

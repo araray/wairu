@@ -367,6 +367,32 @@ class HostClient:
             raise HostConnectionError("Invalid transcript snapshot scope")
         return view
 
+    async def mixed_pending_approvals(self, anchor_turn_id: str) -> list[dict[str, Any]]:
+        """Discover active shared reviews at mixed positions with exact source coordinates."""
+        if "conversation.approvals" not in self.hello["capabilities"]:
+            raise HostConnectionError("Mixed approvals are unavailable on this host")
+        anchor = UUID(anchor_turn_id).hex
+        view = await self._read_view("conversation.approvals", "coding.view.page", anchor_turn_id=anchor)
+        through, approvals = view.get("through_position"), view.get("approvals")
+        if (view.get("anchor_turn_id") != anchor or type(through) is not int or through < 0
+                or not isinstance(approvals, list)):
+            raise HostConnectionError("Invalid mixed approval snapshot")
+        previous = 0
+        for row in approvals:
+            if not isinstance(row, dict):
+                raise HostConnectionError("Invalid mixed approval header")
+            position, sequence = row.get("position"), row.get("seq")
+            turn, request, tool = row.get("turn_id"), row.get("request_id"), row.get("tool")
+            if (type(position) is not int or not previous < position <= through
+                    or type(sequence) is not int or not 0 < sequence <= position
+                    or row.get("engine") not in ("lite", "darwin")
+                    or not isinstance(turn, str) or not _HANDLE.fullmatch(turn)
+                    or not isinstance(request, str) or not _SHA256.fullmatch(request)
+                    or not isinstance(tool, str) or not 1 <= len(tool) <= 256):
+                raise HostConnectionError("Invalid mixed approval header")
+            previous = position
+        return approvals
+
     async def turn_diff(self, turn_id: str, *, operation: int | None = None, page: int = 1) -> dict[str, Any]:
         turn = UUID(turn_id).hex
         selection = {"operation": operation} if operation is not None else {}

@@ -1906,6 +1906,11 @@ main()
         async with ready_socket(host, socket_path, workspace):
             pass
 
+    async def check_local_review(host, turn):
+        async with ready_socket(host, socket_path, workspace) as client:
+            assert await client.mixed_pending_approvals(turn) == []
+            assert (await client.call("darwin.review.read", turn_id=turn))["review"] is None
+
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
@@ -1929,6 +1934,10 @@ main()
             status = _recorded_darwin_status(workspace, env, profile)
             turn = status["turn_id"]
             assert status["pending_approval"] == {"tool": "patch_files", "decision": "waiting"}
+            if boundary == "local":
+                with local_host(workspace, env["HOME"], socket_path,
+                                command=(str(entry), "host")) as host:
+                    asyncio.run(check_local_review(host, turn))
             if not shared:
                 peer.send(b"/allow 1\r")
                 wait_for_cut(peer)
@@ -2101,7 +2110,8 @@ def test_avui_undoes_a_single_recorded_darwin_edit_after_reopening(tmp_path, mon
 
 
 @pytest.mark.parametrize("cut_listener", [False, True], ids=["live", "lost-decision-reply"])
-def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_listener):
+@pytest.mark.parametrize("mixed", [False, True], ids=["source", "mixed"])
+def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_listener, mixed):
     pytest.importorskip("avui")
     from tests.integration.test_companion_socket import local_host, ready_socket
 
@@ -2115,6 +2125,8 @@ def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_list
     workspace.mkdir()
     source = workspace / "candidate.txt"
     source.write_text("BEFORE\n")
+    secondary = workspace / "notes.txt"
+    secondary.write_text("ORIGINAL\n")
     provider = Script()
     socket_path, readonly = tmp_path / "host.sock", tmp_path / "readonly.sock"
 
@@ -2123,6 +2135,14 @@ def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_list
         if "strategic planning agent" in messages:
             return "1. Apply the approved fixture edit.\n2. Report its outcome."
         if len(provider.requests) == 2:
+            if mixed:
+                from wairu.plugins.text_edits import byte_revision
+
+                return "native-edit", "patch_files", {"files": [
+                    {"path": path.name, "expected_revision": byte_revision(path.read_bytes()),
+                     "edits": [{"old": before, "new": after}]}
+                    for path, before, after in ((source, "BEFORE", "AFTER"), (secondary, "ORIGINAL", "UPDATED"))
+                ]}
             return "native-edit", "patch_file", {"path": source.name, "old_string": "BEFORE", "new_string": "AFTER"}
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: no\nPROGRESS: 0.25"
@@ -2150,12 +2170,44 @@ main()
         async with ready_socket(process, path, workspace) as client:
             return await client.call("darwin.turn.follow", turn_id=turn, **options)
 
+    async def mixed_reviews(process, path, anchor):
+        async with ready_socket(process, path, workspace) as client:
+            return await client.mixed_pending_approvals(anchor)
+
+    async def reject_foreign_anchor(process, anchor):
+        from wairu.host.protocol import HostError
+
+        async with ready_socket(process, socket_path, workspace) as client:
+            with pytest.raises(HostError) as refused:
+                await client.mixed_pending_approvals(anchor)
+            assert refused.value.error["code"] == "not_found"
+
+    async def mixed_closing(process, turn):
+        async with ready_socket(process, socket_path, workspace) as client:
+            rows = [row async for page in client.conversation_pages(anchor, include_darwin=True)
+                    for row in page["records"] if row["kind"] == "turn.closed" and row["turn_id"] == turn]
+            [reply] = rows
+            return reply["position"]
+
     with replacement.serve(provider) as endpoint, ExitStack() as resources:
         env, profile = profile_for(tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
             monkeypatch.setenv(key, env[key])
-        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n"
+                           + ("repl_grouped_patches = true\n" if mixed else ""))
+        if mixed:
+            from tests.unit.test_session_history import add_turn
+            from wairu.sessions.journal import SessionJournal
+
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            anchor = add_turn(journal, "shared-darwin-avui", "Earlier Lite instruction.", "Earlier Lite answer.",
+                              workspace=str(workspace))
+            foreign = add_turn(journal, "shared-darwin-avui", "Foreign instruction.", "Foreign answer.",
+                               workspace=str(tmp_path))
+
         owner_command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                          "--session", "shared-darwin-avui"]
         host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=launcher))
@@ -2163,7 +2215,8 @@ main()
         owner.terminal(b"Enter sends")
         owner.send(b"Apply the exact fixture edit and report its outcome.\r")
         owner.terminal(b"/allow 1")
-        [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        [row] = [row for row in json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+                 if row.get("engine") == "darwin"]
         turn_id = row["id"]
         first = asyncio.run(page(host, socket_path, turn_id, after=0, limit=2))
         assert first["has_more"] and first["review"] is None
@@ -2171,7 +2224,16 @@ main()
         review_at = following["review"]["seq"]
         assert following["owner_active"] and "+AFTER" not in json.dumps(following)
 
-        attach = [str(entry), "turn", "attach", turn_id, "--socket"]
+        if mixed:
+            asyncio.run(reject_foreign_anchor(host, foreign))
+            [header] = asyncio.run(mixed_reviews(host, socket_path, anchor))
+            assert header["engine"] == "darwin" and header["turn_id"] == turn_id
+            assert header["position"] > header["seq"] == review_at
+            assert header["request_id"] == following["review"]["request_id"] and "+AFTER" not in json.dumps(header)
+        attach = [str(entry), "turn", "attach", anchor if mixed else turn_id]
+        if mixed:
+            attach += ["--conversation", "--include-darwin"]
+        attach += ["--socket"]
         companion_env = {**env, "XDG_DATA_HOME": str(tmp_path / "companion-data")}
         if cut_listener:
             owner.kill()
@@ -2189,12 +2251,15 @@ main()
                     viewer.kill()
 
         attachment = tmp_path / "attachment.log"
-        with Peer([*attach, str(socket_path)], companion_env, workspace, 85, attachment) as viewer:
+        with Peer([*attach, str(socket_path)], companion_env, workspace, 85, attachment, screen=mixed) as viewer:
             viewer.terminal(b"Approval waiting")
             if b"Apply the exact fixture edit" not in attachment.read_bytes():
                 viewer.terminal(b"Apply the exact fixture edit")
             viewer.send(b"\x1br")
             viewer.terminal(b"+AFTER")
+            if mixed:
+                viewer.send(b"\x1b[6~")  # Page Down reveals the rest of the grouped diff.
+                viewer.visible("+UPDATED", "Alt+A allow")
             viewer.terminal(b"Alt+A allow")
             viewer.send(b"\x1ba")
             if cut_listener:
@@ -2206,6 +2271,8 @@ main()
                     assert all(event["seq"] > following["next_after"] for event in resumed["records"])
                     assert any(event.get("state") == "approved" and event.get("review_at") == review_at
                                for record in resumed["records"] for event in record["events"])
+                    if mixed:
+                        assert not asyncio.run(mixed_reviews(replacement_host, socket_path, anchor))
                     viewer.send(b"\x1ba")
                     viewer.terminal(b"Approval confirmed")
                 assert source.read_text() == "BEFORE\n" and len(provider.requests) == 2
@@ -2213,16 +2280,21 @@ main()
                 viewer.terminal(b"Decision recorded")
                 owner.terminal(b"The attached review settled.")
                 viewer.terminal(b"The attached review settled.")
-                closing = asyncio.run(page(host, socket_path, turn_id))["through_seq"]
+                if mixed:
+                    closing = asyncio.run(mixed_closing(host, turn_id))
+                    coordinate = "position"
+                else:
+                    closing = asyncio.run(page(host, socket_path, turn_id))["through_seq"]
+                    coordinate = "sequence"
                 viewer.send(f"/text {closing}\r".encode())
-                viewer.terminal(f"sequence {closing}".encode())
+                viewer.terminal(f"{coordinate} {closing}".encode())
                 viewer.terminal(b"The attached review settled.")
                 viewer.send(b"\x1b")
-                viewer.terminal(b"/text SEQUENCE")
+                viewer.terminal(f"/text {coordinate.upper()}".encode())
                 viewer.send(b"/history\r")
                 viewer.terminal(b"Open text at top")
                 viewer.send(b"\x1b")
-                viewer.terminal(b"/text SEQUENCE")
+                viewer.terminal(f"/text {coordinate.upper()}".encode())
                 owner.send(b"/quit\r")
                 assert owner.process.wait(timeout=10) == 0
             viewer.send(b"/quit\r")
@@ -2240,6 +2312,7 @@ main()
         [decision] = [event for event in json.loads(shown.stdout) if event["kind"] == "darwin.review.decided"]
         assert decision["body"]["approved"] is True
         assert source.read_text() == "AFTER\n" and not provider.failures
+        assert secondary.read_text() == ("UPDATED\n" if mixed else "ORIGINAL\n")
         assert not (Path(companion_env["XDG_DATA_HOME"]) / "wairu" / "journal").exists()
 
 

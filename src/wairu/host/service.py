@@ -47,7 +47,12 @@ from wairu.sessions.coding_receipts import (
     pending_interactive_in,
 )
 from wairu.sessions.conversation_goals import ConversationGoal
-from wairu.sessions.conversation_index import conversation_parent, conversation_tail
+from wairu.sessions.conversation_index import (
+    conversation_parent,
+    conversation_positions,
+    conversation_tail,
+    pending_interactive_darwin_in,
+)
 from wairu.sessions.journal import (
     CoordinatorBusy,
     JournalConflict,
@@ -129,7 +134,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.steer.receipt", "turn.provider_retry.inspect", "turn.provider_retry.receipt", "turn.archive.inspect",
-         "interaction.read",
+         "interaction.read", "conversation.approvals",
          "darwin.review.read", "darwin.turn.follow", "darwin.response", "darwin.response.page",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          TURN_PROVIDER_PHASES, TURN_PROVIDER_CLIENT_TIMING, TURN_CONTEXT_CHANGE, TURN_TOOL_PROPOSAL_ISSUES,
@@ -745,6 +750,10 @@ class HostService:
                 except ValueError as exc:
                     raise HostError("rejected", "Use the original Wairu profile and verify its stored pre-turn history before archiving") from exc
                 return {"archive": inspect_archive(turn)}
+            case "conversation.approvals":
+                require_fields(params, ("anchor_turn_id",))
+                anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+                return self._open_view("coding", self._mixed_approvals(anchor))
             case "interaction.read":
                 require_fields(params, ("turn_id", "request_id"))
                 return self._interaction(params["turn_id"], params["request_id"])
@@ -1449,6 +1458,34 @@ class HostService:
         if row is None:
             raise HostError("not_found", "Unknown stream in this workspace")
         return row
+
+    def _mixed_approvals(self, anchor):
+        from wairu.host.darwin_feed import DarwinFeed
+
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            parent = conversation_parent(db, self.workspace, anchor, include_darwin=True)
+            if parent is None:
+                raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+            through = conversation_tail(db, self.workspace, parent, include_darwin=True)
+            approvals = []
+            if turn := pending_interactive_in(db, self.workspace, parent):
+                approvals = [
+                    {**{key: header[key] for key in ("position", "turn_id", "seq", "request_id", "tool")},
+                     "engine": "lite"} for header in
+                    window_approvals(db, self.workspace, turn, through, parent=parent, include_darwin=True)
+                ]
+            elif turn := pending_interactive_darwin_in(db, self.workspace, parent):
+                if self._darwin_feed is None:
+                    self._darwin_feed = DarwinFeed(self.journal, self.workspace)
+                if header := self._darwin_feed.pending_approval_in(db, parent, turn):
+                    selection, scope = conversation_positions(db, self.workspace, parent, include_darwin=True)
+                    row = db.execute(f"SELECT position FROM ({selection}) WHERE stream=? AND seq=?",
+                                     (*scope, turn, header["seq"])).fetchone()
+                    if row is None:
+                        raise HostError("unavailable", "The saved approval has no conversation position")
+                    approvals = [{**header, "turn_id": turn, "position": row["position"], "engine": "darwin"}]
+            return {"anchor_turn_id": anchor, "through_position": through, "approvals": approvals}
 
     def _transcript_window(self, field, selected, limit, *, include_darwin=False):
         with self.journal.transaction() as db:

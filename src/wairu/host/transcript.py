@@ -224,7 +224,7 @@ def read_conversation(db, workspace, anchor, after, through, limit, *, include_t
     }
 
 
-def window_approvals(db, workspace, turn, after, *, parent=None):
+def window_approvals(db, workspace, turn, after, *, parent=None, include_darwin=False):
     """Recover unresolved approval headers whose request precedes the recent window."""
     if not turn or not after:
         return []
@@ -249,7 +249,7 @@ def window_approvals(db, workspace, turn, after, *, parent=None):
         return [_record(row) for row in db.execute(
             f"SELECT * FROM ({requests}) WHERE seq<=? AND request_id IS NOT NULL ORDER BY seq", (*bindings, after),
         )]
-    positions, scope = conversation_positions(db, workspace, parent)
+    positions, scope = conversation_positions(db, workspace, parent, include_darwin=include_darwin)
     rows = db.execute(f"""SELECT p.position, r.* FROM ({requests}) r CROSS JOIN ({positions}) p ON p.seq=r.seq
                          WHERE p.stream=? AND p.position<=? AND r.request_id IS NOT NULL ORDER BY p.position""",
                       (*bindings, *scope, turn, after))

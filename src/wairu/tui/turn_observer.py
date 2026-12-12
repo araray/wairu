@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from time import time_ns
 from uuid import uuid4
@@ -63,6 +64,17 @@ _PAUSE_REPLY_UNAVAILABLE = "Pause reply unavailable. Retry /pause after reconnec
 _STEER_REPLY_UNAVAILABLE = "Steering reply unavailable. Retry the unchanged correction after reconnecting"
 _RESEND_REPLY_UNAVAILABLE = "Reply unavailable. Repeat the same /retry-provider command after reconnecting"
 _ANSWER_REPLY_UNAVAILABLE = "Answer reply unavailable. Repeat the unchanged answer after reconnecting"
+_DECISION_REPLY_UNAVAILABLE = "Decision reply unavailable. Repeat the same decision after reconnecting"
+
+
+@dataclass(frozen=True)
+class _AttachedReview:
+    position: int
+    engine: str
+    turn_id: str
+    request_id: str
+    at: int
+    arguments_digest: str | None = None
 
 
 def _question_method(question, action):
@@ -456,6 +468,8 @@ class TurnObserver:
                     self.status.set_text(_RESEND_REPLY_UNAVAILABLE)
                 elif self.unconfirmed_answer is not None:
                     self.status.set_text(_ANSWER_REPLY_UNAVAILABLE)
+                elif self.unconfirmed is not None:
+                    self.status.set_text(_DECISION_REPLY_UNAVAILABLE)
                 else:
                     self.status.set_text(f"Shared host unavailable · {exc}")
                 await asyncio.sleep(0.5)
@@ -469,7 +483,10 @@ class TurnObserver:
         await self._open_transcript(client)
         questions = client.hello.get("question_conversation_mixed") == 1
         methods = client.hello["capabilities"]
+        approvals = "conversation.approvals" in methods
         hint = self.approval_hint
+        if approvals:
+            hint = f"Alt+R or /review · {hint}"
         if questions and "question.background.list" in methods:
             hint = f"/questions · {hint}"
         self.help.set_text(hint)
@@ -482,12 +499,19 @@ class TurnObserver:
                 self.ready_position = self.cursor
                 connected = self.client is None
                 if connected:
-                    writable = questions and "question.answer" in methods
-                    label = "shared questions enabled" if writable else "read-only"
+                    writable = ((questions and "question.answer" in methods)
+                                or (approvals and "darwin.review.decide" in methods))
+                    label = "writable host" if writable else "read-only"
                     if self.unconfirmed_answer is not None:
                         label = "repeat the unchanged answer to check its receipt"
-                    self.status.set_text(f"Mixed transcript connected · {label}")
+                    elif self.unconfirmed is not None:
+                        label = "repeat the same decision to check its receipt"
+                    self.status.set_text(self.approval_message or f"Mixed transcript connected · {label}")
                     self.client = client
+                if not self.action:
+                    pending = await client.mixed_pending_approvals(self.turn_id) if approvals else ()
+                    self.pending = {row["position"]: row for row in pending if row["position"] <= self.cursor}
+                    self._sync_approval_notices()
                 if questions and "question.pending" in methods and not self.action:
                     await self._refresh_question(client, reconnect=connected)
 
@@ -612,8 +636,13 @@ class TurnObserver:
             command, *rest = words
             if self.include_darwin:
                 allowed = {"/history", "/text", "/theme", "/notices", "/quit"}
-                if self.client is not None and self.client.hello.get("question_conversation_mixed") == 1:
-                    allowed.update(FORM_COMMANDS, ("/questions", "/question", "/withdraw"))
+                if self.client is not None:
+                    if self.client.hello.get("question_conversation_mixed") == 1:
+                        allowed.update(FORM_COMMANDS, ("/questions", "/question", "/withdraw"))
+                    if "conversation.approvals" in self.client.hello["capabilities"]:
+                        allowed.update(("/review", "/allow", "/deny"))
+                if self.unconfirmed is not None:
+                    allowed.update(("/allow", "/deny"))
                 if steer or command not in allowed:
                     raise ValueError("Attach to the source turn for that action.")
             if steer:
@@ -1571,86 +1600,86 @@ class TurnObserver:
     async def _read_approval(self, seq):
         if self.unconfirmed is not None:
             raise ValueError("Repeat the unconfirmed decision to check its receipt first")
-        client = self._connected("darwin.review.read" if self.darwin else "interaction.read")
-        if seq not in self.pending:
+        request = self.pending.get(seq)
+        if request is None:
             raise ValueError("Select a pending approval")
-        request = self.pending[seq]
+        engine = request.get("engine", "darwin" if self.darwin else "lite")
         turn_id, request_id = request.get("turn_id", self.turn_id), request["request_id"]
         self.review = None
-        if self.darwin:
+        self.approval_message = None
+        if engine == "darwin":
+            client = self._connected("darwin.review.read")
             page = await client.call("darwin.review.read", turn_id=turn_id)
             view = page.get("review") or {}
             if (self.pending.get(seq) != request or page.get("turn_id") != turn_id
-                    or view.get("review_id") != request_id or view.get("at") != seq
+                    or view.get("review_id") != request_id or view.get("at") != request["seq"]
                     or view.get("tool") != request["tool"] or view.get("decision") != "waiting"):
                 raise ValueError("Approval has changed. Wait for the activity to refresh")
             title = f"{view['tool']} review {seq}"
-            file = view.get("file") or {}
-            text = _review_details(title, view.get("coordination") or view.get("shell") or view["arguments"], file.get("diff"))
-            pin = (seq, turn_id, request_id, None, seq)
+            diff = view.get("diff") or (view.get("file") or {}).get("diff")
+            text = _review_details(title, view.get("coordination") or view.get("shell") or view["arguments"], diff)
+            pin = _AttachedReview(seq, engine, turn_id, request_id, request["seq"])
             return title, text, pin, "darwin.review.decide" in client.hello["capabilities"]
+        client = self._connected("interaction.read")
         record = await client.call("interaction.read", turn_id=turn_id, request_id=request_id)
         if (
-            self.pending.get(seq) is not request or record.get("state") != "pending" or record["sequence"] != request["seq"]
+            self.pending.get(seq) != request or record.get("state") != "pending" or record["sequence"] != request["seq"]
             or record["request_id"] != request_id or record["turn_id"] != turn_id
         ):
             raise ValueError("Approval has changed. Wait for the transcript to refresh")
-        review = interaction_arguments(record)
         title = f"{record['tool']} review {seq}"
-        text = _review_details(title, review, record.get("diff"))
-        pin = (seq, turn_id, request_id, record["arguments_sha256"], record["through_seq"])
+        text = _review_details(title, interaction_arguments(record), record.get("diff"))
+        pin = _AttachedReview(seq, engine, turn_id, request_id, record["through_seq"], record["arguments_sha256"])
         return title, text, pin, "interaction.decide" in client.hello["capabilities"]
 
     async def _decide(self, seq, approved, *, reason=None):
-        method = "darwin.review.decide" if self.darwin else "interaction.decide"
-        recovering_darwin = self.darwin and self.unconfirmed is not None
-        client = None if recovering_darwin else self._connected(method)
-        if self.review is None or self.review[0] != seq:
+        pin = self.review
+        if pin is None or pin.position != seq:
             raise ValueError(f"Use /review {seq} before deciding")
+        darwin = pin.engine == "darwin"
+        method = "darwin.review.decide" if darwin else "interaction.decide"
+        recovering = self.unconfirmed is not None
+        client = None if recovering else self._connected(method)
         if reason is not None:
             from wairu.sessions.tool_outcomes import normalize_denial_reason
 
-            if self.darwin or INTERACTION_DENIAL_REASON not in client.hello["capabilities"]:
+            if darwin or (client is not None and INTERACTION_DENIAL_REASON not in client.hello["capabilities"]):
                 raise ValueError("The connected host does not support denial reasons")
             reason = normalize_denial_reason(reason)
         choice = (approved, reason)
-        if self.unconfirmed is not None and choice != self.unconfirmed:
+        if recovering and choice != self.unconfirmed:
             raise ValueError("Repeat the same decision to confirm its receipt")
-        _, turn_id, request_id, digest, at = self.review
-        intent = {"turn_id": turn_id, "approved": approved}
-        if self.darwin:
-            intent["review_id"] = request_id
-        else:
-            intent.update(request_id=request_id, arguments_sha256=digest, at=at)
+        field = "review_id" if darwin else "request_id"
+        identity = {"turn_id": pin.turn_id, field: pin.request_id}
+        intent = {**identity, "approved": approved}
+        if not darwin:
+            intent.update(arguments_sha256=pin.arguments_digest, at=pin.at)
         if reason is not None:
             intent["denial_reason"] = reason
-        if recovering_darwin:
-            receipt = await self._recover_darwin_decision(intent)
-            if receipt is None:
-                raise ValueError("Decision reply unavailable. Repeat the same decision after reconnecting")
-            label = "Approval confirmed" if receipt["approved"] else "Denial confirmed"
-        else:
+        recover = self._recover_darwin_decision if darwin else self._recover_decision
+        if not recovering:
             try:
                 receipt = await client.call(method, **intent)
-            except OSError as exc:
+            except OSError:
                 self.unconfirmed = choice
-                receipt = await (self._recover_darwin_decision(intent) if self.darwin else self._recover_decision(intent))
-                if receipt is None:
-                    raise ValueError("Decision reply unavailable. Repeat the same decision after reconnecting") from exc
-                label = "Approval confirmed" if receipt["approved"] else "Denial confirmed"
+                recovering = True
             except HostError as exc:
                 if exc.error["code"] in ("conflict", "not_found"):
                     self.review = self.unconfirmed = None
                 raise
-            else:
-                label = "Decision recorded"
-        if self.darwin and (
-                any(receipt.get(key) != value for key, value in intent.items())
-                or type(receipt.get("approved")) is not bool
-                or type(receipt.get("sequence")) is not int or receipt["sequence"] <= at):
-            raise ValueError("The host returned a different Darwin decision")
+        if recovering:
+            receipt = await recover(intent)
+            if receipt is None:
+                raise ValueError(_DECISION_REPLY_UNAVAILABLE)
+        if (any(receipt.get(key) != value for key, value in identity.items()) or type(receipt.get("approved")) is not bool
+                or type(receipt.get("sequence")) is not int or receipt["sequence"] <= pin.at
+                or ((darwin or not recovering) and receipt["approved"] is not approved)):
+            self.review = self.unconfirmed = None
+            raise ValueError("The recorded decision does not match the reviewed approval")
+        label = ("Approval confirmed" if receipt["approved"] else "Denial confirmed") if recovering else "Decision recorded"
         self.review = self.unconfirmed = None
-        self.approval_message = f"{label} · sequence {receipt['sequence']}"
+        note = " · a different decision was recorded" if receipt["approved"] is not approved else ""
+        self.approval_message = f"{label} · sequence {receipt['sequence']}{note}"
         self.status.set_text(self.approval_message)
 
     async def _recover_darwin_decision(self, intent):

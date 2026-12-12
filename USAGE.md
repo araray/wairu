@@ -14855,7 +14855,12 @@ host, answer a shared question with the displayed `/choose` or `/answer`
 command. For forms, move with `/next` and `/back`, then use `/submit`.
 `/questions` lists background questions. If an answer acknowledgement is
 lost, repeat the same answer after reconnecting to check the original receipt.
-Attach to the exact source turn to review its approvals.
+Use `Alt+R` or `/review POSITION` to inspect a shared approval from either
+engine. On a writable host, decide with `Alt+A` or `Alt+D` in the review,
+or enter `/allow POSITION` or `/deny POSITION` after reviewing it.
+If the reply is lost, repeat the same choice to check the original receipt.
+Read-only hosts can show shared reviews. Darwin reviews that were offered
+locally remain with the owner.
 In Python, pass `include_darwin=True` to `conversation_pages` and to text
 or structured-response reads that use these positions. For question
 discovery, use `pending_question(ANCHOR_ID, conversation=True, include_darwin=True)`.
