@@ -7,7 +7,11 @@ from llmcore.context import HistoryHandoff
 
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy, worker_compaction_policy
-from wairu.sessions.swarm_feedback_reuse import project_feedback_pages, required_file_results, valid_feedback_reuse
+from wairu.sessions.swarm_feedback_reuse import (
+    COMPLETE_PAGE_REUSE, PARTIAL_PAGE_REUSE, feedback_reuse_version, project_feedback_pages,
+    required_file_results, valid_feedback_reuse,
+)
+from wairu.sessions.trace_worker_handoff import handoff_source_ranges
 
 
 def test_only_intact_required_feedback_can_replace_a_saved_page(tmp_path):
@@ -53,7 +57,46 @@ def test_only_intact_required_feedback_can_replace_a_saved_page(tmp_path):
 def test_reuse_defaults_on_for_new_literal_admissions_and_leaves_old_pins_intact():
     current = worker_compaction_policy({"auto": "literal"})
     assert validate_worker_compaction_policy(current)["reuse_required_source_feedback"] is True
-    legacy = {key: value for key, value in current.items() if key != "reuse_required_source_feedback"}
+    assert feedback_reuse_version(current) == PARTIAL_PAGE_REUSE
+    legacy = {key: value for key, value in current.items() if key != "source_feedback_reuse_version"}
     assert validate_worker_compaction_policy(legacy) == legacy
+    assert feedback_reuse_version(legacy) == COMPLETE_PAGE_REUSE
     disabled = worker_compaction_policy({"auto": "literal", "reuse_required_source_feedback": False})
-    assert disabled == legacy
+    assert feedback_reuse_version(validate_worker_compaction_policy(disabled)) == 0
+
+
+def test_partial_reuse_preserves_disjoint_missing_ranges_and_reconstructs_typed_cursors(tmp_path):
+    path = str(tmp_path / "sample.py")
+    revision = "sha256:" + "a" * 64
+    rows = [f"{line}|{'sample row ' * 29}" for line in range(1, 9)]
+    page = {"path": path, "revision": revision, "total_lines": 8, "offset": 1, "limit": 8,
+            "lines": rows, "truncated": False}
+    proposal = {"source": "request", "role": "assistant", "calls": [{"id": "old", "name": "read_file_ranges"}]}
+    original = {"source": "saved", "role": "tool", "result_for": "old",
+                "numbered_ranges": [{"range": 1, "numbered_read": page}]}
+    text = "\n".join(map(json_line, (proposal, original)))
+    handoff = HistoryHandoff(("request", "saved"), "sha256:" + "b" * 64, text)
+    result = {"executed": True, "result": {
+        "success": True, "tool_name": "read_file_ranges", "classify_source_ranges": True, "call_id": "fresh",
+        "result": {"results": [
+            {**page, "offset": 2, "limit": 2, "lines": rows[1:3]},
+            {**page, "offset": 5, "limit": 2, "lines": rows[4:6]},
+        ]},
+    }}
+    assert project_feedback_pages(handoff, [(10, result)], version=COMPLETE_PAGE_REUSE) == (handoff, None)
+    projected, receipt = project_feedback_pages(handoff, [(10, result)], version=PARTIAL_PAGE_REUSE)
+    assert valid_feedback_reuse(receipt, {10}, expected_version=PARTIAL_PAGE_REUSE)
+    assert not valid_feedback_reuse(receipt, {10}, expected_version=COMPLETE_PAGE_REUSE)
+    assert receipt["lines"] == 4 and receipt["saved_bytes"] > 0 and handoff.text == text
+    [part] = json.loads(projected.text.splitlines()[-1])["numbered_ranges"]
+    assert part["covered_by_required_feedback"] == [
+        {"call": "fresh", "range": 1, "lines": [2, 3]}, {"call": "fresh", "range": 2, "lines": [5, 6]},
+    ]
+    assert part["retained_numbered_ranges"] == [
+        {"offset": 1, "lines": rows[:1]}, {"offset": 4, "lines": rows[3:4]}, {"offset": 7, "lines": rows[6:]},
+    ]
+    assert handoff_source_ranges({"source_ids": list(projected.source_message_ids), "text": projected.text}, tmp_path) == [
+        {"path": "sample.py", "revision": revision, "lines": [1, 1]},
+        {"path": "sample.py", "revision": revision, "lines": [4, 4]},
+        {"path": "sample.py", "revision": revision, "lines": [7, 8]},
+    ]

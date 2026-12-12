@@ -162,6 +162,10 @@ def worker_compaction_policy(settings):
     continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
     if "worktree_continuation_page_bytes" in policy:
         continuation = SHARED_BATCH_CURSOR_HISTORY if share_cursors else BATCHED_WORKTREE_HISTORY
+    if policy.get("reuse_required_source_feedback"):
+        from wairu.sessions.swarm_feedback_reuse import PARTIAL_PAGE_REUSE
+
+        policy["source_feedback_reuse_version"] = PARTIAL_PAGE_REUSE
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 
 
@@ -198,6 +202,14 @@ def validate_worker_compaction_policy(policy):
     if not isinstance(policy, dict):
         raise ValueError("Invalid recorded swarm compaction policy")
     base = dict(policy)
+    if "source_feedback_reuse_version" in base:
+        from wairu.sessions.swarm_feedback_reuse import PARTIAL_PAGE_REUSE
+
+        reuse_version = base.pop("source_feedback_reuse_version")
+        if type(reuse_version) is not int or reuse_version != PARTIAL_PAGE_REUSE or base.get(
+            "reuse_required_source_feedback"
+        ) is not True:
+            raise ValueError("Invalid recorded source feedback reuse version")
     if "context_reserves" in base:
         reserves = base.pop("context_reserves")
         if (not _uses_provider_measurement(base) or not isinstance(reserves, dict)

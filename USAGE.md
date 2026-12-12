@@ -4122,9 +4122,10 @@ timeline shows the complete source ranges carried by its saved quotes.
 Find them under the route's `prepared_handoff` in JSON. The handoff and
 the current native feedback may both contain the same lines.
 
-For new literal worktree Swarms, a complete handoff page can refer to
-matching mandatory file feedback in that request. The timeline reports
-the pages, lines and bytes saved. Set
+For new literal worktree Swarms, repeated lines in a complete handoff page
+can refer to matching mandatory file feedback. Wairu keeps any remaining
+lines in separate numbered ranges. The timeline reports the pages, lines
+and bytes saved. Set
 `[wairu.swarm_compaction].reuse_required_source_feedback = false` to
 send the full saved handoff on new admissions.
 

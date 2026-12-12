@@ -3834,7 +3834,9 @@ def test_mixed_swarm_routes_failed_checks_to_their_own_writers(tmp_path, monkeyp
         assert (origin / "source.txt").read_text() == "original\n"
 
 
-@pytest.mark.parametrize("policy", ["configured", "default", "reported", "reuse", "reuse-disabled"])
+@pytest.mark.parametrize("policy", [
+    "configured", "default", "reported", "reuse", "reuse-disabled", "reuse-partial", "reuse-partial-disabled",
+])
 def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path, monkeypatch, policy):
     from benchmarks import replacement as fixture
 
@@ -3844,8 +3846,12 @@ def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path, mon
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     anchor = "    parámetro = 'old value'"
-    source = "header\n" + "line of code\n" * 19 + anchor + "\n" + "another line\n" * 19
-    overlap = policy in {"reuse", "reuse-disabled"}
+    partial = policy.startswith("reuse-partial")
+    overlap = policy.startswith("reuse")
+    reuse = overlap and not policy.endswith("-disabled")
+    before_anchor = 27 if partial else 19
+    source = "header\n" + "line of code\n" * before_anchor + anchor + "\n" + "another line\n" * (38 - before_anchor)
+    fresh_end = 22 if partial else 40
     (origin / "owned.txt").write_text(source)
     repeats = 5500 if policy == "default" else 250
     reference = "Long read-only reference " * repeats + "UNOWNED_MIDDLE" + " reference footer" * 250
@@ -3868,12 +3874,12 @@ def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path, mon
                 if overlap and step == 0:
                     return "owned.txt", "read_file_lines", {"path": path, "offset": 2, "limit": 38}
                 if overlap and step == 2:
-                    return "marker.txt", "read_file_lines", {"path": "owned.txt"}
+                    return "marker.txt", "read_file_lines", {"path": "owned.txt", **({"limit": fresh_end} if partial else {})}
                 return path, "read_file_lines", {"path": path}
             if step == 3:
                 pair = fixture.native_feedback(messages, "marker.txt")
                 current = json.loads(pair[-1][1])
-                assert current["lines"] == ([f"{i}|{line}" for i, line in enumerate(source.splitlines(), 1)]
+                assert current["lines"] == ([f"{i}|{line}" for i, line in enumerate(source.splitlines()[:fresh_end], 1)]
                                             if overlap else ["1|A small current read"])
                 assert not fixture.native_feedback(messages, "owned.txt")
                 [self.handoff] = [row["content"] for row in messages if (row.get("content") or "").startswith(
@@ -3883,9 +3889,19 @@ def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path, mon
                 rows = [json.loads(line) for line in self.handoff.splitlines() if line.startswith("{")]
                 [quote] = [row for row in rows if row.get("result_for") == "owned.txt"]
                 assert quote["result_for"] == "owned.txt"
-                if policy == "reuse":
-                    assert quote["covered_by_required_feedback"] == [{"call": "marker.txt"}]
+                old = anchor
+                if reuse:
+                    reference = {"call": "marker.txt", **({"lines": [2, 22]} if partial else {})}
+                    assert quote["covered_by_required_feedback"] == [reference]
                     assert "numbered_read" not in quote and quote["read_again"]["offset"] == 2
+                    if partial:
+                        [retained] = quote["retained_numbered_ranges"]
+                        assert retained == {
+                            "offset": 23, "lines": [f"{i}|{line}" for i, line in enumerate(source.splitlines()[22:39], 23)],
+                        }
+                        [anchor_row] = [line for line in retained["lines"] if line.startswith("29|")]
+                        assert not any(line.startswith("29|") for line in current["lines"])
+                        old = anchor_row.partition("|")[2]
                     page = current
                 else:
                     page = quote["numbered_read"]
@@ -3895,8 +3911,8 @@ def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path, mon
                 assert page["path"] == str(checkout / "owned.txt")
                 [non_owned] = [row for row in rows if row.get("result_for") == "reference.txt"]
                 assert non_owned["read_again"]["path"] == str(checkout / "reference.txt")
-                return "patch", "patch_file", {"path": "owned.txt", "old_string": anchor,
-                                              "new_string": anchor.replace("old", "new"),
+                return "patch", "patch_file", {"path": "owned.txt", "old_string": old,
+                                              "new_string": old.replace("old", "new"),
                                               "expected_revision": page["revision"]}
             assert step == 4
             pair = fixture.native_feedback(messages, "patch")
@@ -3937,9 +3953,9 @@ main()
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = Path(flags[1])
         settings = f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
-        if policy in {"configured", "reuse", "reuse-disabled"}:
+        if policy == "configured" or overlap:
             settings += '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\nrolling_threshold_tokens=1300\n'
-        if policy == "reuse-disabled":
+        if overlap and not reuse:
             settings += "reuse_required_source_feedback=false\n"
         config.write_text(config.read_text() + settings)
         cli = Path(sys.executable).with_name("wairu")
@@ -3975,7 +3991,7 @@ main()
         )
         assert code == 0 and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
         assert json.loads(output)["state"] == "completed" and len(script.requests) == 5
-        if policy == "reuse":
+        if reuse:
             assert len(script.handoff.encode()) < len(cut["body"]["text"].encode())
         else:
             assert script.handoff == cut["body"]["text"]
@@ -4008,14 +4024,17 @@ main()
         handoff = route["prepared_handoff"]
         assert handoff["scope"] == "local" and handoff["sequence"] == cut["seq"]
         assert handoff["status"] == "verified"
-        if policy == "reuse":
-            assert handoff["source_ranges"] == []
+        if reuse:
+            assert handoff["source_ranges"] == ([{
+                "path": "owned.txt", "revision": saved_page["numbered_read"]["revision"], "lines": [23, 39],
+            }] if partial else [])
             assert first_edit["handoff_feedback_reuse"] == {
-                "pages": 1, "lines": 38, "saved_bytes": len(cut["body"]["text"].encode()) - len(script.handoff.encode()),
+                "pages": 1, "lines": 21 if partial else 38,
+                "saved_bytes": len(cut["body"]["text"].encode()) - len(script.handoff.encode()),
             }
             ranges = [span for feedback in route["prepared_inputs"]["feedback"] for span in feedback.get("source_ranges", ())]
             assert ranges == [{"path": "owned.txt", "revision": saved_page["numbered_read"]["revision"],
-                               "lines": [1, len(source.splitlines())]}]
+                               "lines": [1, fresh_end]}]
         else:
             assert "handoff_feedback_reuse" not in first_edit
             assert handoff["source_ranges"] == [{

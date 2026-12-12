@@ -77,12 +77,37 @@ def _excerpt_span(excerpt, root, *, required=False):
     return source_span(path, root, revision, first + bool(column), last)
 
 
+def _retained_spans(quote, root):
+    ranges, read = quote.get("retained_numbered_ranges"), quote.get("read_again")
+    if not isinstance(ranges, list) or not isinstance(read, dict):
+        return []
+    path, revision = read.get("path"), read.get("expected_revision")
+    offset, limit = read.get("offset"), read.get("limit")
+    if (
+        not isinstance(path, str) or not isinstance(revision, str) or not _REVISION.fullmatch(revision)
+        or type(offset) is not int or type(limit) is not int or not 0 < offset < 2**53 or not 0 < limit < 2**53
+    ):
+        return []
+    spans, next_line = [], offset
+    for selected in ranges:
+        if not isinstance(selected, dict):
+            return []
+        first, rows = selected.get("offset"), selected.get("lines")
+        if not _numbered_rows(rows, first) or first < next_line or first + len(rows) > offset + limit:
+            return []
+        next_line = first + len(rows)
+        if span := source_span(path, root, revision, first, next_line - 1):
+            spans.append(span)
+    return spans
+
+
 def _read_ranges(quote, tool, root):
     full = quote.get("numbered_read")
     if full is not None:
         yield numbered_source_span(full, root)
     if "numbered_excerpt" in quote:
         yield _excerpt_span(quote["numbered_excerpt"], root)
+    yield from _retained_spans(quote, root)
     for item in quote.get("required_read_excerpts", ()):
         yield _excerpt_span(item, root, required=True)
     for item in quote.get("numbered_ranges", ()):
@@ -90,6 +115,7 @@ def _read_ranges(quote, tool, root):
             yield numbered_source_span(item["numbered_read"], root)
         if "numbered_excerpt" in item:
             yield _excerpt_span(item["numbered_excerpt"], root)
+        yield from _retained_spans(item, root)
     if tool == "read_file_lines" and isinstance(quote.get("text"), str):
         yield numbered_source_span(_object(quote["text"]), root)
     if tool == "read_file_ranges" and isinstance(quote.get("text"), str):
@@ -145,7 +171,7 @@ def _request_projection(db, turn_id, body, start, ancestry):
     results = [(row["seq"], json.loads(row["body"])) for row in rows]
     if len(results) != len(reuse["feedback"]) or any(result["step"] != start["step"] - 1 for _, result in results):
         return None
-    handoff, check = project_feedback_pages(_handoff(body), results)
+    handoff, check = project_feedback_pages(_handoff(body), results, version=reuse["version"])
     return {**body, "text": handoff.text} if check == reuse else None
 
 

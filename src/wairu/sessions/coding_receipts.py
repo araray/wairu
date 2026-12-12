@@ -1704,15 +1704,17 @@ class CodingReceipts(JournalWriter):
                 if not body.get("replay_pin") or not valid_replay_parts(body["replay_parts"]):
                     raise ValueError("Invalid provider replay diagnostics")
             if "handoff_feedback_reuse" in body:
-                from wairu.sessions.swarm_feedback_reuse import valid_feedback_reuse
+                from wairu.sessions.swarm_feedback_reuse import feedback_reuse_version, valid_feedback_reuse
                 from wairu.sessions.worktree_read_context import native_numbered_pages
 
-                allowed = {self.result_sequences[key] for key, result in self.results.items()
-                           if result["step"] == step - 1 and native_numbered_pages(result)}
+                allowed = {self.result_sequences[key] for call in self.steps.get(step - 1, {}).get("calls", ())
+                           if (key := self.call_key(step - 1, call["id"])) in self.result_sequences
+                           and native_numbered_pages(self.results.get(key, {}))}
+                version = feedback_reuse_version(self.opened.get("compaction") or {})
                 if (
                     self.category != "swarm-turn" or not self.opened.get("worker", {}).get("worktree")
-                    or not self.opened.get("compaction", {}).get("reuse_required_source_feedback")
-                    or not body.get("replay_pin") or not valid_feedback_reuse(body["handoff_feedback_reuse"], allowed)
+                    or not version or not body.get("replay_pin")
+                    or not valid_feedback_reuse(body["handoff_feedback_reuse"], allowed, expected_version=version)
                 ):
                     raise ValueError("Invalid worktree handoff feedback reuse")
             if "tool_inventory" in body:
