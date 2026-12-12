@@ -67,7 +67,9 @@ class DarwinReadObservation:
         row = {key: saved[key] for key in ("act", "result", "bytes")}
         if contract_digest(row) != saved["digest"] or type(row["bytes"]) is not int:
             raise ValueError("The saved Darwin read observation failed its integrity check.")
-        checkpoint = ObserveResumeCheckpoint(**row["act"], result=row["result"])
+        accounting = ({"tool_call_already_counted": True}
+                      if "tool_call_already_counted" in ObserveResumeCheckpoint.model_fields else {})
+        checkpoint = ObserveResumeCheckpoint(**row["act"], result=row["result"], **accounting)
         if (checkpoint.session_id != self._recording.session_id or checkpoint.action.name not in eligible_tools
                 or checkpoint.result.is_error or not 0 < row["bytes"] <= self._limit
                 or len(checkpoint.result.content.encode("utf-8")) != row["bytes"]):

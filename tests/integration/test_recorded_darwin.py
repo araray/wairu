@@ -1234,6 +1234,10 @@ main()
 
 @pytest.mark.parametrize("case", ["lines", "ranges", "stale-edit", "over-limit", "private", "interrupted-hook"])
 def test_headless_darwin_recovers_an_original_source_read(tmp_path, case):
+    import sqlite3
+
+    from llmcore.agents.cognitive.models import ObserveResumeCheckpoint
+
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     source = workspace / "candidate.txt"
@@ -1309,13 +1313,11 @@ main()
         status = json.loads(shown.stdout)
         assert status["state"] == "open" and status["iterations"] == 0 and original not in shown.stdout
         assert len(provider.requests) == 2 and ledger.read_text().splitlines() == [tool]
+        journal = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
         resume = ("--resume-turn", turn, "--output-format", "json")
         if case in {"over-limit", "private", "interrupted-hook"}:
             assert "pending_read_observation" not in status
             if case in {"over-limit", "private"}:
-                import sqlite3
-
-                journal = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
                 with sqlite3.connect(f"{journal.as_uri()}?mode=ro", uri=True) as database:
                     assert not any(original in body for (body,) in database.execute("SELECT body FROM events"))
             if case == "interrupted-hook":
@@ -1375,6 +1377,12 @@ main()
         assert result["response"] == "The original source observation was recovered."
         recovered = [item for item in result["tool_calls"] if item.get("recovered")]
         assert len(recovered) == 1 and recovered[0]["name"] == tool and recovered[0]["ok"]
+        if "tool_call_already_counted" in ObserveResumeCheckpoint.model_fields:
+            with sqlite3.connect(f"{journal.as_uri()}?mode=ro", uri=True) as database:
+                states = [payload["state"] for (body,) in database.execute(
+                    "SELECT body FROM events WHERE kind='darwin.checkpoint' ORDER BY seq"
+                ) if (payload := json.loads(body)).get("final_ready")]
+            assert states[-1]["metrics"]["total_tool_calls"] == len(result["tool_calls"])
         closed = json.loads(run("turn", "show", turn).stdout)
         assert closed["state"] == "completed" and "pending_read_observation" not in closed
         if case == "stale-edit":
