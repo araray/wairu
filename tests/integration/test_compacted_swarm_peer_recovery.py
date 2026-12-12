@@ -221,20 +221,23 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
                   "--provider", "deepseek", "--model", fixture.MODEL,
                   "--trace-dir", str(traces), "--trace-workers", "--trace-context", "--trace-http"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        terminal_wait = 45
         with Peer([sys.executable, "-c", PAUSE_BEFORE_SEND, *launch, "--record-turns", "--session", "owner"],
-                  env, workspace, 45, tmp_path / "original.log") as peer:
+                  env, workspace, terminal_wait, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send((f"/swarm on --fork --peer-messages --guarded-stream --budget {budget} "
                        f"--route deepseek/{fixture.MODEL}\r").encode())
             peer.terminal(b"Local swarm on.")
             # The reply can render before the recorded turn finishes.
             for prompt, reply in [(OLD_PROMPT, "Q06_PEER_BASELINE"), (RECENT_PROMPT, RECENT_REPLY)]:
+                peer.deadline = time.monotonic() + terminal_wait
                 peer.send(prompt.encode() + b"\r")
                 peer.terminal(reply.encode())
                 deadline = time.monotonic() + 15
                 while not turn_ready.exists() or turn_ready.read_text() != prompt:
                     assert peer.process.poll() is None and time.monotonic() < deadline
                     time.sleep(.025)
+            peer.deadline = time.monotonic() + terminal_wait
             peer.send(DELEGATE.encode() + b"\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
