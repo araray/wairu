@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from sqlite3 import Connection, Error as SQLiteError, OperationalError, Row
 from threading import Lock
-from typing import Callable
+from typing import Callable, Generic, TypeVar
 from weakref import WeakValueDictionary
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, _is_contention, drain_write
@@ -177,7 +177,15 @@ class _Admission:
     provider: str
     model: str
     context: Context
-    ready: asyncio.Future[float | None]
+
+
+@dataclass(frozen=True)
+class _Release:
+    token: str
+    state: str
+    hint: float | None
+    share_cooldown: bool
+    context: Context
 
 
 @dataclass(frozen=True)
@@ -187,6 +195,69 @@ class _WaitCheck:
     provider: str
     model: str
     context: Context
+
+
+_Request = TypeVar("_Request")
+_Result = TypeVar("_Result")
+
+
+class _RouteWrites(Generic[_Request, _Result]):
+    """Collect ready tickets when the journal writer is available."""
+
+    def __init__(self, journal: SessionJournal, limit: int) -> None:
+        self.journal = journal
+        self.limit = limit
+        self.pending: list[tuple[_Request, asyncio.Future[_Result]]] = []
+        self.lock = Lock()
+        self.writer: asyncio.Task[None] | None = None
+
+    async def submit(self, request: _Request, commit: Callable[[list[_Request]], list[_Result | Exception]]) -> _Result:
+        ready = asyncio.get_running_loop().create_future()
+        with self.lock:
+            self.pending.append((request, ready))
+        if self.writer is None:
+            self.writer = asyncio.create_task(self._flush(commit))
+        result, cancelled = await drain_write(ready)
+        if cancelled:
+            raise cancelled
+        return result
+
+    async def _flush(self, commit: Callable[[list[_Request]], list[_Result | Exception]]) -> None:
+        selected: list[tuple[_Request, asyncio.Future[_Result]]] = []
+
+        def flush():
+            if not selected:
+                # Retry the same selection after journal contention.
+                with self.lock:
+                    selected.extend(self.pending[:self.limit])
+                    del self.pending[:self.limit]
+            return commit([request for request, _ in selected])
+
+        try:
+            while True:
+                with self.lock:
+                    if not self.pending:
+                        return
+                selected = []
+                try:
+                    outcomes = await _write(self.journal, flush)
+                except Exception as exc:
+                    if not selected:
+                        with self.lock:
+                            selected, self.pending = self.pending, []
+                    outcomes = [exc] * len(selected)
+                for (_, ready), outcome in zip(selected, outcomes, strict=True):
+                    if isinstance(outcome, Exception):
+                        ready.set_exception(outcome)
+                    else:
+                        ready.set_result(outcome)
+        finally:
+            with self.lock:
+                for _, ready in (*selected, *self.pending):
+                    if not ready.done():
+                        ready.cancel()
+                self.pending.clear()
+            self.writer = None
 
 
 _CapacityKey = tuple[str, str | None, str | None]
@@ -268,7 +339,7 @@ async def _wait_for_capacity(change: asyncio.Event, delay: float) -> None:
 
 class RouteScheduler:
     def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time,
-                 admission_batch_size: int = 1, wait_batch_size: int = 1):
+                 admission_batch_size: int = 1, wait_batch_size: int = 1, release_batch_size: int = 1):
         self.journal = journal
         self.workspace = workspace
         self.clock = clock
@@ -277,9 +348,8 @@ class RouteScheduler:
         self._pending_releases: dict[str, Callable[[], bool]] = {}
         self._release_drain: asyncio.Task[None] | None = None
         self.admission_batch_size = admission_batch_size
-        self._admission_lock = Lock()
-        self._admissions: list[_Admission] = []
-        self._admission_drain: asyncio.Task[None] | None = None
+        self._admissions: _RouteWrites[_Admission, float | None] = _RouteWrites(journal, admission_batch_size)
+        self._releases: _RouteWrites[_Release, bool] = _RouteWrites(journal, release_batch_size)
         self.wait_batch_size = wait_batch_size
         self._wait_checks: list[tuple[_WaitCheck, asyncio.Future[bool]]] = []
         self._wait_drain: asyncio.Task[None] | None = None
@@ -287,57 +357,8 @@ class RouteScheduler:
     async def admit(self, token: str, owner: MemberSchedule, provider: str, model: str) -> float | None:
         if self.admission_batch_size <= 1:
             return await _write(self.journal, self.poll, token, owner, provider, model)
-        ready = asyncio.get_running_loop().create_future()
-        request = _Admission(token, owner, provider, model, copy_context(), ready)
-        with self._admission_lock:
-            self._admissions.append(request)
-        if self._admission_drain is None:
-            self._admission_drain = asyncio.create_task(self._drain_admissions())
         # A cancelled waiter must observe its durable ticket before retiring it.
-        result, cancelled = await drain_write(ready)
-        if cancelled:
-            raise cancelled
-        return result
-
-    async def _drain_admissions(self) -> None:
-        batch: list[_Admission] = []
-
-        def flush():
-            if not batch:
-                # Collect when the writer is available. Requests arriving
-                # during another journal write can share the same commit.
-                with self._admission_lock:
-                    batch.extend(self._admissions[:self.admission_batch_size])
-                    del self._admissions[:self.admission_batch_size]
-            return self._poll_group(batch)
-
-        try:
-            while True:
-                with self._admission_lock:
-                    if not self._admissions:
-                        return
-                batch = []
-                try:
-                    outcomes = await _write(self.journal, flush)
-                except Exception as exc:
-                    if not batch:
-                        with self._admission_lock:
-                            batch, self._admissions = self._admissions, []
-                    outcomes = [exc] * len(batch)
-                for request, outcome in zip(batch, outcomes, strict=True):
-                    if isinstance(outcome, Exception):
-                        request.ready.set_exception(outcome)
-                    else:
-                        request.ready.set_result(outcome)
-        except BaseException:
-            with self._admission_lock:
-                cancelled, self._admissions = self._admissions, []
-            for request in (*batch, *cancelled):
-                if not request.ready.done():
-                    request.ready.cancel()
-            raise
-        finally:
-            self._admission_drain = None
+        return await self._admissions.submit(_Admission(token, owner, provider, model, copy_context()), self._poll_group)
 
     def _poll_group(self, requests: list[_Admission]) -> list[float | None | Exception]:
         self.reconcile_releases()
@@ -836,6 +857,22 @@ class RouteScheduler:
             wake.update(self._capacity_wakes.release_keys(db, self.workspace, provider, model))
             return True
 
+    async def settle(self, token: str, state: str, hint: float | None, *, share_cooldown: bool) -> bool:
+        """Wait for the ticket's terminal update to commit."""
+        if self._releases.limit <= 1:
+            return await _write(self.journal, self.finish, token, state, hint, share_cooldown=share_cooldown)
+        request = _Release(token, state, hint, share_cooldown, copy_context())
+        return await self._releases.submit(request, self._finish_group)
+
+    def _finish_group(self, releases: list[_Release]) -> list[bool | Exception]:
+        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
+            return [
+                release.context.run(
+                    self._finish_in, db, wake, release.token, release.state, release.hint, release.share_cooldown,
+                )
+                for release in releases
+            ]
+
     def finish(
         self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True,
         timeout: float | None = None,
@@ -845,73 +882,79 @@ class RouteScheduler:
             self._capacity_wakes.publish_after_commit() as wake,
             self.journal.transaction(write=True, timeout=timeout) as db,
         ):
-            now = self.clock()
-            ticket = db.execute(
-                "SELECT * FROM swarm_slots WHERE id=? AND workspace=?", (token, self.workspace)
-            ).fetchone()
-            if not ticket or ticket["state"] not in {"active", "queued", "held"}:
-                return False
-            if ticket["state"] != "held":
-                wake.update(self._capacity_wakes.release_keys(db, self.workspace, ticket["provider"], ticket["model"]))
-            account = account_for_slot(db, token) if (
-                share_cooldown and state == "throttled" and ticket["state"] == "active"
-            ) else None
-            db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
-            if ticket["state"] == "active" and state == "unavailable" and hint is not None:
-                db.execute("""UPDATE swarm_routes SET blocked_until=max(blocked_until,?)
-                    WHERE workspace=? AND provider=? AND model=?""",
-                    (now + hint, self.workspace, ticket["provider"], ticket["model"]),
-                )
-            if ticket["state"] != "active" or state not in {"throttled", "completed"}:
-                return ticket["started_at"] is None
-            key = (self.workspace, ticket["provider"], ticket["model"])
-            route = db.execute(
-                """SELECT * FROM swarm_routes
+            return self._finish_in(db, wake, token, state, hint, share_cooldown)
+
+    def _finish_in(
+        self, db: Connection, wake: set[_CapacityKey], token: str, state: str,
+        hint: float | None, share_cooldown: bool,
+    ) -> bool:
+        now = self.clock()
+        ticket = db.execute(
+            "SELECT * FROM swarm_slots WHERE id=? AND workspace=?", (token, self.workspace)
+        ).fetchone()
+        if not ticket or ticket["state"] not in {"active", "queued", "held"}:
+            return False
+        if ticket["state"] != "held":
+            wake.update(self._capacity_wakes.release_keys(db, self.workspace, ticket["provider"], ticket["model"]))
+        account = account_for_slot(db, token) if (
+            share_cooldown and state == "throttled" and ticket["state"] == "active"
+        ) else None
+        db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
+        if ticket["state"] == "active" and state == "unavailable" and hint is not None:
+            db.execute("""UPDATE swarm_routes SET blocked_until=max(blocked_until,?)
                 WHERE workspace=? AND provider=? AND model=?""",
-                key,
-            ).fetchone()
-            if state == "throttled":
-                shrink = (
-                    route["last_shrink"] is None or now - route["last_shrink"] >= SHRINK_INTERVAL
-                )
-                strikes = min(6, route["strikes"] + int(shrink))
-                if not route["strikes"] and hint is not None and hint > 0:
-                    delay = hint
-                else:
-                    backoff = min(60, 3 * 2 ** max(0, strikes - 1))
-                    delay = max(hint or 0.0, random.uniform(backoff / 2, backoff))
-                until = max(route["blocked_until"], now + delay)
-                if account:
-                    cool_account(db, account, now + delay)
-                db.execute(
-                    """UPDATE swarm_routes SET capacity=?,strikes=?,blocked_until=?,
-                    last_shrink=?,probe_after=? WHERE workspace=? AND provider=? AND model=?""",
-                    (
-                        max(1, route["capacity"] // 2) if shrink else route["capacity"],
-                        strikes,
-                        until,
-                        now if shrink else route["last_shrink"],
-                        until + RECOVERY_SECONDS,
-                        *key,
-                    ),
-                )
-            elif (
-                route["strikes"]
-                and now >= route["probe_after"]
-                and ticket["started_at"] >= route["blocked_until"]
-            ):
-                ceiling = _configured_route_ceiling(db, key) or MAX_ROUTE_CALLS
-                capacity = min(ceiling, route["capacity"] + 1)
-                db.execute(
-                    """UPDATE swarm_routes SET capacity=?,strikes=?,probe_after=?
-                    WHERE workspace=? AND provider=? AND model=?""",
-                    (
-                        capacity,
-                        0 if capacity == ceiling else route["strikes"],
-                        now + RECOVERY_SECONDS,
-                        *key,
-                    ),
-                )
+                (now + hint, self.workspace, ticket["provider"], ticket["model"]),
+            )
+        if ticket["state"] != "active" or state not in {"throttled", "completed"}:
+            return ticket["started_at"] is None
+        key = (self.workspace, ticket["provider"], ticket["model"])
+        route = db.execute(
+            """SELECT * FROM swarm_routes
+            WHERE workspace=? AND provider=? AND model=?""",
+            key,
+        ).fetchone()
+        if state == "throttled":
+            shrink = (
+                route["last_shrink"] is None or now - route["last_shrink"] >= SHRINK_INTERVAL
+            )
+            strikes = min(6, route["strikes"] + int(shrink))
+            if not route["strikes"] and hint is not None and hint > 0:
+                delay = hint
+            else:
+                backoff = min(60, 3 * 2 ** max(0, strikes - 1))
+                delay = max(hint or 0.0, random.uniform(backoff / 2, backoff))
+            until = max(route["blocked_until"], now + delay)
+            if account:
+                cool_account(db, account, now + delay)
+            db.execute(
+                """UPDATE swarm_routes SET capacity=?,strikes=?,blocked_until=?,
+                last_shrink=?,probe_after=? WHERE workspace=? AND provider=? AND model=?""",
+                (
+                    max(1, route["capacity"] // 2) if shrink else route["capacity"],
+                    strikes,
+                    until,
+                    now if shrink else route["last_shrink"],
+                    until + RECOVERY_SECONDS,
+                    *key,
+                ),
+            )
+        elif (
+            route["strikes"]
+            and now >= route["probe_after"]
+            and ticket["started_at"] >= route["blocked_until"]
+        ):
+            ceiling = _configured_route_ceiling(db, key) or MAX_ROUTE_CALLS
+            capacity = min(ceiling, route["capacity"] + 1)
+            db.execute(
+                """UPDATE swarm_routes SET capacity=?,strikes=?,probe_after=?
+                WHERE workspace=? AND provider=? AND model=?""",
+                (
+                    capacity,
+                    0 if capacity == ceiling else route["strikes"],
+                    now + RECOVERY_SECONDS,
+                    *key,
+                ),
+            )
         return False
 
     def snapshot(self, batch: str, generation: int) -> list[dict]:
@@ -1111,15 +1154,17 @@ class MemberSchedule:
                 observer(provider, model, "ended")
             if state == "expired" and not provider_entered:
                 release = partial(self.scheduler.expire_before_dispatch, token, self, provider, model)
+                settle = partial(_write, self.scheduler.journal, release)
             else:
                 release = partial(self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown)
+                settle = partial(self.scheduler.settle, token, state, hint, share_cooldown=share_cooldown)
             try:
                 cancelled_with_turn = (
                     state == "cancelled" and self.cancel_retires_ticket is not None
                     and await asyncio.to_thread(self.cancel_retires_ticket)
                 )
                 if not cancelled_with_turn:
-                    self.ended_before_admission = await _write(self.scheduler.journal, release)
+                    self.ended_before_admission = await settle()
             except OperationalError as exc:
                 if not _is_contention(exc):
                     raise

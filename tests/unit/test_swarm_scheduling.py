@@ -701,6 +701,68 @@ async def test_local_slot_release_wakes_waiters_before_next_poll(tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_grouped_slot_releases_retry_the_same_tickets_and_publish_after_commit(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, release_batch_size=3)
+    batch = uuid.uuid4().hex
+    route = ("primary", "chat")
+    loop = asyncio.get_running_loop()
+    pre_commit = asyncio.Event()
+    allow_commit = threading.Event()
+    attempts = []
+
+    async with journal.retain_wal():
+        scheduler.start_generation(batch, 1)
+        scheduler.set_capacity("shared", 2, ["primary", "peer"], account=True)
+        owner = scheduler.bind(batch, 1, 1, 1200)
+        assert scheduler.poll("one", owner, *route) == 0
+        assert scheduler.poll("two", owner, *route) == 0
+        assert scheduler.poll("queued", owner, *route) > 0
+        transaction = journal.transaction
+
+        @contextmanager
+        def control_commit(*, write=False, timeout=None):
+            with transaction(write=write, timeout=timeout) as db:
+                yield db
+                if write:
+                    attempts.append(dict(db.execute("SELECT id,state FROM swarm_slots")))
+                    if len(attempts) == 1:
+                        busy = sqlite3.OperationalError("fixture journal busy at commit")
+                        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        raise busy
+                    loop.call_soon_threadsafe(pre_commit.set)
+                    assert allow_commit.wait(15)
+
+        monkeypatch.setattr(journal, "transaction", control_commit)
+        with scheduler._capacity_wakes.listen("other", "peer", "chat") as wake:
+            tasks = [
+                asyncio.create_task(scheduler.settle(token, state, hint, share_cooldown=True))
+                for token, state, hint in [
+                    ("one", "completed", None), ("two", "throttled", 40), ("queued", "cancelled", None),
+                ]
+            ]
+            try:
+                await asyncio.wait_for(pre_commit.wait(), 15)
+                assert not wake.is_set()
+                assert scheduler.snapshot(batch, 1)[0]["active"] == 2
+                tasks[0].cancel()
+                await asyncio.sleep(0)
+                assert not any(task.done() for task in tasks)
+            finally:
+                allow_commit.set()
+                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.wait_for(wake.wait(), 15)
+
+    assert isinstance(outcomes[0], asyncio.CancelledError)
+    assert outcomes[1:] == [False, True]
+    expected = {"one": "completed", "two": "throttled", "queued": "cancelled"}
+    assert attempts == [expected, expected]
+    with journal.transaction() as db:
+        assert dict(db.execute("SELECT id,state FROM swarm_slots")) == expected
+    assert scheduler.capacities(account_only=True)[0]["blocked_until"] == 1040
+
+
+@pytest.mark.asyncio
 async def test_local_release_signals_matching_waiters_only_after_commit(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path)
     holder = RouteScheduler(journal, "first")
@@ -885,7 +947,7 @@ async def test_deferred_release_unblocks_a_different_coordinator(tmp_path, monke
 
     journal = SessionJournal(tmp_path)
     now = 1000.0
-    scheduler = RouteScheduler(journal, "owner", clock=lambda: now)
+    scheduler = RouteScheduler(journal, "owner", clock=lambda: now, release_batch_size=8)
     other_journal = SessionJournal(tmp_path)
     peer = RouteScheduler(other_journal, "peer", clock=lambda: now)
     owner = JournalWriter(journal, "owner", "", "swarm")
