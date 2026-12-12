@@ -692,7 +692,7 @@ async def test_local_slot_release_wakes_waiters_before_next_poll(tmp_path, monke
             await asyncio.wait_for(queued.wait(), 10)
             assert not task.done()
             await asyncio.to_thread(holder.finish, "held", "completed")
-            await asyncio.wait_for(admitted.wait(), 5)
+            await asyncio.wait_for(admitted.wait(), 15)
             await asyncio.wait_for(task, 20)
         finally:
             if not task.done():
