@@ -97,6 +97,61 @@ async def test_steering_has_a_bounded_queue_and_finishes_with_the_original_turn(
     assert host.call("turn.steer", last)["state"] == "undelivered"
 
 
+@pytest.mark.parametrize("headless", [False, True], ids=["interactive-archive", "headless-cancel"])
+async def test_cancelled_turn_replays_only_settled_steering(tmp_path, headless):
+    from wairu.cli.commands.print_cmd import _open_headless_turn
+    from wairu.sessions.turn_cancellation import cancel_headless_turn, queue_cancel, record_cancellation
+    from wairu.sessions.turn_steering import steering_receipts
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace, parent="" if headless else "owner")
+    if headless:
+        await _open_headless_turn(turn, {"version": 2, "prompt": "Start", "binding": "profile",
+                                        "headless_steering": True, "headless_cancellation": True})
+    else:
+        await turn.open_interactive(llmcore_session_id="owner", display_prompt="Start", attached_steering=True)
+    commands = [uuid4().hex for _ in range(3)]
+    texts = ("Use the offline verifier.", "Unconfirmed correction.", "Queued correction.")
+    for step, (command, text) in enumerate(zip(commands, texts, strict=True)):
+        queue_steering(journal, workspace, turn.id, command, turn.tail, text, headless=headless)
+        if step == 2:
+            break
+        selected = queued_steering(turn)
+        await turn.add("attempt.started", str(step), step=step, steering=selected,
+                       before_insert=lambda db: bind_steering(db, turn, step, selected))
+        if step == 0:
+            await turn.add("attempt.settled", "0", step=0, calls=[], text="I'll verify offline.", history="proof")
+
+    host = HostService(journal, workspace, read_only=True)
+    params = {"turn_id": turn.id, "include_headless": headless}
+    command = uuid4().hex
+    if headless:
+        assert (await cancel_headless_turn(journal, workspace, turn.id, command, turn.tail))["state"] == "stopped"
+    else:
+        cursor = turn.tail
+        queue_cancel(journal, workspace, turn.id, command, cursor)
+        await record_cancellation(turn, {"command_id": command, "at": cursor})
+        assert not any(row.get("steering") for row in host.call("session.transcript", params)["records"])
+        await turn.add("archive.requested", "", reviewed_at=turn.tail)
+        await turn.add("turn.archived", "")
+
+    assert [entry["state"] for entry in steering_receipts(journal, workspace, turn.id)] == [
+        "delivered", "unconfirmed", "undelivered",
+    ]
+    settled = next(event for event in journal.events(workspace, turn.category, turn.id) if event["kind"] == "attempt.settled")
+    delivered = [{"command_id": commands[0], "text": texts[0], "timestamp": settled["at"]}]
+    page = host.call("session.transcript", params)
+    terminal = page["records"][-1]
+    assert terminal["kind"] == ("turn.cancelled" if headless else "turn.archived")
+    assert [row["steering"] for row in page["records"] if "steering" in row] == [delivered]
+    assert terminal["steering"] == delivered
+    before_terminal = host.call("session.transcript", {**params, "through_seq": terminal["seq"] - 1})
+    assert not any("steering" in row for row in before_terminal["records"])
+    if not headless:
+        records = host.call("conversation.transcript", {"anchor_turn_id": turn.id})["records"]
+        assert records[-1]["steering"] == delivered
+
+
 async def test_owner_steering_installs_its_fence_without_granting_companion_writes(tmp_path):
     journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
     with journal.transaction(write=True) as db:
@@ -203,7 +258,8 @@ async def test_malformed_legacy_rows_stay_private_and_never_block_closing(tmp_pa
     assert turn.status()["closed"] is True
 
 
-async def test_darwin_steering_binds_a_racing_correction_and_fences_old_writers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("archive", [False, True], ids=["close", "archive"])
+async def test_darwin_steering_binds_a_racing_correction_and_fences_old_writers(tmp_path, monkeypatch, archive):
     from llmcore.models import Message
 
     from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
@@ -249,9 +305,20 @@ async def test_darwin_steering_binds_a_racing_correction_and_fences_old_writers(
     assert original["context"][0].content == "Original task" and guided["context"][0].tokens is None
     assert [item["attempt_seq"] for item in steering_receipts(journal, workspace, writer.id)] == [2, 2]
     await model.finish(attempt, {"phase": "think", "outcome": "completed"})
-    await turn.complete({"response": "Result"})
+    if archive:
+        queued = uuid4().hex
+        queue_steering(journal, workspace, writer.id, queued, writer.tail, "Late correction.", editor_parent="editor")
+        await turn.abandon(turn.cursor)
+        assert steering_receipts(journal, workspace, writer.id)[-1]["state"] == "undelivered"
+    else:
+        await turn.complete({"response": "Result"})
     observer = HostService(journal, workspace, read_only=True)
     assert observer.call("turn.steer.status", {"turn_id": writer.id, "command_id": commands[1]})["state"] == "delivered"
+    direct = observer.call("session.transcript", {"turn_id": writer.id})["records"][-1]
+    conversation = observer.call("conversation.transcript", {"anchor_turn_id": writer.id, "include_darwin": True})
+    assert direct["kind"] == ("turn.archived" if archive else "turn.closed")
+    assert [entry["command_id"] for entry in direct["steering"]] == list(commands)
+    assert conversation["records"][-1]["steering"] == direct["steering"]
     with pytest.raises(HostError) as refused:
         observer.call("turn.steer", {"turn_id": writer.id, "at": writer.tail, "command_id": uuid4().hex, "text": "Late."})
     assert refused.value.error["code"] == "forbidden"

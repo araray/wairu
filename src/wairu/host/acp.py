@@ -913,9 +913,9 @@ class WairuAcp:
             page = await asyncio.to_thread(self.host.call, "conversation.transcript", args)
             for row in page["records"]:
                 turn, seq, kind = row["turn_id"], row["seq"], row["kind"]
+                for entry in row.get("steering", ()):
+                    await bridge.send_steering(turn, entry["command_id"], entry["text"])
                 if kind in ("turn.opened", "turn.closed", TOOL_TEXT_KIND):
-                    for entry in row.get("steering", ()):
-                        await bridge.send_steering(turn, entry["command_id"], entry["text"])
                     text = row["text"]
                     if len(text.encode()) < row["text_bytes"]:
                         text = await self._full_text(turn, seq, include_tool_text=kind == TOOL_TEXT_KIND)

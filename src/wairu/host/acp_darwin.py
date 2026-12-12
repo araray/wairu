@@ -210,14 +210,14 @@ class DarwinAcp(WairuAcp):
                 kind = row["kind"]
                 if editor and row["turn_id"] == anchor and kind in {"turn.closed", "turn.archived"}:
                     await bridge.replay_activity(turn, parked=True)
+                for entry in row.get("steering", ()):
+                    await bridge.send_steering(row["turn_id"], entry["command_id"], entry["text"])
                 if kind == "turn.archived" and row.get("engine") == self.engine:
                     await bridge.send_text("Darwin turn archived. Its recorded effects remain in the workspace.",
                                            message_id=f"{row['turn_id']}/{kind}")
                     continue
                 if kind not in {"turn.opened", "turn.closed"}:
                     continue
-                for entry in row.get("steering", ()):
-                    await bridge.send_steering(row["turn_id"], entry["command_id"], entry["text"])
                 text = row["text"]
                 if len(text.encode()) != row["text_bytes"]:
                     text = await self._full_text(row["turn_id"], row["seq"])

@@ -262,15 +262,15 @@ class TurnObserver:
         if kind == "recovery.blocked" and row.get("state") == "turn_cancelled":
             kind = "turn.cancelled"
         role, status = TranscriptRole.SYSTEM, TranscriptStatus.COMPLETE
+        for entry in row.get("steering", ()):
+            timestamp = int(datetime.fromisoformat(entry["timestamp"]).timestamp() * 1000)
+            model.append_block(TranscriptRole.USER, f"Steer · {entry['text']}", timestamp)
         if kind in ("turn.opened", "turn.closed", TOOL_TEXT_KIND):
             role = TranscriptRole.USER if kind == "turn.opened" else TranscriptRole.ASSISTANT
             if (row.get("tool_stop") or (row.get("response_validation") or {}).get("status") == "invalid_response"
                     or required_check_failed(row.get("required_check"))
                     or spec_completion_failed(row.get("spec_verification"))):
                 status = TranscriptStatus.FAILED
-            for entry in row.get("steering", ()):
-                timestamp = int(datetime.fromisoformat(entry["timestamp"]).timestamp() * 1000)
-                model.append_block(TranscriptRole.USER, f"Steer · {entry['text']}", timestamp)
             text = row["text"]
             if len(text.encode("utf-8")) < row["text_bytes"]:
                 text += f"\n[Preview · {row['text_bytes']} bytes · /text {position}]"

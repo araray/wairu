@@ -15,7 +15,7 @@ _TERMINAL = """
     SELECT 1 FROM events WHERE stream=? AND kind IN
     ('turn.closed','turn.cancelled','archive.requested','turn.archived') LIMIT 1
 """
-DELIVERED_STEERING_JOINS = """
+_STEERING_SETTLEMENT_JOINS = """
     JOIN events entered ON entered.stream=m.turn_id AND entered.seq=m.attempt_seq
          AND entered.kind='attempt.started' AND json_extract(entered.body,'$.step')=m.step
          AND EXISTS (SELECT 1 FROM json_each(entered.body,'$.steering') item
@@ -26,6 +26,8 @@ DELIVERED_STEERING_JOINS = """
         AND e.kind IN ('attempt.settled','attempt.reconciled') AND json_extract(e.body,'$.step')=m.step
         ORDER BY e.seq LIMIT 1
     )
+"""
+DELIVERED_STEERING_JOINS = _STEERING_SETTLEMENT_JOINS + """
     JOIN events closed ON closed.stream=m.turn_id AND closed.kind='turn.closed' AND settled.seq<closed.seq
 """
 
@@ -272,16 +274,19 @@ def describe_steering(receipt):
     }[receipt["state"]]
 
 
-def delivered_steering(db, workspace, turns):
-    """Return operator text whose original selection reached a settled model step."""
+def delivered_steering(db, workspace, turns, *, before_seq=None):
+    """Return verified operator text before the selected terminal event, defaulting to turn closure."""
     if not turns or not has_steering_inbox(db):
         return {}
+    joins, boundary, bindings = DELIVERED_STEERING_JOINS, "", (workspace, json.dumps(turns))
+    if before_seq is not None:
+        joins, boundary, bindings = _STEERING_SETTLEMENT_JOINS, "AND settled.seq<?", (*bindings, before_seq)
     rows = db.execute(f"""
         SELECT m.turn_id,m.command_id,m.text,settled.at AS timestamp
-        FROM coding_turn_steering m {DELIVERED_STEERING_JOINS}
-        WHERE m.workspace=? AND m.turn_id IN (SELECT value FROM json_each(?))
+        FROM coding_turn_steering m {joins}
+        WHERE m.workspace=? AND m.turn_id IN (SELECT value FROM json_each(?)) {boundary}
         ORDER BY m.turn_id,m.position
-    """, (workspace, json.dumps(turns)))
+    """, bindings)
     delivered = {}
     for row in rows:
         entry = dict(row)

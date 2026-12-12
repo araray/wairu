@@ -38,7 +38,7 @@ def install_darwin_steering_guard(db):
     """)
 
 
-def _delivered_at(db, row):
+def _delivered_at(db, row, *, before_seq=None):
     if row["attempt_seq"] is None:
         return None
     delivered = db.execute("""
@@ -48,8 +48,9 @@ def _delivered_at(db, row):
         JOIN json_each(settled.body,'$.darwin_model_attempts.recent') result
         WHERE admitted.stream=? AND admitted.seq>=? AND command.value=?
           AND json_extract(admitted.body,'$.darwin_steering_binding.attempt')=json_extract(result.value,'$.number')
-          AND json_extract(result.value,'$.outcome')='completed' ORDER BY settled.seq LIMIT 1
-    """, (row["turn_id"], row["attempt_seq"], row["command_id"])).fetchone()
+          AND json_extract(result.value,'$.outcome')='completed'
+          AND (? IS NULL OR settled.seq<?) ORDER BY settled.seq LIMIT 1
+    """, (row["turn_id"], row["attempt_seq"], row["command_id"], before_seq, before_seq)).fetchone()
     return delivered[0] if delivered else None
 
 
@@ -66,13 +67,13 @@ def review_darwin_steering(db, row):
     }
 
 
-def delivered_darwin_steering(db, workspace, turn):
+def delivered_darwin_steering(db, workspace, turn, *, before_seq=None):
     if not has_steering_inbox(db):
         return []
     return [{"command_id": row["command_id"], "text": row["text"], "timestamp": delivered_at}
             for row in db.execute("""
         SELECT * FROM coding_turn_steering WHERE workspace=? AND turn_id=? AND attempt_seq IS NOT NULL ORDER BY position
-    """, (workspace, turn)) if (delivered_at := _delivered_at(db, row)) is not None]
+    """, (workspace, turn)) if (delivered_at := _delivered_at(db, row, before_seq=before_seq)) is not None]
 
 
 class DarwinSteering:

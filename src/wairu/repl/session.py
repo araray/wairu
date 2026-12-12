@@ -2636,7 +2636,9 @@ class REPLSession:
                  if row.get("turn_id") == receipts.id and row.get("kind") == "tool_text"}
         self._transcript.extend(tool_text_row(row, receipts.id) for row in messages if row["seq"] not in known)
 
-    async def _record_delivered_steering(self, receipts: CodingReceipts | JournalWriter, *, darwin=False) -> None:
+    async def _record_delivered_steering(
+        self, receipts: CodingReceipts | JournalWriter, *, darwin=False, before_seq=None,
+    ) -> None:
         from wairu.repl.transcript import steering_row
         from wairu.sessions.turn_steering import delivered_steering
 
@@ -2645,8 +2647,8 @@ class REPLSession:
                 if darwin:
                     from wairu.sessions.darwin_steering import delivered_darwin_steering
 
-                    return delivered_darwin_steering(db, receipts.workspace, receipts.id)
-                return delivered_steering(db, receipts.workspace, [receipts.id]).get(receipts.id, ())
+                    return delivered_darwin_steering(db, receipts.workspace, receipts.id, before_seq=before_seq)
+                return delivered_steering(db, receipts.workspace, [receipts.id], before_seq=before_seq).get(receipts.id, ())
 
         try:
             messages = await asyncio.to_thread(read)
@@ -2679,6 +2681,8 @@ class REPLSession:
             show_cancelled()
         reviewed = receipts.archive_request["reviewed_at"] if receipts.archive_request else receipts.tail
         await complete_archive(receipts, reviewed, self._llmcore)
+        if receipts.steering_steps:
+            await self._record_delivered_steering(receipts, before_seq=receipts.tail)
         self._recorded_notice("Turn cancelled and archived. The conversation is ready for another prompt.")
 
     async def _execute_recorded_turn(

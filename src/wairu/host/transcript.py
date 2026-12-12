@@ -283,13 +283,14 @@ def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_to
             is_darwin = darwin or (turn is None and row["category"] == INTERACTIVE_DARWIN_RECORDING)
             if is_darwin:
                 record["engine"] = "darwin"
-            if record["kind"] == "turn.closed":
+            # A cancelled interactive turn remains provisional until its archive.
+            if record["kind"] in {"turn.closed", "turn.archived", "turn.cancelled"}:
                 if is_darwin:
                     from wairu.sessions.darwin_steering import delivered_darwin_steering
 
-                    steering = delivered_darwin_steering(db, workspace, turn_id)
+                    steering = delivered_darwin_steering(db, workspace, turn_id, before_seq=row["seq"])
                 else:
-                    steering = delivered_steering(db, workspace, [turn_id]).get(turn_id)
+                    steering = delivered_steering(db, workspace, [turn_id], before_seq=row["seq"]).get(turn_id)
                 if steering:
                     record["steering"] = steering
             size = len(json.dumps(record, separators=(",", ":"))) + 1
