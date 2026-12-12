@@ -3309,6 +3309,14 @@ async def test_owner_stops_one_selected_review_at_80_columns(tmp_path, monkeypat
         await mounted
 
 
+def _terminal_fixture_environment(env):
+    import os
+
+    checkout = str(Path(__file__).resolve().parents[2])
+    paths = [checkout, *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]
+    return {**env, "PYTHONPATH": os.pathsep.join(dict.fromkeys(paths))}
+
+
 def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), line_input=True, visible=False):
     """Typing on first focus must reach the composer and quitting must restore the PTY."""
     import os
@@ -3323,9 +3331,7 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
     termios = pytest.importorskip("termios")
 
     # Child sessions can import fixture modules even when their cwd is a sandbox.
-    checkout = str(Path(__file__).resolve().parents[2])
-    paths = [checkout, *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]
-    env = {**env, "PYTHONPATH": os.pathsep.join(dict.fromkeys(paths))}
+    env = _terminal_fixture_environment(env)
     master, slave = pty.openpty()
     process = None
     try:
@@ -3538,7 +3544,8 @@ def test_ctrl_c_in_the_external_editor_returns_to_the_original_draft(tmp_path, m
         "    raise SystemExit(130)\n"
     )
     env = {**os.environ, "TERM": "xterm-256color", "VISUAL": shlex.join([sys.executable, "-B", "-c", script])}
-    with Peer([sys.executable, str(Path(__file__).resolve())], env, tmp_path, 35, tmp_path / "terminal.log") as peer:
+    with Peer([sys.executable, str(Path(__file__).resolve())], _terminal_fixture_environment(env),
+              tmp_path, 35, tmp_path / "terminal.log") as peer:
         peer.terminal(b"Enter sends")
         peer.send(b"Original draft\x07")
         peer.terminal(b"Editor waiting")
