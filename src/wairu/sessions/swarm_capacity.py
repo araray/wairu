@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Set
 from sqlite3 import Connection
 
 ACCOUNT_SCOPE = ""  # A canonical workspace is never empty.
@@ -186,11 +187,14 @@ def capacity_limits(db: Connection, workspace: str, provider: str) -> list[tuple
     return [(row["workspace"], row["name"], row["max_active"]) for row in rows]
 
 
-def capacity_blockers(db: Connection, scope: str, group: str, limit: int, seq: int, now: float) -> set[tuple[str, str]]:
+def capacity_blockers(
+    db: Connection, scope: str, group: str, limit: int, seq: int, now: float,
+    *, planned: Set[int] = frozenset(),
+) -> set[tuple[str, str]]:
     # A queued request competes only when its route and its other applicable quota have room.
     workspace_join = "AND s.workspace=m.workspace" if scope else ""
     contenders = db.execute(
-        f"""SELECT s.workspace,s.batch,s.state FROM swarm_capacity_instances m
+        f"""SELECT s.workspace,s.batch,s.state,s.seq FROM swarm_capacity_instances m
         JOIN swarm_slots s ON s.provider=m.provider {workspace_join}
         JOIN swarm_routes r ON r.workspace=s.workspace AND r.provider=s.provider AND r.model=s.model
         WHERE m.workspace=? AND m.name=? AND (s.state='active' OR s.state='queued') AND (
@@ -220,6 +224,6 @@ def capacity_blockers(db: Connection, scope: str, group: str, limit: int, seq: i
         )""",
         (scope, group, seq, now, now),
     ).fetchall()
-    if any(row["state"] == "queued" for row in contenders) or len(contenders) >= limit:
+    if len(contenders) >= limit or any(row["state"] == "queued" and row["seq"] not in planned for row in contenders):
         return {(row["workspace"], row["batch"]) for row in contenders}
     return set()

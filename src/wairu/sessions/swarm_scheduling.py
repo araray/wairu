@@ -8,10 +8,11 @@ import logging
 import random
 import time
 import uuid
+from collections.abc import Set
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field, replace
-from sqlite3 import Connection, Error as SQLiteError, OperationalError
+from sqlite3 import Connection, Error as SQLiteError, OperationalError, Row
 from threading import Lock
 from typing import Callable
 from weakref import WeakValueDictionary
@@ -335,9 +336,17 @@ class RouteScheduler:
 
     def _poll_group(self, requests: list[_Admission]) -> list[float | None | Exception]:
         self.reconcile_releases()
-        outcomes: list[float | None | Exception] = []
+        outcomes: list[float | None | Exception] = [None] * len(requests)
         with self.journal.transaction(write=True) as db:
-            for request in requests:
+            ordered = list(enumerate(requests))
+            if len(ordered) > 1:
+                queued = dict(db.execute("""
+                    SELECT id,seq FROM swarm_slots WHERE workspace=? AND state='queued'
+                    AND id IN (SELECT value FROM json_each(?))
+                """, (self.workspace, json.dumps([request.token for request in requests]))))
+                # A previously enrolled ticket keeps its SQLite queue position.
+                ordered.sort(key=lambda item: queued.get(item[1].token, float("inf")))
+            for index, request in ordered:
                 db.execute("SAVEPOINT route_admission")
                 try:
                     outcome = request.context.run(
@@ -349,7 +358,7 @@ class RouteScheduler:
                     db.execute("ROLLBACK TO route_admission")
                     outcome = exc
                 db.execute("RELEASE route_admission")
-                outcomes.append(outcome)
+                outcomes[index] = outcome
         return outcomes
 
     def defer_release(self, token: str, state: str, hint: float | None, *, share_cooldown: bool) -> None:
@@ -528,23 +537,23 @@ class RouteScheduler:
             except CoordinatorBusy:
                 continue
 
-    def _capacity_blockers(self, db, key, seq, route_capacity, limits, now):
+    def _capacity_blockers(self, db, key, seq, route_capacity, limits, now, *, planned: Set[int] = frozenset()):
         rows = db.execute(
-            """SELECT batch,state FROM swarm_slots
+            """SELECT batch,state,seq FROM swarm_slots
             WHERE workspace=? AND provider=? AND model=? AND
                 (state='active' OR (state='queued' AND seq<?))""",
             (*key, seq),
         ).fetchall()
-        if len(rows) >= route_capacity or any(row["state"] == "queued" for row in rows):
+        if len(rows) >= route_capacity or any(row["state"] == "queued" and row["seq"] not in planned for row in rows):
             return {(key[0], row["batch"]) for row in rows}
         for limit in limits:
-            if blockers := capacity_blockers(db, *limit, seq, now):
+            if blockers := capacity_blockers(db, *limit, seq, now, planned=planned):
                 return blockers
         return set()
 
     def waits_on_capacity(self, token, owner, provider, model) -> bool:
         """Keep an enrolled ticket waiting during a capacity block or transient read contention."""
-        [outcome] = self._check_wait_group([_WaitCheck(token, owner, provider, model, copy_context())])
+        [(_, outcome)] = self._check_wait_group([_WaitCheck(token, owner, provider, model, copy_context())])
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
@@ -570,8 +579,9 @@ class RouteScheduler:
                 try:
                     outcomes = await asyncio.to_thread(self._check_wait_group, [check for check, _ in pending])
                 except Exception as exc:
-                    outcomes = [exc] * len(pending)
-                for (_, future), outcome in zip(pending, outcomes, strict=True):
+                    outcomes = [(index, exc) for index in range(len(pending))]
+                for index, outcome in outcomes:
+                    _, future = pending[index]
                     if future.done():
                         continue
                     if isinstance(outcome, Exception):
@@ -584,48 +594,56 @@ class RouteScheduler:
             self._wait_checks.clear()
             self._wait_drain = None
 
-    def _check_wait_group(self, checks: list[_WaitCheck]) -> list[bool | Exception]:
+    def _check_wait_group(self, checks: list[_WaitCheck]) -> list[tuple[int, bool | Exception]]:
         now = self.clock()
         deadlines = [check.owner.deadline for check in checks if check.owner.deadline > now]
         if not deadlines:
-            return [False] * len(checks)
+            return [(index, False) for index in range(len(checks))]
         with self._release_lock:
             if self._pending_releases:
-                return [False] * len(checks)
+                return [(index, False) for index in range(len(checks))]
         try:
             with self.journal.transaction(timeout=min(POLL_SECONDS, min(deadlines) - now)) as db:
                 db.execute("BEGIN")
-                blockers_by_check = [self._wait_blockers_in(db, check) for check in checks]
+                tickets = [(index, self._wait_ticket(db, check)) for index, check in enumerate(checks)]
+                tickets.sort(key=lambda item: item[1]["seq"] if item[1] is not None else float("inf"))
+                # Earlier candidates in this snapshot still consume capacity in later checks.
+                planned: set[int] | None = set() if len(checks) > 1 and self.admission_batch_size > 1 else None
+                blockers_by_check = [
+                    (index, self._wait_blockers_in(db, checks[index], ticket, planned)) for index, ticket in tickets
+                ]
         except OperationalError as exc:
             if not _is_contention(exc):
                 raise
             now = self.clock()
-            return [now < check.owner.deadline for check in checks]
+            return [(index, now < check.owner.deadline) for index, check in enumerate(checks)]
         # Probe foreign leases only after releasing the read snapshot.
         leases: dict[tuple[str, str], bool | Exception] = {}
         return [
-            self._still_waiting(check, blockers, leases)
-            for check, blockers in zip(checks, blockers_by_check, strict=True)
+            (index, self._still_waiting(checks[index], blockers, leases)) for index, blockers in blockers_by_check
         ]
 
-    def _wait_blockers_in(self, db: Connection, check: _WaitCheck) -> set[tuple[str, str]] | None | Exception:
-        """An empty blocker set proves a cooldown. None requires a write-path recheck."""
-        owner = check.owner
-        now = self.clock()
-        if now >= owner.deadline:
-            return None
+    def _wait_ticket(self, db: Connection, check: _WaitCheck) -> Row | None:
         key = (self.workspace, check.provider, check.model)
-        ticket = db.execute(
+        return db.execute(
             """SELECT t.seq,r.capacity,r.blocked_until
             FROM swarm_slots t JOIN swarm_routes r USING(workspace,provider,model)
             WHERE t.id=? AND t.workspace=? AND t.provider=? AND t.model=?
             AND t.batch=? AND t.generation=? AND t.state='queued'
             AND NOT EXISTS (SELECT 1 FROM swarm_member_stops
             WHERE batch=t.batch AND member=t.member AND generation<=t.generation)""",
-            (check.token, *key, owner.batch, owner.generation),
+            (check.token, *key, check.owner.batch, check.owner.generation),
         ).fetchone()
-        if ticket is None or dispatch_hold_in(db, owner.batch) is not None:
+
+    def _wait_blockers_in(
+        self, db: Connection, check: _WaitCheck, ticket: Row | None, planned: set[int] | None,
+    ) -> set[tuple[str, str]] | None | Exception:
+        """An empty set proves cooldown. None asks the writer to check admission."""
+        owner = check.owner
+        now = self.clock()
+        if ticket is None or now >= owner.deadline or dispatch_hold_in(db, owner.batch) is not None:
             return None
+        key = (self.workspace, check.provider, check.model)
         limits = capacity_limits(db, self.workspace, check.provider)
         if owner.shared_only and not limits and _configured_route_ceiling(db, key) is None:
             return None
@@ -633,8 +651,12 @@ class RouteScheduler:
         if blocked_until >= owner.deadline:
             return None
         cooling = blocked_until > now
-        blockers = set() if cooling else self._capacity_blockers(db, key, ticket["seq"], ticket["capacity"], limits, now)
+        blockers = set() if cooling else self._capacity_blockers(
+            db, key, ticket["seq"], ticket["capacity"], limits, now, planned=planned or frozenset(),
+        )
         if not cooling and not blockers:
+            if planned is not None:
+                planned.add(ticket["seq"])
             return None
         if owner.check_waiting is not None:
             try:

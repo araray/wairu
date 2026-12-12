@@ -341,6 +341,66 @@ async def test_read_snapshot_preserves_fifo_and_keeps_foreign_lease_recovery(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["route", "account"])
+async def test_grouped_wait_hints_fill_the_available_fifo_prefix(tmp_path, scope):
+    journal = SessionJournal(tmp_path)
+    holder = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    workspace = "other" if scope == "account" else "repo"
+    scheduler = RouteScheduler(journal, workspace, clock=lambda: 1000, admission_batch_size=8, wait_batch_size=8)
+    first = JournalWriter(journal, "repo", "parent", "swarm")
+    second = JournalWriter(journal, workspace, "parent", "swarm")
+    primary = ("primary", "model")
+    route = ("alternate", "other-model") if scope == "account" else primary
+    holder.set_route_limit(*primary, 6)
+    scheduler.set_route_limit(*route, 6)
+    if scope == "account":
+        holder.set_capacity("shared", 6, [primary[0], route[0]], account=True)
+
+    with first.claim(), second.claim():
+        holder.start_generation(first.id, 1)
+        scheduler.start_generation(second.id, 1)
+        for member in range(1, 7):
+            assert holder.poll(f"held-{member}", holder.bind(first.id, 1, member, 1200), *primary) == 0
+        owners = [scheduler.bind(second.id, 1, member, 1200) for member in range(1, 9)]
+        requests = []
+        for owner in owners:
+            member_route = route if scope == "route" else (route[0], f"model-{owner.member}")
+            request = (str(owner.member), owner, *member_route)
+            requests.append(request)
+            assert scheduler.poll(*request) > 0
+        for member in range(1, 4):
+            holder.finish(f"held-{member}", "completed")
+
+        # A preceding ticket outside the current read group keeps its place.
+        assert all(await asyncio.gather(*(
+            scheduler.check_capacity_wait(*request) for request in requests[1:]
+        )))
+        assert await asyncio.gather(*(
+            scheduler.check_capacity_wait(*request) for request in reversed(requests)
+        )) == [True] * 5 + [False] * 3
+
+        def refuse_admission(db):
+            raise StopBeforeDispatch
+
+        token, owner, *first_route = requests[0]
+        delayed, rejected = await asyncio.gather(
+            scheduler.admit(*requests[1]),
+            scheduler.admit(token, replace(owner, check_admission=refuse_admission), *first_route),
+            return_exceptions=True,
+        )
+        assert delayed == POLL_SECONDS and isinstance(rejected, StopBeforeDispatch)
+        assert await asyncio.gather(*(
+            scheduler.admit(*request) for request in reversed(requests[:3])
+        )) == [0, 0, 0]
+
+        with journal.transaction() as db:
+            active = db.execute("SELECT member FROM swarm_slots WHERE batch=? AND state='active' ORDER BY seq",
+                                (second.id,)).fetchall()
+            assert [row["member"] for row in active] == [1, 2, 3]
+            assert db.execute("SELECT COUNT(*) FROM swarm_slots WHERE state='active'").fetchone()[0] == 6
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("wait_batch_size", [1, 4])
 @pytest.mark.parametrize("source", ["snapshot", "lease"])
 async def test_waiters_defer_on_read_contention(tmp_path, monkeypatch, wait_batch_size, source):
