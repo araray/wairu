@@ -318,6 +318,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
         blockers.append("tower")
     parent_turn = None
     headless_parent = False
+    darwin = None
     if submission == "operator":
         operation = "wairu swarm resume"
     else:
@@ -325,22 +326,41 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
         operation = f"/swarm {local}" if local else None
         if local == "recover":
             from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive
+            from wairu.sessions.darwin_recording import DARWIN_RECORDING, find_darwin_recording
             from wairu.sessions.swarm_parent import coding_swarm_effects
 
             opening, *_ = journal.events(workspace, "swarm", batch, limit=1)
-            parent_turn = opening["body"]["parent_effect"]["turn"]
-            parents = journal.events(workspace, "coding", parent_turn, limit=1)
-            parent = parents[0]["body"] if parents else {}
-            headless_parent = not parent.get("parent_session") and bool(parent.get("swarm_scope"))
-            if headless_parent:
-                operation = f"wairu-next --resume-turn {parent_turn} --swarm-retry"
+            parent_effect = opening["body"]["parent_effect"]
+            parent_turn = parent_effect["turn"]
+            if "darwin_invocation" in parent_effect:
+                darwin = find_darwin_recording(parent_turn, include_interactive=True, journal=journal, workspace=workspace)
+            if darwin is not None:
+                headless_parent = darwin.writer.category == DARWIN_RECORDING
+                if headless_parent:
+                    operation = f"wairu-next --resume-turn {parent_turn} --swarm-retry"
                 if "parent_settled" not in blockers:
-                    receipts = CodingReceipts(journal, workspace, parent_turn)
-                    receipts.load()
-                    if receipts.closed or not any(effect["batch"] == batch for effect in coding_swarm_effects(receipts, pending=True)):
+                    darwin.load()
+                    effect = darwin.extra.get("darwin_effect") or {}
+                    if (not darwin.pending or effect.get("state") not in {"started", "unknown"}
+                            or effect.get("swarm") != parent_effect):
                         blockers.append("parent_inactive")
-            elif "parent_settled" not in blockers and pending_interactive(journal, workspace, owner) != parent_turn:
+            elif "darwin_invocation" in parent_effect:
                 blockers.append("parent_inactive")
+            else:
+                parents = journal.events(workspace, "coding", parent_turn, limit=1)
+                parent = parents[0]["body"] if parents else {}
+                headless_parent = not parent.get("parent_session") and bool(parent.get("swarm_scope"))
+                if headless_parent:
+                    operation = f"wairu-next --resume-turn {parent_turn} --swarm-retry"
+                    if "parent_settled" not in blockers:
+                        receipts = CodingReceipts(journal, workspace, parent_turn)
+                        receipts.load()
+                        if receipts.closed or not any(
+                            effect["batch"] == batch for effect in coding_swarm_effects(receipts, pending=True)
+                        ):
+                            blockers.append("parent_inactive")
+                elif "parent_settled" not in blockers and pending_interactive(journal, workspace, owner) != parent_turn:
+                    blockers.append("parent_inactive")
     if operation is None and not any(code in blockers for code in {"tower", "delegated", "workflow", "goal"}):
         blockers.append("owner_unavailable")
     choices, alternate_drafts, withdrawals = [], [], []
@@ -418,7 +438,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
             command = command_for(ordinals, fresh, unknown)
             choices.insert(0, {"action": "mixed", "members": ordinals, "restart_members": fresh,
                                "retry_unknown": unknown, "command": command})
-        if parent_turn and not selected and roster.get("owner_recovery"):
+        if parent_turn and darwin is None and not selected and roster.get("owner_recovery"):
             admitted = [worker["ordinal"] for worker in workers if worker["generation"] == generation
                         and worker["state"] in {"queued", "started"} and worker["action"]]
             if admitted:

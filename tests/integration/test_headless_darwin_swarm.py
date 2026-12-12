@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import sys
 import uuid
 from threading import Event
@@ -140,7 +141,13 @@ main()
                 profile.write_bytes(original_profile)
             resume.extend(("--swarm-retry", batch))
         if boundary == "partial":
-            resume.extend(("--swarm-retry", f"{batch} --generation 1"))
+            report = json.loads(run("swarm", "recovery", batch).stdout)
+            assert report["parent_turn"] == turn and report["parent_surface"] == "headless"
+            [choice] = [row for row in report["choices"] if row["action"] == "resume" and not row["retry_unknown"]]
+            assert choice["members"] == [2]
+            reviewed = shlex.split(choice["command"])
+            assert reviewed[1:3] == ["--resume-turn", turn]
+            resume.extend(reviewed[3:])
         output = run(*resume)
         assert output.returncode == 0 and not provider.failures, (output.stdout, output.stderr, provider.failures)
         final = json.loads(output.stdout)
