@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from email.parser import BytesParser
@@ -27,6 +28,10 @@ INSTALL_LOCK = ".wairu-install.lock"
 UNICODE_SOURCE = {
     "requirement": "unicodedataplus==15.1.0",
     "sha256": "df075018c0d901eac0153e54401ec4d72d44c2fec3543aae73ab203627307b04",
+}
+UNICODE_WINDOWS_WHEEL = {
+    "requirement": UNICODE_SOURCE["requirement"],
+    "sha256": "43d87b6eb830a66e300e49769039e87ce11a83ec9aea651dd00ebca009bbe553",
 }
 
 
@@ -173,6 +178,13 @@ def _qualify(destination: Path, manifest: dict, clean: Path) -> dict:
         "XDG_CACHE_HOME": str(clean / "cache"),
         "XDG_STATE_HOME": str(clean / "state"),
     }
+    if os.name == "nt":
+        # Windows needs SystemRoot for loading system DLLs in a child
+        # process with a replaced environment.
+        if system_root := os.environ.get("SystemRoot"):
+            probe_env["SystemRoot"] = system_root
+            probe_env["PATH"] = str(Path(system_root) / "System32")
+        probe_env.update(TMP=str(clean), APPDATA=str(clean / "config"), LOCALAPPDATA=str(clean / "data"))
     report = subprocess.run(
         [target, "-I", "-m", "wairu.preview_check"],
         cwd=clean,
@@ -536,7 +548,11 @@ def _source_tree(repository: Path, source: Source, output: Path) -> str:
     archive = output.with_suffix(".tar")
     _run(["git", "-C", repository, "archive", "--format=tar", "--output", archive, tree])
     output.mkdir()
-    _run(["tar", "-xf", archive, "-C", output])
+    if os.name == "nt" and hasattr(tarfile, "data_filter"):
+        with tarfile.open(archive) as sources:
+            sources.extractall(output, filter="data")
+    else:
+        _run(["tar", "-xf", archive, "-C", output])
     archive.unlink()
     return revision
 
@@ -553,10 +569,16 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
         _uv("venv", "--seed", "--no-python-downloads", "--python", python, resolver, cwd=scratch)
         interpreter = _python(resolver)
         runtime = _interpreter(interpreter)
-        # AVUI uses a fixed Unicode data release whose wheels do not cover this ABI.
+        # Use the pinned Windows binary when available. Other runtimes can
+        # build AVUI's fixed Unicode data release from the pinned source.
+        windows_wheel = (
+            runtime["implementation"] == "CPython" and runtime["minor"] == [3, 11]
+            and runtime["platform"] == "win-amd64"
+        )
+        unicode_package = UNICODE_WINDOWS_WHEEL if windows_wheel else UNICODE_SOURCE
         unicode_lock = scratch / "unicode-source.txt"
         unicode_lock.write_text(
-            f"{UNICODE_SOURCE['requirement']} --hash=sha256:{UNICODE_SOURCE['sha256']}\n",
+            f"{unicode_package['requirement']} --hash=sha256:{unicode_package['sha256']}\n",
             encoding="utf-8",
         )
         _run(
@@ -569,7 +591,7 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
                 "wheel",
                 "--no-deps",
                 "--require-hashes",
-                "--no-binary",
+                "--only-binary" if windows_wheel else "--no-binary",
                 "unicodedataplus",
                 "--wheel-dir",
                 wheels,
@@ -624,7 +646,7 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
             "schema": SCHEMA,
             "interpreter": runtime,
             "sources": projects,
-            "source_distributions": [UNICODE_SOURCE],
+            "source_distributions": [] if windows_wheel else [UNICODE_SOURCE],
             "wheels": locked,
         }
         (bundle / "manifest.json").write_text(
