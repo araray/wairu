@@ -593,6 +593,13 @@ def test_recorded_darwin_requires_explicit_continuation_after_unconfirmed_send(t
             release.set()
         refused = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "jsonl")
         assert refused.returncode == 1 and "--retry-provider-at 1" in refused.stderr
+        recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+        assert recovery.returncode == 0, recovery.stderr
+        offer = json.loads(recovery.stdout)
+        assert offer["pending_provider_at"] == 1 and offer["coordinator_active"] is False
+        assert offer["recovery"]["kind"] == "retry_provider"
+        assert offer["recovery"]["command"] == ["wairu", "--config", str(profile), "--resume-turn", turn,
+                                               "--retry-provider-at", "1"]
         assert len(provider.requests) == 1
         timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn)
         assert timeline.returncode == 0, timeline.stdout + timeline.stderr
@@ -634,6 +641,12 @@ def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_pa
         assert ledger.read_text() == "started\n" and len(provider.requests) == before
         inspected = invoke(workspace, env, profile, "turn", "show", turn)
         assert json.loads(inspected.stdout)["pending_verifier"] is True
+        recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+        assert recovery.returncode == 0, recovery.stderr
+        offer = json.loads(recovery.stdout)["recovery"]
+        assert offer["kind"] == "inspect" and "verifier has an unknown outcome" in offer["detail"]
+        assert offer["command"][-5:] == [str(profile), "turn", "show", turn, "--events"]
+        assert ledger.read_text() == "started\n" and len(provider.requests) == before
 
 
 def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_path):
@@ -673,6 +686,11 @@ def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_
         assert not provider.failures
 
     profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+    recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+    assert recovery.returncode == 0, recovery.stderr
+    offer = json.loads(recovery.stdout)
+    assert offer["state"] == "open" and offer["required_check"]["status"] == "passed"
+    assert offer["recovery"]["kind"] == "replay" and "A settled answer" not in recovery.stdout
     recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
     assert recovered.returncode == 0, recovered.stdout + recovered.stderr
     payload = json.loads(recovered.stdout)
@@ -681,7 +699,8 @@ def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_
     assert payload["usage"]["model_attempts"] == len(provider.requests)
     assert payload["native_effects"] == []
     status = invoke(workspace, env, profile, "turn", "show", turn)
-    assert json.loads(status.stdout)["state"] == "completed"
+    finished = json.loads(status.stdout)
+    assert finished["state"] == "completed" and finished["through_seq"] == offer["through_seq"] + 1
     assert ledger.read_text() == "verified\n"
 
 
@@ -855,6 +874,10 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
         before = invoke(workspace, env, profile, "turn", "show", turn)
         assert before.returncode == 0, before.stderr
         status = json.loads(before.stdout)
+        recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+        assert recovery.returncode == 0, recovery.stderr
+        inspection = json.loads(recovery.stdout)
+        assert inspection["through_seq"] == status["through_seq"] and len(provider.requests) == 2
         if not confirmed:
             assert status["effect"]["state"] == "started"
             assert "pending_shell_observation" not in status and "last_shell_exit" not in status
@@ -864,6 +887,8 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
             assert finished.is_file()
             effect, cursor = status["effect"]["id"], status["through_seq"]
             resolve = ("turn", "resolve-shell", turn, effect)
+            assert inspection["recovery"]["kind"] == "resolve_shell"
+            assert inspection["recovery"]["command"][-8:] == [*resolve, "--at", str(cursor), "--result", "RESULT.json"]
             evidence = "Owner found the child marker but could not confirm its exit."
             if observed:
                 result = tmp_path / "observed-exit.json"
@@ -928,6 +953,8 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
             guidance = asyncio.run(effects.restore(recording.extra))
             assert (f"operator observed exit {exit_code}" if observed else "outcome unknown, marked by operator") in guidance
             return
+        assert inspection["recovery"]["kind"] == "resume"
+        assert inspection["recovery"]["command"][-2:] == ["--resume-turn", turn]
         assert status["last_shell_exit"]["exit_code"] == exit_code
         assert status["pending_shell_observation"] == status["last_shell_exit"]["effect"]
         assert marker not in before.stdout and private not in before.stdout
@@ -1076,6 +1103,10 @@ main()
         if boundary in {"due", "private"}:
             assert status["due_local_post_tool_hook"]["has_saved_input"] is (boundary == "due")
         if boundary in {"started", "private"}:
+            recovery = run("turn", "recovery", turn)
+            assert recovery.returncode == 0, recovery.stderr
+            assert f"turn skip-hook {turn} --at {sequence}" in recovery.stdout
+            assert len(provider.requests) == calls
             refused = resume()
             assert refused.returncode != 0 and f"turn skip-hook {turn} --at {sequence}" in refused.stderr
             assert len(provider.requests) == calls
@@ -1089,6 +1120,10 @@ main()
         if boundary == "due":
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
             with JournalWriter(journal, str(workspace), "", DARWIN_RECORDING, turn).claim():
+                recovery = run("turn", "recovery", turn, "--json")
+                assert recovery.returncode == 0, recovery.stderr
+                offer = json.loads(recovery.stdout)
+                assert offer["coordinator_active"] is True and offer["recovery"]["kind"] == "watch"
                 blocked = run("turn", "skip-hook", turn, "--at", sequence)
                 assert blocked.returncode != 0 and "coordinator owns" in blocked.stderr
             profile.write_text(original_profile + "timeout = 6\n")

@@ -308,9 +308,10 @@ def turn_diff(
 
 
 @app.command("recovery")
-def turn_recovery(turn_id: str, json_output: bool = typer.Option(False, "--json")) -> None:
+def turn_recovery(ctx: typer.Context, turn_id: str, json_output: bool = typer.Option(False, "--json")) -> None:
     """Inspect the next recorded boundary, incomplete work, and spending holds."""
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
+    from wairu.sessions.darwin_recovery import format_headless_darwin_recovery, inspect_headless_darwin_recovery
     from wairu.sessions.darwin_retry import format_darwin_provider_retry, inspect_darwin_provider_retry
     from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recovery
 
@@ -320,6 +321,9 @@ def turn_recovery(turn_id: str, json_output: bool = typer.Option(False, "--json"
         if darwin and darwin.writer.category == INTERACTIVE_DARWIN_RECORDING:
             snapshot = inspect_darwin_provider_retry(journal, workspace, turn)
             detail = format_darwin_provider_retry(snapshot, can_authorize=True, surface="cli")
+        elif darwin:
+            snapshot = inspect_headless_darwin_recovery(darwin, config_path=(ctx.obj or {}).get("config_path"))
+            detail = format_headless_darwin_recovery(snapshot) if not json_output else ""
         else:
             snapshot = read_turn_recovery(journal, workspace, turn)
             detail = format_turn_recovery(snapshot, surface="cli", can_authorize=True) if not json_output else ""

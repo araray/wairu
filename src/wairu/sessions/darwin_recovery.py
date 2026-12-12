@@ -1,0 +1,85 @@
+"""Inspect a recorded headless Darwin turn from its durable receipts."""
+
+import os
+import shlex
+import subprocess
+import time
+
+from wairu.sessions.required_check import required_check_summary
+
+
+def inspect_headless_darwin_recovery(recording, *, config_path=None):
+    recording.load()
+    snapshot = recording.status()
+    snapshot["coordinator_active"] = recording.writer.claimed()
+    kind, detail, command = _next_boundary(recording, snapshot)
+    if config_path is not None:
+        command = [command[0], "--config", str(config_path), *command[1:]]
+    if kind in {"resume", "retry_provider"} and recording.opening.get("isolated_key"):
+        command = [*command, "--key-from-dotenv", "KEY_FILE", "KEY_VARIABLE"]
+        snapshot["requires_dotenv_key"] = True
+    snapshot["recovery"] = {"kind": kind, "detail": detail, "command": command}
+    return snapshot
+
+
+def _next_boundary(recording, snapshot):
+    ident = snapshot["turn_id"]
+    cursor = str(snapshot["through_seq"])
+    resume = ["wairu", "--resume-turn", ident]
+    inspect = ["wairu", "turn", "show", ident, "--events"]
+    if snapshot["coordinator_active"] and recording.pending:
+        return "watch", "The turn coordinator is active.", ["wairu", "turn", "watch", ident]
+    if recording.completed is not None or recording.recover_completion() is not None:
+        return "replay", "The saved answer can be reopened offline.", resume
+
+    try:
+        recording.check_resume_boundary()
+    except ValueError as exc:
+        if snapshot.get("skippable_post_tool_hook") and not snapshot["pending_verifier"]:
+            command = ["wairu", "turn", "skip-hook", ident, "--at", cursor]
+            return "review_hook", "Review the post-tool hook before skipping it.", command
+        return "inspect", str(exc), inspect
+
+    if effect := snapshot.get("resolvable_shell"):
+        command = ["wairu", "turn", "resolve-shell", ident, effect, "--at", cursor, "--result", "RESULT.json"]
+        return "resolve_shell", "The reviewed shell command has no confirmed exit.", command
+
+    if (deadline := recording.opening.get("deadline")) is not None and deadline <= time.time():
+        return "inspect", "The recorded cycle deadline has elapsed. Review the saved work.", inspect
+
+    if (attempt := snapshot["pending_provider_at"]) is not None:
+        limit = recording.opening.get("darwin_config", {}).get("headless_max_model_attempts")
+        if limit is not None and len(recording.attempts) >= limit:
+            return "inspect", "The recorded model-attempt limit is exhausted. Review the unconfirmed request.", inspect
+        command = [*resume, "--retry-provider-at", str(attempt)]
+        return "retry_provider", f"Model attempt {attempt} is unconfirmed and may have incurred charges.", command
+
+    effect = recording.extra.get("darwin_effect") or {}
+    if effect.get("state") in {"started", "unknown"}:
+        if effect.get("file_edit"):
+            return "resume", "Resume checks the approved file image before continuing.", resume
+        return "inspect", f"The outcome of {effect['tool']} is unknown. Inspect the saved invocation.", inspect
+
+    if snapshot.get("pending_shell_observation"):
+        return "resume", "Resume uses the saved shell observation in its original iteration.", resume
+    if snapshot.get("due_local_post_tool_hook"):
+        return "resume", "Resume runs the recorded unstarted post-tool hook first.", resume
+    return "resume", "Continue from the recorded checkpoint.", resume
+
+
+def format_headless_darwin_recovery(snapshot):
+    recovery = snapshot["recovery"]
+    lines = [
+        f"Darwin turn {snapshot['turn_id']} · {snapshot['state']} · journal #{snapshot['through_seq']}",
+        f"Model {snapshot['provider']}:{snapshot['model']}",
+        recovery["detail"],
+    ]
+    if check := snapshot["required_check"]:
+        lines.append(f"Required shell check · {required_check_summary(check)}")
+    command = recovery["command"]
+    lines.append(subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command))
+    if recovery["kind"] == "resolve_shell":
+        lines.append('Use --unknown "REASON" in place of the result file when the exit is uncertain.')
+    if snapshot.get("requires_dotenv_key"):
+        lines.append("Use the original dotenv file and variable for KEY_FILE and KEY_VARIABLE.")
+    return "\n".join(lines)

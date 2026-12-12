@@ -1224,9 +1224,9 @@ and `wairu turn show`.
 Use `--unknown "REASON"` in place of `--result FILE.json` to record an
 unverified exit. In chat, use `/resolve-shell TURN EFFECT CURSOR --unknown "REASON"`.
 
-For a recorded headless Darwin turn, use `wairu turn show TURN` to get
-`resolvable_shell` and `through_seq`. Pass that invocation ID as `EFFECT`
-and that sequence as `CURSOR`. Resume with `wairu --resume-turn TURN`.
+For a recorded headless Darwin turn, `wairu turn recovery TURN` prints the
+same command with the saved invocation ID as `EFFECT` and the reviewed
+sequence as `CURSOR`. Resume with `wairu --resume-turn TURN`.
 Darwin delivers the observation to the original tool call and labels it
 as operator evidence. The interrupted command and its post-tool hook
 are skipped, and any separate required check retains its own policy.
@@ -13776,14 +13776,16 @@ Use `wairu turn show TURN_ID` to check the saved state. Launch with
 ```sh
 wairu --engine darwin --record-turn -p "Fix and verify this change" \
   --allowed-tools patch_file,run_command --require-check "python -m pytest -q"
-wairu turn show TURN_ID
+wairu turn recovery TURN_ID
 wairu --resume-turn TURN_ID --output-format jsonl
 ```
 
 Resume uses the original task, route, approval policy and saved limits. A
 settled edit can supply recovery context and is protected from an identical
-tool invocation. If a provider attempt has no confirmed outcome, the error
-identifies the attempt number to pass with `--retry-provider-at`. Wairu saves
+tool invocation. `turn recovery` reads the journal and prints the next
+available action. Use `--json` for the action kind and argument list. If a
+provider attempt has no confirmed outcome, its action uses the attempt
+number with `--retry-provider-at`. Wairu saves
 the verifier verdict when the native shell reports its exit. You can reopen
 a saved terminal answer and verdict offline even if the original process
 stopped before printing them. If the process stops before the verifier's
