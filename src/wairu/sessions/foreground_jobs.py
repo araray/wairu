@@ -10,14 +10,27 @@ from contextlib import suppress
 from contextvars import ContextVar
 from uuid import NAMESPACE_URL, uuid5
 
+from wairu.sessions.journal import drain_write
 from wairu.sessions.local_process import last_output_lines, shell_command_argv
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, RETAIN_BYTES, STREAMS, JobError, ProcessJobs
+from wairu.sessions.process_jobs import (
+    ACTIVE_JOB_STATES, PAGE_BYTES, RETAIN_BYTES, STREAMS, JobError, JobNotFound, ProcessJobs,
+)
 from wairu.sessions.required_check import ShellTestPolicy
 from wairu.sessions.tool_artifacts import (
     RETENTION_SECONDS, WorkspaceOutputQuota, publish_snapshot, recover_snapshot, shell_snapshot_record,
 )
 
 FOREGROUND_EXIT_STATES = frozenset({"exited", "timed_out"})
+_POLL_INTERVAL = 0.1
+
+
+async def stop_foreground_job(jobs, job_id, turn_id) -> None:
+    """Stop the still-attached job and wait for the supervisor's outcome."""
+    with suppress(JobNotFound):
+        state = await asyncio.to_thread(jobs.stop, job_id, foreground_turn=turn_id)
+        while state["attachment"] == "foreground" and state["state"] in ACTIVE_JOB_STATES:
+            await asyncio.sleep(_POLL_INTERVAL)
+            state = await asyncio.to_thread(jobs.foreground, job_id, turn_id)
 
 
 def foreground_output_id(job_id, stream):
@@ -76,13 +89,15 @@ class ForegroundCommand:
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
-            await asyncio.gather(worker, return_exceptions=True)
+            await drain_write(asyncio.gather(worker, return_exceptions=True))
             await self.cancel()
             raise
 
     async def cancel(self):
         with suppress(JobError, OSError, sqlite3.Error):
-            await asyncio.to_thread(self.jobs.stop, self.job_id, foreground_turn=self.turn_id)
+            _, interrupted = await drain_write(stop_foreground_job(self.jobs, self.job_id, self.turn_id))
+            if interrupted is not None:
+                raise interrupted
 
     def inspect(self):
         return self.jobs.foreground(self.job_id, self.turn_id)
@@ -116,7 +131,7 @@ class ForegroundCommand:
                 raise JobError("The foreground command lost its supervisor. Its exit status is unknown.")
             if state["state"] not in ACTIVE_JOB_STATES:
                 return await asyncio.to_thread(self._terminal_result, state)
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(_POLL_INTERVAL)
 
     def _terminal_result(self, state):
         status = state["state"]

@@ -180,7 +180,10 @@ def pending_cancellation(receipts):
 async def record_cancellation(receipts, request):
     """Reload after unwinding the active worker, while holding the turn lease."""
     await asyncio.to_thread(receipts.load)
-    if not (receipts.closed or receipts.archived or receipts.cancelled):
+    if receipts.closed or receipts.archived:
+        return
+    await _stop_recorded_foreground_jobs(receipts, request)
+    if not receipts.cancelled:
         def bind(db):
             confirm_cancel(db, receipts.workspace, receipts.id, request)
             if receipts.opened.get("headless_cancellation"):
@@ -189,6 +192,30 @@ async def record_cancellation(receipts, request):
                 retire_cancelled_turn_slots(db, receipts.workspace, receipts.id)
 
         await receipts.add("turn.cancelled", "", before_insert=bind, **request)
+
+
+async def _stop_recorded_foreground_jobs(receipts, request):
+    job_ids = [
+        job_id for key, effect in receipts.effects.items()
+        if key not in receipts.results and (job_id := (effect.get("proof") or {}).get("foreground_job"))
+    ]
+    if not job_ids:
+        return
+
+    from wairu.sessions.foreground_jobs import stop_foreground_job
+    from wairu.sessions.process_jobs import ProcessJobs
+
+    # The effect receipt can precede job admission. A replacement owner may
+    # find the admitted supervisor still running after the original host died.
+    def check_request():
+        with receipts.journal.transaction() as db:
+            confirm_cancel(db, receipts.workspace, receipts.id, request)
+
+    await asyncio.to_thread(check_request)
+    owner = receipts.opened.get("parent_session") or f"headless-{receipts.id}"
+    jobs = ProcessJobs(receipts.journal, receipts.workspace, owner)
+    for job_id in job_ids:
+        await stop_foreground_job(jobs, job_id, receipts.id)
 
 
 async def cancel_headless_turn(journal, workspace, turn_id, command_id, at):

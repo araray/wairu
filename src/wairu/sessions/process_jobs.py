@@ -62,6 +62,10 @@ class JobError(ValueError):
     pass
 
 
+class JobNotFound(JobError):
+    """The job has no admission in the requested workspace and owner scope."""
+
+
 class JobCursorError(JobError):
     def __init__(self, through):
         super().__init__("Job cursor is ahead of the retained completion history")
@@ -288,7 +292,7 @@ class ProcessJobs:
         row = db.execute("SELECT * FROM local_jobs WHERE id=?", (job_id,)).fetchone()
         if (row is None or (self.workspace is not None and row["workspace"] != self.workspace)
                 or (self.owner is not None and row["owner"] != self.owner)):
-            raise JobError("Unknown local job in this scope")
+            raise JobNotFound("Unknown local job in this scope")
         return row
 
     def _checked_cwd(self, cwd):
@@ -451,7 +455,7 @@ class ProcessJobs:
                     raise JobError("The background job differs from the approved review")
                 return self._admission(row)
         except FileNotFoundError as exc:
-            raise JobError("Unknown local job in this scope") from exc
+            raise JobNotFound("Unknown local job in this scope") from exc
 
     def list(self, *, include_sample=False):
         try:
@@ -467,7 +471,7 @@ class ProcessJobs:
             with self._db() as db:
                 return self._view(self._row(db, job_id), include_sample=include_sample)
         except FileNotFoundError as exc:
-            raise JobError("Unknown local job in this scope") from exc
+            raise JobNotFound("Unknown local job in this scope") from exc
 
     def begin_terminal_dispatch(self, job_id, operation, digest):
         """Reserve one supervisor dispatch. An unanswered reservation never dispatches again."""
