@@ -571,6 +571,7 @@ async def test_local_slot_release_wakes_waiters_before_next_poll(tmp_path, monke
     first = JournalWriter(journal, holder.workspace, "parent", "swarm")
     second = JournalWriter(scheduler.journal, scheduler.workspace, "parent", "swarm")
     queued = asyncio.Event()
+    admitted = asyncio.Event()
 
     def observe(provider, model, state):
         if state == "queued":
@@ -579,7 +580,7 @@ async def test_local_slot_release_wakes_waiters_before_next_poll(tmp_path, monke
     async def wait_for_slot(owner):
         with observe_schedule_wait(observe):
             async with owner.slot(*alternate):
-                return True
+                admitted.set()
 
     with first.claim(), second.claim():
         holder.start_generation(first.id, 1)
@@ -591,7 +592,8 @@ async def test_local_slot_release_wakes_waiters_before_next_poll(tmp_path, monke
             await asyncio.wait_for(queued.wait(), 10)
             assert not task.done()
             await asyncio.to_thread(holder.finish, "held", "completed")
-            assert await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(admitted.wait(), 5)
+            await asyncio.wait_for(task, 20)
         finally:
             if not task.done():
                 task.cancel()
