@@ -101,7 +101,9 @@ moves to `main` when its commits are already included there. The
 The installer checks the runtime APIs used by recorded turns, research,
 and personas before it prints the launcher path. If a branch is too
 old, the installer lists the missing capabilities. Use `--help` for the
-per-repository branch options.
+per-repository branch options. Build the pinned preview when the
+published branches lack a capability you need.
+[Windows preview setup](deploy/README.md#windows-pinned-preview)
 
 **1. Use an existing virtual environment.** In this workspace, use
 `/av/venvs/wairu`. On other machines, choose a dedicated venv you already

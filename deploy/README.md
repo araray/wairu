@@ -27,6 +27,29 @@ select a specific committed Wairu revision. Copy the whole bundle to install
 on a compatible host with `uv` and the matching Python version. To check the wheel
 bytes before installing, run `python BUNDLE/preview.py verify BUNDLE`.
 
+### Windows pinned preview
+
+Use Windows x64, CPython 3.11, Git and `uv` on the build machine. Place
+the six repositories at the commits listed in `deploy/preview.py` under
+one parent directory. The builder uses the pinned Windows wheel for
+AVUI's Unicode tables. The qualified bundle can be copied to a Windows
+machine with the same Python minor version and architecture.
+
+```powershell
+$PreviewPython = py -3.11 -c "import sys; print(sys.executable)"
+& $PreviewPython .\deploy\preview.py build C:\Dev\WairuBundle --repos C:\Dev\src --python $PreviewPython
+& $PreviewPython C:\Dev\WairuBundle\preview.py install C:\Dev\WairuBundle C:\Dev\WairuPreview --python $PreviewPython
+& C:\Dev\WairuPreview\Scripts\wairu-next.exe --version
+```
+
+Build resolves dependencies online. Install verifies the wheel hashes
+and runs the capability checks offline. On Windows, use `install` for a
+new environment or `install-existing` to refresh a dedicated preview
+environment. The preview includes the llmcore feedback hooks used by
+recorded coding and `read_tool_output`.
+
+### Update an installed preview
+
 `install-existing BUNDLE` installs and checks the bundle in `/av/venvs/wairu`.
 An explicit destination can select another existing virtual environment.
 Use an idle environment for an in-place upgrade. The installer keeps the
