@@ -82,6 +82,10 @@ _VITEST_RUNNER_OFFSET = 512
 _VITEST_RUNNER_POLICIES = frozenset(
     policy + _VITEST_RUNNER_OFFSET - _EXTENDED_RUNNERS_OFFSET for policy in _EXTENDED_RUNNER_POLICIES
 )
+# A timeout can qualify for the existing reserved recheck after a later effect.
+# Pin the scheduling rule so a resumed turn reconstructs the same requests.
+_TIMEOUT_RECHECK_OFFSET = 1024
+_TIMEOUT_RECHECK_POLICIES = frozenset(policy + _TIMEOUT_RECHECK_OFFSET for policy in _VITEST_RUNNER_POLICIES)
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
@@ -112,6 +116,9 @@ EARLY_CHECK_TURN_VERSIONS = (*CHECKPOINT_TURN_VERSIONS, *CHECK_FINISH_TURN_VERSI
 RESERVED_CHECK_TURN_VERSIONS = (
     RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION, *CHECKPOINT_TURN_VERSIONS,
     *CHECK_FINISH_TURN_VERSIONS, *CHECKPOINTS_TURN_VERSIONS,
+)
+_TIMEOUT_RECHECK_TURN_VERSIONS = (
+    RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION, *CHECKPOINT_REPAIR_VERSIONS,
 )
 HEADLESS_CHECK_TURN_VERSIONS = (
     27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION, 36, HEADLESS_CHECKPOINT_TURN_VERSION,
@@ -205,10 +212,17 @@ def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeou
             policy += OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
     if before_completion:
         policy += BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
+    if turn_version in _TIMEOUT_RECHECK_TURN_VERSIONS:
+        policy += _TIMEOUT_RECHECK_OFFSET
     return policy + _VITEST_RUNNER_OFFSET
 
 
+def _runner_policy(policy):
+    return policy - _TIMEOUT_RECHECK_OFFSET if policy in _TIMEOUT_RECHECK_POLICIES else policy
+
+
 def _previous_runner_policy(policy):
+    policy = _runner_policy(policy)
     if policy in _VITEST_RUNNER_POLICIES:
         return policy - _VITEST_RUNNER_OFFSET
     return policy - _EXTENDED_RUNNERS_OFFSET if policy in _EXTENDED_RUNNER_POLICIES else policy
@@ -231,6 +245,8 @@ def base_check_evidence_policy(opening: dict) -> int | None:
 def valid_required_check_evidence(opening: dict) -> bool:
     raw = opening.get("required_check_evidence")
     if type(raw) is not int:
+        return False
+    if raw in _TIMEOUT_RECHECK_POLICIES and opening.get("version") not in _TIMEOUT_RECHECK_TURN_VERSIONS:
         return False
     raw = _previous_runner_policy(raw)
     if raw in _BEFORE_COMPLETION_EVIDENCE_VERSIONS and (
@@ -690,7 +706,7 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         return report
 
     sequence = turn.result_sequences[key]
-    raw_policy = turn.opened.get("required_check_evidence")
+    raw_policy = _runner_policy(turn.opened.get("required_check_evidence"))
     policy = _previous_runner_policy(raw_policy)
     if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
         policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
@@ -746,10 +762,13 @@ def readiness_guidance(opening: dict) -> str | None:
 
 def check_reminder_needed(turn) -> bool:
     report = required_check_report(turn)
-    return report is not None and (
-        report["status"] in {"missing", "superseded"}
-        or (report["status"] in {"failed", "inconsistent"} and _later_effect(turn, report["result_sequence"]))
+    if report is None:
+        return False
+    status = report["status"]
+    can_recheck = status in {"failed", "inconsistent"} or (
+        status == "timed_out" and turn.opened.get("required_check_evidence") in _TIMEOUT_RECHECK_POLICIES
     )
+    return status in {"missing", "superseded"} or (can_recheck and _later_effect(turn, report["result_sequence"]))
 
 
 def check_follows_rejected_proposal(turn, step: int | None) -> bool:
@@ -785,7 +804,11 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     if report is None or report["status"] == "passed":
         return None
     failed_now = scoped and report["status"] in ("failed", "inconsistent") and report.get("step") == step - 1
-    if not (checkpoint or failed_now):
+    timed_out_now = (
+        report["status"] == "timed_out" and report.get("step") == step - 1
+        and turn.opened.get("required_check_evidence") in _TIMEOUT_RECHECK_POLICIES
+    )
+    if not (checkpoint or failed_now or timed_out_now):
         return None
     remaining = turn.ordinary_tool_round_limit - step
     deferred = (base_check_evidence_policy(turn.opened) in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
@@ -797,10 +820,11 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     remaining -= min(pending, remaining - 1) if deferred else pending
     budget = ("One ordinary tool round remains" if remaining == 1 else
               f"{remaining} ordinary tool rounds remain")
-    failure = (
-        "The required check failed on the current candidate. Use the saved output and native tools to make a repair "
-        "before running it again. " if failed_now else ""
-    )
+    failure = ""
+    if failed_now or timed_out_now:
+        outcome = "timed out" if timed_out_now else "failed"
+        failure = (f"The required check {outcome} on the current candidate. "
+                   "Use the saved output and native tools to make a repair before running it again. ")
     return (
         f"{failure}{budget} before the reserved verification round, which can only run the exact check. "
         "If the available evidence identifies a repair, apply it now. "

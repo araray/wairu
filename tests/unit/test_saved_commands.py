@@ -8,6 +8,7 @@ import pytest
 from llmcore.models import Message
 
 from wairu.sessions.required_check import (
+    HEADLESS_CHECKPOINT_TURN_VERSION,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
     OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET,
     REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET,
@@ -15,6 +16,7 @@ from wairu.sessions.required_check import (
     REQUIRED_CHECK_TURN_VERSION,
     VERIFIER_ARGUMENTS_NOTE,
     base_check_evidence_policy,
+    check_reminder_needed,
     matches_turn_verifier_call,
     matches_verifier_call,
     required_check_annotation,
@@ -397,6 +399,33 @@ def preview_turn(opening):
 
 def preview_call(arguments):
     return {"name": "run_command", "id": "preview", "arguments": arguments}
+
+
+def test_timeout_recheck_uses_the_admitted_policy_and_a_later_effect():
+    turn, _ = recorded_commands(["make check"])
+    turn.ordinary_tool_round_limit = 4
+    turn.opened.update(version=HEADLESS_CHECKPOINT_TURN_VERSION, required_check_timeout=3)
+    check = (0, "repeat")
+    turn.steps[0]["calls"][0]["arguments"]["timeout"] = 3
+    turn.results[check]["result"]["result"].update(returncode=-1, timed_out=True)
+    evidence = required_check_evidence_version(turn.opened["version"], timeout=True, optional_preview=True)
+    turn.opened["required_check_evidence"] = evidence
+
+    assert valid_required_check_evidence(turn.opened)
+    assert not valid_required_check_evidence({**turn.opened, "version": REQUIRED_CHECK_TURN_VERSION})
+    assert not check_reminder_needed(turn)
+
+    later = (1, "read-or-edit")
+    turn.effect_sequences[later] = turn.result_sequences[check] + 1
+    turn.effects[later] = {"proof": {"local_read": True}}
+    assert not check_reminder_needed(turn)
+    turn.effects[later] = {"proof": {"local_read": False}}
+    assert check_reminder_needed(turn)
+
+    # This is the saved evidence value on the previous timed-out opening.
+    turn.opened["required_check_evidence"] = 631
+    assert valid_required_check_evidence(turn.opened)
+    assert not check_reminder_needed(turn)
 
 
 def test_optional_preview_tail_matches_only_ordinary_steps():

@@ -286,7 +286,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reader_case = reader_config.read_text() if reader_config.exists() else ""
     after_check = workspace / "after-check"
     check_followup = after_check.read_text() if after_check.exists() else None
-    reserved_recheck = check_followup in ("reserved-edit", "reserved-failed-edit")
+    timed_out_recheck = check_followup == "reserved-timed-out-edit"
+    reserved_recheck = timed_out_recheck or check_followup in ("reserved-edit", "reserved-failed-edit")
     early_check = workspace / "early-check"
     early_case = early_check.read_text() if early_check.exists() else None
     readiness_step = {"readiness": 3, "readiness-deadline": 4}.get(early_case)
@@ -1300,7 +1301,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     assert '"replaced": 1' in last.content if check_followup == "edit" else "value = 2" in last.content
                     return {"message": {"role": "assistant", "content": "Verified the edit."}}
                 assert names[-1] == "patch_file" and '"replaced": 1' in last.content
+                if timed_out_recheck and not tools:
+                    return {"message": {"role": "assistant", "content": "Repaired the file without a final check."}}
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
+                if timed_out_recheck:
+                    args["timeout"] = 3
                 [verifier_tool] = tools
                 assert verifier_tool.name == name and verifier_tool.parameters["properties"]["command"]["enum"] == [args["command"]]
                 assert context[-1].content.startswith("The required check has no current passing result.")
@@ -1360,6 +1365,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         return {"message": {"role": "assistant", "content": "I will verify after the fix."}}
                     if early_check.read_text() == "wrong":
                         args["command"] += " --wrong"
+                    if timed_out_recheck:
+                        args["timeout"] = 3
                 if reminder_case:
                     if not context[-1].content.startswith("The required check has no current passing result."):
                         return {"message": {"role": "assistant", "content": "The change is ready."}}
@@ -1439,8 +1446,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         assert "metric summary: one failure" in last.content
                         assert last.content.count("chars omitted") == 2
                     return {"message": {"role": "assistant", "content": "Verifier exited with code 7."}}
-                expected_exit = 7 if check_followup in ("reserved-failed-edit", "text-failed") else 0
+                expected_exit = -1 if timed_out_recheck else (
+                    7 if check_followup in ("reserved-failed-edit", "text-failed") else 0
+                )
                 assert f"Exit code: {expected_exit}" in last.content
+                if timed_out_recheck:
+                    assert "Command timed out" in last.content
+                    assert sum(row.content.count(PROMPT) for row in context if row.role == "user") == 1
                 conflicts = {
                     "inconsistent": ("1 failed in", "Pytest"),
                     "ctest-inconsistent": ("1 tests failed out of 1", "CTest"),
@@ -4039,24 +4051,30 @@ def test_reserved_headless_round_rechecks_after_a_later_edit(workspace, first_ex
 
 @pytest.mark.parametrize(("cut", "mode"), [
     (None, "run"), ("check-checkpoint", "run"), ("check-result", "run"), (None, "decline"), ("check-result", "legacy"),
+    (None, "timed-out"), ("check-result", "timed-out"),
 ])
 def test_early_check_leaves_room_to_repair_and_recheck_after_reopen(workspace, cut, mode):
     decline = mode == "decline"
+    timed_out = mode == "timed-out"
     if mode == "legacy":
         (workspace / "legacy-checkpoint").touch()
     (workspace / "early-check").write_text("decline" if decline else "run")
-    (workspace / "after-check").write_text("reserved-failed-edit")
+    (workspace / "after-check").write_text("reserved-timed-out-edit" if timed_out else "reserved-failed-edit")
     (workspace / "verify.py").write_text(
         'from pathlib import Path\n'
         'value = Path("answer.py").read_text().strip()\n'
         'with Path("checks").open("a") as out: out.write(value + "\\n")\n'
-        'print("file checked")\nraise SystemExit(0 if value == "value = 3" else 7)\n'
+        'print("file checked", flush=True)\n'
+        + ('if value != "value = 3":\n    from time import sleep\n    sleep(30)\n' if timed_out else '')
+        + 'raise SystemExit(0 if value == "value = 3" else 7)\n'
     )
     config = workspace / "fixture.toml"
     standard = config.read_text()
     config.write_text(standard + '\n[wairu.protocol]\ncheck_after_rounds = 2\n')
     command = f"{shlex.quote(sys.executable)} verify.py"
     options = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "5"]
+    if timed_out:
+        options += ["--check-timeout", "3"]
     if cut:
         turn = interrupted(workspace, cut, launch_options=options)
         assert turn.check_checkpoint_step == 2 and turn.check_reminder_step is None
@@ -4095,7 +4113,8 @@ def test_early_check_leaves_room_to_repair_and_recheck_after_reopen(workspace, c
         assert not early["calls"]
     else:
         [failed] = early["calls"]
-        assert failed["exit_code"] == 7 and failed["outcome"] == "failed"
+        assert failed["exit_code"] == (-1 if timed_out else 7)
+        assert failed["outcome"] == "failed" and failed["timed_out"] is timed_out
         assert failed["effect_sequence"] < failed["result_sequence"]
     assert (final["kind"], final["step"]) == ("check.reminder", 4)
     [passed] = final["calls"]
