@@ -12,7 +12,7 @@ import sys
 import time
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -1971,18 +1971,24 @@ def _install_blocking_verifier(workspace):
 
 
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
-def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(workspace):
+@pytest.mark.parametrize("supervised", [False, True], ids=["direct", "supervised"])
+def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(workspace, supervised):
     pytest.importorskip("avui")
     import fcntl
 
     from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.process_jobs import JobError, ProcessJobs
 
     _seed_conversation(workspace)
     _install_blocking_verifier(workspace)
+    if supervised:
+        with (workspace / "fixture.toml").open("a") as config:
+            config.write("\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n")
     profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
     owner, stopped, output = _start(workspace, profile, crash="cancel-stamped", initial=True)
     observer = workspace / "observer-home"
     observer.mkdir()
+    turn = None
     try:
         turn = _eventually(owner, output, lambda: _pending(workspace))
         [approval] = turn.status()["pending_approvals"]
@@ -2018,6 +2024,10 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                     assert owner.exitcode < 0
                     interrupted = _turn(workspace)
                     assert interrupted.cancelled and not interrupted.archive_request and not interrupted.closed
+                    if supervised:
+                        effect = interrupted.effects[interrupted.call_key(2, "run_command")]
+                        jobs = ProcessJobs(interrupted.journal, str(workspace), "owner")
+                        assert jobs.inspect(effect["proof"]["foreground_job"])["state"] == "cancelled"
                     with (workspace / "verifier.lock").open("rb") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     assert not (workspace / "verifier.finished").exists()
@@ -2060,6 +2070,13 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                 )
     finally:
         _stop(owner, output)
+        if supervised and turn is not None:
+            turn.load()
+            jobs = ProcessJobs(turn.journal, str(workspace), "owner")
+            for effect in turn.effects.values():
+                if job_id := (effect.get("proof") or {}).get("foreground_job"):
+                    with suppress(JobError):
+                        jobs.stop(job_id)
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert not (workspace / "verifier.finished").exists()
     assert not (observer / ".local/share/wairu/journal").exists()

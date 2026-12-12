@@ -1551,6 +1551,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         manager._default_provider_name = "fixture"
 
     ProviderManager._load_configured_providers = load
+    if hasattr(ProviderManager, "create"):
+        @classmethod
+        async def create_fixture_manager(cls, *args, **kwargs):
+            return cls(*args, **kwargs)
+
+        ProviderManager.create = create_fixture_manager
     real_execute = tool_dispatch.execute_tool
 
     async def tracked(definition, *args, **kwargs):

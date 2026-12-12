@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import sys
 import time
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock
@@ -107,16 +108,6 @@ def test_installed_headless_cancel_preserves_the_observed_boundary(tmp_path, mon
                     job = effect["proof"]["foreground_job"]
                     jobs = ProcessJobs(journal, str(workspace), f"headless-{identifier}")
                     assert jobs.inspect(job)["state"] == "running"
-                    with journal.transaction(write=True) as db:
-                        db.execute("CREATE TABLE test_stop_boundary (job TEXT PRIMARY KEY, state TEXT)")
-                        db.execute("INSERT INTO test_stop_boundary VALUES (?, NULL)", (job,))
-                        db.execute("""
-                            CREATE TRIGGER test_foreground_at_cancel AFTER INSERT ON events
-                            WHEN NEW.kind = 'turn.cancelled' BEGIN
-                                UPDATE test_stop_boundary SET state =
-                                    (SELECT state FROM local_jobs WHERE id = test_stop_boundary.job);
-                            END
-                        """)
                 if cut == "dead-owner":
                     deadline = time.monotonic() + 5
                     while not inspect_trace(trace)["provider_attempts"]:
@@ -142,15 +133,14 @@ def test_installed_headless_cancel_preserves_the_observed_boundary(tmp_path, mon
                     assert event["observed_in"][0]["kind"] == "turn.cancelled"
                 if supervised:
                     state = jobs.inspect(job)
-                    with journal.transaction() as db:
-                        at_cancel = db.execute("SELECT state FROM test_stop_boundary WHERE job=?", (job,)).fetchone()[0]
                     if cut == "supervised-detached":
-                        assert at_cancel == "running"
                         assert state["attachment"] == "detached" and state["state"] == "running"
                         assert not (workspace / "stop-signal").exists()
                     else:
-                        assert at_cancel == "cancelled"
                         assert state["state"] == "cancelled"
+                        [stop_event] = [event for event in journal.replay(str(workspace), "coding", identifier)
+                                        if event["kind"] == "turn.cancelled"]
+                        assert state["finished"] <= datetime.fromisoformat(stop_event["at"]).timestamp()
                         assert (workspace / "stop-signal").exists()
                         assert not Path(f"/proc/{int(child.read_text())}").exists()
                 [stopped] = cli(*stop)
