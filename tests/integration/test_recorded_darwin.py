@@ -1303,8 +1303,9 @@ main()
             release.touch()
         assert len(provider.requests) == 2 and not provider.failures
         original = None if boundary == "before-creation" else b"BEFORE\n"
+        published = b"AFTER\r\n" if boundary == "post-image" else b"AFTER\n"
         after_cut = target.read_bytes() if target.exists() else None
-        assert after_cut == (original if during_review or stream_decision or matching or before_publication else b"AFTER\n")
+        assert after_cut == (original if during_review or stream_decision or matching or before_publication else published)
         shown = run("turn", "show", turn)
         assert shown.returncode == 0, shown.stderr
         status = json.loads(shown.stdout)
@@ -1430,7 +1431,7 @@ main()
         else:
             assert not replacements and not later_effects
         assert (target.read_bytes() if target.exists() else None) == (original if before_publication and not repropose
-                                                                      else b"AFTER\n")
+                                                                      else published)
         if before_publication:
             saved = run("turn", "diff", turn, "--operation", "1", "--json")
             assert saved.returncode == 0, saved.stderr
