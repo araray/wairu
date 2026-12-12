@@ -1172,7 +1172,12 @@ async def prepare_darwin_file_approval(name, arguments, preview) -> str | None:
         return None
     state = _workspace_state.get()
     if preview is None:
-        if usage.approvals.matches(state, name, arguments, effective=True) or usage.approvals.path_correction:
+        matched = usage.approvals.matches(state, name, arguments, effective=True)
+        if matched and usage.approvals.recoverable_file_review:
+            from wairu.sessions.darwin_approval import StaleDarwinFileReview
+
+            raise StaleDarwinFileReview("The saved patch preview is stale.")
+        if matched or usage.approvals.path_correction:
             raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree before continuing.")
         return None
     return await usage.approvals.prepare(state, name, arguments, preview)
@@ -1234,6 +1239,7 @@ async def _bind_reviewed_edit(
     tool: Any, arguments: dict[str, Any], preview: MutationPreview,
 ) -> dict[str, Any]:
     from wairu.sessions.coding_receipts import local_edit
+    from wairu.sessions.darwin_approval import StaleDarwinFileReview
     from wairu.sessions.mutation_preview import MutationPreview, bind_mutation_revision, mutation_preview_is_current
 
     if not isinstance(preview, MutationPreview) or not local_edit(tool):
@@ -1241,7 +1247,7 @@ async def _bind_reviewed_edit(
     if preview.error or preview.proposed_revision is None:
         raise PermissionError(f"Tool '{tool.name}' received an incomplete file preview")
     if not await asyncio.to_thread(mutation_preview_is_current, tool.name, arguments, tool, preview):
-        raise PermissionError("Stale file revision: re-read the file and propose a new edit for review")
+        raise StaleDarwinFileReview("Stale file revision: re-read the file and propose a new edit for review")
     try:
         return bind_mutation_revision(arguments, preview)
     except ValueError as exc:
@@ -1316,7 +1322,7 @@ def build_darwin_tool_handler(
     from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope, repeated_workspace_path
     from wairu.sessions.batch_patch import bound_patch
     from wairu.sessions.coding_receipts import local_edit
-    from wairu.sessions.darwin_approval import recorded_local_shell
+    from wairu.sessions.darwin_approval import StaleDarwinFileReview, recorded_local_shell
     from wairu.sessions.darwin_effects import approved_file_image
     from wairu.sessions.darwin_read_observation import is_observation_reader
     from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
@@ -1367,6 +1373,14 @@ def build_darwin_tool_handler(
             _emit_outcome(on_outcome, name, False, False)
             raise PermissionError(f"Tool '{name}' changed after registration. Use the current tool catalog.")
 
+    def stale_review_result():
+        from llmcore.models import ToolFailure
+
+        message = ("stale_target: The reviewed file changed before dispatch. No edit was applied. "
+                   "Re-read the current file and propose a new edit for approval.")
+        _emit_outcome(on_outcome, name, False, False, tool_failure("stale_target", message))
+        return ToolFailure(message, kind="stale_target")
+
     async def handler(**arguments: Any) -> Any:
         usage = _usage_observer.get()
         if usage is not None:
@@ -1393,6 +1407,8 @@ def build_darwin_tool_handler(
             issue = argument_schema_issue(error, name)
             _emit_outcome(on_outcome, name, False, False, argument_issue=issue)
             return _rejected_arguments(_argument_retry_message(error, issue, schema))
+        if restored_review and approvals.pending.get("invalidated"):
+            return stale_review_result()
         edit_path = None
         saved_correction = approvals.path_correction if approvals is not None else None
         path = arguments.get("path")
@@ -1404,7 +1420,13 @@ def build_darwin_tool_handler(
                 saved_correction is not None or (not restored_review and (may_correct or tool_argument_feedback)))):
             suggested = await asyncio.to_thread(repeated_workspace_path, path, resolve_edit_path, kind="file")
             if saved_correction is not None or (suggested is not None and may_correct):
-                effective = await approvals.correct_edit_path(tool_def, arguments, suggested)
+                try:
+                    effective = await approvals.correct_edit_path(tool_def, arguments, suggested)
+                except StaleDarwinFileReview:
+                    if not restored_review:
+                        raise
+                    await approvals.invalidate_file_review()
+                    return stale_review_result()
                 if effective is not None:
                     arguments = effective
                     edit_path = suggested
@@ -1519,9 +1541,9 @@ def build_darwin_tool_handler(
                         try:
                             patch_plan, current = await asyncio.to_thread(batch.prepare, arguments)
                         except (OSError, ValueError) as exc:
-                            raise DarwinStop("approval_changed", "The approved patch targets changed.") from exc
+                            raise StaleDarwinFileReview("The approved patch targets changed.") from exc
                         if (preview.files, preview.diff) != (current.files, current.diff):
-                            raise DarwinStop("approval_changed", "The approved patch targets changed.")
+                            raise StaleDarwinFileReview("The approved patch targets changed.")
                     else:
                         execution_arguments = await _bind_reviewed_edit(tool_def, arguments, preview)
                     if handoff is not None:
@@ -1530,7 +1552,12 @@ def build_darwin_tool_handler(
                         )
                 elif handoff is not None:
                     raise PermissionError("Editor handoff requires a complete reviewed file preview.")
-            except PermissionError:
+            except PermissionError as exc:
+                if (isinstance(exc, StaleDarwinFileReview) and approvals is not None
+                        and approvals.recoverable_file_review
+                        and approvals.matches(state, name, arguments, effective=True)):
+                    await approvals.invalidate_file_review()
+                    return stale_review_result()
                 if active is not None:
                     active.event("approval.denied")
                 _emit_outcome(on_outcome, name, False, False, denied=True)
@@ -1544,6 +1571,9 @@ def build_darwin_tool_handler(
         if edit_path is not None and await asyncio.to_thread(
                 repeated_workspace_path, path, resolve_edit_path, kind="file",
         ) != edit_path:
+            if approvals.recoverable_file_review and approvals.matches(state, name, arguments, effective=True):
+                await approvals.invalidate_file_review()
+                return stale_review_result()
             raise DarwinStop("approval_changed", "The saved patch path correction is stale. Inspect the worktree.")
         if active_check is not None:
             await active_check.admit_effect()

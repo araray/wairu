@@ -135,6 +135,7 @@ def inspect_darwin_provider_retry(journal, workspace, turn_id):
         "attempt_phase": turn.attempts.get(attempt, {}).get("phase"),
         "authorization": active,
         "retry_at": turn.writer.tail if candidate is not None and not live and active is None else None,
+        **({"last_stale_file_review": stale} if (stale := status.get("last_stale_file_review")) else {}),
     }
 
 
@@ -164,6 +165,8 @@ def format_darwin_provider_retry(snapshot, *, can_authorize, surface="observer")
              f"Model {snapshot['provider']}:{snapshot['model']}."]
     if snapshot["coordinator_active"]:
         lines.append("The owning client is active.")
+    if stale := snapshot.get("last_stale_file_review"):
+        lines.append(f"File review for {stale['tool']} became stale before dispatch at #{stale['sequence']}.")
     if attempt := snapshot["unconfirmed_attempt"]:
         phase = f" · {snapshot['attempt_phase']}" if snapshot["attempt_phase"] else ""
         lines.append(f"Model attempt {attempt}{phase} · reply unconfirmed.")

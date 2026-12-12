@@ -146,6 +146,15 @@ For Lite it uses the effect sequence and reviewed cursor. Supply
 `--result FILE` with the observed exit or `--unknown REASON` when the
 exit is uncertain. Add `--json` to read the action programmatically.
 
+### A file changed before an interactive Darwin edit ran
+
+Run `/resume-turn` in the original conversation. Darwin records the old file
+review as stale and sends that outcome to the model at the original tool call.
+The model can re-read the current file and submit a new proposal for approval.
+Use `/recovery` or `wairu turn show TURN_ID` to find the stale review receipt.
+The original decision stays in the journal, and the stale edit stays blocked
+even if the file returns to its earlier contents.
+
 ### A post-tool hook was interrupted after an edit or command
 
 For a recorded Darwin turn, open `/recovery`. If the hook has yet to

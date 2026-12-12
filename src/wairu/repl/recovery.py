@@ -618,6 +618,8 @@ class TurnRecovery:
                 lines.append(f"Swarm batch {swarm} · use /swarm status {swarm} to inspect it.")
         if approval := status.get("pending_approval"):
             lines.append(f"Saved proposal {approval['tool']} · {approval['decision']}.")
+        if stale := status.get("last_stale_file_review"):
+            lines.append(f"File review for {stale['tool']} became stale before dispatch at #{stale['sequence']}.")
         if decision := status.get("pending_native_decision"):
             lines.append(f"Saved decision {decision['tool']} from model attempt {decision['attempt']} · before review.")
         if question := status.get("pending_question"):

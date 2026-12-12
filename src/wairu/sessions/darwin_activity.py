@@ -5,7 +5,7 @@ from wairu.sessions.darwin_effects import EDITOR_IDEMPOTENT_TOOL
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_retry import RETRY_AUTHORIZATION, RETRY_AUTHORIZED_EVENT
 from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED, DARWIN_OPERATOR_INTERRUPTED, DARWIN_SHELL_OBSERVED
-from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
+from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
 from wairu.sessions.darwin_steering import STEERING_BINDING
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.trace_context import PUBLIC_TOOLS
@@ -118,8 +118,8 @@ class DarwinWatch:
                 yield {"type": "darwin.decision_saved", "tool": _tool_name(decision["proposal"]["action"]["name"]),
                        "model_call": number}
         if (approval := body.get("pending_approval")) and approval != previous.get("pending_approval"):
-            decision = approval["decision"]
-            if decision in ("waiting", "denied"):
+            decision = approval_display_state(approval)
+            if decision in ("waiting", "denied", "stale"):
                 lineage = self.recording.tool_lineage
                 yield {"type": "darwin.approval", "tool": _tool_name(approval["act"]["action"]["name"]), "state": decision,
                        **lineage.coordinates(lineage.pending_review)}

@@ -7,6 +7,24 @@ from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, decide_sh
 from wairu.sessions.journal import JournalConflict, contract_digest
 
 
+class StaleDarwinFileReview(PermissionError):
+    """A previously reviewed file proposal can no longer dispatch."""
+
+
+def stale_file_review_fields(pending: dict, sequence: int) -> dict:
+    if (pending.get("kind") != "file" or pending.get("invalidated")
+            or pending.get("decision") not in ("waiting", "approved", "denied")):
+        raise ValueError("A stale file outcome requires its original pending review.")
+    action = pending["act"]
+    return {
+        "pending_approval": {**pending, "decision": "denied", "invalidated": True},
+        "last_stale_file_review": {
+            "sequence": sequence, "tool": action["action"]["name"], "iteration": action["iteration"],
+            "previous_decision": pending["decision"],
+        },
+    }
+
+
 def reviewed_arguments(arguments: dict, receipt: dict) -> dict:
     """Derive the effective arguments while keeping the native action intact."""
     if correction := receipt.get("path_correction"):
@@ -33,7 +51,10 @@ class DarwinApprovalRecorder:
     def __init__(self, recording, snapshot_limits: dict, *, native_tools=(), shell=None, safe_shell_command=None,
                  coordination_tools=(), recovered_coordination=(), safe_approval_evidence=None, shared_review_bytes=None,
                  native_tool_evidence=None):
+        from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+
         self._recording = recording
+        self._interactive = recording.writer.category == INTERACTIVE_DARWIN_RECORDING
         self._limits = snapshot_limits
         self._native_tools = frozenset(native_tools)
         self._shell = shell
@@ -104,12 +125,11 @@ class DarwinApprovalRecorder:
 
     async def correct_edit_path(self, tool, arguments, suggestion) -> dict | None:
         """Pin an eligible path and diff before the effective call reaches policy."""
-        from wairu.sessions.darwin_stream import DarwinStop
         from wairu.sessions.mutation_preview import bind_mutation_revision, compute_mutation_preview
 
         saved = self.path_correction
         if saved is not None and saved["path"] != suggestion:
-            raise DarwinStop("approval_changed", "The saved patch path correction is stale. Inspect the worktree.")
+            self._stale_file_review("The saved patch path correction is stale. Inspect the worktree.")
         if suggestion is None:
             return None
         effective = {**arguments, "path": suggestion}
@@ -117,19 +137,19 @@ class DarwinApprovalRecorder:
         if (preview is None or preview.error or preview.is_creation or preview.failed_edits
                 or preview.proposed_revision in (None, preview.revision)):
             if saved is not None:
-                raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.")
+                self._stale_file_review("The saved patch preview is stale. Inspect the worktree.")
             return None
         try:
             bind_mutation_revision(effective, preview)
-        except ValueError as exc:
+        except ValueError:
             if saved is not None:
-                raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.") from exc
+                self._stale_file_review("The saved patch preview is stale. Inspect the worktree.")
             return None
         correction = {"path": suggestion, "preview": _preview_digest(preview)}
         if saved is None:
             await self._save({"pending_native_decision": {**self.decision, "path_correction": correction}})
         elif saved != correction:
-            raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.")
+            self._stale_file_review("The saved patch preview is stale. Inspect the worktree.")
         return effective
 
     def saved_pre_tool(self):
@@ -146,6 +166,13 @@ class DarwinApprovalRecorder:
     @property
     def pending(self) -> dict | None:
         return self._recording.extra.get("pending_approval")
+
+    @property
+    def recoverable_file_review(self) -> bool:
+        return self._interactive and (self.pending or {}).get("kind") == "file"
+
+    async def invalidate_file_review(self) -> None:
+        await self._save(stale_file_review_fields(self.pending, self._recording.writer.tail + 1))
 
     def saved_action(self):
         if pending := self.pending:
@@ -260,7 +287,16 @@ class DarwinApprovalRecorder:
                 "shell": "The saved shell review is stale. Inspect the workspace and execution profile before continuing.",
                 "coordination": "The saved coordination review changed. Inspect its scope and routes before continuing.",
             }[kind]
+            if kind == "file":
+                self._stale_file_review(message)
             raise DarwinStop("approval_changed", message)
+
+    def _stale_file_review(self, message):
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        if self.recoverable_file_review:
+            raise StaleDarwinFileReview(message)
+        raise DarwinStop("approval_changed", message)
 
     async def _prepare(self, state, name, arguments, digest, *, kind, preview=None, shell_review=None,
                        coordination_review=None) -> str:

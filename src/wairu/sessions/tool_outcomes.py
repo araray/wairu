@@ -921,7 +921,7 @@ def recorded_tool_result_state(tool: str, result: dict, *, executed: bool, denie
 def tool_outcome_status(outcome: dict) -> str:
     if (state := outcome.get("state")) in ("detached", "unconfirmed"):
         return state
-    if outcome.get("error_code") == "invalid_args":
+    if outcome.get("error_code") in ("invalid_args", "stale_target"):
         return "error"
     if not outcome["approved"]:
         return "denied"

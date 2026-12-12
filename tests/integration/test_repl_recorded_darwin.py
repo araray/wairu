@@ -1588,7 +1588,7 @@ def test_avui_fences_unconfirmed_darwin_native_stream(tmp_path, monkeypatch, fai
         assert not provider.failures
 
 
-@pytest.mark.parametrize("boundary", ["live-file", "cold-file", "cold-shell", "cold-denial", "stale-file"])
+@pytest.mark.parametrize("boundary", ["live-file", "cold-file", "cold-shell", "cold-denial", "stale-file", "stale-cut"])
 def test_darwin_shared_review_is_exact_after_owner_cut(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     from tests.integration.test_companion_socket import local_host, ready_socket
@@ -1610,10 +1610,14 @@ def test_darwin_shared_review_is_exact_after_owner_cut(tmp_path, monkeypatch, bo
     provider = Script()
     shell = boundary == "cold-shell"
     approved = boundary != "cold-denial"
+    stale = boundary in {"stale-file", "stale-cut"}
+    stale_observed = False
+    refreshed = False
+    proposed_again = False
     issued = False
 
     def answer(body):
-        nonlocal issued
+        nonlocal issued, stale_observed, refreshed, proposed_again
         messages = json.dumps(body["messages"])
         if "strategic planning agent" in messages:
             return "1. Apply the requested fixture action.\n2. Report the verified outcome."
@@ -1622,8 +1626,21 @@ def test_darwin_shared_review_is_exact_after_owner_cut(tmp_path, monkeypatch, bo
             if shell:
                 return "single-action", "run_command", {"command": f"{sys.executable} -B {shell_script.name}"}
             return "single-action", "patch_file", {"path": source.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        if stale and "stale_target" in messages:
+            stale_observed = True
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        if stale and not refreshed:
+            assert stale_observed
+            refreshed = True
+            return "refresh-source", "read_file_lines", {"path": source.name, "offset": 1, "limit": 2}
+        if boundary == "stale-file" and not proposed_again:
+            assert "EXTERNAL CHANGE" in messages and source.read_text() == "BEFORE\nEXTERNAL CHANGE\n"
+            proposed_again = True
+            return "fresh-edit", "patch_file", {"path": source.name, "old_string": "BEFORE", "new_string": "REFRESHED",
+                                               "expected_revision": "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()}
+        if stale:
+            assert source.read_text() == ("BEFORE\n" if boundary == "stale-cut" else "REFRESHED\nEXTERNAL CHANGE\n")
         return "Final Answer: The fixture review settled."
 
     provider.answer = answer
@@ -1685,13 +1702,39 @@ def test_darwin_shared_review_is_exact_after_owner_cut(tmp_path, monkeypatch, bo
                 assert source.read_text() == "BEFORE\n" and not ledger.exists() and len(provider.requests) == 2
 
         if boundary != "live-file":
-            if boundary == "stale-file":
+            if stale:
                 source.write_text("BEFORE\nEXTERNAL CHANGE\n")
+            if boundary == "stale-cut":
+                cut_stale_receipt = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+checkpoint = DarwinRecording.checkpoint
+async def interrupt(self, **kwargs):
+    await checkpoint(self, **kwargs)
+    if kwargs['extra'].get('last_stale_file_review'):
+        os._exit(85)
+DarwinRecording.checkpoint = interrupt
+main()
+"""
+                with Peer([sys.executable, "-B", "-c", cut_stale_receipt, *command[1:]], env, workspace, 45,
+                          tmp_path / "stale-cut.log") as peer:
+                    peer.terminal(b"Enter sends")
+                    peer.send(b"/resume-turn\r")
+                    assert peer.process.wait(timeout=30) == 85
+                assert len(provider.requests) == 2 and source.read_text() == "BEFORE\nEXTERNAL CHANGE\n"
+                source.write_text("BEFORE\n")
             with Peer(command, env, workspace, 45, tmp_path / "resumed.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"/resume-turn\r")
-                marker = b"The saved patch preview is stale" if boundary == "stale-file" else b"The fixture review settled."
-                assert peer.terminal(marker, b"/allow 1") == marker
+                marker = b"The fixture review settled."
+                if boundary == "stale-file":
+                    assert peer.terminal(marker, b"/allow 1") == b"/allow 1"
+                    assert proposed_again and source.read_text() == "BEFORE\nEXTERNAL CHANGE\n"
+                    peer.send(b"/allow 1\r")
+                    peer.terminal(marker)
+                else:
+                    assert peer.terminal(marker, b"/allow 1") == marker
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
         with local_host(workspace, env["HOME"], socket_path, command=(str(entry), "host")) as replacement_host:
@@ -1702,8 +1745,18 @@ def test_darwin_shared_review_is_exact_after_owner_cut(tmp_path, monkeypatch, bo
         assert receipt["approved"] is approved
         if shell:
             assert ledger.read_text().splitlines() == ["run"]
-        elif boundary == "stale-file":
-            assert source.read_text() == "BEFORE\nEXTERNAL CHANGE\n" and len(provider.requests) == 2
+        elif stale:
+            assert stale_observed and refreshed
+            assert source.read_text() == ("BEFORE\n" if boundary == "stale-cut" else "REFRESHED\nEXTERNAL CHANGE\n")
+            status = json.loads(invoke(workspace, env, profile, "turn", "show", turn_id).stdout)
+            assert status["state"] == "completed" and status["native_effects_count"] == int(boundary == "stale-file")
+            rejection = status["last_stale_file_review"]
+            assert rejection == {"sequence": rejection["sequence"], "tool": "patch_file", "iteration": 1,
+                                 "previous_decision": "approved"}
+            watched = invoke(workspace, env, profile, "turn", "watch", turn_id, "--once", "--json")
+            frames = [event for line in watched.stdout.splitlines() for event in json.loads(line).get("events", ())]
+            [invalidated] = [event for event in frames if event["type"] == "darwin.approval" and event["state"] == "stale"]
+            assert invalidated["review_at"] == view["at"]
         else:
             assert source.read_text() == ("AFTER\n" if approved else "BEFORE\n")
         assert not provider.failures

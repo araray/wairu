@@ -22,7 +22,7 @@ from wairu.sessions.darwin_retry import (
     discard_headless_stream_request,
     headless_stream_retry_limit,
 )
-from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
+from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
 from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest, default_journal
@@ -344,6 +344,12 @@ class DarwinRecording:
                 if DARWIN_PAUSED in body or DARWIN_RESUMED in body:
                     self._apply_pause(sequence, body)
                     return
+                if "last_stale_file_review" in body:
+                    from wairu.sessions.darwin_approval import stale_file_review_fields
+
+                    if (self.writer.category != INTERACTIVE_DARWIN_RECORDING
+                            or body != stale_file_review_fields(self.extra.get("pending_approval") or {}, sequence)):
+                        raise ValueError("The stale outcome does not match its recorded Darwin file review.")
                 if RETRY_AUTHORIZATION in body:
                     attempt = self.unconfirmed_provider_attempt
                     expected = {"at": sequence - 1, "attempt": attempt, "attempt_at": self.attempt_sequences.get(attempt)}
@@ -830,8 +836,9 @@ class DarwinRecording:
             **({"prior_dialogue": dialogue_metadata(dialogue)} if (dialogue := self.opening.get("prior_dialogue")) else {}),
             **({"dialogue_lookup": {key: lookup[key] for key in ("candidates", "limit", "bytes")}}
                if (lookup := self.opening.get("dialogue_lookup")) else {}),
+            **({"last_stale_file_review": stale} if (stale := self.extra.get("last_stale_file_review")) else {}),
             **({"pending_approval": {"tool": approval["act"]["action"]["name"],
-                                    "decision": approval["decision"]}}
+                                    "decision": approval_display_state(approval)}}
                if (approval := self.extra.get("pending_approval")) else {}),
             **({"pending_native_decision": {"tool": decision["proposal"]["action"]["name"],
                                            "attempt": decision["attempt"]}}

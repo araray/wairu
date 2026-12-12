@@ -133,8 +133,8 @@ class DarwinEditorActivity:
         meta = {"turnId": position.turn_id, "sequence": sequence, "type": kind}
         if kind == "darwin.approval":
             state = frame["state"]
-            status = "failed" if state == "denied" else "pending"
-            detail = "Approval declined." if state == "denied" else None
+            detail = {"denied": "Approval declined.", "stale": "Reviewed file changed before dispatch."}.get(state)
+            status = "failed" if detail else "pending"
         elif kind == DARWIN_SHELL_EXIT:
             exit_receipt = frame["shell_exit"]
             state = "failed" if exit_receipt["exit_code"] or exit_receipt["timed_out"] else "succeeded"
@@ -152,7 +152,7 @@ class DarwinEditorActivity:
             meta["reviewAt"] = review_at
         if status == "in_progress":
             position.running[identifier] = name, meta
-        elif kind != "darwin.approval" or state == "denied":
+        elif kind != "darwin.approval" or status == "failed":
             position.running.pop(identifier, None)
         return identifier, name, status, detail, meta
 

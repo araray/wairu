@@ -9,6 +9,10 @@ DARWIN_REVIEW_DECIDED = "darwin.review.decided"
 DEFAULT_REVIEW_BYTES = 64 * 1024
 
 
+def approval_display_state(approval):
+    return "stale" if approval.get("invalidated") else approval["decision"]
+
+
 def make_shared_review(writer, name, arguments, digest, preview, shell_review, limit, *, coordination_review=None):
     if coordination_review is not None:
         detail = {"coordination": coordination_review}
@@ -50,7 +54,7 @@ def read_shared_review(journal, workspace, turn_id, *, review_id=None):
     review = pending.get("shared_review") if turn.pending else None
     result = {"turn_id": turn_id, "through_seq": turn.writer.tail, "review": None}
     if review:
-        result["review"] = {**review, "decision": pending["decision"]}
+        result["review"] = {**review, "decision": approval_display_state(pending)}
     if turn.shared_review_decisions:
         result["last_decision"] = next(reversed(turn.shared_review_decisions.values()))
     if review_id is not None:
