@@ -240,8 +240,11 @@ class DarwinRecording:
                 raise ValueError("Invalid recorded Darwin editor authority.")
             if SHARED_PROVIDER_RETRY in body and (not interactive or body[SHARED_PROVIDER_RETRY] is not True):
                 raise ValueError("Invalid recorded Darwin provider recovery authority.")
-            if "local_hook_recovery" in body and (not interactive or body["local_hook_recovery"] is not True):
-                raise ValueError("Invalid recorded Darwin local hook policy.")
+            if "local_hook_recovery" in body:
+                config = body.get("darwin_config")
+                headless_shell = isinstance(config, dict) and config.get("headless_observe_shell_results") is True
+                if body["local_hook_recovery"] is not True or not (interactive or headless_shell):
+                    raise ValueError("Invalid recorded Darwin local hook policy.")
             if SHARED_DARWIN_PAUSE in body and (not interactive or body[SHARED_DARWIN_PAUSE] is not True):
                 raise ValueError("Invalid recorded Darwin pause authority.")
             if "darwin_questions" in body:
@@ -550,14 +553,18 @@ class DarwinRecording:
         await self._append("darwin.abandoned", {})
 
     def _post_tool_hook_recovery(self) -> tuple[dict, dict] | None:
-        if self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending:
+        interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
+        if not self.pending or (not interactive and self.opening.get("local_hook_recovery") is not True):
             return None
         hook = self.extra.get("pending_tool_hook") or {}
         if not hook and (due := self._due_local_hook_status()):
-            return self._local_post_tool_hook_recovery(due["tool"])
-        if hook.get("phase") != "post_tool":
+            name = due["tool"]
+        elif hook.get("phase") == "post_tool":
+            name = hook["tool"]
+        else:
             return None
-        name = hook["tool"]
+        if not interactive and name != "run_command":
+            return None
         if name not in _COORDINATION_CHILD_IDS:
             return self._local_post_tool_hook_recovery(name)
         if not self.binds_coordination_at_dispatch:
@@ -629,7 +636,9 @@ class DarwinRecording:
         if type(at) is not int or at < 1:
             raise ValueError("Use the reviewed Darwin journal sequence.")
         writer = self.writer
-        coordinator = DarwinVerifierReceipts(writer.parent, journal=writer.journal, workspace=writer.workspace).writer
+        coordinator = writer
+        if writer.category == INTERACTIVE_DARWIN_RECORDING:
+            coordinator = DarwinVerifierReceipts(writer.parent, journal=writer.journal, workspace=writer.workspace).writer
         with coordinator.claim():
             await asyncio.to_thread(self.load)
             if saved := self.skipped_post_tool_hooks.get(at):
@@ -759,13 +768,26 @@ class DarwinRecording:
         if self.extra.get("pending_verifier"):
             raise ValueError("The recorded Darwin verifier has an unknown outcome. Inspect its effects before a new turn.")
         if hook := self.extra.get("pending_tool_hook"):
-            raise ValueError(f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects.")
+            message = f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects."
+            if self.writer.category == DARWIN_RECORDING and self._post_tool_hook_recovery():
+                message += self._headless_hook_skip_hint()
+            raise ValueError(message)
         if (due := self._due_local_hook_status()) and not due["has_saved_input"]:
-            raise ValueError("The saved post-tool hook input could not be retained. Inspect /recovery to skip the unstarted hook.")
+            message = "The saved post-tool hook input could not be retained."
+            if self.writer.category == INTERACTIVE_DARWIN_RECORDING:
+                message += " Inspect /recovery to skip the unstarted hook."
+            elif self._post_tool_hook_recovery():
+                message += self._headless_hook_skip_hint()
+            raise ValueError(message)
         latest = self.attempts.get(len(self.attempts))
         if (latest and latest.get("phase") == "response_repair" and latest.get("outcome") == "failed"
                 and self.extra.get("response_repair") and not self.extra.get("structured_outcome")):
             raise ValueError("The recorded Darwin response correction failed. Inspect its provider attempt before starting a new turn.")
+
+    def _headless_hook_skip_hint(self) -> str:
+        turn = self.writer.id
+        return f" Review `wairu turn show {turn}` before `wairu turn skip-hook {turn} --at {self.writer.tail}`."
+
     def assert_can_resume(self, retry_provider_at: int | None):
         self.check_resume_boundary()
         pending = self.unconfirmed_provider_attempt

@@ -153,6 +153,13 @@ From another terminal in the same workspace, use
 `wairu turn skip-hook TURN_ID --at SEQUENCE`. The conversation can
 then continue with `/resume-turn`.
 
+For a recorded headless Darwin shell call, use `wairu --resume-turn
+TURN_ID` to continue. A saved and unstarted post-tool hook runs before
+the turn observes the original shell exit. If the CLI asks for a
+reviewed skip, use the same `turn show` and `turn skip-hook` commands
+after inspecting the hook's effects. An interrupted pre-tool hook or
+a shell command with no confirmed exit still requires inspection.
+
 ### Give up on the turn but keep the conversation
 
 ```sh

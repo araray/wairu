@@ -1598,17 +1598,20 @@ async def _run_headless(
                 )
                 shell_recovery = all(getattr(CognitiveCycle, feature, False) is True for feature in (
                     "supports_observe_resume", "supports_act_resume", "supports_native_decision_resume",
-                )) and not (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False))
+                ))
                 observe_shell = recorded_config.get("headless_observe_shell_results", shell_recovery)
                 if type(observe_shell) is not bool or (observe_shell and not shell_recovery):
-                    raise ValueError("headless_observe_shell_results requires a boolean and a hook-free Darwin recovery runtime.")
+                    raise ValueError("headless_observe_shell_results requires a boolean and a supporting Darwin runtime.")
                 recorded_config["headless_observe_shell_results"] = observe_shell
+                recover_hooks = observe_shell and (getattr(hooks, "has_pre_tool", False)
+                                                   or getattr(hooks, "has_post_tool", False))
                 route = FlyDarwinRoute.from_client(llmcore, provider, model)
                 await darwin_recording.open({
                     **(darwin_opening or {}), "prompt": prompt, "attachments": attachments,
                     "request_guidance": request_guidance, "darwin_config": recorded_config,
                     "verifier_arguments": darwin_verifier, "effort": route_options.get("effort"),
                     "listed_effort": route_options.get("listed_effort", False), "isolated_key": key_from_dotenv is not None,
+                    **({"local_hook_recovery": True} if recover_hooks else {}),
                     **({"response_contract": answer_contract.record} if answer_contract else {}),
                 }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None,
                     **({"version": DARWIN_RESPONSE_VERSION} if answer_contract else {}))

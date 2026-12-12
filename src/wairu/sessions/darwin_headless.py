@@ -44,7 +44,7 @@ import asyncio
 import logging
 import math
 import time
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -325,7 +325,9 @@ async def run_headless_darwin_turn(
         observe_file_edits = interactive is not None and darwin_config.get("repl_observe_file_edits") is True
         read_observation_bytes = read_observation_limit(darwin_config) if interactive is not None else 0
         shared_review_bytes = darwin_config.get("repl_shared_approval_bytes") if interactive is not None else None
-        record_due_local_hooks = interactive is not None and recording.opening.get("local_hook_recovery") is True
+        record_due_local_hooks = (interactive is not None or policy_shell_review) and (
+            recording.opening.get("local_hook_recovery") is True
+        )
         runtime = contract_digest({"agents": llmcore.config.get("agents", {}), "tools": [
             {"name": tool.name, "schema": tool_argument_schema(tool), "authority": darwin_tool_metadata(tool),
              "idempotent": tool.idempotent}
@@ -396,7 +398,7 @@ async def run_headless_darwin_turn(
                 raise DarwinUnavailable("The recorded Darwin grouped patch requires its original editor tool.")
         effects = DarwinEffectCheckpoint(
             recording, Path(recording.writer.workspace), session_id,
-            turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
+            turn_id=recording.writer.id, record_tool_hooks=interactive is not None or record_due_local_hooks,
             record_due_local_hooks=record_due_local_hooks,
             safe_shell_text=safe_shell_text, safe_hook_evidence=safe_hook_evidence,
             shell_feedback_chars=checkpoint_limits["max_observation_chars"],
@@ -451,9 +453,10 @@ async def run_headless_darwin_turn(
             from wairu.sessions.darwin_approval import DarwinApprovalRecorder, recorded_local_shell
 
             if (not supports_observe_resume or getattr(cycle, "supports_act_resume", False) is not True
-                    or getattr(cycle, "supports_native_decision_resume", False) is not True
-                    or getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False)):
-                raise DarwinUnavailable("The saved headless shell recovery policy requires a hook-free Darwin runtime.")
+                    or getattr(cycle, "supports_native_decision_resume", False) is not True):
+                raise DarwinUnavailable("The saved headless shell recovery policy requires a supporting Darwin runtime.")
+            if not record_due_local_hooks and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False)):
+                raise DarwinUnavailable("The saved headless shell recovery policy requires a hook-free profile.")
             shell = next((tool for tool in tools if recorded_local_shell(tool)), None)
             approvals = DarwinApprovalRecorder(recording, checkpoint_limits, shell=shell, safe_shell_text=safe_shell_text)
             act_resume = approvals.saved_action()
@@ -466,12 +469,6 @@ async def run_headless_darwin_turn(
         if guidance := recording.skipped_hook_guidance():
             initial_context = "\n\n".join(filter(None, (initial_context, guidance)))
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
-        if policy_shell_review and observe_resume is not None and (pending_shell := earlier.get("pending_shell_observation")):
-            shell_exit = recording.shell_exits[pending_shell["effect"]]
-            if not any(call.get("effect") == shell_exit["effect"] for call in executed):
-                executed.append({"name": "run_command", "approved": True, "ok": not observe_resume.result.is_error,
-                                 "exit_code": shell_exit["exit_code"], "timed_out": shell_exit["timed_out"],
-                                 "effect": shell_exit["effect"], "recovered": True})
         if earlier.get(READ_OBSERVATION) is not None:
             eligible_readers = {
                 tool.name for tool in tools if is_observation_reader(tool)
@@ -576,7 +573,7 @@ async def run_headless_darwin_turn(
     if effects is not None:
         if earlier.get("pending_coordination_observation") and any((observe_resume, act_resume, decision_resume)):
             raise ValueError("Conflicting saved Darwin continuation boundaries.")
-        hook_runner = interactive.hook_runner if interactive is not None else None
+        hook_runner = interactive.hook_runner if interactive is not None else hooks
         if coordination_observation := await effects.saved_coordination_observation(
             earlier, hook_runner=hook_runner, state=state,
         ):
@@ -601,13 +598,9 @@ async def run_headless_darwin_turn(
             raise DarwinStop("deadline")
         return remaining
 
-    if effects is not None and earlier.get(DUE_LOCAL_POST_HOOK):
-        if any((observe_resume, act_resume, decision_resume, earlier.get("pending_coordination_observation"))):
-            raise ValueError("Conflicting saved Darwin continuation boundaries.")
-        async with asyncio.timeout(check_deadline()):
-            observe_resume = await effects.saved_local_hook_observation(
-                earlier, hook_runner=hook_runner, state=state,
-            )
+    recover_local_hook = effects is not None and earlier.get(DUE_LOCAL_POST_HOOK) is not None
+    if recover_local_hook and any((observe_resume, act_resume, decision_resume, earlier.get("pending_coordination_observation"))):
+        raise ValueError("Conflicting saved Darwin continuation boundaries.")
 
     model_capacity = limits.max_model_attempts if limits else None
     if attempts is not None and model_capacity is not None:
@@ -709,31 +702,41 @@ async def run_headless_darwin_turn(
             manager._tool_manager, session_id, iteration=iteration, checkpoint=checkpoint, tool_calls=executed,
         )
 
-    updates = stream_cognitive_updates(
-        manager,
-        agent_state=state,
-        session_id=session_id,
-        goal=prompt,
-        max_iterations=max(1, max_iterations - prior_iterations),
-        provider=provider,
-        model=model,
-        skip_validation=skip_validation,
-        effort=effort,
-        listed_effort=listed_effort,
-        pin_route=pin_route,
-        usage=usage,
-        before_publish=verify_before_publish if required_check is not None or recording is not None else None,
-        synthesis_on_progress_stall=synthesis_on_progress_stall,
-        tool_allow=persona_tool_allow,
-        native_decision_prompt=interactive.native_decision_prompt if interactive else None,
-        act_resume=act_resume,
-        decision_resume=decision_resume,
-        observe_resume=observe_resume,
-        reflect_initial_context=reflect_context,
-    )
     cycle_timeout = asyncio.timeout_at(deadline)
     try:
-        async with cycle_timeout, aclosing(updates):
+        async with cycle_timeout, AsyncExitStack() as scope:
+            if recover_local_hook:
+                check_deadline()
+                observe_resume = await effects.saved_local_hook_observation(earlier, hook_runner=hook_runner, state=state)
+            if (policy_shell_review and observe_resume is not None
+                    and (pending_shell := recording.extra.get("pending_shell_observation"))):
+                shell_exit = recording.shell_exits[pending_shell["effect"]]
+                if not any(call.get("effect") == shell_exit["effect"] for call in executed):
+                    executed.append({"name": "run_command", "approved": True, "ok": not observe_resume.result.is_error,
+                                     "exit_code": shell_exit["exit_code"], "timed_out": shell_exit["timed_out"],
+                                     "effect": shell_exit["effect"], "recovered": True})
+            updates = await scope.enter_async_context(aclosing(stream_cognitive_updates(
+                manager,
+                agent_state=state,
+                session_id=session_id,
+                goal=prompt,
+                max_iterations=max(1, max_iterations - prior_iterations),
+                provider=provider,
+                model=model,
+                skip_validation=skip_validation,
+                effort=effort,
+                listed_effort=listed_effort,
+                pin_route=pin_route,
+                usage=usage,
+                before_publish=verify_before_publish if required_check is not None or recording is not None else None,
+                synthesis_on_progress_stall=synthesis_on_progress_stall,
+                tool_allow=persona_tool_allow,
+                native_decision_prompt=interactive.native_decision_prompt if interactive else None,
+                act_resume=act_resume,
+                decision_resume=decision_resume,
+                observe_resume=observe_resume,
+                reflect_initial_context=reflect_context,
+            )))
             finished = bool(response_contract and earlier.get("final_ready")
                             and (required_check is None or earlier.get("terminal_verified")))
             if edit_gate is not None and not any((act_resume, decision_resume, observe_resume)):

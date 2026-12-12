@@ -1309,6 +1309,7 @@ def build_darwin_tool_handler(
     from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope, repeated_workspace_path
     from wairu.sessions.batch_patch import bound_patch
     from wairu.sessions.coding_receipts import local_edit
+    from wairu.sessions.darwin_approval import recorded_local_shell
     from wairu.sessions.darwin_read_observation import is_observation_reader
     from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
     from wairu.sessions.tool_dispatch import (
@@ -1329,6 +1330,7 @@ def build_darwin_tool_handler(
     schema = deepcopy(tool_argument_schema(tool_def))
     metadata = darwin_tool_metadata(tool_def)
     native_edit = local_edit(tool_def)
+    records_headless_hooks = policy_shell_review and recorded_local_shell(tool_def)
     source_read = is_observation_reader(tool_def)
     batch = bound_patch(tool_def) if name == PATCH_FILES and tool_def.execution_target != "remote" else None
     resolve_edit_path = None
@@ -1428,7 +1430,9 @@ def build_darwin_tool_handler(
             if any(key.startswith("_") for key in arguments):
                 raise PermissionError("Internal Swarm arguments are unavailable to the model.")
             coordination_review, swarm_routes = await swarm.review(arguments)
-        hook_checkpoint = checkpoint if checkpoint is not None and checkpoint.record_tool_hooks else None
+        hook_checkpoint = checkpoint if (
+            checkpoint is not None and checkpoint.record_tool_hooks and (not policy_shell_review or records_headless_hooks)
+        ) else None
         if effects is not None:
             effects.check(name, arguments)
 

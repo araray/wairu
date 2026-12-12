@@ -896,6 +896,159 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
         assert len(provider.requests) == total and ledger.read_text() == "ran\n"
 
 
+@pytest.mark.parametrize("boundary", ["due", "started", "private", "pre-settled", "pre-started"])
+def test_headless_darwin_recovers_the_original_shell_with_hooks(tmp_path, boundary):
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger, barrier, release = (tmp_path / name for name in ("invocations", "boundary", "release-hook"))
+    marker = "DIAGNOSTIC_FROM_ORIGINAL_HOOKED_SHELL"
+    private = "--token synthetic-credential-do-not-save"
+
+    def log(label):
+        return f"with Path({str(ledger)!r}).open('a') as log: print({label!r}, file=log)\n"
+
+    def wait_for_release():
+        return (f"Path({str(barrier)!r}).touch()\ndeadline = time.monotonic() + 18\n"
+                f"while not Path({str(release)!r}).exists() and time.monotonic() < deadline: time.sleep(0.05)\n")
+
+    for phase in ("pre", "post"):
+        hook = tmp_path / f"{phase}.py"
+        check = (f"assert data['tool'] == 'run_command' and not data['success'] and {marker!r} in data['result']\n"
+                 if phase == "post" else "assert data['command'].endswith(' -B script.py')\n")
+        hook.write_text("import json, sys, time\nfrom pathlib import Path\ndata = json.load(sys.stdin)\n"
+                        + check + log(phase)
+                        + (wait_for_release() if boundary == {"pre": "pre-started", "post": "started"}[phase] else ""))
+    (workspace / "script.py").write_text(
+        "import sys\nfrom pathlib import Path\n" + log("shell")
+        + (f"print({private!r})\n" if boundary == "private" else "")
+        + f"print({marker!r}, file=sys.stderr)\nraise SystemExit(7)\n"
+    )
+    provider = Script()
+    command = f"{sys.executable} -B script.py"
+
+    def propose(body):
+        if "strategic planning agent" in json.dumps(body):
+            return "1. Run the shell.\n2. Report the exit."
+        return "hooked-shell", "run_command", {"command": command, "output_tail_lines": 3}
+
+    provider.answer = propose
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        original_profile = profile.read_text() + "\n[wairu.hooks]\n" + "".join(
+            f"{phase}_tool = {json.dumps([sys.executable, '-B', str(tmp_path / f'{phase}.py')])}\n"
+            for phase in ("pre", "post")
+        )
+        profile.write_text(original_profile)
+        launcher = hold_after_shell_exit(barrier) if boundary in {"due", "private"} else CLI
+        if boundary == "pre-settled":
+            launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+checkpoint = DarwinRecording.checkpoint
+async def hold(self, *, session_id, extra, **options):
+    await checkpoint(self, session_id=session_id, extra=extra, **options)
+    if (extra.get('pending_native_decision') or {{}}).get('pre_tool'):
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(30)
+DarwinRecording.checkpoint = hold
+main()
+"""]
+        try:
+            turn = cut(workspace, env, profile, [
+                "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+                "-p", "Run the shell and report its diagnostic.",
+            ], barrier.is_file, cli=launcher)
+        finally:
+            release.touch()
+
+        def run(*args):
+            return invoke(workspace, env, profile, *args)
+
+        def resume():
+            return run("--resume-turn", turn, "--output-format", "json")
+
+        shown = run("turn", "show", turn)
+        assert shown.returncode == 0, shown.stderr
+        status = json.loads(shown.stdout)
+        calls = len(provider.requests)
+        assert calls == 2 and not provider.failures
+        assert ledger.read_text().splitlines() == (
+            ["pre"] if boundary.startswith("pre-") else ["pre", "shell", "post"] if boundary == "started"
+            else ["pre", "shell"]
+        )
+        sequence = str(status["through_seq"])
+        if boundary == "pre-started":
+            assert status["pending_tool_hook"]["phase"] == "pre_tool"
+            refused = resume()
+            assert refused.returncode != 0 and "has an unknown outcome" in refused.stderr
+            assert "turn skip-hook" not in refused.stderr
+            skipped = run("turn", "skip-hook", turn, "--at", sequence)
+            assert skipped.returncode != 0 and len(provider.requests) == calls
+            assert ledger.read_text() == "pre\n"
+            return
+        if not boundary.startswith("pre-"):
+            assert status["last_shell_exit"]["exit_code"] == 7
+            assert "pending_shell_observation" not in status and private not in shown.stdout
+        if boundary in {"due", "private"}:
+            assert status["due_local_post_tool_hook"]["has_saved_input"] is (boundary == "due")
+        if boundary in {"started", "private"}:
+            refused = resume()
+            assert refused.returncode != 0 and f"turn skip-hook {turn} --at {sequence}" in refused.stderr
+            assert len(provider.requests) == calls
+            stale = run("turn", "skip-hook", turn, "--at", str(int(sequence) - 1))
+            assert stale.returncode != 0 and "changed" in stale.stderr
+            skipped = run("turn", "skip-hook", turn, "--at", sequence)
+            assert skipped.returncode == 0, skipped.stderr
+            assert json.loads(skipped.stdout)["outcome"] == ("unknown" if boundary == "started" else "not_run")
+            repeat = run("turn", "skip-hook", turn, "--at", sequence)
+            assert repeat.returncode == 0 and json.loads(repeat.stdout) == json.loads(skipped.stdout), repeat.stderr
+        if boundary == "due":
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            with JournalWriter(journal, str(workspace), "", DARWIN_RECORDING, turn).claim():
+                blocked = run("turn", "skip-hook", turn, "--at", sequence)
+                assert blocked.returncode != 0 and "coordinator owns" in blocked.stderr
+            profile.write_text(original_profile + "timeout = 6\n")
+            refused = resume()
+            assert refused.returncode != 0 and "tool authority changed" in refused.stderr
+            assert len(provider.requests) == calls and ledger.read_text() == "pre\nshell\n"
+            profile.write_text(original_profile)
+
+        observations = []
+
+        def finish(body):
+            messages = json.dumps(body["messages"])
+            assert marker in messages and private not in messages
+            observations.append(messages)
+            if boundary != "pre-settled":
+                assert "saved_shell_exit" in messages
+            if "You are a reflective AI agent" in messages:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+            return "Final Answer: The hooked shell exited with status 7."
+
+        provider.answer = finish
+        resumed = resume()
+        assert resumed.returncode == 0 and not provider.failures, resumed.stdout + resumed.stderr
+        result = json.loads(resumed.stdout)
+        assert result["response"] == "The hooked shell exited with status 7."
+        assert len(result["tool_calls"]) == 1
+        if boundary != "pre-settled":
+            assert result["tool_calls"][0]["exit_code"] == 7 and result["tool_calls"][0]["recovered"]
+        if boundary == "started":
+            assert any("Its outcome remains unknown." in messages for messages in observations)
+        elif boundary == "private":
+            assert any("The hook did not run." in messages for messages in observations)
+        assert ledger.read_text().splitlines() == (["pre", "shell"] if boundary == "private" else ["pre", "shell", "post"])
+        calls = len(provider.requests)
+        assert json.loads(resume().stdout) == result and len(provider.requests) == calls
+
+
 @pytest.mark.parametrize("masked_runner", [None, "go_test", "vitest"], ids=["nonzero", "masked-go", "masked-vitest"])
 def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_runner):
     workspace = tmp_path / "checkout"
