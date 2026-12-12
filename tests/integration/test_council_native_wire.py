@@ -479,13 +479,13 @@ main()
         cards.mkdir()
         for name in (over, within):
             (cards / (name.split("/")[1] + ".json")).write_text(json.dumps({
-                "provider": "vllm", "model_type": "chat", "model_id": name,
+                "provider": "review", "model_type": "chat", "model_id": name,
                 "context": {"max_input_tokens": 8192, "max_output_tokens": 150},
                 "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
             }))
         profile = tmp_path / "vllm.toml"
         profile.write_text(
-            '[llmcore]\ndefault_provider="vllm"\n[providers.vllm]\ntype="vllm"\ntransport="httpx"\n'
+            '[llmcore]\ndefault_provider="review"\n[providers.review]\ntype="vllm"\ntransport="httpx"\n'
             f'base_url="{endpoint}/v1"\ndefault_model="{over}"\nfallback_context_length=8192\n'
             f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
             '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
@@ -503,7 +503,7 @@ main()
 
         arguments = (
             "run", "--question", "Which change?", "--option", "A", "--option", "B", "--min-votes", "2",
-            "--seat", f"over=vllm:{over}", "--seat", f"within=vllm:{within}", "--record", "--prompt-ballots",
+            "--seat", f"over=review:{over}", "--seat", f"within=review:{within}", "--record", "--prompt-ballots",
             "--max-output-tokens", "100", "--reasoning-tokens", "50", "--budget", budget, "--order", "fixed",
             *(("--guarded-stream",) if streamed else ()), *(("--no-enforce-output-budget",) if not enforce else ()),
         )
@@ -546,12 +546,13 @@ main()
         assert usage.returncode == 0, (usage.stdout, usage.stderr)
         report = json.loads(usage.stdout)
         assert (report["reasoning_tokens"], report["reasoning_samples"]) == (90, 2)
-        assert (report["cached_input_tokens"], report["cached_input_samples"]) == ((4, 1) if cut else (8, 2))
+        assert (report["cached_input_tokens"], report["cached_input_samples"]) == (8, 2)
         assert (report["input_tokens"], report["output_tokens"], report["settled"]) == (40, 250, 290)
         assert report["token_sources"] == {"ledger": 2}
         assert {row["id"]: row["usage"]["reasoning_tokens"] for row in report["attempts"]} == {
             first["spend_attempt"]: 65, second["spend_attempt"]: 25,
         }
+        assert [row["usage"]["cached_tokens"] for row in report["attempts"]] == [4, 4]
 
 
 @pytest.mark.parametrize(("admit_common", "prepared_only"), [

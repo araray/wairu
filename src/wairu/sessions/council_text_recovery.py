@@ -29,6 +29,9 @@ def _check_reply(reply, quote, seat):
             or thinking is not None and (type(thinking) is not int or output is None or not 0 <= thinking <= output)
             or reasoning is not None and (type(reasoning) is not int or not 0 <= reasoning <= reply["completion_tokens"])):
         raise ValueError("The saved Council text has invalid output allowance evidence")
+    cached = reply.get("cached_prompt_tokens")
+    if cached is not None and (type(cached) is not int or not 0 <= cached <= reply["prompt_tokens"]):
+        raise ValueError("The saved Council text has invalid cache-read evidence")
 
 
 def _output_evidence(reply, usage, policy):
@@ -153,6 +156,8 @@ def recover_seat_replies(review, *, check=None):
             ledger.finish(budget, owner, attempt, usage, model, write_timeout=guard.settlement_wait_seconds)
         ledger.require_settled(budget, owner, attempt, model, usage)
         measured_usage = {**usage, "total_tokens": sum(usage.values()), "token_source": "provider"}
+        if (cached := reply.get("cached_prompt_tokens")) is not None:
+            measured_usage["cached_tokens"] = cached
         output_evidence = _output_evidence(reply, measured_usage, review.opened.get("generation_policy") or {})
         review.recovered[("seat", name)] = RecoveredCouncilReply(start, {
             "requested": body["requested"], "resolved": f"{seat['adapter']}:{model}",
