@@ -1981,14 +1981,17 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
 
     _seed_conversation(workspace)
     _install_blocking_verifier(workspace)
-    if supervised:
-        with (workspace / "fixture.toml").open("a") as config:
+    (workspace / "steer-approval").touch()
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\naccept_attached_prompts=true\n")
+        if supervised:
             config.write("\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n")
     profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
     owner, stopped, output = _start(workspace, profile, crash="cancel-stamped", initial=True)
     observer = workspace / "observer-home"
     observer.mkdir()
     turn = None
+    correction = uuid4().hex
     try:
         turn = _eventually(owner, output, lambda: _pending(workspace))
         [approval] = turn.status()["pending_approvals"]
@@ -2002,6 +2005,9 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                             if row["kind"] == "approval.requested"
                         ]
                         assert record["seq"] == approval["sequence"]
+                        review = await client.call("interaction.read", turn_id=turn.id, request_id=approval["request_id"])
+                        steering = await client.steer_turn(turn.id, correction, at=review["through_seq"], text=FIRST_STEER)
+                        assert steering["state"] == "queued"
                         return record["position"]
 
                 approval_position = asyncio.run(position())
@@ -2039,6 +2045,7 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                 def archive_after_recovery():
                     response = _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
                     assert "Turn cancelled and archived" in response
+                    assert FIRST_STEER in response
                     saved = _turn(workspace)
                     assert saved.archived["unconfirmed"]["effects"][0]["call_id"] == "run_command"
                     assert saved.archived["unconfirmed"]["model_step"] is None
@@ -2063,10 +2070,10 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                         (workspace / "verifier.ready", stop_verifier),
                         (b"Recorded effects remain available", replace_after_stop),
                         (b"Resume from the owner client.", archive_after_recovery),
-                        (b"cancelled and archived", send_next_prompt),
+                        ((("Steer · " + FIRST_STEER).encode(), b"cancelled and archived"), send_next_prompt),
                         (b"Verified conversation continued.", b"\x11"),
                     ],
-                    cwd=workspace, dimensions=(24, 80), line_input=False,
+                    cwd=workspace, dimensions=(28, 100), line_input=False, visible=True,
                 )
     finally:
         _stop(owner, output)
@@ -2079,6 +2086,7 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                         jobs.stop(job_id)
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert not (workspace / "verifier.finished").exists()
+    assert (workspace / "steered-feedback").exists()
     assert not (observer / ".local/share/wairu/journal").exists()
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3 + ["after archive"]
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
