@@ -9,14 +9,17 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AbstractContextManager, closing, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from wairu.sessions.journal import drain_write
 from wairu.sessions.live_process_usage import observe_local_process
 from wairu.sessions.process_usage import encode_resource_usage, valid_resource_usage
+
+if TYPE_CHECKING:
+    from wairu.sessions.windows_command_job import WindowsCommandJob
 
 BASH_PATH = "/bin/bash"
 MAX_OUTPUT_TAIL_LINES = 2_000
@@ -177,6 +180,7 @@ class _CommandCapture(asyncio.SubprocessProtocol):
 
 async def _terminate_command(
     transport: asyncio.SubprocessTransport, capture: _CommandCapture, *, grace: float = 0,
+    windows_job: WindowsCommandJob | None = None,
 ) -> None:
     # POSIX shells and ordinary children share the private group created at spawn.
     # Close our read ends too: a detached descendant can retain a pipe descriptor.
@@ -188,7 +192,9 @@ async def _terminate_command(
     finally:
         try:
             # An operator stop can interrupt the timeout's graceful wait.
-            if os.name == "posix":
+            if windows_job is not None:
+                windows_job.terminate()
+            elif os.name == "posix":
                 with suppress(ProcessLookupError):
                     os.killpg(transport.get_pid(), signal.SIGKILL)
         finally:
@@ -308,7 +314,7 @@ async def run_local_command(
     on_usage: Callable[[dict], None] | None = None,
     on_process_sample: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
-    """Run a command with isolated input, bounded output and process-group cancellation."""
+    """Run a command with isolated input, bounded output and process-tree cancellation."""
     capture = _CommandCapture(output_limit, excerpt=output_excerpt, tail_lines=output_tail_lines)
     loop = asyncio.get_running_loop()
     options = {
@@ -319,35 +325,46 @@ async def run_local_command(
     if (sys.platform == "linux" and on_usage is not None
             and stdin_data is None and on_started is None and not termination_grace):
         return await _run_accounted_command(command, capture, options, timeout_seconds, on_usage, on_process_sample)
-    if isinstance(command, str):
-        pending = loop.subprocess_shell(lambda: capture, command, **options)
-    else:
-        pending = loop.subprocess_exec(lambda: capture, *command, **options)
-    spawn = asyncio.create_task(pending)
-    try:
-        transport, _ = await asyncio.shield(spawn)
-    except asyncio.CancelledError:
-        transport, _ = await spawn
-        await _terminate_command(transport, capture, grace=termination_grace)
-        raise
+    job_scope: AbstractContextManager[WindowsCommandJob | None] = nullcontext()
+    if sys.platform == "win32":
+        from wairu.sessions.windows_command_job import WindowsCommandJob
 
-    async with observe_local_process(transport.get_pid(), on_process_sample):
-        try:
-            if stdin_data is not None:
-                pipe = transport.get_pipe_transport(0)
-                if pipe is not None:
-                    pipe.write(stdin_data)
-                    pipe.close()
-            if on_started is not None:
-                on_started()
-            await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
-        except TimeoutError:
-            await _terminate_command(transport, capture, grace=termination_grace)
-            return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
-        except asyncio.CancelledError:
-            await _terminate_command(transport, capture, grace=termination_grace)
-            raise
+        job_scope = closing(WindowsCommandJob())
+    with job_scope as windows_job:
+        if windows_job is not None:
+            command = windows_job.wrap(command)
+        if isinstance(command, str):
+            pending = loop.subprocess_shell(lambda: capture, command, **options)
         else:
-            return capture.result(transport.get_returncode())
-        finally:
-            transport.close()
+            pending = loop.subprocess_exec(lambda: capture, *command, **options)
+        spawn = asyncio.create_task(pending)
+        try:
+            transport, _ = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            (transport, _), _ = await drain_write(spawn)
+            await _terminate_command(transport, capture, grace=termination_grace, windows_job=windows_job)
+            raise
+
+        async with observe_local_process(transport.get_pid(), on_process_sample):
+            try:
+                if stdin_data is not None:
+                    pipe = transport.get_pipe_transport(0)
+                    if pipe is not None:
+                        pipe.write(stdin_data)
+                        pipe.close()
+                if on_started is not None:
+                    on_started()
+                await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
+            except TimeoutError:
+                await _terminate_command(transport, capture, grace=termination_grace, windows_job=windows_job)
+                return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+            except asyncio.CancelledError:
+                await _terminate_command(transport, capture, grace=termination_grace, windows_job=windows_job)
+                raise
+            else:
+                if windows_job is not None and not windows_job.release_completed():
+                    detail = capture.stderr.finish().strip()
+                    raise OSError(detail or "Windows command failed to start in its job")
+                return capture.result(transport.get_returncode())
+            finally:
+                transport.close()
