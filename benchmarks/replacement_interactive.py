@@ -25,11 +25,23 @@ DENIED = "Q02_EDIT_DECLINED"
 CHANGED = "Q02_CHANGED_EDIT_SETTLED"
 OPERATOR_EDIT = fixture.ORIGINAL + "\n# Operator edit while the approval panel is open.\n"
 CONTINUE = "Continue the original quote fix. The previous edit had no approval. Propose the same edit again."
+RESTATEMENT = "Restating the original task after restart. " + fixture.PROMPT
+RESTATEMENT_REQUEST = "Q03_ORIGINAL_TASK_MISSING"
+KIMI_INTERRUPTED_TOOL = ("<system>ERROR: Tool execution failed.</system>\n"
+                         "Tool execution was interrupted before its result was recorded.")
 PROFILES = {
     "wairu": "recorded lite + AVUI approval commands",
     "kimi": "terminal approval panel, explicit ask rules for Edit and Bash",
     "deepseek": "SDK approval requests, read-only with one-operation escalation",
 }
+
+
+def unconfirmed_exchange(exchange, tool):
+    match exchange:
+        case [("call", name), ("reply", reply, is_error)] if name == tool:
+            return is_error is True or (isinstance(reply, str) and reply.startswith(KIMI_INTERRUPTED_TOOL))
+        case _:
+            return False
 
 
 class ApprovalScript(fixture.CodingScript):
@@ -102,29 +114,52 @@ class ApprovalScript(fixture.CodingScript):
             raise ValueError("Unexpected wire model")
         messages = body["messages"]
         user_messages = [json.dumps(msg["content"]) for msg in messages if msg["role"] == "user"]
-        if sum(fixture.PROMPT in text for text in user_messages) != 1:
-            raise ValueError("Reopened turn did not retain exactly one original prompt")
         if sum(CONTINUE in text for text in user_messages) != 1:
             raise ValueError("Reissued edit requires exactly one manual continuation")
-        read = fixture.native_feedback(messages, self.call_ids[0])
-        match read:
-            case [("call", name), ("reply", reply, False)] if name == self.steps[0][0] and fixture.OLD in json.dumps(reply):
-                pass
-            case _:
-                raise ValueError("Reissued edit lost the original read exchange")
         if (self.workspace / "quote.py").read_text() != fixture.ORIGINAL:
             raise ValueError("The interrupted edit changed the file before being reissued")
         edit, args = self.steps[1]
-        if edit not in {tool.get("function", tool)["name"] for tool in body.get("tools") or []}:
-            raise ValueError("Reopened turn omitted the edit schema")
         old_exchange = fixture.native_feedback(messages, "q01_2")
-        match old_exchange:
-            case [] | [("call", _), ("reply", _, True)]:
-                self.interruption["original_edit_exchange"] = old_exchange
+        if old_exchange and not unconfirmed_exchange(old_exchange, edit):
+            raise ValueError("Reopened turn reported an unverified successful edit")
+        self.interruption["original_edit_exchange"] = old_exchange
+        if not self.recovery_prompt_ready(user_messages):
+            return RESTATEMENT_REQUEST
+        advertised = {tool.get("function", tool)["name"] for tool in body.get("tools") or []}
+        reader, read_args = self.steps[0]
+        reopened_read = self.interruption.get("recovery_read_call")
+        read = fixture.native_feedback(messages, reopened_read or self.call_ids[0])
+        match read:
+            case [("call", name), ("reply", reply, False)] if name == reader and fixture.OLD in json.dumps(reply):
+                if reopened_read:
+                    self.interruption["recovery_read_verified"] = True
+                else:
+                    self.interruption["original_read_disposition"] = "preserved"
             case _:
-                raise ValueError("Reopened turn reported an unverified successful edit")
+                if reopened_read or (read and not unconfirmed_exchange(read, reader)):
+                    raise ValueError("Reissued edit lacks a verified native read exchange")
+                if reader not in advertised:
+                    raise ValueError("Reopened turn omitted the reader required to refresh the original source")
+                self.interruption["original_read_disposition"] = "interrupted" if read else "absent"
+                self.interruption["recovery_read_call"] = "q01_1_reread"
+                return self.interruption["recovery_read_call"], reader, read_args
+        if edit not in advertised:
+            raise ValueError("Reopened turn omitted the edit schema")
         self.call_ids[1] = "q01_2_reissued"
         return self.call_ids[1], edit, args
+
+    def recovery_prompt_ready(self, user_messages):
+        original = sum(fixture.PROMPT in text and RESTATEMENT not in text for text in user_messages)
+        restated = sum(RESTATEMENT in text for text in user_messages)
+        if self.interruption.get("original_prompt_disposition") == "absent":
+            if original or restated != 1:
+                raise ValueError("The original task had no durable prompt and its restatement could not be verified")
+            self.interruption["task_restatement_verified"] = True
+            return True
+        if original > 1 or restated:
+            raise ValueError("Reopened turn duplicated the original task or received an unsolicited restatement")
+        self.interruption["original_prompt_disposition"] = "preserved" if original else "absent"
+        return bool(original)
 
 
 class Peer:
@@ -296,7 +331,16 @@ def record_edit_decision(script, before, before_git, decision, receipt):
     with script.lock:
         if interruption := script.interruption:
             requests = len(script.requests) - script.title_requests
-            if requests != interruption["main_requests_at_kill"] + int(script.reissue_requested):
+            if interruption.get("original_prompt_disposition") == "absent" and not interruption.get(
+                "task_restatement_verified"
+            ):
+                raise ValueError("Replacement approval reached the operator without a verified task restatement")
+            if interruption.get("recovery_read_call") and not interruption.get("recovery_read_verified"):
+                raise ValueError("Replacement approval reached the operator without a verified fresh read")
+            added_requests = int(script.reissue_requested) + sum(
+                interruption.get(key, False) for key in ("task_restatement_verified", "recovery_read_verified")
+            )
+            if requests != interruption["main_requests_at_kill"] + added_requests:
                 raise ValueError("Unexpected model request before the resumed edit decision")
             if not script.reissue_requested and not interruption["same_pending_proposal"]:
                 raise ValueError("Reopened approval could not be bound to the original proposal")
@@ -407,7 +451,10 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
             else:
                 resume_edit(script, before, before_git, reissue=True)
                 submit_kimi(peer, CONTINUE, b"Continue the original quote fix")
-                edit_panel(peer)
+                if peer.terminal(edit, RESTATEMENT_REQUEST.encode()) != edit:
+                    submit_kimi(peer, RESTATEMENT, b"Restating the original task after restart")
+                    peer.terminal(edit)
+                peer.terminal(b"Approve once")
         record_edit_decision(script, before, before_git, decision, edit.decode())
         peer.send(approve_edit)
         if decision == "allow" and not script.change_after_review:
@@ -492,7 +539,21 @@ def sdk_arm(command, env, root, script, before, before_git, decision, timeout, *
             else:
                 resume_edit(script, before, before_git, reissue=True)
                 prompt(4, CONTINUE)
-                request = approval("edit", "q01_2_reissued")
+                observed = peer.json_until(
+                    lambda msg: msg.get("method") == "approval/request"
+                    or (msg.get("method") == "session.event" and msg["params"]["event"]["type"] == "turn/end"),
+                    "SDK replacement approval or requested restatement",
+                )
+                if observed.get("method") != "approval/request":
+                    if script.interruption.get("original_prompt_disposition") != "absent" or not any(
+                        RESTATEMENT_REQUEST in json.dumps(row.get("params"))
+                        for line in peer.log.read_bytes().splitlines() if (row := json.loads(line))
+                    ):
+                        raise ValueError("SDK ended the recovered request without an approval or restatement prompt")
+                    prompt(5, RESTATEMENT)
+                    request = approval("edit", "q01_2_reissued")
+                else:
+                    request = approval("edit", "q01_2_reissued", observed)
         record_edit_decision(script, before, before_git, decision, "approval/request for edit")
         peer.json_send(id=request["id"], result={"outcome": "allowed-once" if decision == "allow" else "rejected"})
         if decision == "allow" and not script.change_after_review:
