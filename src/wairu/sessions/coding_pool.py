@@ -34,7 +34,7 @@ class CodingPool:
         return {"grant": self.grant, "pool": asdict(self)}
 
     @classmethod
-    def preview(cls, client, name, output_limit, *, bind_destinations=False, reactive=False):
+    def preview(cls, client, name, output_limit, *, bind_destinations=False, reactive=False, stream=True):
         from llmcore.exceptions import ConfigError
 
         if reactive:
@@ -44,7 +44,7 @@ class CodingPool:
             bind_destinations = True
         try:
             targets = client.preview_guarded_pool(
-                name, guarded_output_tokens=output_limit, stream=True,
+                name, guarded_output_tokens=output_limit, stream=stream,
                 **({"context_recovery": True} if reactive else {}),
             )
         except ConfigError as exc:
@@ -80,10 +80,10 @@ class CodingPool:
             for offer in self.offers if "destination_revision" in offer
         }
 
-    def require_current(self, client, output_limit, *, reactive=False):
+    def require_current(self, client, output_limit, *, reactive=False, stream=True):
         if self != self.preview(
             client, self.name, output_limit,
-            bind_destinations=bool(self.destination_bindings()), reactive=reactive,
+            bind_destinations=bool(self.destination_bindings()), reactive=reactive, stream=stream,
         ):
             raise ValueError("The guarded pool membership, tariffs or routing policy changed")
 

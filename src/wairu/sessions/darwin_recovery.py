@@ -15,7 +15,7 @@ def inspect_headless_darwin_recovery(recording, *, config_path=None):
     kind, detail, command = _next_boundary(recording, snapshot)
     if config_path is not None:
         command = [command[0], "--config", str(config_path), *command[1:]]
-    if kind in {"resume", "retry_provider", "recover_provider_reply", "recover_swarm"} and recording.opening.get("isolated_key"):
+    if kind in {"resume", "retry_provider", "recover_provider_reply", "recover_pool_fallback", "recover_swarm"} and recording.opening.get("isolated_key"):
         command = [*command, "--key-from-dotenv", "KEY_FILE", "KEY_VARIABLE"]
         snapshot["requires_dotenv_key"] = True
     snapshot["recovery"] = {"kind": kind, "detail": detail, "command": command}
@@ -54,6 +54,8 @@ def _next_boundary(recording, snapshot):
             snapshot["parent_phase"] = attempt
             if attempt["reply_saved"]:
                 return "recover_provider_reply", f"Check the saved guarded reply for phase {attempt['number']} and its charge.", resume
+            if attempt.get("rejected_before_reply"):
+                return "recover_pool_fallback", "Check the saved rejection before continuing the original pool request.", resume
             if attempt["charge_state"] is not None:
                 return "inspect", f"Guarded phase {attempt['number']} has a charge record but no saved reply.", inspect
     elif (attempt := snapshot["pending_provider_at"]) is not None:
@@ -110,6 +112,11 @@ def format_headless_darwin_recovery(snapshot):
         f"Model {snapshot['provider']}:{snapshot['model']}",
         recovery["detail"],
     ]
+    if budget := snapshot.get("parent_budget_id"):
+        parent_route = f"pool {snapshot['parent_pool']}" if snapshot.get("parent_pool") else "direct route"
+        lines.append(f"Darwin parent · {parent_route} · budget {budget}")
+    if (phase := snapshot.get("parent_phase")) and "instance" in phase:
+        lines.append(f"Pending phase {phase['number']} · {phase['instance']}:{phase['model']} · {phase['charge_state'] or 'unreserved'}")
     if reviewer := snapshot.get("swarm_reviewer"):
         budget = reviewer["budget_id"]
         scope = f" · budget {budget}" if budget else ""

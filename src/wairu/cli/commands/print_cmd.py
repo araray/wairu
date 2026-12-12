@@ -763,9 +763,6 @@ def print_command(
         if council_preset is not None and council_budget is None:
             print("Error: Headless Darwin private Council requires its own --council-budget.", file=sys.stderr)
             return EXIT_FATAL
-        if pool is not None:
-            print("Error: Recorded Darwin parent spending currently requires a direct provider and model.", file=sys.stderr)
-            return EXIT_FATAL
         if any((route, preview_context, spec_workflow_scope,
                 pin_task, allow_steering, allow_questions, review_tools, require_edit,
                 retry_read_timeout, reserve_check_round)):
@@ -796,6 +793,7 @@ def print_command(
                 "darwin_swarm_scope": swarm_scope, "swarm_retry": swarm_recovery,
                 "darwin_swarm_route": swarm_route, "darwin_swarm_budget": swarm_budget,
                 "darwin_parent_budget": budget,
+                "darwin_parent_pool": pool,
                 "council_preset": council_preset, "council_budget": council_budget,
                 "council_settings": wairu_config.get("council", {}),
                 "coordination_settings": wairu_config.get("coordination", {}),
@@ -1439,6 +1437,7 @@ async def _run_headless(
     darwin_swarm_route: str | None = None,
     darwin_swarm_budget: str | None = None,
     darwin_parent_budget: str | None = None,
+    darwin_parent_pool: str | None = None,
     validate_config: Callable[[Any], None] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
@@ -1448,6 +1447,17 @@ async def _run_headless(
         # Let llmcore initialize from its own configured defaults. Wairu's
         # single-route model defaults do not select or override pool members.
         provider = model = None
+    if darwin_parent_pool is not None:
+        from llmcore.api import LLMCore
+
+        from wairu.sessions.darwin_parent_spending import parent_pool_anchor
+
+        try:
+            effective = LLMCore.load_config(str(config) if config else None)
+            provider, model = parent_pool_anchor(effective, darwin_parent_pool)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_FATAL
 
     # W0: build the shared Grimoire control plane FIRST (llmcore receives the
     # instance).  Deliberately outside the try below: a broken user overlay is
@@ -1630,7 +1640,7 @@ async def _run_headless(
         darwin_session_start = True
         parent_spend = None
         if darwin_recording is not None:
-            from wairu.sessions.darwin_parent_spending import PARENT_SPEND, DarwinParentSpending, prepare_parent_spend
+            from wairu.sessions.darwin_parent_spending import PARENT_SPEND, DarwinParentSpending, prepare_parent_pool, prepare_parent_spend
             from wairu.sessions.darwin_recording import headless_stream_decision_limit
             from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 
@@ -1640,7 +1650,8 @@ async def _run_headless(
                 from wairu.sessions.darwin_approval import edit_preview_bytes
                 from wairu.sessions.darwin_read_observation import read_observation_limit
                 from wairu.sessions.darwin_recording import (
-                    DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION,
+                    DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION,
+                    DARWIN_HEADLESS_STREAM_RESEND_VERSION,
                     DARWIN_HEADLESS_SWARM_STREAM_VERSION, DARWIN_HEADLESS_SWARM_VERSION,
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
@@ -1696,7 +1707,13 @@ async def _run_headless(
                 )
                 route = FlyDarwinRoute.from_client(llmcore, provider, model)
                 parent_scope = None
-                if darwin_parent_budget is not None:
+                if darwin_parent_pool is not None:
+                    parent_scope = await asyncio.to_thread(
+                        prepare_parent_pool, llmcore, darwin_recording, route, darwin_parent_budget, recorded_config,
+                        stream=bool(headless_stream_decision_limit(recorded_config)), name=darwin_parent_pool,
+                    )
+                    version = DARWIN_HEADLESS_GUARDED_POOL_VERSION
+                elif darwin_parent_budget is not None:
                     parent_scope = await asyncio.to_thread(
                         prepare_parent_spend, llmcore, darwin_recording, route, darwin_parent_budget, recorded_config,
                         stream=bool(headless_stream_decision_limit(recorded_config)),

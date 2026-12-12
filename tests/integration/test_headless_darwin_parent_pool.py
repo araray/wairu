@@ -1,0 +1,160 @@
+"""Exercise the parent pool with distinct native adapters and real journal cuts."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from benchmarks import replacement
+from tests.integration.test_recorded_darwin import cut, invoke, profile_for
+from tests.integration.test_repl_route_picker import Script
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.spending import BudgetLedger
+
+
+@pytest.mark.parametrize("boundary", ["rejection", "retained", "ambiguous", "limit"])
+def test_guarded_parent_pool_spends_and_recovers_the_original_offer(tmp_path, boundary):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "artifact.txt"
+    primary, fallback, unused = Script(), Script(), Script()
+    calls = []
+    answer = "The pooled reply wrote the original artifact once."
+
+    def respond(body, offer):
+        rendered = json.dumps(body["messages"])
+        if "strategic planning agent" in rendered:
+            calls.append((offer, "plan"))
+            assert offer == "primary" and body["max_tokens"] == 256
+            return "1. Write the original artifact.\n2. Report the result."
+        if not target.exists():
+            calls.append((offer, "tool"))
+            assert bool(body["stream"]) is (boundary != "rejection")
+            assert body["model"] == (replacement.MODEL if offer == "primary" else "moonshot-v1-8k")
+            if offer == "fallback":
+                assert body["top_p"] == 0.92
+            if offer == "primary":
+                status = 503 if boundary == "ambiguous" else 429
+                return replacement.HttpFailure(status, {"message": "fixture admission response", "type": "fixture"})
+            return "pool-native-call", "write_file", {"path": target.name, "content": "Approved bytes\n"}
+        if "You are a reflective AI agent" in rendered:
+            calls.append((offer, "reflect"))
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.90"
+        calls.append((offer, "answer"))
+        return f"Final Answer: {answer}"
+
+    primary.answer = lambda body: respond(body, "primary")
+    fallback.answer = lambda body: respond(body, "fallback")
+    unused.answer = lambda body: pytest.fail("Pool advanced past its authorized route")
+    marker = tmp_path / "cut"
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+import threading
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_parent_spending import DarwinParentSpending
+from wairu.sessions.journal import JournalWriter
+
+write = JournalWriter.record
+save = DarwinParentSpending._save
+
+async def checkpoint(self, command, kind, body, **kwargs):
+    seq = await write(self, command, kind, body, **kwargs)
+    if {boundary!r} == 'rejection' and body.get('darwin_parent_rejection'):
+        Path({str(marker)!r}).touch()
+        await asyncio.Event().wait()
+    return seq
+
+def retain(self, binding, key, proof):
+    save(self, binding, key, proof)
+    if {boundary!r} == 'retained' and binding['phase'] == 'think' and binding['offer'] == 1:
+        Path({str(marker)!r}).touch()
+        threading.Event().wait()
+
+JournalWriter.record = checkpoint
+DarwinParentSpending._save = retain
+main()
+"""]
+
+    with (replacement.serve(primary) as first, replacement.serve(fallback) as second,
+          replacement.serve(unused) as third):
+        env, profile = profile_for(tmp_path, first)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        with profile.open("a") as config:
+            if boundary != "rejection":
+                config.write("headless_stream_decision_bytes=4096\n")
+            config.write(f"""
+[providers.primary]
+type="deepseek"
+base_url="{first}/v1"
+default_model="{replacement.MODEL}"
+thinking="disabled"
+api_key="{replacement.KEY}"
+[providers.standby]
+type="kimi"
+base_url="{second}/v1"
+default_model="moonshot-v1-8k"
+responses_api="never"
+api_key="{replacement.KEY}"
+[providers.unused]
+type="kimi"
+base_url="{third}/v1"
+default_model="moonshot-v1-8k"
+responses_api="never"
+api_key="{replacement.KEY}"
+[routing.pools.parent]
+strategy="priority"
+affinity="{'session' if boundary == 'retained' else 'none'}"
+max_attempts={1 if boundary == "limit" else 2}
+targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k?top_p=0.92", "unused:moonshot-v1-8k"]
+""")
+        ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+        budget = ledger.create(1_000_000_000, 256)
+        common = ["--engine", "darwin", "--record-turn", "--budget", budget, "--pool", "parent",
+                  "--allowed-tools", "write_file", "-p", "Write the original artifact once."]
+
+        def run(*args):
+            return invoke(workspace, env, profile, *args, timeout=85)
+
+        if boundary in {"ambiguous", "limit"}:
+            failed = run(*common, "--output-format", "json")
+            assert failed.returncode and failed.stdout, failed.stderr
+            turn = json.loads(failed.stdout)["turn_id"]
+            result = run("--resume-turn", turn, "--output-format", "json")
+            assert result.returncode and not target.exists(), (result.stdout, result.stderr)
+            assert calls == [("primary", "plan"), ("primary", "tool")]
+            assert [row["state"] for row in ledger.status(budget, attempts=True)["attempts"]] == ["settled", "unknown"]
+            return
+
+        turn = cut(workspace, env, profile, [*common, "--output-format", "jsonl"], marker.is_file, cli=launcher, timeout=85)
+        expected = [("primary", "plan"), ("primary", "tool")]
+        assert calls == expected + ([("fallback", "tool")] if boundary == "retained" else [])
+        assert not target.exists()
+        report = json.loads(run("turn", "recovery", turn, "--json").stdout)
+        assert report["parent_pool"] == "parent"
+        assert report["recovery"]["kind"] == ("recover_provider_reply" if boundary == "retained" else "recover_pool_fallback")
+        assert report["parent_phase"]["instance"] == ("standby" if boundary == "retained" else "primary")
+        before = ledger.status(budget, attempts=True)["attempts"]
+        if boundary == "retained":
+            original = profile.read_text()
+            profile.write_text(original.replace(second, third))
+            denied = run("--resume-turn", turn, "--output-format", "json")
+            assert denied.returncode and "pool membership" in denied.stderr and not unused.requests, denied.stderr
+            profile.write_text(original)
+
+        resumed = run("--resume-turn", turn, "--output-format", "json")
+        assert resumed.returncode == 0 and not any(p.failures for p in (primary, fallback, unused)), (resumed.stdout, resumed.stderr)
+        result = json.loads(resumed.stdout)
+        assert result["response"] == answer and target.read_text() == "Approved bytes\n"
+        assert calls.count(("primary", "plan")) == calls.count(("primary", "tool")) == calls.count(("fallback", "tool")) == 1
+        if boundary == "retained":
+            assert calls[-1] == ("fallback", "answer")
+        assert len([effect for effect in result["native_effects"] if effect["tool"] == "write_file"]) == 1
+        after = ledger.status(budget, attempts=True)["attempts"]
+        assert [row["id"] for row in after[:len(before)]] == [row["id"] for row in before]
+        assert [row["quote"]["configured_instance"] for row in after[:3]] == ["primary", "primary", "standby"]
+        assert [row["state"] for row in after[:3]] == ["settled", "unknown", "settled"]
+        assert len(after) == len(calls) and not unused.requests

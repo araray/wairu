@@ -117,8 +117,14 @@ TURN_ID` to see whether the phase has a saved reply, then use
 with `wairu budget extend` to keep the same plan and prior charges.
 `[wairu.darwin].headless_guarded_reply_bytes` controls the bounded private
 reply storage. If only a charge is available, recovery shows the attempt
-for inspection. Parent pools and managed generation billing have separate
-transport requirements. Council and Swarm grants keep their own budgets.
+for inspection. Council and Swarm grants keep their own budgets.
+
+Use `--pool NAME` in place of `--model` to give the Darwin parent a pool
+of native card-priced routes. Wairu pins the pool's members, destinations,
+tariffs, and routing settings. A verified SDK rate-limit rejection can
+advance to another member under the configured attempt limit. Recovery
+reopens the selected offer or continues from the verified rejection.
+Session affinity follows the last confirmed serving member across restarts.
 
 ## Pattern 5: structured answers
 

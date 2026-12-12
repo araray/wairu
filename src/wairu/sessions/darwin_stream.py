@@ -208,9 +208,10 @@ def supports_native_decision_stream(client: Any, provider: Any, model: str) -> b
     return callable(can_seal) and can_seal(provider, model)
 
 
-async def _collect_native_decision(provider: Any, stream: AsyncIterator, observation: Any, byte_limit: int) -> dict:
+async def _collect_native_decision(provider: Any, stream: AsyncIterator, observation: Any, byte_limit: int,
+                                   *, guarded=False) -> dict:
     """Drain and verify a native stream before exposing a decision to Darwin."""
-    from llmcore.routing.reservations import reported_token_counts
+    from llmcore.routing.reservations import SpendError, reported_token_counts
     from llmcore.sessions.completion import NativeStreamEvidence, StreamCompletionUnconfirmed
 
     evidence = NativeStreamEvidence(
@@ -245,6 +246,8 @@ async def _collect_native_decision(provider: Any, stream: AsyncIterator, observa
             if reason == "length" or evidence.tool_rejection is not None:
                 raise StreamCompletionUnconfirmed("Incomplete native decision")
         except Exception as exc:
+            if guarded and isinstance(exc, SpendError):
+                raise
             # An opened stream may have been billed. Unwind past the SDK's
             # normal model retries and require an explicit journal-bound resend.
             raise DarwinStop("native_stream_unconfirmed") from exc
@@ -283,7 +286,8 @@ class _MeteredDarwinProvider:
         wire_kwargs = kwargs
         if native_budget is not None:
             options = getattr(self._provider, "stream_receipt_options", None)
-            wire_kwargs = {**kwargs, **(options() if callable(options) else {}), "stream": True}
+            pooled = self._usage.parent_spend is not None and self._usage.parent_spend.pool is not None
+            wire_kwargs = {**kwargs, **(options() if not pooled and callable(options) else {}), "stream": True}
         if self._usage.parent_spend is not None:
             try:
                 return await self._guarded_chat(model, kwargs, wire_kwargs, native_budget)
@@ -359,11 +363,7 @@ class _MeteredDarwinProvider:
                 logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
 
     async def _guarded_chat(self, model, kwargs, wire, native_budget):
-        from llmcore.exceptions import RequestScheduleError
-        from llmcore.routing.reservations import DestinationChanged, SpendError, SpendUnconfirmed
-        from llmcore.routing.scheduling import call_provider
-
-        from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT
+        from llmcore.providers.base import adapter_name
 
         spend, checkpoint = self._usage.parent_spend, self._usage.fly_attempts
         if wire.get("stream") and native_budget is None:
@@ -371,48 +371,81 @@ class _MeteredDarwinProvider:
         state = _workspace_state.get()
         current = state.current_iteration if state is not None else None
         iteration = current.iteration_number if current is not None else 0
-        provider = self._provider.get_name()
-        coordinate = (provider, self._instance, model, self._phase, wire, iteration)
-        binding, response = await spend.recover(*coordinate)
+        coordinate = (adapter_name(self._provider), self._instance, model, self._phase, wire, iteration)
+        binding, response, rejected = await spend.recover(*coordinate)
         if binding is not None and not spend.already_completed(binding):
             await self._finish_guarded(checkpoint, binding, response, kwargs, recovering=True)
         if response is not None:
             self._guarded_finish_reason(response, native_budget)
             return response
 
-        self._usage.admit_model_attempt()
-        binding = spend.binding(checkpoint.started + 1, *coordinate)
+        async def dispatch(offer=None, options=None):
+            self._usage.admit_model_attempt()
+            member = spend.binding(checkpoint.started + 1, *coordinate, offer=offer, options=options)
+            selected_wire = spend.offer_wire(offer, wire, options) if offer is not None else wire
+            return await self._dispatch_guarded(member, checkpoint, kwargs, selected_wire, native_budget)
+
+        if spend.pool is None:
+            response = await dispatch()
+        else:
+            try:
+                response = await spend.dispatch_pool(wire, dispatch, rejected=rejected)
+            except Exception as exc:
+                self._stop_guarded_request(exc)
+        self._guarded_finish_reason(response, native_budget)
+        return response
+
+    async def _dispatch_guarded(self, binding, checkpoint, kwargs, wire, native_budget):
+        from llmcore.routing.reservations import pooled_fallback_error
+        from llmcore.routing.scheduling import call_provider
+
+        from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT
+
+        spend = self._usage.parent_spend
+        provider, instance, model = spend.route(binding)
+        adapter = spend.provider(instance)
         trace = self._usage.trace
         link = trace.darwin_request_link(self._request) if trace is not None and self._request is not None else None
-        await checkpoint.begin(provider, model, instance=self._instance, phase=self._phase.replace(".", "_"), trace=link,
+        await checkpoint.begin(provider, model, instance=instance, phase=self._phase.replace(".", "_"), trace=link,
                                extra={PARENT_ATTEMPT: binding})
         started = monotonic_ns()
         failure = None
+        response = None
+        rejected = False
         try:
-            reply = await call_provider(self._provider, schedule=spend.schedule, model=model, instance=self._instance,
+            reply = await call_provider(adapter, schedule=spend.schedule, model=model, instance=instance,
                                         observations=self._request, guarded_attempt=spend.attempt(binding), **wire)
             if native_budget is not None:
                 await _collect_native_decision(
-                    self._provider, reply, self._request.latest if self._request is not None else None, native_budget,
+                    adapter, reply, self._request.latest if self._request is not None else None, native_budget, guarded=True,
                 )
             response = await spend.confirmed(binding, recover=False)
         except BaseException as exc:
             failure = exc
-            if isinstance(exc, DestinationChanged):
-                raise DarwinStop("guarded_parent_changed", str(exc)) from None
-            if isinstance(exc, RequestScheduleError) and not exc.during_release:
-                raise DarwinStop("provider_schedule_denied", "The guarded Darwin phase could not acquire route capacity.") from None
-            if isinstance(exc, SpendError) and not isinstance(exc, SpendUnconfirmed):
-                raise DarwinStop("budget_denied", str(exc)) from None
-            # Unwind before the provider manager can retry a paid or unconfirmed request.
-            if isinstance(exc, Exception):
-                raise DarwinStop("guarded_reply_unconfirmed", "The guarded Darwin request did not confirm its outcome.") from None
+            rejected = spend.pool is not None and pooled_fallback_error(exc) is not None
+            if not rejected and isinstance(exc, Exception):
+                self._stop_guarded_request(exc)
             raise
         finally:
             await self._finish_guarded(checkpoint, binding, response, kwargs, failure=failure,
-                                       elapsed=monotonic_ns() - started)
-        self._guarded_finish_reason(response, native_budget)
+                                       elapsed=monotonic_ns() - started, rejected=rejected)
         return response
+
+    @staticmethod
+    def _stop_guarded_request(exc):
+        from llmcore.exceptions import PromptBlockedError, RequestScheduleError
+        from llmcore.routing.reservations import DestinationChanged, SpendError, SpendUnconfirmed
+
+        if isinstance(exc, DestinationChanged):
+            raise DarwinStop("guarded_parent_changed", str(exc)) from None
+        if isinstance(exc, PromptBlockedError):
+            raise DarwinStop("provider_policy_blocked", "Routing policy blocked the guarded Darwin phase.") from None
+        if isinstance(exc, RequestScheduleError) and not exc.during_release:
+            raise DarwinStop("provider_schedule_denied", "The guarded Darwin phase could not acquire route capacity.") from None
+        if isinstance(exc, SpendError) and not isinstance(exc, SpendUnconfirmed):
+            raise DarwinStop("budget_denied", str(exc)) from None
+        # Unwind before the provider manager can retry an ambiguous paid call.
+        raise DarwinStop("guarded_reply_unconfirmed", "The guarded Darwin request did not confirm its outcome.") from None
 
     def _guarded_finish_reason(self, response, native_budget):
         if self._phase in {"think", "think.activity", "finalize"}:
@@ -420,20 +453,27 @@ class _MeteredDarwinProvider:
             if native_budget is not None and self._usage.answer_truncated:
                 raise DarwinStop("native_stream_unconfirmed", "The saved native decision reached its output limit.")
 
-    async def _finish_guarded(self, checkpoint, binding, response, kwargs, *, recovering=False, failure=None, elapsed=0):
+    async def _finish_guarded(self, checkpoint, binding, response, kwargs, *, recovering=False, failure=None, elapsed=0,
+                              rejected=False):
+        from wairu.sessions.darwin_parent_spending import PARENT_REJECTION
+
+        spend = self._usage.parent_spend
         extra = None
         guard = None
-        if response is not None:
+        if rejected:
+            extra = {PARENT_REJECTION: {"number": binding["number"], "status": 429}}
+            guard = partial(spend.check_rejection, binding)
+        elif response is not None:
             if self._checkpoint_result is not None:
                 extra = self._checkpoint_result(response)
                 if isawaitable(extra):
                     extra = await extra
             elif self._phase == "think" and kwargs.get("tools") and self._usage.approvals is not None:
                 extra = self._usage.approvals.stage_response(_workspace_state.get(), response, binding["number"])
-            guard = self._usage.parent_spend.settlement_check(binding, response)
-        record = self._usage.observe(self._provider.get_name(), self._usage.parent_spend.model,
-                                     response, instance=self._instance, phase=self._phase.replace(".", "_"), elapsed_ns=elapsed,
-                                     failure=failure)
+            guard = spend.settlement_check(binding, response)
+        provider, instance, model = spend.route(binding)
+        record = self._usage.observe(provider, model, response, instance=instance,
+                                     phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure)
         if response is None and recovering:
             record["outcome"] = "failed"
         await checkpoint.finish(binding["number"], record, extra=extra, before_insert=guard, recovering=recovering)
@@ -455,7 +495,7 @@ async def repair_darwin_answer(adapter, instance, model, usage, request, checkpo
 
             fields = trace.darwin_provider_options(tool_catalog=())
             if (observer := fields.get("attempt_observer")) is not None:
-                observed = ObservationRequest(observer, None, fields.get("attempt_context"))
+                observed = ObservationRequest(observer, usage.parent_pool_name, fields.get("attempt_context"))
         transport = _MeteredDarwinProvider(adapter, usage, instance, observed, "response_repair", checkpoint_result=checkpoint)
         return await transport.chat_completion(model=model, context=[Message(**row) for row in request["messages"]],
                                                stream=False, **options)
@@ -504,7 +544,7 @@ class _MeteredDarwinProviderManager:
             if observer is not None:
                 from llmcore.routing.observations import ObservationRequest
 
-                request = ObservationRequest(observer, None, options.get("attempt_context"))
+                request = ObservationRequest(observer, usage.parent_pool_name, options.get("attempt_context"))
             wrapped = _MeteredDarwinProvider(provider, usage, instance, request, phase)
             # Cover retry delays as well as the adapter await. A provider's
             # own TimeoutError retains its meaning unless our deadline fired.
@@ -752,6 +792,12 @@ class DarwinUsage:
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
+
+    @property
+    def parent_pool_name(self) -> str | None:
+        if self.parent_spend is not None and self.parent_spend.pool is not None:
+            return self.parent_spend.pool.name
+        return None
 
     def admit(self) -> float | None:
         if self.effects is not None:

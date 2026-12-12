@@ -60,7 +60,7 @@ subcommand; put them after `run` instead.
 | `--response-schema PATH` | Validate the answer against a JSON Schema (Draft 2020-12). |
 | `--max-tool-rounds N` | Tool-capable steps for new Lite turns. `0` disables tools. |
 | `--tool-schema-budget TOKENS` | Cap tool schema tokens; extra tools are found with `find_tools`. |
-| `--budget ID` [`--pool NAME`] | Workspace spending limit for a new recorded turn. Lite accepts pools. Darwin accepts a direct card-priced native route. |
+| `--budget ID` [`--pool NAME`] | Workspace spending limit for a new recorded turn. Darwin accepts a direct card-priced native route or a pool of such routes. |
 | `--swarm` | Give the turn a read-only reviewer swarm tool (`agent_swarm`). |
 | `--swarm-retry 'BATCH --generation G [--member N]'` | Recover a headless swarm on `--resume-turn`. |
 | `--council-preset PRESET` + `--council-budget ID` (or `--budget`) | Give the turn a private Council tool (`agent_council`). |

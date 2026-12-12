@@ -33,6 +33,7 @@ HOST_STOP_MESSAGES = {
     "limits_unavailable": "Darwin could not enforce the configured headless limits.",
     "operator_interrupt": "Darwin was interrupted by the operator.",
     "provider_schedule_denied": "Darwin could not acquire capacity on the recorded provider route.",
+    "provider_policy_blocked": "Routing policy blocked the guarded Darwin phase.",
     "verification_unavailable": "Darwin could not start with the required local verifier.",
 }
 

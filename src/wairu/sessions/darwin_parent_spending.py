@@ -9,12 +9,14 @@ from functools import partial
 from importlib.util import find_spec
 from uuid import NAMESPACE_URL, uuid5
 
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.darwin_retry import provider_request_digest
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import BudgetLedger, _has_table
 
 PARENT_SPEND = "darwin_parent_spend"
 PARENT_ATTEMPT = "darwin_parent_attempt"
+PARENT_REJECTION = "darwin_parent_rejection"
 _PROOFS = "darwin_guarded_replies"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -27,7 +29,9 @@ def guarded_reply_limit(config):
 
 
 def validate_parent_spend(scope, route, config):
-    if (not isinstance(scope, dict) or scope.keys() != {"budget", "adapter", "destination", "quote", "max_bytes"}
+    common = {"budget", "adapter", "destination", "quote", "max_bytes"}
+    pooled = {"pool", "pool_output_limit", "pool_provider_scopes", "routing_settings"}
+    if (not isinstance(scope, dict) or scope.keys() not in (common, common | pooled)
             or not isinstance(scope["budget"], str) or not re.fullmatch(r"[0-9a-f]{32}", scope["budget"])
             or not isinstance(scope["adapter"], str) or not scope["adapter"]
             or not isinstance(scope["destination"], str) or not _DIGEST.fullmatch(scope["destination"])
@@ -42,6 +46,33 @@ def validate_parent_spend(scope, route, config):
             or any(type(quote[k]) is not int or quote[k] < 0 for k in ("input_limit", "output_limit", "input_nusd", "output_nusd"))
             or not quote["input_limit"] or not quote["output_limit"]):
         raise ValueError("Invalid recorded Darwin parent spending tariff.")
+    if "pool" in scope:
+        pool = _pool(scope)
+        scopes = scope["pool_provider_scopes"]
+        if (not pool.destination_bindings() or not isinstance(scopes, dict)
+                or scopes.keys() != {offer["instance"] for offer in pool.offers}
+                or any(not isinstance(pin, str) or not _DIGEST.fullmatch(pin) for pin in scopes.values())
+                or not isinstance(scope["routing_settings"], str) or not _DIGEST.fullmatch(scope["routing_settings"])
+                or type(scope["pool_output_limit"]) is not int or any(
+                    offer["quote"]["output_limit"] > scope["pool_output_limit"] for offer in pool.offers
+                ) or _offer_scope(pool.offers[0]) != {k: scope[k] for k in ("adapter", "destination", "quote")}):
+            raise ValueError("Invalid recorded Darwin parent pool scope.")
+
+
+def _pool(scope):
+    record = scope["pool"]
+    name = record.get("name") if isinstance(record, dict) else None
+    if not isinstance(name, str) or not name:
+        raise ValueError("Invalid recorded Darwin parent pool.")
+    return CodingPool.from_record(name, record)
+
+
+def _offer_scope(offer):
+    return {"adapter": offer["provider"], "destination": offer["destination_revision"], "quote": offer["quote"]}
+
+
+def _route_scope(scope, binding):
+    return _offer_scope(scope["pool"]["offers"][binding["offer"]]) if "pool" in scope else scope
 
 
 def _charge_key(turn, number):
@@ -50,7 +81,17 @@ def _charge_key(turn, number):
 
 def validate_parent_attempt(recording, binding, row):
     scope = recording.opening.get(PARENT_SPEND)
-    if (scope is None or not isinstance(binding, dict) or binding.keys() != {"number", "key", "phase", "input", "iteration"}
+    fields = {"number", "key", "phase", "input", "iteration"}
+    if scope is None or not isinstance(binding, dict):
+        raise ValueError("Missing recorded Darwin parent model authority.")
+    if "pool" in scope:
+        fields |= {"offer", "options", "phase_input"}
+        if (type(index := binding.get("offer")) is not int or not 0 <= index < len(scope["pool"]["offers"])
+                or not isinstance(binding.get("options"), dict) or not isinstance(binding.get("phase_input"), str)
+                or not _DIGEST.fullmatch(binding["phase_input"])):
+            raise ValueError("Invalid recorded Darwin parent pool attempt.")
+    selected = _route_scope(scope, binding)
+    if (binding.keys() != fields
             or type(binding["number"]) is not int or binding["number"] != len(recording.attempts) + 1
             or binding["key"] != _charge_key(recording.writer.id, binding["number"])
             or not isinstance(binding["input"], str) or not _DIGEST.fullmatch(binding["input"])
@@ -59,7 +100,7 @@ def validate_parent_attempt(recording, binding, row):
             or row.get("number") != binding["number"]
             or row.get("outcome") != "started"
             or (row.get("provider"), row.get("model"), row.get("configured_instance")) != (
-                scope["adapter"], scope["quote"]["model"], scope["quote"]["configured_instance"],
+                selected["adapter"], selected["quote"]["model"], selected["quote"]["configured_instance"],
             )):
         raise ValueError("Invalid recorded Darwin parent model attempt.")
 
@@ -89,7 +130,11 @@ def parent_recovery_status(recording):
         saved = _has_table(db, _PROOFS) and db.execute(
             "SELECT 1 FROM darwin_guarded_replies WHERE turn=? AND number=?", (recording.writer.id, binding["number"]),
         ).fetchone() is not None
-    return {"number": binding["number"], "phase": binding["phase"], "charge_state": state, "reply_saved": saved}
+    scope = recording.opening[PARENT_SPEND]
+    route = _route_scope(scope, binding)
+    return {"number": binding["number"], "phase": binding["phase"], "charge_state": state, "reply_saved": saved,
+            **({"offer": binding["offer"], "model": route["quote"]["model"], "instance": route["quote"]["configured_instance"],
+                "rejected_before_reply": binding["number"] in recording.parent_rejections} if "pool" in scope else {})}
 
 
 def _quote_route(client, provider, model, cap, stream):
@@ -118,6 +163,38 @@ def prepare_parent_spend(client, recording, route, budget, config, *, stream):
     return scope
 
 
+def parent_pool_anchor(config, name):
+    from llmcore.routing.pools import Pool
+
+    pools = config.get("routing.pools", {})
+    raw = pools.get(name) if isinstance(pools, dict) else None
+    if raw is None:
+        raise ValueError("Unknown guarded Darwin parent pool.")
+    target = Pool.from_config(name, raw).targets[0]
+    if not target.model:
+        raise ValueError("The first guarded Darwin parent pool member needs an explicit model.")
+    return target.instance or target.provider, target.model
+
+
+def prepare_parent_pool(client, recording, route, budget, config, *, stream, name):
+    if not callable(getattr(client.routing, "execute_prepared_guarded_pool", None)):
+        raise ValueError("The installed llmcore cannot recover a guarded pool over prepared Darwin phases.")
+    guard = _ledger(recording).bind(budget, _owner(recording))
+    pool = CodingPool.preview(client, name, guard.output_limit, bind_destinations=True, stream=stream)
+    scope = {"budget": budget, **_offer_scope(pool.offers[0]), "pool": asdict(pool),
+             "max_bytes": guarded_reply_limit(config), "pool_output_limit": guard.output_limit,
+             "pool_provider_scopes": _provider_scopes(client, pool),
+             "routing_settings": contract_digest(client.routing.settings())}
+    validate_parent_spend(scope, route, config)
+    return scope
+
+
+def _provider_scopes(client, pool):
+    from wairu.repl.model_catalog import provider_config_scope
+
+    return {offer["instance"]: provider_config_scope(client, offer["instance"]) for offer in pool.offers}
+
+
 class DarwinParentSpending:
     def __init__(self, client, recording, *, provider, model, stream):
         from llmcore.routing.reservations import SpendQuote
@@ -128,8 +205,17 @@ class DarwinParentSpending:
         self._scope = recording.opening[PARENT_SPEND]
         self._writer = recording.writer
         self._quote = SpendQuote(**self._scope["quote"])
-        self._guard = self._ledger.bind(self._scope["budget"], _owner(recording), output_limit=self._quote.output_limit)
-        if any(self._scope[k] != v for k, v in _quote_route(client, provider, model, self._guard.output_limit, stream).items()):
+        self.pool = _pool(self._scope) if "pool" in self._scope else None
+        cap = self._scope.get("pool_output_limit", self._quote.output_limit)
+        self._guard = self._ledger.bind(self._scope["budget"], _owner(recording), output_limit=cap)
+        if self.pool is not None:
+            if not callable(getattr(client.routing, "execute_prepared_guarded_pool", None)):
+                raise ValueError("The installed llmcore cannot recover the recorded Darwin parent pool.")
+            self.pool.require_current(client, cap, stream=stream)
+            if (self._scope["pool_provider_scopes"] != _provider_scopes(client, self.pool)
+                    or self._scope["routing_settings"] != contract_digest(client.routing.settings())):
+                raise ValueError("The guarded Darwin parent pool provider configuration or resolved routing settings changed.")
+        elif any(self._scope[k] != v for k, v in _quote_route(client, provider, model, cap, stream).items()):
             raise ValueError("The recorded Darwin parent route, destination or tariff changed.")
         with self._writer.journal.transaction() as db:
             db.execute("BEGIN")
@@ -140,10 +226,26 @@ class DarwinParentSpending:
                                      is not None
                                  ))
         self.schedule = None
+        self._last_served = None
+        if self.pool is not None:
+            for number, binding in reversed(recording.parent_attempts.items()):
+                if number <= recording.parent_phase_anchor and self.already_completed(binding):
+                    self._last_served = self.route(binding)[1:]
+                    break
 
     async def bind_schedule(self):
-        from wairu.sessions.swarm_scheduling import shared_model_schedule
+        from wairu.sessions.swarm_scheduling import RouteScheduler, shared_model_schedule
 
+        if self.pool is not None:
+            scheduler = RouteScheduler(self._writer.journal, self._writer.workspace)
+            configured = await asyncio.to_thread(lambda: any(scheduler.has_configured_limits((offer["instance"], offer["model"]))
+                                                               for offer in self.pool.offers))
+            if configured or self._recording.parent_attempts:
+                await self._writer.journal.run_write(scheduler.start_generation, self._writer.id, self._writer.tail,
+                                                       recover_existing=True)
+            if configured:
+                self.schedule = scheduler.bind(self._writer.id, self._writer.tail, 1, float("inf"), shared_only=True)
+            return
         self.schedule = await shared_model_schedule(self._writer, self._quote.configured_instance, self._quote.model,
                                                     float("inf"), recovering=bool(self._recording.parent_attempts))
 
@@ -151,9 +253,12 @@ class DarwinParentSpending:
     def pending_replay(self):
         return bool(self._replay)
 
-    @property
-    def model(self):
-        return self._quote.model
+    def route(self, binding):
+        selected = _route_scope(self._scope, binding)
+        return selected["adapter"], selected["quote"]["configured_instance"], selected["quote"]["model"]
+
+    def provider(self, instance):
+        return self._client.get_provider(instance)
 
     def already_completed(self, binding):
         return self._recording.attempts[binding["number"]]["outcome"] == "completed"
@@ -164,25 +269,72 @@ class DarwinParentSpending:
         if self.pending_replay:
             raise DarwinStop("guarded_parent_changed", "The cycle did not reach its remaining saved native replies.")
 
-    def binding(self, number, adapter, instance, model, phase, wire, iteration):
+    def binding(self, number, adapter, instance, model, phase, wire, iteration, *, offer=None, options=None):
         from wairu.sessions.darwin_stream import DarwinStop
 
         if (adapter, instance, model) != (self._scope["adapter"], self._quote.configured_instance, self._quote.model):
             raise DarwinStop("guarded_parent_changed", "The native phase resolved to a different guarded route.")
         if not (digest := provider_request_digest(adapter, instance, model, phase, wire)):
             raise DarwinStop("guarded_parent_changed", "The native phase input cannot be fingerprinted.")
-        return {"number": number, "key": _charge_key(self._writer.id, number),
-                "phase": phase, "input": digest, "iteration": iteration}
+        result = {"number": number, "key": _charge_key(self._writer.id, number),
+                  "phase": phase, "input": digest, "iteration": iteration}
+        if offer is not None:
+            provider, selected_instance, selected_model = self.route({"offer": offer})
+            provider_wire = self.offer_wire(offer, wire, options)
+            exact = provider_request_digest(provider, selected_instance, selected_model, phase, provider_wire)
+            if exact is None:
+                raise DarwinStop("guarded_parent_changed", "The selected pool member's native phase cannot be fingerprinted.")
+            result.update(offer=offer, options=options, phase_input=digest, input=exact)
+        return result
+
+    def offer_wire(self, offer, wire, options):
+        _, instance, _ = self.route({"offer": offer})
+        adapter = self._client.get_provider(instance)
+        if wire.get("stream") and callable(receipt := getattr(adapter, "stream_receipt_options", None)):
+            wire = {**receipt(), **wire}
+        return {**options, **wire}
+
+    async def dispatch_pool(self, wire, runner, *, rejected):
+        from llmcore.providers.base import adapter_name
+        from llmcore.routing.models import RoutingRequest
+        from llmcore.routing.reservations import SpendError
+
+        from wairu.sessions.saved_commands import approval_evidence_allowed
+
+        messages = tuple(message.model_dump(mode="json", include={"role", "content", "tool_call_id", "tool_calls"})
+                         for message in wire["context"])
+        request = RoutingRequest(messages=messages, session_id=self._recording.session_id,
+                                 tools=tuple(tool.name for tool in wire.get("tools") or ()))
+
+        async def select(provider, target, params):
+            instance = target.instance or target.provider
+            offer = self.pool.offer({"provider": adapter_name(provider), "instance": instance, "model": target.model})
+            if self._client.get_provider(instance) is not provider:
+                raise SpendError("The selected pool adapter differs from the recorded instance.")
+            if params.keys() & {"model", "context", "stream", "tools", "tool_choice", "guarded_attempt", "http_capture",
+                                "disable_sdk_retries", "context_recovery", "before_dispatch", "schedule", "observations",
+                                "deferred_stream_open", "scheduled_request", "observed_context", "instance"}:
+                raise SpendError("Pool parameters cannot change host-owned Darwin dispatch controls.")
+            options = json.loads(json.dumps(params, sort_keys=True, allow_nan=False))
+            if not approval_evidence_allowed(self._client, options):
+                raise SpendError("The resolved pool parameters cannot be retained privately.")
+            return await runner(self.pool.offers.index(offer), options)
+
+        result = await self._client.routing.execute_prepared_guarded_pool(
+            self.pool.name, request, select, rejected_members=tuple(rejected), served_member=self._last_served,
+        )
+        return result.value
 
     def attempt(self, binding):
-        from llmcore.routing.reservations import GuardedAttempt
+        from llmcore.routing.reservations import GuardedAttempt, SpendQuote
         from llmcore.routing.verified_chat import VerifiedChatCapture
 
         async def retain(key, proof):
             await self._writer.journal.run_write(self._save, binding, key, asdict(proof))
 
-        return GuardedAttempt(self._guard, self._quote, completion_key=binding["key"],
-                              expected_destination_revision=self._scope["destination"],
+        route = _route_scope(self._scope, binding)
+        return GuardedAttempt(self._guard, SpendQuote(**route["quote"]), completion_key=binding["key"],
+                              expected_destination_revision=route["destination"],
                               verified_chat_capture=VerifiedChatCapture(self._scope["max_bytes"], retain))
 
     def _identity(self, binding, proof):
@@ -191,13 +343,14 @@ class DarwinParentSpending:
     def _save(self, binding, key, proof):
         from wairu.sessions.saved_commands import approval_evidence_allowed
 
-        if (key != binding["key"] or proof["destination_revision"] != self._scope["destination"]
+        route = _route_scope(self._scope, binding)
+        if (key != binding["key"] or proof["destination_revision"] != route["destination"]
                 or self._writer.journal.path.stat().st_mode & 0o077
                 or not approval_evidence_allowed(self._client, json.loads(proof["response_json"]))):
             raise ValueError("The native reply cannot be retained privately under its original request.")
         with self._writer.journal.transaction(write=True, timeout=self._guard.settlement_wait_seconds) as db:
             row = self._ledger._dispatched_attempt(db, self._scope["budget"], self._guard.owner, key)
-            if row["state"] != "started" or json.loads(row["quote"]) != self._scope["quote"]:
+            if row["state"] != "started" or json.loads(row["quote"]) != route["quote"]:
                 raise ValueError("The native reply does not match its admitted charge.")
             db.execute("""CREATE TABLE IF NOT EXISTS darwin_guarded_replies (
                 turn TEXT NOT NULL REFERENCES streams(id) ON DELETE CASCADE, number INTEGER NOT NULL,
@@ -206,6 +359,7 @@ class DarwinParentSpending:
                        (self._writer.id, binding["number"], json.dumps(proof), self._identity(binding, proof)))
 
     def _read(self, binding):
+        route = _route_scope(self._scope, binding)
         with self._writer.journal.transaction() as db:
             db.execute("BEGIN")
             state = self._ledger.attempt_state_in(db, self._scope["budget"], self._guard.owner, binding["key"])
@@ -215,8 +369,8 @@ class DarwinParentSpending:
                 return state, None
             proof = json.loads(row["proof"])
             charge = self._ledger._dispatched_attempt(db, self._scope["budget"], self._guard.owner, binding["key"])
-            if (row["digest"] != self._identity(binding, proof) or json.loads(charge["quote"]) != self._scope["quote"]
-                    or proof["destination_revision"] != self._scope["destination"]
+            if (row["digest"] != self._identity(binding, proof) or json.loads(charge["quote"]) != route["quote"]
+                    or proof["destination_revision"] != route["destination"]
                     or not _DIGEST.fullmatch(proof["request_sha256"])
                     or len(proof["response_json"]) > self._scope["max_bytes"]):
                 raise ValueError("The saved reply differs from its original native request.")
@@ -225,9 +379,24 @@ class DarwinParentSpending:
     def settlement_check(self, binding, response):
         from llmcore.routing.reservations import reported_token_counts
 
+        quote = _route_scope(self._scope, binding)["quote"]
         return partial(self._ledger.check_settled, budget=self._scope["budget"], owner=self._guard.owner,
-                       attempt=binding["key"], model=self._quote.model, usage=reported_token_counts(response),
-                       quote=self._scope["quote"])
+                       attempt=binding["key"], model=quote["model"], usage=reported_token_counts(response), quote=quote)
+
+    def check_rejection(self, binding, db):
+        charge = self._ledger._dispatched_attempt(db, self._scope["budget"], self._guard.owner, binding["key"])
+        if (self.pool is None or charge["state"] != "unknown" or charge["amount"] is not None
+                or json.loads(charge["quote"]) != _route_scope(self._scope, binding)["quote"]
+                or json.loads(charge["receipt"] or "null") != {"usage": None, "model": None}
+                or (_has_table(db, _PROOFS) and db.execute(
+                    "SELECT 1 FROM darwin_guarded_replies WHERE turn=? AND number=?", (self._writer.id, binding["number"]),
+                ).fetchone())):
+            raise ValueError("The recorded Darwin pool rejection has no matching unresolved charge.")
+
+    def _verify_rejection(self, binding):
+        with self._writer.journal.transaction() as db:
+            db.execute("BEGIN")
+            self.check_rejection(binding, db)
 
     async def confirmed(self, binding, *, recover):
         from llmcore.routing.reservations import reported_token_counts
@@ -235,18 +404,21 @@ class DarwinParentSpending:
         from wairu.sessions.darwin_stream import DarwinStop
 
         try:
+            quote = _route_scope(self._scope, binding)["quote"]
+            model = quote["model"]
             state, reply = await asyncio.to_thread(self._read, binding)
             if reply is None:
                 if state is None and recover and not self.already_completed(binding):
                     return None
                 raise ValueError("A guarded provider reply could not be confirmed from its saved receipt.")
             usage = reported_token_counts(reply)
-            if usage is None or reply.get("model") != self._quote.model:
+            if usage is None or reply.get("model") != model:
                 raise ValueError("The saved reply has no matching provider usage.")
             if recover and state in ("started", "unknown"):
-                await self._guard.finish(binding["key"], usage=usage, model=self._quote.model)
-            await self._guard.require_settled(attempt=binding["key"], model=self._quote.model,
-                                              quote=self._scope["quote"], **usage)
+                await self._guard.finish(binding["key"], usage=usage, model=model)
+            await self._guard.require_settled(attempt=binding["key"], model=model, quote=quote, **usage)
+            if self.pool is not None:
+                self._last_served = self.route(binding)[1:]
             return reply
         except ValueError as exc:
             raise DarwinStop("guarded_reply_unconfirmed", str(exc)) from None
@@ -254,11 +426,18 @@ class DarwinParentSpending:
     async def recover(self, adapter, instance, model, phase, wire, iteration):
         from wairu.sessions.darwin_stream import DarwinStop
 
-        if not self._replay:
-            return None, None
-        binding = self._replay[0]
-        if binding != self.binding(binding["number"], adapter, instance, model, phase, wire, iteration):
-            raise DarwinStop("guarded_parent_changed", "The rebuilt Darwin phase differs from its recorded input.")
-        response = await self.confirmed(binding, recover=True)
-        self._replay.popleft()
-        return binding, response
+        rejected = []
+        while self._replay:
+            binding = self._replay[0]
+            if binding != self.binding(binding["number"], adapter, instance, model, phase, wire, iteration,
+                                       offer=binding.get("offer"), options=binding.get("options")):
+                raise DarwinStop("guarded_parent_changed", "The rebuilt Darwin phase differs from its recorded input.")
+            if binding["number"] not in self._recording.parent_rejections:
+                response = await self.confirmed(binding, recover=True)
+                self._replay.popleft()
+                return binding, response, rejected
+            await asyncio.to_thread(self._verify_rejection, binding)
+            _, selected_instance, selected_model = self.route(binding)
+            rejected.append((selected_instance, selected_model))
+            self._replay.popleft()
+        return None, None, rejected
