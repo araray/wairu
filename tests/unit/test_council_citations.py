@@ -304,23 +304,29 @@ def test_structured_citation_lines_are_scoped_to_the_named_passage():
 def test_new_generation_options_are_canonical_only_when_admitted():
     from wairu.config import load_default_config
 
-    reply_limit = load_default_config()["wairu"]["council"]["verified_reply_max_bytes"]
+    defaults = load_default_config()["wairu"]["council"]
+    reply_limit = defaults["verified_reply_max_bytes"]
     legacy = council_generation_policy(structured_ballots=True, line_citations=True)
     new = council_generation_policy(structured_ballots=True, line_citations=True, settings={})
     disabled = council_generation_policy(structured_ballots=True, line_citations=True, settings={
         "constrain_line_citations": False, "reserve_output_context": False, "include_prior_ballot_tally": False,
-        "strict_numbered_ballots": False,
+        "strict_numbered_ballots": False, "tokenizer_seat_time_fraction": 0.0,
         "include_prior_citation_feedback": False, "deduplicate_citations": False, "verified_reply_max_bytes": 0,
         "include_prior_output_feedback": False, "stop_on_transport_failure": False, "enforce_output_budget": False,
     }, fit_model_output=False)
     assert new == {**legacy, "constrain_line_citations": True, "reserve_output_context": True,
+                   "refit_output_on_context_refusal": True,
+                   "tokenizer_seat_time_fraction": defaults["tokenizer_seat_time_fraction"],
                    "strict_numbered_ballots": True,
                    "include_prior_ballot_tally": True, "include_prior_citation_feedback": True, "citation_feedback_version": 2,
                    "deduplicate_citations": True, "fit_model_output": True, "verified_reply_max_bytes": reply_limit,
                    "include_prior_output_feedback": True, "stop_on_transport_failure": True,
                    "enforce_output_budget": True, "output_budget_fit": "answer_first"}
-    assert disabled == {**legacy, "enforce_output_budget": False, "output_budget_fit": "answer_first"}
-    assert "reserve_output_context" not in council_generation_policy(context_preflight=False, settings={})
+    assert disabled == {**legacy, "enforce_output_budget": False, "output_budget_fit": "answer_first",
+                        "tokenizer_seat_time_fraction": 0.0}
+    without_preflight = council_generation_policy(context_preflight=False, settings={})
+    assert "reserve_output_context" not in without_preflight
+    assert "tokenizer_seat_time_fraction" not in without_preflight
     assert council_generation_policy(**legacy) == legacy
     assert council_generation_policy(**disabled) == disabled
     assert council_generation_policy(**new) == new
