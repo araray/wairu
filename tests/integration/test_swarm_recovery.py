@@ -158,6 +158,127 @@ next_main()
             assert balance["held"] == 0 and [charge["state"] for charge in balance["attempts"]] == ["settled", "settled"]
 
 
+@pytest.mark.parametrize("mode", ["automatic", "resume", "opt-out", "too-small"])
+def test_swarm_opening_compacts_tool_annotations_before_its_first_send(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "report.txt").write_text("Verified observation.\n")
+    question = "Read report.txt and review the verified observation."
+
+    class Review(Script):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                assert question in body["messages"][-1]["content"]
+                assert (workspace / "window").read_text() == "1300"
+                (workspace / "window").write_text("32000")
+                return "read", "read_file_lines", {"path": "report.txt", "limit": 1}
+            [call, result] = fixture.native_feedback(body["messages"], "read")
+            assert call == ("call", "read_file_lines") and "Verified observation." in result[1]
+            return "Reviewed the observation. GOAL_COMPLETE"
+
+    host = """
+import json
+import os
+from pathlib import Path
+from llmcore.memory.manager import MemoryManager
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.tool_dispatch import ToolDispatcher
+
+async def window(*args, **kwargs):
+    return int(Path('window').read_text())
+
+async def capture(self, *args, **kwargs):
+    catalog = Path('original-tools.json')
+    if not catalog.exists() and kwargs.get('tools'):
+        catalog.write_text(json.dumps([tool.model_dump() for tool in kwargs['tools']]))
+    return await chat(self, *args, **kwargs)
+
+async def record(self, kind, *args, **body):
+    await save(self, kind, *args, **body)
+    if kind == 'request.tool_schemas_compacted' and Path('cut').exists():
+        os._exit(74)
+
+chat = ToolDispatcher._chat
+save = CodingReceipts.add
+MemoryManager._get_precise_context_length = window
+ToolDispatcher._chat = capture
+CodingReceipts.add = record
+next_main()
+"""
+    (workspace / "window").write_text("256" if mode == "too-small" else "1300")
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        base = profile.read_text() + "max_output_tokens=256\n"
+        opt_out = base + "compact_tool_annotations=false\n"
+        profile.write_text(opt_out if mode == "opt-out" else base)
+        cut = workspace / "cut"
+        if mode == "resume":
+            cut.touch()
+
+        def invoke(*args):
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-c", host, *flags[:2], *args], env, workspace, 40,
+            )
+            assert not expired, (output, error)
+            return code, output, error
+
+        code, output, error = invoke("swarm", "run", "--task", question, "--model", f"deepseek:{fixture.MODEL}")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [worker] = journal.streams(str(workspace), "swarm-turn")
+        events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
+        refusals = [event for event in events if event["kind"] == "attempt.not_sent"]
+        compacted = [event for event in events if event["kind"] == "request.tool_schemas_compacted"]
+        assert len(refusals) == (2 if mode == "too-small" else 1), (output, error, refusals)
+        assert all(row["body"]["context_source"] == "chat_request" for row in refusals)
+        if mode != "automatic":
+            assert not script.requests
+        if mode in {"opt-out", "too-small"}:
+            [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
+            assert member["state"] == "failed" and member["result"]["error"].startswith("context_request_overflow:")
+            assert len(compacted) == (1 if mode == "too-small" else 0)
+            return
+
+        [saved] = compacted
+        assert saved["body"] == {"step": 0, "preflight_sequence": refusals[0]["seq"]}
+        if mode == "resume":
+            assert code == 74, (output, error, refusals)
+            cut.unlink()
+            profile.write_text(opt_out)
+            code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        assert code == 0 and not script.failures and len(script.requests) == 2, (output, error, script.failures)
+        [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
+        assert member["state"] == "completed" and member["result"]["summary"] == "Reviewed the observation."
+        before = json.loads((workspace / "original-tools.json").read_text())
+        after = [tool["function"] for tool in script.requests[0]["body"]["tools"]]
+        assert [tool["name"] for tool in before] == [tool["name"] for tool in after]
+        assert [tool["description"] for tool in before] != [tool["description"] for tool in after]
+        for original, wire in zip(before, after, strict=True):
+            assert wire["parameters"] == {
+                **original["parameters"],
+                "properties": {key: {k: value for k, value in field.items() if k != "description"}
+                               for key, field in original["parameters"]["properties"].items()},
+            }
+        events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
+        attempts = [e for e in events if e["kind"] == "attempt.started" and e["seq"] > saved["seq"]]
+        assert len(attempts) == 2
+        entries, _, _ = project_coding_timeline(events)
+        assert "Tool descriptions shortened" in format_timeline_entry(entries[saved["seq"]])
+        assert entries[saved["seq"]]["preflight_sequence"] == refusals[0]["seq"]
+        available = refusals[0]["body"]["available_input_tokens"]
+        assert f"{available:,} available" in format_timeline_entry(entries[refusals[0]["seq"]])
+        assert all(entries[attempt["seq"]]["tool_schema_sequence"] == saved["seq"] for attempt in attempts)
+        assert len([event for event in events if event["kind"] == "tool.result"]) == 1
+
+
 @pytest.mark.parametrize("cut_after_restart", [False, True], ids=["resume", "new-attempt-unconfirmed"])
 def test_swarm_opening_preflight_proves_the_worker_request_was_unsent(tmp_path, cut_after_restart):
     from benchmarks import replacement as fixture

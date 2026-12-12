@@ -28,6 +28,7 @@ from wairu.sessions.coding_program_contract import (
 )
 from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.context_retry_evidence import native_context_api
+from wairu.sessions.deferred_tools import REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
 from wairu.sessions.provider_failure import unconfirmed_buffered_failure
@@ -2047,15 +2048,15 @@ class CodingReceipts(JournalWriter):
             self.compact_feedback[step] = projected
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
-        elif kind == "feedback.tool_schemas_compacted":
+        elif kind in TOOL_COMPACTION_EVENTS:
             step = body.get("step")
             if (
                 body.keys() != {"step", "preflight_sequence"} or type(step) is not int
-                or not self.can_compact_tool_annotations(step)
+                or not self.can_compact_tool_annotations(step, kind)
                 or body["preflight_sequence"] != self.last_preflight_sequence
             ):
-                raise ValueError("Tool schema recovery requires a proved no-send after compacted feedback")
-            self.tool_schema_recovery = {**body, "sequence": sequence}
+                raise ValueError("Tool schema recovery requires a matching local context refusal")
+            self.tool_schema_recovery = {**body, "kind": kind, "sequence": sequence}
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.opened.get("verifier_only_run_command") and any(
                 call["name"] == "run_command" and not matches_scoped_verifier_call(self.opened, call)
@@ -4145,20 +4146,30 @@ class CodingReceipts(JournalWriter):
                 return False
         return True
 
-    def can_compact_tool_annotations(self, step: int) -> bool:
+    def can_compact_tool_annotations(self, step: int, kind: str) -> bool:
         preflight = self.last_preflight or {}
         enabled = self.opened.get("compact_tool_annotations")
         eligible = (
             (self.interactive and not self.budget_id and not self.reactive_context and enabled is not False)
             or (enabled is True and not self.context_rejections.get(step))
         )
-        return (
+        if not (
             eligible and not self.planning and self.tool_schema_recovery is None
-            and self.inflight is None and preflight.get("step") == step and not preflight.get("context_source")
-            and step in self.compact_feedback and preflight.get("compacted_feedback") is True
-            and (self.last_preflight_sequence or 0) > self.compact_sequences[step]
+            and self.inflight is None and preflight.get("step") == step
             and self.pending_provider_retry is None and not (self.provider_attempt or {}).get("owner_retry_sequence")
             and step not in self.steps
+        ):
+            return False
+        if kind == REQUEST_TOOL_COMPACTION:
+            attempt = self.provider_attempt or {}
+            return (
+                enabled is True and step == 0 and preflight.get("context_source") == "chat_request"
+                and attempt.get("step") == step and self.last_preflight_sequence > attempt["sequence"]
+            )
+        return (
+            not preflight.get("context_source") and step in self.compact_feedback
+            and preflight.get("compacted_feedback") is True
+            and (self.last_preflight_sequence or 0) > self.compact_sequences[step]
         )
 
     def _has_complete_shell_output(self, step, call_id, *, all_streams=False):

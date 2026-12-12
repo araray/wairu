@@ -109,7 +109,8 @@ from wairu.sessions.context_window import (
     elision_marker,
 )
 from wairu.sessions.deferred_tools import (
-    EAGER_CODING_TOOLS, FIND_TOOLS, DeferredTools, compact_tool_descriptions, tool_schema_budget_from_config,
+    EAGER_CODING_TOOLS, FEEDBACK_TOOL_COMPACTION, FIND_TOOLS, REQUEST_TOOL_COMPACTION,
+    DeferredTools, compact_tool_descriptions, tool_schema_budget_from_config,
 )
 from wairu.sessions.saved_commands import (
     SAVED_COMMAND_TOOL, SavedCommandReader, saved_commands_enabled, shell_evidence_allowed, shell_receipt_allowed,
@@ -5683,7 +5684,7 @@ class ToolDispatcher:
             if schema_recovery and options.get("tools"):
                 options = {**options, "tools": compact_tool_descriptions(options["tools"])}
                 if self._recorder:
-                    self._recorder.receipt("feedback.tool_schemas_compacted", schema_recovery["sequence"])
+                    self._recorder.receipt(schema_recovery["kind"], schema_recovery["sequence"])
             prepared_options = options
             attempt_text = request_text
             feedback_guidance_bytes = 0
@@ -6124,6 +6125,14 @@ class ToolDispatcher:
                     from wairu.sessions.context_retry_evidence import MANDATORY_INPUT_OVERFLOW
 
                     await stop_context_retry(receipts, step, MANDATORY_INPUT_OVERFLOW, code="mandatory_input_overflow")
+                if projection or not feedback:
+                    recovery_kind = FEEDBACK_TOOL_COMPACTION if feedback else REQUEST_TOOL_COMPACTION
+                    tools = prepared_options.get("tools")
+                    if (tools and receipts.can_compact_tool_annotations(step, recovery_kind)
+                            and compact_tool_descriptions(tools) != tools):
+                        await receipts.add(recovery_kind, str(step), step=step,
+                                           preflight_sequence=receipts.last_preflight_sequence)
+                        continue
                 if not feedback:
                     state = {
                         "request_guidance": "context_instructions_overflow", "inline_images": "context_images_overflow",
@@ -6131,14 +6140,6 @@ class ToolDispatcher:
                     }.get(source, "context_handoff_overflow")
                     raise UnsettledTurn(state, str(exc)) from exc
                 if projection:
-                    tools = prepared_options.get("tools")
-                    if (tools and receipts.can_compact_tool_annotations(step)
-                            and compact_tool_descriptions(tools) != tools):
-                        await receipts.add(
-                            "feedback.tool_schemas_compacted", str(step), step=step,
-                            preflight_sequence=receipts.last_preflight_sequence,
-                        )
-                        continue
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
             except Exception as exc:

@@ -6,6 +6,9 @@ from collections.abc import Callable, Iterable
 from wairu.plugins.base import ToolDefinition
 
 FIND_TOOLS = "find_tools"
+REQUEST_TOOL_COMPACTION = "request.tool_schemas_compacted"
+FEEDBACK_TOOL_COMPACTION = "feedback.tool_schemas_compacted"
+TOOL_COMPACTION_EVENTS = frozenset({REQUEST_TOOL_COMPACTION, FEEDBACK_TOOL_COMPACTION})
 EAGER_CODING_TOOLS = frozenset({
     "list_dir", "glob", "grep", "read_file_lines", "read_file_ranges", "patch_file", "edit_file", "patch_files", "write_file",
     "run_command", "read_tool_output", "read_saved_text", "read_saved_command", "skill", "todo_read", "todo_write", "agent_swarm",

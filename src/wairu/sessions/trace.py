@@ -26,6 +26,7 @@ from pathlib import Path
 from types import MethodType
 from typing import BinaryIO
 
+from wairu.sessions.deferred_tools import TOOL_COMPACTION_EVENTS
 from wairu.sessions.managed_accounting import saved_reply_accounting_pending
 from wairu.sessions.trace_accounting import (
     ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, AccountingProjection, format_accounting, format_accounting_handoffs, lookup_fields,
@@ -163,7 +164,7 @@ _COUNCIL_STATUSES = frozenset(
 )
 _RECEIPT_KINDS = frozenset({
     "attempt.reconciled", "effect.reconciled", "feedback.compacted", "feedback.offloaded", "tools.stalled",
-    "feedback.tool_schemas_compacted",
+    *TOOL_COMPACTION_EVENTS,
     "turn.replayed", "turn.suspended", "turn.cancelled", "turn.paused", "turn.resumed",
 })
 _KINDS = frozenset(

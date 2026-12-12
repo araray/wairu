@@ -22,6 +22,7 @@ from wairu.sessions.context_retry_evidence import (
     format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
 )
 from wairu.sessions.darwin_retry import RETRY_AUTHORIZED_EVENT
+from wairu.sessions.deferred_tools import REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS
 from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
 from wairu.sessions.council_memo import (
@@ -104,7 +105,7 @@ _RECEIPT_TARGETS = {
     "attempt.reconciled": "attempt.reconciled",
     "feedback.compacted": "feedback.compacted",
     "feedback.offloaded": "feedback.offloaded",
-    "feedback.tool_schemas_compacted": "feedback.tool_schemas_compacted",
+    **{kind: kind for kind in TOOL_COMPACTION_EVENTS},
     "tools.stalled": "tools.stalled",
     "turn.suspended": "recovery.blocked",
     "turn.cancelled": "turn.cancelled",
@@ -131,7 +132,7 @@ _CODING_LABELS = {
     "check.finish": "Final answer requested after a passing check",
     "feedback.compacted": "Feedback compacted",
     "feedback.offloaded": "Feedback offloaded",
-    "feedback.tool_schemas_compacted": "Tool descriptions shortened",
+    **dict.fromkeys(TOOL_COMPACTION_EVENTS, "Tool descriptions shortened"),
     "context.pressure": "History compaction decision",
     HEADLESS_COMPACTION_EVENT: "Headless history compacted",
     HEADLESS_COMPACTION_SKIPPED: "Headless history compaction skipped",
@@ -389,6 +390,12 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 entry["outcome"] = body["state"]
         elif kind == HEADLESS_PROMPT_EVENT and (recall := headless_recall_summary(body)) is not None:
             entry["memory_recall"] = recall
+        elif kind == "attempt.not_sent":
+            required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
+            if type(required) is int and type(available) is int and 0 <= available < required < 2**63:
+                entry["context_preflight"] = {"required_input_tokens": required, "available_input_tokens": available}
+                if (source := body.get("context_source")) in ("chat_request", "history_handoff", "request_guidance", "inline_images"):
+                    entry["context_preflight"]["source"] = source
         elif kind == "attempt.context_rejected":
             if "step" in entry and _same_model_start(entries, source := model_starts.pop(step, None), step):
                 entry["original_attempt_sequence"] = source
@@ -432,11 +439,13 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             )
             if _same_model_start(entries, source := body.get("attempt_sequence"), step):
                 entry["original_attempt_sequence"] = source
-        elif kind == "feedback.tool_schemas_compacted" and "step" in entry:
+        elif kind in TOOL_COMPACTION_EVENTS and "step" in entry:
             preflight = body.get("preflight_sequence")
             if type(preflight) is int and preflight < tail:
                 refusal = entries.get(preflight, {})
-                if refusal.get("kind") == "attempt.not_sent" and refusal.get("step") == step:
+                if (refusal.get("kind") == "attempt.not_sent" and refusal.get("step") == step
+                        and (kind != REQUEST_TOOL_COMPACTION
+                             or refusal.get("context_preflight", {}).get("source") == "chat_request")):
                     entry["preflight_sequence"] = preflight
         elif kind == "recovery.blocked":
             state = body.get("state")
@@ -517,7 +526,7 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             schema_recovery = body.get("tool_schema_sequence")
             if "step" in entry and type(schema_recovery) is int and schema_recovery < tail:
                 recovery = entries.get(schema_recovery, {})
-                if (recovery.get("kind") == "feedback.tool_schemas_compacted"
+                if (recovery.get("kind") in TOOL_COMPACTION_EVENTS
                         and "preflight_sequence" in recovery and recovery["step"] <= step):
                     entry["tool_schema_sequence"] = schema_recovery
             if body.get("worker_synthesis") in ("tool_limit", "empty_reply_redraft", "checked_draft_summary"):
@@ -1195,6 +1204,9 @@ def format_timeline_entry(entry):
     if stop := entry.get("context_retry_stop"):
         lines.append(f"  {format_context_retry_stop(stop)}")
     lines.extend(f"  {line}" for line in context_rejection_lines(entry.get("preflight_context_rejection")))
+    if preflight := entry.get("context_preflight"):
+        lines.append(f"  Input tokens · {preflight['required_input_tokens']:,} required · "
+                     f"{preflight['available_input_tokens']:,} available")
     if refit := entry.get("context_refit"):
         lines.append(f"  {context_refit_line(refit)}")
     if tokenizer := TOKENIZER_PREFLIGHT_ISSUES.get(entry.get("tokenizer_preflight")):
