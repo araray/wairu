@@ -271,6 +271,7 @@ class RouteScheduler:
         self._capacity_wakes = _local_capacity_wakes(journal)
         self._release_lock = Lock()
         self._pending_releases: dict[str, Callable[[], bool]] = {}
+        self._release_drain: asyncio.Task[None] | None = None
         self.admission_batch_size = admission_batch_size
         self._admission_lock = Lock()
         self._admissions: list[_Admission] = []
@@ -365,14 +366,34 @@ class RouteScheduler:
         """Keep the active ticket counted until its terminal state is written."""
         with self._release_lock:
             self._pending_releases[token] = release
+        if self._release_drain is None:
+            self._release_drain = asyncio.create_task(self._drain_releases())
         logger.warning("Swarm route ticket release deferred after journal contention")
+
+    async def _drain_releases(self) -> None:
+        try:
+            while True:
+                with self._release_lock:
+                    if not self._pending_releases:
+                        return
+                await asyncio.sleep(POLL_SECONDS)
+                await self.journal.run_write(self.reconcile_releases)
+        except Exception:
+            logger.exception("Deferred Swarm route ticket release failed")
+        finally:
+            self._release_drain = None
 
     def reconcile_releases(self) -> None:
         """Resolve outstanding releases without re-entering any provider call."""
         with self._release_lock:
             pending = tuple(self._pending_releases.items())
         for token, release in pending:
-            release()
+            try:
+                release()
+            except OperationalError as exc:
+                if not _is_contention(exc):
+                    raise
+                return
             with self._release_lock:
                 self._pending_releases.pop(token, None)
 
@@ -599,9 +620,6 @@ class RouteScheduler:
         deadlines = [check.owner.deadline for check in checks if check.owner.deadline > now]
         if not deadlines:
             return [(index, False) for index in range(len(checks))]
-        with self._release_lock:
-            if self._pending_releases:
-                return [(index, False) for index in range(len(checks))]
         try:
             with self.journal.transaction(timeout=min(POLL_SECONDS, min(deadlines) - now)) as db:
                 db.execute("BEGIN")
@@ -767,9 +785,14 @@ class RouteScheduler:
         )
         return 0.0
 
-    def expire_before_dispatch(self, token: str, owner: MemberSchedule, provider: str, model: str) -> bool:
+    def expire_before_dispatch(
+        self, token: str, owner: MemberSchedule, provider: str, model: str, *, timeout: float | None = None,
+    ) -> bool:
         """Record a local deadline fence before this invocation entered the provider call."""
-        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
+        with (
+            self._capacity_wakes.publish_after_commit() as wake,
+            self.journal.transaction(write=True, timeout=timeout) as db,
+        ):
             now = self.clock()
             row = db.execute(
                 """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
@@ -788,9 +811,15 @@ class RouteScheduler:
             wake.update(self._capacity_wakes.release_keys(db, self.workspace, provider, model))
             return True
 
-    def finish(self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True) -> bool:
+    def finish(
+        self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True,
+        timeout: float | None = None,
+    ) -> bool:
         """Retire a slot and report whether its ticket ended before admission."""
-        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
+        with (
+            self._capacity_wakes.publish_after_commit() as wake,
+            self.journal.transaction(write=True, timeout=timeout) as db,
+        ):
             now = self.clock()
             ticket = db.execute(
                 "SELECT * FROM swarm_slots WHERE id=? AND workspace=?", (token, self.workspace)
@@ -1069,6 +1098,6 @@ class MemberSchedule:
             except OperationalError as exc:
                 if not _is_contention(exc):
                     raise
-                # Preserve the provider's reply or error. The lease still consumes
-                # capacity and a later poll can commit its release without resending.
-                self.scheduler.defer_release(token, release)
+                # Keep counting the slot until settlement. Each deferred write
+                # attempt leaves the writer queue immediately if SQLite is busy.
+                self.scheduler.defer_release(token, partial(release, timeout=0))

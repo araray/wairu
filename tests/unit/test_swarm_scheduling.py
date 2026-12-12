@@ -837,6 +837,95 @@ async def test_committed_reply_survives_deferred_route_release(tmp_path, monkeyp
     assert states == ["completed", "completed"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("throttled", [False, True], ids=["reply", "account-cooldown"])
+async def test_deferred_release_unblocks_a_different_coordinator(tmp_path, monkeypatch, throttled):
+    from llmcore.exceptions import ProviderError
+    from llmcore.routing.scheduling import call_provider
+
+    journal = SessionJournal(tmp_path)
+    now = 1000.0
+    scheduler = RouteScheduler(journal, "owner", clock=lambda: now)
+    other_journal = SessionJournal(tmp_path)
+    peer = RouteScheduler(other_journal, "peer", clock=lambda: now)
+    owner = JournalWriter(journal, "owner", "", "swarm")
+    other = JournalWriter(other_journal, "peer", "", "swarm")
+    scheduler.set_capacity("account", 1, ["primary", "secondary"], account=True)
+    transaction = journal.transaction
+
+    def short_transaction(*, write=False, timeout=None):
+        return transaction(write=write, timeout=0.03 if write and timeout is None else timeout)
+
+    monkeypatch.setattr(journal, "transaction", short_transaction)
+    origin_entered = asyncio.Event()
+    peer_queued = asyncio.Event()
+    requests = []
+    rate_limit = ProviderError("primary", "account is busy", status_code=429, retry_after_seconds=10)
+
+    class Provider:
+        async def chat_completion(self, *, model):
+            requests.append(model)
+            if model == "first":
+                origin_entered.set()
+                await peer_queued.wait()
+                blocker.execute("BEGIN IMMEDIATE")
+                if throttled:
+                    raise rate_limit
+            return model
+
+    async def call_peer():
+        def observe(_provider, _model, state):
+            if state == "queued":
+                peer_queued.set()
+
+        with observe_schedule_wait(observe):
+            return await call_provider(provider, schedule=peer.bind(other.id, 1, 1, 1100),
+                                       model="second", instance="secondary")
+
+    provider = Provider()
+    blocker = sqlite3.connect(journal.path, timeout=0, isolation_level=None)
+    with owner.claim(), other.claim():
+        scheduler.start_generation(owner.id, 1)
+        peer.start_generation(other.id, 1)
+        first = asyncio.create_task(call_provider(
+            provider, schedule=scheduler.bind(owner.id, 1, 1, 1100), model="first", instance="primary",
+        ))
+        tasks = [first]
+        try:
+            await asyncio.wait_for(origin_entered.wait(), 3)
+            second = asyncio.create_task(call_peer())
+            tasks.append(second)
+            if throttled:
+                with pytest.raises(ProviderError) as caught:
+                    await asyncio.wait_for(first, 3)
+                assert caught.value is rate_limit
+            else:
+                assert await asyncio.wait_for(first, 3) == "first"
+            await asyncio.sleep(2 * POLL_SECONDS)
+            assert scheduler.snapshot(owner.id, 1)[0]["active"] == 1
+            assert requests == ["first"]
+            with peer._capacity_wakes.listen("peer", "secondary", "second") as settled:
+                blocker.rollback()
+                if throttled:
+                    await asyncio.wait_for(settled.wait(), 3)
+            if throttled:
+                assert scheduler.snapshot(owner.id, 1)[0]["throttled"] == 1
+                assert peer.capacities()[0]["blocked_until"] == 1010
+                assert requests == ["first"]
+                now = 1010.0
+            assert await asyncio.wait_for(second, 3) == "second"
+            assert requests == ["first", "second"]
+            with journal.transaction() as db:
+                states = [row[0] for row in db.execute("SELECT state FROM swarm_slots ORDER BY seq")]
+            assert states == ["throttled" if throttled else "completed", "completed"]
+        finally:
+            blocker.close()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def test_dispatch_pause_honors_inflight_requests_and_releases_fifo_and_account_capacity(tmp_path):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
@@ -1486,12 +1575,12 @@ async def test_deferred_deadline_release_keeps_the_pre_dispatch_proof(tmp_path, 
     expire = scheduler.expire_before_dispatch
     busy = True
 
-    def release(*args):
+    def release(*args, **kwargs):
         if busy:
             error = sqlite3.OperationalError("fixture journal is locked")
             error.sqlite_errorcode = sqlite3.SQLITE_BUSY
             raise error
-        return expire(*args)
+        return expire(*args, **kwargs)
 
     monkeypatch.setattr(scheduler, "expire_before_dispatch", release)
     with pytest.raises(ScheduleDeadline):
@@ -1501,9 +1590,12 @@ async def test_deferred_deadline_release_keeps_the_pre_dispatch_proof(tmp_path, 
         assert not worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 5)
 
     busy = False
-    scheduler.reconcile_releases()
-    with journal.transaction() as db:
-        assert worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 5)
+    async with asyncio.timeout(3):
+        while True:
+            with journal.transaction() as db:
+                if worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 5):
+                    break
+            await asyncio.sleep(0.02)
 
 
 async def test_durable_stop_beats_an_eligible_route_slot_before_monitor_observes_it(tmp_path):
