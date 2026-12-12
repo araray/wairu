@@ -33,6 +33,34 @@ from wairu.sessions.tool_dispatch import _swarm_review_admitted, tool_outcome_ok
 from wairu.sessions.turn_pausing import HeadlessPauseQueued, pause_headless_turn
 
 
+def test_recovery_keeps_the_reviewed_diff_when_an_edit_is_stale_before_dispatch(tmp_path):
+    from wairu.sessions.turn_recovery import _recorded_work, _recorded_work_lines
+
+    turn = CodingReceipts(SessionJournal(tmp_path / "journal"), str(tmp_path))
+    turn.opened = {"version": CODING_RECEIPT_VERSION}
+    turn.steps[0] = {"calls": [{"id": "edit", "name": "patch_file"}, {"id": "other", "name": "edit_file"}]}
+    turn.step_sequences[0] = 4
+    key = turn.call_key(0, "edit")
+    turn.requests[key] = {"sequence": 5, "diff": "--- a/quote.py\n+++ b/quote.py\n-old\n+new\n",
+                          "file": {"path": str(tmp_path / "quote.py"),
+                                   "before": byte_revision(b"old\n"), "after": byte_revision(b"new\n")}}
+
+    pending = _recorded_work(turn)
+    [item] = pending["edits"]
+    assert item["state"] == "awaiting approval" and item["review_sequence"] == 5
+    assert item["approval_sequence"] is None and item["effect_sequence"] is None
+    assert "old" not in str(pending) and "new" not in str(pending)
+    assert f"wairu turn diff {turn.id} --operation 1" in "\n".join(_recorded_work_lines(pending, turn.id, "cli"))
+
+    turn.results[key] = {"executed": False, "result": {"error_code": "stale_target"}}
+    turn.result_sequences[key] = 6
+    stale = _recorded_work(turn)
+    [item] = stale["edits"]
+    assert item["state"] == "stale target" and item["review_sequence"] == 5 and item["result_sequence"] == 6
+    assert item["effect_sequence"] is None and item["files"] == [{"path": "quote.py", "state": "not started"}]
+    assert "stale target · step 1 · review #5 · result #6" in "\n".join(_recorded_work_lines(stale, turn.id, "cli"))
+
+
 async def test_saved_history_requires_the_recorded_prefix_even_when_a_new_turn_allows_empty_history():
     from llmcore.exceptions import SessionNotFoundError
     from llmcore.models import Message

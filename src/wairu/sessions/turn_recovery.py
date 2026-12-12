@@ -381,12 +381,13 @@ def _tool_text(value):
 
 
 def _recorded_work(turn):
-    """Summarize started edits and checks, keeping pending inputs in their review."""
+    """Summarize reviewed and started edits and started checks."""
     from wairu.sessions.tool_outcomes import shell_exit_details
     from wairu.sessions.turn_checks import recorded_shell_calls, recorded_shell_outcome
     from wairu.sessions.turn_diff import turn_edit_entries
 
-    edits = [edit for edit, _ in turn_edit_entries(turn) if edit["effect_sequence"] is not None]
+    edits = [edit for edit, _ in turn_edit_entries(turn)
+             if edit["effect_sequence"] is not None or (edit["review_sequence"] and edit["has_reviewed_diff"])]
     checks = []
     for number, (step, call) in enumerate(recorded_shell_calls(turn), 1):
         key = turn.call_key(step, call["id"])
@@ -403,7 +404,8 @@ def _recorded_work(turn):
             name = path.relative_to(workspace).as_posix() if path.is_relative_to(workspace) else file["path"]
             files.append({"path": _tool_text(name), "state": file["state"]})
         edit_rows.append({
-            **{field: edit[field] for field in ("operation", "step", "state", "effect_sequence", "result_sequence")},
+            **{field: edit[field] for field in ("operation", "step", "state", "review_sequence", "approval_sequence",
+                                               "effect_sequence", "result_sequence")},
             "files": files, "file_count": len(edit["files"]),
         })
     check_rows = []
@@ -425,6 +427,8 @@ def _recorded_work_lines(work, turn_id, surface):
     ):
         for row in rows:
             line = f"{label} {row[ordinal]} · {row['state']} · step {row['step'] + 1}"
+            if review := row.get("review_sequence"):
+                line += f" · review #{review}"
             if result := row["result_sequence"]:
                 line += f" · result #{result}"
             elif effect := row["effect_sequence"]:

@@ -43,6 +43,10 @@ wairu-next turn watch TURN_ID --once      # current cursor and activity
 wairu-next turn diff TURN_ID              # reviewed file changes and outcomes
 ```
 
+The recovery view lists edits with a saved review, including edits still
+awaiting approval and edits stopped as stale before dispatch. Follow the
+`turn diff` command in **Details** to see the original reviewed patch.
+
 Most control commands take `--at N`, the **journal cursor you reviewed**
 (`through_seq` in `turn show`). If the turn moved since you looked, the
 command is rejected and you re-read. Reuse `--command-id UUID` to retry a
