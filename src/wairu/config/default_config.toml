@@ -227,6 +227,9 @@ repl_shared_approval_bytes = 65536
 # An interrupted stream requires explicit retry of its recorded attempt.
 repl_stream_native_decisions = false
 repl_stream_decision_bytes = 2097152
+# For headless --record-turn, set the native decision stream byte limit.
+# Zero leaves model decisions buffered.
+headless_stream_decision_bytes = 0
 
 # A progress-only circuit break can use the remaining cycle time for
 # terminal synthesis. The required verifier runs before answer publication.

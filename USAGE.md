@@ -13637,6 +13637,13 @@ oversized stream keeps the recorded attempt open. Run `/recovery` and
 use the displayed `/resume-turn --retry-provider-at N` to authorize a
 new request under the original attempt limit.
 
+For `wairu -p ... --engine darwin --record-turn`, set
+`headless_stream_decision_bytes` under `[wairu.darwin]` to a positive byte
+limit. Zero keeps headless decisions buffered. Wairu restores the
+turn's original limit and route on `--resume-turn`. `wairu turn show`
+reports the limit and any unconfirmed attempt. To authorize a new
+request for that attempt, use `wairu --resume-turn TURN --retry-provider-at N`.
+
 An ordinary local `run_command` can also resume at review. The
 approval shows the exact command, working directory, shell and
 effective options. A saved denial stays denied. A changed working

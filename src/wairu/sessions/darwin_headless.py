@@ -314,6 +314,7 @@ async def run_headless_darwin_turn(
         )
         from wairu.sessions.darwin_recording import (
             DARWIN_COORDINATION_OBSERVATION_VERSION,
+            headless_stream_decision_limit,
             snapshot_limits,
         )
         from wairu.sessions.darwin_stream import darwin_tool_metadata
@@ -322,6 +323,10 @@ async def run_headless_darwin_turn(
         from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
         darwin_config = recording.opening["darwin_config"]
+        if interactive is None and (limit := headless_stream_decision_limit(darwin_config)):
+            if not supports_native_decision_stream(llmcore, llmcore.get_provider(provider), model):
+                raise DarwinUnavailable("The saved headless Darwin route needs verifiable native streams.")
+            native_decision_stream_bytes = limit
         policy_shell_review = interactive is None and darwin_config.get("headless_observe_shell_results") is True
         policy_file_review = interactive is None and darwin_config.get("headless_observe_file_edits") is True
         policy_effect_review = policy_shell_review or policy_file_review

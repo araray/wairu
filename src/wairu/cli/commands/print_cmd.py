@@ -1590,7 +1590,8 @@ async def _run_headless(
                 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
 
                 from wairu.sessions.darwin_read_observation import read_observation_limit
-                from wairu.sessions.darwin_stream import reflection_context_enabled
+                from wairu.sessions.darwin_recording import DARWIN_HEADLESS_STREAM_VERSION, headless_stream_decision_limit
+                from wairu.sessions.darwin_stream import reflection_context_enabled, supports_native_decision_stream
 
                 recorded_config = dict(darwin_config or {})
                 recorded_config["reflect_initial_context"] = reflection_context_enabled(
@@ -1608,6 +1609,11 @@ async def _run_headless(
                 if read_bytes and getattr(CognitiveCycle, "supports_observe_resume", False) is not True:
                     raise ValueError("headless_read_observation_bytes requires Darwin observation recovery support.")
                 recorded_config["headless_read_observation_bytes"] = read_bytes
+                version = DARWIN_RESPONSE_VERSION if answer_contract else 1
+                if headless_stream_decision_limit(recorded_config):
+                    if not supports_native_decision_stream(llmcore, llmcore.get_provider(provider), model):
+                        raise ValueError("Select a Darwin route with verifiable native streams or disable headless_stream_decision_bytes.")
+                    version = DARWIN_HEADLESS_STREAM_VERSION
                 recover_hooks = (
                     any(recorded_config[name] for name in ("headless_observe_shell_results", "headless_observe_file_edits"))
                     and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False))
@@ -1621,7 +1627,7 @@ async def _run_headless(
                     **({"local_hook_recovery": True} if recover_hooks else {}),
                     **({"response_contract": answer_contract.record} if answer_contract else {}),
                 }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None,
-                    **({"version": DARWIN_RESPONSE_VERSION} if answer_contract else {}))
+                    version=version)
                 print(f"Recorded Darwin turn {darwin_recording.writer.id}", file=sys.stderr, flush=True)
                 if stream:
                     stream.turn_id = darwin_recording.writer.id

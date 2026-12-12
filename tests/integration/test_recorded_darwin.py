@@ -87,7 +87,8 @@ headless_max_model_attempts = 12
     return env, profile
 
 
-def test_recorded_darwin_resumes_exact_structured_repair_across_process_cuts(tmp_path):
+@pytest.mark.parametrize("stream_decisions", [False, True], ids=["buffered", "streamed"])
+def test_recorded_darwin_resumes_exact_structured_repair_across_process_cuts(tmp_path, stream_decisions):
     import asyncio
 
     from wairu.host.client import connect_host
@@ -149,6 +150,8 @@ main()
         config = profile.read_text().replace('default_provider="deepseek"', 'default_provider="schema-peer"')
         config = config.replace('[providers.deepseek]', '[providers.schema-peer]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536')
         config = config.replace('tool_loop="coding"', 'tool_loop="coding"\nheadless_native_response_repair=true')
+        if stream_decisions:
+            config += "headless_stream_decision_bytes = 4096\n"
         profile.write_text(config)
         common = ["--config", str(profile), "--output-format", "jsonl"]
         program = [sys.executable, "-B", "-c", cut_program, *common]
@@ -165,6 +168,7 @@ main()
         recording.load()
         assert recording.extra["response_repair"]["response_format"] == schema.native_repair_format()
         assert wire == [None, None, None]
+        assert any(request["body"].get("stream") for request in provider.requests) is stream_decisions
         schema_file.unlink()
         profile.write_text(config.replace("headless_native_response_repair=true", "headless_native_response_repair=false"))
         (workspace / "evidence.txt").write_text("CHANGED_AFTER_APPROVED_READ\n")
@@ -1054,6 +1058,7 @@ main()
 
 @pytest.mark.parametrize("boundary", [
     "post-image", "diverged", "partial", "create", "review", "stale-review", "due-hook", "started-hook", "post-image-hook",
+    "stream-decision",
 ])
 def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundary):
     workspace = tmp_path / "checkout"
@@ -1072,6 +1077,7 @@ def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundar
         ]}
     settled = boundary in {"due-hook", "partial", "create"}
     during_review = boundary in {"review", "stale-review"}
+    stream_decision = boundary == "stream-decision"
     launcher = [sys.executable, "-c", f"""
 import asyncio
 from pathlib import Path
@@ -1086,7 +1092,7 @@ async def stop():
     await asyncio.sleep(60)
 
 async def settle(self, receipt, result, **options):
-    at_edit = receipt['tool'] == {tool!r} and {not during_review and boundary != 'started-hook'!r}
+    at_edit = receipt['tool'] == {tool!r} and {not during_review and not stream_decision and boundary != 'started-hook'!r}
     if at_edit and not {settled!r}:
         await stop()
     await original_settle(self, receipt, result, **options)
@@ -1096,6 +1102,8 @@ async def settle(self, receipt, result, **options):
 async def checkpoint(self, *, extra, **options):
     await original_checkpoint(self, extra=extra, **options)
     if {during_review!r} and extra.get('pending_approval'):
+        await stop()
+    if {stream_decision!r} and extra.get('pending_native_decision'):
         await stop()
 
 DarwinEffectCheckpoint.settle = settle
@@ -1114,6 +1122,8 @@ main()
         env, profile = profile_for(tmp_path, endpoint)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
+        if stream_decision:
+            profile.write_text(profile.read_text() + "headless_stream_decision_bytes = 4096\n")
         if during_review:
             guard = tmp_path / "guard.py"
             guard.write_text("from pathlib import Path\n"
@@ -1149,11 +1159,18 @@ main()
         finally:
             release.touch()
         assert len(provider.requests) == 2 and not provider.failures
-        assert target.read_text() == ("BEFORE\n" if during_review else "AFTER\n")
+        assert target.read_text() == ("BEFORE\n" if during_review or stream_decision else "AFTER\n")
         shown = run("turn", "show", turn)
         assert shown.returncode == 0, shown.stderr
         status = json.loads(shown.stdout)
-        if during_review:
+        if stream_decision:
+            assert status["effect"] is None and status["pending_provider_at"] is None
+            assert status["pending_native_decision"] == {"tool": tool, "attempt": 2}
+            assert status["native_decision_stream_bytes"] == 4096
+            assert [request["body"].get("stream", False) for request in provider.requests] == [False, True]
+            profile.write_text(profile.read_text().replace("headless_stream_decision_bytes = 4096",
+                                                            "headless_stream_decision_bytes = 0"))
+        elif during_review:
             assert status["effect"] is None and status["pending_approval"]["tool"] == tool
             assert hook_ledger.read_text() == "guard\n"
         elif boundary.endswith("hook"):
@@ -1196,7 +1213,7 @@ main()
         def finish(body):
             messages = json.dumps(body["messages"])
             assert "strategic planning agent" not in messages and target.name in messages
-            if boundary != "review":
+            if boundary != "review" and not stream_decision:
                 assert "saved_file_edit" in messages
             if boundary == "partial":
                 assert "Only part of the approved edit applied" in messages
@@ -1215,8 +1232,12 @@ main()
         assert call["name"] == tool and call["approved"] and call["ok"] == (boundary != "partial")
         [effect] = outcome["native_effects"]
         assert effect["tool"] == tool and effect["state"] == ("failed" if boundary == "partial" else "succeeded")
-        if boundary != "review":
+        if boundary != "review" and not stream_decision:
             assert call["effect"] == status["effect"]["id"] and call["recovered"]
+        if stream_decision:
+            assert effect["state"] == "succeeded" and len(provider.requests) == 3
+            assert provider.requests[-1]["body"]["stream"] is True
+            assert json.loads(run(*resume).stdout) == outcome and len(provider.requests) == 3
         if boundary in {"due-hook", "started-hook"}:
             assert hook_ledger.read_text() == "post\n"
         elif boundary == "post-image-hook":
@@ -1230,6 +1251,44 @@ main()
             replay = run(*resume)
             assert replay.returncode == 0 and json.loads(replay.stdout) == outcome
             assert len(provider.requests) == calls and verifier_ledger.read_text() == "verified\n"
+
+
+def test_headless_darwin_stops_before_dispatch_when_a_native_stream_exceeds_its_limit(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    target.write_text("BEFORE\n")
+    provider = Script()
+
+    def answer(body):
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Edit the candidate.\n2. Report the result."
+        return "oversized-native-edit", "patch_file", {
+            "path": target.name, "old_string": "BEFORE", "new_string": "AFTER",
+        }
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text() + "headless_stream_decision_bytes = 8\n")
+        run = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn",
+                     "--allowed-tools", "patch_file", "--output-format", "jsonl", "-p", "Edit the candidate.", timeout=90)
+        rows = [json.loads(line) for line in run.stdout.splitlines()]
+        turn = next(row["turn_id"] for row in rows if row["type"] == "turn.opened")
+        assert run.returncode != 0 and not provider.failures
+        assert [request["body"].get("stream", False) for request in provider.requests] == [True]
+        shown = invoke(workspace, env, profile, "turn", "show", turn)
+        status = json.loads(shown.stdout)
+        assert status["pending_provider_at"] == 1 and status["native_effects_count"] == 0
+        assert status["native_decision_stream_bytes"] == 8 and "pending_native_decision" not in status
+
+        profile.write_text(profile.read_text().replace("headless_stream_decision_bytes = 8",
+                                                        "headless_stream_decision_bytes = 0"))
+        refused = invoke(workspace, env, profile, "--resume-turn", turn)
+        assert refused.returncode != 0 and "attempt 1 is unconfirmed" in refused.stderr
+        assert len(provider.requests) == 1 and target.read_text() == "BEFORE\n"
 
 
 @pytest.mark.parametrize("case", ["lines", "ranges", "stale-edit", "over-limit", "private", "interrupted-hook"])

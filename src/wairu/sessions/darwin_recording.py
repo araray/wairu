@@ -29,6 +29,7 @@ DARWIN_EDITOR_READER_VERSION = 7
 DARWIN_EDITOR_PATCH_VERSION = 8
 DARWIN_EDITOR_HANDOFF_VERSION = 9
 DARWIN_EDITOR_IMAGES_VERSION = 10
+DARWIN_HEADLESS_STREAM_VERSION = 11
 _DARWIN_TEST_OUTPUT_OFFSET = 16
 _DARWIN_VITEST_OUTPUT_OFFSET = 32
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
@@ -68,6 +69,13 @@ def snapshot_limits(config: dict) -> dict[str, int]:
             raise ValueError(f"[wairu.darwin].headless_resume_snapshot.{name} must be a positive integer.")
         limits[name] = limit
     return limits
+
+
+def headless_stream_decision_limit(config: dict) -> int:
+    limit = config.get("headless_stream_decision_bytes", 0)
+    if type(limit) is not int or limit < 0:
+        raise ValueError("[wairu.darwin].headless_stream_decision_bytes must be a non-negative integer.")
+    return limit
 
 
 def find_darwin_recording(turn_id: str | None, *, include_interactive: bool = False, journal=None, workspace=None):
@@ -223,10 +231,14 @@ class DarwinRecording:
             schema_version = INTERACTIVE_DARWIN_RESPONSE_VERSION if interactive else DARWIN_RESPONSE_VERSION
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
                           DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS)
-                         if interactive else (1, schema_version))
+                         if interactive else (1, schema_version, DARWIN_HEADLESS_STREAM_VERSION))
             version = _base_recording_version(body.get("version"))
             if type(version) is not int or version not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
+            if not interactive and bool(headless_stream_decision_limit(body.get("darwin_config", {}))) != (
+                version == DARWIN_HEADLESS_STREAM_VERSION
+            ):
+                raise ValueError("Invalid recorded headless Darwin stream limit.")
             if version != body["version"]:
                 from wairu.sessions.required_check import valid_check_command
 
@@ -292,7 +304,9 @@ class DarwinRecording:
                 validate_editor_images(body.get("editor_images"))
             elif "editor_images" in body:
                 raise ValueError("Unexpected editor images in a Darwin recording.")
-            if version == schema_version or (editor and "response_contract" in body):
+            if version == schema_version or (
+                (editor or version == DARWIN_HEADLESS_STREAM_VERSION) and "response_contract" in body
+            ):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
             elif "response_contract" in body:
                 raise ValueError("Unexpected response contract in a Darwin recording.")
@@ -701,6 +715,8 @@ class DarwinRecording:
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             "pending_provider_at": self.unconfirmed_provider_attempt,
+            **({"native_decision_stream_bytes": self.opening["darwin_config"]["headless_stream_decision_bytes"]}
+               if self.base_version == DARWIN_HEADLESS_STREAM_VERSION else {}),
             **({"shared_provider_retry": receipt} if (receipt := self.pending_shared_provider_retry) else {}),
             "pending_verifier": self.extra.get("pending_verifier", False),
             **({"editor_images": {"count": len(images), "bytes": sum(item["bytes"] for item in images)}}
