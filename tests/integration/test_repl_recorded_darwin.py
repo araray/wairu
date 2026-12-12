@@ -2245,7 +2245,7 @@ main()
                 with Peer([str(entry), *options], env, workspace, timeout, tmp_path / "changed-hook.log") as peer:
                     peer.terminal(b"Enter sends")
                     peer.send(b"/resume-turn\r")
-                    peer.terminal(b"or hook policy")
+                    peer.terminal(b"The recorded Darwin persona or tool policy changed.")
                     assert not hook_input.exists() and len(provider.requests) == before
                     peer.send(b"/quit\r")
                     assert peer.process.wait(timeout=10) == 0
