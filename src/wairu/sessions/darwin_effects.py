@@ -129,7 +129,7 @@ class DarwinEffectCheckpoint:
         observe_coordination_results: bool = False,
         bind_coordination_at_dispatch: bool = False,
         compiler_resolver=None, diagnostic_context_lines: int = DEFAULT_DIAGNOSTIC_CONTEXT_LINES,
-        diagnostic_prefix_bytes: int = 0, editor_patch=None, editor_handoff=None,
+        diagnostic_prefix_bytes: int = 0, grouped_patch=None, editor_handoff=None,
     ):
         self._manager = manager
         self.workspace = str(workspace.resolve())
@@ -147,7 +147,7 @@ class DarwinEffectCheckpoint:
         self._compiler_resolver = compiler_resolver
         self._diagnostic_context_lines = diagnostic_context_lines
         self._diagnostic_prefix_bytes = diagnostic_prefix_bytes
-        self.editor_patch = editor_patch
+        self.grouped_patch = grouped_patch
         self.editor_handoff = editor_handoff
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
@@ -196,7 +196,7 @@ class DarwinEffectCheckpoint:
                 recorded, _ = await self._confirm_editor_handoff(recorded)
             elif skip is None and (patch := recorded.get("patch_files")):
                 try:
-                    result = await asyncio.to_thread(self.editor_patch.recover, patch, self._manager.writer.journal)
+                    result = await asyncio.to_thread(self.grouped_patch.recover, patch, self._manager.writer.journal)
                 except (CoordinatorBusy, OSError, ValueError) as exc:
                     raise ValueError("Could not inspect the recorded patch images. Reopen the saved turn to retry.") from exc
                 states = _patch_states(patch, result)
@@ -716,7 +716,7 @@ class DarwinEffectCheckpoint:
                 raise ValueError("Invalid Darwin file edit proof.")
         if "patch_files" in receipt:
             patch = receipt["patch_files"]
-            if (self.editor_patch is None or receipt["tool"] != PATCH_FILES or not valid_patch_proof(patch)
+            if (self.grouped_patch is None or receipt["tool"] != PATCH_FILES or not valid_patch_proof(patch)
                     or patch["token"] != receipt["id"]
                     or any(not Path(row["path"]).is_relative_to(self.workspace) or ".." in Path(row["path"]).parts
                            for row in patch["files"])):
@@ -909,8 +909,8 @@ class DarwinEffectCheckpoint:
         await self._save(receipt, history=history, closes_approval=closes_approval, fields=fields)
         return receipt
 
-    async def commit_editor_patch(self, receipt: dict, plan):
-        return await self.editor_patch.commit(plan, receipt["patch_files"]["token"], self._manager.writer.journal)
+    async def commit_grouped_patch(self, receipt: dict, plan):
+        return await self.grouped_patch.commit(plan, receipt["patch_files"]["token"], self._manager.writer.journal)
 
     def _verify_editor_action(self, receipt, binding):
         from llmcore.agents.cognitive.models import ActResumeCheckpoint

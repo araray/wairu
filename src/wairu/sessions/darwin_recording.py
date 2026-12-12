@@ -420,6 +420,8 @@ class DarwinRecording:
                 if "darwin_effect" in body:
                     self.inflight_shell_action = self._shell_action_at_dispatch(body.get("darwin_effect"))
                 if effect := body.get("darwin_effect"):
+                    if self.headless_grouped_patches and effect.get("patch_files") and effect["state"] == "started":
+                        self._require_grouped_patch_review(effect, body)
                     self._project_effect(effect, recovered=False)
                     self._project_shell_exit(effect, sequence)
                 for effect in body.get("darwin_recovered_effects", ()):
@@ -502,6 +504,23 @@ class DarwinRecording:
                 raise ValueError("The Darwin resume does not match its saved pause.")
             self.paused = None
             self.pause_events[sequence] = DARWIN_RESUMED_EVENT
+
+    def _require_grouped_patch_review(self, effect: dict, body: dict) -> None:
+        from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_proof
+
+        approval = self.extra.get("pending_approval") or {}
+        act = approval.get("act", {})
+        action = act.get("action", {})
+        patch = effect["patch_files"]
+        if (approval.get("kind") != "file" or approval.get("decision") != "waiting"
+                or approval.get("invalidated") or effect.get("tool") != PATCH_FILES
+                or act.get("session_id") != self.session_id or action.get("name") != PATCH_FILES
+                or not isinstance(action.get("arguments"), dict)
+                or "pending_approval" not in body or body["pending_approval"] is not None
+                or not valid_patch_proof(patch) or patch["token"] != effect["id"]
+                or patch["files"] != approval.get("patch_images")
+                or effect.get("signature") != contract_digest({"tool": PATCH_FILES, "arguments": action["arguments"]})):
+            raise ValueError("The grouped dispatch does not match its recorded headless review.")
 
     def _project_effect(self, effect: dict, *, recovered: bool) -> None:
         if effect.get("patch_files") and self.writer.category == DARWIN_RECORDING and not self.headless_grouped_patches:

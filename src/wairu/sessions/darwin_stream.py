@@ -1451,6 +1451,7 @@ def build_darwin_tool_handler(
         active_check = check if check is not None and check.active and name == "run_command" else None
         checkpoint = usage.effects if usage is not None and active_check is None else None
         effects = checkpoint if not idempotent else None
+        grouped_patch = batch is not None and effects is not None and effects.grouped_patch is batch
         source = swarm.source if swarm is not None else private_council
         coordination_review = coordination_scope = swarm_routes = None
         if source is not None:
@@ -1534,13 +1535,12 @@ def build_darwin_tool_handler(
                     await approvals.prepare_shell(state, tool_def, arguments)
                 if (records_headless_edit and effects is not None and approvals is not None and preview is not None
                         and (restored_review or (pending_decision and (
-                            (batch is not None and effects.editor_patch is batch)
-                            or approved_file_image(effects.workspace, preview))))):
+                            grouped_patch or approved_file_image(effects.workspace, preview))))):
                     await approvals.prepare(state, name, arguments, preview)
                 if preview is not None:
-                    if batch is not None and effects is not None and effects.editor_patch is batch:
-                        accepted = ("waiting", "approved") if records_headless_edit else ("approved",)
-                        if not approvals or (approvals.pending or {}).get("decision") not in accepted:
+                    if grouped_patch:
+                        decision = "waiting" if records_headless_edit else "approved"
+                        if not approvals or (approvals.pending or {}).get("decision") != decision:
                             raise PermissionError("The grouped patch requires an exact recorded approval.")
                         try:
                             patch_plan, current = await asyncio.to_thread(batch.prepare, arguments)
@@ -1697,7 +1697,7 @@ def build_darwin_tool_handler(
                 elif editor_offer is not None:
                     result = await effects.acknowledge_editor_handoff(receipt)
                 elif patch_plan is not None:
-                    payload = await effects.commit_editor_patch(receipt, patch_plan)
+                    payload = await effects.commit_grouped_patch(receipt, patch_plan)
                     result = {"success": True, "result": payload}
                 else:
                     result = await execute_tool(tool_def, execution_arguments)

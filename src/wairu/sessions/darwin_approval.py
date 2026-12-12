@@ -335,6 +335,8 @@ class DarwinApprovalRecorder:
             "state": state.to_resume_snapshot(**self._limits),
             "pending_approval": {"act": action.model_dump(mode="json"), "preview": digest, "decision": "waiting",
                                  "kind": kind, **({"path_correction": correction} if correction is not None else {}),
+                                 **({"patch_images": preview.files} if preview is not None and preview.files
+                                    and self._recording.headless_grouped_patches else {}),
                                  **({"shared_review": shared} if shared is not None else {})},
             **({"darwin_review_trace": trace_call} if trace_call is not None else {}),
             **({"pending_native_decision": None} if self.decision else {}),

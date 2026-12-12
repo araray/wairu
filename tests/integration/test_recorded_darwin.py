@@ -1464,7 +1464,7 @@ main()
         assert len(provider.requests) == requests and verifier_calls.read_text() == "verified\n"
 
 
-@pytest.mark.parametrize("boundary", ["partial", "all", "stale-review", "post-hook"])
+@pytest.mark.parametrize("boundary", ["partial", "all", "stale-review", "post-hook", "skip-hook"])
 def test_headless_darwin_recovers_a_grouped_patch(tmp_path, boundary):
     from wairu.plugins.text_edits import byte_revision
 
@@ -1475,7 +1475,7 @@ def test_headless_darwin_recovers_a_grouped_patch(tmp_path, boundary):
     for source in (first, second):
         source.write_text(initial)
     marker = tmp_path / "cut"
-    stopped_at = first.name if boundary == "partial" else second.name if boundary == "all" else None
+    stopped_at = first.name if boundary == "partial" else second.name if boundary in {"all", "skip-hook"} else None
     launcher = [sys.executable, "-c", f"""
 import asyncio
 import time
@@ -1559,7 +1559,7 @@ main()
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
-        if boundary == "post-hook":
+        if boundary in {"post-hook", "skip-hook"}:
             hook = tmp_path / "post.py"
             hook.write_text("import json, sys\nfrom pathlib import Path\nsummary = json.load(sys.stdin)\n"
                             "assert summary['success']\n"
@@ -1586,10 +1586,20 @@ main()
             assert status["effect"] is None and status["pending_approval"]["tool"] == "patch_files"
         elif boundary == "post-hook":
             assert status["due_local_post_tool_hook"]["tool"] == "patch_files"
-        else:
+        elif boundary != "skip-hook":
             assert status["pending_file_observation"]["tool"] == "patch_files"
             assert "approved patch image" in status["recovery"]["detail"]
         resume = ("--resume-turn", turn, "--output-format", "json")
+        if boundary == "all":
+            profile.write_text(profile.read_text() + "headless_grouped_patches = false\n")
+        if boundary == "skip-hook":
+            pending = invoke(workspace, env, profile, *resume)
+            assert pending.returncode != 0 and "hook input could not be retained" in pending.stderr
+            assert len(provider.requests) == 2 and not post_calls.exists()
+            reviewed = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
+            assert reviewed["recovery"]["kind"] == "review_hook"
+            skipped = invoke(workspace, env, profile, "turn", "skip-hook", turn, "--at", str(reviewed["through_seq"]))
+            assert skipped.returncode == 0 and json.loads(skipped.stdout)["outcome"] == "not_run", skipped.stderr
         result = invoke(workspace, env, profile, *resume, timeout=100)
         assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
         outcome = json.loads(result.stdout)
@@ -1608,10 +1618,41 @@ main()
             assert any("saved_patch_files" in messages for messages in resumed_messages)
         if boundary == "post-hook":
             assert post_calls.read_text().splitlines() == ["patch_files", "run_command"]
+        if boundary == "skip-hook":
+            assert post_calls.read_text() == "run_command\n"
         assert not list(workspace.glob(".wairu-patch-*"))
         attempts = len(provider.requests)
         assert json.loads(invoke(workspace, env, profile, *resume).stdout) == outcome
         assert len(provider.requests) == attempts and verdicts.read_text() == "verified\n"
+
+
+@pytest.mark.parametrize("permission", ["no-grant", "deny-all", "disabled"])
+def test_headless_darwin_advertises_grouped_patches_only_when_allowed(tmp_path, permission):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+    advertised = []
+
+    def answer(body):
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Inspect the available tools.\n2. Report readiness."
+        advertised.append({item["function"]["name"] for item in body.get("tools", ())})
+        return "Final Answer: The session is ready."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        options = ["--engine", "darwin", "--record-turn", "--output-format", "json"]
+        if permission != "no-grant":
+            options.extend(("--allowed-tools", "patch_files"))
+        if permission == "deny-all":
+            options.extend(("--permission-mode", "deny-all"))
+        if permission == "disabled":
+            profile.write_text(profile.read_text() + "headless_grouped_patches = false\n")
+        result = invoke(workspace, env, profile, *options, "-p", "Report readiness.")
+        assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
+        assert any("read_file_lines" in names for names in advertised)
+        assert all("patch_files" not in names for names in advertised)
 
 
 def test_headless_darwin_stops_before_dispatch_when_a_native_stream_exceeds_its_limit(tmp_path):
