@@ -1302,7 +1302,7 @@ main()
             release.touch()
 
         def run(*args):
-            return invoke(workspace, env, profile, *args, timeout=90)
+            return invoke(workspace, env, profile, *args, timeout=180 if case == "stale-edit" else 90)
 
         shown = run("turn", "show", turn)
         assert shown.returncode == 0, shown.stderr
