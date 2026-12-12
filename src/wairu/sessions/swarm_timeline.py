@@ -245,7 +245,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         worker_turn = worker.turn(iteration)
         entries, receipts, tail = _project_worker(rows, starts, needed, db, receipt, worker_turn, manifest)
         root = Path(worktrees[ordinal - 1]["path"] if worktrees[ordinal - 1] else receipt.workspace)
-        sources = partial(prepared_handoff_sources, db, worker, root, receipts, cache={})
+        sources = partial(prepared_handoff_sources, db, worker, root, receipts, cache={}, turn_id=stream)
         for number, report, marks in selected:
             scope = report["worker"]
             start = starts.get((ordinal, scope["generation"]), {})

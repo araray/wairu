@@ -1703,6 +1703,18 @@ class CodingReceipts(JournalWriter):
 
                 if not body.get("replay_pin") or not valid_replay_parts(body["replay_parts"]):
                     raise ValueError("Invalid provider replay diagnostics")
+            if "handoff_feedback_reuse" in body:
+                from wairu.sessions.swarm_feedback_reuse import valid_feedback_reuse
+                from wairu.sessions.worktree_read_context import native_numbered_pages
+
+                allowed = {self.result_sequences[key] for key, result in self.results.items()
+                           if result["step"] == step - 1 and native_numbered_pages(result)}
+                if (
+                    self.category != "swarm-turn" or not self.opened.get("worker", {}).get("worktree")
+                    or not self.opened.get("compaction", {}).get("reuse_required_source_feedback")
+                    or not body.get("replay_pin") or not valid_feedback_reuse(body["handoff_feedback_reuse"], allowed)
+                ):
+                    raise ValueError("Invalid worktree handoff feedback reuse")
             if "tool_inventory" in body:
                 from wairu.sessions.tool_inventory_receipts import valid_tool_inventory
 

@@ -32,7 +32,8 @@ def projection_digest(body):
 
 
 def validate_ancestry(value, *, local_scope=None):
-    if not isinstance(value, dict) or value.keys() - {"projection_sha256"} != {"version", "identity", "coverage", "cuts"}:
+    extras = {"projection_sha256", "request_projection_sha256"}
+    if not isinstance(value, dict) or value.keys() - extras != {"version", "identity", "coverage", "cuts"}:
         raise ValueError("Invalid history ancestry shape")
     rows = value["cuts"]
     coverage = value["coverage"]
@@ -45,9 +46,10 @@ def validate_ancestry(value, *, local_scope=None):
         or len(rows) > MAX_CUTS
         or (not rows and (coverage != "unavailable" or value["identity"] is not None))
         or (coverage == "bounded" and len(rows) != MAX_CUTS)
-        or ("projection_sha256" in value and (
-            value["identity"] is None or not isinstance(value["projection_sha256"], str)
-            or _SHA256.fullmatch(value["projection_sha256"]) is None
+        or any(value["identity"] is None or not isinstance(value[key], str) or not _SHA256.fullmatch(value[key])
+               for key in extras & value.keys())
+        or ("request_projection_sha256" in value and (
+            "projection_sha256" not in value or value["projection_sha256"] == value["request_projection_sha256"]
         ))
     ):
         raise ValueError("Invalid history ancestry coverage")

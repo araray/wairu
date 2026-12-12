@@ -351,6 +351,16 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
         step = body.get("step")
         if type(step) is int and step >= 0:
             entry["step"] = step
+        if kind == "attempt.started" and type(step) is int and isinstance(reuse := body.get("handoff_feedback_reuse"), dict):
+            from wairu.sessions.swarm_feedback_reuse import valid_feedback_reuse
+
+            feedback = reuse.get("feedback")
+            if isinstance(feedback, list):
+                allowed = {sequence for sequence in feedback if type(sequence) is int and sequence < tail
+                           and entries.get(sequence, {}).get("kind") == "tool.result"
+                           and entries[sequence].get("step") == step - 1}
+                if valid_feedback_reuse(reuse, allowed):
+                    entry["handoff_feedback_reuse"] = {key: reuse[key] for key in ("pages", "lines", "saved_bytes")}
         if kind == "check.finish" and type(source := body.get("result_sequence")) is int and (
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
@@ -720,7 +730,7 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                     handoffs = report.get("prepared_handoffs", {})
                     for route in observation["routes"]:
                         provider = attempts[route["number"] - 1]["provider_attempt"]
-                        if handoff := handoff_sources(ancestry, handoffs.get(provider)):
+                        if handoff := handoff_sources(ancestry, handoffs.get(provider), start=event(sequence)[1]):
                             route["prepared_handoff"] = handoff
                 if cursor := mark.get("headless_prompt_sequence"):
                     if event(sequence)[1].get("headless_prompt_sequence") == cursor and event(cursor)[0] == HEADLESS_PROMPT_EVENT:
@@ -1296,6 +1306,9 @@ def format_timeline_entry(entry):
                        ("sealed_seat_sequences", "Sealed seat receipts")):
         if entry.get(key):
             lines.append(f"  {label} · " + ", ".join(f"#{sequence}" for sequence in entry[key]))
+    if reuse := entry.get("handoff_feedback_reuse"):
+        lines.append(f"  Reused source feedback · {reuse['pages']} pages · {reuse['lines']} lines · "
+                     f"{reuse['saved_bytes']:,} fewer handoff bytes")
     lines.extend(f"  {line}" for line in provider_diagnostic_lines(entry.get("provider_diagnostics")))
     if message := COMPLETION_ISSUES.get(entry.get("completion_issue")):
         lines.append(f"  {message}")

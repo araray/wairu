@@ -5879,6 +5879,20 @@ class ToolDispatcher:
             retry = receipts.context_retry
             if retry and retry["step"] == step and (feedback := retry.get("feedback")):
                 prepared_options = self._project_feedback(prepared_options, feedback)
+            original_handoff = prepared_options.get("history_handoff")
+            feedback_reuse = None
+            if (worker_turn and step and worker_turn.worker.checkout and original_handoff
+                    and (receipts.opened.get("compaction") or {}).get("reuse_required_source_feedback")
+                    and prepared_options.get("required_tool_result_ids")
+                    and any(call["name"] in {"read_file_lines", "read_file_ranges"}
+                            for call in receipts.steps.get(step - 1, {}).get("calls", ()))):
+                from wairu.sessions.swarm_feedback_reuse import reuse_required_file_feedback
+
+                projected, feedback_reuse = await asyncio.to_thread(
+                    reuse_required_file_feedback, original_handoff, receipts, step, prepared_options,
+                )
+                if feedback_reuse:
+                    prepared_options = {**prepared_options, "history_handoff": projected}
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
             interactive_cut = receipts.interactive_cut(step, apply_retry=True) if interactive_compaction else None
@@ -5919,6 +5933,8 @@ class ToolDispatcher:
                 receipts, step, attempt_text, runtime_digest, prepared_options, initial,
                 has_live_advice=bool(participant_inputs.get("participant_input")),
             )
+            if replay_basis is not None and feedback_reuse:
+                replay_basis["input"] = contract_digest({"input": replay_basis["input"], "feedback_reuse": feedback_reuse})
             replay_pin = contract_digest(replay_basis) if replay_basis is not None else None
             parts = replay_parts(replay_basis) if replay_basis is not None else None
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
@@ -5977,16 +5993,24 @@ class ToolDispatcher:
             ancestry = None
             active_ancestry = None
             local_ancestry = None
-            if self._recorder and self._recorder.captures_ancestry and (history := prepared_options.get("history_handoff")):
+            if self._recorder and self._recorder.captures_ancestry and original_handoff:
                 local_cut = None
                 if worker_turn or receipts.headless_context or receipts.opened.get("headless_compaction"):
                     local_cut = retry if retry and retry.get("handoff") else receipts.rolling_cut
                 if local_cut:
                     local_ancestry = await asyncio.to_thread(
-                        self._recorder.capture_local_ancestry, receipts, local_cut, history,
+                        self._recorder.capture_local_ancestry, receipts, local_cut, original_handoff,
                     )
                 else:
                     ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
+                if feedback_reuse:
+                    binding = self._recorder.bind_handoff_projection(
+                        local_ancestry or ancestry, prepared_options["history_handoff"], feedback_reuse,
+                    )
+                    if local_cut:
+                        local_ancestry = binding
+                    else:
+                        ancestry = binding
             if (interactive_cut and self._recorder and self._recorder.captures_ancestry
                     and (active_history := prepared_options.get("active_history_handoff")) is not None):
                 active_ancestry = await asyncio.to_thread(
@@ -6031,6 +6055,7 @@ class ToolDispatcher:
                     **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
                     **({"rolling_cut_sequence": interactive_cut["sequence"]} if interactive_cut else {}),
                     **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
+                    **({"handoff_feedback_reuse": feedback_reuse} if feedback_reuse else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),

@@ -9,11 +9,43 @@ from pathlib import Path
 from wairu.plugins.line_reader import numbered_page_handoff
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.handoff_summary import json_line
+from wairu.sessions.journal import contract_bytes
 from wairu.sessions.worktree_verifiers import failed_diagnostic_locations
 
 COALESCED_WORKTREE_HISTORY = 2
 BATCHED_WORKTREE_HISTORY = 3
 SHARED_BATCH_CURSOR_HISTORY = 4
+
+
+def native_numbered_pages(execution):
+    result = execution.get("result")
+    if not isinstance(result, dict) or execution.get("executed") is not True or result.get("success") is not True:
+        return ()
+    payload = result.get("result")
+    if not isinstance(payload, dict):
+        return ()
+    if result.get("tool_name") == "read_file_lines" and result.get("file_page") is True:
+        return ((None, payload),)
+    if result.get("tool_name") == "read_file_ranges" and result.get("classify_source_ranges") is True:
+        from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+
+        pages = payload.get("results")
+        if isinstance(pages, list) and 1 <= len(pages) <= READ_FILE_RANGES_LIMIT:
+            return tuple(enumerate(pages, 1))
+    return ()
+
+
+def exact_native_numbered_feedback(execution, content, *, step_scoped):
+    pages = native_numbered_pages(execution)
+    if not pages:
+        return ()
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    result = execution["result"]
+    if step_scoped:
+        # Native feedback renders the same key order before and after journal replay.
+        result = json.loads(contract_bytes(result))
+    return pages if content == format_tool_result_content(result) else ()
 
 
 def _native_results(messages):

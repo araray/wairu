@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from wairu.plugins.line_reader import numbered_page_handoff
-from wairu.sessions.journal import contract_bytes
+from wairu.plugins.line_reader import complete_numbered_rows
+from wairu.sessions.worktree_read_context import exact_native_numbered_feedback, native_numbered_pages
 
 MAX_FEEDBACK = 16
 MAX_HISTORY = 32
@@ -24,37 +23,6 @@ class WorkerInputProbe:
     system: str = field(repr=False)
     query: str = field(repr=False)
     feedback: tuple = field(repr=False)
-
-
-def _source_pages(execution):
-    result = execution.get("result") or {}
-    if not isinstance(result, dict):
-        return ()
-    payload = result.get("result")
-    if execution.get("executed") is not True or result.get("success") is not True or not isinstance(payload, dict):
-        return ()
-    if result.get("tool_name") == "read_file_lines" and result.get("file_page") is True:
-        return (payload,)
-    if result.get("tool_name") == "read_file_ranges" and result.get("classify_source_ranges") is True:
-        from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
-
-        pages = payload.get("results")
-        if isinstance(pages, list) and 1 <= len(pages) <= READ_FILE_RANGES_LIMIT:
-            return pages
-    return ()
-
-
-def _exact_source_feedback(execution, content, *, step_scoped):
-    if not _source_pages(execution):
-        return False
-    from wairu.sessions.tool_dispatch import format_tool_result_content
-
-    result = execution["result"]
-    if step_scoped:
-        # Native feedback uses journal key order, including on the first
-        # dispatch when the in-memory receipt still has the tool's key order.
-        result = json.loads(contract_bytes(result))
-    return content == format_tool_result_content(result)
 
 
 def worker_input_probe(receipts, step, system, query, options):
@@ -81,7 +49,7 @@ def worker_input_probe(receipts, step, system, query, options):
             key = receipts.call_key(step - 1, wire)
             sequences.append(sequence)
             probes.append((message.id, request, wire, message.content))
-            if _exact_source_feedback(receipts.results[key], message.content, step_scoped=receipts.step_scoped):
+            if exact_native_numbered_feedback(receipts.results[key], message.content, step_scoped=receipts.step_scoped):
                 source_reads.append(sequence)
     return WorkerInputProbe({
         "query": bool(query), "feedback_count": len(feedback), "feedback_sequences": sequences,
@@ -275,24 +243,10 @@ def source_span(path, root: Path, revision, first, last):
 
 def numbered_source_span(page, root: Path):
     """Project only complete rows of a revision-bound native file page."""
-    if (checked := numbered_page_handoff(page)) is None:
-        return None
-    read = checked["read_again"]
-    first = read["offset"]
-    last = first + read["limit"] - 1
-    cursor = checked.get("next_read")
-    if cursor:
-        tail_count = page.get("tail_lines")
-        tail_prefix = (
-            type(tail_count) is int and tail_count > read["limit"] and last == page["total_lines"]
-            and cursor["offset"] == max(1, last - tail_count + 1)
-            and cursor["offset"] + cursor["limit"] == first and cursor["column_offset"] == 0
-        )
-        if cursor["offset"] == last and cursor["column_offset"] > 0:
-            last -= 1
-        elif (cursor["offset"], cursor["column_offset"]) != (last + 1, 0) and not tail_prefix:
-            return None
-    return source_span(read["path"], root, read["expected_revision"], first + bool(read["column_offset"]), last)
+    if complete := complete_numbered_rows(page):
+        first, rows = complete
+        return source_span(page["path"], root, page["revision"], first, first + len(rows) - 1)
+    return None
 
 
 def worker_source_ranges(basis, receipts, root: Path) -> dict[int, list[dict]]:
@@ -300,7 +254,7 @@ def worker_source_ranges(basis, receipts, root: Path) -> dict[int, list[dict]]:
     for sequence in basis.get("source_read_sequences", ()):
         kind, body = receipts.get(sequence, (None, {}))
         if kind == "tool.result" and (
-            spans := [span for page in _source_pages(body) if (span := numbered_source_span(page, root)) is not None]
+            spans := [span for _, page in native_numbered_pages(body) if (span := numbered_source_span(page, root))]
         ):
             ranges[sequence] = spans
     return ranges

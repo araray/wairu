@@ -361,3 +361,29 @@ def numbered_page_handoff(page: object) -> dict | None:
     except UnicodeError:
         return None
     return result
+
+
+def complete_numbered_rows(page):
+    """Return the first line and complete rows from a validated numbered page."""
+    if (checked := numbered_page_handoff(page)) is None:
+        return None
+    read = checked["read_again"]
+    first = read["offset"]
+    rows = page["lines"]
+    last = first + len(rows) - 1
+    if cursor := checked.get("next_read"):
+        position = cursor["offset"], cursor["column_offset"]
+        tail = page.get("tail_lines")
+        tail_prefix = (
+            type(tail) is int and tail > len(rows) and last == page["total_lines"]
+            and cursor["offset"] == max(1, last - tail + 1)
+            and cursor["offset"] + cursor["limit"] == first and cursor["column_offset"] == 0
+        )
+        if position[0] == last and position[1] > 0:
+            rows = rows[:-1]
+        elif position != (last + 1, 0) and not tail_prefix:
+            return None
+    if read["column_offset"]:
+        first += 1
+        rows = rows[1:]
+    return (first, rows) if rows else None

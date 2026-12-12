@@ -46,6 +46,11 @@ def _base_policy(settings):
         raise ValueError("rolling_reopen_batch_reads requires a boolean and rolling_reopen_text_reads")
     if reopen_batches:
         policy["rolling_reopen_batch_reads"] = True
+    reuse = settings.get("reuse_required_source_feedback", False)
+    if type(reuse) is not bool or (reuse and (policy is None or policy["auto"] != "literal")):
+        raise ValueError("reuse_required_source_feedback requires literal Swarm compaction and a boolean")
+    if reuse:
+        policy["reuse_required_source_feedback"] = True
     if "research_reference_bytes" in settings:
         from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
@@ -132,6 +137,8 @@ def _base_policy(settings):
 def worker_compaction_policy(settings):
     if settings.get("rolling_tokenizer") == "provider" and "opening_tokenizer" not in settings:
         settings = {**settings, "opening_tokenizer": "provider"}
+    if settings.get("auto") == "literal" and "reuse_required_source_feedback" not in settings:
+        settings = {**settings, "reuse_required_source_feedback": True}
     policy = _base_policy(settings)
     share_cursors = settings.get("worktree_coalesce_batch_cursors", True)
     if type(share_cursors) is not bool or (

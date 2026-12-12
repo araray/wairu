@@ -508,6 +508,16 @@ class TraceRecorder:
     def capture_local_ancestry(self, receipts, cut, handoff, *, active=False) -> dict:
         return record_local_ancestry(receipts, self._context_key, cut, handoff, active=active)
 
+    def bind_handoff_projection(self, ancestry, handoff, reuse):
+        from llmcore.routing.context_manifest import handoff_context_identity
+
+        if not ancestry or ancestry.get("projection_sha256") != reuse["base_sha256"]:
+            return ancestry
+        return {
+            **ancestry, "identity": handoff_context_identity(self._context_key, handoff),
+            "request_projection_sha256": reuse["projection_sha256"],
+        }
+
     def mark_darwin_iteration(self):
         if self._darwin_timeline:
             return self._seq, time.monotonic_ns()

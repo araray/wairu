@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import re
 
-from wairu.sessions.coding_handoff import _event
+from wairu.sessions.coding_handoff import _event, _handoff
 from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_feedback_reuse import project_feedback_pages, valid_feedback_reuse
 from wairu.sessions.trace_ancestry import projection_digest
 from wairu.sessions.trace_worker_inputs import MAX_HISTORY, numbered_source_span, source_span
 
@@ -126,7 +128,28 @@ def _saved_projection(db, worker, cut, receipts):
     return None
 
 
-def prepared_handoff_sources(db, worker, root, receipts, ancestry, provider, cache):
+def _request_projection(db, turn_id, body, start, ancestry):
+    reuse = start.get("handoff_feedback_reuse")
+    prepared_digest = ancestry.get("request_projection_sha256")
+    if reuse is None and prepared_digest is None:
+        return body
+    if not isinstance(reuse, dict) or reuse.get("projection_sha256") != prepared_digest:
+        return None
+    if not valid_feedback_reuse(reuse, reuse.get("feedback") or ()) or projection_digest(body) != reuse["base_sha256"]:
+        return None
+    rows = db.execute(
+        """SELECT e.seq,e.body FROM events e JOIN json_each(?) j ON e.seq=j.value
+           WHERE e.stream=? AND e.kind='tool.result' ORDER BY j.key""",
+        (json.dumps(reuse["feedback"]), turn_id),
+    ).fetchall()
+    results = [(row["seq"], json.loads(row["body"])) for row in rows]
+    if len(results) != len(reuse["feedback"]) or any(result["step"] != start["step"] - 1 for _, result in results):
+        return None
+    handoff, check = project_feedback_pages(_handoff(body), results)
+    return {**body, "text": handoff.text} if check == reuse else None
+
+
+def prepared_handoff_sources(db, worker, root, receipts, ancestry, provider, cache, *, turn_id=None, start=None):
     """Join the private projection identity and the matching saved cut."""
     if not ancestry or not (cuts := ancestry["cuts"]):
         return None
@@ -139,14 +162,18 @@ def prepared_handoff_sources(db, worker, root, receipts, ancestry, provider, cac
     observed = {**cursor, "position": provider["position"]}
     if cut["projection"] != "literal" or not (digest := ancestry.get("projection_sha256")):
         return {"status": "source_evidence_unavailable", **observed}
-    key = (cut["scope"], cut["sequence"], digest)
+    start = start or {}
+    reuse = start.get("handoff_feedback_reuse")
+    key = (cut["scope"], cut["sequence"], digest, ancestry.get("request_projection_sha256"),
+           contract_digest(reuse) if reuse is not None else None, start.get("step") if reuse else None)
     if key not in cache:
         try:
             body = _saved_projection(db, worker, cut, receipts)
-            cache[key] = (
-                handoff_source_ranges(body, root) if body and projection_digest(body) == digest
-                and len(body["source_ids"]) == cut["covered_messages"] else None
-            )
+            if body and projection_digest(body) == digest and len(body["source_ids"]) == cut["covered_messages"]:
+                body = _request_projection(db, turn_id, body, start, ancestry)
+            else:
+                body = None
+            cache[key] = handoff_source_ranges(body, root) if body is not None else None
         except (KeyError, TypeError, ValueError):
             cache[key] = None
     spans = cache[key]
