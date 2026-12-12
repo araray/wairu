@@ -888,8 +888,8 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
             assert inspected["shell_owner_observation"] == receipt and evidence not in projection.stdout
             watched = invoke(workspace, env, profile, "turn", "watch", turn, "--after", str(cursor), "--once", "--json")
             assert watched.returncode == 0 and evidence not in watched.stdout
-            observations = [row for line in watched.stdout.splitlines()
-                            if (row := json.loads(line))["type"] == "darwin.shell.observed"]
+            observations = [event for line in watched.stdout.splitlines() for event in json.loads(line).get("events", ())
+                            if event["type"] == "darwin.shell.observed"]
             assert len(observations) == 1 and observations[0]["outcome"] == outcome
             assert len(provider.requests) == 2
 
