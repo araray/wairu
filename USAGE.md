@@ -4739,6 +4739,12 @@ target matches the proposed bytes and the recorded write cannot be confirmed.
 The turn receives that result and can re-read the file. Undo leaves the
 independent write in place.
 
+If recovery finds the approved original bytes, or the approved absence
+of a new file, `/diff` shows **pre-image observed**. Publication remains
+unconfirmed. The original tool call reports the observation so the turn
+can continue. A fresh patch goes through the usual review and receives
+its own result. Undo can reverse the confirmed patch.
+
 ### Navigate code with a language server
 
 Add a profile to your Wairu config for a local language server you already use.
