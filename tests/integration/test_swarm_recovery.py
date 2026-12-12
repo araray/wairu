@@ -158,19 +158,30 @@ next_main()
             assert balance["held"] == 0 and [charge["state"] for charge in balance["attempts"]] == ["settled", "settled"]
 
 
-@pytest.mark.parametrize("mode", ["automatic", "resume", "opt-out", "too-small"])
+@pytest.mark.parametrize("mode", [
+    "automatic", "resume", "opt-out", "too-small", "guarded-automatic", "guarded-resume", "guarded-too-small",
+    "guarded-fallback",
+])
 def test_swarm_opening_compacts_tool_annotations_before_its_first_send(tmp_path, mode):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.coding_receipts import GUARDED_WORKER_CONTEXT_TURN_VERSION
+    from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "report.txt").write_text("Verified observation.\n")
     question = "Read report.txt and review the verified observation."
+    guarded = mode.startswith("guarded-")
+    mode = mode.removeprefix("guarded-")
 
     class Review(Script):
         def answer(self, body):
+            if mode == "fallback":
+                assert len(self.requests) == 1
+                (workspace / "window").write_text("256")
+                return fixture.HttpFailure(429, {"message": "fixture throttle", "code": "rate_limit"})
             if len(self.requests) == 1:
                 assert question in body["messages"][-1]["content"]
                 assert (workspace / "window").read_text() == "1300"
@@ -184,13 +195,17 @@ def test_swarm_opening_compacts_tool_annotations_before_its_first_send(tmp_path,
 import json
 import os
 from pathlib import Path
+from llmcore.context.budgeting import ContextWindowEvidence
 from llmcore.memory.manager import MemoryManager
 from wairu.cli.main import next_main
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
-async def window(*args, **kwargs):
-    return int(Path('window').read_text())
+async def window(*args, observe=None, **kwargs):
+    tokens = int(Path('window').read_text())
+    if observe:
+        observe(ContextWindowEvidence(tokens, 'provider_catalog', 'advertised'))
+    return tokens
 
 async def capture(self, *args, **kwargs):
     catalog = Path('original-tools.json')
@@ -210,15 +225,24 @@ ToolDispatcher._chat = capture
 CodingReceipts.add = record
 next_main()
 """
-    (workspace / "window").write_text("256" if mode == "too-small" else "1300")
+    window = {"too-small": 256, "fallback": 32000}.get(mode, 1300)
+    (workspace / "window").write_text(str(window))
     with fixture.serve(script := Review()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         if source_path := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = source_path
         profile = Path(flags[1])
         base = profile.read_text() + "max_output_tokens=256\n"
-        opt_out = base + "compact_tool_annotations=false\n"
-        profile.write_text(opt_out if mode == "opt-out" else base)
+        opt_out = "compact_tool_annotations=false\nrequire_guarded_opening_input=false\n"
+        suffix = ""
+        if guarded:
+            targets = [f"deepseek:{fixture.MODEL}"]
+            if mode == "fallback":
+                targets.append(f"deepseek:{fixture.MODEL}#peer")
+                suffix = ('\n[providers.peer]\ntype="deepseek"\napi_key="fixture"\n'
+                          f'default_model="{fixture.MODEL}"\nbase_url="{endpoint}/v1"\n')
+            suffix += f'\n[routing.pools.review]\nstrategy="priority"\ntargets={json.dumps(targets)}\n'
+        profile.write_text(base + (opt_out if mode == "opt-out" else "") + suffix)
         cut = workspace / "cut"
         if mode == "resume":
             cut.touch()
@@ -230,17 +254,36 @@ next_main()
             assert not expired, (output, error)
             return code, output, error
 
-        code, output, error = invoke("swarm", "run", "--task", question, "--model", f"deepseek:{fixture.MODEL}")
+        route = f"deepseek:{fixture.MODEL}"
+        budget = []
+        if guarded:
+            code, output, error = invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256")
+            assert code == 0, error
+            budget_id = json.loads(output)["budget_id"]
+            budget = ["--budget", budget_id]
+            route = "pool:review"
+        code, output, error = invoke("swarm", "run", "--task", question, "--model", route, *budget)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [batch] = journal.streams(str(workspace), "swarm")
         [worker] = journal.streams(str(workspace), "swarm-turn")
         events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
         refusals = [event for event in events if event["kind"] == "attempt.not_sent"]
         compacted = [event for event in events if event["kind"] == "request.tool_schemas_compacted"]
+        assert (events[0]["body"]["version"] == GUARDED_WORKER_CONTEXT_TURN_VERSION) is guarded
+        if mode == "fallback":
+            assert len(script.requests) == 1 and not script.failures and not refusals and not compacted
+            balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
+            assert balance["held"] > 0 and [row["state"] for row in balance["attempts"]] == ["unknown"]
+            [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
+            assert member["result"]["error"].startswith("provider_outcome_unknown:")
+            return
         assert len(refusals) == (2 if mode == "too-small" else 1), (output, error, refusals)
         assert all(row["body"]["context_source"] == "chat_request" for row in refusals)
         if mode != "automatic":
             assert not script.requests
+            if guarded:
+                balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
+                assert balance["held"] == 0 and balance["attempts"] == []
         if mode in {"opt-out", "too-small"}:
             [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
             assert member["state"] == "failed" and member["result"]["error"].startswith("context_request_overflow:")
@@ -252,7 +295,7 @@ next_main()
         if mode == "resume":
             assert code == 74, (output, error, refusals)
             cut.unlink()
-            profile.write_text(opt_out)
+            profile.write_text(base + opt_out + suffix)
             code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         assert code == 0 and not script.failures and len(script.requests) == 2, (output, error, script.failures)
         [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
@@ -277,6 +320,9 @@ next_main()
         assert f"{available:,} available" in format_timeline_entry(entries[refusals[0]["seq"]])
         assert all(entries[attempt["seq"]]["tool_schema_sequence"] == saved["seq"] for attempt in attempts)
         assert len([event for event in events if event["kind"] == "tool.result"]) == 1
+        if guarded:
+            balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
+            assert balance["held"] == 0 and [row["state"] for row in balance["attempts"]] == ["settled", "settled"]
 
 
 @pytest.mark.parametrize("cut_after_restart", [False, True], ids=["resume", "new-attempt-unconfirmed"])

@@ -1646,6 +1646,13 @@ refusal of the first request. They retry with the complete assignment and
 the same tool validation rules. A reopened worker keeps the saved reduction
 through its next native tool call.
 
+New guarded Lite workers also require the complete role and assignment on
+their first request. The SDK uses the priced ceiling and any smaller verified
+serving window. A refused preparation can shorten the tool catalog once
+when llmcore proves that no member sent the request. The record preserves this
+policy on resume. Set `[wairu.protocol] require_guarded_opening_input = false`
+to opt out for new workers.
+
 In a new recording, `turn show` includes a zero-based `step` beside each
 provider call `id`. For example, a read at step 0 and an edit at step 1 may
 both be named `call_0` by the provider. Each has its own result, and the edit

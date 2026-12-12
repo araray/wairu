@@ -5562,6 +5562,10 @@ class ToolDispatcher:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
+        if receipts.requires_guarded_opening_context(step):
+            if self._spend_guard is None or not self._supports_chat_field("require_guarded_context"):
+                raise UnsettledTurn("contract_changed", "The worker cannot enforce its recorded guarded opening context")
+            options = {**options, "route_options": {**(options.get("route_options") or {}), "require_guarded_context": True}}
         from wairu.sessions.provider_failure import (
             buffered_retry_failure, format_provider_failure, provider_failure_metadata, unconfirmed_buffered_failure,
         )
@@ -9528,6 +9532,12 @@ class ToolDispatcher:
         if enabled and type(default) is int and self._supports_chat_field("response_token_reserve"):
             return max(output_limit, default)
         return None
+
+    def worker_requires_guarded_opening_input(self, protocol) -> bool:
+        enabled = protocol.get("require_guarded_opening_input", True)
+        if type(enabled) is not bool:
+            raise ValueError("wairu.protocol.require_guarded_opening_input must be a boolean")
+        return enabled and self._supports_chat_field("require_guarded_context")
 
     def _extra_messages_supported(self) -> bool:
         """Whether image attachments can be carried this run (F12, cached).

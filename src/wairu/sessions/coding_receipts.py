@@ -233,6 +233,7 @@ HEADLESS_CONTEXT_TURN_VERSION = 24
 HEADLESS_ROUTE_TURN_VERSION = 25
 STRUCTURED_INTERACTIVE_TURN_VERSION = 26
 HEADLESS_TASK_CONTEXT_TURN_VERSION = 33
+GUARDED_WORKER_CONTEXT_TURN_VERSION = 48
 _HEADLESS_CONTEXT_VERSIONS = (HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_TASK_CONTEXT_TURN_VERSION)
 # Older readers must refuse these profiles before resuming a turn with an output contract.
 STRUCTURED_CODING_VERSIONS = {
@@ -401,12 +402,14 @@ def history_receipt(messages, *, exclude_tokens=False) -> dict:
 def request_fingerprint(request, runtime, options):
     active = options.get("active_history_handoff")
     reserves = options.get("context_reserves")
-    response_format = (options.get("route_options") or {}).get("response_format")
+    route = options.get("route_options") or {}
+    response_format = route.get("response_format")
     return contract_digest({
         "request": request, "runtime": runtime, "guidance": options.get("request_guidance"),
         "extras": [m.model_dump(mode="json", exclude={"id", "timestamp", "session_id", "tokens"})
                    for m in options.get("extra_messages") or ()],
         **({"require_inline_images": True} if options.get("require_inline_images") else {}),
+        **({"require_guarded_context": True} if route.get("require_guarded_context") is True else {}),
         **({"context_reserves": reserves.to_record()} if reserves is not None else {}),
         **({"response_format": response_format} if response_format is not None else {}),
         **({"active_history_handoff": [active.version, active.source_message_ids, active.source_digest, active.text]}
@@ -792,6 +795,13 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
+            if version == GUARDED_WORKER_CONTEXT_TURN_VERSION:
+                version = body.get("guarded_worker_profile_version")
+                if (self.stream_category != "swarm-turn"
+                        or version not in (BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION)):
+                    raise ValueError("Mandatory opening context requires a guarded worker profile")
+            elif "guarded_worker_profile_version" in body:
+                raise ValueError("Unsupported guarded worker opening context")
             if "verifier_only_run_command" in body and (
                 version not in RESERVED_CHECK_TURN_VERSIONS
                 or body.get("host_tool_validation") not in VERIFIER_ONLY_SHELL_POLICIES
@@ -1882,7 +1892,9 @@ class CodingReceipts(JournalWriter):
             options = self.opened.get("options", {})
             valid_source = (
                 source is None or (source == "history_handoff" and (self.active_handoff or self.rolling_cut))
-                or (source == "chat_request" and self.opened.get("response_token_reserve") is not None)
+                or (source == "chat_request" and (
+                    self.opened.get("response_token_reserve") is not None or self.requires_guarded_opening_context(step)
+                ))
                 or (source == "inline_images" and step == 0 and (
                     options.get("attachment_references") or (
                         (self.image_limits or options.get("require_attachments")) and options.get("attachments")
@@ -3702,10 +3714,13 @@ class CodingReceipts(JournalWriter):
     def version(self) -> int | None:
         for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "task_profile_version",
                     "headless_context_profile_version", "headless_route_profile_version", "response_schema_profile_version",
-                    "required_check_profile_version", "version"):
+                    "required_check_profile_version", "guarded_worker_profile_version", "version"):
             if key in self.opened:
                 return self.opened[key]
         return None
+
+    def requires_guarded_opening_context(self, step: int) -> bool:
+        return step == 0 and self.opened.get("version") == GUARDED_WORKER_CONTEXT_TURN_VERSION
 
     @property
     def planning(self) -> bool:
