@@ -1764,7 +1764,7 @@ main()
         assert not provider.failures
 
 
-@pytest.mark.parametrize("boundary", ["partial", "stale", "denied", "local"])
+@pytest.mark.parametrize("boundary", ["partial", "stale", "denied", "local", "post-hook"])
 def test_avui_recorded_darwin_reviews_and_recovers_grouped_edits(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     from tests.integration.test_companion_socket import local_host, ready_socket
@@ -1823,19 +1823,31 @@ def test_avui_recorded_darwin_reviews_and_recovers_grouped_edits(tmp_path, monke
         return edit("replacement-group", (first, second) if boundary == "stale" else (second,))
 
     provider.answer = answer
+    cut_path = {"partial": first.name, "local": second.name}.get(boundary)
     cut_launcher = [sys.executable, "-B", "-c", f"""
+import asyncio
 from pathlib import Path
 import time
 from wairu.cli.main import main
 from wairu.plugins.patch_files import _Target
+from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
 
 install = _Target.install
+settle = DarwinEffectCheckpoint.settle
 def install_one(self, *args, **options):
     install(self, *args, **options)
-    if self.path.name == {'first.txt' if boundary == 'partial' else 'second.txt'!r}:
+    if self.path.name == {cut_path!r}:
         Path({str(marker)!r}).touch()
         time.sleep(120)
+
+async def settle_patch(self, receipt, result, **options):
+    await settle(self, receipt, result, **options)
+    if {boundary == 'post-hook'!r} and receipt['tool'] == 'patch_files':
+        Path({str(marker)!r}).touch()
+        await asyncio.sleep(120)
+
 _Target.install = install_one
+DarwinEffectCheckpoint.settle = settle_patch
 main()
 """]
 
@@ -1854,13 +1866,14 @@ main()
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
             monkeypatch.setenv(key, env[key])
-        shared = boundary != "local"
+        shared = boundary not in {"local", "post-hook"}
         profile.write_text(profile.read_text() + "repl_record_turns = true\n"
                            + f"repl_share_approvals = {str(shared).lower()}\n"
                            + ('repl_finish_on_verified_edits = ["first.txt", "second.txt"]\n' if boundary != "denied" else ""))
+        hook_ledger = _capture_post_tool(tmp_path, workspace, profile) if boundary == "post-hook" else None
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "grouped-review"]
-        original = [*(cut_launcher if boundary == "local" else [str(entry)]), *options]
+        original = [*([str(entry)] if shared else cut_launcher), *options]
         if boundary != "denied":
             original.extend(("--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py"))
         with Peer(original, env, workspace, 60, tmp_path / "original.log", screen=True) as peer:
@@ -1871,7 +1884,7 @@ main()
             status = _recorded_darwin_status(workspace, env, profile)
             turn = status["turn_id"]
             assert status["pending_approval"] == {"tool": "patch_files", "decision": "waiting"}
-            if boundary == "local":
+            if not shared:
                 peer.send(b"/allow 1\r")
                 wait_for_cut(peer)
             else:
@@ -1897,6 +1910,10 @@ main()
             second.write_text("BEFORE\n" + note)
         if boundary == "local":
             profile.write_text(profile.read_text() + "repl_grouped_patches = false\n")
+        if hook_ledger is not None:
+            inspect = _recorded_darwin_status(workspace, env, profile)
+            assert inspect["due_local_post_tool_hook"]["tool"] == "patch_files"
+            assert not hook_ledger.exists()
         first_mtime = first.stat().st_mtime_ns
         assert len(provider.requests) == 2 and not verified.exists()
         with Peer([str(entry), *options], env, workspace, 70, tmp_path / "resumed.log") as peer:
@@ -1921,17 +1938,21 @@ main()
         assert not provider.failures, provider.failures
         final = _recorded_darwin_status(workspace, env, profile)
         assert final["state"] == "completed"
-        assert final["native_effects_count"] == {"partial": 2, "stale": 1, "denied": 0, "local": 1}[boundary]
+        assert final["native_effects_count"] == {"partial": 2, "stale": 1, "denied": 0, "local": 1, "post-hook": 1}[boundary]
         if boundary == "denied":
             assert first.read_text() == second.read_text() == "BEFORE\n"
             assert not verified.exists()
         else:
             assert verified.read_text() == "pass\n" and final["required_check"]["status"] == "passed"
             assert first.read_text() == "READY\n" and second.read_text() == "READY\n" + note
-        if boundary in {"local", "partial"}:
+        if boundary in {"local", "partial", "post-hook"}:
             assert first.stat().st_mtime_ns == first_mtime
         if boundary == "stale":
             assert final["last_stale_file_review"]["previous_decision"] == "approved"
+        if hook_ledger is not None:
+            summaries = [json.loads(line) for line in hook_ledger.read_text().splitlines()]
+            assert [row["tool"] for row in summaries] == ["patch_files", "run_command"]
+            assert all(row["success"] for row in summaries)
 
 
 @pytest.mark.parametrize("cut_listener", [False, True], ids=["live", "lost-decision-reply"])

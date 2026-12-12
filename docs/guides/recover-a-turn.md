@@ -186,6 +186,20 @@ for inspection. A verified post-image can recover the edit after a cut
 before tool settlement. In that case a configured post-tool hook needs
 a reviewed skip because its original input was never saved.
 
+### Recover a grouped patch from the Darwin terminal
+
+In a recorded Darwin session, ask Wairu to use `patch_files` for a
+change that spans several files. AVUI shows one approval with the full
+diff. If you enabled shared approvals, `wairu turn review TURN_ID
+--socket SOCKET` shows that same diff and gives you the review ID for
+`--approve` or `--deny`.
+
+Reopen the same conversation and run `/recovery`, then `/resume-turn`.
+Wairu reports which approved file images reached disk. If the group
+only partly applied, Darwin can re-read and patch the remaining files
+with a fresh approval. When a review became stale before dispatch, the
+original call has zero writes and the replacement gets its own diff.
+
 ### Recover a grouped patch from headless Darwin
 
 ```sh
