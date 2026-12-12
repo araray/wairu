@@ -7,6 +7,7 @@ from wairu.sessions.council_memo import (
     recorded_citation_entry_corrections,
     recorded_citation_offset_corrections,
     recorded_context_rejection,
+    recorded_context_refit,
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.recorded_provider import valid_provider_summary
@@ -172,6 +173,8 @@ class CouncilTimeline:
         if phase == "returned":
             if rejection := recorded_context_rejection(record):
                 entry["preflight_context_rejection"] = rejection
+            if refit := recorded_context_refit(record):
+                entry["context_refit"] = refit
             if valid_provider_summary(diagnostics := record.get("provider_diagnostics")):
                 entry["provider_diagnostics"] = diagnostics
             if (finish := record.get("finish_reason")) in ("stop", "length"):

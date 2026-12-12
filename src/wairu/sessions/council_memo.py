@@ -69,6 +69,8 @@ def recorded_context_rejection(record):
         result["reported_tokens"] = reported
     else:
         return None
+    if context.get("stage") == "preparation":
+        result["stage"] = "preparation"
     if isinstance(evidence := context.get("window_evidence"), dict):
         source, discovery = evidence.get("source"), evidence.get("discovery")
         if (type(evidence.get("tokens")) is int and evidence["tokens"] == window
@@ -86,7 +88,8 @@ def context_rejection_lines(context):
                   f"{context['input_token_allowance']:,} input allowance")
     else:
         detail = f"{context['reported_tokens']:,} measured input tokens"
-    lines = [f"Context preflight · {detail} · {context['context_window']:,} window · generation skipped"]
+    label = "Context preparation" if context.get("stage") == "preparation" else "Context preflight"
+    lines = [f"{label} · {detail} · {context['context_window']:,} window · generation skipped"]
     if evidence := context.get("window_evidence"):
         source, discovery = evidence["source"], evidence["discovery"]
         lines.append(f"Window source · {_WINDOW_SOURCES[source]} · {_WINDOW_DISCOVERY[discovery]}")
@@ -95,6 +98,24 @@ def context_rejection_lines(context):
         elif source == "default_fallback":
             lines.append("Verify the deployment window before configuring a larger fallback.")
     return lines
+
+
+def recorded_context_refit(record):
+    refit = record.get("context_refit")
+    if not isinstance(refit, dict):
+        return None
+    previous, fitted = refit.get("previous_output_tokens"), refit.get("refitted_output_tokens")
+    if type(previous) is not int or type(fitted) is not int or not 0 < fitted < previous:
+        return None
+    refusal = recorded_context_rejection({"context_rejection": refit})
+    if refusal is None or "required_input_tokens" not in refusal:
+        return None
+    return {**refusal, "previous_output_tokens": previous, "refitted_output_tokens": fitted}
+
+
+def context_refit_line(refit):
+    return (f"Generation reserve refitted · {refit['previous_output_tokens']:,} to "
+            f"{refit['refitted_output_tokens']:,} tokens after a local refusal")
 
 
 COMPLETION_ISSUES = {
@@ -571,6 +592,8 @@ def _project_ballot_rounds(rounds, seals, options, *, shareable):
             facilitator = decision.get("facilitation") or {}
             if rejection := recorded_context_rejection(facilitator):
                 summary["facilitator_context_rejection"] = rejection
+            if refit := recorded_context_refit(facilitator):
+                summary["facilitator_context_refit"] = refit
             if failure := _provider_failure(facilitator):
                 summary["facilitator_failure"] = failure
             if (issue := facilitator.get("completion_issue")) in COMPLETION_ISSUES:
@@ -661,6 +684,8 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
         vote["label"] = name
         if rejection := recorded_context_rejection(row):
             vote["context_rejection"] = rejection
+        if refit := recorded_context_refit(row):
+            vote["context_refit"] = refit
         if failure := _provider_failure(row):
             vote["provider_failure"] = failure
         if (issue := row.get("completion_issue")) in COMPLETION_ISSUES:
@@ -868,6 +893,8 @@ def format_council_memo(report: dict) -> str:
             lines.extend((f"**Facilitator** {format_provider_failure(failure)}", ""))
         lines.extend(f"**Facilitator** {line}"
                      for line in context_rejection_lines(decision.get("facilitator_context_rejection")))
+        if refit := decision.get("facilitator_context_refit"):
+            lines.append(f"**Facilitator** {context_refit_line(refit)}")
         if message := COMPLETION_ISSUES.get(decision.get("facilitator_completion_issue")):
             lines.extend((f"**Facilitator** {message}", ""))
         for vote in decision["seats"]:
@@ -892,6 +919,8 @@ def format_council_memo(report: dict) -> str:
             if failure := vote.get("provider_failure"):
                 lines.append(f"  - {format_provider_failure(failure)}")
             lines.extend(f"  - {line}" for line in context_rejection_lines(vote.get("context_rejection")))
+            if refit := vote.get("context_refit"):
+                lines.append(f"  - {context_refit_line(refit)}")
             if message := COMPLETION_ISSUES.get(vote.get("completion_issue")):
                 lines.append(f"  - {message}")
             if missing := vote.get("missing_rationale_citations"):

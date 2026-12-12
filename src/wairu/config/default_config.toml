@@ -616,6 +616,8 @@ enforce_output_budget = true
 context_preflight = true
 # Reserve the fitted generation allowance in direct seat context preparation.
 reserve_output_context = true
+# Refit the generation allowance once if direct request preparation proves a local context refusal.
+refit_output_on_context_refusal = true
 # Auto selects native schemas per eligible seat. True requires them, false uses prompts.
 structured_ballots = "auto"
 # Maximum characters per rationale, objection or verification field. Zero leaves the fields unbounded.

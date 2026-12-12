@@ -24,7 +24,7 @@ from wairu.sessions.context_retry_evidence import (
 from wairu.sessions.darwin_retry import RETRY_AUTHORIZED_EVENT
 from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
-from wairu.sessions.council_memo import COMPLETION_ISSUES
+from wairu.sessions.council_memo import COMPLETION_ISSUES, context_refit_line, context_rejection_lines
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT,
     HEADLESS_COMPACTION_SKIPPED,
@@ -1192,6 +1192,9 @@ def format_timeline_entry(entry):
             lines.append(f"  {format_provider_failure(failure)}")
     if stop := entry.get("context_retry_stop"):
         lines.append(f"  {format_context_retry_stop(stop)}")
+    lines.extend(f"  {line}" for line in context_rejection_lines(entry.get("preflight_context_rejection")))
+    if refit := entry.get("context_refit"):
+        lines.append(f"  {context_refit_line(refit)}")
     if "approval_source" in entry:
         lines.append(f"  Permission · {entry['approval_source']}")
     if entry.get("independent") is True:

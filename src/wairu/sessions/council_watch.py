@@ -11,7 +11,7 @@ from wairu.host.job_access import plain_output
 from wairu.sessions.council_decision import (
     COUNCIL_STOP_TEXT, active_seats, quorum_diversity, terminal_seal, voting_support,
 )
-from wairu.sessions.council_memo import COMPLETION_ISSUES, context_rejection_lines
+from wairu.sessions.council_memo import COMPLETION_ISSUES, context_refit_line, context_rejection_lines
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.journal import JournalWriter
@@ -109,11 +109,13 @@ def _participant_activity(entries, providers, times, number, revision, active):
                     if key in entry})
         if rejection := entry.get("preflight_context_rejection"):
             row["context_rejection"] = rejection
+        if refit := entry.get("context_refit"):
+            row["context_refit"] = refit
         saved = providers.get(row.get("start_sequence"))
         if summary := entry.get("provider_diagnostics") or saved:
             row.update(_watch_provider_fields(summary))
             failure = summary.get("failure")
-            local_refusal = row.get("context_rejection", {}).get("window_evidence")
+            local_refusal = row.get("context_rejection")
             if failure and (failure["kind"] != "context_limit" or not local_refusal):
                 row["provider_failure"] = failure
             if saved is not None and summary is not saved and summary["routes"] and saved["routes"]:
@@ -392,4 +394,6 @@ def format_council_watch(snapshot):
             details.append(f"Citation offsets corrected · {corrections}")
         lines.append(" · ".join(details))
         lines.extend(f"  {line}" for line in context_rejection_lines(row.get("context_rejection")))
+        if refit := row.get("context_refit"):
+            lines.append(f"  {context_refit_line(refit)}")
     return plain_output("\n".join(lines))

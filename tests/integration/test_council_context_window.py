@@ -25,6 +25,10 @@ import pytest
         ("tokenizer_answer_only", "provider_tokenizer", "advertised", 8192),
         ("tokenizer_proportional", "provider_tokenizer", "advertised", 8192),
         ("catalog_only", "provider_catalog", "advertised", 8192),
+        ("catalog_shrinks", "provider_catalog", "advertised", 6144),
+        ("catalog_shrinks_opt_out", "provider_catalog", "advertised", 6144),
+        ("catalog_shrinks_below_input", "provider_catalog", "advertised", 4096),
+        ("rejects_after_dispatch", "provider_catalog", "advertised", 8192),
         ("tokenizer_available", "provider_tokenizer", "advertised", 16384),
         ("tokenizer_overflow", "provider_tokenizer", "advertised", 8192),
         ("wide", "configured_fallback", "unavailable", 16384),
@@ -50,7 +54,9 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
 
     model = "council-window-fixture"
     shared = mode == "shared_catalog"
-    question = "Review the evidence." + " independent evidence item" * 2100
+    shrinks = mode.startswith("catalog_shrinks")
+    remote_rejection = mode == "rejects_after_dispatch"
+    question = "Review the evidence." + " independent evidence item" * (700 if shrinks or remote_rejection else 2100)
     requests = []
     response_text = json.dumps({
         "choice": "A", "rationale": "Evidence supports A.",
@@ -76,7 +82,10 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
                 return
             card = {"id": model}
             if mode != "missing_window":
-                card["max_model_len"] = 16384 if mode == "tokenizer" else window
+                if shrinks and len(requests) <= 2:
+                    card["max_model_len"] = 8192
+                else:
+                    card["max_model_len"] = 16384 if mode == "tokenizer" else window
             self.respond(200, json.dumps({"object": "list", "data": [card]}))
 
         def do_POST(self):
@@ -89,12 +98,18 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
                     count = 9000 if mode == "tokenizer_overflow" else 6300
                     self.respond(200, json.dumps({"count": count, "max_model_len": window}))
             elif self.path == "/v1/chat/completions":
-                _, output = fixture.completion(body, response_text)
-                self.respond(200, output)
+                if remote_rejection:
+                    self.respond(400, json.dumps({"error": {"code": "context_length_exceeded",
+                                                           "message": "private provider context detail"}}))
+                else:
+                    _, output = fixture.completion(body, response_text)
+                    self.respond(200, output)
             else:
                 self.respond(404, "{}")
 
     env = fixture.isolated_environment(tmp_path)
+    if source_path := os.environ.get("PYTHONPATH"):
+        env["PYTHONPATH"] = source_path
     if cache := os.environ.get("TIKTOKEN_CACHE_DIR"):
         env["TIKTOKEN_CACHE_DIR"] = cache
     command = Path(sys.executable).with_name("wairu")
@@ -106,13 +121,14 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
         settings = f"fallback_context_length={window}\n" if mode in {"configured", "wide"} else ""
         catalog_ttl_ms = 60000 if shared else 0
         tokenizer = json.dumps("auto" if mode.startswith("tokenizer_") else mode == "tokenizer")
+        overrides = '\n[wairu.council]\nrefit_output_on_context_refusal=false\n' if mode == "catalog_shrinks_opt_out" else ""
         profile.write_text(
             '[llmcore]\ndefault_provider="serving"\n[providers.serving]\ntype="vllm"\n'
             f'base_url="http://127.0.0.1:{server.server_port}/v1"\n'
             f'default_model="{model}"\ntransport="httpx"\nrendered_chat_tokenizer={tokenizer}\n'
             f'context_catalog_ttl_ms={catalog_ttl_ms}\n'
             f'{settings}[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
-            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n{overrides}'
         )
 
         def cli(*args, status=0):
@@ -124,7 +140,7 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             return stdout.decode()
 
         try:
-            answer = 2000 if mode == "tokenizer_answer_only" else 128
+            answer = 2600 if shrinks else 2000 if mode == "tokenizer_answer_only" else 128
             rescue_options = [
                 "--structured-ballots", "--seat-role", "first=wairu/council/roles/verifier",
                 "--seat-role", "second=wairu/council/roles/maintainer",
@@ -136,10 +152,12 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             seat_options = [token for name in seats for token in ("--seat", f"{name}=serving:{model}")]
             if shared:
                 seat_options.extend(("--max-rounds", "2", "--max-parallel", "12"))
+            elif shrinks:
+                seat_options.extend(("--max-parallel", "1", "--structured-ballots"))
             run = json.loads(cli(
                 "run", "--question", question, "--option", "A", "--option", "B", *seat_options,
                 "--context-preflight", "--max-output-tokens", str(answer), "--record", *rescue_options,
-                status=0 if mode == "wide" or exact_success or shared else 1,
+                status=0 if mode in {"wide", "catalog_shrinks", "catalog_shrinks_opt_out"} or exact_success or shared else 1,
             ))
             if mode == "tokenizer_proportional":
                 assert run["status"] == "awaiting_owner"
@@ -154,6 +172,46 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
     observed = [path for path, _ in requests]
     assert "/v1/models" in observed
     expected = {"tokens": window, "source": source, "discovery": discovery}
+    if mode == "catalog_shrinks":
+        dispatched = [body for path, body in requests if path == "/v1/chat/completions"]
+        assert len(dispatched) == 2 and all(question in body["messages"][-1]["content"] for body in dispatched)
+        refitted, unchanged = run["seats"]
+        assert refitted["status"] == unchanged["status"] == "voted"
+        refit = refitted["context_refit"]
+        used_input = refitted["request_context"]["input_tokens"]
+        assert refit["previous_output_tokens"] == 8192 - used_input
+        assert refit["context_window"] == window
+        assert refit["refitted_output_tokens"] == refitted["generation"]["max_output_tokens"] == window - used_input
+        assert refitted["generation"]["answer_token_allowance"] == window - used_input
+        assert all(body["thinking_token_budget"] == 0 for body in dispatched)
+        assert "context_refit" not in unchanged
+        assert [row["generation"]["max_output_tokens"] for row in run["seats"]] == [
+            body.get("max_completion_tokens", body.get("max_tokens")) for body in dispatched
+        ]
+        assert dispatched[0]["response_format"] == dispatched[1]["response_format"]
+        council_id = run["council_id"]
+        watch = json.loads(cli("watch", council_id, "--once", "--json"))
+        assert watch["seats"][0]["context_refit"] == refitted["context_refit"]
+        assert "Generation reserve refitted" in cli("memo", council_id)
+        assert "Generation reserve refitted" not in cli("memo", council_id, "--shareable")
+        assert "Generation reserve refitted" in cli("timeline", council_id, "--tree")
+        return
+    if shrinks or remote_rejection:
+        assert all("context_refit" not in row for row in run["seats"])
+        if mode == "catalog_shrinks_opt_out":
+            rejected, voted = run["seats"]
+            assert rejected["status"] == "failed" and voted["status"] == "voted"
+            assert rejected["context_rejection"]["stage"] == "preparation"
+            assert "refit_output_on_context_refusal" not in run["generation_policy"]
+            assert observed.count("/v1/chat/completions") == 1
+        elif remote_rejection:
+            assert observed.count("/v1/chat/completions") == 2
+            assert all(row["status"] == "failed" and "context_rejection" not in row for row in run["seats"])
+        else:
+            assert "/v1/chat/completions" not in observed
+            assert all(row["status"] == "failed" and row["context_rejection"]["context_window"] == window
+                       for row in run["seats"])
+        return
     if shared:
         assert observed.count("/v1/models") == 1
         assert observed.count("/v1/chat/completions") == 24 and "/tokenize" not in observed

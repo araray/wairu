@@ -376,7 +376,8 @@ def council_parallelism(value=None, *, settings=None):
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
                               constrain_line_citations=None, strict_numbered_ballots=None,
-                              reserve_output_context=None, prior_ballot_field_bytes=None,
+                              reserve_output_context=None, refit_output_on_context_refusal=None,
+                              prior_ballot_field_bytes=None,
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
                               include_prior_citation_feedback=None, citation_feedback_version=None,
@@ -446,6 +447,9 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     reserve = reserve_output_context
     if reserve is None:
         reserve = settings is not None and configured["reserve_output_context"]
+    refit = refit_output_on_context_refusal
+    if refit is None:
+        refit = settings is not None and configured["refit_output_on_context_refusal"]
     prior_bytes = prior_ballot_field_bytes
     if prior_bytes is None:
         prior_bytes = configured["prior_ballot_field_bytes"] if settings is not None else 0
@@ -487,7 +491,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
     if any(type(value) is not bool for value in (
-        count, preflight, lines, constrain, reserve, tally, deduplicate, fit_model, quote_array, correct_entries,
+        count, preflight, lines, constrain, reserve, refit, tally, deduplicate, fit_model, quote_array, correct_entries,
         feedback, output_feedback, constrain_finding_lines, constrain_question_quotes, strict_numbered_ballots,
     )):
         raise ValueError("Council generation policy switches must be boolean")
@@ -514,6 +518,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
             **({"correct_citation_entries": True} if not lines and correct_entries else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
+            **({"refit_output_on_context_refusal": True} if preflight and reserve and refit else {}),
             **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {}),
             **({"include_prior_ballot_tally": True} if tally else {}),
             **({"include_prior_citation_feedback": True} if feedback else {}),
@@ -771,6 +776,34 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
         if limiting is not evidence:
             evidence["packing_input"] = local_evidence | {"output_allowance": local_remaining}
     return generation, evidence, rendered_window
+
+
+def _local_context_rejection(error):
+    from llmcore.exceptions import RequiredContextOverflow
+
+    if isinstance(error, RequiredContextOverflow):
+        rejection = {"context_window": error.limit, "required_input_tokens": error.required_input,
+                     "input_token_allowance": error.available_input}
+    elif error.limit > 0 and error.actual > 0:
+        rejection = {"context_window": error.limit, "reported_tokens": error.actual}
+    else:
+        return None
+    window = getattr(error, "context_window_evidence", None)
+    evidence = window.to_record() if window is not None else getattr(error, "council_window_evidence", None)
+    if evidence and evidence["tokens"] == error.limit:
+        rejection["window_evidence"] = evidence
+    return rejection
+
+
+def _seat_output_options(llm, seat, generation, context, rendered_window):
+    options = {_output_cap_parameter(llm, seat): generation["max_output_tokens"]}
+    if reserve := (context or {}).get("response_token_reserve"):
+        options["response_token_reserve"] = reserve
+        if rendered_window is not None:
+            options["rendered_context_window"] = rendered_window
+    if generation["reasoning"] == "separate":
+        options["thinking_token_budget"] = generation["reasoning_tokens"]
+    return options
 
 
 async def prepare_managed_council(
@@ -1242,6 +1275,8 @@ async def _ask(
     response_format: dict | None = None,
     http_read_timeout: int | None = None,
 ) -> dict:
+    from llmcore.exceptions import ContextLengthError, RequiredContextOverflow
+
     record = {"requested": seat.target, "resolved": None, "usage": None}
     deadline = asyncio.timeout(seat_seconds)
     if guarded_stream or seat.openrouter_quote or getattr(guard, "verified_text_reply_limit", 0):
@@ -1267,58 +1302,37 @@ async def _ask(
                 # llmcore's dispatch binding requires a spending guard.
                 for target, revision in destinations.items():
                     _check_direct_destination(llm, target, revision)
+            prepare = None
             if seat.openrouter_quote:
                 from llmcore.providers.openrouter_spending import OpenRouterTextQuote
 
                 output_options = {"openrouter_quote": OpenRouterTextQuote.from_record(seat.openrouter_quote)}
             else:
-                rendered_window = None
+                context = rendered_window = None
                 generation = _seat_generation(llm, seat, output_limit, generation_policy,
                                               guard.output_limit if guard is not None else None)
                 if (generation_policy or {}).get("fit_model_output") and not seat.pool:
                     card, tariff = _council_cards(llm, seat)
                     generation = _fit_model_generation(generation, tariff if guard is not None else card, generation_policy)
                 if generation_policy and generation_policy["context_preflight"]:
-                    from llmcore.exceptions import ContextLengthError, RequiredContextOverflow
-
+                    prepare = partial(
+                        _size_seat_generation, llm, seat, brief, system, generation,
+                        response_format=response_format,
+                        reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
+                        output_budget_fit=generation_policy.get("output_budget_fit"),
+                    )
                     try:
-                        generation, context, rendered_window = await _size_seat_generation(
-                            llm, seat, brief, system, generation, response_format=response_format,
-                            reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
-                            output_budget_fit=generation_policy.get("output_budget_fit"),
-                        )
+                        generation, context, rendered_window = await prepare()
                     except ContextLengthError as exc:
-                        if isinstance(exc, RequiredContextOverflow):
-                            record["context_rejection"] = {
-                                "context_window": exc.limit, "required_input_tokens": exc.required_input,
-                                "input_token_allowance": exc.available_input,
-                            }
-                        elif exc.limit > 0 and exc.actual > 0:
-                            record["context_rejection"] = {
-                                "context_window": exc.limit, "reported_tokens": exc.actual,
-                            }
-                        if (rejection := record.get("context_rejection")) is not None:
-                            window = getattr(exc, "context_window_evidence", None)
-                            window_record = window.to_record() if window is not None else getattr(
-                                exc, "council_window_evidence", None,
-                            )
-                            if window_record and window_record["tokens"] == exc.limit:
-                                rejection["window_evidence"] = window_record
+                        if rejection := _local_context_rejection(exc):
+                            record["context_rejection"] = rejection
                         raise
                     if context is not None:
                         record["request_context"] = context
                 if generation_policy:
                     record["generation"] = generation
-                output_options = {_output_cap_parameter(llm, seat): generation["max_output_tokens"]}
-                if reserve := record.get("request_context", {}).get("response_token_reserve"):
-                    output_options["response_token_reserve"] = reserve
-                    if rendered_window is not None:
-                        output_options["rendered_context_window"] = rendered_window
-                if generation["reasoning"] == "separate":
-                    output_options["thinking_token_budget"] = generation["reasoning_tokens"]
-            if response_format is not None:
-                output_options["response_format"] = response_format
-            request = partial(
+                output_options = _seat_output_options(llm, seat, generation, context, rendered_window)
+            submit = partial(
                 chat,
                 brief,
                 system_message=system,
@@ -1326,7 +1340,7 @@ async def _ask(
                 save_session=False,
                 enable_rag=False,
                 tools=None,
-                **output_options,
+                **({"response_format": response_format} if response_format is not None else {}),
                 **({"spend_guard": guard} if guard else {}),
                 **({"stream": True} if guarded_stream else {}),
                 **({"request_schedule": schedule} if schedule else {}),
@@ -1334,6 +1348,7 @@ async def _ask(
                 **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
                 **observation,
             )
+            request = partial(submit, **output_options)
             if (seat.openrouter_quote and type(started_at) is int
                     and getattr(llm, "supports_deferred_openrouter_text_accounting", False) is True):
                 observe = (partial(trace.accounting_lookup, step=trace_scope["round"] - 1, journal_seq=started_at)
@@ -1341,6 +1356,28 @@ async def _ask(
                 request = partial(_ask_managed_text_request, llm, seat, guard, started_at, request, observe)
             try:
                 answer = await request()
+            except RequiredContextOverflow as exc:
+                prior_reserve = output_options.get("response_token_reserve")
+                if not (exc.request_not_sent is True and guard is None and prepare is not None and prior_reserve
+                        and generation_policy.get("refit_output_on_context_refusal")):
+                    raise
+                try:
+                    fitted, context, rendered_window = await prepare()
+                except ContextLengthError as refit_error:
+                    if rejection := _local_context_rejection(refit_error):
+                        record["context_rejection"] = rejection
+                    raise
+                reserve = (context or {}).get("response_token_reserve")
+                if reserve is None or reserve >= prior_reserve:
+                    raise
+                record["context_refit"] = {
+                    **_local_context_rejection(exc), "previous_output_tokens": prior_reserve,
+                    "refitted_output_tokens": reserve,
+                }
+                record.update(generation=fitted, request_context=context)
+                for target, revision in destinations.items():
+                    _check_direct_destination(llm, target, revision)
+                answer = await submit(**_seat_output_options(llm, seat, fitted, context, rendered_window))
             finally:
                 if diagnostics is not None and (summary := diagnostics.summary()):
                     record["provider_diagnostics"] = summary
@@ -1357,6 +1394,8 @@ async def _ask(
             return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
         return {**record, "status": "timed_out"}
     except Exception as exc:
+        if isinstance(exc, RequiredContextOverflow) and exc.request_not_sent is True and "context_rejection" not in record:
+            record["context_rejection"] = {**_local_context_rejection(exc), "stage": "preparation"}
         if getattr(guard, "verified_text_reply_staged", False) is True:
             return {**record, "status": "verified_reply_pending"}
         if getattr(guard, "openrouter_completion_staged", False):
@@ -1380,7 +1419,7 @@ async def _ask(
                     _record_provider_failure(record, exc, observed_failure=False, timeout_scope="route_queue")
                 status = "schedule_release_failed" if exc.during_release else "schedule_denied"
                 return {**record, "status": status}
-        if not record.get("context_rejection", {}).get("window_evidence"):
+        if "context_rejection" not in record:
             _record_provider_failure(record, exc, observed_failure=True)
         if guard and await guard.has_unconfirmed():
             return {**record, "status": "budget_unconfirmed", "error_type": type(exc).__name__}
@@ -1809,6 +1848,7 @@ async def deliberate(
     constrain_question_quotes: bool | None = None,
     verified_reply_max_bytes: int | None = None,
     reserve_output_context: bool | None = None,
+    refit_output_on_context_refusal: bool | None = None,
     prior_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
     include_prior_citation_feedback: bool | None = None,
@@ -1990,7 +2030,7 @@ async def deliberate(
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, output_budget_fit, context_preflight,
         structured_ballots, line_citations,
         constrain_line_citations, strict_numbered_ballots, constrain_finding_lines, constrain_question_quotes,
-        reserve_output_context,
+        reserve_output_context, refit_output_on_context_refusal,
         verified_reply_max_bytes,
         prior_ballot_field_bytes, include_prior_ballot_tally,
         include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback, output_feedback_version,
@@ -2016,6 +2056,7 @@ async def deliberate(
                                                    constrain_question_quotes=constrain_question_quotes,
                                                    verified_reply_max_bytes=verified_reply_max_bytes,
                                                    reserve_output_context=reserve_output_context,
+                                                   refit_output_on_context_refusal=refit_output_on_context_refusal,
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
                                                    include_prior_citation_feedback=include_prior_citation_feedback,

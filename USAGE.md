@@ -6145,6 +6145,14 @@ For direct seats without a spending guard, Wairu uses the fitted total as
 llmcore's context reserve and keeps the complete persona instructions and
 brief together. Set `reserve_output_context = false` under `[wairu.council]`
 to use the ordinary llmcore reserve. The Python API accepts the same switch.
+
+If the serving window shrinks after preflight, a direct seat can fit its
+generation reserve again after llmcore confirms the request stayed local.
+The seat keeps its original brief, role instructions, route, and ballot
+schema. The private memo, watch, and timeline show the old and new
+reserves. Set `[wairu.council] refit_output_on_context_refusal = false` to
+disable the automatic adjustment for new Councils.
+
 The workspace completion cap covers answer and reasoning tokens together. On
 routes with a native thinking limit, Wairu reserves the answer allowance first
 and gives reasoning the remaining room. Saved councils retain the admitted

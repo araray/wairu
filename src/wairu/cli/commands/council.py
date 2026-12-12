@@ -52,10 +52,10 @@ from wairu.sessions.council_findings import (
 )
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import (
-    COMPLETION_ISSUES, context_rejection_lines, format_citation_entry_corrections,
+    COMPLETION_ISSUES, context_refit_line, context_rejection_lines, format_citation_entry_corrections,
     format_citation_offset_corrections, format_citation_rejection,
     format_council_discussion, format_council_memo, missing_rationale_citation_ids,
-    read_council_memo, recorded_context_rejection,
+    read_council_memo, recorded_context_refit, recorded_context_rejection,
 )
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
@@ -2928,6 +2928,8 @@ def format_evidence_requests(rows: list[dict]) -> str:
 
 def _serving_route_lines(record: dict) -> list[str]:
     lines = [f"  {line}" for line in context_rejection_lines(recorded_context_rejection(record))]
+    if refit := recorded_context_refit(record):
+        lines.append(f"  {context_refit_line(refit)}")
     if not (resolved := record.get("resolved")):
         return lines
     label = "Original serving route" if record.get("carried_from") else "Served by"
