@@ -1162,7 +1162,7 @@ main()
 
 
 @pytest.mark.parametrize("boundary", [
-    "post-image", "diverged", "partial", "create", "review", "stale-review", "due-hook", "started-hook", "post-image-hook",
+    "post-image", "diverged", "partial", "create", "review", "due-hook", "started-hook", "post-image-hook",
     "stream-decision",
 ])
 def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundary):
@@ -1181,7 +1181,7 @@ def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundar
             {"old": "ABSENT", "new": "DO NOT APPLY"},
         ]}
     settled = boundary in {"due-hook", "partial", "create"}
-    during_review = boundary in {"review", "stale-review"}
+    during_review = boundary == "review"
     stream_decision = boundary == "stream-decision"
     launcher = [sys.executable, "-c", f"""
 import asyncio
@@ -1296,13 +1296,6 @@ main()
             assert refused.returncode != 0 and "has an unknown outcome" in refused.stderr
             assert len(provider.requests) == 2 and target.read_text() == "EXTERNAL CHANGE\n"
             return
-        if boundary == "stale-review":
-            target.write_text("EXTERNAL CHANGE\nBEFORE\n")
-            refused = run(*resume)
-            assert refused.returncode != 0 and json.loads(refused.stdout)["termination_reason"] == "approval_changed"
-            assert len(provider.requests) == 2 and target.read_text() == "EXTERNAL CHANGE\nBEFORE\n"
-            assert hook_ledger.read_text() == "guard\n"
-            return
         if boundary in {"started-hook", "post-image-hook"}:
             refused = run(*resume)
             reason = "has an unknown outcome" if boundary == "started-hook" else "hook input could not be retained"
@@ -1356,6 +1349,119 @@ main()
             replay = run(*resume)
             assert replay.returncode == 0 and json.loads(replay.stdout) == outcome
             assert len(provider.requests) == calls and verifier_ledger.read_text() == "verified\n"
+
+
+@pytest.mark.parametrize("interrupt_stale", [False, True], ids=["changed-source", "restored-source"])
+def test_headless_darwin_replaces_an_invalidated_file_review(tmp_path, interrupt_stale):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_text("BEFORE\n")
+    previous = "BEFORE\nEXTERNAL CHANGE\n"
+    observed = "BEFORE\n" if interrupt_stale else previous
+    revision = "sha256:" + hashlib.sha256(observed.encode()).hexdigest()
+    barrier = tmp_path / "review-saved"
+    guard_calls = tmp_path / "guard-calls"
+    verifier_calls = tmp_path / "verifier-calls"
+    guard = tmp_path / "guard.py"
+    guard.write_text("import os\nfrom pathlib import Path\n"
+                     f"with Path({str(guard_calls)!r}).open('a') as log: print(os.environ['WAIRU_TOOL_NAME'], file=log)\n")
+    verifier = tmp_path / "verify.py"
+    verifier.write_text("from pathlib import Path\n"
+                        f"assert Path('candidate.txt').read_text() == {observed.replace('BEFORE', 'REPAIRED')!r}\n"
+                        f"with Path({str(verifier_calls)!r}).open('a') as log: print('verified', file=log)\n")
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+import os
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+checkpoint = DarwinRecording.checkpoint
+
+async def interrupt(self, *, extra, **options):
+    await checkpoint(self, extra=extra, **options)
+    if extra.get('last_stale_file_review'):
+        os._exit(85)
+    if extra.get('pending_approval'):
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(60)
+
+DarwinRecording.checkpoint = interrupt
+main()
+"""]
+    provider = Script()
+    original = {"path": source.name, "old_string": "BEFORE", "new_string": "UNEXECUTED"}
+    stages = []
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            assert not stages
+            return "1. Edit the candidate.\n2. Verify the result."
+        if not stages:
+            stages.append("original proposal")
+            return "original-edit", "patch_file", original
+        if "You are a reflective AI agent" in messages:
+            assert "stale_target" in messages
+            return "STEP_COMPLETED: no\nPROGRESS: 0.25"
+        if stages[-1] == "original proposal":
+            assert "stale_target" in messages and "No edit was applied" in messages
+            assert source.read_text() == observed
+            stages.append("read")
+            return "fresh-read", "read_file_lines", {"path": source.name, "offset": 1, "limit": 2}
+        if stages[-1] == "read":
+            assert revision in messages and source.read_text() == observed
+            stages.append("replacement proposal")
+            return "replacement-edit", "patch_file", {**original, "new_string": "REPAIRED", "expected_revision": revision}
+        return "Final Answer: Verified the replacement."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        profile.write_text(profile.read_text() + "\n[wairu.hooks]\npre_tool = "
+                           + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
+        options = ["--engine", "darwin", "--record-turn", "--allowed-tools", "patch_file,read_file_lines,run_command",
+                   "--output-format", "jsonl", "--require-check", f"{sys.executable} -B ../verify.py"]
+        turn = cut(workspace, env, profile, [*options, "-p", "Edit and verify the candidate."],
+                   barrier.is_file, cli=launcher, timeout=120)
+        assert source.read_text() == "BEFORE\n" and len(provider.requests) == 2
+        original_receipt = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
+        assert original_receipt["pending_approval"]["tool"] == "patch_file" and original_receipt["effect"] is None
+        assert not verifier_calls.exists() and guard_calls.read_text() == "patch_file\n"
+        source.write_text(previous)
+        resume = ("--resume-turn", turn, "--output-format", "json")
+        if interrupt_stale:
+            stopped = subprocess.run([*launcher, "--config", str(profile), *resume], cwd=workspace, env=env,
+                                     capture_output=True, text=True, timeout=90)
+            assert stopped.returncode == 85, stopped.stdout + stopped.stderr
+            inspected = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+            assert inspected.returncode == 0, inspected.stderr
+            status = json.loads(inspected.stdout)
+            assert status["last_stale_file_review"]["tool"] == "patch_file" and status["effect"] is None
+            assert status["recovery"]["kind"] == "resume" and "stale file review" in status["recovery"]["detail"]
+            assert source.read_text() == previous and len(provider.requests) == 2
+            source.write_text(observed)
+        resumed = invoke(workspace, env, profile, *resume, timeout=90)
+        assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
+        outcome = json.loads(resumed.stdout)
+        assert source.read_text() == observed.replace("BEFORE", "REPAIRED")
+        assert stages == ["original proposal", "read", "replacement proposal"]
+        assert outcome["required_check"]["status"] == "passed" and verifier_calls.read_text() == "verified\n"
+        assert guard_calls.read_text().splitlines() == ["patch_file", "read_file_lines", "patch_file", "run_command"]
+        rejected, replacement_edit = [row for row in outcome["tool_calls"] if row["name"] == "patch_file"]
+        assert rejected["error_code"] == "stale_target" and not rejected["approved"] and replacement_edit["ok"]
+        [effect] = [row for row in outcome["native_effects"] if row["tool"] == "patch_file"]
+        assert effect["state"] == "succeeded"
+        watched = invoke(workspace, env, profile, "turn", "watch", turn, "--once", "--json")
+        assert watched.returncode == 0, watched.stderr
+        events = [event for line in watched.stdout.splitlines() for event in json.loads(line).get("events", ())]
+        [invalidated] = [row for row in events if row["type"] == "darwin.approval" and row["state"] == "stale"]
+        [original_wait] = [row for row in events if row["type"] == "darwin.approval" and row.get("model_call") == 2
+                           and row["state"] == "waiting"]
+        assert invalidated["tool"] == "patch_file" and invalidated["review_at"] == original_wait["review_at"]
+        requests = len(provider.requests)
+        assert json.loads(invoke(workspace, env, profile, *resume).stdout) == outcome
+        assert len(provider.requests) == requests and verifier_calls.read_text() == "verified\n"
 
 
 def test_headless_darwin_stops_before_dispatch_when_a_native_stream_exceeds_its_limit(tmp_path):

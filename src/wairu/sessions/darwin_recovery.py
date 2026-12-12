@@ -64,6 +64,8 @@ def _next_boundary(recording, snapshot):
         return "resume", "Resume uses the saved shell observation in its original iteration.", resume
     if snapshot.get("due_local_post_tool_hook"):
         return "resume", "Resume runs the recorded unstarted post-tool hook first.", resume
+    if (recording.extra.get("pending_approval") or {}).get("invalidated"):
+        return "resume", "Resume delivers the stale file review result to the original Darwin iteration.", resume
     return "resume", "Continue from the recorded checkpoint.", resume
 
 

@@ -545,6 +545,10 @@ async def run_headless_darwin_turn(
             if local_edit(tool_def):
                 preview = await asyncio.to_thread(compute_mutation_preview, tool_def.name, arguments, definition=tool_def)
                 if preview is None:
+                    if approvals is not None and approvals.recoverable_file_review:
+                        from wairu.sessions.darwin_approval import StaleDarwinFileReview
+
+                        raise StaleDarwinFileReview("The saved patch target can no longer be resolved.")
                     raise PermissionError(f"Tool '{tool_def.name}' has no verifiable edit preview.")
                 return preview
 

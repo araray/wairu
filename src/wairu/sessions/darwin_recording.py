@@ -184,6 +184,14 @@ class DarwinRecording:
         return _base_recording_version(self.opening.get("version"))
 
     @property
+    def can_invalidate_file_review(self) -> bool:
+        if self.writer.category == INTERACTIVE_DARWIN_RECORDING:
+            return True
+        config = self.opening.get("darwin_config")
+        return (self.writer.category == DARWIN_RECORDING and isinstance(config, dict)
+                and config.get("headless_observe_file_edits") is True)
+
+    @property
     def pins_headless_stream_requests(self) -> bool:
         return self.base_version == DARWIN_HEADLESS_STREAM_RESEND_VERSION
 
@@ -347,7 +355,7 @@ class DarwinRecording:
                 if "last_stale_file_review" in body:
                     from wairu.sessions.darwin_approval import stale_file_review_fields
 
-                    if (self.writer.category != INTERACTIVE_DARWIN_RECORDING
+                    if (not self.can_invalidate_file_review
                             or body != stale_file_review_fields(self.extra.get("pending_approval") or {}, sequence)):
                         raise ValueError("The stale outcome does not match its recorded Darwin file review.")
                 if RETRY_AUTHORIZATION in body:

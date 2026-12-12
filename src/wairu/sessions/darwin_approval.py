@@ -51,10 +51,7 @@ class DarwinApprovalRecorder:
     def __init__(self, recording, snapshot_limits: dict, *, native_tools=(), shell=None, safe_shell_command=None,
                  coordination_tools=(), recovered_coordination=(), safe_approval_evidence=None, shared_review_bytes=None,
                  native_tool_evidence=None):
-        from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
-
         self._recording = recording
-        self._interactive = recording.writer.category == INTERACTIVE_DARWIN_RECORDING
         self._limits = snapshot_limits
         self._native_tools = frozenset(native_tools)
         self._shell = shell
@@ -169,7 +166,7 @@ class DarwinApprovalRecorder:
 
     @property
     def recoverable_file_review(self) -> bool:
-        return self._interactive and (self.pending or {}).get("kind") == "file"
+        return self._recording.can_invalidate_file_review and (self.pending or {}).get("kind") == "file"
 
     async def invalidate_file_review(self) -> None:
         await self._save(stale_file_review_fields(self.pending, self._recording.writer.tail + 1))
