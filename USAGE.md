@@ -13858,6 +13858,10 @@ After two settled tool rounds, Wairu requests the exact verifier if its
 result is missing or stale. The checkpoint uses one of the existing tool
 rounds and follows normal approval rules. Wairu restores the regular tools
 for repair and keeps the final reserved round for any necessary recheck.
+In a new turn, a timed-out exact verifier is eligible for that recheck
+after an edit or another recorded effect that may have changed the
+candidate. The recheck uses the original command, timeout and approval
+policy. Read-only inspection alone leaves the timeout as the last result.
 Set `check_after_rounds = 0` to run the checkpoint before the first ordinary
 request. The verifier is the only tool offered on that opening request,
 which still carries your task and attachments.
