@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import sys
 from copy import deepcopy
 from types import SimpleNamespace
@@ -65,6 +66,13 @@ def test_reviewed_shell_admits_only_the_exact_active_executable_prefix(monkeypat
     assert not shell_command_evidence_allowed(None, f"{executable} {'A' * 40}")
     with monkeypatch.context() as scoped:
         scoped.setenv("FIXTURE_TOKEN", "primary/wairu")
+        assert not shell_command_evidence_allowed(None, command)
+    with monkeypatch.context() as scoped:
+        quoted = executable.replace("primary", "pri'mary")
+        scoped.setattr(sys, "executable", quoted)
+        command = f"{shlex.quote(quoted)} script.py"
+        assert shell_command_evidence_allowed(None, command)
+        scoped.setenv("FIXTURE_TOKEN", "pri'mary/wairu")
         assert not shell_command_evidence_allowed(None, command)
     opaque_part = f"/mnt/workspace/{'A' * 40}/python"
     monkeypatch.setattr(sys, "executable", opaque_part)

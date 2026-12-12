@@ -63,9 +63,9 @@ def shell_command_evidence_allowed(client, command: str) -> bool:
     # The bridge's opaque-token pattern includes `/`. In the exact host
     # executable prefix, inspect components independently of their separators.
     # Keep explicit credential checks against the complete command.
-    if _SECRET_FLAG.search(command) or not approval_evidence_allowed(client, command):
-        return False
     executable = sys.executable
+    if _SECRET_FLAG.search(command) or not approval_evidence_allowed(client, command, executable):
+        return False
     words = [shlex.quote(executable)]
     if not any(char in executable for char in '"\\$`\r\n'):
         words.append(f'"{executable}"')
