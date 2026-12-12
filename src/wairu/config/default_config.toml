@@ -384,9 +384,9 @@ interactive_native_response_repair = false
 # tool_schema_budget = 2304
 
 # Shorten tool and parameter descriptions after a proved local context refusal.
-# Applies to recorded headless turns on an unbudgeted direct route and recorded
-# Lite Swarm workers at opening or after compacted feedback still cannot fit.
-# Eligible recorded interactive turns can also shorten descriptions on feedback.
+# Recorded Lite Swarm workers with a response reserve can shorten the opening
+# catalog. Eligible Swarm, headless and interactive turns can shorten it when
+# compacted feedback still cannot fit.
 # compact_tool_annotations = true
 
 # Keep excerpts of large recorded whole-file reads in the model context.

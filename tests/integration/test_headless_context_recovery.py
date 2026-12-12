@@ -65,7 +65,7 @@ from wairu.cli.main import next_main
 from wairu.sessions.coding_receipts import CodingReceipts
 
 async def window(*args, **kwargs):
-    return 3100 if Path('checks').exists() else 32000
+    return 3400 if Path('checks').exists() else 32000
 
 save = CodingReceipts.add
 async def record(self, kind, *args, **body):

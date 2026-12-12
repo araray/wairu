@@ -1640,8 +1640,8 @@ omits top-level parameter descriptions and uses the shorter catalog for the
 rest of the turn, including after a restart. `wairu turn show TURN` reports
 the change under `tool_schema_recovery`. Set `compact_tool_annotations = false`
 under `[wairu.protocol]` to keep the full descriptions in new turns.
-New recorded Lite Swarm workers and eligible recorded headless turns with
-an admitted response reserve can also shorten the catalog after a local
+New recorded Lite Swarm workers with an admitted response reserve can
+also shorten the catalog after a local
 refusal of the first request. They retry with the complete assignment and
 the same tool validation rules. A reopened worker keeps the saved reduction
 through its next native tool call.
