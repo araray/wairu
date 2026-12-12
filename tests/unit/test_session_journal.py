@@ -236,6 +236,36 @@ async def test_retained_wal_keeps_an_idle_connection_without_pinning_a_snapshot(
     assert len(journal.events("repo", "swarm", "batch")) == 4
 
 
+@pytest.mark.asyncio
+async def test_retained_append_connection_is_reused_and_closed_after_a_rejected_write(tmp_path):
+    journal = SessionJournal(tmp_path)
+    connections = []
+
+    def inspect(db):
+        assert db.in_transaction
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        connections.append(db)
+
+    def reject(db):
+        inspect(db)
+        raise JournalConflict("fixture rejected this append")
+
+    async with journal.retain_wal():
+        assert await journal.run_write(append, journal, before_insert=inspect) == 1
+        assert await journal.run_write(append, journal, command="next", expected_tail=1, before_insert=inspect) == 2
+        assert connections[0] is connections[1]
+        with pytest.raises(JournalConflict, match="fixture rejected"):
+            await journal.run_write(append, journal, stream="rejected", before_insert=reject)
+        assert connections[2] is connections[0]
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            connections[0].execute("SELECT 1")
+        assert await journal.run_write(append, journal, command="after", expected_tail=2, before_insert=inspect) == 3
+        assert connections[3] is not connections[0]
+        assert [stream["id"] for stream in journal.streams("repo", "swarm")] == ["batch"]
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        connections[3].execute("SELECT 1")
+
+
 def test_sync_retention_spans_async_phases_and_reuses_the_idle_connection(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path)
     wal = journal.path.with_name(journal.path.name + "-wal")

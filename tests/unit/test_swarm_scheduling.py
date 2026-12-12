@@ -998,8 +998,8 @@ async def test_deferred_release_unblocks_a_different_coordinator(tmp_path, monke
     scheduler.set_capacity("account", 1, ["primary", "secondary"], account=True)
     transaction = journal.transaction
 
-    def short_transaction(*, write=False, timeout=None):
-        return transaction(write=write, timeout=0.03 if write and timeout is None else timeout)
+    def short_transaction(*, write=False, timeout=None, **options):
+        return transaction(write=write, timeout=0.03 if write and timeout is None else timeout, **options)
 
     monkeypatch.setattr(journal, "transaction", short_transaction)
     origin_entered = asyncio.Event()

@@ -170,11 +170,11 @@ async def test_first_visible_text_survives_a_contended_live_checkpoint(tmp_path,
     loop, denied = asyncio.get_running_loop(), asyncio.Event()
 
     @contextmanager
-    def track_busy_writer(*, write=False, timeout=5.0):
+    def track_busy_writer(*, write=False, timeout=5.0, **options):
         import sqlite3
 
         try:
-            with transaction(write=write, timeout=timeout) as db:
+            with transaction(write=write, timeout=timeout, **options) as db:
                 yield db
         except sqlite3.OperationalError as exc:
             if timeout == 0.25 and "locked" in str(exc):

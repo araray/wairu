@@ -91,8 +91,8 @@ def _is_contention(exc: BaseException) -> bool:
     return code in _BUSY_CODES or (code & 0xFF) in _BUSY_CODES
 
 
-def _create_private_database(path: Path) -> bool:
-    """Ensure the private file exists and report whether it is still empty."""
+def _create_private_database(path: Path) -> os.stat_result:
+    """Ensure the private file exists and return its metadata without disturbing its locks."""
     # Closing any raw descriptor on an open inode drops that process's POSIX locks.
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -100,10 +100,12 @@ def _create_private_database(path: Path) -> bool:
         existing = path.lstat()
         if not stat.S_ISREG(existing.st_mode):
             raise OSError(errno.EINVAL, "Journal path must be a regular file", path) from None
-        return existing.st_size == 0
+        return existing
     else:
-        os.close(fd)
-        return True
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
 
 
 def _max_write_wait() -> float:
@@ -208,11 +210,12 @@ class UninitializedJournal(ValueError):
 
 
 class _RetainedWal:
-    """Keep an idle connection owned by a single producer scope."""
+    """Own idle WAL connections for a single producer scope."""
 
     def __init__(self, connect: Callable[[], sqlite3.Connection | None]) -> None:
         self._connect = connect
         self._db = None
+        self._append_db: tuple[tuple[int, int], sqlite3.Connection] | None = None
         self._closed = False
         self._lock = threading.Lock()
 
@@ -227,9 +230,29 @@ class _RetainedWal:
     def active(self) -> bool:
         return not self._closed
 
+    def take_append_connection(self, identity: tuple[int, int]) -> sqlite3.Connection | None:
+        with self._lock:
+            saved, self._append_db = self._append_db, None
+            if saved is not None:
+                recorded, db = saved
+                if recorded == identity:
+                    return db
+                db.close()
+        return None
+
+    def keep_append_connection(self, identity: tuple[int, int], db: sqlite3.Connection) -> bool:
+        with self._lock:
+            if self._closed or self._append_db is not None:
+                return False
+            self._append_db = identity, db
+            return True
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            if self._append_db is not None:
+                self._append_db[1].close()
+                self._append_db = None
             if self._db is not None:
                 self._db.close()
                 self._db = None
@@ -329,7 +352,7 @@ class SessionJournal:
 
     @contextmanager
     def transaction(
-        self, *, write: bool = False, timeout: float | None = None
+        self, *, write: bool = False, timeout: float | None = None, _reuse_append_connection: bool = False,
     ) -> Iterator[sqlite3.Connection]:
         default_caller = timeout is None
         if default_caller:
@@ -341,20 +364,30 @@ class SessionJournal:
             # fixed acquisition window, including nonblocking observers.
             with _local_writer_lock(self.path) if default_caller else nullcontext():
                 self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                initially_empty = _create_private_database(self.path)
+                metadata = _create_private_database(self.path)
+                initially_empty = metadata.st_size == 0
+                scopes = _retained_wals.get()
+                retention = scopes.get(self) if scopes is not None else None
+                append_scope = retention if _reuse_append_connection and default_caller else None
+                identity = (metadata.st_dev, metadata.st_ino)
                 db = self._acquire_write_transaction(
                     timeout, default_caller=default_caller, max_wait=max_wait, initially_empty=initially_empty,
+                    connection=append_scope.take_append_connection(identity) if append_scope is not None else None,
+                    reusable=append_scope is not None,
                 )
+                kept = False
                 try:
                     yield db
                     db.commit()
                     # A fresh journal has no idle connection until the schema commits.
                     # Attach before closing the writer so SQLite can defer the checkpoint.
-                    scopes = _retained_wals.get()
-                    if scopes is not None and (retention := scopes.get(self)) is not None:
+                    if retention is not None:
                         retention.ensure_open()
+                    if append_scope is not None:
+                        kept = append_scope.keep_append_connection(identity, db)
                 finally:
-                    db.close()
+                    if not kept:
+                        db.close()
             return
         if not self.path.is_file():
             raise FileNotFoundError("No local session journal")
@@ -430,6 +463,7 @@ class SessionJournal:
 
     def _acquire_write_transaction(
         self, timeout: float, *, default_caller: bool, max_wait: float, initially_empty: bool,
+        connection: sqlite3.Connection | None = None, reusable: bool = False,
     ) -> sqlite3.Connection:
         """Open a write connection and BEGIN IMMEDIATE with bounded contention recovery.
 
@@ -455,19 +489,18 @@ class SessionJournal:
         wal_ready = False
         delay = 0.05
         last_contention: sqlite3.OperationalError | None = None
+        db = connection
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0 and last_contention is not None:
                 # Contention exhausted the budget: surface the real SQLite error.
                 raise last_contention
-            db = None
             try:
-                # Reconnecting each attempt lets a competing process finish a
-                # concurrent WAL transition or release the write lock.
-                db = sqlite3.connect(
-                    uri, uri=True, isolation_level=None,
-                    timeout=max(0.0, min(timeout, remaining)),
-                )
+                if db is None:
+                    db = sqlite3.connect(
+                        uri, uri=True, isolation_level=None, check_same_thread=not reusable,
+                        timeout=max(0.0, min(timeout, remaining)),
+                    )
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 # Give each independently blocking step the remaining budget.
@@ -504,6 +537,7 @@ class SessionJournal:
             except sqlite3.OperationalError as exc:
                 if db is not None:
                     db.close()
+                    db = None
                 remaining = deadline - time.monotonic()
                 if not _is_contention(exc):
                     raise
@@ -533,7 +567,7 @@ class SessionJournal:
         before_insert: Callable[[sqlite3.Connection], None] | None = None,
     ) -> int:
         """Atomically admit, fence and persist a command or return its original sequence."""
-        with self.transaction(write=True) as db:
+        with self.transaction(write=True, _reuse_append_connection=True) as db:
             return self.append_in_transaction(
                 db, stream=stream, workspace=workspace, parent=parent, category=category,
                 expected_tail=expected_tail, command=command, kind=kind, body=body, before_insert=before_insert,
@@ -731,7 +765,7 @@ class _AppendBatch:
 
     def _commit(self, selected: list[_PendingAppend]) -> list[int | Exception]:
         results: list[int | Exception] = []
-        with self.journal.transaction(write=True) as db:
+        with self.journal.transaction(write=True, _reuse_append_connection=True) as db:
             for request in selected:
                 db.execute("SAVEPOINT append_event")
                 try:
