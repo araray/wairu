@@ -535,7 +535,7 @@ main()
             assert first["output_budget_overrun"] == {"component": "reasoning", "reported_tokens": 65, "limit": 50}
             assert memo["recommendation"] is None
         else:
-            assert memo["recommendation"] == "A"
+            assert memo["votes"]["A"] == 2 and "output_budget_overrun" not in first
         balance = ledger.status(budget, attempts=True)
         assert [attempt["state"] for attempt in balance["attempts"]] == ["settled", "settled"]
         assert sum(attempt["receipt"]["usage"]["completion_tokens"] for attempt in balance["attempts"]) == 250
